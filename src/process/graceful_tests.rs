@@ -110,6 +110,27 @@ fn foreign_terminate_tree_sigterms_the_root_and_its_descendant() {
     tree.assert_died_of_sigterm();
 }
 
+// A walk that finds a live root and a live member, and whose every send fails, is `Ok`: a failed send is
+// only warned of, and a send that reached no process is no error. Both sends are attempted (recorded),
+// and the kernel refuses each.
+//
+// Mutant: `terminate_tree_with` answers a `StopError` whenever the walk's outcome is `NotSent`.
+#[skuld::test]
+fn foreign_terminate_tree_whose_every_send_fails_is_ok() {
+    let tree = foreign::blocked_tree();
+    let p = crate::Process::open_pid(tree.root.id())
+        .expect("open")
+        .expect("running");
+    let sends = Capture::start();
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = p.terminate_tree();
+    drop(refused);
+
+    answer.expect("a walk whose every send failed is Ok");
+    foreign::assert_tree_sigtermed(&sends, tree.root.id(), tree.grandchild);
+}
+
 // The graceful path of the tree shutdown: the walk's `SIGTERM`s are asserted at `AfterTerminate`,
 // inside the call, so the root must leave to the soft signal, not to the sweep.
 //
@@ -355,9 +376,10 @@ fn foreign_kill_tree_over_an_exited_unreaped_root_is_unassessable() {
     assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
 }
 
-// `terminate_tree` over an exited root whose walk finds no member is `Unassessable` and sends nothing.
+// `terminate_tree` over an exited root whose walk finds no member is `Unassessable`, `NotSent`, and
+// sends nothing.
 //
-// Mutant: the empty walk is `Ok`.
+// Mutants: the empty walk is `Ok`; the outcome is `Sent` or `Unknown`.
 #[skuld::test]
 fn foreign_terminate_tree_over_an_exited_root_with_an_empty_walk_is_unassessable_and_sends_nothing() {
     let mut child = blocker();
@@ -370,6 +392,10 @@ fn foreign_terminate_tree_over_an_exited_root_with_an_empty_walk_is_unassessable
         .terminate_tree()
         .expect_err("a walk from an exited root finds no member");
 
-    assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
+    assert!(
+        matches!(err.error(), crate::error::Error::Unassessable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent, "{err:?}");
     assert_eq!(sends.entries(), vec![], "nothing was sent");
 }

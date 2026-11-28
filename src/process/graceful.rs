@@ -175,16 +175,37 @@ impl Process {
     /// or one still exiting), or whether it has cannot be read, and its walk finds no member: its
     /// children were reparented at its exit, so a walk from its pid says nothing of the tree.
     ///
+    /// [`Error::Unsupported`] on Linux when the kernel refuses `openat2`, which the walk needs: nothing is
+    /// signalled.
+    ///
     /// A walk that finds members signals them whatever the flag says, and the call is `Ok` (a signal
     /// settles nothing), but the members it found are not taken for the whole tree, and a graceful
     /// shutdown's sweep does not stand on them.
-    pub fn terminate_tree(&self) -> Result<(), Error> {
+    ///
+    /// The [`StopError`](crate::stop::StopError) holds the error listed under Errors. Every failure sent
+    /// nothing, so its outcome is always [`NotSent`](crate::stop::SendOutcome::NotSent).
+    ///
+    /// **What `Ok` says.** A failed signal is only warned of, so `Ok` does not say any signal reached a
+    /// process: every send may have failed or found its process gone.
+    pub fn terminate_tree(&self) -> Result<(), crate::stop::StopError> {
         self.terminate_tree_with(&crate::identity::HostKernel)
     }
 
     /// [`terminate_tree`](Self::terminate_tree), reading through `kernel`.
-    pub(crate) fn terminate_tree_with(&self, kernel: &dyn crate::identity::Kernel) -> Result<(), Error> {
-        self.terminate_walk(kernel).0.into_tree_result()
+    pub(crate) fn terminate_tree_with(
+        &self,
+        kernel: &dyn crate::identity::Kernel,
+    ) -> Result<(), crate::stop::StopError> {
+        let (answer, _) = self.terminate_walk(kernel);
+        let outcome = answer.outcome();
+        answer.into_tree_result().map_err(|error| {
+            // A signal that fails after the walk found its members is only warned of (`Ok`).
+            debug_assert!(
+                outcome == crate::stop::SendOutcome::NotSent,
+                "a foreign walk's failure sent nothing, got {outcome:?}: {error}"
+            );
+            crate::stop::StopError::new(error, outcome)
+        })
     }
 
     /// The `SIGTERM` walk of [`terminate_tree`](Self::terminate_tree), with what it found: the members it
