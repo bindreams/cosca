@@ -3,7 +3,7 @@
 
 use crate::error::Error;
 
-/// How the last prepared send of a stop went ([`StopError::outcome`]).
+/// How a stop's last send went ([`StopError::outcome`]).
 ///
 /// `Sent` says the send went out, not that the child took it: a child that ignores Ctrl+C is still `Sent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,9 +27,9 @@ pub enum SendOutcome {
     Unknown,
 }
 
-/// The error of [`Child::terminate`](crate::Child::terminate) and
-/// [`Child::terminate_tree`](crate::Child::terminate_tree): the [`Error`] the stop action answered, and how
-/// the last prepared send of the action went ([`SendOutcome`]).
+/// The error of [`Child::terminate`](crate::Child::terminate), [`Child::terminate_tree`](crate::Child::terminate_tree)
+/// and [`Process::terminate_tree`](crate::Process::terminate_tree) (and its tokio form): the [`Error`] the stop
+/// answered, and how its last send went ([`SendOutcome`]).
 ///
 /// It shows and chains as the error inside it does: `Display` is that error's, and
 /// [`source`](std::error::Error::source) is that error's own source, so a report of a `StopError`
@@ -40,7 +40,8 @@ pub enum SendOutcome {
 /// `source()` chain, so a walk of that chain that downcasts to [`Error`] must downcast to `StopError`
 /// first.
 ///
-/// The outcome is the last prepared send's, whatever the action did after it.
+/// For a `Child`'s calls, the outcome is the last prepared send's, whatever the action did after it. For a
+/// `Process`, it is its walk's.
 #[derive(Debug)]
 pub struct StopError {
     error: Error,
@@ -52,12 +53,12 @@ impl StopError {
         StopError { error, outcome }
     }
 
-    /// The error the stop action answered.
+    /// The error the stop answered.
     pub fn error(&self) -> &Error {
         &self.error
     }
 
-    /// How the last prepared send of the stop action went.
+    /// How the stop's last send went.
     pub fn outcome(&self) -> SendOutcome {
         self.outcome
     }
