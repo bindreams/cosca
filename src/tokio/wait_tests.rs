@@ -11,7 +11,6 @@ use crate::test_child::Console;
 use crate::test_child::{blocker, blocker_with};
 
 // This module is declared INSIDE src/tokio/wait.rs, so `super` is `tokio::wait` itself.
-#[cfg(unix)]
 use super::armed_deadline_seam::Armed;
 use crate::identity::ProcessId;
 
@@ -61,7 +60,6 @@ fn assert_child_still_alive(child: &mut std::process::Child) {
 }
 
 /// Polls `fut` once: all code up to the first suspension (including the seam) runs inside that poll.
-#[cfg(unix)]
 fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
     fut.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
@@ -399,7 +397,6 @@ async fn cgroup_wait_tree_drained_parks_unbounded_with_no_timer() {
 // Bounded waits arm the caller's deadline via `arm_at`, never earlier or later -----
 
 /// exited_by_id (site 1) arms `deadline_from`'s instant: `t0 + grace` on the paused clock.
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_arms_deadline_froms_instant() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -424,7 +421,6 @@ async fn exited_by_id_arms_deadline_froms_instant() {
 }
 
 /// Polls `exited_by_id(id, Some(grace))` once on a live child and returns what the seam saw.
-#[cfg(unix)]
 async fn armed_by_one_poll_of_exited_by_id(grace: Duration) -> Vec<Armed> {
     let (tx, rx) = std::sync::mpsc::channel();
     let _seam = super::armed_deadline_seam::install(tx);
@@ -442,7 +438,6 @@ async fn armed_by_one_poll_of_exited_by_id(grace: Duration) -> Vec<Armed> {
 
 /// An overflowing grace is UNBOUNDED, not a far-future deadline: no timer is armed at all (a
 /// fallback deadline, at any distance, would report to the seam), and no early `Ok(false)`.
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_arms_no_timer_for_an_overflowing_grace() {
     assert_eq!(armed_by_one_poll_of_exited_by_id(Duration::MAX).await, vec![]);
@@ -450,7 +445,6 @@ async fn exited_by_id_arms_no_timer_for_an_overflowing_grace() {
 
 /// The 1 ms margin's edge at site 1, on the paused clock: a grace landing exactly `MARGIN` short
 /// of `Instant`'s ceiling is armed as is, and one nanosecond further is unbounded.
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_at_the_timer_margin_edge_is_armed_and_one_nanosecond_past_it_is_unbounded() {
     let t0 = super::tokio_now();
@@ -469,7 +463,6 @@ async fn exited_by_id_at_the_timer_margin_edge_is_armed_and_one_nanosecond_past_
 
 /// tokio's own boundary, on real tokio: the extreme instant `arm_at` accepts, `ceiling - MARGIN`,
 /// arms without a panic, so a larger tokio round-up breaks this test rather than the margin.
-#[cfg(unix)]
 #[skuld::test]
 async fn tokio_arms_the_extreme_instant_arm_at_accepts_without_panicking() {
     let ceiling = crate::wait::instant_near_ceiling(super::tokio_now());
@@ -481,7 +474,6 @@ async fn tokio_arms_the_extreme_instant_arm_at_accepts_without_panicking() {
 /// "Never early" on tokio's virtual clock (`start_paused`): with the child alive throughout, the
 /// only way `exited_by_id` resolves is its timer, and virtual time is auto-advanced to exactly the
 /// armed deadline. It must answer `Ok(false)` only once the clock has reached `t0 + grace`.
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_never_answers_before_its_deadline_on_a_paused_clock() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -518,7 +510,6 @@ async fn exited_by_id_never_answers_before_its_deadline_on_a_paused_clock() {
 
 /// An unbounded grace on the paused clock: virtual time can pass a year and `exited_by_id` is still
 /// pending, and nothing was armed (no fallback deadline of any length).
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_with_an_overflowing_grace_stays_pending_across_a_virtual_year() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -624,11 +615,11 @@ async fn wait_tree_deadline_arms_the_callers_deadline_instant() {
     child.wait().expect("reap /bin/sh");
 }
 
-// `arm_at` owns the timer-margin contract, on every unix platform -----
+// `arm_at` owns the timer-margin contract, on every platform -----
 // A deadline inside tokio's timer margin reaches `arm_at` only by bypassing `deadline_from`, which
 // no real caller does. Debug builds assert; release builds wait unbounded.
 
-#[cfg(all(unix, debug_assertions))]
+#[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "deadline_from's contract should prevent")]
 async fn arm_at_debug_asserts_a_deadline_inside_the_timer_margin() {
@@ -639,7 +630,7 @@ async fn arm_at_debug_asserts_a_deadline_inside_the_timer_margin() {
 
 /// Release counterpart of the debug-assert test: the wait resolves with the future's own output,
 /// reports an unbounded park, and no timer of any length bounds it.
-#[cfg(all(unix, not(debug_assertions)))]
+#[cfg(not(debug_assertions))]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn arm_at_waits_unbounded_for_a_deadline_inside_the_timer_margin_in_release() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -657,7 +648,7 @@ async fn arm_at_waits_unbounded_for_a_deadline_inside_the_timer_margin_in_releas
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Armed::Unbounded; 2]);
 }
 
-/// The Windows registered waits are timed by the OS in real time: a tokio-clock deadline keeps its
+/// A blocking wait inside an async call is timed on the real clock: a tokio-clock deadline keeps its
 /// remaining time, an expired one keeps none, and unbounded stays unbounded.
 #[skuld::test]
 fn to_real_clock_preserves_the_remaining_time_across_clocks() {
@@ -684,7 +675,6 @@ fn to_real_clock_makes_a_deadline_inside_the_timer_margin_unbounded() {
 }
 
 /// The wait runs on tokio's clock: virtual time advanced BEFORE the call must not eat the grace.
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn exited_by_id_serves_its_full_grace_on_tokios_clock_after_an_advance() {
     let child = blocker();

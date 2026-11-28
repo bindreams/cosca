@@ -2,11 +2,11 @@
 //! if not done, wait on the [`WaitFor`] the look returned, or pause for a recheck", and a wake is
 //! never the answer, the next look is. [`exited_held`] runs it over a process's exit.
 //!
-//! The deadline differs per platform, and when it passes there is one final look. Unix arms tokio's
-//! timer on [`tokio_now`](crate::tokio::wait::tokio_now)'s clock against a descriptor registered with
-//! the reactor. Windows has no pollable process handle: the wait is a
-//! [`registered_wait`](crate::os_process::windows::registered_wait) on it, which carries the
-//! deadline itself. No wait occupies the blocking pool.
+//! The deadline is tokio's timer on [`tokio_now`](crate::tokio::wait::tokio_now)'s clock on every
+//! platform, armed around a watch that has no bound of its own, and when it passes there is one final
+//! look. Unix watches a descriptor registered with the reactor. Windows has no pollable process
+//! handle: the watch is a [`registered_wait`](crate::os_process::windows::registered_wait) on it. No
+//! wait occupies the blocking pool.
 
 use std::time::Duration;
 
@@ -42,14 +42,10 @@ pub(crate) async fn exited_until(p: &dyn OsProcess, deadline: Option<std::time::
     Ok(matches!(run(&mut *wait, deadline).await?, RunOutcome::Done(())))
 }
 
-/// `timeout` as an absolute deadline, fixed up front so no wake extends the total wait. On Unix it
-/// is on tokio's clock, which the timer measures; on Windows on the real clock, which the registered
-/// wait measures.
+/// `timeout` as an absolute deadline on tokio's clock, which the timer measures, fixed up front so no
+/// wake extends the total wait.
 fn absolute(timeout: Option<Duration>) -> Option<std::time::Instant> {
-    #[cfg(unix)]
-    return timeout.and_then(crate::tokio::wait::deadline_from);
-    #[cfg(windows)]
-    return timeout.and_then(crate::wait::deadline_from);
+    timeout.and_then(crate::tokio::wait::deadline_from)
 }
 
 /// What a look asked the driver to do, once it no longer borrows the `Waitable`'s output type: the
@@ -64,7 +60,7 @@ enum Act<'a> {
 /// [`Control`], waiting on the runtime. `deadline` is absolute (from [`absolute`]); `None` waits for
 /// ever. A failed wait goes to [`Waitable::block_failed`], which ends the loop with the error unless
 /// it is survived. Dropping the future releases the wait: the fd is deregistered on Unix, and the
-/// registered wait is unregistered on Windows. A Windows `deadline` is on the real clock.
+/// registered wait is unregistered on Windows.
 pub(crate) async fn run<W: Waitable + ?Sized>(
     w: &mut W,
     deadline: Option<std::time::Instant>,
@@ -117,18 +113,14 @@ async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) -> Result
     )))
 }
 
-/// The time left to `deadline` on the clock this platform's wait runs on.
+/// The time left to `deadline` on tokio's clock.
 fn remaining(deadline: Option<std::time::Instant>) -> Option<Duration> {
-    #[cfg(unix)]
-    return crate::wait::remaining_at(deadline, crate::tokio::wait::tokio_now());
-    #[cfg(windows)]
-    return crate::wait::remaining(deadline);
+    crate::wait::remaining_at(deadline, crate::tokio::wait::tokio_now())
 }
 
 /// Wait on `wait_for` until it wakes or `deadline` passes. `Ok(false)` = the wait was released
 /// without an exit signal: tokio's timer fired. The caller looks again either way, and that look is
 /// the final one after `Ok(false)`.
-#[cfg(unix)]
 async fn wait(wait_for: &WaitFor<'_>, deadline: Option<std::time::Instant>) -> Result<bool, Error> {
     match deadline {
         Some(at) => match crate::tokio::wait::arm_at(at, watch(wait_for)).await {
@@ -173,16 +165,14 @@ async fn watch(wait_for: &WaitFor<'_>) -> Result<(), Error> {
     }
 }
 
-/// Wait on the process handle `wait_for` holds until it is signalled or the real-clock `deadline`
-/// passes. `Ok(false)` = the deadline passed first: the caller's look after it is the final one. The
-/// wait is a [`registered_wait`](crate::os_process::windows::registered_wait).
+/// Resolve when the process handle `wait_for` holds is signalled, with no bound of its own: a
+/// [`registered_wait`](crate::os_process::windows::registered_wait).
 #[cfg(windows)]
-async fn wait(wait_for: &WaitFor<'_>, deadline: Option<std::time::Instant>) -> Result<bool, Error> {
-    use crate::os_process::windows::registered_wait::{wait_any, Woke};
+async fn watch(wait_for: &WaitFor<'_>) -> Result<(), Error> {
+    use crate::os_process::windows::registered_wait::wait_any;
 
     let WaitFor::Signalled(process) = wait_for;
-    let woke = wait_any(std::iter::once(*process), deadline).await.map_err(Error::Io)?;
-    Ok(woke == Woke::Signalled)
+    wait_any(std::iter::once(*process)).await.map_err(Error::Io)
 }
 
 #[cfg(test)]

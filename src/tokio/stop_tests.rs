@@ -622,15 +622,14 @@ async fn async_wait_exit_answers_false_when_the_grace_runs_out_with_the_root_run
     child.wait().await.expect("the root ended once its input did");
 }
 
-/// Unix: the async wait runs on tokio's clock, so on a paused runtime the test moves it: a running root's
+/// The async wait runs on tokio's clock, so on a paused runtime the test moves it: a running root's
 /// `wait_exit` under a tokio-clock deadline answers `TimedOut` once the clock is past the deadline, and
 /// `Ok(false)` once it is past a grace that is the shorter of the two. The sibling advances the clock after the
 /// wait's first poll, and a wait that did not end by the bound it was given is still pending when the sibling is
 /// done: it then ends the root's input and takes a second answer, which is `Ok(true)` and fails the assertion, with
-/// no hang. (The Windows wait is the OS's, on the real clock, which a paused runtime does not move.)
+/// no hang.
 ///
 /// Mutants: the async wait ignores the deadline (the first row) or arms it in place of the grace (the second).
-#[cfg(unix)]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn async_wait_exit_ends_by_the_nearer_of_a_tokio_deadline_and_the_grace_on_a_paused_clock() {
     use std::cell::RefCell;
@@ -663,31 +662,6 @@ async fn async_wait_exit_ends_by_the_nearer_of_a_tokio_deadline_and_the_grace_on
         drop(writer.borrow_mut().take());
         child.wait().await.expect("the root ended once its input did");
     }
-}
-
-/// On Windows the wait for the root is a registered OS wait: it needs neither the IO nor the time driver, so
-/// it runs on a runtime built with neither, for a grace that runs out and for one that ends at the exit.
-///
-/// Mutants: the bounded wait is armed on tokio's timer (it panics on this runtime); the wait blocks.
-#[cfg(windows)]
-#[skuld::test]
-fn async_wait_exit_on_windows_needs_neither_the_io_nor_the_time_driver() {
-    let runtime = ::tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a runtime with no driver");
-    runtime.block_on(async {
-        let (member, writer, _) = test_child::over_fake::live_member();
-        let mut child = crate::tokio::Child { inner: member };
-        let exited = never_blocking(stop::wait_exit(&StopTarget::from(&child), Duration::from_millis(10))).await;
-        assert!(
-            !exited.expect("a look at the root"),
-            "the grace ran out with the root running"
-        );
-        drop(writer);
-        let exited = never_blocking(stop::wait_exit(&StopTarget::from(&child), Duration::MAX)).await;
-        assert!(exited.expect("the wait for the root"), "the root exited");
-        child.wait().await.expect("the exited root is reaped");
-    });
 }
 
 /// The async twins of the sync timeout calls carry their timeout to the action's target as well: a timeout
@@ -920,7 +894,7 @@ async fn async_wait_proxy_ends_by_its_deadline_with_the_proxy_running() {
             &mut proxy,
             crate::wait::teardown_warn::LATE,
             |_| panic!("the threshold is past the deadline: nothing is waited for to warn of"),
-            crate::wait::deadline_from(Duration::ZERO),
+            crate::stop::Deadline::tokio(Duration::ZERO),
         ) => waited,
         () = async { held.release() } => panic!("the wait was pending: it ignored the deadline"),
     };
@@ -1257,8 +1231,8 @@ async fn async_wait_saying_calls_late_once_for_a_running_root_only() {
 }
 
 /// The async `wait_saying` calls `late` for a threshold its deadline is after, and not for one at or before
-/// the deadline, as the sync wait does (`a_warn_threshold_is_warned_of_only_when_the_deadline_is_after_it`). The
-/// clock is frozen, so a tie is exact. A running root with the threshold due and the deadline an hour away is
+/// the deadline, as the sync wait does (`a_warn_threshold_is_warned_of_only_when_the_deadline_is_after_it`). Tokio's
+/// clock is held at one instant, so a tie is exact. A running root with the threshold due and the deadline an hour away is
 /// warned of, and then waited for: the sibling, which runs after the wait's first poll, ends it. The other
 /// rows end at their deadline, one look, and call `late` for nothing.
 ///
@@ -1269,10 +1243,11 @@ async fn async_wait_saying_calls_late_once_for_a_running_root_only() {
 async fn async_wait_saying_calls_late_only_for_a_threshold_before_the_deadline() {
     use std::cell::Cell;
 
-    use crate::wait::test_clock::FrozenClockGuard;
+    use crate::tokio::wait::{now_override, tokio_now};
 
     assert_current_thread();
-    let (_clock, now) = FrozenClockGuard::install();
+    let now = tokio_now();
+    let _clock = now_override::install(now);
     let (member, writer, _) = crate::test_child::over_fake::live_member();
     let mut child = crate::tokio::Child { inner: member };
     let hour = Duration::from_secs(3600);

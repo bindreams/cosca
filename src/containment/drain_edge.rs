@@ -346,9 +346,10 @@ async fn snapshot_members_on_pool(
 /// Job objects expose no pollable handle, so — unlike the macOS arm, on the reactor, and the Linux
 /// arm, awaiting its leaf's pump — this runs the sync wait's own rounds
 /// ([`JobHandle::drain_round`](crate::containment::windows::JobHandle::drain_round)) and awaits each
-/// round's member handles as registered waits where the sync wait blocks on them. The deadline is
-/// the registrations' own timeout (see [`registered_wait`](crate::os_process::windows::registered_wait));
-/// dropping the future unregisters the round's waits.
+/// round's member handles as registered waits where the sync wait blocks on them. The deadline, on
+/// tokio's clock, is [`arm_at`](crate::tokio::wait::arm_at) around the round's wait (see
+/// [`registered_wait`](crate::os_process::windows::registered_wait)); dropping the future
+/// unregisters the round's waits.
 ///
 /// An empty listing is confirmed from a system snapshot, as the sync wait's `confirm_drained` does:
 /// each job member it names, except those `settled`, is awaited in turn through the by-identity wait
@@ -366,22 +367,29 @@ async fn job_wait_tree_drained(
     use crate::containment::tree_kill::wait_for_member_async;
     use crate::containment::windows::{ConfirmStep, ConfirmWalk, Ended, Round};
     use crate::identity::HostKernel;
-    use crate::os_process::windows::registered_wait::{wait_any, Woke};
+    use crate::os_process::windows::registered_wait::wait_any;
+    use crate::tokio::wait::{arm_at, tokio_now};
 
-    // The registered waits run on the real clock, not tokio's.
-    let deadline = crate::tokio::wait::to_real_clock(deadline);
     loop {
         // A round that starts past the deadline is the last, as in the sync wait.
-        let last_round = deadline.is_some_and(|at| crate::wait::now() >= at);
+        let last_round = deadline.is_some_and(|at| tokio_now() >= at);
         let round = match job.drain_round(last_round)? {
             Round::Watch(watch) => {
                 let ended = if last_round {
                     watch.poll()?
                 } else {
-                    match wait_any(watch.handles(), deadline).await.map_err(Error::Io)? {
-                        Woke::Signalled => Ended::Signalled,
+                    let signalled = wait_any(watch.handles());
+                    let woke = match deadline {
+                        Some(at) => arm_at(at, signalled).await,
+                        None => Some(signalled.await),
+                    };
+                    match woke {
+                        Some(woke) => {
+                            woke.map_err(Error::Io)?;
+                            Ended::Signalled
+                        }
                         // The deadline passed first: one look at the handles, as the sync wait takes.
-                        Woke::TimedOut => watch.poll()?,
+                        None => watch.poll()?,
                     }
                 };
                 match ended {

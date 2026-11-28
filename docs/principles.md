@@ -85,12 +85,12 @@ Unix registers the wait with the reactor. Windows registers it with the OS's wai
 process handle, one per handle of a job's drain round (at most 63) and, once the list is empty, one
 at a time per member a system snapshot names (the snapshot runs on the blocking pool), so no
 handle outlives its own wait ([`job_wait_tree_drained`](../src/containment/drain_edge.rs)); the
-limit of that wait is stated at `Child::wait_tree`. The deadline is the registration's
-own timeout, on the real clock, so a Windows wait needs neither tokio's time driver nor its clock (a
-paused clock does not advance it); a timeout the OS counts short registers again for the time that
-is left. A wait owns a duplicate of the handle it waits on, so forgetting it leaks a registration but
-frees nothing the OS can still reach. A dropped wait unregisters, blocking until a callback that is
-running has returned.
+limit of that wait is stated at `Child::wait_tree`. The registration has no timeout, as tokio's own
+has none: a bounded wait is the registration under tokio's timer, so an async wait's deadline is on
+tokio's clock on every platform, and a paused clock advances to it as it does for any tokio timer. A
+wait owns a duplicate of the handle it waits on, so forgetting it leaks a registration but frees
+nothing the OS can still reach. A dropped wait unregisters, blocking until a callback that is running
+has returned.
 
 [`SuspendedChild::resume`](../src/tokio/child/suspended.rs) is an `async fn` on the same terms. On
 the calling thread it walks one snapshot of the system's threads to resume the child's initial

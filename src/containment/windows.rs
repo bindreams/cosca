@@ -1593,7 +1593,7 @@ pub(crate) enum Ended {
 impl Watch {
     /// The handles to wait on: the round ends when any one is signalled.
     #[cfg(feature = "tokio")]
-    pub(crate) fn handles(&self) -> impl Iterator<Item = BorrowedHandle<'_>> + Clone {
+    pub(crate) fn handles(&self) -> impl Iterator<Item = BorrowedHandle<'_>> {
         use std::os::windows::io::AsHandle as _;
         self.handles.iter().map(|h| h.as_handle())
     }

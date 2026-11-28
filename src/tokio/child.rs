@@ -291,7 +291,7 @@ impl Child {
     /// [`wait`](Child::wait), which calls `warn` once, with `after`, if the child has not exited `after` into
     /// the wait, and goes on waiting. An error from the look ends the wait and is returned.
     ///
-    /// `Ok(None)` is `deadline` (real clock) passed with the child running. Unlike `wait`, a call with a
+    /// `Ok(None)` is `deadline` (on tokio's clock) passed with the child running. Unlike `wait`, a call with a
     /// deadline closes an untaken stdin only once the child has exited, so a child that exits only at its
     /// stdin's end runs to the deadline. No warn is made for a deadline before the threshold.
     #[cfg(windows)]
@@ -304,7 +304,7 @@ impl Child {
         let proc = self.inner.proc.os_process();
         // An overflowing threshold is never due.
         if let Some(due) =
-            crate::wait::deadline_from(after).filter(|due| deadline.is_none_or(|deadline| *due < deadline))
+            crate::tokio::wait::deadline_from(after).filter(|due| deadline.is_none_or(|deadline| *due < deadline))
         {
             if !crate::tokio::drive::exited_until(proc, Some(due)).await? {
                 warn(after);

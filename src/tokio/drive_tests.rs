@@ -102,36 +102,14 @@ async fn the_final_look_can_find_an_exit() {
 #[skuld::test]
 async fn duration_max_is_unbounded() {
     crate::tokio::test_runtime::assert_current_thread();
-    #[cfg(unix)]
     let (tx, armed) = std::sync::mpsc::channel();
-    #[cfg(unix)]
     let _seam = crate::tokio::wait::armed_deadline_seam::install(tx);
-    // Windows: the clock reads of the driver, which arms the registered wait.
-    #[cfg(windows)]
-    let (log_tx, reads) = std::sync::mpsc::channel();
-    #[cfg(windows)]
-    let _log = crate::wait::read_probe::install(log_tx);
     let p = fake([Answer::Running, Answer::Exited]);
     assert!(exited_held(&p, Some(Duration::MAX)).await.unwrap());
-    #[cfg(unix)]
     assert_eq!(armed.try_iter().count(), 0, "an overflowing timeout arms no timer");
-    #[cfg(windows)]
-    {
-        use crate::wait::read_probe::Event;
-
-        let reads: Vec<Event> = reads.try_iter().collect();
-        assert!(!reads.is_empty(), "the wait reads the clock");
-        assert!(
-            reads
-                .iter()
-                .all(|event| matches!(event, Event::Read { remaining: None, .. })),
-            "an overflowing timeout registers an unbounded wait: {reads:?}"
-        );
-    }
 }
 
 /// Mutant: arm the timer for a duration re-derived later, or not at all.
-#[cfg(unix)]
 #[skuld::test]
 async fn a_bounded_wait_arms_the_timer_at_the_deadline() {
     use crate::tokio::wait::armed_deadline_seam::{install, Armed};
@@ -330,8 +308,6 @@ mod windows {
         let_member_exit, spawn_job_gui_member, spawn_job_member, spawn_job_with_two_members, Parked,
     };
     use crate::tokio::test_runtime::{single_thread_pool_runtime, watched_pool_runtime};
-    use crate::wait::test_clock::FrozenClockGuard;
-    use crate::wait::{instant_near_ceiling, wait_ms_probe, TOKIO_TIMER_ROUNDING_MARGIN};
 
     /// Two children awaited together, the first exiting only after the second's wait has returned,
     /// both complete: the first's wait does not hold the pool the second's would need.
@@ -429,131 +405,6 @@ mod windows {
         pool_blocks.assert_none();
     }
 
-    /// The timeouts the process wait on `process` registers with the OS for one poll of
-    /// `exited_held(process, Some(timeout))`: none for an unbounded wait.
-    fn registered_for(process: &dyn crate::os_process::OsProcess, timeout: Duration) -> Vec<wait_ms_probe::Arm> {
-        wait_ms_probe::take();
-        let polled = super::poll_once(super::exited_held(process, Some(timeout)));
-        assert!(polled.is_pending(), "a live process is waited for");
-        wait_ms_probe::take()
-    }
-
-    /// A timeout that overflows `Instant` is no timeout: the wait registers none.
-    ///
-    /// Mutant: an overflowing timeout becomes a far-future deadline, which the OS times out early.
-    #[skuld::test]
-    async fn a_process_wait_timeout_past_the_clock_registers_no_timeout() {
-        let (child, stdin, id) = blocker();
-        let process = open(id).unwrap().expect("a live process opens");
-        let arms = registered_for(&*process, Duration::MAX);
-        drop(stdin);
-        child.wait().expect("reap the child");
-        assert!(arms.is_empty(), "an unbounded wait registered {arms:?}");
-    }
-
-    /// A timeout landing exactly the timer margin short of `Instant`'s ceiling registers a timeout;
-    /// one nanosecond further registers none.
-    ///
-    /// Mutant: the margin is not applied to the deadline.
-    #[skuld::test]
-    async fn a_process_wait_timeout_at_the_margin_edge_registers_one_and_one_nanosecond_past_it_none() {
-        let (child, stdin, id) = blocker();
-        let process = open(id).unwrap().expect("a live process opens");
-        let (_clock, now) = FrozenClockGuard::install();
-        let edge = instant_near_ceiling(now).saturating_duration_since(now) - TOKIO_TIMER_ROUNDING_MARGIN;
-        let at_edge = registered_for(&*process, edge);
-        let past_edge = registered_for(&*process, edge + Duration::from_nanos(1));
-        drop(stdin);
-        child.wait().expect("reap the child");
-        assert_eq!(at_edge.len(), 1, "{at_edge:?}");
-        assert_eq!(at_edge[0].requested, edge, "{at_edge:?}");
-        assert!(past_edge.is_empty(), "an unbounded wait registered {past_edge:?}");
-    }
-
-    /// A bounded wait on a runtime built without a time driver answers: its deadline is the
-    /// registered wait's own, not a tokio timer, which would panic here.
-    ///
-    /// Mutant: the wait arms tokio's timer.
-    #[skuld::test]
-    fn a_bounded_process_wait_on_a_runtime_without_a_time_driver_answers() {
-        let rt = ::tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("build a runtime with no drivers");
-        let (child, stdin, id) = blocker();
-        let process = open(id).unwrap().expect("a live process opens");
-        rt.block_on(async {
-            assert!(!super::exited_held(&*process, Some(Duration::from_millis(50)))
-                .await
-                .unwrap());
-        });
-        drop(stdin);
-        child.wait().expect("reap the child");
-    }
-
-    /// The same for a drain wait.
-    ///
-    /// Mutant: the wait arms tokio's timer.
-    #[skuld::test]
-    fn a_bounded_drain_on_a_runtime_without_a_time_driver_answers() {
-        let rt = ::tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("build a runtime with no drivers");
-        let (_member, job) = spawn_job_member();
-        rt.block_on(async {
-            let deadline = crate::wait::deadline_from(Duration::from_millis(50)).expect("a finite deadline");
-            assert_eq!(drain(&job, Some(deadline)).await, TreeDrain::MembersRemain);
-        });
-    }
-
-    /// A child that exits after a pipe write is seen exited on a runtime whose clock is paused: a
-    /// paused clock advances itself to a timer whenever the runtime is idle, which would time the
-    /// wait out before the child could exit. The write waits until the wait is polled once, so the
-    /// runtime goes idle with the child still running.
-    ///
-    /// Mutant: the wait arms tokio's timer, which the paused clock advances to.
-    #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
-    async fn a_bounded_process_wait_on_a_paused_clock_sees_the_child_exit() {
-        let (child, stdin, id) = blocker();
-        let process = open(id).unwrap().expect("a live process opens");
-        let (go, written) = std::sync::mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            written.recv().expect("told to write");
-            drop(stdin);
-        });
-        let mut wait = pin!(super::exited_held(&*process, Some(Duration::from_secs(60))));
-        assert!(
-            wait.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(),
-            "a running child is waited for"
-        );
-        go.send(()).expect("the writer waits");
-        assert!(wait.await.unwrap(), "the child exited, the deadline did not pass");
-        writer.join().expect("the writer ended");
-        child.wait().expect("reap the child");
-    }
-
-    /// The same for a drain wait.
-    ///
-    /// Mutant: the wait arms tokio's timer, which the paused clock advances to.
-    #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
-    async fn a_bounded_drain_on_a_paused_clock_sees_the_member_exit() {
-        let (mut member, job) = spawn_job_member();
-        let stdin = member.stdin.take().expect("piped stdin");
-        let (go, written) = std::sync::mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            written.recv().expect("told to write");
-            drop(stdin);
-        });
-        let deadline = crate::tokio::wait::deadline_from(Duration::from_secs(60));
-        let mut wait = pin!(drain(&job, deadline));
-        assert!(
-            wait.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(),
-            "a running member is waited for"
-        );
-        go.send(()).expect("the writer waits");
-        assert_eq!(wait.await, TreeDrain::AllMembersExited);
-        writer.join().expect("the writer ended");
-    }
-
     /// The async wait over `job`'s members, until `deadline` (on tokio's clock).
     async fn drain(job: &JobHandle, deadline: Option<std::time::Instant>) -> TreeDrain {
         DrainEdge::Job(job).wait_async(deadline).await.expect("the drain wait")
@@ -610,38 +461,28 @@ mod windows {
     /// A deadline that passes while a member runs answers `MembersRemain`, and the round waits for it
     /// (never early) instead of answering at once.
     ///
-    /// Both clocks are frozen (tokio's paused, the OS-wait clock held), so the deadline is exactly
-    /// 50 ms off however long the setup took. The one member is the GUI-subsystem testbin, which
-    /// starts nothing, so a round registers one arm per handle and `[left, left]` means one member;
-    /// a `cmd /C more` member would add `more.com` and `conhost.exe`.
+    /// The runtime is paused, so the round's wait is armed at the deadline on tokio's clock and the idle
+    /// runtime moves the clock to it. The one member is the GUI-subsystem testbin, which starts nothing.
     ///
-    /// Mutants: the timer is not armed, or armed for more than the deadline (an arm check fails);
-    /// the round answers before it has waited (the first poll is ready); it answers `MembersRemain`
-    /// at the first timeout without looking at the clock (no re-arm).
+    /// Mutants: the timer is not armed, or armed for other than the deadline (the arming check fails); the
+    /// round answers before it has waited (the first poll is ready); it answers `MembersRemain` before
+    /// tokio's clock has reached the deadline (the last assertion).
     #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
     async fn a_drain_reports_members_remaining_at_its_deadline() {
+        use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
         let (_member, job) = spawn_job_gui_member();
-        let (_clock, _now) = FrozenClockGuard::install();
-        let timeout = Duration::from_millis(50);
-        let left = Duration::from_millis(10);
-        let deadline = crate::tokio::wait::deadline_from(timeout).expect("a finite deadline");
-        wait_ms_probe::take();
+        let (tx, armed) = std::sync::mpsc::channel();
+        let _seam = install(tx);
+        let deadline = crate::tokio::wait::deadline_from(Duration::from_millis(50)).expect("a finite deadline");
         let mut wait = pin!(drain(&job, Some(deadline)));
         let first = wait.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-        let arms = wait_ms_probe::take();
-        if first.is_ready() || arms.is_empty() || arms.iter().any(|arm| arm.requested != timeout) {
-            panic!("a running member is waited for under the deadline: first poll {first:?}, arms {arms:?}");
-        }
-        crate::wait::test_clock::advance(timeout - left);
-        wait_ms_probe::on_second_arm(move || crate::wait::test_clock::advance(left));
-        let verdict = wait.await;
-        let re_arms = wait_ms_probe::take();
-        assert_eq!(verdict, TreeDrain::MembersRemain);
-        let requested: Vec<_> = re_arms.iter().map(|arm| arm.requested).collect();
-        assert_eq!(
-            requested,
-            [left, left],
-            "the timed-out wait registered again for the time that was left, then once more until the clock arrived"
+        assert!(first.is_pending(), "a running member is waited for under the deadline");
+        assert_eq!(armed.try_iter().collect::<Vec<_>>(), [Armed::At(deadline)]);
+        assert_eq!(wait.await, TreeDrain::MembersRemain);
+        assert!(
+            crate::tokio::wait::tokio_now() >= deadline,
+            "the round answered before the deadline"
         );
     }
 

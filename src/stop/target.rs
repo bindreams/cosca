@@ -56,18 +56,12 @@ pub(crate) struct Deadline {
 pub(crate) enum ClockKind {
     /// The real clock ([`crate::wait::now`]), which a sync call's waits are measured on.
     Real,
-    /// Tokio's clock ([`crate::tokio::wait::tokio_now`]), for an async call; OS-timed waits are on the real
-    /// clock (see `StopTarget::deadline`).
+    /// Tokio's clock ([`crate::tokio::wait::tokio_now`]), for an async call.
     #[cfg(feature = "tokio")]
     Tokio,
 }
 
 impl ClockKind {
-    /// The clock an async wait on a process is measured on: tokio's timer on Unix, and on Windows the OS's own
-    /// registered wait, which runs on the real clock.
-    #[cfg(feature = "tokio")]
-    pub(crate) const ASYNC_PROCESS_WAIT: ClockKind = if cfg!(unix) { ClockKind::Tokio } else { ClockKind::Real };
-
     /// Now, on this clock.
     fn now(self) -> Instant {
         match self {
@@ -295,12 +289,11 @@ impl<'a> StopTarget<'a> {
         self
     }
 
-    /// Windows: the call's deadline on the real clock, for the proxy's wait, which the OS measures on it.
-    /// `None`: no bound, or one too large for the clock (a tokio-clock deadline that cannot be re-expressed
-    /// on the real clock).
+    /// Windows: the call's deadline, for the proxy's wait, which its driver reads on its own clock
+    /// ([`Deadline::at_on`]). `None`: no bound.
     #[cfg(windows)]
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline?.at_on(ClockKind::Real)
+    pub(crate) fn deadline(&self) -> Option<Deadline> {
+        self.deadline
     }
 
     /// Windows: whether the call's deadline has passed, now on its own clock, for the refusal before a proxy

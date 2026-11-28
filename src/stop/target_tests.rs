@@ -569,7 +569,7 @@ fn wait_exit_arms_the_wait_at_the_calls_deadline_not_at_a_duration_read_earlier(
             _: &mut (),
             _: Duration,
             _: impl FnOnce(Duration) + Send,
-            _: Option<std::time::Instant>,
+            _: Option<Deadline>,
         ) -> Result<Option<std::process::ExitStatus>, Error> {
             unreachable!("`wait_exit` waits for no proxy")
         }

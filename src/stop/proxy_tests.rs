@@ -1881,7 +1881,7 @@ fn a_wait_for_the_proxy_past_its_deadline_answers_with_the_proxy_running() {
         &mut proxy,
         crate::wait::teardown_warn::LATE,
         |_| panic!("the threshold is past the deadline: nothing is waited for to warn of"),
-        crate::wait::deadline_from(Duration::ZERO),
+        crate::stop::Deadline::real(Duration::ZERO),
     ));
     drop(at_an_unbounded_block);
     assert!(

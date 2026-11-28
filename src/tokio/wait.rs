@@ -3,11 +3,11 @@
 //! `EVFILT_PROC|NOTE_EXIT` filter is armed and its kqueue fd registered; Windows has no pollable
 //! process handle, so the wait registers the handle with the OS's wait pool
 //! ([`crate::os_process::windows::registered_wait`]). No exit wait occupies the blocking pool, which
-//! is for bounded work; a dropped wait releases what it registered on every platform. The
-//! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. Unix async waits need
-//! the runtime's time and IO drivers (tokio panics otherwise); what the Windows waits need is in
-//! [`registered_wait`](crate::os_process::windows::registered_wait). Documented on the public
-//! graceful methods.
+//! is for bounded work; a dropped wait releases what it registers on every platform. The
+//! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. Every bounded async
+//! wait is a tokio timer ([`arm_at`]) on tokio's clock, so the async waits need the runtime's time
+//! driver on every platform, and the IO driver on Unix (tokio panics without them). Documented on
+//! the public graceful methods.
 
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use crate::error::Error;
 /// Deadlines are `std` instants read off this timeline, so the timer, the "already expired" checks
 /// and [`deadline_from`] agree on what "now" is.
 pub(crate) fn tokio_now() -> std::time::Instant {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(now) = now_override::get() {
         return now;
     }
@@ -30,8 +30,8 @@ pub(crate) fn deadline_from(duration: Duration) -> Option<std::time::Instant> {
 }
 
 /// Re-express a `deadline` read on the clock whose now is `from_now` on the clock whose now is `to_now`:
-/// from tokio's to the real clock for the Windows registered waits, which the OS times in real time, or the
-/// reverse. Identical when tokio's clock is unpaused.
+/// from tokio's to the real clock for a blocking wait inside an async call, or the reverse. Identical when
+/// tokio's clock is unpaused.
 pub(crate) fn to_real_clock_at(
     deadline: Option<std::time::Instant>,
     from_now: std::time::Instant,
@@ -40,18 +40,11 @@ pub(crate) fn to_real_clock_at(
     deadline.and_then(|at| crate::wait::deadline_at(to_now, at.saturating_duration_since(from_now)))
 }
 
-/// [`to_real_clock_at`] from now, on both clocks.
-#[cfg(windows)]
-pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std::time::Instant> {
-    to_real_clock_at(deadline, tokio_now(), crate::wait::now())
-}
-
 /// The ONLY place a bounded async wait is armed: `tokio::time::timeout_at(at, fut)`, with the
 /// caller's deadline instant (never a duration re-derived from it, which would arm later).
 /// `None` = the deadline elapsed first. `at` must clear
 /// [`crate::wait::TOKIO_TIMER_ROUNDING_MARGIN`], as every [`deadline_from`] result does; a
 /// violation `debug_assert`s, and in release waits unbounded with no timer.
-#[cfg(unix)]
 pub(crate) async fn arm_at<F: std::future::Future>(at: std::time::Instant, fut: F) -> Option<F::Output> {
     let holds = crate::wait::clears_tokio_timer_margin(at);
     debug_assert!(
@@ -269,7 +262,7 @@ where
 
 /// Test-only seam reporting each bounded arm and each unbounded park of the async waits.
 /// Thread-local, so concurrent tests do not see each other; [`install`]'s guard uninstalls on drop.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod armed_deadline_seam {
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
@@ -314,7 +307,7 @@ pub(crate) mod armed_deadline_seam {
 }
 
 /// Test-only override of [`tokio_now`], to make a deadline already past on the timer's first poll.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod now_override {
     use std::cell::Cell;
     use std::time::Instant;

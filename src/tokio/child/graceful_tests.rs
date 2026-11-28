@@ -490,34 +490,60 @@ async fn async_graceful_tree_drained_skips_sweep_in_a_cgroup(#[fixture(cgroup)] 
     drained_tree_skips_the_sweep(|cmd| _ = cmd.contain(), crate::Containment::CgroupV2).await;
 }
 
-/// Linux: the awaited tree shutdown given a timeout watches the grace through the cgroup's drain edge, on tokio's
-/// clock, and arms that wait at the timeout, not for the grace: on a paused runtime a grace of an hour under a
-/// timeout of 30 s first arms the drain's wait for the instant 30 s after the call's start. The child ignores the
-/// signal, so the call goes on to the sweep once that wait is over; only what the wait was armed for is asserted.
+/// The awaited tree shutdown given a timeout watches the grace through the tree's drain edge, on tokio's clock, and
+/// arms that wait at the timeout, not for the grace: on a paused runtime a grace of an hour under a timeout of 30 s
+/// first arms the drain's wait for the instant 30 s after the call's start. The child ignores the signal, so the
+/// wait would run out only at the timeout: the call is polled once, to the arming, and dropped, so a wait that was
+/// armed for nothing is a failed assertion, not a hang. `contain` makes the mechanism, and `expected` is the one it
+/// must give.
+#[cfg(any(windows, target_os = "linux"))]
+async fn arms_its_drain_wait_at_the_timeout_not_the_grace(
+    contain: impl FnOnce(&mut crate::tokio::Command),
+    expected: crate::Containment,
+) {
+    use crate::tokio::drive::drive_tests::poll_once;
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+    use crate::tokio::wait::tokio_now;
+
+    let timeout = Duration::from_secs(30);
+    let mut child = contained_child_ignoring_the_signal(contain).await;
+    assert_eq!(child.containment(), expected);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _installed = install(tx);
+    let start = tokio_now();
+
+    let polled = poll_once(std::pin::pin!(
+        child.graceful_shutdown_tree_timeout(Duration::from_secs(3600), timeout)
+    ));
+
+    assert!(
+        polled.is_pending(),
+        "the drain of a tree that ignores the signal is waited for"
+    );
+    let armed: Vec<_> = rx.try_iter().collect();
+    assert_eq!(armed.first(), Some(&Armed::At(start + timeout)), "{armed:?}");
+}
+
+/// The cgroup's drain wait is armed at the timeout.
 ///
-/// Mutant: `Waits::tree_drained` of the async `Child` arms from the grace alone (the wait is armed for the hour).
+/// Mutants: `Waits::tree_drained` of the async `Child` arms from the grace alone (the wait is armed for the hour);
+/// the cgroup's drain wait arms no timer (no arming is reported).
 #[cfg(target_os = "linux")]
 #[skuld::test(runtime = crate::tokio::test_runtime::paused)]
 async fn a_timed_async_tree_shutdown_arms_its_cgroup_drain_wait_at_the_timeout_not_the_grace(
     #[fixture(cgroup)] _group: &Group,
 ) {
-    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
-    use crate::tokio::wait::tokio_now;
+    arms_its_drain_wait_at_the_timeout_not_the_grace(|cmd| _ = cmd.contain(), crate::Containment::CgroupV2).await;
+}
 
-    let timeout = Duration::from_secs(30);
-    let mut child = contained_child_ignoring_the_signal(|cmd| _ = cmd.contain()).await;
-    assert_eq!(child.containment(), crate::Containment::CgroupV2);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _installed = install(tx);
-    let start = tokio_now();
-
-    // The answer is the sweep's and the reap's, which this row does not pin.
-    _ = child
-        .graceful_shutdown_tree_timeout(Duration::from_secs(3600), timeout)
-        .await;
-
-    let armed: Vec<_> = rx.try_iter().collect();
-    assert_eq!(armed.first(), Some(&Armed::At(start + timeout)), "{armed:?}");
+/// The Job's drain wait is armed at the timeout.
+///
+/// Mutants: `Waits::tree_drained` of the async `Child` arms from the grace alone (the wait is armed for the hour);
+/// `job_wait_tree_drained` arms no timer (no arming is reported).
+#[cfg(windows)]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn a_timed_async_tree_shutdown_arms_its_job_drain_wait_at_the_timeout_not_the_grace() {
+    arms_its_drain_wait_at_the_timeout_not_the_grace(|cmd| _ = cmd.contain(), crate::Containment::JobObject).await;
 }
 
 // Async twin of `members_remain_still_reaps_an_already_exited_root`; see there for the fixture's
@@ -1097,4 +1123,39 @@ async fn a_timed_async_shutdown_arms_its_grace_wait_on_tokios_clock_at_the_neare
             "grace {grace:?}, timeout {timeout:?}: {armed:?}"
         );
     }
+}
+
+/// An awaited call given a timeout spends it on tokio's clock on every platform: on a paused runtime the grace
+/// wait is a tokio timer, so it ends when the runtime, idle, moves the clock to the deadline, and the root, which
+/// never exits by itself, is killed. A wait with a timeout of its own on the real clock would never move tokio's.
+/// The reap after the kill has no time left, so it is one look: it answers the killed status, or `TimedOut` naming
+/// the root when the look is before the exit shows, which is not what this row pins.
+///
+/// Mutant: the Windows exit wait registers with its own real-clock timeout: tokio's clock reads 0 ns after the call.
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn a_timed_async_shutdown_under_a_paused_clock_spends_its_timeout_on_tokios_clock() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    let (mut child, stdin) = crate::test_child::held_blocker_async(crate::Stdio::null(), Console::Hidden, |cmd| {
+        cmd.graceful_stop(|_| Box::pin(async { Ok(()) }));
+    })
+    .await;
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let before = ::tokio::time::Instant::now();
+
+    let answered = child
+        .graceful_shutdown_timeout(Duration::from_secs(3600), TIMEOUT)
+        .await;
+
+    let spent = ::tokio::time::Instant::now() - before;
+    match answered {
+        Ok(status) => crate::test_child::assert_killed("the held blocker", status),
+        Err(crate::error::Error::TimedOut { members, .. }) => assert_eq!(members, [id]),
+        Err(other) => panic!("the call answered neither the kill nor the timeout: {other:?}"),
+    }
+    assert!(
+        spent >= TIMEOUT,
+        "tokio's clock moved by {spent:?}, less than the timeout"
+    );
+    drop(stdin);
 }

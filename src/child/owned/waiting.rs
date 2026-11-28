@@ -89,8 +89,7 @@ impl OwnedChild {
     }
 
     /// [`wait`](OwnedChild::wait), awaited: observes through [`crate::tokio::drive::run`]. `deadline`
-    /// (`None`: for ever) is on the clock an async wait on a process runs on
-    /// ([`ClockKind::ASYNC_PROCESS_WAIT`](crate::stop::ClockKind)); a deadline that passes with the child
+    /// (`None`: for ever) is on tokio's clock; a deadline that passes with the child
     /// running is [`DeadlinePassed`](ChildWaitOutcome::DeadlinePassed), after one final look. `&mut self` means
     /// no other holder or waiter exists, so the state is written through `Mutex::get_mut`, with no lock and no
     /// wake. A dropped future leaves the state `N`: a record is written only by the look that sees it, and the

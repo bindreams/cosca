@@ -70,7 +70,8 @@ impl Child {
     ///
     /// The default action on Unix waits for nothing and needs no driver; on Windows it may start the
     /// console-event proxy, on the blocking pool, and awaits its exit through a wait registered with the
-    /// OS, which occupies no runtime thread and needs neither driver. An action that awaits
+    /// OS, which occupies no runtime thread; its timers (the warning that the proxy is slow, and a timeout) need
+    /// the time driver. An action that awaits
     /// [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace needs, on Unix, a
     /// runtime with the IO **and** time drivers enabled, as that function documents.
     ///
@@ -89,6 +90,12 @@ impl Child {
     ///
     /// The proxy's start, which on Windows waits for a blocking-pool thread, is not bounded either: the sync
     /// call's rule for a timeout that passes before the start holds.
+    ///
+    /// A sync wait inside an async action ([`StopTarget::wait_exit`](crate::stop::StopTarget::wait_exit), or the
+    /// proxy wait of the sync [`stop::default`](crate::stop::default)) blocks the runtime's thread and is timed on
+    /// the real clock, for what is left of the timeout on tokio's clock when it starts. With tokio's clock paused,
+    /// nothing advances it during such a wait, so each one can run that whole time in real time, and the call can
+    /// answer `TimedOut` before tokio's clock reaches the timeout.
     ///
     /// # Runtime
     ///
@@ -170,7 +177,8 @@ impl Child {
     }
 
     /// As [`Child::graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout), awaited; `timeout` is
-    /// counted on tokio's clock. Everything it says of the bound, the answer and the handle holds.
+    /// counted on tokio's clock. A sync wait in the action is not: see
+    /// [`terminate_timeout`](Child::terminate_timeout). Everything it says of the bound, the answer and the handle holds.
     ///
     /// # Runtime
     ///
@@ -254,10 +262,9 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// On Unix, needs a runtime with the IO **and** time drivers enabled (the
+    /// Needs a runtime with the IO **and** time drivers enabled (the
     /// `#[tokio::main]` / `#[tokio::test]` defaults) — missing either, tokio panics rather
-    /// than returning a typed error. On Windows the grace-wait holds no thread and needs
-    /// neither driver.
+    /// than returning a typed error. On Windows the grace-wait holds no thread, and needs the time driver.
     ///
     /// **A root reaped by something else, a root its handle cannot vouch for, and one launchd
     /// holds** are answered as for the sync
@@ -276,7 +283,8 @@ impl Child {
     }
 
     /// As [`Child::graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout), awaited;
-    /// `timeout` is counted on tokio's clock. Everything it says of the bound, the answer and the handle holds.
+    /// `timeout` is counted on tokio's clock. A sync wait in the action is not: see
+    /// [`terminate_timeout`](Child::terminate_timeout). Everything it says of the bound, the answer and the handle holds.
     ///
     /// # Runtime
     ///
@@ -321,7 +329,7 @@ impl StopWaits for Child {
         proxy: &mut Child,
         after: Duration,
         late: impl FnOnce(Duration) + Send,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Deadline>,
     ) -> Result<Option<std::process::ExitStatus>, Error> {
         AsyncDriver(&self.inner).wait_proxy(proxy, after, late, deadline).await
     }
@@ -350,7 +358,7 @@ impl Waits for Child {
     }
 
     async fn reap(&mut self, deadline: Option<Deadline>) -> Result<crate::child::owned::ChildWaitOutcome, Error> {
-        self.reap_outcome(deadline.and_then(|deadline| deadline.at_on(ClockKind::ASYNC_PROCESS_WAIT)))
+        self.reap_outcome(deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio)))
             .await
     }
 

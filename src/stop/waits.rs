@@ -33,8 +33,9 @@ pub(crate) trait StopWaits {
     ) -> Result<(u32, Self::Proxy), Error>;
 
     /// Windows: waits for `proxy` to end and reaps it, calls `late` once with `after` if it has not ended by
-    /// then (not if `deadline` comes first). `deadline` is on the real clock
-    /// ([`StopTarget::deadline`](super::StopTarget::deadline)); `None` is no cap. `Ok(None)`: the deadline
+    /// then (not if `deadline` comes first). `deadline` is the call's
+    /// ([`StopTarget::deadline`](super::StopTarget::deadline)), which the driver reads on its own clock
+    /// ([`Deadline::at_on`]); `None` is no cap. `Ok(None)`: the deadline
     /// passed with the proxy still running, which this leaves to the caller to drop; a deadline already past
     /// is one look. A failed wait is the error, whichever driver made it.
     #[cfg(windows)]
@@ -43,6 +44,6 @@ pub(crate) trait StopWaits {
         proxy: &mut Self::Proxy,
         after: Duration,
         late: impl FnOnce(Duration) + Send,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Deadline>,
     ) -> Result<Option<std::process::ExitStatus>, Error>;
 }

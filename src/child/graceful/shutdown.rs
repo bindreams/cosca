@@ -83,9 +83,13 @@ impl StopWaits for BlockingDriver<'_> {
         proxy: &mut Child,
         after: Duration,
         late: impl FnOnce(Duration) + Send,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Deadline>,
     ) -> Result<Option<std::process::ExitStatus>, Error> {
-        proxy.wait_saying(after, late, deadline)
+        proxy.wait_saying(
+            after,
+            late,
+            deadline.and_then(|deadline| deadline.at_on(ClockKind::Real)),
+        )
     }
 }
 

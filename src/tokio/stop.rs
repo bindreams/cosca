@@ -46,7 +46,7 @@ impl StopWaits for AsyncDriver<'_> {
     }
 
     async fn root_exited_by(&self, by: Deadline) -> Result<bool, Error> {
-        crate::tokio::drive::exited_until(self.0.proc.os_process(), by.at_on(ClockKind::ASYNC_PROCESS_WAIT)).await
+        crate::tokio::drive::exited_until(self.0.proc.os_process(), by.at_on(ClockKind::Tokio)).await
     }
 
     #[cfg(windows)]
@@ -70,9 +70,15 @@ impl StopWaits for AsyncDriver<'_> {
         proxy: &mut crate::tokio::Child,
         after: Duration,
         late: impl FnOnce(Duration) + Send,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Deadline>,
     ) -> Result<Option<std::process::ExitStatus>, Error> {
-        proxy.wait_saying(after, late, deadline).await
+        proxy
+            .wait_saying(
+                after,
+                late,
+                deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio)),
+            )
+            .await
     }
 }
 
@@ -139,10 +145,10 @@ pub async fn send_wm_close(target: &StopTarget<'_>) -> Result<(), Error> {
 ///
 /// # Runtime
 ///
-/// On Unix, a non-zero `grace` arms a timer and registers the child with the reactor: it needs a runtime
-/// with the IO **and** time drivers enabled (the `#[tokio::main]` / `#[tokio::test]` defaults), and on a
-/// hand-built runtime missing either, tokio panics rather than returning a typed error. On Windows the
-/// wait holds no thread and needs neither driver.
+/// A non-zero `grace` arms a tokio timer, and on Unix registers the child with the reactor: it needs a runtime
+/// with the time driver enabled, and on Unix the IO driver too (the `#[tokio::main]` / `#[tokio::test]`
+/// defaults); on a hand-built runtime missing one, tokio panics rather than returning a typed error. On
+/// Windows the wait holds no thread.
 pub async fn wait_exit(target: &StopTarget<'_>, grace: Duration) -> Result<bool, Error> {
     crate::stop::wait_exit_with(&AsyncDriver(target.child()), target, grace).await
 }

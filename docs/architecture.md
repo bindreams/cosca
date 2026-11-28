@@ -103,7 +103,10 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `StopError` with the last prepared send's outcome, or `Unknown` when the action made none. The action
   closures, the prepared sends and the graceful shutdowns keep `Result<(), Error>`.
 - **A call may be given a timeout.** `terminate_timeout` / `terminate_tree_timeout` put a `Deadline` (instant
-  plus real or tokio clock) on the `StopTarget`; only the target reads or converts it. The waits for an answer
+  plus real or tokio clock) on the `StopTarget`; only the target reads or converts it. An async call's own waits
+  are tokio timers on every platform (on Windows around an OS-registered wait with no timeout), so they read
+  the deadline on tokio's clock; only a sync wait made inside an async action reads it on the real clock
+  (`Deadline::at_on`). The waits for an answer
   (`wait_proxy`, `wait_exit`) end by it; per-wait behavior is in their docs. `graceful_shutdown_timeout` /
   `graceful_shutdown_tree_timeout` are the graceful shutdowns with one `Deadline` for the whole call: the same
   `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The kill is always sent;

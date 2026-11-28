@@ -305,9 +305,7 @@ impl<'a> KillWait<'a> {
             root,
             kernel,
         } = self;
-        // A process is waited for on the clock its wait runs on, the tree's edge on tokio's.
-        let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::ASYNC_PROCESS_WAIT));
-        let edge_by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
+        let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
         let mut members: Vec<ProcessId> = once_each(members).collect();
         let mut reported = reported_pids(&unnamed);
         let mut unseen = Unseen::new(unnamed, deadline.is_some());
@@ -322,7 +320,7 @@ impl<'a> KillWait<'a> {
         }
         if let Some(edge) = edge {
             let settled = Settled::new(members, reported);
-            unseen.after_edge(edge.wait_async_past(edge_by, &settled).await);
+            unseen.after_edge(edge.wait_async_past(by, &settled).await);
         }
         unseen.answer()
     }
@@ -526,7 +524,7 @@ pub(crate) fn wait_for_member(kernel: &dyn Kernel, id: ProcessId, deadline: Opti
     }
 }
 
-/// [`wait_for_member`], awaited. A Windows `deadline` is on the real clock.
+/// [`wait_for_member`], awaited. `deadline` is on tokio's clock.
 #[cfg(feature = "tokio")]
 pub(crate) async fn wait_for_member_async(
     kernel: &dyn Kernel,
