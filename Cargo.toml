@@ -63,7 +63,9 @@ tokio = { version = "1", optional = true, features = ["process", "rt", "io-util"
 backon = { version = "=1.6.0", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "3.11"
+# Reads `COSCA_TESTING_TEMP_ROOT` from a `.env` file (`cosca-path/src/test_temp_root.rs`).
+dotenvy = "0.15"
 # A concrete format to pin the persisted wire form against.
 serde_json = "1"
 # `test-util`: `start_paused` virtual clock for the deadline tests. `rt-multi-thread`: the multi-thread

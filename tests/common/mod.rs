@@ -18,6 +18,8 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 pub use test_groups::cgroup_leaf as cgroup;
 pub mod payload;
+#[path = "../../cosca-path/src/test_temp_root.rs"]
+pub mod temp_root;
 
 #[cfg(target_os = "linux")]
 pub mod seccomp;

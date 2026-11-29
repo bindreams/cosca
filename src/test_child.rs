@@ -1345,9 +1345,9 @@ pub(crate) fn run_fixture_with_cwd(fixture: &str, cwd: &std::path::Path, marker_
 /// precondition must hold for a root driver too. Credentials are per-process state, so the drop
 /// cannot happen in this shared suite process.
 ///
-/// The fixture gets a scratch directory built here, under this driver's ambient `TMPDIR`, that
-/// its post-drop identity can use; it reaches it with [`fixture_scratch_tempdir`]. Loosening the
-/// ambient `TMPDIR` instead would widen a directory this crate does not own.
+/// The fixture gets a scratch directory built here, in `tempfile`'s temp directory, that its
+/// post-drop identity can use; it reaches it with [`fixture_scratch_tempdir`]. Loosening that
+/// directory instead would widen one this crate does not own.
 ///
 /// See [`run_fixture_with_cwd`] for the re-exec, the panic conditions and [`fixture_path!`].
 #[cfg(unix)]
@@ -1416,9 +1416,10 @@ pub(crate) fn run_fixture(fixture: &str) {
 /// first instruction and so is everything it spawns.
 ///
 /// Where a root driver changes uid (non-Linux), the fixture re-execs a copy of this binary in a
-/// directory the new uid can enter, and the ambient `TMPDIR` must be one it can enter too. The
-/// returned [`FixtureDirs`] holds that copy and the fixture's coordination-DB directory
-/// (`SKULD_DB_DIR`, see [`db_dir`]): keep it until the fixture has exited.
+/// directory the new uid can enter, and the directory `tempfile` makes temp directories in (the
+/// ambient `TMPDIR`, or the temp root) must be one it can enter too. The returned [`FixtureDirs`]
+/// holds that copy and the fixture's coordination-DB directory (`SKULD_DB_DIR`, see [`db_dir`]):
+/// keep it until the fixture has exited.
 #[cfg(unix)]
 pub(crate) fn fixture_command_without_dac_bypass(fixture: &str) -> (std::process::Command, FixtureDirs) {
     #[cfg(target_os = "linux")]

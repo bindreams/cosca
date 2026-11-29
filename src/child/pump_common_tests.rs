@@ -53,7 +53,8 @@ fn unquotable(path: &std::path::Path) -> String {
     };
     assert!(
         !path.contains(|c: char| c.is_whitespace() || syntax.contains(&c)),
-        "the temp path {path} has whitespace or a character the shell reads as syntax: set TMPDIR (TEMP on Windows) to a path that has not"
+        "the temp path {path} has whitespace or a character the shell reads as syntax: set {} (in `.env`, which wins, or in the environment) to a path that has none; with no temp root, TMPDIR (TEMP on Windows) must be one",
+        crate::test_temp_root::TEMP_ROOT_ENV
     );
     path
 }

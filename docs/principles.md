@@ -391,7 +391,8 @@ root step of CI selects its tests by label, so none runs it; a root run of the u
 whole group nobody decided to disable, and a process-wide mutation corrupts whichever tests share
 the process.
 
-Any other test setting (a path, a knob, an internal marker) is `COSCA_TESTCFG_<NAME>`; `cosca-path`'s
+Any other test setting (a path, a knob, an internal marker) is `COSCA_TESTCFG_<NAME>`, except
+`COSCA_TESTING_TEMP_ROOT`, the name the owner chose for the temp root; `cosca-path`'s
 `COSCA_TEST_NON_ROOT` keeps the group shape. A test environment variable's name is one const, in the
 file its setter and reader share.
 

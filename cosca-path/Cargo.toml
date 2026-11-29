@@ -21,7 +21,9 @@ libc = "0.2"
 [dev-dependencies]
 # The test harness for the `harness = false` lib.
 skuld.workspace = true
-tempfile = "3"
+tempfile = "3.11"
+# Reads `COSCA_TESTING_TEMP_ROOT` from a `.env` file (`cosca-path/src/test_temp_root.rs`).
+dotenvy = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 # File identity (`Filesystem::same_file`): `GetFileInformationByHandleEx` with `FileIdInfo`.

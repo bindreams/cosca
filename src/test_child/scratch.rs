@@ -1,6 +1,6 @@
 //! The scratch space and executable a fixture needs once it has dropped DAC bypass, which its
-//! driver has to prepare from outside: after the drop the fixture can neither create files under
-//! the driver's ambient `TMPDIR` nor necessarily reach its own executable.
+//! driver has to prepare from outside: after the drop the fixture can neither create files in
+//! the driver's temp directory nor necessarily reach its own executable.
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -19,7 +19,7 @@ mod linux {
     /// Opens `dir` (the scratch root) `O_DIRECTORY | O_CLOEXEC`.
     ///
     /// The fixture reaches the directory as `/proc/self/fd/<n>`. A lookup through that link starts
-    /// at the fd's target, so the ambient `TMPDIR`'s ancestors, which this crate does not own and
+    /// at the fd's target, so the driver's temp directory's ancestors, which this crate does not own and
     /// must not `chmod`, need not be searchable by the dropped identity. Only `dir` and what a
     /// fixture builds under it must be.
     ///
@@ -51,7 +51,7 @@ pub(super) use linux::{open_scratch_fd, FIXTURE_SCRATCH_FD_ENV};
 pub(super) const FIXTURE_SCRATCH_ROOT_ENV: &str = "COSCA_FIXTURE_SCRATCH_ROOT";
 
 /// A tempdir under the scratch root [`super::run_fixture`] prepared. Call it only from a fixture
-/// `run_fixture` started: a tempdir under the ambient `TMPDIR` may be out of reach after the drop.
+/// `run_fixture` started: a tempdir in the driver's temp directory may be out of reach after the drop.
 #[cfg(target_os = "linux")]
 pub(crate) fn fixture_scratch_tempdir() -> tempfile::TempDir {
     let fd: i32 = std::env::var(FIXTURE_SCRATCH_FD_ENV)
@@ -96,10 +96,11 @@ impl std::fmt::Display for TraversalError {
 }
 
 /// Fails loudly, naming the directory, if the identity a root driver's fixtures drop to cannot
-/// reach the ambient `TMPDIR`, rather than loosening a directory this crate does not own.
+/// reach the directory `tempfile` makes `run_fixture`'s scratch in (the ambient `TMPDIR`, or the
+/// temp root), rather than loosening a directory this crate does not own.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(super) fn assert_dropped_identity_can_traverse_tmpdir() {
-    let tmpdir = std::env::temp_dir();
+    let tmpdir = tempfile::env::temp_dir();
     if let Err(e) = check_path_traversable_by(&tmpdir) {
         panic!("{e}");
     }
