@@ -12,6 +12,9 @@ __pycache__/
 CLAUDE.local.md
 .claude/worktrees/
 
+# A developer's local test settings (`COSCA_TESTING_TEMP_ROOT`), in any package directory.
+.env
+
 # Agent scratch: plans, specs, task briefs and reports.
 .tmp/
 .superpowers/

@@ -119,8 +119,16 @@ impl<P: PurePath + ?Sized> Debug for Display<'_, P> {
     }
 }
 
+// Mounted by the `cosca` tests too.
+#[cfg(test)]
+mod test_temp_root;
+#[cfg(test)]
+#[path = "test_temp_root_tests.rs"]
+mod test_temp_root_tests;
+
 #[cfg(test)]
 fn main() {
+    test_temp_root::apply();
     let mut runner = skuld::TestRunner::new();
     runner.libtest_names();
     runner.require_known_labels();

@@ -49,6 +49,43 @@ Libtest's `#[test]` never runs in a `harness = false` target, so
 source file, whatever its `cfg`, and on any target left on the default harness. It parses source
 and needs no build of the crate, so it runs in about a second as a prek hook and in CI's Lint job.
 
+### Temp directories
+
+The directories and files the tests take from `tempfile`'s default go in the system's temp
+directory. To put them elsewhere, set `COSCA_TESTING_TEMP_ROOT` to a directory, in the environment
+or in a `.env` file in the directory the tests start in; the file's value wins. Each package's tests
+start in the package's own directory, so `cosca-path`'s tests read `cosca-path/.env`. A relative
+path is taken from that directory, so `COSCA_TESTING_TEMP_ROOT=.tmp/tests` keeps them inside the
+checkout, under the ignored `.tmp/`. An empty value means the system's directory. The tests write
+many short-lived executables, which an antivirus scans one by one unless the directory is excluded.
+
+- Of a `.env` file only the variable's own line is read, and by itself: the last such line, if there
+  are several, and a value cannot span lines. A line that does not parse panics, naming the
+  variable. The file is UTF-8: one that starts with a UTF-16 byte order mark or holds a NUL byte
+  (Windows PowerShell 5.1's `>` and `Out-File` write UTF-16) panics the same way.
+- In an unquoted or double-quoted value `\` starts an escape, so `D:\cosca-tmp` does not parse and
+  `C:\new` holds a newline. On Windows write the path with forward slashes (`D:/cosca-tmp`) or in
+  single quotes (`'D:\cosca-tmp'`), which are read literally.
+- In an unquoted or double-quoted value `$name` is replaced by the environment's value of that name
+  (nothing, when it is unset); single quotes keep it literal. Only a value that holds a `$` and
+  becomes empty panics, naming the variable, so check a path with a `$` carefully: a name that is
+  unset inside a longer path just vanishes from it. A `$` in a trailing ` #` comment does not count.
+- The root's path has no whitespace or characters a shell reads as syntax: some tests put it on a
+  command line unquoted.
+- The process that resolves the root must be able to write to it; a test binary that cannot
+  panics, naming the variable and the path. The processes it starts take the root as is and do not
+  check, so the rule covers every identity the run drops to (a fixture that runs unprivileged, a root
+  fixture without `CAP_DAC_OVERRIDE`). For a run as root or as another user, set no root (neither in
+  the environment nor in `.env`) or one every identity of the run can write.
+- On Unix the shim tests check every ancestor of the root: each is owned by the caller or by root,
+  and none is group- or other-writable unless it is sticky. The root is made with mode 0700. They
+  also refuse a root on a non-local filesystem (NFS, WSL's `/mnt/*`).
+- Only what the tests take from `tempfile`'s default moves; paths they choose themselves (`/tmp`,
+  `std::env::temp_dir()`) do not.
+
+A new test target's `main` must call `apply` from
+[`cosca-path/src/test_temp_root.rs`](cosca-path/src/test_temp_root.rs).
+
 ### Doc tests
 
 nextest doesn't run doctests, so CI runs them separately with `cargo test --doc`. An example that would act on a real process (spawn, open, kill) is `no_run`: it compiles and never runs. Claude Code agents in this repo deny plain
