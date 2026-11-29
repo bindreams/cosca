@@ -319,9 +319,12 @@ fn a_tree_is_actionable() {
     assert!(Tree::contained(walk).require_contained().is_ok());
     #[cfg(unix)]
     assert!(
-        Tree::contained(Mechanism::Group(crate::containment::unix::Group::process_group(0)))
-            .require_contained()
-            .is_ok()
+        Tree::contained(Mechanism::Group(crate::containment::unix::Group::process_group(
+            0,
+            crate::identity::spawn_kernel(crate::identity::HostKernel)
+        )))
+        .require_contained()
+        .is_ok()
     );
     #[cfg(target_os = "linux")]
     assert!(Tree::contained(Mechanism::Cgroup(
@@ -513,29 +516,75 @@ fn nested_attach_is_delegated() {
     }
 }
 
-/// A tree-walk root's tree holds the kernel its `Prepared` carries (the same `Arc`), on every platform:
-/// the Linux and non-Linux Unix arms, and the Windows arm that takes a tree walk by request. (A macOS
-/// root with an fd marker gets the marker, and a Windows root that falls back to a tree walk because
-/// no job could be made is not driven here.)
+/// A root's tree holds the kernel its `Prepared` carries (the same `Arc`), on every platform: a tree walk
+/// (the Linux and non-Linux Unix arms, and the Windows arm that takes a tree walk by request), and on Unix
+/// a session and a process group, and on Linux the degrade of a failed cgroup placement to the process
+/// group. (A macOS root with an fd marker gets the marker, and a Windows root that
+/// falls back to a tree walk because no job could be made is not driven here. The Windows Job arms run
+/// over a live child, in `frozen_attach`.)
 ///
-/// Mutant: an `attach_tree` arm builds its `Walker` over a kernel other than `prepared.kernel`.
+/// Mutant: an `attach_tree` arm builds its `Walker` or its `Group` over a kernel other than
+/// `prepared.kernel`.
 #[skuld::test]
-fn a_tree_walk_root_holds_the_kernel_its_prepared_carries() {
-    let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+fn a_root_holds_the_kernel_its_prepared_carries() {
+    use crate::containment::ContainMode;
 
-    let tree = attach_trivial(
-        crate::containment::ContainMode::TreeWalk,
-        true,
-        std::sync::Arc::clone(&kernel),
-    );
+    // `Strongest` has no cgroup leaf here, so it is the process group.
+    #[cfg(unix)]
+    let modes = [ContainMode::TreeWalk, ContainMode::Session, ContainMode::Strongest];
+    #[cfg(windows)]
+    let modes = [ContainMode::TreeWalk];
+    for mode in modes {
+        let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
 
-    assert_eq!(
-        std::sync::Arc::strong_count(&kernel),
-        2,
-        "the caller's and the tree walk's, which took the `Prepared`'s"
-    );
-    drop(tree);
-    assert_eq!(std::sync::Arc::strong_count(&kernel), 1, "the tree held the other");
+        let tree = attach_trivial(mode, true, std::sync::Arc::clone(&kernel));
+
+        assert_eq!(
+            std::sync::Arc::strong_count(&kernel),
+            2,
+            "{mode:?}: the caller's and the tree's, which took the `Prepared`'s"
+        );
+        drop(tree);
+        assert_eq!(
+            std::sync::Arc::strong_count(&kernel),
+            1,
+            "{mode:?}: the tree held the other"
+        );
+    }
+
+    // A `BestEffort` spawn whose child's placement write failed degrades to the process group.
+    #[cfg(target_os = "linux")]
+    {
+        let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leaf_path = dir.path().join("cosca-degrade-leaf");
+        std::fs::create_dir(&leaf_path).expect("create the leaf");
+
+        let tree = decide_holding(
+            std::sync::Arc::clone(&kernel),
+            ContainMode::BestEffort,
+            &leaf_path,
+            ChildReport::WriteFailed,
+        )
+        .expect("attach_tree");
+
+        assert_eq!(
+            tree.containment(),
+            crate::containment::Containment::ProcessGroup,
+            "the degrade"
+        );
+        assert_eq!(
+            std::sync::Arc::strong_count(&kernel),
+            2,
+            "degrade: the caller's and the group's, which took the `Prepared`'s"
+        );
+        drop(tree);
+        assert_eq!(
+            std::sync::Arc::strong_count(&kernel),
+            1,
+            "degrade: the group held the other"
+        );
+    }
 }
 
 /// A contained macOS spawn's fd-marker sweep lists processes through the kernel the spawn was started
@@ -3315,6 +3364,22 @@ fn decide_for(
     leaf_path: &std::path::Path,
     report: ChildReport,
 ) -> Result<crate::containment::Tree, super::AttachFailure> {
+    decide_holding(
+        crate::identity::spawn_kernel(crate::identity::HostKernel),
+        mode,
+        leaf_path,
+        report,
+    )
+}
+
+/// [`decide_for`] for a `Prepared` that carries `kernel`.
+#[cfg(target_os = "linux")]
+fn decide_holding(
+    kernel: crate::identity::SpawnKernel,
+    mode: crate::containment::ContainMode,
+    leaf_path: &std::path::Path,
+    report: ChildReport,
+) -> Result<crate::containment::Tree, super::AttachFailure> {
     use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 
     let mut leaf = CgroupLeaf::for_test_at(leaf_path.to_path_buf());
@@ -3329,7 +3394,7 @@ fn decide_for(
         mode: Some(mode),
         is_root: true,
         cgroup_leaf: Some(leaf),
-        kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
+        kernel,
     };
     super::attach_tree(
         std::process::id(),
@@ -3817,6 +3882,36 @@ mod frozen_attach {
         // runs, so it is released to run to its end, which `assert_not_released` rejects.
         release(&mut child, &thread);
         assert_not_released("the frozen child", child.wait().expect("reap the frozen child"));
+    }
+
+    /// A root's Job Object holds the kernel its `Prepared` carries (the same `Arc`), whether the root is
+    /// frozen (`assign_held`) or resumed (`attach_job`).
+    ///
+    /// Mutant: either arm builds its job over a kernel other than `prepared.kernel`.
+    #[skuld::test]
+    fn a_job_root_holds_the_kernel_its_prepared_carries() {
+        for frozen in [true, false] {
+            let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+            let mut prepared = prepared(Some(ContainMode::Strongest), true, frozen);
+            prepared.kernel = std::sync::Arc::clone(&kernel);
+            let child = spawn_suspended_blocker();
+
+            let attachment = attach_suspended(&child, prepared).expect("attach");
+
+            assert_eq!(attachment.tree.containment(), Containment::JobObject);
+            assert_eq!(
+                std::sync::Arc::strong_count(&kernel),
+                2,
+                "frozen {frozen}: the caller's and the job's, which took the `Prepared`'s"
+            );
+            // The close of the job kills the child, frozen or not.
+            drop(attachment);
+            assert_eq!(
+                std::sync::Arc::strong_count(&kernel),
+                1,
+                "frozen {frozen}: the job held the other"
+            );
+        }
     }
 
     /// A frozen root needs its job to be held, so a failed assignment fails the attach instead of

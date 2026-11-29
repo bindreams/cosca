@@ -202,3 +202,43 @@ fn a_spawn_dropped_after_its_task_finished_drops_the_child_off_the_runtime_threa
     };
     assert_eq!(id.is_alive(), Liveness::Dead, "the dropped child is killed and reaped");
 }
+
+/// An awaited kill of a Windows raw tree-walk spawn settles the exited root through the kernel the spawn
+/// was started with: the settlement reads the root's `creation_token` through the wait's kernel.
+///
+/// Mutant: `KillWait::wait_async` settles the root through a host kernel.
+#[cfg(windows)]
+#[skuld::test]
+async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_started_with() {
+    use std::sync::Arc;
+
+    use crate::identity::{FakeKernel, Key};
+
+    let mut cmd = tokio_command(Console::Hidden);
+    cmd.args(["cmd", "/C", "exit 0"]);
+    // The raw backend: `CreateProcessW`, not std's spawn.
+    cmd.executable("cmd");
+    cmd.contain_with(crate::ContainMode::TreeWalk);
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_creation_token(Ok(Key::from_raw(1)))
+            .on_creation_token(Ok(Key::from_raw(1))),
+    );
+    let child = crate::child::spawn::spawn_uncommitted(
+        cmd.as_sync_mut(),
+        crate::tokio::child::async_policy(),
+        Arc::clone(&kernel),
+    )
+    .and_then(crate::child::Child::commit_kill_on_drop)
+    .expect("spawn");
+    let mut child = crate::tokio::child::Child::from_sync(child);
+    assert!(child.wait().await.expect("wait").success());
+
+    // Its answer (an exited root names no process of the tree) is not the row's subject.
+    _ = child.kill_tree().await;
+
+    assert!(
+        kernel.all_rows_taken(),
+        "the awaited wait settled the root through the spawn's kernel"
+    );
+}
