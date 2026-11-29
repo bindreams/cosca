@@ -171,14 +171,16 @@ impl Tree {
     }
 
     /// Hard-kill the contained tree (best-effort; a member that is already gone is success), as the
-    /// mechanism's [`kill`](Contains::kill) decides it from `root`. A tree that is none or delegated
-    /// has nothing to kill. The [`TreeKill`] has what the kill reached, for a caller that waits; one
-    /// that does not calls [`send_kill`](Self::send_kill).
+    /// mechanism's [`kill`](Contains::kill) decides it from `root`. Like [`terminate`](Self::terminate),
+    /// only a contained tree is killed (callers rule the others out): for any other, a debug build
+    /// asserts and a release build answers an empty, successful kill. The [`TreeKill`] has what the
+    /// kill reached, for a caller that waits; one that does not calls [`send_kill`](Self::send_kill).
     pub(crate) fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         match &self.holder {
             Holder::None | Holder::Delegated => {
-                debug_assert!(!self.released, "a send on a released tree");
-                TreeKill::of(TreeKillOutcome::Ran(Ok(())))
+                debug_assert!(false, "Tree::kill on a tree that is not contained");
+                // Its wait names no member, so no kernel is read through this one.
+                TreeKill::of(TreeKillOutcome::Ran(Ok(())), &crate::identity::HostKernel)
             }
             Holder::Contained(mechanism) => {
                 debug_assert!(!self.released, "a send on a released tree");
