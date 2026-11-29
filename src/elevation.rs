@@ -198,6 +198,41 @@ pub fn is_elevated() -> bool {
 /// | unexamined | absent | runs |
 /// | unexamined | found | `BackendUnavailable`, `source()`: the `sudo` lookup's error |
 /// | unexamined | unexamined | `BackendUnavailable`, `source()`: the `sudo` lookup's error |
+///
+/// # What the policy must allow for the elevation shim
+///
+/// No elevated launch of cosca starts the shim yet; what follows is what one will need.
+///
+/// `sudo`, `doas` and `pkexec` reset the environment, so a program they start learns that it is cosca's
+/// elevation shim only from a variable they are told to set: `__COSCA_HELPER=elevation-shim`. Cosca gives
+/// each tool the one form that either delivers the variable or is refused by the tool, never one the tool
+/// can drop silently (measured on sudo 1.9.13p3, sudo 1.9.17p2, sudo-rs 0.2.8, opendoas 6.8.2 and polkit
+/// 122), and tries no other way.
+/// Where the policy does not allow the form, the elevation fails with the tool's own refusal. The policy
+/// must allow:
+///
+/// - `sudo`: the variable is an assignment on `sudo`'s command line, so a rule that names the shim alone
+///   refuses it ("not allowed to set the following environment variables"). Any of these lets it through:
+///   - `Defaults env_keep += "__COSCA_HELPER"` (or `Defaults:<user> env_keep += "__COSCA_HELPER"`) beside a
+///     rule that names only the shim executable. It keeps that one variable for every command the policy
+///     allows, and still refuses other assignments such as `LD_PRELOAD`.
+///   - `SETENV:` on the rule. It lets the user set any variable for that command, `LD_PRELOAD` included.
+///   - A rule that allows every command.
+/// - `doas`: a rule that allows `/usr/bin/env`, which sets the variable. A rule that names only the shim
+///   cannot work ("Operation not permitted").
+/// - `pkexec`: the generic action `org.freedesktop.policykit.exec`, for the program `/usr/bin/env`. polkit
+///   checks the action, and the `program` detail a rule reads, against the resolved path of `/usr/bin/env`
+///   (`realpath`); only the dialog shows `/usr/bin/env`. Where that is a symlink, a rule must match the
+///   resolved path: a NixOS store path, which changes with the package; busybox's `/bin/busybox`, where
+///   authorizing the resolved program covers every applet. A per-program action cannot deliver the
+///   variable. This is from polkit's source (`pkexec.c`), not measured.
+///
+/// A `doas` rule or polkit authorization for `/usr/bin/env` lets that user run every command as root,
+/// since `env` runs any program. A policy that must not grant that cannot carry the variable.
+///
+/// A shim executable whose path holds a `=` is refused under `doas`, `pkexec` and the macOS
+/// `do shell script` route, since `env` would take it for an assignment. An `env` entry named
+/// `__COSCA_HELPER` is refused under every tool: the name is reserved across a shim launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     #[default]
