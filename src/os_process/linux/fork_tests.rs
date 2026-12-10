@@ -1,6 +1,6 @@
 use std::os::fd::AsRawFd as _;
 
-use super::{fork_with_pidfd, CloneKind, Fork, NewChild};
+use super::{after_clone, fork_with_pidfd, CloneKind, Fork, NewChild};
 use crate::child::spawn::spawn_lock;
 
 /// Forks a child of `kind` that exits with `code` at once.
@@ -50,4 +50,15 @@ fn the_pidfd_names_the_child_that_ran() {
         );
         assert_eq!(reaped_through_pidfd(&child), (child.pid, 7), "{kind:?}");
     }
+}
+
+/// A kernel before 5.2 ignores `CLONE_PIDFD`: the clone returns the child's pid and stores no
+/// descriptor. That is `ENOSYS`, not a panic, and nothing is closed.
+///
+/// Mutant: the missing descriptor is wrapped as an `OwnedFd` (std's `from_raw_fd` panics on `-1`).
+#[skuld::test]
+fn a_clone_that_stored_no_pidfd_is_a_refusal() {
+    // SAFETY: no descriptor is passed.
+    let answer = unsafe { after_clone(4_000_000, -1) };
+    assert_eq!(answer.err(), Some(libc::ENOSYS));
 }

@@ -295,7 +295,8 @@ pub enum Error {
     /// `clone(CLONE_PIDFD)` that makes the child, so it calls no `pidfd_open`. When that clone is
     /// refused with `ENOSYS` or `EPERM` (a seccomp filter that blocks it), the spawn is this variant
     /// with `op` `spawn`, the refusing errno as its `source`, and no child was made: the program did
-    /// not run. A kernel before 5.2 ignores `CLONE_PIDFD`, so its `clone` makes a child with no pidfd:
+    /// not run. A kernel before 5.2 (below the 5.6 floor) ignores `CLONE_PIDFD`, so its `clone` makes a
+    /// child with no pidfd:
     /// the spawn is the same variant (`ENOSYS`), but that child runs the program, unsupervised and
     /// never reaped (cosca never reaps by pid).
     ///

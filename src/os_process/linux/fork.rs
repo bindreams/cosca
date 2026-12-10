@@ -70,8 +70,9 @@ const CLONE_VFORK: u64 = 0x4000;
 
 /// Forks this process, as `fork` does, by `clone(CLONE_PIDFD)`, and hands the parent a pidfd for the
 /// child. `kind` says whether the parent is suspended until the child's `execve` or exit. `Err` is the
-/// errno, and no child was made, except on a kernel before 5.2: there the child is made, `Err` is
-/// `ENOSYS`, and the child runs the program unsupervised. Allocates and logs nothing, in either process.
+/// errno, and no child was made, except on a kernel before 5.2: there the child is made and goes on into
+/// the caller's child body, while the parent gets `ENOSYS` and has no handle on it. cosca never reaps it,
+/// so it becomes an unreaped zombie when it ends. Allocates and logs nothing, in either process.
 ///
 /// # Safety
 ///
@@ -102,19 +103,28 @@ pub(crate) unsafe fn fork_with_pidfd(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the legacy `clone` with no stack, as `fork`; the pidfd is stored through the
     // `parent_tid` argument. The argument order is the architecture's.
     let pid = unsafe { raw_clone(flags, &mut pidfd) };
+    // SAFETY: `pidfd` is what this clone stored, if anything.
+    unsafe { after_clone(pid, pidfd) }
+}
+
+/// The fork's result from a clone that returned `pid` and stored `pidfd`, which the caller set to `-1`
+/// before the clone. Called right after the clone: a negative `pid` reads `errno` as the clone's.
+///
+/// # Safety
+///
+/// A non-negative `pidfd` with a positive `pid` is a descriptor the clone made, which nothing else owns.
+unsafe fn after_clone(pid: libc::c_long, pidfd: libc::c_int) -> Result<Fork, i32> {
     if pid == 0 {
         return Ok(Fork::Child);
     }
     if pid < 0 {
-        // Read right after the call, so that `errno` is the clone's.
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
     }
     if pidfd < 0 {
-        // A kernel before 5.2 ignores `CLONE_PIDFD`: the child is made and no pidfd stored. Nothing names
-        // the child and cosca never reaps by pid: it runs the program unsupervised.
+        // A kernel before 5.2 ignores `CLONE_PIDFD`.
         return Err(libc::ENOSYS);
     }
-    // SAFETY: the kernel made `pidfd` for this call and nothing else owns it.
+    // SAFETY: the caller's contract.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     Ok(Fork::Parent(NewChild {
         pid: pid as libc::pid_t,
