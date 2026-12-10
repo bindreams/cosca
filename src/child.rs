@@ -414,11 +414,9 @@ impl Child {
     /// truthful.
     ///
     /// **macOS, a root launchd holds.** If a tracer reparented the root and died, launchd holds its
-    /// zombie and reaps it on its own schedule, so this process no longer pins its pid. Nothing is sent
-    /// to it, by pid or to its group, and nothing is waited on: the call returns
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) naming launchd, and the root is left
-    /// as it was. The state is read before anything is sent, so a tracer that dies after the read
-    /// passes still leaves a window in which the signal lands on a pid launchd has since reused.
+    /// zombie and reaps it on its own schedule. The kill goes through the root's audit token, as for
+    /// any other root, so it reaches the root or nothing: the zombie has nothing to kill, and this
+    /// returns `Ok`.
     ///
     /// A root the handle cannot vouch for (`Unknown`: a failed peek or an unreadable unique id) is
     /// still killed through the handle on Linux: its pidfd names it whoever reaped it. On macOS
@@ -426,66 +424,44 @@ impl Child {
     /// send if the pid now names another process. If the unique id read at spawn cannot be read
     /// again, nothing is sent and `kill` returns the error.
     pub fn kill(&self) -> Result<(), Error> {
-        self.kill_after(None)
-    }
-
-    /// [`kill`](Child::kill) as a step of an operation that already sent `earlier`, so an error never
-    /// claims the whole operation sent nothing: the escalation of a graceful shutdown.
-    pub(crate) fn kill_after(&self, earlier: Option<&str>) -> Result<(), Error> {
         #[cfg(unix)]
         {
-            self.kill_sent(earlier).map(drop)
+            self.kill_sent().map(drop)
         }
         // Returns Ok(()) for an already-exited child (std delegates to std::process::Child::kill;
         // the raw path maps an already-dead TerminateProcess to Ok). ACCESS_DENIED on a UAC child
         // becomes the typed `Unkillable`.
         #[cfg(not(unix))]
         {
-            let _ = earlier;
             self.proc.kill_root_only(None).map(drop)
         }
     }
 
-    /// [`kill_after`](Child::kill_after), reporting whether a signal was sent (see [`Sent`](crate::signal::Sent)).
+    /// [`kill`](Child::kill), reporting whether a signal was sent (see [`Sent`](crate::signal::Sent)).
     #[cfg(unix)]
-    pub(crate) fn kill_sent(&self, earlier: Option<&str>) -> Result<crate::signal::Sent, Error> {
-        // A front's refusal is permanent and says nothing of the pid, so it outranks a root launchd
-        // holds, which the caller can do nothing about either way: the rule asks the step only
-        // after it refused.
+    pub(crate) fn kill_sent(&self) -> Result<crate::signal::Sent, Error> {
         let killed = self.proc.kill_root(
             Some(&self.tree),
-            |_| match self.refuse_unpinned("kill", earlier) {
-                Err(refused) => AloneStep::Answered(refused),
-                Ok(()) => {
-                    debug_assert_eq!(
-                        self.containment(),
-                        Containment::CgroupV2,
-                        "a front the rule leaves to its containment is in a cgroup"
-                    );
-                    // A cgroup kill names no group by the root's pid, so no root is given.
-                    AloneStep::Killed {
-                        result: self.tree.kill_settled(None),
-                        carry: (),
-                    }
+            |_| {
+                debug_assert_eq!(
+                    self.containment(),
+                    Containment::CgroupV2,
+                    "a front the rule leaves to its containment is in a cgroup"
+                );
+                // A cgroup kill names no group by the root's pid, so no root is given.
+                AloneStep::<(), std::convert::Infallible>::Killed {
+                    result: self.tree.kill_settled(None),
+                    carry: (),
                 }
             },
-            |_| match self.refuse_unpinned("kill", earlier) {
-                Err(refused) => RootStep::Answered(refused),
-                Ok(()) => RootStep::ThenRoot(()),
-            },
+            |_| RootStep::ThenRoot(()),
         );
         match killed {
-            KillRootOutcome::Refused(refused) | KillRootOutcome::Answered(refused) => Err(refused),
+            KillRootOutcome::Refused(refused) => Err(refused),
+            KillRootOutcome::Answered(never) => match never {},
             KillRootOutcome::Contained { reached, .. } => reached.map(|()| crate::signal::Sent::Delivered),
             KillRootOutcome::Root { sent, .. } => sent,
         }
-    }
-
-    /// Refuse `op` while the root is not pinned by this process (macOS: launchd holds its zombie).
-    /// `earlier` names what the same operation sent before. See [`crate::signal::refuse_unpinned`].
-    #[cfg(unix)]
-    pub(crate) fn refuse_unpinned(&self, op: &str, earlier: Option<&str>) -> Result<(), Error> {
-        crate::signal::refuse_unpinned(self.pid(), op, earlier, || self.proc.state())
     }
 
     /// Whether launchd holds the root's zombie now (macOS; `false` elsewhere, where the state is

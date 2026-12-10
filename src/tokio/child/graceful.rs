@@ -61,8 +61,8 @@ impl Child {
     /// **A macOS graphically-elevated child** is refused, as for the sync
     /// [`Child::terminate`](crate::Child::terminate).
     ///
-    /// **macOS, a root launchd holds** is refused with nothing sent, and an `Unknown` root is signalled
-    /// through the handle, as for the sync [`Child::kill`](crate::Child::kill).
+    /// **macOS, a root launchd holds** and an `Unknown` root are signalled through the audit token, as
+    /// for the sync [`Child::kill`](crate::Child::kill).
     ///
     /// See [`terminate_timeout`](Child::terminate_timeout) to bound the waits.
     ///
@@ -115,9 +115,7 @@ impl Child {
     /// ([`Command::graceful_stop`](crate::tokio::Command::graceful_stop), else
     /// [`stop::default`](crate::tokio::stop::default)) awaited on a root target, and every caveat on it applies. An
     /// error of the action propagates immediately: no grace is waited, nothing is killed, and the child
-    /// is left running for the caller to `kill`. The escalation after the grace names what was sent
-    /// before it as what the action's last prepared send sent, or "the stop action" when it made none, and
-    /// as nothing when the last send was not sent.
+    /// is left running for the caller to `kill`.
     ///
     /// The grace starts when the stop action returns: an action that does not return holds the call.
     ///

@@ -38,11 +38,8 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
     let child = child_over(&FakeProcess::new([]));
 
     let root = StopTarget::from(&child);
-    root.note_root_sent("SIGTEST");
-    assert!(matches!(
-        &*root.root_record.lock().unwrap(),
-        Some(RootRecord::Sent("SIGTEST"))
-    ));
+    root.note_root_sent();
+    assert!(matches!(&*root.root_record.lock().unwrap(), Some(RootRecord::Sent)));
     root.note_not_sent(&refusal(), UnsentKind::NotSent);
     assert!(
         matches!(root.into_root_record(), Some(RootRecord::NotSent(Some(report), _)) if report.contains("refused by the test"))
@@ -68,15 +65,14 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
     );
 }
 
-/// A root record names a stop only for a send that may have gone out: `Sent` and `Unknown` name it; a send
-/// that found the root gone, one that was refused and one that found the child not yet started name none,
-/// and no record says "sent" for a send that went out to nobody.
+/// A root record reads back how its send went: `Sent` and `Unknown` for a send that may have gone out; a
+/// send that found the root gone or was refused is `NotSent`, and one that found the child not yet started
+/// `NotYet`.
 ///
-/// Mutants: a root that was gone is recorded as a send of the stop; an unknown send reads as `Sent`; a send
-/// that found the child not yet started reads as `NotSent`.
+/// Mutants: a root that was gone is recorded as a send; an unknown send reads as `Sent`; a send that found
+/// the child not yet started reads as `NotSent`.
 #[skuld::test]
-fn a_root_record_names_a_stop_only_for_a_send_that_may_have_gone_out() {
-    use super::RootRecord;
+fn a_root_record_reads_back_how_its_send_went() {
     use crate::stop::SendOutcome::{NotSent, NotYet, Sent, Unknown};
 
     let child = child_over(&FakeProcess::new([]));
@@ -87,28 +83,18 @@ fn a_root_record_names_a_stop_only_for_a_send_that_may_have_gone_out() {
         source: None,
     };
     type Note = fn(&StopTarget<'_>, &crate::error::Error);
-    let rows: [(&str, Note, crate::stop::SendOutcome, Option<&str>); 5] = [
-        ("sent", |t, _| t.note_root_sent("SIGTEST"), Sent, Some("SIGTEST")),
-        (
-            "unknown",
-            |t, _| t.note_root_unknown("SIGTEST"),
-            Unknown,
-            Some("SIGTEST"),
-        ),
-        ("refused", |t, e| t.note_not_sent(e, UnsentKind::NotSent), NotSent, None),
-        ("not yet", |t, e| t.note_not_sent(e, UnsentKind::NotYet), NotYet, None),
-        ("gone", |t, _| t.note_root_gone(), NotSent, None),
+    let rows: [(&str, Note, crate::stop::SendOutcome); 5] = [
+        ("sent", |t, _| t.note_root_sent(), Sent),
+        ("unknown", |t, _| t.note_root_unknown(), Unknown),
+        ("refused", |t, e| t.note_not_sent(e, UnsentKind::NotSent), NotSent),
+        ("not yet", |t, e| t.note_not_sent(e, UnsentKind::NotYet), NotYet),
+        ("gone", |t, _| t.note_root_gone(), NotSent),
     ];
-    for (what, note, outcome, names) in rows {
+    for (what, note, outcome) in rows {
         let target = StopTarget::from(&child);
         note(&target, &refusal);
         let record = target.into_root_record().expect("the send left a record");
         assert_eq!(record.outcome(), outcome, "{what}");
-        let named = match &record {
-            RootRecord::Sent(name) | RootRecord::Unknown(name) => Some(*name),
-            RootRecord::NotSent(..) => None,
-        };
-        assert_eq!(named, names, "{what}");
     }
 }
 
@@ -289,15 +275,14 @@ fn a_signal_through_a_handle_is_sent_only_when_delivered() {
     );
 }
 
-/// A signal the handle answers `Gone` or `Exited` to is not sent: `terminate` reports `NotSent` and the kill
-/// after the grace names no earlier send. A delivered signal names the stop.
+/// A signal the handle answers `Gone` or `Exited` to is not sent: `terminate` reports `NotSent`. A
+/// delivered signal is `Sent`.
 ///
-/// Mutants: a signal that was not delivered is recorded as a send of the `SIGTERM` (the kill's words name
-/// it), an `Exited` one above all; a delivered one names none.
+/// Mutants: a signal that was not delivered is recorded as a send, an `Exited` one above all; a delivered
+/// one as not sent.
 #[cfg(unix)]
 #[skuld::test]
-fn a_signal_the_root_was_gone_for_is_recorded_as_not_sent_and_names_no_stop() {
-    use crate::child::graceful::shutdown::{run_ready, stop_root, BlockingDriver};
+fn a_signal_the_root_was_gone_for_is_recorded_as_not_sent() {
     use crate::signal::Sent;
     use crate::stop::SendOutcome;
 
@@ -308,11 +293,11 @@ fn a_signal_the_root_was_gone_for_is_recorded_as_not_sent_and_names_no_stop() {
         child_over(&fake)
     };
     let rows = [
-        (Sent::Delivered, SendOutcome::Sent, Some("the SIGTERM")),
-        (Sent::Gone, SendOutcome::NotSent, None),
-        (Sent::Exited, SendOutcome::NotSent, None),
+        (Sent::Delivered, SendOutcome::Sent),
+        (Sent::Gone, SendOutcome::NotSent),
+        (Sent::Exited, SendOutcome::NotSent),
     ];
-    for (answer, outcome, said) in rows {
+    for (answer, outcome) in rows {
         let child = child_answering(answer);
         let target = StopTarget::from(&child);
         crate::stop::send_signal(&target, crate::Signal::Term).expect("the handle answered");
@@ -321,10 +306,6 @@ fn a_signal_the_root_was_gone_for_is_recorded_as_not_sent_and_names_no_stop() {
             Some(outcome),
             "{answer:?}"
         );
-
-        let child = child_answering(answer);
-        let (_, earlier) = run_ready(stop_root(&BlockingDriver(&child), None)).expect("the handle answered");
-        assert_eq!(earlier.as_deref(), said, "{answer:?}");
     }
 }
 

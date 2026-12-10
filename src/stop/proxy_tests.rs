@@ -391,16 +391,14 @@ fn a_child_that_has_exited_is_answered_before_the_proxy_is_started() {
     }
 }
 
-/// A root target whose child had exited records that nothing was sent, with no stop named and no refusal
-/// reported: an action that goes on after the send, and the lone shutdown's kill after it, name no earlier
-/// send (not the `CTRL_C` that never went out, and not "the stop action"), and the call logs no refused send,
-/// for a root that had simply exited refused nothing; and an action that fails after the send is `NotSent`.
+/// A root target whose child had exited records that nothing was sent, with no refusal reported: the lone
+/// shutdown's call that goes on after the send logs no refused send, for a root that had simply exited
+/// refused nothing; and an action that fails after the send is `NotSent`.
 ///
-/// Mutants: the exited root is recorded as a send of the event (the kill's words name the `CTRL_C`, and the
-/// failed action reads as `Sent`); it is recorded as a refusal (the kill's words name "the stop action", and
-/// a refused send is logged).
+/// Mutants: the exited root is recorded as a send of the event (the failed action reads as `Sent`); it is
+/// recorded as a refusal (a refused send is logged).
 #[skuld::test]
-fn an_exited_root_records_no_send_and_names_no_stop() {
+fn an_exited_root_records_no_send() {
     use crate::stop::SendOutcome;
 
     crate::log_capture::install();
@@ -427,12 +425,11 @@ fn an_exited_root_records_no_send_and_names_no_stop() {
             let err = child.terminate().expect_err("the action failed");
             assert_eq!(err.outcome(), SendOutcome::NotSent);
         } else {
-            let (_, said) = crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::stop_root(
+            crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::stop_root(
                 &crate::child::graceful::shutdown::BlockingDriver(&child),
                 None,
             ))
             .expect("an exited child is Ok");
-            assert_eq!(said, None);
             assert!(
                 crate::log_capture::records_since_on_current_thread(mark, "the action went on after a refused send")
                     .is_empty(),
@@ -1316,33 +1313,30 @@ fn a_tree_call_goes_on_after_a_send_that_may_have_gone_out_and_ends_after_one_th
     }
 }
 
-/// On a root target, an answer that may have sent the event is recorded as a send that was made: a
-/// shutdown that goes on after an action that ignored the call's error words its kill's `earlier` as the
-/// event; a refused send leaves no earlier send to name. Mutants: either answer is recorded as the other; a
-/// refused send names "the stop action".
+/// On a root target, an answer that may have sent the event is recorded as a send that may have gone out
+/// (`Unknown`); a refused send as `NotSent`. Mutants: either answer is recorded as the other.
 #[skuld::test]
 fn a_root_records_a_send_that_may_have_gone_out_as_made() {
-    for (answer, earlier) in [
-        (ProxyExit::from(ProxyAnswer::Unconfirmed), Some("the CTRL_C")),
-        (wait_failed_after_generate(), Some("the CTRL_C")),
-        (nothing_sent(), None),
+    use crate::stop::SendOutcome;
+
+    for (answer, recorded) in [
+        (ProxyExit::from(ProxyAnswer::Unconfirmed), SendOutcome::Unknown),
+        (wait_failed_after_generate(), SendOutcome::Unknown),
+        (nothing_sent(), SendOutcome::NotSent),
     ] {
         let fixture = Fixture::answering(answer.code());
         let (child, sock, _) = spawn_member(Handler::Ignore, None, ContainMode::Strongest, |cmd| {
             cmd.no_window();
             cmd.ctrl_proxy(fixture.setting());
-            cmd.graceful_stop(|target| {
-                // An action that goes on whatever the send answered.
-                _ = stop::send_console_event_via_proxy(target, CtrlEvent::CtrlC);
-                Ok(())
-            });
         });
-        let (_, said) = crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::stop_root(
-            &crate::child::graceful::shutdown::BlockingDriver(&child),
-            None,
-        ))
-        .expect("the action ignored the send's answer");
-        assert_eq!(said.as_deref(), earlier, "{answer:?}");
+        let target = StopTarget::from(&child);
+        // The send's own answer is not under test: only what it left as the last send.
+        _ = stop::send_console_event_via_proxy(&target, CtrlEvent::CtrlC);
+        assert_eq!(
+            target.into_root_record().map(|record| record.outcome()),
+            Some(recorded),
+            "{answer:?}"
+        );
         assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, answer);
         kill_release_reap(&child, sock, false);
     }

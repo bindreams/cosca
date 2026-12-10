@@ -410,7 +410,9 @@ pub(crate) use root::Root;
 pub(crate) use root::Seen;
 #[cfg(unix)]
 pub(crate) use root::{check_number, NotItsGroup};
-pub(crate) use skip::{earlier_of, SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
+#[cfg(windows)]
+pub(crate) use skip::earlier_of;
+pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
 #[cfg(unix)]
 pub(crate) use skip::{SkipCall, Why};
 pub(crate) use tree::Tree;
