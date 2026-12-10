@@ -2,7 +2,7 @@
 
 use super::{Child, SuspendedChild};
 use crate::child::spawn::spawn_uncommitted;
-use crate::child::suspended::platform::{refusal, SUSPENSION};
+use crate::child::suspended::platform::resolve;
 use crate::child::suspended::spawn_frozen;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
 use crate::error::Error;
@@ -29,15 +29,13 @@ impl SuspendedChild {
 
 pub(super) async fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<SuspendedChild, Error> {
     // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
-    if let Some(refusal) = refusal(cmd.as_sync_mut(), mode) {
-        return Err(refusal);
-    }
+    let suspension = resolve(cmd.as_sync_mut(), mode)?;
     let policy = async_policy();
     let (child, wanted_kill_on_drop) = on_pool(
         cmd.as_sync_mut(),
         "cosca::tokio::Command::spawn_suspended_with",
         move |cmd| {
-            spawn_frozen(cmd, SUSPENSION, |cmd| {
+            spawn_frozen(cmd, suspension, |cmd| {
                 spawn_uncommitted(cmd, policy, crate::identity::HostKernel)
             })
         },
@@ -47,7 +45,7 @@ pub(super) async fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<Suspen
     Ok(SuspendedChild {
         child: Child::from_sync(child),
         wanted_kill_on_drop,
-        suspension: SUSPENSION,
+        suspension,
     })
 }
 

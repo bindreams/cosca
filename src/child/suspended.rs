@@ -8,7 +8,7 @@ use crate::command::Command;
 use crate::error::Error;
 use crate::identity::ProcessId;
 
-// `spawn_frozen` and `platform::refusal` are also the async frozen spawn's core.
+// `platform::resolve` and `spawn_frozen` are also the async frozen spawn's core.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 pub(crate) mod platform;
@@ -22,13 +22,12 @@ pub(crate) mod platform;
 pub enum SuspendMode {
     /// Whatever this OS offers that keeps the promises every mode keeps: the child's identity and
     /// containment can be read before the program runs, and the program runs only after `resume`.
-    /// Windows: `StartSuspended`. Linux and macOS: `HoldBeforeExec` (from Phases B and C;
-    /// `Unsupported` until then).
+    /// Windows: `StartSuspended`. Other platforms: [`Error::Unsupported`].
     #[default]
     Portable,
-    /// The program is loaded and stopped before its first instruction. Windows, macOS.
+    /// The program is loaded and stopped before its first instruction. Windows.
     StartSuspended,
-    /// The child stops before `exec`, on a pipe only this process holds. Linux, macOS (Phases B, C).
+    /// The child stops before `exec`, on a pipe only this process holds. No platform offers it yet.
     HoldBeforeExec,
 }
 
@@ -40,17 +39,6 @@ pub enum Suspension {
     StartSuspended,
     /// The child waits before `exec` on a pipe only this process holds; `resume` lets it `exec`.
     HoldBeforeExec,
-}
-
-impl Suspension {
-    /// The mode that asks for this suspension by name.
-    #[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
-    fn mode(self) -> SuspendMode {
-        match self {
-            Suspension::StartSuspended => SuspendMode::StartSuspended,
-            Suspension::HoldBeforeExec => SuspendMode::HoldBeforeExec,
-        }
-    }
 }
 
 /// A child that exists but has not run: [`id`](Self::id) names it, and [`resume`](Self::resume)
@@ -111,10 +99,6 @@ impl Command {
     ///
     /// After `resume`, the child is the one an ordinary [`spawn`](Self::spawn) makes: the same jobs
     /// and the same `CREATE_BREAKAWAY_FROM_JOB` verdict.
-    ///
-    /// # Other platforms
-    ///
-    /// [`Error::Unsupported`] for every mode, before the command is touched.
     ///
     /// # Errors
     ///
@@ -227,7 +211,7 @@ impl Drop for Borrowed<'_> {
     }
 }
 
-/// Spawn `cmd`, which [`platform::refusal`] passed, held as `suspension`, through `spawn`: the
+/// Spawn `cmd` held as `suspension`, which [`platform::resolve`] gave for it, through `spawn`: the
 /// uncommitted spawn with the policy and kernel its caller chose. Returns what it made and the
 /// command's own `kill_on_drop`, which the caller applies on resume: the child itself is made with
 /// `true`.
@@ -237,10 +221,6 @@ pub(crate) fn spawn_frozen<T>(
     suspension: Suspension,
     spawn: impl FnOnce(&mut Command) -> Result<T, SpawnFailure>,
 ) -> Result<(T, bool), SpawnFailure> {
-    debug_assert!(
-        platform::refusal(cmd, suspension.mode()).is_none(),
-        "a refused command is not spawned frozen"
-    );
     let wanted_kill_on_drop = cmd.kill_on_drop_flag();
     let borrowed = Borrowed::new(cmd, suspension);
     let spawned = spawn(&mut *borrowed.cmd);

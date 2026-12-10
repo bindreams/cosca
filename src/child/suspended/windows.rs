@@ -24,16 +24,13 @@ impl SuspendedChild {
     }
 }
 
-/// How Windows holds every child it spawns frozen: `CREATE_SUSPENDED`.
-pub(crate) const SUSPENSION: Suspension = Suspension::StartSuspended;
-
-/// Why `cmd` cannot be spawned frozen as `mode` asks, before anything of it is touched or any
-/// runtime is asked for: both frozen spawns answer with it first.
-pub(crate) fn refusal(cmd: &Command, mode: SuspendMode) -> Option<Error> {
-    match mode {
-        SuspendMode::Portable | SuspendMode::StartSuspended => {}
+/// How `cmd` is held when spawned frozen as `mode` asks, or why it cannot be, decided before
+/// anything of it is touched or any runtime is asked for: both frozen spawns ask this first.
+pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Error> {
+    let suspension = match mode {
+        SuspendMode::Portable | SuspendMode::StartSuspended => Suspension::StartSuspended,
         SuspendMode::HoldBeforeExec => {
-            return Some(Error::Unsupported {
+            return Err(Error::Unsupported {
                 op: format!("spawn_suspended_with(SuspendMode::{mode:?})"),
                 platform: "windows",
                 detail: "a Windows process cannot be held before exec: CreateProcessW creates it with \
@@ -43,37 +40,37 @@ pub(crate) fn refusal(cmd: &Command, mode: SuspendMode) -> Option<Error> {
                 source: None,
             });
         }
+    };
+    if cmd.elevation_request().enabled {
+        return Err(Error::Unsupported {
+            op: format!("spawn_suspended_with(SuspendMode::{mode:?}) with elevate()"),
+            platform: "windows",
+            detail: "an elevated spawn goes through ShellExecuteEx, which cannot create a process \
+                     suspended; drop one of the two"
+                .into(),
+            source: None,
+        });
     }
-    cmd.elevation_request().enabled.then(|| Error::Unsupported {
-        op: "spawn_suspended() with elevate()".into(),
-        platform: "windows",
-        detail: "an elevated spawn goes through ShellExecuteEx, which cannot create a process \
-                 suspended; drop one of the two"
-            .into(),
-        source: None,
-    })
+    Ok(suspension)
 }
 
 pub(super) fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<SuspendedChild, Error> {
     spawn_suspended_with_kernel(cmd, mode, crate::identity::HostKernel)
 }
 
-/// [`spawn`] asking `kernel`, as [`spawn_with`](crate::child::spawn::spawn_with) is for the
-/// ordinary spawn.
+/// [`spawn`], asking `kernel`.
 pub(crate) fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     mode: SuspendMode,
     kernel: K,
 ) -> Result<SuspendedChild, Error> {
-    if let Some(refusal) = refusal(cmd, mode) {
-        return Err(refusal);
-    }
+    let suspension = resolve(cmd, mode)?;
     let (child, wanted_kill_on_drop) =
-        spawn_frozen(cmd, SUSPENSION, |cmd| spawn_uncommitted(cmd, SpawnPolicy::SYNC, kernel))?;
+        spawn_frozen(cmd, suspension, |cmd| spawn_uncommitted(cmd, SpawnPolicy::SYNC, kernel))?;
     Ok(SuspendedChild {
         child,
         wanted_kill_on_drop,
-        suspension: SUSPENSION,
+        suspension,
     })
 }
 

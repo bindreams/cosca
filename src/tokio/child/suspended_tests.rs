@@ -29,25 +29,32 @@ fn answered_at_once<F: std::future::Future>(future: F) -> F::Output {
 }
 
 /// What `spawn_suspended_with` is refused with off Windows, for every mode, before the runtime
-/// check: the same verdict inside and outside a runtime, naming the mode.
+/// check: the same verdict inside and outside a runtime, naming the mode. `spawn_suspended()` is
+/// refused as `Portable`.
 #[cfg(not(windows))]
 fn assert_spawn_suspended_is_refused() {
     use crate::SuspendMode;
     for mode in [
-        SuspendMode::Portable,
-        SuspendMode::StartSuspended,
-        SuspendMode::HoldBeforeExec,
+        None,
+        Some(SuspendMode::Portable),
+        Some(SuspendMode::StartSuspended),
+        Some(SuspendMode::HoldBeforeExec),
     ] {
         let mut cmd = crate::test_child::tokio_command(Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
         cmd.kill_on_drop(false);
 
-        let err = answered_at_once(cmd.spawn_suspended_with(mode)).expect_err("there is no frozen spawn here");
+        let err = match mode {
+            None => answered_at_once(cmd.spawn_suspended()),
+            Some(mode) => answered_at_once(cmd.spawn_suspended_with(mode)),
+        }
+        .expect_err("there is no frozen spawn here");
 
         let Error::Unsupported { op, .. } = &err else {
             panic!("{mode:?}: expected Unsupported, got {err:?}");
         };
-        assert!(op.contains(&format!("{mode:?}")), "{mode:?}: {op}");
+        let named = mode.unwrap_or(SuspendMode::Portable);
+        assert!(op.contains(&format!("{named:?}")), "{mode:?}: {op}");
         assert!(
             !cmd.sync().kill_on_drop_flag(),
             "{mode:?}: the refusal must leave the command as it was"
@@ -245,6 +252,30 @@ mod on_windows {
         let err = cmd
             .spawn_suspended_with(crate::SuspendMode::HoldBeforeExec)
             .await
+            .expect_err("Windows cannot hold a child before exec");
+
+        let Error::Unsupported { op, .. } = &err else {
+            panic!("expected Unsupported, got {err:?}");
+        };
+        assert!(op.contains("HoldBeforeExec"), "{op}");
+        assert!(
+            !cmd.sync().kill_on_drop_flag(),
+            "the refusal must leave kill_on_drop as it was"
+        );
+        assert!(
+            cmd.sync().fds().contains_key(&crate::Fd::STDIN),
+            "a refusal before anything is taken must leave the stdio configuration in place"
+        );
+    }
+
+    /// The refusal comes before the runtime is asked for: outside one it is still `Unsupported`, not
+    /// the missing runtime's error.
+    #[skuld::test]
+    fn windows_hold_before_exec_is_unsupported_outside_a_runtime() {
+        let mut cmd = blocker(false);
+        cmd.kill_on_drop(false);
+
+        let err = super::answered_at_once(cmd.spawn_suspended_with(crate::SuspendMode::HoldBeforeExec))
             .expect_err("Windows cannot hold a child before exec");
 
         let Error::Unsupported { op, .. } = &err else {

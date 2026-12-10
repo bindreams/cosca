@@ -7,33 +7,38 @@
 use static_assertions::assert_impl_all;
 
 use crate::child::SuspendedChild;
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 use crate::error::Error;
 
 assert_impl_all!(SuspendedChild: Send);
 
-/// Linux holds no child yet: every mode is refused, naming the mode, before the command is touched.
-#[cfg(target_os = "linux")]
+/// Off Windows no child is held yet: every mode is refused, naming the mode, before the command is
+/// touched. `spawn_suspended()` is refused as `Portable`.
+#[cfg(not(windows))]
 #[skuld::test]
-fn every_mode_is_unsupported_on_linux() {
+fn every_mode_is_unsupported_off_windows() {
     use crate::SuspendMode;
     for mode in [
-        SuspendMode::Portable,
-        SuspendMode::StartSuspended,
-        SuspendMode::HoldBeforeExec,
+        None,
+        Some(SuspendMode::Portable),
+        Some(SuspendMode::StartSuspended),
+        Some(SuspendMode::HoldBeforeExec),
     ] {
         let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
         cmd.kill_on_drop(false);
 
-        let err = cmd
-            .spawn_suspended_with(mode)
-            .expect_err("there is no frozen spawn here");
+        let err = match mode {
+            None => cmd.spawn_suspended(),
+            Some(mode) => cmd.spawn_suspended_with(mode),
+        }
+        .expect_err("there is no frozen spawn here");
 
         let Error::Unsupported { op, .. } = &err else {
             panic!("{mode:?}: expected Unsupported, got {err:?}");
         };
-        assert!(op.contains(&format!("{mode:?}")), "{mode:?}: {op}");
+        let named = mode.unwrap_or(SuspendMode::Portable);
+        assert!(op.contains(&format!("{named:?}")), "{mode:?}: {op}");
         assert!(
             !cmd.kill_on_drop_flag(),
             "{mode:?}: the refusal must leave the command as it was"
