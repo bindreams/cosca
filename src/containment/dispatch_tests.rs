@@ -1,7 +1,6 @@
 // Unit tests for dispatch root-detection and mechanism-selection logic.
 // These test pure functions directly — no process-env mutation required.
 
-use super::is_nested;
 use crate::test_child::Console;
 #[cfg(unix)]
 use crate::test_groups::setuid;
@@ -229,18 +228,6 @@ fn a_kill_that_left_several_members_warns_of_none_of_them_by_itself() {
     );
 }
 
-/// Without the marker the process is the root (not nested).
-#[skuld::test]
-fn is_nested_without_marker_is_false() {
-    assert!(!is_nested(false));
-}
-
-/// With the marker the process is already inside a contained tree (nested).
-#[skuld::test]
-fn is_nested_with_marker_is_true() {
-    assert!(is_nested(true));
-}
-
 /// Every mode a spawn can request, `None` for an uncontained one.
 const REQUESTS: [Option<crate::containment::ContainMode>; 5] = {
     use crate::containment::ContainMode;
@@ -290,13 +277,12 @@ fn a_nested_windows_spawn_is_never_a_root() {
     }
 }
 
-/// A unix child's environment has the nesting marker exactly when the spawn is contained, a root (the
-/// inherited environment has no marker, or the spawn is a `Session`) and marks. An opaque root takes an
-/// inherited marker out; a nested spawn keeps it.
+/// A unix spawn sets the nesting marker exactly when it is contained, a root and marks. An opaque root
+/// removes an inherited one; every other spawn leaves it alone.
 ///
 /// Mutants: an uncontained spawn marks; a nested non-`Session` spawn marks; a nested `Session` spawn
 /// does not; an opaque request marks; an opaque nested `Session` keeps the inherited marker; a nested
-/// spawn removes it.
+/// spawn removes it; the marking or removing depends on `Session` for a root that inherited no marker.
 #[cfg(unix)]
 #[skuld::test]
 fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
@@ -310,9 +296,11 @@ fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
         (None, Nesting::Mark, false, MarkerOp::Keep),
         (None, Nesting::Mark, true, MarkerOp::Keep),
         (strongest, Nesting::Mark, true, MarkerOp::Keep),
+        (session, Nesting::Mark, false, MarkerOp::Set),
         (session, Nesting::Mark, true, MarkerOp::Set),
         (strongest, Nesting::Opaque, false, MarkerOp::Keep),
         (strongest, Nesting::Opaque, true, MarkerOp::Keep),
+        (session, Nesting::Opaque, false, MarkerOp::Keep),
         (session, Nesting::Opaque, true, MarkerOp::Remove),
     ];
     for (mode, nesting, marker_present, expected) in rows {
@@ -673,6 +661,77 @@ fn fixture_nested_strongest_spawn_stays_in_the_callers_session() {
         session_of(0),
         "the nested Strongest child is in the caller's session"
     );
+}
+
+/// Whether the child of a `Session` spawn with `nesting`, made from a process whose environment carries
+/// the nesting marker, has the marker in its environment. The child reports it and exits. Run only in a
+/// fixture re-exec, as [`nested_blocker_session`] is.
+#[cfg(unix)]
+fn nested_session_child_has_the_marker(nesting: crate::containment::Nesting) -> bool {
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    let script = format!("printf %s \"${{{}+present}}\"", crate::containment::NESTED_ENV);
+    cmd.args(["/bin/sh", "-c", &script])
+        .contain_with(crate::containment::ContainMode::Session)
+        .nesting(nesting);
+    let output = cmd.output().expect("run the reporting child");
+    assert!(output.status.success(), "the reporting child: {output:?}");
+    match output.stdout.as_slice() {
+        b"present" => true,
+        b"" => false,
+        other => panic!("the reporting child printed {:?}", String::from_utf8_lossy(other)),
+    }
+}
+
+/// An opaque nested `Session` spawn's child has no nesting marker, so its own contained spawns are roots.
+///
+/// Mutants: the child's environment keeps the inherited marker on `Remove`; it is built as if no marker
+/// were inherited.
+#[cfg(unix)]
+#[skuld::test]
+fn an_opaque_nested_session_childs_environment_has_no_marker() {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    crate::test_child::run_fixture_with_cwd(
+        crate::test_child::fixture_path!(fixture_an_opaque_nested_session_childs_environment_has_no_marker),
+        cwd.path(),
+        crate::containment::NESTED_ENV,
+    );
+}
+
+/// The child half of [`an_opaque_nested_session_childs_environment_has_no_marker`].
+#[cfg(unix)]
+#[skuld::test]
+fn fixture_an_opaque_nested_session_childs_environment_has_no_marker() {
+    if crate::test_child::expected_cwd(crate::containment::NESTED_ENV).is_none() {
+        return; // picked up by an ordinary suite run: inert
+    }
+    assert!(!nested_session_child_has_the_marker(
+        crate::containment::Nesting::Opaque
+    ));
+}
+
+/// A marking nested `Session` spawn's child has the nesting marker, so its own contained spawns are
+/// `Delegated` under it.
+///
+/// Mutant: a nested `Session` spawn removes the inherited marker whatever its nesting.
+#[cfg(unix)]
+#[skuld::test]
+fn a_marking_nested_session_childs_environment_has_the_marker() {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    crate::test_child::run_fixture_with_cwd(
+        crate::test_child::fixture_path!(fixture_a_marking_nested_session_childs_environment_has_the_marker),
+        cwd.path(),
+        crate::containment::NESTED_ENV,
+    );
+}
+
+/// The child half of [`a_marking_nested_session_childs_environment_has_the_marker`].
+#[cfg(unix)]
+#[skuld::test]
+fn fixture_a_marking_nested_session_childs_environment_has_the_marker() {
+    if crate::test_child::expected_cwd(crate::containment::NESTED_ENV).is_none() {
+        return; // picked up by an ordinary suite run: inert
+    }
+    assert!(nested_session_child_has_the_marker(crate::containment::Nesting::Mark));
 }
 
 /// A root's tree holds the kernel its `Prepared` carries (the same `Arc`), on every platform: a tree walk
@@ -3149,7 +3208,7 @@ fn a_walk_that_left_members_stays_the_answer_when_the_backstop_killed_the_root()
 // fd marker install policy (macOS) =====
 
 /// The install policy, exhaustively: every mode installs a marker for a ROOT spawn, no
-/// nested spawn ever does (it inherits the root's), no uncontained spawn does, and an
+/// non-root spawn does (it inherits the root's), no uncontained spawn does, and an
 /// elevation-derived spawn does not (its `sudo` wrapper closes every descriptor >= 3).
 #[cfg(target_os = "macos")]
 #[skuld::test]

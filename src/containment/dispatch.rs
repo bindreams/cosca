@@ -1362,20 +1362,13 @@ pub(crate) struct TreeLeft {
     pub(crate) failure: Option<Error>,
 }
 
-/// Returns `true` when the current process is the outermost contained root
-/// (i.e. the env marker is absent). Pure function: takes the marker-presence
-/// flag so it can be unit-tested without touching the process environment.
-pub(crate) fn is_nested(marker_present: bool) -> bool {
-    marker_present
-}
-
 /// Whether a spawn of `mode` is the root of a tree of its own, for an environment that carries the
 /// nesting marker or not (`marker_present`). A spawn with no marker is a root. Below a root that marks
 /// its descendants, a `Session` spawn on Unix is a root too: it leads a session of its own, out of an
 /// enclosing process group's or session's reach, so `Delegated` would be false. On Windows every nested
 /// spawn stays in the enclosing job.
 pub(crate) fn is_root_spawn(marker_present: bool, mode: Option<ContainMode>) -> bool {
-    !is_nested(marker_present) || (cfg!(unix) && mode == Some(ContainMode::Session))
+    !marker_present || (cfg!(unix) && mode == Some(ContainMode::Session))
 }
 
 /// Which Unix setup action to apply to a root `Command` for a given mode.
@@ -1452,7 +1445,7 @@ fn marks_environment(req: &ContainRequest, is_root: bool) -> bool {
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MarkerOp {
-    /// The child's environment has the marker exactly when the inherited one does.
+    /// No change: the marker is as the caller's env ops leave it.
     Keep,
     /// The child gets the marker.
     Set,
@@ -1463,8 +1456,10 @@ pub(crate) enum MarkerOp {
 /// Unix: what a spawn of `req` does to the nesting marker, for an inherited environment that carries it
 /// or not (`marker_present`).
 ///
-/// A contained root's child has the marker exactly when the root marks: an opaque root, here a nested
-/// `Session`, removes the one it inherited. Any other spawn keeps what it inherited.
+/// A contained root's child has the marker exactly when the root marks, so an opaque nested `Session`
+/// removes the inherited one. Any other spawn leaves it alone. A nested spawn whose env ops drop the
+/// marker (`env_clear`, `env_remove`) passes none to its child, whose contained spawns are then roots,
+/// outside the ancestor's teardown.
 #[cfg(unix)]
 pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> MarkerOp {
     if req.mode.is_none() || !is_root_spawn(marker_present, req.mode) {

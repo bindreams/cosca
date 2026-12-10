@@ -27,7 +27,7 @@ pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) 
     )
 }
 
-/// `inherited` with `ops` applied in order, then `marker` to the nesting marker.
+/// `inherited` with `ops` applied in order, then `marker`.
 ///
 /// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
 /// gets every entry, and a macOS child the first entry of a duplicated name (`getenv`'s answer, the one
