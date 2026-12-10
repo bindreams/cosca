@@ -2259,33 +2259,43 @@ fn piping_one_childs_stdout_into_anothers_stdin_delivers_the_bytes() {
     first.wait().expect("reap the writer");
 }
 
-/// This test process's stdin, set by the tests below in place of another thread's `SetStdHandle`
-/// made during a real spawn. Dropping it puts the original stdin back.
+/// Saves one of this process's std handles and restores it on drop. [`StdSwap::set`] stands in for
+/// another thread's `SetStdHandle` during a spawn.
 #[cfg(windows)]
-struct StdinSwap(windows::Win32::Foundation::HANDLE);
+struct StdSwap {
+    which: windows::Win32::System::Console::STD_HANDLE,
+    saved: windows::Win32::Foundation::HANDLE,
+}
 
 #[cfg(windows)]
-impl StdinSwap {
-    fn new() -> StdinSwap {
-        use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+impl StdSwap {
+    fn new(which: windows::Win32::System::Console::STD_HANDLE) -> StdSwap {
+        use windows::Win32::System::Console::GetStdHandle;
         // SAFETY: a call with a plain argument.
-        StdinSwap(unsafe { GetStdHandle(STD_INPUT_HANDLE) }.expect("GetStdHandle"))
+        let saved = unsafe { GetStdHandle(which) }.expect("GetStdHandle");
+        StdSwap { which, saved }
     }
 
     fn set(&self, h: std::os::windows::io::RawHandle) {
-        use windows::Win32::System::Console::{SetStdHandle, STD_INPUT_HANDLE};
-        // SAFETY: a handle the test holds open while it is stdin, or null.
-        unsafe { SetStdHandle(STD_INPUT_HANDLE, windows::Win32::Foundation::HANDLE(h)) }.expect("SetStdHandle");
+        use windows::Win32::System::Console::SetStdHandle;
+        // SAFETY: a plain handle value, or null; `SetStdHandle` only stores it.
+        unsafe { SetStdHandle(self.which, windows::Win32::Foundation::HANDLE(h)) }.expect("SetStdHandle");
     }
 }
 
 #[cfg(windows)]
-impl Drop for StdinSwap {
+impl Drop for StdSwap {
     fn drop(&mut self) {
-        use windows::Win32::System::Console::{SetStdHandle, STD_INPUT_HANDLE};
-        // SAFETY: the handle this process had as its stdin.
-        unsafe { SetStdHandle(STD_INPUT_HANDLE, self.0) }.expect("restore stdin");
+        use windows::Win32::System::Console::SetStdHandle;
+        // SAFETY: the handle this process had in that slot.
+        unsafe { SetStdHandle(self.which, self.saved) }.expect("restore the std handle");
     }
+}
+
+/// A handle value no open handle can have: above the per-process limit of 2^24 handles, 4 apart.
+#[cfg(windows)]
+fn never_open_handle() -> std::os::windows::io::RawHandle {
+    std::ptr::without_provenance_mut(0x7FFF_FFF0)
 }
 
 /// Whether two open handles name one object.
@@ -2296,73 +2306,93 @@ fn same_object(a: &impl std::os::windows::io::AsRawHandle, b: &impl std::os::win
     unsafe { CompareObjectHandles(HANDLE(a.as_raw_handle()), HANDLE(b.as_raw_handle())) }.as_bool()
 }
 
-/// [`super::ParentStd`] copies the std handle of a slot that inherits and of no other: a piped
-/// stdin's handle is left untouched, and still counts as non-null.
+/// The std slots a test swaps, each with the direction of a pipe in it. Not stderr: a failing
+/// assertion prints there.
+#[cfg(windows)]
+fn swappable_std_slots() -> [(
+    crate::stdio::Fd,
+    windows::Win32::System::Console::STD_HANDLE,
+    crate::stdio::Direction,
+); 2] {
+    use crate::stdio::{Direction, Fd};
+    use windows::Win32::System::Console::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    [
+        (Fd::STDIN, STD_INPUT_HANDLE, Direction::In),
+        (Fd::STDOUT, STD_OUTPUT_HANDLE, Direction::Out),
+    ]
+}
+
+/// A piped std slot's end is its pipe, never this process's handle for that slot.
 #[cfg(windows)]
 #[skuld::test]
-fn a_std_handle_whose_slot_does_not_inherit_is_not_copied() {
-    use crate::stdio::{Direction, ResolvedStdio};
+fn a_std_slot_that_does_not_inherit_gets_its_own_end() {
+    use crate::stdio::ResolvedStdio;
     use std::os::windows::io::AsRawHandle;
 
-    let stdin = StdinSwap::new();
-    let file = tempfile::tempfile().expect("tempfile");
-    stdin.set(file.as_raw_handle());
-    let parent = super::ParentStd::read([
-        &ResolvedStdio::Pipe(Direction::In),
-        &ResolvedStdio::Inherit,
-        &ResolvedStdio::Inherit,
-    ]);
+    for (slot, which, dir) in swappable_std_slots() {
+        let file = tempfile::tempfile().expect("tempfile");
+        let std = StdSwap::new(which);
+        std.set(file.as_raw_handle());
+        let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
+        let ends = super::resolve_stdio(&fds).expect("resolve the slots");
+        assert!(
+            !same_object(&ends.child_ends[&slot], &file),
+            "{slot}: the piped slot's end is this process's handle"
+        );
+        assert!(ends.parent_ends.contains_key(&slot), "{slot}: no parent end");
+    }
+}
+
+/// A std slot that does not inherit never has its handle copied: a stale handle there is no error.
+#[cfg(windows)]
+#[skuld::test]
+fn a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error() {
+    use crate::stdio::ResolvedStdio;
+
+    for (slot, which, dir) in swappable_std_slots() {
+        let std = StdSwap::new(which);
+        std.set(never_open_handle());
+        let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
+
+        if let Err(e) = super::resolve_stdio(&fds) {
+            panic!("{slot}: the piped slot's stale handle was copied: {e}");
+        }
+    }
+}
+
+/// A std handle that cannot be copied fails the resolution of a slot that inherits it; the child
+/// never gets an absent end in its place.
+#[cfg(windows)]
+#[skuld::test]
+fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
+    use windows::Win32::System::Console::STD_INPUT_HANDLE;
+
+    let std = StdSwap::new(STD_INPUT_HANDLE);
+    std.set(never_open_handle());
+
+    let result = super::resolve_stdio(&std::collections::BTreeMap::new());
     assert!(
-        matches!(parent.slots[0], super::StdSlot::Live(None)),
-        "the piped stdin's handle was copied"
+        matches!(result, Err(Error::Io(_))),
+        "inheriting a stale stdin: {:?}",
+        result.as_ref().map(|_| "resolved")
     );
 }
 
-/// An inherited std end is a dup of the handle [`super::ParentStd`] read, not of a second read: a
-/// `SetStdHandle(NULL)` after the read leaves the end present, as `STARTF_USESTDHANDLES` was decided.
+/// An inherited std end is a copy of this process's handle for that slot.
 #[cfg(windows)]
 #[skuld::test]
-fn an_inherited_std_end_is_the_handle_parent_std_read() {
+fn an_inherited_std_end_is_a_copy_of_this_processs_handle() {
     use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Console::STD_INPUT_HANDLE;
 
-    let stdin = StdinSwap::new();
     let file = tempfile::tempfile().expect("tempfile");
-    stdin.set(file.as_raw_handle());
-    let mut parent = super::ParentStd::read([&crate::stdio::ResolvedStdio::Inherit; 3]);
-    stdin.set(std::ptr::null_mut());
+    let std = StdSwap::new(STD_INPUT_HANDLE);
+    std.set(file.as_raw_handle());
 
-    let end = super::inherit_end(crate::stdio::Fd::STDIN, &mut parent).expect("inherit stdin");
+    let ends = super::resolve_stdio(&std::collections::BTreeMap::new()).expect("resolve the slots");
     assert!(
-        !end.as_raw_handle().is_null(),
-        "the end was decided absent by a second read of the std handle"
+        same_object(&ends.child_ends[&crate::stdio::Fd::STDIN], &file),
+        "the inherited stdin is not this process's stdin"
     );
-    assert!(
-        same_object(&end, &file),
-        "the end is not a dup of the handle `ParentStd` read"
-    );
-}
-
-/// [`super::ParentStd`] holds its own copy of an inherited std handle: another thread swapping stdin
-/// and closing the old handle before the end is made leaves the end on the old handle's object.
-#[cfg(windows)]
-#[skuld::test]
-fn an_inherited_std_end_outlives_the_std_handle_being_swapped_and_closed() {
-    use std::os::windows::io::AsRawHandle;
-
-    let stdin = StdinSwap::new();
-    let file = tempfile::tempfile().expect("tempfile");
-    let old = file.try_clone().expect("a second handle to the file");
-    // Opened before `old` closes, so it cannot take `old`'s handle value.
-    let new = tempfile::tempfile().expect("tempfile");
-    stdin.set(old.as_raw_handle());
-    let mut parent = super::ParentStd::read([&crate::stdio::ResolvedStdio::Inherit; 3]);
-    stdin.set(new.as_raw_handle());
-    drop(old);
-
-    let end = match super::inherit_end(crate::stdio::Fd::STDIN, &mut parent) {
-        Ok(end) => end,
-        Err(e) => panic!("the end was made from the closed handle: {e}"),
-    };
-    assert!(same_object(&end, &file), "the end is not the old stdin's object");
 }
