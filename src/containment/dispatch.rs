@@ -1543,7 +1543,7 @@ pub(crate) fn prepare(
             #[cfg(windows)]
             console,
             #[cfg(windows)]
-            frozen: flags.suspended,
+            frozen: flags.suspended.is_some(),
             kernel: std::sync::Arc::clone(kernel),
         });
     }
@@ -1700,7 +1700,7 @@ pub(crate) fn prepare(
         #[cfg(windows)]
         console,
         #[cfg(windows)]
-        frozen: flags.suspended,
+        frozen: flags.suspended.is_some(),
         kernel: std::sync::Arc::clone(kernel),
     })
 }

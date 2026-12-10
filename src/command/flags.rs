@@ -51,11 +51,11 @@ pub(crate) struct FlagsRequest {
     /// `None` is "as containment decides": on for a contained spawn, off for an uncontained one.
     #[cfg(windows)]
     pub process_group: Option<bool>,
-    /// Create the child suspended and leave it so: set by `spawn_suspended` for the duration of
-    /// the call, never by a caller. The word then carries `CREATE_SUSPENDED` for every
-    /// containment shape, and `attach` does not resume.
-    #[cfg(windows)]
-    pub suspended: bool,
+    /// How the child is held until its `resume`, or `None` for a spawn that lets it run: set by
+    /// `spawn_suspended_with` for the duration of the call, never by a caller. On Windows any
+    /// suspension puts `CREATE_SUSPENDED` in the word for every containment shape, and `attach`
+    /// does not resume.
+    pub suspended: Option<crate::Suspension>,
     /// The raw hatch. `0` is indistinguishable from never calling `creation_flags`, which is
     /// correct: a zero word requests no bits, so there is nothing to refuse and nothing to emit.
     #[cfg(windows)]
@@ -228,7 +228,7 @@ pub(crate) fn windows_spawn(
     if flags.breakaway_from_job {
         creation_flags |= CREATE_BREAKAWAY_FROM_JOB.0;
     }
-    if setup.suspend_root || flags.suspended {
+    if setup.suspend_root || flags.suspended.is_some() {
         creation_flags |= CREATE_SUSPENDED.0;
     }
     if backend == SpawnBackend::Raw {

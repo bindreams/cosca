@@ -1,5 +1,5 @@
 //! The async frozen child: the window in which its identity can be recorded before it executes one
-//! instruction. See [`Command::spawn_suspended`](crate::tokio::Command::spawn_suspended).
+//! instruction. See [`Command::spawn_suspended_with`](crate::tokio::Command::spawn_suspended_with).
 
 use super::Child;
 use crate::child::owned::teardown::Disposition;
@@ -9,6 +9,7 @@ use crate::child::suspended::could_not_resume;
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::tokio::wait::{on_blocking_pool, Hop, Unjoined};
+use crate::{SuspendMode, Suspension};
 
 /// What `resume`'s hops are called in their errors.
 const RESUME: &str = "cosca::tokio::SuspendedChild::resume";
@@ -29,20 +30,31 @@ mod platform;
 /// opt-out applies to the [`Child`] `resume` returns. The drop is the async [`Child`]'s.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives (see [`Command::spawn_suspended`]).
+/// containment gives (see [`Command::spawn_suspended_with`]).
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
     /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
     wanted_kill_on_drop: bool,
+    suspension: Suspension,
 }
 
 impl Command {
-    /// Spawn the configured command frozen: created, contained as the command asks, and not yet
-    /// run. Record the child's [`id`](SuspendedChild::id), then [`resume`](SuspendedChild::resume)
-    /// it. Mirrors [`cosca::Command::spawn_suspended`](crate::Command::spawn_suspended); see there
-    /// for what a frozen child's lifetime guarantees are in each containment, and for the
-    /// platform limits.
+    /// [`spawn_suspended_with`](Self::spawn_suspended_with)`(SuspendMode::Portable)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`spawn_suspended_with`](Self::spawn_suspended_with).
+    pub async fn spawn_suspended(&mut self) -> Result<SuspendedChild, Error> {
+        self.spawn_suspended_with(SuspendMode::Portable).await
+    }
+
+    /// Spawn the configured command frozen, held as `mode` asks: created, contained as the command
+    /// asks, and not yet run. Record the child's [`id`](SuspendedChild::id), then
+    /// [`resume`](SuspendedChild::resume) it. Mirrors
+    /// [`cosca::Command::spawn_suspended_with`](crate::Command::spawn_suspended_with); see there
+    /// for the modes each platform offers, and for what a frozen child's lifetime guarantees are in
+    /// each containment.
     ///
     /// Like [`spawn`](Self::spawn), an `async fn` that must run inside a Tokio runtime with I/O
     /// enabled, runs on the blocking pool until the process exists, and has the same contract for
@@ -52,13 +64,14 @@ impl Command {
     /// # Errors
     ///
     /// As [`spawn`](Self::spawn), and the extra ones of
-    /// [`cosca::Command::spawn_suspended`](crate::Command::spawn_suspended): [`Error::Unsupported`]
-    /// off Windows and with [`elevate`](Self::elevate), before the command is touched, and
-    /// [`Error::Containment`] (inside [`Error::MayHaveStarted`]) for a
+    /// [`cosca::Command::spawn_suspended_with`](crate::Command::spawn_suspended_with):
+    /// [`Error::Unsupported`] for a mode this OS does not offer and with
+    /// [`elevate`](Self::elevate), before the command is touched and inside or outside a runtime,
+    /// and [`Error::Containment`] (inside [`Error::MayHaveStarted`]) for a
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
     /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails.
-    pub async fn spawn_suspended(&mut self) -> Result<SuspendedChild, Error> {
-        platform::spawn(self).await
+    pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
+        platform::spawn(self, mode).await
     }
 }
 
@@ -78,6 +91,11 @@ impl SuspendedChild {
     /// [`Child::containment`].
     pub fn containment(&self) -> crate::Containment {
         self.child.containment()
+    }
+
+    /// How the child is held until [`resume`](Self::resume).
+    pub fn suspension(&self) -> Suspension {
+        self.suspension
     }
 
     /// Let the child run, returning the ordinary async [`Child`].
@@ -123,6 +141,7 @@ impl SuspendedChild {
         let SuspendedChild {
             mut child,
             wanted_kill_on_drop,
+            suspension: _,
         } = self;
         let behind_front = child.inner.proc.tracked_kind().front().is_some();
         if let Err(e) = platform::release(&child) {

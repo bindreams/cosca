@@ -39,7 +39,7 @@ mod lifecycle;
 #[path = "child/suspended.rs"]
 pub(crate) mod suspended;
 pub use owned::unreaped::Unreaped;
-pub use suspended::SuspendedChild;
+pub use suspended::{SuspendMode, SuspendedChild, Suspension};
 
 #[path = "child/graceful.rs"]
 pub(crate) mod graceful;
