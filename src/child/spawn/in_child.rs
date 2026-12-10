@@ -261,7 +261,7 @@ pub(super) fn spawn_sh_placed(
     use std::ffi::OsStr;
 
     let argv = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)];
-    let sh = crate::resolve::Candidate {
+    let sh = crate::lookup::Candidate {
         path: "/bin/sh".into(),
         entry: None,
     };

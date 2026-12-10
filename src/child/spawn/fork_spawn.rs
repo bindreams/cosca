@@ -7,7 +7,7 @@
 //!
 //! - an errno record: a step or the `execve` failed, the program did not start, and the errno is the
 //!   spawn's error; or the child's walk met a later candidate it could not examine, worded by
-//!   [`walk_stop`](crate::resolve::posix::walk_stop);
+//!   [`walk_stop`](crate::lookup::posix::walk_stop);
 //! - no ready record: the child ended before its `execve`; the program did not start, and the child is
 //!   torn down through its box ([`Past::Unexecuted`]). Exception: a refused placement, which goes to the
 //!   attach (see `OnFailure::refusing_placement`);
@@ -25,7 +25,7 @@
 //! waits for the other: no step may wait on the parent.
 //!
 //! The program is found before the clone ([`launch`]), by cosca's own search over the child's `PATH`
-//! (`crate::resolve::posix`): the child only `execve`s the path. A program that is not found is an error
+//! (`crate::lookup::posix`): the child only `execve`s the path. A program that is not found is an error
 //! with no child made.
 
 use std::ffi::{OsStr, OsString};
@@ -44,8 +44,8 @@ use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::elevation::front::TrackedKind;
 use crate::error::Error;
 use crate::identity::SpawnKernel;
+use crate::lookup::Candidate;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
-use crate::resolve::Candidate;
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
 const KIND_STEP: u8 = 1;
@@ -183,13 +183,13 @@ fn kernel_release() -> String {
 
 /// The error of the child `pid`, which ended before the program started, from its record: a failure of the
 /// placement step is [`Error::Containment`]; a walk that stopped at a candidate it could not examine says
-/// what the parent's search says of one ([`walk_stop`](crate::resolve::posix::walk_stop)); any other is the
+/// what the parent's search says of one ([`walk_stop`](crate::lookup::posix::walk_stop)); any other is the
 /// errno.
 fn failed(pid: u32, candidates: &[Candidate], failure: Failure) -> Error {
     let errno = match failure {
         Failure::Exec(errno) => errno,
         Failure::Unexamined { errno, candidate } => {
-            return Error::Io(crate::resolve::posix::walk_stop(candidates, candidate, errno));
+            return Error::Io(crate::lookup::posix::walk_stop(candidates, candidate, errno));
         }
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
         Failure::Step(StepFailure {

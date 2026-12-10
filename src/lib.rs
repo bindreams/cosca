@@ -300,7 +300,7 @@ pub struct TestSpawnLockGuard(#[allow(dead_code, reason = "held only for its Dro
 
 mod command;
 // Not cfg-gated: keeping the policy platform-independent is what makes it testable from any host.
-mod resolve;
+pub mod lookup;
 pub use command::Command;
 
 mod wait;

@@ -274,6 +274,16 @@ impl Command {
     /// judgement that scripts are unsafe — this crate's existing, separate batch-path
     /// rejection (CVE-2024-24576) is unaffected either way.
     ///
+    /// On Windows, a system or `PATH` directory whose candidate cannot be examined (access denied,
+    /// an unreachable share) ends a bare name's search with an error that names the candidate and
+    /// the directory, even if a later directory holds the program. A pathed name whose probe
+    /// fails ends with an error naming the candidate, and `name.exe` is not tried in its place.
+    /// Either error takes its [`kind`](std::io::Error::kind) from the OS error down its
+    /// [`source()`](std::error::Error::source) chain.
+    ///
+    /// Both platforms' lookup rules are those of [`cosca::lookup`](crate::lookup);
+    /// [`find`](crate::lookup::find) resolves a name by them without spawning.
+    ///
     /// # Lookup on Linux and macOS
     ///
     /// The program of every spawn, `executable` or `argv[0]`, is found by cosca in the parent before

@@ -358,7 +358,7 @@ fn a_stop_in_the_childs_walk_is_logged_with_its_candidate_and_entry() {
     });
     assert_eq!(outcome, not_executed(NotExecuted::ExecFailed(Errno(libc::ELOOP))));
     assert!(!marker.exists(), "the walk went on past the stop");
-    let expected = crate::resolve::unexamined_context(Some(&tools.second.join("tool")), Some(&tools.second));
+    let expected = crate::lookup::unexamined_context(Some(&tools.second.join("tool")), Some(&tools.second));
     assert!(
         finished.logged(&expected),
         "the log does not say {expected:?}: {:?}",

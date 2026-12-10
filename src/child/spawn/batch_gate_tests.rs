@@ -248,7 +248,7 @@ fn the_refusal_advises_the_fix_for_the_reason_it_refused() {
         );
     }
     // A name that names no file is refused on its shape, before any search: `InvalidInput`, as
-    // `crate::resolve` refuses one.
+    // `crate::lookup` refuses one.
     let invalid = |probe: &str| invalid_input_message(super::reject_batch_path_on(Path::new(probe), true));
     // `\\.\x.bat\..` resolves to the bare `\\.\`: no file, and no batch file either.
     for probe in [r"x\..", ".", "C:", r"\\.\x.bat\..", ""] {

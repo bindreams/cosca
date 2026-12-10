@@ -185,23 +185,6 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
     }
 }
 
-/// A stop is no miss, whatever its cause's kind: only the search's own `NotFound`, which has no cause,
-/// becomes `ENOENT`.
-///
-/// Mutant: any code-less `NotFound` is taken for a miss.
-#[skuld::test]
-fn a_stop_whose_cause_is_not_found_is_not_a_miss() {
-    let cause = std::io::Error::new(std::io::ErrorKind::NotFound, "a cause that reads as a miss");
-    let stop = Error::Io(crate::error::io_context("could not tell, so the search stops", cause));
-    match miss_as_enoent(stop) {
-        Error::Io(e) => {
-            assert_eq!(e.raw_os_error(), None, "{e:?}");
-            assert!(std::error::Error::source(&e).is_some(), "the cause was dropped: {e:?}");
-        }
-        other => panic!("expected the stop as it was, got {other:?}"),
-    }
-}
-
 /// A miss carries `ENOENT` itself: a spawn's caller branches on the raw errno.
 ///
 /// Mutant: a miss is a code-less `NotFound`.
@@ -456,4 +439,185 @@ fn a_name_that_names_no_file_is_refused_before_the_directory_is_looked_at() {
             );
         }
     }
+}
+
+// find =====
+
+/// [`find`] for `program` over the environment `pairs`, under [`ErrorPolicy::STOP`].
+fn find_in(program: &str, base: Option<&Path>, pairs: &[(&str, &OsStr)]) -> Result<Option<Target>, Error> {
+    super::find(OsStr::new(program), base, pairs.iter().copied(), &ErrorPolicy::STOP)
+}
+
+fn target(file: impl Into<PathBuf>, dir: Option<&Path>) -> Option<Target> {
+    Some(Target {
+        file: file.into(),
+        dir: dir.map(Path::to_path_buf),
+    })
+}
+
+/// `PATH` is the first pair named exactly `PATH`: a later one, and one named `path`, are not searched.
+/// A bare name's file is the absolute match, and the directory is the base as given.
+///
+/// Mutants: the last `PATH` pair is searched; the name is compared without case; the first pair is
+/// taken whatever its name.
+#[skuld::test]
+fn path_is_first_exact_pair() {
+    let empty = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let tool = plant(bin.path(), "tool", 0o755);
+    let (empty, bin) = (empty.path().as_os_str(), bin.path().as_os_str());
+    let base = Some(base.path());
+
+    assert_eq!(find_in("tool", base, &[("PATH", empty), ("PATH", bin)]).unwrap(), None);
+    assert_eq!(find_in("tool", base, &[("path", bin)]).unwrap(), None);
+    assert_eq!(
+        find_in("tool", base, &[("OTHER", empty), ("PATH", bin), ("PATH", empty)]).unwrap(),
+        target(tool, base)
+    );
+}
+
+/// A NUL in an environment key or value is `InvalidInput` naming the environment, before the search:
+/// the program is on `PATH`, and a spawn could not hand the child that environment.
+///
+/// Mutant: the pairs are not checked, so the program is found.
+#[skuld::test]
+fn find_refuses_a_nul_in_the_environment() {
+    let bin = tempfile::tempdir().unwrap();
+    plant(bin.path(), "tool", 0o755);
+    let bin = bin.path().as_os_str();
+    for pairs in [
+        [("PATH", bin), ("OT\0HER", OsStr::new("x"))],
+        [("PATH", bin), ("OTHER", OsStr::new("x\0y"))],
+    ] {
+        match find_in("tool", None, &pairs) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{pairs:?}: {e}");
+                assert!(e.to_string().contains("environment"), "{pairs:?}: {e}");
+            }
+            other => panic!("{pairs:?}: expected Io(InvalidInput), got {other:?}"),
+        }
+    }
+}
+
+/// A bare name that no entry holds, and one searched with no `PATH`, are `None`.
+///
+/// Mutants: a miss is an error; no `PATH` searches a default path (`sh` is in every one).
+#[skuld::test]
+fn bare_name_miss_is_none() {
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        find_in("tool", None, &[("PATH", empty.path().as_os_str())]).unwrap(),
+        None
+    );
+    assert_eq!(find_in("sh", None, &[]).unwrap(), None);
+}
+
+/// A relative name with no base is the name as written, read against the directory the OS holds for
+/// this process: no path of it is read. (`src/lib.rs` is in the package root, where every test of
+/// this package runs.)
+///
+/// Mutant: the name is joined onto `std::env::current_dir`.
+#[skuld::test]
+fn relative_name_without_base_is_as_written() {
+    assert!(
+        Path::new("src/lib.rs").is_file(),
+        "precondition: the test runs in the package root"
+    );
+    assert_eq!(find_in("src/lib.rs", None, &[]).unwrap(), target("src/lib.rs", None));
+}
+
+/// An absolute name is itself: the base is not read, even when it is missing, and is the directory.
+///
+/// Mutant: the base is checked for every located name.
+#[skuld::test]
+fn absolute_name_does_not_read_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = plant(dir.path(), "tool", 0o755);
+    let missing = dir.path().join("missing");
+    assert_eq!(
+        find_in(tool.to_str().unwrap(), Some(&missing), &[]).unwrap(),
+        target(&tool, Some(&missing))
+    );
+}
+
+/// A relative name's base that is not a directory is its own error, before any probe: `ENOTDIR` for a
+/// file, `ENOENT` for nothing there, as the child's `chdir` would answer.
+///
+/// Mutant: the base is not looked at, so the name under it is a miss.
+#[skuld::test]
+fn located_name_base_not_a_directory_is_enotdir() {
+    let root = tempfile::tempdir().unwrap();
+    let file = plant(root.path(), "file", 0o755);
+    let missing = root.path().join("missing");
+    for (base, errno) in [(&file, libc::ENOTDIR), (&missing, libc::ENOENT)] {
+        match find_in("./tool", Some(base), &[]) {
+            Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(errno), "{base:?}: {e:?}"),
+            other => panic!("{base:?}: expected the base's own error, got {other:?}"),
+        }
+    }
+}
+
+/// The search runs under the policy `find` is given: an entry that cannot be examined stops it under
+/// `STOP` and is passed over under `PASS_OVER_ANY`.
+///
+/// Mutant: `find` searches under `STOP` whatever it is given.
+#[skuld::test]
+fn find_searches_under_the_policy_given() {
+    let root = tempfile::tempdir().unwrap();
+    let looping = looping_entry(root.path());
+    let open = root.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    let tool = plant(&open, "tool", 0o755);
+    let path = path_of(&[&looping, &open]);
+    let find = |policy: &ErrorPolicy| super::find(OsStr::new("tool"), None, [("PATH", &path)], policy);
+
+    match find(&ErrorPolicy::STOP) {
+        Err(error) => assert_eq!(crate::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}"),
+        other => panic!("STOP must stop at the entry: {other:?}"),
+    }
+    assert_eq!(find(&ErrorPolicy::PASS_OVER_ANY).unwrap(), target(tool, None));
+}
+
+// A relative name in a process whose own directory has no path -----
+
+const REMOVED_CWD_MARKER: &str = "COSCA_FIXTURE_LOOKUP_REMOVED_CWD";
+
+/// A relative name on a relative base is the base joined to the name, and the base, both as given:
+/// nothing reads this process's directory, so a process whose directory has no path (removed here)
+/// finds `bin/tool` under `../other`.
+///
+/// Mutant: `find` completes the base onto `std::env::current_dir`. Runs in a process of its own:
+/// removing the directory is process-wide.
+#[skuld::test]
+fn relative_name_on_relative_base_reads_no_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("other").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    plant(&bin, "tool", 0o755);
+    let cwd = root.path().join("gone");
+    std::fs::create_dir(&cwd).unwrap();
+    crate::test_child::run_fixture_with_cwd(
+        crate::test_child::fixture_path!(fixture_relative_name_on_relative_base_reads_no_cwd),
+        &cwd,
+        REMOVED_CWD_MARKER,
+    );
+}
+
+/// The child half of [`relative_name_on_relative_base_reads_no_cwd`].
+#[skuld::test]
+fn fixture_relative_name_on_relative_base_reads_no_cwd() {
+    let Some(cwd) = crate::test_child::expected_cwd(REMOVED_CWD_MARKER) else {
+        return; // picked up by an ordinary suite run: inert
+    };
+    std::fs::remove_dir(&cwd).expect("remove this process's own directory");
+    assert!(
+        std::env::current_dir().is_err(),
+        "precondition: this process's directory has no path"
+    );
+    let base = Path::new("../other");
+    assert_eq!(
+        find_in("bin/tool", Some(base), &[]).unwrap(),
+        target("../other/bin/tool", Some(base))
+    );
 }

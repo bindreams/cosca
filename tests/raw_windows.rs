@@ -239,6 +239,39 @@ fn an_exe_named_like_a_batch_still_runs_on_the_raw_backend() {
 }
 
 #[cfg(windows)]
+/// `cosca::lookup::find` names the file a spawn of the same name, base and environment runs.
+#[skuld::test]
+fn public_find_matches_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(common::testbin(), dir.path().join("cosca-find-probe.exe")).unwrap();
+    let found = cosca::lookup::find(
+        std::ffi::OsStr::new("cosca-find-probe"),
+        None,
+        [("PATH", dir.path())],
+        &Default::default(),
+    )
+    .unwrap()
+    .expect("the probe is on PATH");
+
+    let mut c = common::command(common::Console::Hidden);
+    c.executable("cosca-find-probe")
+        .commandline("x argv0-report")
+        .env_clear()
+        .env("PATH", dir.path())
+        .stdout(cosca::Stdio::pipe())
+        .unwrap();
+    let mut child = c.spawn().expect("the probe spawns");
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout().unwrap(), &mut out).unwrap();
+    assert!(child.wait().unwrap().success(), "{out}");
+    let image = out.lines().find_map(|l| l.strip_prefix("image=")).expect(&out);
+    assert_eq!(
+        std::path::Path::new(image).canonicalize().unwrap(),
+        found.file.canonicalize().unwrap()
+    );
+}
+
+#[cfg(windows)]
 /// A drive-relative `executable("X:tool")` on the working directory's own drive loads
 /// `<cwd>\tool.exe` and the child runs it; a name whose completed file is absent is `NotFound`, the
 /// filesystem's answer. The working directory is the command's `current_dir`, so no process state

@@ -248,7 +248,7 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::windows_raw::resolve::ensure_no_nul_wide;
+use crate::child::spawn::windows_raw::env_block::ensure_no_nul_wide;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;

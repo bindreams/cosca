@@ -3,9 +3,9 @@
 //! [`spawn_raw`] is the sync entry point: it loads an `executable()` file
 //! independently of argv[0] (the case std cannot express on Windows), wiring the
 //! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-//! The process-handle + FFI primitives live in [`proc`]; program/env/NUL
-//! resolution in [`resolve`]; the MSVCRT fd-table encoder (for fd >= 3)
-//! in [`crt_fds`].
+//! The process-handle + FFI primitives live in [`proc`]; the child's environment block and
+//! the NUL checks in [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
+//! The program and the directory it runs in come from [`crate::lookup::windows`].
 //!
 //! # Why a handle list
 //!
@@ -49,15 +49,13 @@
 mod crt_fds;
 
 #[path = "windows_raw/env_key.rs"]
-mod env_key;
+pub(crate) mod env_key;
 
 #[path = "windows_raw/env_snapshot.rs"]
 pub(crate) mod env_snapshot;
 
-// `pub(crate)`: the async raw backend (`crate::tokio::spawn::windows_raw`) reuses program/env/NUL
-// resolution verbatim.
-#[path = "windows_raw/resolve.rs"]
-pub(crate) mod resolve;
+#[path = "windows_raw/env_block.rs"]
+pub(crate) mod env_block;
 
 #[path = "windows_raw/proc.rs"]
 mod proc;
@@ -89,6 +87,8 @@ use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
 use crate::elevation::front::TrackedKind;
 use crate::error::{win32_io_error, Error};
+use crate::lookup::windows::{exact_with, find_with, windows_system_dirs, Host};
+use crate::lookup::{ErrorPolicy, Target};
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
@@ -109,9 +109,10 @@ pub(crate) fn spawn_raw(
     reject_batch_program(cmd).not_started()?;
 
     let spawn_env = spawn_env(cmd).not_started()?;
-    let Target { image, cwd } = target(cmd, &spawn_env).not_started()?;
-    if let Some(p) = &image {
-        resolve::debug_assert_no_nul_wide("program image", p.as_os_str());
+    let target = target(cmd, &spawn_env).not_started()?;
+    let image = target.as_ref().map(|t| t.file.as_path());
+    if let Some(p) = image {
+        env_block::debug_assert_no_nul_wide("program image", p.as_os_str());
     }
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
@@ -125,7 +126,7 @@ pub(crate) fn spawn_raw(
     // This stays as the backstop that makes a NULL `lpApplicationName` UNREPRESENTABLE if those
     // two ever drift apart — a NULL would make `CreateProcessW` search for the image itself,
     // including the calling process's current directory.
-    let app_name: Vec<u16> = app_name_wide(image.as_deref()).not_started()?;
+    let app_name: Vec<u16> = app_name_wide(image).not_started()?;
 
     // Containment: mirror `prepare`'s pre-spawn decision on the raw path. An uncontained spawn keeps
     // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
@@ -143,7 +144,16 @@ pub(crate) fn spawn_raw(
     .not_started()?;
     debug_assert_eq!(plan.marker_env, spawn_env.marker_env, "the marker decision drifted");
 
-    let cwd_w = Some(to_wide_nul(cwd.as_os_str()));
+    // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
+    // have `CreateProcessW` read this process's cwd again.
+    debug_assert!(
+        target.as_ref().is_none_or(|t| t.dir.is_some()),
+        "a Windows lookup answers its directory: {target:?}"
+    );
+    let cwd_w = target
+        .as_ref()
+        .and_then(|t| t.dir.as_deref())
+        .map(|dir| to_wide_nul(dir.as_os_str()));
 
     // Cap the MSVCRT fd-table to the WORD-sized `cbReserved2` field BEFORE allocating anything.
     ensure_fd_table_fits(&fds).not_started()?;
@@ -304,9 +314,9 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     // environment must be the one std would build from the same snapshot, and std cannot pass a
     // block verbatim.
     let child_env = if ops.is_empty() && cmd.contain_request().mode.is_none() {
-        resolve::ChildEnv::inherit(&snapshot)
+        env_block::ChildEnv::inherit(&snapshot)
     } else {
-        resolve::ChildEnv::capture(&snapshot, &ops)
+        env_block::ChildEnv::capture(&snapshot, &ops)
     };
     Ok(SpawnEnv {
         snapshot,
@@ -370,79 +380,60 @@ pub(crate) fn spawn_step(
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
-/// The file a raw spawn loads and the directory it runs in, from one effective cwd.
-pub(crate) struct Target {
-    /// `lpApplicationName`; `None` only when no program was given, which [`app_name_wide`] refuses.
-    pub(crate) image: Option<PathBuf>,
-    /// `lpCurrentDirectory`, always fully qualified: see [`resolve::effective_cwd`].
-    pub(crate) cwd: PathBuf,
-}
-
 /// [`target_with`] on this process's cwd.
-pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
+pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Option<Target>, Error> {
     target_with(cmd, env, || std::env::current_dir().map_err(Error::Io))
 }
 
 /// Which file this backend will load and where the child runs, from at most one read of this
-/// process's cwd. The effective cwd ([`resolve::effective_cwd`]: `current_dir` completed, else that
-/// read) is the child's `lpCurrentDirectory` and the base a searched program is resolved against.
-///
-/// `pub(crate)`: shared verbatim with the async raw backend so the two cannot silently diverge.
+/// process's cwd: [`Target::file`] is `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`,
+/// `current_dir` completed, else that read. `None` only when there is no program token, which
+/// [`app_name_wide`] refuses.
 ///
 /// The three arms:
 ///
-/// - `Search` — from `executable()`. Resolved through [`resolve::resolve_executable`]: the
-///   effective cwd, the child's `PATH`, the `.exe` rules. Always absolute on success.
-/// - `Exact` — from `raw_executable()`. Completed, never searched, by
-///   [`resolve::absolutise_exact_on`] against this process's cwd, from the same read, as
-///   `CreateProcessW` would complete it: no `PATH`, no `.exe`, no existence check.
+/// - `Search` — from `executable()`. Looked up by [`find_with`] in the child's environment, from
+///   `current_dir`: the child's `PATH`, the `.exe` rules. Always absolute when found, and a miss is
+///   `NotFound`.
+/// - `Exact` — from `raw_executable()`. Completed, never searched, by [`exact_with`] against this
+///   process's cwd, from the same read, as `CreateProcessW` would complete it: no `PATH`, no `.exe`,
+///   no existence check.
 /// - neither setter — a route here never implies either was called (it can be reached purely by
 ///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies argv[0] or the command
-///   line's first token, and THAT is resolved as `Search` is, which is what keeps
+///   line's first token, and THAT is looked up as `Search` is, which is what keeps
 ///   `lpApplicationName` non-NULL. See [`app_name_wide`] for why NULL is a security boundary.
 ///
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
-/// normalises it to; resolution only adds a directory (and may append `.exe`), and Win32 normalises
+/// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
 /// a verbatim result as it did the name, so it never turns an accepted name into a `.bat`/`.cmd`.
 pub(crate) fn target_with(
     cmd: &Command,
     env: &SpawnEnv,
-    process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
-) -> Result<Target, Error> {
-    // This process's cwd, read at most once and shared by every step below that needs it.
-    let mut unread = Some(process_cwd);
-    let mut read: Option<PathBuf> = None;
-    let mut process_cwd = || -> Result<PathBuf, Error> {
-        if let Some(cwd) = &read {
-            return Ok(cwd.clone());
-        }
-        let first = unread
-            .take()
-            .expect("a failed cwd read ends the spawn, so it is never retried");
-        let cwd = first()?;
-        read = Some(cwd.clone());
-        Ok(cwd)
+    mut process_cwd: impl FnMut() -> Result<PathBuf, Error>,
+) -> Result<Option<Target>, Error> {
+    let host = Host {
+        process_cwd: &mut process_cwd,
+        process_env: &env.snapshot,
+        system_dirs: &windows_system_dirs,
+        is_dir: Path::is_dir,
     };
-    // Each drive's own directory, probed at most once and shared likewise.
-    let drive_dirs = resolve::DriveDirs::new(&env.snapshot);
-    let cwd = resolve::effective_cwd(cmd.cwd(), &drive_dirs, &mut process_cwd)?;
-    let path = env.child.var(OsStr::new("PATH"));
-    let path = path.as_deref();
-    let child_drive_dirs = drive_dirs.over(&env.child);
-    let child_drive_dir = |drive: &OsStr| child_drive_dirs.get(drive);
-    let image = match cmd.executable_spec() {
-        Some(ExecutableSpec::Search(p)) => Some(resolve::resolve_executable(p, Some(&cwd), &child_drive_dir, path)?),
+    match cmd.executable_spec() {
+        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, host).map(Some),
         // Against this process's cwd, not `current_dir`: that is what `CreateProcessW` completes a
         // relative `lpApplicationName` against (see `Command::raw_executable`), from the same read.
-        Some(ExecutableSpec::Exact(p)) => {
-            let drive_cwd = |drive: &OsStr| Ok(drive_dirs.get(drive));
-            Some(resolve::absolutise_exact_on(p, &mut process_cwd, drive_cwd)?.path)
-        }
-        None => program_token(cmd)
-            .map(|t| resolve::resolve_executable(&t, Some(&cwd), &child_drive_dir, path))
-            .transpose()?,
-    };
-    Ok(Target { image, cwd })
+        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), host).map(Some),
+        None => program_token(cmd).map(|t| search(&t, cmd, env, host)).transpose(),
+    }
+}
+
+/// [`find_with`] for a `Search` program of `cmd`: a miss is the spawn's `NotFound`.
+fn search(program: &Path, cmd: &Command, env: &SpawnEnv, host: Host<'_>) -> Result<Target, Error> {
+    find_with(program.as_os_str(), cmd.cwd(), &env.child, &ErrorPolicy::STOP, host)?.ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("could not resolve executable: {}", program.display()),
+        ))
+    })
 }
 
 /// The resolved image as the NUL-terminated wide string `CreateProcessW` takes for
@@ -580,7 +571,7 @@ pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
         // doc), so this check no longer decides the ORDER — it decides the WORDING. The raw
         // backend names its fields "program token", "argument 0", "environment key"; the shared
         // gate can only say "program path". `tests/raw_windows.rs` pins that vocabulary.
-        resolve::ensure_no_nul_wide("program token", prog.as_os_str())?;
+        env_block::ensure_no_nul_wide("program token", prog.as_os_str())?;
         reject_batch_path(&prog)?;
     }
     Ok(())
@@ -588,14 +579,13 @@ pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
 
 /// The program token (argv[0] / command-line first token) when `executable()` is unset. Can
 /// itself return `None` — an empty argv, or a `commandline()` with no usable first token (see
-/// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input). `pub(crate)`:
-/// shared with the async raw backend, and with `spawn_raw` itself, which resolves a `Some` token
-/// through [`resolve::resolve_executable`]. `lpApplicationName` ends up NULL only if BOTH
-/// `executable()` is unset AND this returns `None` — [`raw_program_and_line`]'s three arms each
-/// reject that combination outright before `CreateProcessW` is ever reached, which is what
-/// actually keeps `lpApplicationName` from going NULL (a NULL `lpApplicationName` makes
-/// `CreateProcessW` perform its OWN search, which includes the current directory — the exact
-/// binary-planting hole this module's resolution otherwise closes).
+/// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input).
+/// `lpApplicationName` ends up NULL only if BOTH `executable()` is unset AND this returns `None` —
+/// [`raw_program_and_line`]'s three arms each reject that combination outright before
+/// `CreateProcessW` is ever reached, which is what actually keeps `lpApplicationName` from going
+/// NULL (a NULL `lpApplicationName` makes `CreateProcessW` perform its OWN search, which includes
+/// the current directory — the exact binary-planting hole this module's resolution otherwise
+/// closes).
 pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     match cmd.input() {
         CommandInput::Empty => None,
@@ -631,14 +621,14 @@ pub(crate) fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
             // argv[0] even when `executable()` names the loaded image — that token is checked
             // separately, as the "program token".
             for (i, a) in argv.iter().enumerate() {
-                resolve::ensure_no_nul_wide(&format!("argument {i}"), a)?;
+                env_block::ensure_no_nul_wide(&format!("argument {i}"), a)?;
                 wides.push(a.encode_wide().collect());
             }
             let refs: Vec<&[u16]> = wides.iter().map(Vec::as_slice).collect();
             Ok(crate::quote::windows::join_wide(&refs))
         }
         CommandInput::CommandLine(line) => {
-            resolve::ensure_no_nul_wide("command line", line)?;
+            env_block::ensure_no_nul_wide("command line", line)?;
             // Mirrors the `Empty`/`Argv` arms above: with no `executable()` set, `program_token`
             // (and therefore `lpApplicationName`) depends on THIS line having a usable first
             // token. `first_token_wide` is documented to return `None` for an empty or

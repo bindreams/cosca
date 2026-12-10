@@ -1,4 +1,4 @@
-//! How the ordinary Linux spawn finds its program: the parent searches ([`crate::resolve::posix`]),
+//! How the ordinary Linux spawn finds its program: the parent searches ([`crate::lookup::posix`]),
 //! and the child only `execve`s what was found. One test per lookup rule.
 
 use std::ffi::{OsStr, OsString};
@@ -424,7 +424,7 @@ exit 7
 #[skuld::test]
 fn a_stop_at_a_candidate_with_no_entry_is_the_bare_errno() {
     use crate::child::spawn::fork_exec::Failure;
-    use crate::resolve::{unexamined_context, Candidate};
+    use crate::lookup::{unexamined_context, Candidate};
 
     let at = |path: &str, entry: Option<&str>| Candidate {
         path: PathBuf::from(path),

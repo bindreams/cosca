@@ -96,11 +96,11 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
 
     // Found before the clone, by the one search, so that the child's only call is `execve`.
     let search = args.search_path.clone().or_else(|| std::env::var_os("PATH"));
-    let found = match crate::resolve::posix::lookup(std::path::Path::new(&args.program), None, search.as_deref()) {
+    let found = match crate::lookup::posix::lookup(std::path::Path::new(&args.program), None, search.as_deref()) {
         Ok(found) => found,
         Err(error) => {
             // The wire carries only the errno; the written line keeps the entry.
-            let errno = crate::resolve::posix::errno_of(&error);
+            let errno = crate::lookup::posix::errno_of(&error);
             let why = args.program.to_string_lossy().into_owned();
             return Err(shim.not_executed(NotExecuted::ExecFailed(Errno(errno)), &why, &error));
         }

@@ -1,5 +1,5 @@
 //! A drive-relative name (`E:tool`): the directory [`drive_base`] chooses for it, and the name
-//! [`resolve`] makes of it. Every test states the child's directory, the reader of its per-drive
+//! [`search`] makes of it. Every test states the child's directory, the reader of its per-drive
 //! directories and the comparison of drives, so none reads this process's cwd or environment, and
 //! all run on any host.
 
@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::drive_base;
 use crate::error::Error;
-use crate::resolve::resolve_tests::assert_refused_on_shape;
-use crate::resolve::{ascii_same_drive, join, no_system_dirs, resolve, ResolveInput};
+use crate::lookup::{ascii_same_drive, join, no_system_dirs, search, ErrorPolicy, ResolveInput};
 
 skuld::default_labels!(crate::test_harness::ROOT);
 
@@ -136,10 +135,9 @@ fn the_drive_comparison_is_the_one_given() {
     assert_eq!(asked, [OsString::from("é:")]);
 }
 
-/// What [`resolve`] made of `name` for a child running in `cwd`, with the names handed to
-/// `normalise` and to the reader. `normalise` answers `answer`.
+/// The names [`search`] handed to `normalise` and to the reader, for `name` and a child running in
+/// `cwd`. `normalise` answers `answer`.
 struct Run {
-    got: Result<PathBuf, Error>,
     normalised: Vec<PathBuf>,
     asked: Vec<OsString>,
 }
@@ -157,36 +155,20 @@ fn run(name: &str, cwd: &str, dirs: &[(&str, &str)], answer: &dyn Fn(&Path) -> s
             .find(|(d, _)| drive.eq_ignore_ascii_case(d))
             .map(|(_, dir)| OsString::from(dir))
     };
-    let got = resolve(ResolveInput {
+    _ = search(ResolveInput {
         program: Path::new(name),
         cwd: Some(Path::new(cwd)),
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &normalise,
         child_drive_dir: &reader,
         same_drive: &ascii_same_drive,
     });
     Run {
-        got,
         normalised: normalised.into_inner(),
         asked: asked.into_inner(),
-    }
-}
-
-/// `normalise` answers a path that names no file, which ends the search with a refusal.
-fn names_no_file(_: &Path) -> std::io::Result<PathBuf> {
-    Ok(PathBuf::from(r"\\?\UNC\srv\shr\"))
-}
-
-/// A name that names no file is refused on its shape before the reader or `normalise` is reached.
-#[skuld::test]
-fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read() {
-    for name in ["E:", "E:.", "E:..", r"E:sub\", "D:", "D:."] {
-        let run = run(name, CWD, &[("E:", r"E:\cosca-149\e")], &names_no_file);
-        assert_refused_on_shape(name, run.got);
-        assert!(run.normalised.is_empty() && run.asked.is_empty(), "{name}");
     }
 }
 

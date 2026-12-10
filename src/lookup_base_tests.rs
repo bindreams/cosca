@@ -2,6 +2,8 @@
 
 use super::*;
 #[cfg(unix)]
+use crate::lookup::lookup_tests::assert_unexamined;
+#[cfg(unix)]
 use crate::test_groups::{root, Group};
 
 skuld::default_labels!(crate::test_harness::ROOT);
@@ -61,18 +63,18 @@ fn an_absolute_name_needs_no_base() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let got = resolve(ResolveInput {
+    let got = search(ResolveInput {
         program: &tool,
         cwd: None,
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: cfg!(windows),
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap(), tool);
+    assert_eq!(got.unwrap().unwrap().0.path, tool);
 }
 
 /// A bare name is searched on `PATH` alone, so it needs no base either.
@@ -87,18 +89,18 @@ fn a_bare_name_needs_no_base() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let got = resolve(ResolveInput {
+    let got = search(ResolveInput {
         program: Path::new("tool"),
         cwd: None,
         system_dirs: &no_system_dirs,
         path_var: Some(dir.path().as_os_str()),
         windows: cfg!(windows),
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap(), tool);
+    assert_eq!(got.unwrap().unwrap().0.path, tool);
 }
 
 /// Win32 reads a name starting with two separators as UNC. One that parses no share names no
@@ -113,19 +115,8 @@ fn a_unc_shaped_name_with_no_share_is_refused() {
         r"/\tool.exe",
         r"\\srv\\x.exe",
     ] {
-        let got = resolve(ResolveInput {
-            program: Path::new(name),
-            cwd: None,
-            system_dirs: &no_system_dirs,
-            path_var: None,
-            windows: true,
-            loadable_only: false,
-            normalise: &as_written,
-            child_drive_dir: &no_drive_dir,
-            same_drive: &ascii_same_drive,
-        });
-        match got {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e}"),
+        match refusal(OsStr::new(name), true) {
+            Some(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e}"),
             other => panic!("{name:?} must be refused, got {other:?}"),
         }
     }
@@ -205,7 +196,7 @@ fn a_lone_surrogate_is_a_drive() {
 #[skuld::test]
 fn a_digit_drive_is_drive_relative_everywhere() {
     let name = OsStr::new("1:tool.exe");
-    assert_eq!(classify(name, true), Shape::Located);
+    assert_eq!(shape(name, true), Shape::Located);
     assert!(is_drive_relative(name, true));
     assert!(!is_absolute_name(name, true));
     assert!(needs_base(name, true));
@@ -225,13 +216,13 @@ fn a_leading_separator_is_never_a_drive_prefix() {
 #[skuld::test]
 #[should_panic(expected = "needs a base")]
 fn a_located_name_without_a_base_is_a_contract_violation() {
-    _ = resolve(ResolveInput {
+    _ = search(ResolveInput {
         program: Path::new(r"sub\tool"),
         cwd: None,
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
@@ -291,27 +282,29 @@ fn a_candidate_is_accepted_when_fully_qualified() {
     }
 }
 
-/// Joins two directories into the `PATH` value [`search_tool`]'s `windows: true` parses. Not
+/// Joins directories into the `PATH` value [`search_tool`]'s `windows: true` parses. Not
 /// `std::env::join_paths`, which uses the host's `:`. Each entry is quoted, which
 /// [`split_path_var_windows`] copies through literally, so a `;` in an ambient `TMPDIR` cannot split
 /// an entry.
 ///
-/// Panics on a `"` in either path: the grammar has no escape for one, and NTFS forbids it in a name.
+/// Panics on a `"` in any path: the grammar has no escape for one, and NTFS forbids it in a name.
 #[cfg(unix)]
-fn windows_path_var(first: &Path, second: &Path) -> std::ffi::OsString {
+fn windows_path_var(dirs: &[&Path]) -> std::ffi::OsString {
     use std::os::unix::ffi::OsStrExt;
-    for dir in [first, second] {
+    let mut path = std::ffi::OsString::new();
+    for (at, dir) in dirs.iter().enumerate() {
         assert!(
             !dir.as_os_str().as_bytes().contains(&b'"'),
             "precondition: {dir:?} must not contain a `\"` — NTFS forbids it, and the Windows \
              PATH grammar cannot express one"
         );
+        if at > 0 {
+            path.push(";");
+        }
+        path.push("\"");
+        path.push(dir);
+        path.push("\"");
     }
-    let mut path = std::ffi::OsString::from("\"");
-    path.push(first);
-    path.push("\";\"");
-    path.push(second);
-    path.push("\"");
     path
 }
 
@@ -321,8 +314,8 @@ fn windows_path_var_resolves_two_ordinary_directories() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     std::fs::write(second.path().join("tool.exe"), b"x").unwrap();
-    let path = windows_path_var(first.path(), second.path());
-    assert_eq!(search_tool(&path, false).unwrap(), second.path().join("tool.exe"));
+    let got = search_tool(&[first.path(), second.path()], true, &ErrorPolicy::STOP);
+    assert_eq!(got.unwrap(), Some(second.path().join("tool.exe")));
 }
 
 /// An ambient `TMPDIR` containing the `PATH` separator must not merge two entries into one.
@@ -332,15 +325,15 @@ fn windows_path_var_resolves_a_directory_whose_name_contains_the_separator() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::Builder::new().prefix("has;semicolon").tempdir().unwrap();
     std::fs::write(second.path().join("tool.exe"), b"x").unwrap();
-    let path = windows_path_var(first.path(), second.path());
-    assert_eq!(search_tool(&path, false).unwrap(), second.path().join("tool.exe"));
+    let got = search_tool(&[first.path(), second.path()], true, &ErrorPolicy::STOP);
+    assert_eq!(got.unwrap(), Some(second.path().join("tool.exe")));
 }
 
 #[cfg(unix)]
 #[skuld::test]
 #[should_panic(expected = "must not contain a `\"`")]
 fn windows_path_var_refuses_a_component_holding_a_quote() {
-    windows_path_var(Path::new("/tmp/has\"quote"), Path::new("/tmp/b"));
+    windows_path_var(&[Path::new("/tmp/has\"quote"), Path::new("/tmp/b")]);
 }
 
 /// A `PATH` entry whose candidate cannot be checked, followed by one that holds the name.
@@ -349,7 +342,7 @@ fn windows_path_var_refuses_a_component_holding_a_quote() {
 /// kernel's loop limit is not a DAC (discretionary access control) decision, which no capability
 /// overrides. The precondition, a candidate `is_absence` cannot call absent, is asserted.
 #[cfg(unix)]
-fn loop_then_open() -> (tempfile::TempDir, PathBuf, std::ffi::OsString) {
+fn loop_then_open() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let looping = root.path().join("loop");
     std::os::unix::fs::symlink("loop", &looping).unwrap();
@@ -362,8 +355,7 @@ fn loop_then_open() -> (tempfile::TempDir, PathBuf, std::ffi::OsString) {
         !is_absence(&e),
         "precondition: {candidate:?} must be undeterminable, not a definite absence: {e}"
     );
-    let path = windows_path_var(&looping, &open);
-    (root, open, path)
+    (root, looping, open)
 }
 
 /// A `chmod 0o000` directory, and the guard that unlocks it on drop.
@@ -391,7 +383,7 @@ impl Locked {
 /// empty directory. Callers therefore run in a fixture [`crate::test_child::run_fixture`] started
 /// without it, and the precondition is asserted.
 #[cfg(unix)]
-fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf, std::ffi::OsString) {
+fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf) {
     let root = crate::test_child::fixture_scratch_tempdir();
     let locked = root.path().join("locked");
     let open = root.path().join("open");
@@ -407,23 +399,30 @@ fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf, std::ffi::OsString
         "precondition: {candidate:?} must be denied to this caller, not {e} — did the caller \
          forget run_fixture?"
     );
-    let path = windows_path_var(&locked.0, &open);
-    (root, locked, open, path)
+    (root, locked, open)
 }
 
+/// `tool.exe` searched in `dirs` under `policy`, on the given grammar: one candidate, `tool.exe`, on
+/// either.
 #[cfg(unix)]
-fn search_tool(path_var: &OsStr, loadable_only: bool) -> Result<PathBuf, Error> {
-    resolve(ResolveInput {
-        program: Path::new("tool"),
+fn search_tool(dirs: &[&Path], windows: bool, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
+    let path_var = if windows {
+        windows_path_var(dirs)
+    } else {
+        std::env::join_paths(dirs).unwrap()
+    };
+    search(ResolveInput {
+        program: Path::new("tool.exe"),
         cwd: None,
         system_dirs: &no_system_dirs,
-        path_var: Some(path_var),
-        windows: true,
-        loadable_only,
+        path_var: Some(&path_var),
+        windows,
+        policy,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
+    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 /// The env var [`stat_errno_via_grandchild`] sets `fixture_stat_errno_probe`'s target to.
@@ -478,72 +477,136 @@ fn stat_errno_via_grandchild(target: &Path) -> Option<i32> {
     (errno != 0).then_some(errno)
 }
 
-/// Under `loadable_only`, a candidate whose existence cannot be determined fails the search closed:
-/// the entry after it must not win because a check errored. Uid-independent: passes as root and as
-/// any other caller alike.
+/// The default policy stops at an entry it cannot examine, though a later entry holds the program.
+/// Uid-independent (`ELOOP`).
+///
+/// Mutant: the entry is passed over.
 #[cfg(unix)]
 #[skuld::test]
-fn an_undeterminable_candidate_fails_a_loadable_only_search_closed() {
-    let (_root, _open, path) = loop_then_open();
-    match search_tool(&path, true) {
-        Err(e @ Error::Io(_)) => assert_eq!(crate::error::first_os_code(&e), Some(libc::ELOOP), "{e}"),
-        other => panic!("a loadable_only search must not skip an undeterminable candidate: {other:?}"),
+fn stop_ends_at_unexaminable_entry() {
+    let (_root, looping, open) = loop_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::STOP);
+        assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
     }
 }
 
-/// The `EACCES` twin of [`an_undeterminable_candidate_fails_a_loadable_only_search_closed`]: the
-/// production case (the `resolve.rs` arm that stops a POSIX or loadable_only search). Runs in a re-exec.
+/// The `EACCES` twin of [`stop_ends_at_unexaminable_entry`]. Runs in a re-exec, as a caller with no
+/// DAC bypass.
 #[cfg(unix)]
 #[skuld::test]
-fn a_denied_candidate_fails_a_loadable_only_search_closed() {
-    crate::test_child::run_fixture(crate::test_child::fixture_path!(
-        fixture_a_denied_candidate_fails_a_loadable_only_search_closed
-    ));
+fn stop_ends_at_denied_entry() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(fixture_stop_ends_at_denied_entry));
 }
 
-/// The child half of [`a_denied_candidate_fails_a_loadable_only_search_closed`]; inert unless
-/// [`crate::test_child::run_fixture`] started it.
+/// The child half of [`stop_ends_at_denied_entry`]; inert unless [`crate::test_child::run_fixture`]
+/// started it.
 #[cfg(unix)]
 #[skuld::test]
-fn fixture_a_denied_candidate_fails_a_loadable_only_search_closed() {
+fn fixture_stop_ends_at_denied_entry() {
     if !crate::test_child::is_fixture_reexec() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
-    let (_root, _locked, _open, path) = locked_then_open();
-    match search_tool(&path, true) {
-        Err(e @ Error::Io(_)) => assert_eq!(crate::error::first_os_code(&e), Some(libc::EACCES), "{e}"),
-        other => panic!("a loadable_only search must not skip an undeterminable candidate: {other:?}"),
+    let (_root, locked, open) = locked_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&locked.0, &open], windows, &ErrorPolicy::STOP);
+        assert_unexamined(got, libc::EACCES, &[&locked.0, &locked.0.join("tool.exe")]);
     }
 }
 
-/// An ordinary spawn skips it and goes on, as before, so one `PATH` entry whose candidate cannot be
-/// checked does not break every unelevated spawn.
+/// Mutant: a passed-over entry still stops the search.
 #[cfg(unix)]
 #[skuld::test]
-fn an_undeterminable_candidate_is_skipped_by_an_ordinary_search() {
-    let (_root, open, path) = loop_then_open();
-    assert_eq!(search_tool(&path, false).unwrap(), open.join("tool.exe"));
+fn pass_over_any_finds_later() {
+    let (_root, looping, open) = loop_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::PASS_OVER_ANY);
+        assert_eq!(got.unwrap(), Some(open.join("tool.exe")), "windows: {windows}");
+    }
 }
 
-/// The `EACCES` twin of [`an_undeterminable_candidate_is_skipped_by_an_ordinary_search`]: the
-/// production case (`resolve.rs`'s `Err(e) => log::warn!(...)` skip arm). Runs in a re-exec.
+/// `PASS_OVER_DENIED` passes over the host's denied code. Runs in a re-exec, as a caller with no DAC
+/// bypass.
+///
+/// Mutant: `PASS_OVER_DENIED` holds another code.
 #[cfg(unix)]
 #[skuld::test]
-fn a_denied_candidate_is_skipped_by_an_ordinary_search() {
-    crate::test_child::run_fixture(crate::test_child::fixture_path!(
-        fixture_a_denied_candidate_is_skipped_by_an_ordinary_search
-    ));
+fn pass_over_denied_finds_later() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(fixture_pass_over_denied_finds_later));
 }
 
-/// The child half of [`a_denied_candidate_is_skipped_by_an_ordinary_search`].
+/// The child half of [`pass_over_denied_finds_later`].
 #[cfg(unix)]
 #[skuld::test]
-fn fixture_a_denied_candidate_is_skipped_by_an_ordinary_search() {
+fn fixture_pass_over_denied_finds_later() {
     if !crate::test_child::is_fixture_reexec() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
-    let (_root, _locked, open, path) = locked_then_open();
-    assert_eq!(search_tool(&path, false).unwrap(), open.join("tool.exe"));
+    let (_root, locked, open) = locked_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&locked.0, &open], windows, &ErrorPolicy::PASS_OVER_DENIED);
+        assert_eq!(got.unwrap(), Some(open.join("tool.exe")), "windows: {windows}");
+    }
+}
+
+/// Under `Absent`, a search that passed over an entry and found nothing is a miss.
+///
+/// Mutant: the passed-over error ends the search whatever the miss.
+#[cfg(unix)]
+#[skuld::test]
+fn pass_over_any_then_absent() {
+    let (_root, looping, _open) = loop_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&looping], windows, &ErrorPolicy::PASS_OVER_ANY);
+        assert_eq!(got.unwrap(), None, "windows: {windows}");
+    }
+}
+
+/// Under `FirstError`, a search that passed over two entries and found nothing ends with the first
+/// one's error. Both entries are under the locked directory, so neither can be searched. Runs in a
+/// re-exec, as a caller with no DAC bypass.
+///
+/// Mutants: the search answers `Ok(None)` whatever the miss; the last passed-over entry is reported.
+#[cfg(unix)]
+#[skuld::test]
+fn pass_over_denied_then_first_error() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(
+        fixture_pass_over_denied_then_first_error
+    ));
+}
+
+/// The child half of [`pass_over_denied_then_first_error`].
+#[cfg(unix)]
+#[skuld::test]
+fn fixture_pass_over_denied_then_first_error() {
+    if !crate::test_child::is_fixture_reexec() {
+        return; // picked up by an ordinary suite run — deliberately inert
+    }
+    let (_root, locked, open) = locked_then_open();
+    let (first, second) = (locked.0.join("a"), locked.0.join("b"));
+    let denied = std::fs::metadata(second.join("tool.exe")).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(libc::EACCES), "precondition: {denied}");
+    let empty = open.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for windows in [false, true] {
+        let got = search_tool(&[&first, &second, &empty], windows, &ErrorPolicy::PASS_OVER_DENIED);
+        let report = assert_unexamined(got, libc::EACCES, &[&first, &first.join("tool.exe")]);
+        assert!(report.contains("no later entry holds the program"), "{report}");
+        assert!(!report.contains(&format!("{second:?}")), "{report}");
+    }
+}
+
+/// A code the policy does not list stops the search as the default does.
+///
+/// Mutant: any code is passed over.
+#[cfg(unix)]
+#[skuld::test]
+fn pass_over_unlisted_code_stops() {
+    let (_root, looping, open) = loop_then_open();
+    for windows in [false, true] {
+        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::pass_over([libc::EACCES]));
+        assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
+    }
 }
 
 /// A POSIX search stops at an entry that is denied to the caller, with `PermissionDenied`, though
@@ -566,7 +629,7 @@ fn fixture_a_denied_entry_stops_a_posix_search_with_permission_denied() {
     if !crate::test_child::is_fixture_reexec() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
-    let (_root, locked, open, _windows_path) = locked_then_open();
+    let (_root, locked, open) = locked_then_open();
     let path = std::env::join_paths([&locked.0, &open]).unwrap();
     match super::posix::lookup(Path::new("tool.exe"), None, Some(&path)) {
         Err(e @ Error::Io(_)) => {
@@ -597,7 +660,7 @@ fn fixture_a_directory_that_cannot_be_searched_is_permission_denied_for_a_locate
     if !crate::test_child::is_fixture_reexec() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
-    let (_root, locked, _open, _path) = locked_then_open();
+    let (_root, locked, _open) = locked_then_open();
     match super::posix::lookup(Path::new("./tool.exe"), Some(&locked.0), None) {
         Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e:?}"),
         other => panic!("a directory that cannot be searched must be the error: {other:?}"),
@@ -626,7 +689,7 @@ fn fixture_a_denied_candidate_is_denied_by_an_exec_child() {
     if !crate::test_child::is_fixture_reexec() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
-    let (_root, locked, open, _path) = locked_then_open();
+    let (_root, locked, open) = locked_then_open();
     assert_eq!(
         stat_errno_via_grandchild(&open.join("tool.exe")),
         None,
@@ -677,31 +740,13 @@ fn only_definite_misses_count_as_absent() {
 #[skuld::test]
 #[should_panic(expected = "must be fully qualified")]
 fn a_relative_windows_base_is_a_contract_violation() {
-    _ = resolve(ResolveInput {
+    _ = search(ResolveInput {
         program: Path::new(r"sub\tool.exe"),
         cwd: Some(Path::new("rel")),
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: false,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    });
-}
-
-/// `loadable_only` is a Windows rule; asking for it on the POSIX grammar is a contract violation.
-#[cfg(debug_assertions)] // the contract is a debug assertion: release has none to trigger
-#[skuld::test]
-#[should_panic(expected = "loadable_only is a Windows rule")]
-fn loadable_only_on_the_posix_grammar_is_a_contract_violation() {
-    _ = resolve(ResolveInput {
-        program: Path::new("tool"),
-        cwd: None,
-        system_dirs: &no_system_dirs,
-        path_var: None,
-        windows: false,
-        loadable_only: true,
+        policy: &ErrorPolicy::STOP,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
@@ -720,18 +765,18 @@ fn a_candidate_made_verbatim_by_its_base_is_normalised() {
         seen.borrow_mut().push(p.to_path_buf());
         Ok(tool.clone())
     };
-    let got = resolve(ResolveInput {
+    let got = search(ResolveInput {
         program: Path::new(r"sub.\tool.exe"),
         cwd: Some(Path::new(r"\\?\C:\d")),
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &normalise,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap(), tool);
+    assert_eq!(got.unwrap().unwrap().0.path, tool);
     assert_eq!(*seen.borrow(), [PathBuf::from(r"\\?\C:\d\sub.\tool.exe")]);
 }
 
@@ -744,13 +789,13 @@ fn a_candidate_made_verbatim_by_its_base_is_joined_as_written() {
         seen.borrow_mut().push(p.to_path_buf());
         Ok(p.to_path_buf())
     };
-    _ = resolve(ResolveInput {
+    _ = search(ResolveInput {
         program: Path::new(r"..\..\..\t.exe"),
         cwd: Some(Path::new(r"\\?\UNC\srv\shr\d")),
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &normalise,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
@@ -763,13 +808,13 @@ fn a_candidate_made_verbatim_by_its_base_is_joined_as_written() {
 fn a_rooted_name_on_a_verbatim_base_is_refused() {
     let never = |p: &Path| -> std::io::Result<PathBuf> { panic!("{p:?} must not be probed") };
     for cwd in [r"\\?\UNC\srv\shr\d", r"\\?\C:\d"] {
-        let got = resolve(ResolveInput {
+        let got = check_base(&ResolveInput {
             program: Path::new(r"\t.exe"),
             cwd: Some(Path::new(cwd)),
             system_dirs: &no_system_dirs,
             path_var: None,
             windows: true,
-            loadable_only: false,
+            policy: &ErrorPolicy::STOP,
             normalise: &never,
             child_drive_dir: &no_drive_dir,
             same_drive: &ascii_same_drive,
@@ -789,19 +834,19 @@ fn only_a_verbatim_base_makes_a_candidate_normalised() {
         (r"\\?\C:\d\sub.\tool.exe", None),
         (r"sub.\tool.exe", Some(Path::new(r"C:\d"))),
     ] {
-        let got = resolve(ResolveInput {
+        let got = search(ResolveInput {
             program: Path::new(program),
             cwd,
             system_dirs: &no_system_dirs,
             path_var: None,
             windows: true,
-            loadable_only: false,
+            policy: &ErrorPolicy::STOP,
             normalise: &never,
             child_drive_dir: &no_drive_dir,
             same_drive: &ascii_same_drive,
         });
         match got {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{program:?}: {e}"),
+            Ok(None) => {}
             other => panic!("{program:?} must miss, got {other:?}"),
         }
     }
@@ -814,19 +859,19 @@ fn a_verbatim_search_directory_is_taken_as_written() {
     let never = |p: &Path| -> std::io::Result<PathBuf> { panic!("{p:?} must not be normalised") };
     let system = [PathBuf::from(r"\\?\C:\a\..\b")];
     let system_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system.to_vec()) };
-    let got = resolve(ResolveInput {
+    let got = search(ResolveInput {
         program: Path::new("tool"),
         cwd: None,
         system_dirs: &system_fn,
         path_var: Some(OsStr::new(r"\\?\C:\x\bin.")),
         windows: true,
-        loadable_only: false,
+        policy: &ErrorPolicy::STOP,
         normalise: &never,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
     match got {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        Ok(None) => {}
         other => panic!("nothing is on disk there, got {other:?}"),
     }
 }
@@ -851,13 +896,13 @@ fn a_verbatim_unc_marker_needs_a_backslash() {
 fn a_normalised_candidate_that_names_no_file_is_refused() {
     for completed in [r"\\?\UNC\srv\t.exe", r"\\?\UNC\t.exe", r"\\?\t.exe"] {
         let normalise = |_: &Path| Ok(PathBuf::from(completed));
-        let got = resolve(ResolveInput {
+        let got = check_base(&ResolveInput {
             program: Path::new(r"..\..\t.exe"),
             cwd: Some(Path::new(r"\\?\UNC\srv\shr\d")),
             system_dirs: &no_system_dirs,
             path_var: None,
             windows: true,
-            loadable_only: false,
+            policy: &ErrorPolicy::STOP,
             normalise: &normalise,
             child_drive_dir: &no_drive_dir,
             same_drive: &ascii_same_drive,

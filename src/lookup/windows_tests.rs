@@ -1,51 +1,340 @@
+use super::windows_completion_tests::empty_env;
 use super::*;
+use crate::child::spawn::windows_raw::env_block::ChildEnv;
 use crate::command::EnvOp;
-use crate::resolve::no_drive_dir;
+use crate::lookup::lookup_tests::assert_refused_on_shape;
+use crate::lookup::{no_system_dirs, ErrorPolicy, Target};
+use std::cell::Cell;
 use std::ffi::OsString;
-use std::path::Path;
 
-/// Resolve against the PATH `ops` give a child of this process, as a spawn does.
-fn resolve_with(exe: &Path, cmd_cwd: Option<&Path>, ops: &[EnvOp]) -> Result<PathBuf, Error> {
-    let snapshot = EnvSnapshot::read().unwrap();
-    let block = EnvSnapshot::from_block(ChildEnv::capture(&snapshot, ops).into_block()?);
-    let base = effective_cwd(cmd_cwd, &DriveDirs::new(&snapshot), || {
-        std::env::current_dir().map_err(Error::Io)
-    })?;
-    let path = block.var(OsStr::new("PATH"));
-    resolve_executable(exe, Some(&base), &no_drive_dir, path.as_deref())
+/// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
+fn no_query() -> Result<Vec<PathBuf>, Error> {
+    panic!("system_dirs must not be queried for a name that is not bare")
 }
 
-/// A snapshot holding `base` in order.
-fn snapshot(base: &[(OsString, OsString)]) -> EnvSnapshot {
-    let mut block = Vec::new();
-    for (key, val) in base {
-        block.extend(key.encode_wide());
-        block.push(u16::from(b'='));
-        block.extend(val.encode_wide());
-        block.push(0);
+/// A drive letter other than `path`'s.
+fn other_drive(path: &Path) -> char {
+    match path.to_str().unwrap().chars().next().unwrap().to_ascii_uppercase() {
+        'Q' => 'R',
+        _ => 'Q',
     }
-    block.push(0);
-    EnvSnapshot::from_block(block)
 }
 
-fn build_env_block_from(base: &[(OsString, OsString)], ops: &[EnvOp]) -> Result<Vec<u16>, Error> {
-    ChildEnv::capture(&snapshot(base), ops).into_block()
+// `find_with`: the base and the program from one reading of this process's state =====
+
+/// Base `D:sub` and program `D:tool`, with `=D:` naming one directory in this process's environment
+/// and in the child's: both complete onto it from one probe.
+#[skuld::test]
+fn drive_dir_probed_once_for_base_and_program() {
+    thread_local! {
+        static PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+    fn probe(path: &Path) -> bool {
+        PROBES.with(|p| p.set(p.get() + 1));
+        path.is_dir()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
+    let d = other_drive(dir.path());
+    let pairs = [(format!("={d}:"), dir.path().as_os_str().to_os_string())];
+    let process_env = EnvSnapshot::from_pairs(pairs.clone()).unwrap();
+    let child_env = EnvSnapshot::from_pairs(pairs).unwrap();
+    let got = find_with(
+        OsStr::new(&format!("{d}:tool")),
+        Some(Path::new(&format!("{d}:sub"))),
+        &child_env,
+        &ErrorPolicy::STOP,
+        Host {
+            process_cwd: &mut || Ok(dir.path().to_path_buf()),
+            process_env: &process_env,
+            system_dirs: &no_query,
+            is_dir: probe,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        got,
+        Some(Target {
+            file: dir.path().join("tool.exe"),
+            dir: Some(dir.path().join("sub")),
+        })
+    );
+    assert_eq!(PROBES.with(Cell::get), 1);
 }
 
-/// The name was accepted and searched, and nothing matched — `NotFound`, never a shape refusal.
-/// A bare `is_err()` cannot tell the two apart, which is how the kind drifted unnoticed before;
-/// see `crate::resolve`'s module doc for the rule.
-fn assert_not_found(got: Result<PathBuf, Error>) {
+/// With no base, this process's cwd is read once, and is both the directory and the base of a
+/// relative name.
+#[skuld::test]
+fn process_cwd_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin").join("tool"), b"x").unwrap();
+    let reads = Cell::new(0);
+    let got = find_with(
+        OsStr::new(r"bin\tool"),
+        None,
+        &empty_env(),
+        &ErrorPolicy::STOP,
+        Host {
+            process_cwd: &mut || {
+                reads.set(reads.get() + 1);
+                Ok(dir.path().to_path_buf())
+            },
+            process_env: &empty_env(),
+            system_dirs: &no_query,
+            is_dir: Path::is_dir,
+        },
+    )
+    .unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(
+        got,
+        Some(Target {
+            file: dir.path().join(r"bin\tool"),
+            dir: Some(dir.path().to_path_buf()),
+        })
+    );
+}
+
+/// A relative base is completed against this process's cwd, and is not where a bare name is looked
+/// for: `PATH` is.
+#[skuld::test]
+fn relative_base_is_completed() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir(cwd.path().join("sub")).unwrap();
+    std::fs::write(cwd.path().join("sub").join("tool.exe"), b"x").unwrap();
+    let on_path = tempfile::tempdir().unwrap();
+    std::fs::write(on_path.path().join("tool.exe"), b"x").unwrap();
+    let got = find_with(
+        OsStr::new("tool"),
+        Some(Path::new("sub")),
+        &EnvSnapshot::from_pairs([("PATH", on_path.path())]).unwrap(),
+        &ErrorPolicy::STOP,
+        Host {
+            process_cwd: &mut || Ok(cwd.path().to_path_buf()),
+            process_env: &empty_env(),
+            system_dirs: &no_system_dirs,
+            is_dir: Path::is_dir,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        got,
+        Some(Target {
+            file: on_path.path().join("tool.exe"),
+            dir: Some(cwd.path().join("sub")),
+        })
+    );
+}
+
+/// `""` names no directory, whatever the name: the base's own error, before any search.
+#[skuld::test]
+fn bad_base_is_its_own_error() {
+    let on_path = tempfile::tempdir().unwrap();
+    std::fs::write(on_path.path().join("tool.exe"), b"x").unwrap();
+    let env = EnvSnapshot::from_pairs([("PATH", on_path.path())]).unwrap();
+    for program in ["tool", r"bin\tool", r"C:\t\tool.exe"] {
+        let got = find_with(
+            OsStr::new(program),
+            Some(Path::new("")),
+            &env,
+            &ErrorPolicy::STOP,
+            Host {
+                process_cwd: &mut || panic!("{program:?}: must not read the cwd"),
+                process_env: &empty_env(),
+                system_dirs: &no_system_dirs,
+                is_dir: Path::is_dir,
+            },
+        );
+        match got {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{program:?}: {e}");
+                assert_eq!(e.to_string(), "current_dir(\"\") names no directory", "{program:?}");
+            }
+            other => panic!("{program:?}: expected Io(NotFound), got {other:?}"),
+        }
+    }
+}
+
+/// `got` is the error of `base`, naming it.
+fn assert_base_error<T: std::fmt::Debug>(base: &Path, got: Result<T, Error>) {
     match got {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        other => panic!("a search miss must be Io(NotFound), got {other:?}"),
+        Err(e) => {
+            let report = crate::error::Report(&e).to_string();
+            assert!(report.contains(&format!("{base:?}")), "{base:?}: {report}");
+        }
+        other => panic!("{base:?}: expected the base's error, got {other:?}"),
     }
 }
 
-/// [`resolve_executable_in`]'s `system_dirs` for a test with no system directories to search —
-/// `PATH` only.
-fn no_system_dirs() -> Result<Vec<PathBuf>, Error> {
-    Ok(Vec::new())
+/// A relative name on a base that is missing, or is a file, is the base's error naming the base,
+/// not a miss. A bare name and an absolute one are not read against it.
+#[skuld::test]
+fn unusable_base_is_its_own_error_for_a_relative_name() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let missing = root.path().join("does-not-exist");
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("tool.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    for base in [&missing, &file] {
+        assert_base_error(base, find_in(Path::new(r"bin\tool"), base, &no_query, None));
+        let pv = bin.path().as_os_str();
+        assert_eq!(
+            find_in(Path::new("tool"), base, &no_system_dirs, Some(pv)).unwrap(),
+            Some(tool.clone())
+        );
+        assert_eq!(find_in(&tool, base, &no_query, None).unwrap(), Some(tool.clone()));
+    }
+}
+
+/// A rooted name (`\tool`) is read against its base's drive, so it is a relative name too: on a
+/// missing base it is the base's error, not a miss.
+#[skuld::test]
+fn unusable_base_is_its_own_error_for_a_rooted_name() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("does-not-exist");
+    assert_base_error(
+        &missing,
+        find_in(Path::new(r"\cosca-1091-tool"), &missing, &no_query, None),
+    );
+}
+
+/// `got` is `InvalidInput`: refused, not the base's error.
+fn assert_invalid_input<T: std::fmt::Debug>(what: &str, got: Result<T, Error>) {
+    match got {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+        other => panic!("{what}: must be refused as InvalidInput, got {other:?}"),
+    }
+}
+
+/// A rooted name on a verbatim base names no file whatever is on disk (Win32 completes it off the
+/// base's volume), so it is refused before the base is probed: a missing base does not turn it
+/// into the base's error.
+#[skuld::test]
+fn a_rooted_name_on_a_missing_verbatim_base_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = PathBuf::from(format!(r"\\?\{}\does-not-exist", root.path().display()));
+    assert_invalid_input(
+        &format!("{missing:?}"),
+        find_in(Path::new(r"\tool.exe"), &missing, &no_query, None),
+    );
+}
+
+/// A relative name whose `..` climbs past a verbatim share is refused before the base is probed:
+/// the made-up server is never looked for on the network.
+#[skuld::test]
+fn a_climb_past_a_missing_verbatim_share_is_refused() {
+    let base = Path::new(r"\\?\UNC\srv\shr\d");
+    assert_invalid_input(
+        &format!("{base:?}"),
+        find_in(Path::new(r"..\..\tool.exe"), base, &no_query, None),
+    );
+}
+
+/// A name `classify` refuses is `InvalidInput` whatever the base, before the base is completed: a
+/// bad base is not looked at, and with none this process's cwd is not read.
+#[skuld::test]
+fn refused_name_is_refused_before_the_base() {
+    for program in ["", "..", r"bin\", r"\\tool.exe", "to\0ol"] {
+        for base in [None, Some(Path::new("")), Some(Path::new("sub"))] {
+            let got = find_with(
+                OsStr::new(program),
+                base,
+                &empty_env(),
+                &ErrorPolicy::STOP,
+                Host {
+                    process_cwd: &mut || panic!("{program:?} on {base:?}: must not read the cwd"),
+                    process_env: &empty_env(),
+                    system_dirs: &no_query,
+                    is_dir: |path| panic!("{path:?} must not be probed"),
+                },
+            );
+            assert_refused_on_shape(program, got);
+        }
+    }
+}
+
+/// A drive-relative name that names no file is refused before its drive's directory or this
+/// process's cwd is read.
+#[skuld::test]
+fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read() {
+    let child_env = EnvSnapshot::from_pairs([("=E:", r"E:\cosca-149\e")]).unwrap();
+    for name in ["E:", "E:.", "E:..", r"E:sub\", "D:", "D:."] {
+        let got = find_with(
+            OsStr::new(name),
+            Some(Path::new(r"D:\cosca-149\work")),
+            &child_env,
+            &ErrorPolicy::STOP,
+            Host {
+                process_cwd: &mut || panic!("{name:?}: must not read the cwd"),
+                process_env: &child_env,
+                system_dirs: &no_query,
+                is_dir: |path| panic!("{path:?} must not be probed"),
+            },
+        );
+        assert_refused_on_shape(name, got);
+    }
+}
+
+/// The public `find` refuses a NUL in an environment pair, as a spawn refuses it.
+#[skuld::test]
+fn find_refuses_a_nul_in_the_environment() {
+    match find(OsStr::new("tool"), None, [("PATH", "a\0b")], &ErrorPolicy::STOP) {
+        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
+        other => panic!("expected Io(InvalidInput), got {other:?}"),
+    }
+}
+
+// Lookup rules, through `find_with` =====
+
+/// [`find_with`] over this process's real state, for a child with the environment `env`: the file.
+fn find_real(program: &Path, base: Option<&Path>, env: &EnvSnapshot) -> Result<Option<PathBuf>, Error> {
+    find_with(
+        program.as_os_str(),
+        base,
+        env,
+        &ErrorPolicy::STOP,
+        Host {
+            process_cwd: &mut || std::env::current_dir().map_err(Error::Io),
+            process_env: &EnvSnapshot::read()?,
+            system_dirs: &windows_system_dirs,
+            is_dir: Path::is_dir,
+        },
+    )
+    .map(|found| found.map(|t| t.file))
+}
+
+/// [`find_real`] for a child given `ops` over this process's environment, as a spawn builds it.
+fn find_with_ops(program: &Path, base: Option<&Path>, ops: &[EnvOp]) -> Result<Option<PathBuf>, Error> {
+    let child = ChildEnv::capture(&EnvSnapshot::read()?, ops).into_block()?;
+    find_real(program, base, &EnvSnapshot::from_block(child))
+}
+
+/// [`find_with`] from the fully qualified `base`, which reads nothing of this process's, searching
+/// `system_dirs` and then `path`: the file.
+fn find_in(
+    program: &Path,
+    base: &Path,
+    system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
+    path: Option<&OsStr>,
+) -> Result<Option<PathBuf>, Error> {
+    let env = EnvSnapshot::from_pairs(path.map(|p| ("PATH", p)))?;
+    find_with(
+        program.as_os_str(),
+        Some(base),
+        &env,
+        &ErrorPolicy::STOP,
+        Host {
+            process_cwd: &mut || panic!("a fully qualified base reads no cwd"),
+            process_env: &empty_env(),
+            system_dirs,
+            is_dir: Path::is_dir,
+        },
+    )
+    .map(|found| found.map(|t| t.file))
 }
 
 /// There is no "absolute and exists -> return unchanged" shortcut: an absolute path goes through
@@ -54,12 +343,37 @@ fn no_system_dirs() -> Result<Vec<PathBuf>, Error> {
 ///
 /// This cannot gate the located `.exe`-appending rule: `current_exe()` ends in `.exe` on Windows,
 /// so it takes the already-has-a-loadable-extension branch. The extensionless and
-/// unrelated-extension cases are gated in `crate::resolve`'s own tests, which force
+/// unrelated-extension cases are gated in `crate::lookup`'s own tests, which force
 /// `windows: true` and so run on every host.
 #[skuld::test]
 fn resolve_an_absolute_path_to_an_existing_image_yields_that_path() {
     let me = std::env::current_exe().unwrap();
-    assert_eq!(resolve_with(&me, None, &[]).unwrap(), me);
+    assert_eq!(find_with_ops(&me, None, &[]).unwrap(), Some(me));
+}
+
+/// `shape("")` is a bare name, and the `.exe` rule turned it into the single candidate `.exe`, so
+/// `executable("")` resolved to any file literally named `.exe` in a `PATH` or system directory,
+/// which is trivially plantable. An empty name names no file; it must fail closed on every axis.
+#[skuld::test]
+fn an_empty_program_never_resolves() {
+    let cwd = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join(".exe"), b"x").unwrap();
+    let pv = bin.path().as_os_str();
+    assert_refused_on_shape("", find_in(Path::new(""), cwd.path(), &no_system_dirs, Some(pv)));
+    assert_refused_on_shape("", find_in(Path::new(""), cwd.path(), &no_system_dirs, None));
+}
+
+/// With `..exe` planted beside it, `C:\t\.` used to resolve to that file. The directory it names is
+/// real and the plant is real, so nothing but the stem rule stops this one.
+#[skuld::test]
+fn a_dot_terminated_name_never_invents_a_planted_sibling() {
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = cwd.path().join("t");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("..exe"), b"x").unwrap();
+    let named = format!("{}/.", dir.display());
+    assert_refused_on_shape(&named, find_in(Path::new(&named), cwd.path(), &no_query, None));
 }
 #[skuld::test]
 fn resolve_bare_name_is_not_taken_from_base_cwd() {
@@ -69,53 +383,57 @@ fn resolve_bare_name_is_not_taken_from_base_cwd() {
     // Resolving it from the current directory is the binary-planting hazard this resolver exists
     // to avoid, so a matching file there with nothing in system_dirs or on PATH must NOT resolve.
     // `system_dirs` is empty here — this test is about base_cwd, not system-directory precedence,
-    // which has its own tests in `crate::resolve_tests`.
+    // which has its own tests in `crate::lookup::lookup_tests`.
     // Explicit base dir — no process-global SetCurrentDirectory, so parallel tests can't race.
-    assert_not_found(resolve_executable_in(
-        std::path::Path::new("sp_shadow"),
-        Some(dir.path()),
-        &no_system_dirs,
-        &no_drive_dir,
-        None,
-        false,
-    ));
+    assert_eq!(
+        find_in(std::path::Path::new("sp_shadow"), dir.path(), &no_system_dirs, None).unwrap(),
+        None
+    );
 }
 #[skuld::test]
 fn resolve_bare_extensionless_name_appends_exe() {
     // Pins the `.exe`-append rule only, not which directory supplies the match: `cmd` lives in
-    // `System32`, so system-directory search (`crate::resolve::ResolveInput::system_dirs`) may
+    // `System32`, so system-directory search (`crate::lookup::ResolveInput::system_dirs`) may
     // satisfy it before the ambient `PATH` is ever consulted.
-    let p = resolve_with(std::path::Path::new("cmd"), None, &[]).unwrap();
+    let p = find_with_ops(std::path::Path::new("cmd"), None, &[])
+        .unwrap()
+        .expect("found");
     assert!(
         p.is_absolute() && p.exists() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
         "{p:?}"
     );
 }
-// ── `resolve_executable` honors the CHILD's PATH, not the ambient one ──────────────────
+// ── The lookup honors the CHILD's PATH, not the ambient one ──────────────────
 //
-// `path_var`'s own doc (`crate::resolve::ResolveInput::path_var`) promises "the PATH the CHILD
-// will see, after env()/env_clear()", so `resolve_executable` must apply `Command::env_ops()`
-// rather than reading `std::env::var_os("PATH")`. cosca's std backend already threads `env_ops`
+// `path_var`'s own doc (`crate::lookup::ResolveInput::path_var`) promises "the PATH the CHILD
+// will see, after env()/env_clear()", so the lookup must search the environment `Command::env_ops()`
+// give the child rather than reading `std::env::var_os("PATH")`. cosca's std backend already threads `env_ops`
 // onto the child correctly (`apply_env` in `child::spawn.rs`); the raw backend must match it, not
 // silently search the PARENT's PATH while the child would see a different one.
 #[skuld::test]
-fn resolve_executable_honors_an_env_set_path_override() {
+fn find_honors_an_env_set_path_override() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_path.exe")).unwrap();
     let want = dir.path().join("sp_env_path.exe");
     // Positive control: with no env ops, the fabricated name is not on the ambient PATH at all, so
     // a pass below cannot be an accident of the ambient PATH already containing it.
-    assert_not_found(resolve_with(std::path::Path::new("sp_env_path"), None, &[]));
+    assert_eq!(
+        find_with_ops(std::path::Path::new("sp_env_path"), None, &[]).unwrap(),
+        None
+    );
 
     let ops = [EnvOp::Set(
         OsString::from("PATH"),
         dir.path().as_os_str().to_os_string(),
     )];
-    let got = resolve_with(std::path::Path::new("sp_env_path"), None, &ops);
-    assert_eq!(got.unwrap().canonicalize().unwrap(), want.canonicalize().unwrap());
+    let got = find_with_ops(std::path::Path::new("sp_env_path"), None, &ops);
+    assert_eq!(
+        got.unwrap().expect("found").canonicalize().unwrap(),
+        want.canonicalize().unwrap()
+    );
 }
 #[skuld::test]
-fn resolve_executable_path_key_match_is_case_insensitive() {
+fn find_path_key_match_is_case_insensitive() {
     // Windows env var names are case-insensitive; `Command::env("Path", ...)` must override the
     // same `PATH` the resolver consults, not silently coexist as a distinct key.
     let dir = tempfile::tempdir().unwrap();
@@ -125,18 +443,21 @@ fn resolve_executable_path_key_match_is_case_insensitive() {
         OsString::from("Path"),
         dir.path().as_os_str().to_os_string(),
     )];
-    let got = resolve_with(std::path::Path::new("sp_env_path_ci"), None, &ops);
-    assert_eq!(got.unwrap().canonicalize().unwrap(), want.canonicalize().unwrap());
+    let got = find_with_ops(std::path::Path::new("sp_env_path_ci"), None, &ops);
+    assert_eq!(
+        got.unwrap().expect("found").canonicalize().unwrap(),
+        want.canonicalize().unwrap()
+    );
 }
 // A fabricated name, never "cmd" or another well-known system binary, is required by both tests
-// below, because `resolve_executable` searches Windows system directories ahead of PATH (see
-// `crate::resolve::ResolveInput::system_dirs`'s doc). `cmd` genuinely lives in `System32`, so it
+// below, because the lookup searches Windows system directories ahead of PATH (see
+// `crate::lookup::ResolveInput::system_dirs`'s doc). `cmd` genuinely lives in `System32`, so it
 // keeps resolving there even with PATH fully cleared or removed, silently masking exactly the
 // PATH-defeat regression these two tests exist to catch — measured on real Windows CI, where a
 // `cmd`-based version of both tests returned `Ok("C:\\Windows\\system32\\cmd.exe")`. A name that
 // lives ONLY in a tempdir set as `PATH` removes that ambiguity.
 #[skuld::test]
-fn resolve_executable_env_clear_defeats_ambient_path() {
+fn find_env_clear_defeats_ambient_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_clear.exe")).unwrap();
     let set = [EnvOp::Set(
@@ -145,17 +466,19 @@ fn resolve_executable_env_clear_defeats_ambient_path() {
     )];
     // Positive control: with PATH pointed at the fabricated name's directory, it resolves — so a
     // failure below is really about env_clear, not merely that this name can never resolve.
-    assert!(resolve_with(std::path::Path::new("sp_env_clear"), None, &set).is_ok());
+    assert!(find_with_ops(std::path::Path::new("sp_env_clear"), None, &set)
+        .unwrap()
+        .is_some());
     // `Command::env_clear()` means the child sees NO environment at all, PATH included — the
     // resolver must not silently fall back to searching the PARENT's PATH once the child's own is
     // cleared.
     //
     // `[Set(PATH, dir), Clear]`, not bare `[Clear]`: if `Clear` stopped dropping the base, a bare
     // `[Clear]` would leave the AMBIENT `PATH` in force, which never happens to contain this
-    // fabricated tempdir — so `is_err()` would hold for the wrong reason. Setting PATH to a
+    // fabricated tempdir — so the miss would hold for the wrong reason. Setting PATH to a
     // directory that WOULD resolve, then clearing it, means Clear must actually discard a PATH that
     // works, mirroring the sibling `..._env_remove_path_defeats_ambient_path` test's shape below.
-    let got = resolve_with(
+    let got = find_with_ops(
         std::path::Path::new("sp_env_clear"),
         None,
         &[
@@ -163,10 +486,10 @@ fn resolve_executable_env_clear_defeats_ambient_path() {
             EnvOp::Clear,
         ],
     );
-    assert_not_found(got);
+    assert_eq!(got.unwrap(), None);
 }
 #[skuld::test]
-fn resolve_executable_env_remove_path_defeats_ambient_path() {
+fn find_env_remove_path_defeats_ambient_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_remove.exe")).unwrap();
     let set = [EnvOp::Set(
@@ -174,11 +497,13 @@ fn resolve_executable_env_remove_path_defeats_ambient_path() {
         dir.path().as_os_str().to_os_string(),
     )];
     // Positive control, same reasoning as the env_clear test above.
-    assert!(resolve_with(std::path::Path::new("sp_env_remove"), None, &set).is_ok());
+    assert!(find_with_ops(std::path::Path::new("sp_env_remove"), None, &set)
+        .unwrap()
+        .is_some());
     // `EnvOp::Remove` on the just-`Set` key (case-folded, per `Command::env_remove`'s contract)
     // must take the child's PATH away again — the resolver must not keep searching a directory the
     // env ops explicitly removed.
-    let got = resolve_with(
+    let got = find_with_ops(
         std::path::Path::new("sp_env_remove"),
         None,
         &[
@@ -186,20 +511,19 @@ fn resolve_executable_env_remove_path_defeats_ambient_path() {
             EnvOp::Remove(OsString::from("path")),
         ],
     );
-    assert_not_found(got);
+    assert_eq!(got.unwrap(), None);
 }
-// ── `resolve_executable`'s `cmd_cwd` parameter ────────────────────────────────────────
+// ── The lookup's base ────────────────────────────────────────
 //
-// The resolver reads the CHILD's cwd (`Command::cwd()` when set, else the parent's — see
-// `crate::resolve::ResolveInput::cwd`'s doc), so `base_cwd` must honour a `Command::cwd()`
+// The lookup reads the CHILD's cwd (`Command::cwd()` when set, else the parent's — see
+// `crate::lookup::ResolveInput::cwd`'s doc), so the base must honour a `Command::cwd()`
 // override rather than being seeded from `std::env::current_dir()`. Otherwise the documented
 // escape hatch breaks: "write `./helper` to reach the current directory explicitly" would land on
 // the PARENT's ambient directory, the exact directory this crate exists to stop trusting.
 #[skuld::test]
-fn resolve_executable_uses_the_given_cwd_not_the_process_cwd() {
-    // `resolve_executable`'s `Some(dir)` arm never reads `std::env::current_dir()` (see its match
-    // on `cmd_cwd`), so an explicit `cmd_cwd` needs no particular process cwd to prove it is
-    // honoured. The decoy below proves the given cwd wins over the process's real one, which is
+fn find_uses_the_given_base_not_the_process_cwd() {
+    // A fully qualified base never reads `std::env::current_dir()` (see `complete_base`), so an
+    // explicit base needs no particular process cwd to prove it is honoured. The decoy below proves the given cwd wins over the process's real one, which is
     // wherever the test runner started this binary, almost certainly not `cmd_dir`.
     let cmd_dir = tempfile::tempdir().unwrap();
     let want = std::fs::copy(
@@ -210,21 +534,24 @@ fn resolve_executable_uses_the_given_cwd_not_the_process_cwd() {
     .unwrap();
 
     // Located name (contains a separator) — resolves against the given cwd with no PATH search.
-    let got = resolve_with(std::path::Path::new("./sp_b1_helper.exe"), Some(cmd_dir.path()), &[]);
+    let got = find_with_ops(std::path::Path::new("./sp_b1_helper.exe"), Some(cmd_dir.path()), &[]);
 
-    assert_eq!(got.unwrap().canonicalize().unwrap(), want.canonicalize().unwrap());
+    assert_eq!(
+        got.unwrap().expect("found").canonicalize().unwrap(),
+        want.canonicalize().unwrap()
+    );
 }
 #[skuld::test]
-fn resolve_executable_falls_back_to_the_process_cwd_when_no_cwd_is_given() {
+fn find_falls_back_to_the_process_cwd_when_no_base_is_given() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_b1_fallback.exe")).unwrap();
 
-    // `cmd_cwd: None` mirrors an unset `Command::cwd()` — the doc says that means "the parent's",
+    // A `None` base mirrors an unset `Command::cwd()` — the doc says that means "the parent's",
     // i.e. the real process cwd, so the `None` fallback must still reach it rather than resolving
-    // nothing. See `crate::resolve::resolve_tests::empty_path_elements_are_skipped`'s doc for why
+    // nothing. See `crate::lookup::lookup_tests::empty_path_elements_are_skipped`'s doc for why
     // exercising that needs a re-exec'd child.
     crate::test_child::run_fixture_with_cwd(
-        crate::test_child::fixture_path!(fixture_resolve_executable_falls_back_to_process_cwd),
+        crate::test_child::fixture_path!(fixture_find_falls_back_to_process_cwd),
         dir.path(),
         FIXTURE_RESOLVE_FALLBACK_MARKER,
     );
@@ -232,12 +559,12 @@ fn resolve_executable_falls_back_to_the_process_cwd_when_no_cwd_is_given() {
 
 const FIXTURE_RESOLVE_FALLBACK_MARKER: &str = "COSCA_FIXTURE_RESOLVE_FALLBACK";
 
-/// The child half of [`resolve_executable_falls_back_to_the_process_cwd_when_no_cwd_is_given`].
+/// The child half of [`find_falls_back_to_the_process_cwd_when_no_base_is_given`].
 /// Reconstructs `want` from its own (already-`dir.path()`) cwd rather than receiving it from the
 /// parent, since the two are guaranteed equal by construction. Mirrors
-/// `crate::resolve::resolve_tests::fixture_empty_path_elements_are_skipped`'s shape.
+/// `crate::lookup::lookup_tests::fixture_empty_path_elements_are_skipped`'s shape.
 #[skuld::test]
-fn fixture_resolve_executable_falls_back_to_process_cwd() {
+fn fixture_find_falls_back_to_process_cwd() {
     let Some(cwd) = crate::test_child::expected_cwd(FIXTURE_RESOLVE_FALLBACK_MARKER) else {
         return; // picked up by an ordinary suite run — deliberately inert
     };
@@ -246,54 +573,12 @@ fn fixture_resolve_executable_falls_back_to_process_cwd() {
         want.is_file(),
         "the parent must have planted `sp_b1_fallback.exe` here: {want:?}"
     );
-    let got = resolve_with(std::path::Path::new("./sp_b1_fallback.exe"), None, &[]);
+    let got = find_with_ops(std::path::Path::new("./sp_b1_fallback.exe"), None, &[]);
 
-    assert_eq!(got.unwrap().canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-/// No ops still passes an explicit block, never NULL: the child must get exactly the snapshot its
-/// image was resolved against, not whatever this process's environment is at `CreateProcessW`.
-#[skuld::test]
-fn empty_ops_pass_the_snapshot_explicitly() {
-    let block = build_env_block_from(&[(OsString::from("A"), OsString::from("1"))], &[]).unwrap();
-    assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0\0");
-}
-#[skuld::test]
-fn set_sorts_ci_and_double_nul() {
-    let b = build_env_block_from(
-        &[],
-        &[
-            EnvOp::Set("Zeta".into(), "1".into()),
-            EnvOp::Set("alpha".into(), "2".into()),
-        ],
-    )
-    .unwrap();
-    assert_eq!(&b[b.len() - 2..], &[0u16, 0u16]);
-    let s = String::from_utf16(&b).unwrap();
-    assert!(s.find("alpha=").unwrap() < s.find("Zeta=").unwrap(), "{s:?}");
-}
-#[skuld::test]
-fn remove_is_case_insensitive() {
-    let b = build_env_block_from(
-        &[(OsString::from("SP_R"), OsString::from("x"))],
-        &[EnvOp::Remove("sp_r".into())],
-    )
-    .unwrap();
-    assert!(!String::from_utf16(&b).unwrap().to_uppercase().contains("SP_R="));
-}
-#[skuld::test]
-fn clear_then_set_yields_only_the_set_var() {
-    let b = build_env_block_from(
-        &[(OsString::from("PATH"), OsString::from("x"))],
-        &[EnvOp::Clear, EnvOp::Set("ONLYME".into(), "1".into())],
-    )
-    .unwrap();
-    let s = String::from_utf16(&b).unwrap();
-    assert!(s.contains("ONLYME=1") && !s.to_uppercase().contains("PATH="));
-}
-#[skuld::test]
-fn embedded_nul_is_rejected() {
-    let e = build_env_block_from(&[], &[EnvOp::Set("K".into(), OsString::from("a\u{0}b"))]).unwrap_err();
-    assert!(matches!(e, crate::error::Error::Io(_)));
+    assert_eq!(
+        got.unwrap().expect("found").canonicalize().unwrap(),
+        want.canonicalize().unwrap()
+    );
 }
 #[skuld::test]
 fn resolve_skips_directory_shadow_and_finds_path_exe() {
@@ -305,7 +590,7 @@ fn resolve_skips_directory_shadow_and_finds_path_exe() {
     // searched, so planting it there would no longer exercise the `is_file` guard at all.
     //
     // Named `sp_dirtool.exe`, not extensionless `sp_dirtool`: the bare-name candidate rule (see
-    // `crate::resolve`'s `filename_candidates` doc) means the only filename ever tried for a bare
+    // `crate::lookup`'s `filename_candidates` doc) means the only filename ever tried for a bare
     // `sp_dirtool` is `sp_dirtool.exe`. An extensionless shadow directory is never even looked at,
     // which would make `is_file()` -> `exists()` a silently green one-line mutation here — the
     // shadow has to be named exactly what the search will actually stat.
@@ -314,15 +599,14 @@ fn resolve_skips_directory_shadow_and_finds_path_exe() {
     let path_copy = other.path().join("sp_dirtool.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &path_copy).unwrap();
     let joined = std::env::join_paths([shadow_dir.path(), other.path()]).unwrap();
-    let got = resolve_executable_in(
+    let got = find_in(
         std::path::Path::new("sp_dirtool"),
-        Some(base.path()),
+        base.path(),
         &no_system_dirs,
-        &no_drive_dir,
         Some(joined.as_os_str()),
-        false,
     )
-    .unwrap();
+    .unwrap()
+    .expect("found");
     assert_eq!(got.canonicalize().unwrap(), path_copy.canonicalize().unwrap());
 }
 #[skuld::test]
@@ -339,14 +623,7 @@ fn resolve_absolute_directory_is_not_returned() {
     let sub = dir.path().join("sp_dir_shadow.exe");
     std::fs::create_dir(&sub).unwrap();
     // The base must be fully qualified; an absolute program never reads it.
-    assert_not_found(resolve_executable_in(
-        &sub,
-        Some(dir.path()),
-        &no_system_dirs,
-        &no_drive_dir,
-        None,
-        false,
-    ));
+    assert_eq!(find_in(&sub, dir.path(), &no_system_dirs, None).unwrap(), None);
 }
 #[skuld::test]
 fn path_wins_over_base_cwd_when_both_have_exe() {
@@ -359,29 +636,21 @@ fn path_wins_over_base_cwd_when_both_have_exe() {
     // base_cwd is not searched for a bare name, so the PATH copy wins even though an identically
     // named file sits in the current directory. `system_dirs` is empty here — this test is about
     // base_cwd vs PATH, not system-directory precedence.
-    let got = resolve_executable_in(
+    let got = find_in(
         std::path::Path::new("sp_pref"),
-        Some(base.path()),
+        base.path(),
         &no_system_dirs,
-        &no_drive_dir,
         Some(other.path().as_os_str()),
-        false,
     )
-    .unwrap();
+    .unwrap()
+    .expect("found");
     let want = other.path().join("sp_pref.exe");
     assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
     assert_ne!(got.canonicalize().unwrap(), base_copy.canonicalize().unwrap());
 }
-#[skuld::test]
-fn clear_only_yields_empty_double_nul_block() {
-    // An empty environment is a bare double-NUL, never a lone terminator — pins the leading-NUL
-    // push.
-    let b = build_env_block_from(&[(OsString::from("A"), OsString::from("1"))], &[EnvOp::Clear]).unwrap();
-    assert_eq!(b, vec![0u16, 0u16]);
-}
 // ── real Windows system directories, end to end ─────────────────────────────────────
 //
-// The core ordering policy is pinned host-independently in `crate::resolve_tests` (it takes
+// The core ordering policy is pinned host-independently in `crate::lookup::lookup_tests` (it takes
 // `system_dirs` as fabricated `PathBuf`s, by design, so it can run without Windows at all). These
 // tests instead exercise the REAL `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` wiring in
 // `windows_system_dirs` — the one part of this policy a cross-compile cannot validate, because
@@ -436,7 +705,7 @@ fn windows_system_dirs_are_real_existing_directories() {
     // Win32 calls, so it cannot catch BOTH sides wrongly returning the app directory. Check
     // independently, against `current_exe()` directly: never the app directory (this crate treats
     // it as a planting vector and must not search it) — see also `the_app_directory_is_not_searched`
-    // below, which proves this end to end through `resolve_executable`.
+    // below, which proves this end to end through `find_with`.
     let app_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     assert!(
         !dirs.contains(&app_dir),
@@ -515,7 +784,7 @@ fn a_system_directory_query_failure_is_not_silently_dropped() {
 }
 
 /// [`get_system_directory_via`] is the exact function [`windows_system_dirs`] calls, through
-/// [`windows_system_dirs_via`]'s `sys` parameter, for `System32` — `resolve_executable`'s real
+/// [`windows_system_dirs_via`]'s `sys` parameter, for `System32` — the real host's
 /// chain reaches it through no other path. Forcing failure HERE, rather than through a re-typed
 /// `query_wide_dir("...", ...)` call, is what would catch `get_system_directory_via`/
 /// `get_system_windows_directory_via` accidentally swapping which literal API name they hand to
@@ -546,21 +815,20 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
     assert!(!msg.contains("GetSystemDirectoryW"), "{msg:?}");
 }
 
-/// [`resolve_executable_in`] — the function `resolve_executable` delegates to (with `&windows_system_dirs`
-/// and `loadable_only: false`) — never queries `system_dirs` for a `Located` name (one containing a
+/// [`find_with`] never queries [`Host::system_dirs`] for a `Located` name (one containing a
 /// separator) or an absolute path, proven by a closure that PANICS if called at all, rather than one
 /// that merely returns an error a search could recover from by falling through to the next step.
 /// This is the windows_raw mirror of `a_located_name_still_resolves_when_the_system_dirs_query_fails`
-/// in `crate::resolve::resolve_tests`, exercising the real Windows-specific plumbing
+/// in `crate::lookup::lookup_tests`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///
-/// This does NOT prove that `resolve_executable`'s own one-line body passes `&windows_system_dirs`
-/// LAZILY, rather than calling `windows_system_dirs()` eagerly before delegating: that binding is
-/// covered by review, not by a test — see `windows_system_dirs`'s doc for why no portable test can
-/// tell the two apart. This test proves only that once inside `resolve_executable_in`, a
-/// `system_dirs` closure is never invoked for either of these two shapes.
+/// This does NOT prove that [`find`] and the raw backend pass `&windows_system_dirs` LAZILY, rather
+/// than calling `windows_system_dirs()` eagerly: that binding is covered by review, not by a test —
+/// see `windows_system_dirs`'s doc for why no portable test can tell the two apart. This test
+/// proves only that once inside `find_with`, a `system_dirs` closure is never invoked for either of
+/// these two shapes.
 #[skuld::test]
-fn a_located_and_an_absolute_name_never_query_system_dirs_when_resolved_directly() {
+fn a_located_and_an_absolute_name_never_query_system_dirs() {
     let panics =
         || -> Result<Vec<PathBuf>, Error> { panic!("system_dirs must not be queried for a Located or absolute name") };
     let dir = tempfile::tempdir().unwrap();
@@ -569,17 +837,16 @@ fn a_located_and_an_absolute_name_never_query_system_dirs_when_resolved_directly
 
     // Located: the name contains a separator.
     let located = Path::new(".").join(file.file_name().unwrap());
-    let got = resolve_executable_in(&located, Some(dir.path()), &panics, &no_drive_dir, None, false).unwrap();
+    let got = find_in(&located, dir.path(), &panics, None).unwrap().expect("found");
     assert_eq!(got.canonicalize().unwrap(), file.canonicalize().unwrap());
 
     // Absolute.
-    let got = resolve_executable_in(&file, Some(dir.path()), &panics, &no_drive_dir, None, false).unwrap();
+    let got = find_in(&file, dir.path(), &panics, None).unwrap().expect("found");
     assert_eq!(got.canonicalize().unwrap(), file.canonicalize().unwrap());
 }
 
 /// A bare name's resolution error names `GetSystemDirectoryW` when that is the query that fails,
-/// through the real chain: [`resolve_executable_in`] — the function `resolve_executable` delegates
-/// to — fed [`windows_system_dirs_via`] itself, the exact function `windows_system_dirs` calls, with
+/// through the real chain: [`find_with`] fed [`windows_system_dirs_via`] itself, the exact function `windows_system_dirs` calls, with
 /// only its `sys` closure replaced and `win` left real. Unlike
 /// `get_system_directory_via_names_its_own_api_on_failure`, which calls
 /// [`get_system_directory_via`] directly, this proves the naming survives `windows_system_dirs_via`'s
@@ -599,13 +866,11 @@ fn a_bare_name_names_get_system_directory_w_when_the_system_query_fails() {
             },
         )
     };
-    let err = resolve_executable_in(
+    let err = find_in(
         Path::new("sp_sysfail"),
-        Some(cwd.path()),
+        cwd.path(),
         &system_dirs_fn,
-        &no_drive_dir,
         Some(pathdir.path().as_os_str()),
-        false,
     )
     .unwrap_err();
     let msg = match err {
@@ -632,13 +897,11 @@ fn a_bare_name_names_get_system_windows_directory_w_when_the_system_windows_quer
             |_buf| 0,
         )
     };
-    let err = resolve_executable_in(
+    let err = find_in(
         Path::new("sp_winfail"),
-        Some(cwd.path()),
+        cwd.path(),
         &system_dirs_fn,
-        &no_drive_dir,
         Some(pathdir.path().as_os_str()),
-        false,
     )
     .unwrap_err();
     let msg = match err {
@@ -700,7 +963,7 @@ impl PlantedInAppDir {
 }
 
 /// The app directory — the directory THIS test binary's own image loaded from — is not searched
-/// for a bare name (see `crate::resolve::ResolveInput::system_dirs`'s doc for why), even though
+/// for a bare name (see `crate::lookup::ResolveInput::system_dirs`'s doc for why), even though
 /// `CreateProcessW`'s own NULL-`lpApplicationName` search visits it first. A copy of this very
 /// test binary is planted directly in `current_exe()`'s parent under a name that exists nowhere
 /// else — not on the `PATH` passed below, not in System32 or the Windows directory — so any
@@ -712,8 +975,8 @@ impl PlantedInAppDir {
 /// ambient `PATH` this process was launched with: cargo and nextest put the `target/.../deps`
 /// directory itself, where the planted file lives, on the ambient `PATH` on Windows (it is the
 /// dylib search path), which would let an accidentally-real `PATH` satisfy the search on its own
-/// and mask a regression in the app-directory step. (`resolve_executable`/`resolve_executable_in`
-/// never read the ambient `PATH` themselves — this is about not accidentally FEEDING it to them.)
+/// and mask a regression in the app-directory step. (`find_with` never reads the ambient `PATH`
+/// itself — this is about not accidentally FEEDING it to it.)
 /// Control B deliberately puts the app directory ON that `PATH` instead, the one place in this
 /// test it is supposed to be found.
 #[skuld::test]
@@ -723,51 +986,49 @@ fn the_app_directory_is_not_searched() {
     let base = tempfile::tempdir().unwrap();
     let empty_path = tempfile::tempdir().unwrap();
 
-    // Positive control A, via `resolve_executable_in` directly: the decoy DOES resolve when its
+    // Positive control A, with a fabricated `system_dirs`: the decoy DOES resolve when its
     // own directory is listed in `system_dirs` — proving a miss below is really about the app
     // directory being excluded, not an unrelated naming, extension or plumbing mistake that would
     // make the decoy unresolvable everywhere.
     let app_dir_fn = || -> Result<Vec<PathBuf>, Error> { Ok(vec![planted.dir()]) };
-    let with_app_dir_searched = resolve_executable_in(
+    let with_app_dir_searched = find_in(
         Path::new(&name),
-        Some(base.path()),
+        base.path(),
         &app_dir_fn,
-        &no_drive_dir,
         Some(empty_path.path().as_os_str()),
-        false,
     );
     assert_eq!(
-        with_app_dir_searched.unwrap().canonicalize().unwrap(),
+        with_app_dir_searched.unwrap().expect("found").canonicalize().unwrap(),
         planted.0.path().canonicalize().unwrap()
     );
 
-    // Positive control B, via the REAL entry point `resolve_executable`: the decoy DOES resolve
-    // when its directory is on `PATH` instead. Control A alone would still pass if
-    // `resolve_executable` itself were broken and returned `NotFound` unconditionally — this rules
-    // that out by proving `resolve_executable`'s own plumbing can find the decoy when nothing
-    // excludes it, before the miss below claims that a specific exclusion is why it fails.
+    // Positive control B, with the REAL `windows_system_dirs`: the decoy DOES resolve when its
+    // directory is on `PATH` instead. Control A alone would still pass if the real system
+    // directories made the search miss unconditionally — this rules that out by proving the real
+    // plumbing can find the decoy when nothing excludes it, before the miss below claims that a
+    // specific exclusion is why it fails.
     let app_dir_as_path = planted.dir().into_os_string();
-    let with_app_dir_on_path = resolve_executable(
+    let with_app_dir_on_path = find_in(
         Path::new(&name),
-        Some(base.path()),
-        &no_drive_dir,
+        base.path(),
+        &windows_system_dirs,
         Some(app_dir_as_path.as_os_str()),
     );
     assert_eq!(
-        with_app_dir_on_path.unwrap().canonicalize().unwrap(),
+        with_app_dir_on_path.unwrap().expect("found").canonicalize().unwrap(),
         planted.0.path().canonicalize().unwrap()
     );
 
-    // The real entry point again, this time with the app directory excluded as it is in
-    // production: `resolve_executable` calls `windows_system_dirs`, which — this test's whole
+    // The real system directories again, this time with the app directory excluded as it is in
+    // production: `find` passes `windows_system_dirs`, which — this test's whole
     // point — never includes the app directory, and the app directory is not on `PATH` either.
-    let got = resolve_executable(
+    let got = find_in(
         Path::new(&name),
-        Some(base.path()),
-        &no_drive_dir,
+        base.path(),
+        &windows_system_dirs,
         Some(empty_path.path().as_os_str()),
     );
-    assert_not_found(got);
+    assert_eq!(got.unwrap(), None);
 }
 
 #[skuld::test]
@@ -777,312 +1038,19 @@ fn resolve_finds_a_real_system32_binary_through_system_dirs() {
     // `PATH` can only have come from `system_dirs` — proving the real wiring end to end, not just
     // that `windows_system_dirs()` returns plausible-looking paths.
     let cwd = tempfile::tempdir().unwrap();
-    let got = resolve_executable_in(
-        std::path::Path::new("notepad"),
-        Some(cwd.path()),
-        &windows_system_dirs,
-        &no_drive_dir,
-        None,
-        false,
-    )
-    .unwrap();
+    let got = find_in(std::path::Path::new("notepad"), cwd.path(), &windows_system_dirs, None)
+        .unwrap()
+        .expect("found");
     assert!(got.to_string_lossy().to_lowercase().contains("system32"), "{got:?}");
 }
 
-#[skuld::test]
-fn embedded_nul_in_key_is_rejected_as_invalid_input() {
-    let e = build_env_block_from(&[], &[EnvOp::Set(OsString::from("a\u{0}b"), "1".into())]).unwrap_err();
-    assert!(
-        matches!(e, crate::error::Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
-        "{e:?}"
-    );
-}
-
-/// The NUL refusal must name WHICH field carried it. One checker serves the environment block, the
-/// program token, the working directory and every argv token, so a message fixed to "environment
-/// key or value" reports a NUL in a PROGRAM PATH as a broken environment.
-#[skuld::test]
-fn a_nul_refusal_names_the_field_that_carried_it() {
-    let said = |e: &crate::error::Error| crate::error::said(e);
-    let key = build_env_block_from(&[], &[EnvOp::Set(OsString::from("a\u{0}b"), "1".into())]).unwrap_err();
-    assert!(said(&key).contains("environment key"), "{key:?}");
-
-    let val = build_env_block_from(&[], &[EnvOp::Set("K".into(), OsString::from("a\u{0}b"))]).unwrap_err();
-    assert!(said(&val).contains("environment value"), "{val:?}");
-
-    // The `what` really is the caller's, not a constant the two legs above happen to share.
-    let other = ensure_no_nul_wide("program token", OsStr::new("a\u{0}b")).unwrap_err();
-    assert!(said(&other).contains("program token"), "{other:?}");
-    assert!(
-        !said(&other).contains("environment"),
-        "a program token is not the environment: {other:?}"
-    );
-}
-
-/// [`debug_assert_no_nul_wide`] promises to fail LOUDLY the moment resolution grows a return that
-/// is not `is_file`-gated. An assert nobody fires is indistinguishable from an assert whose
-/// condition was inverted or dropped, so the promise is worth a probe of its own.
-///
-/// `debug_assertions`-only: the assert is compiled out of a release build by design, so in CI's
-/// `--release --lib` leg the expected panic would never arrive and a working crate would go red.
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "program image contains an embedded NUL")]
-fn debug_assert_no_nul_wide_panics_on_an_embedded_nul() {
-    debug_assert_no_nul_wide("program image", OsStr::new("a\u{0}b"));
-}
-
-// Environment key identity =====
-
-fn wide(units: &[u16]) -> OsString {
-    OsString::from_wide(units)
-}
-
-/// Split a block into `(key, value)` entries. Splits at the LAST `=`, so a key that is itself `=`
-/// parses as long as values carry none.
-fn block_entries(block: &[u16]) -> Vec<(OsString, OsString)> {
-    block[..block.len() - 1]
-        .split(|&u| u == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let eq = entry.iter().rposition(|&u| u == u16::from(b'=')).unwrap();
-            (wide(&entry[..eq]), wide(&entry[eq + 1..]))
-        })
-        .collect()
-}
-
-/// Whether setting `b` over an inherited `a` replaces it (the same variable) or adds a second one.
-fn same_var(a: &OsStr, b: &OsStr) -> bool {
-    let block = build_env_block_from(&[(a.into(), "base".into())], &[EnvOp::Set(b.into(), "op".into())]).unwrap();
-    match block_entries(&block).len() {
-        1 => true,
-        2 => false,
-        n => panic!("{a:?} over {b:?} produced {n} entries"),
-    }
-}
-
-/// Windows folds one UTF-16 code unit to one, so a character whose full uppercase is longer, or
-/// lives in a surrogate pair, never names the same variable as that uppercase.
-#[skuld::test]
-fn full_case_mapping_does_not_merge_env_keys() {
-    for (a, b) in [("SS", "ß"), ("FI", "ﬁ"), ("I", "ı"), ("\u{10400}", "\u{10428}")] {
-        assert!(
-            !same_var(OsStr::new(a), OsStr::new(b)),
-            "{a:?} and {b:?} are distinct on Windows"
-        );
-    }
-}
-
-#[skuld::test]
-fn simple_case_pairs_are_the_same_env_key() {
-    for (a, b) in [("PATH", "path"), ("É", "é")] {
-        assert!(
-            same_var(OsStr::new(a), OsStr::new(b)),
-            "{a:?} and {b:?} are one variable"
-        );
-    }
-}
-
-/// An unpaired surrogate is its own code unit: it matches only itself, and does not stop the rest
-/// of the key from folding.
-#[skuld::test]
-fn unpaired_surrogates_in_env_keys_compare_by_code_unit() {
-    let hi = 0xD800;
-    let a = u16::from(b'a');
-    let upper_a = u16::from(b'A');
-    assert!(same_var(&wide(&[hi]), &wide(&[hi])));
-    assert!(!same_var(&wide(&[hi]), &wide(&[0xDC00])));
-    assert!(same_var(&wide(&[hi, a]), &wide(&[hi, upper_a])));
-}
-
-#[skuld::test]
-fn setting_eszett_keeps_an_inherited_ss() {
-    let block = build_env_block_from(
-        &[(OsString::from("SS"), OsString::from("inherited"))],
-        &[EnvOp::Set(OsString::from("ß"), OsString::from("set"))],
-    )
-    .unwrap();
-    let mut got = block_entries(&block);
-    got.sort();
-    assert_eq!(got, [("SS".into(), "inherited".into()), ("ß".into(), "set".into())]);
-}
-
-type Entries = Vec<(OsString, OsString)>;
-
-/// The raw block for `ops` over an empty base, next to what std's `Command` holds after the same
-/// ops. With nothing inherited, std's block is exactly `get_envs`' set entries, in std's own
-/// `EnvKey` order, which is the order std writes its block in. The raw side also takes its names
-/// from `get_envs`, so a comparison pins order, merges and values, not naming.
-fn block_vs_std(ops: &[EnvOp]) -> (Entries, Entries) {
-    let mut std_cmd = std::process::Command::new("unused");
-    crate::child::spawn::apply_env(&mut std_cmd, ops);
-    let ours = block_entries(&build_env_block_from(&[], ops).unwrap());
-    let std = std_cmd
-        .get_envs()
-        .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
-        .collect();
-    (ours, std)
-}
-
-/// A cleared env followed by one `Set` per key, valued by its index.
-fn set_each(keys: &[OsString]) -> Vec<EnvOp> {
-    std::iter::once(EnvOp::Clear)
-        .chain(
-            keys.iter()
-                .enumerate()
-                .map(|(i, key)| EnvOp::Set(key.clone(), i.to_string().into())),
-        )
-        .collect()
-}
-
-/// `CreateProcessW` expects the block sorted case-insensitively by ordinal, locale-free; std sorts
-/// by `CompareStringOrdinal`, so the raw backend must produce the same order and the same merges.
-#[skuld::test]
-fn env_block_order_and_merges_match_std() {
-    let keys: Vec<OsString> = [
-        "T",
-        "ß",
-        "SS",
-        "sa",
-        "st",
-        "_x",
-        "a",
-        "Z",
-        "é",
-        "É",
-        "ﬁ",
-        "FI",
-        "ı",
-        "I",
-        "\u{10428}",
-        "\u{10400}",
-        "\u{FFFF}",
-    ]
-    .iter()
-    .map(OsString::from)
-    .chain([wide(&[0xD800]), wide(&[0xDC00, u16::from(b'a')])])
-    .collect();
-    let (ours, std) = block_vs_std(&set_each(&keys));
-    assert_eq!(ours, std);
-}
-
-/// Every non-NUL code unit as a one-unit key: the raw backend and std agree on every merge and on
-/// the whole order. The emitted names come from std's own `get_envs` on both sides here, so they
-/// are pinned end to end in `tests/windows_env_block.rs` instead.
-#[skuld::test]
-fn env_block_matches_std_over_every_code_unit() {
-    let keys: Vec<OsString> = (1..=u16::MAX).map(|u| wide(&[u])).collect();
-    let (ours, std) = block_vs_std(&set_each(&keys));
-    assert_eq!(ours.len(), std.len());
-    assert!(
-        ours == std,
-        "first divergence at {:?}",
-        ours.iter().zip(&std).position(|(a, b)| a != b)
-    );
-}
-
-/// Colliding keys emit the name `ChildEnv::capture`'s doc states, which is std's.
-#[skuld::test]
-fn colliding_keys_keep_std_casing() {
-    let set = |k: &str, v: &str| EnvOp::Set(k.into(), v.into());
-    let remove = |k: &str| EnvOp::Remove(k.into());
-    for (ops, name) in [
-        (vec![set("Path", "1"), set("PATH", "2")], "Path"),
-        (vec![remove("path"), set("PATH", "1")], "path"),
-        (vec![EnvOp::Clear, remove("path"), set("PATH", "1")], "PATH"),
-        (vec![set("a", "1"), EnvOp::Clear, set("A", "2")], "A"),
-        (vec![EnvOp::Clear, set("a", "1"), remove("A"), set("A", "2")], "A"),
-    ] {
-        let (ours, std) = block_vs_std(&ops);
-        assert_eq!(ours, std, "{ops:?}");
-        assert_eq!(ours.len(), 1, "{ops:?}");
-        assert_eq!(ours[0].0, name, "{ops:?}");
-    }
-}
-
-/// With no `Clear`, an inherited variable keeps its inherited name, even when removed and re-set.
-#[skuld::test]
-fn an_inherited_key_keeps_its_casing() {
-    let base = [(OsString::from("Path"), OsString::from("inherited"))];
-    for ops in [
-        vec![EnvOp::Set("PATH".into(), "x".into())],
-        vec![EnvOp::Remove("PATH".into()), EnvOp::Set("pAth".into(), "x".into())],
-    ] {
-        let block = build_env_block_from(&base, &ops).unwrap();
-        assert_eq!(block_entries(&block), [("Path".into(), "x".into())], "{ops:?}");
-    }
-}
-
-// One environment snapshot per spawn =====
-
-/// `CreateProcessW` keeps duplicate names as given, and `GetEnvironmentVariableW` returns the first.
-/// The `PATH` that resolution searches is the one the child reads from its block: the first entry.
-#[skuld::test]
-fn path_is_the_one_the_child_reads_from_its_block() {
-    let base = [
-        (OsString::from("PATH"), OsString::from("a")),
-        (OsString::from("Path"), OsString::from("b")),
-    ];
-    for (env, want) in [
-        (ChildEnv::inherit(&snapshot(&base)), "a"),
-        (ChildEnv::capture(&snapshot(&base), &[]), "b"),
-        (
-            ChildEnv::capture(&snapshot(&base), &[EnvOp::Set("K".into(), "1".into())]),
-            "b",
-        ),
-    ] {
-        let block = EnvSnapshot::from_block(env.into_block().unwrap());
-        assert_eq!(block.var(OsStr::new("PATH")).as_deref(), Some(OsStr::new(want)));
-    }
-}
-
-/// Inheriting gives the child the snapshot byte for byte, as a std child inheriting a NULL block
-/// gets this process's: duplicates and entries with no `=` included.
-#[skuld::test]
-fn inherit_passes_the_snapshot_verbatim() {
-    let block: Vec<u16> = ["Path=a", "JUNK", "PATH=b", "=C:=C:\\x"]
-        .iter()
-        .flat_map(|e| e.encode_utf16().chain([0]))
-        .chain([0])
-        .collect();
-    let env = ChildEnv::inherit(&EnvSnapshot::from_block(block.clone()));
-    assert_eq!(env.into_block().unwrap(), block);
-}
-
-/// Capturing rebuilds even with no ops: a contained spawn's environment is always the snapshot
-/// as std's `capture` rebuilds it, since std cannot pass a block verbatim.
-#[skuld::test]
-fn capture_rebuilds_even_with_no_ops() {
-    let env = ChildEnv::capture(
-        &snapshot(&[("Path".into(), "a".into()), ("PATH".into(), "b".into())]),
-        &[],
-    );
-    assert_eq!(block_entries(&env.into_block().unwrap()), [("Path".into(), "b".into())]);
-}
-
-/// With ops the base is the snapshot parsed as `vars_os` parses it: `=`-less entries dropped,
-/// duplicates merged under their first name with their last value.
-#[skuld::test]
-fn ops_rebuild_from_the_snapshot_as_std_does() {
-    let block: Vec<u16> = ["Path=a", "JUNK", "PATH=b"]
-        .iter()
-        .flat_map(|e| e.encode_utf16().chain([0]))
-        .chain([0])
-        .collect();
-    let env = ChildEnv::capture(&EnvSnapshot::from_block(block), &[EnvOp::Set("K".into(), "1".into())]);
-    let got = block_entries(&env.into_block().unwrap());
-    assert_eq!(got, [("K".into(), "1".into()), ("Path".into(), "b".into())]);
-}
-
-/// Resolution searches the snapshot it is given, not a fresh read of this process's environment.
+/// The lookup searches the environment it is given, not a fresh read of this process's.
 #[skuld::test]
 fn resolution_searches_the_given_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_snapshot.exe")).unwrap();
-    let base = [(OsString::from("PATH"), dir.path().as_os_str().to_os_string())];
-    let block = EnvSnapshot::from_block(ChildEnv::capture(&snapshot(&base), &[]).into_block().unwrap());
-    let path = block.var(OsStr::new("PATH"));
-    let got = resolve_executable(Path::new("sp_snapshot"), None, &no_drive_dir, path.as_deref()).unwrap();
+    let child = EnvSnapshot::from_pairs([("PATH", dir.path())]).unwrap();
+    let got = find_real(Path::new("sp_snapshot"), None, &child).unwrap().unwrap();
     assert_eq!(
         got.canonicalize().unwrap(),
         dir.path().join("sp_snapshot.exe").canonicalize().unwrap()

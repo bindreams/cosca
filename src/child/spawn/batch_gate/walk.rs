@@ -175,9 +175,9 @@ fn is_drive_prefix(component: &str) -> bool {
 /// as Win32 reads `Path[1]` (ReactOS `RtlDetermineDosPathNameType_Ustr`, Wine
 /// `RtlDetermineDosPathNameType_U`). `1:`, `é:`, and the U+FFFD a lone surrogate becomes through
 /// `to_string_lossy` are drives; `𝒳:` (two units) is not. The rule is
-/// `crate::resolve::drive_len`'s, so the batch gate and the resolver read one drive the same way.
+/// `crate::lookup::drive_len`'s, so the batch gate and the resolver read one drive the same way.
 pub(crate) fn drive_prefix_len(text: &str) -> Option<usize> {
-    crate::resolve::drive_len(text.as_bytes())
+    crate::lookup::drive_len(text.as_bytes())
 }
 
 #[cfg(test)]
