@@ -372,7 +372,7 @@ fn a_desktop_with_no_window_is_answered_as_no_window_asked(#[fixture(wm_close)] 
                 let listing = list_windows(&[child.pid()]);
                 // SAFETY: as above.
                 unsafe { SetLastError(ERROR_ALREADY_EXISTS) };
-                (listing, sent_over(&child, false))
+                (listing, sent_over(&child, false, list_windows))
             })
             .join()
             .expect("the sending thread")
@@ -414,7 +414,7 @@ fn a_root_target_is_answered_by_the_one_look_after_the_listing(#[fixture(wm_clos
             child.id = None;
         }
         let row = format!("look: {look:?}, identity: {identity}");
-        match (look, sent_over(&child, false)) {
+        match (look, sent_over(&child, false, list_windows)) {
             (Answer::Exited, SendAnswer::RootExited(error)) => {
                 assert!(
                     detail_of(&error).contains("had exited when cosca looked"),
@@ -432,7 +432,8 @@ fn a_root_target_is_answered_by_the_one_look_after_the_listing(#[fixture(wm_clos
         assert_eq!(root.looks(), 1, "{row}: one look");
     }
     let exited = FakeProcess::new([Answer::Exited]).with_kernel(spawn_kernel(FakeKernel::new()));
-    wm_close_call(&child_with(&exited, fake_tree()), false).expect("a root that had exited is answered Ok");
+    wm_close_call(&child_with(&exited, fake_tree()), false, list_windows)
+        .expect("a root that had exited is answered Ok");
 }
 
 /// A look at the root that fails is the answer, with nothing sent: no other look stands in for it.
@@ -442,7 +443,7 @@ fn a_root_target_is_answered_by_the_one_look_after_the_listing(#[fixture(wm_clos
 fn a_look_that_fails_is_the_answer(#[fixture(wm_close)] _group: &Group) {
     let root = FakeProcess::new([Answer::Err(std::io::ErrorKind::Other)]).with_kernel(spawn_kernel(FakeKernel::new()));
     let child = child_with(&root, fake_tree());
-    let answer = sent_over(&child, false);
+    let answer = sent_over(&child, false, list_windows);
     let SendAnswer::NotSent(error, UnsentKind::NotSent) = &answer else {
         panic!("{answer:?}")
     };

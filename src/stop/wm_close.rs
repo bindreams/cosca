@@ -418,16 +418,6 @@ pub(super) enum Whose {
 }
 
 impl Whose {
-    /// A member a tree's mechanism listed as `id`, of the child whose root is `root`. The `Child`'s handle keeps
-    /// `root` the root's pid for the call, so a member listed under it is the root.
-    pub(super) fn of(id: ProcessId, root: u32) -> Whose {
-        if id.pid() == root {
-            Whose::Child(root)
-        } else {
-            Whose::Member(id)
-        }
-    }
-
     fn pid(self) -> u32 {
         match self {
             Whose::Child(pid) => pid,
@@ -504,40 +494,62 @@ fn after_failed_post(pid: u32, class: &str, error: io::Error) -> Window {
 
 // The send -----
 
-/// The send, made without waiting: `None` when no window was asked; [`outcome`] then looks at the root.
-fn attempt(target: &StopTarget<'_>) -> Option<SendAnswer> {
-    let not_sent = |error| Some(SendAnswer::NotSent(error, UnsentKind::NotSent));
+/// What [`attempt`] came to.
+enum AttemptOutcome {
+    /// The send's answer.
+    Answered(SendAnswer),
+    /// No window was asked.
+    NothingAsked,
+    /// The desktop could not be listed, for this error, and the root was the only process to ask.
+    RootUnlisted(Error),
+}
+
+/// The send, made without waiting, over the desktop `list` lists (`list_windows`): the root, by the
+/// `Child`'s handle, then each other member a tree's mechanism names.
+fn attempt(target: &StopTarget<'_>, list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>) -> AttemptOutcome {
+    let not_sent = |error| AttemptOutcome::Answered(SendAnswer::NotSent(error, UnsentKind::NotSent));
     let root = target.pid();
-    let (named, unnamed): (Vec<Whose>, _) = match target.scope() {
-        Scope::Root => (vec![Whose::Child(root)], Vec::new()),
-        Scope::Tree(_) => match target.child().tree.member_ids() {
-            Ok(Members { named, unnamed }) => (named.into_iter().map(|id| Whose::of(id, root)).collect(), unnamed),
+    let Members { named, unnamed } = match target.scope() {
+        Scope::Root => Members::default(),
+        Scope::Tree(_) => match target.child().tree.member_ids(root) {
+            Ok(members) => members,
             Err(listing_failed) => return not_sent(listing_failed),
         },
     };
+    debug_assert!(
+        named.iter().all(|id| id.pid() != root),
+        "a mechanism named the root among the members: {named:?}"
+    );
     let unasked: Vec<Unasked> = unnamed.into_iter().map(|cause| Unasked { cause }).collect();
-    let mut came = Vec::new();
-    // With no process to ask, the desktop is not listed: a listing that fails would turn that case into a
-    // failure of the send.
-    if !named.is_empty() {
-        let pids: Vec<u32> = named.iter().map(|whose| whose.pid()).collect();
-        let listing = match list_windows(&pids) {
-            Ok(listing) => listing,
-            Err(e) => {
-                for one in &unasked {
-                    warn_unasked(one, false);
-                }
-                return not_sent(Error::Io(io_context(
-                    "nothing was sent: the windows of this desktop could not be listed",
-                    e,
-                )));
+    let pids: Vec<u32> = std::iter::once(root).chain(named.iter().map(ProcessId::pid)).collect();
+    let listing = match list(&pids) {
+        Ok(listing) => listing,
+        Err(e) => {
+            let failed = Error::Io(io_context(
+                "nothing was sent: the windows of this desktop could not be listed",
+                e,
+            ));
+            if named.is_empty() && unasked.is_empty() {
+                return AttemptOutcome::RootUnlisted(failed);
             }
-        };
-        let kernel = target.child().proc.kernel();
-        came.extend(named.into_iter().flat_map(|whose| ask(&listing, kernel, whose)));
-    }
+            for one in &unasked {
+                warn_unasked(one, false);
+            }
+            return not_sent(failed);
+        }
+    };
+    let kernel = target.child().proc.kernel();
+    let mut came = ask(&listing, kernel, Whose::Child(root));
+    came.extend(
+        named
+            .into_iter()
+            .flat_map(|id| ask(&listing, kernel, Whose::Member(id))),
+    );
     came.extend(unasked.into_iter().map(Err));
-    answer(fold(came))
+    match answer(fold(came)) {
+        Some(sent) => AttemptOutcome::Answered(sent),
+        None => AttemptOutcome::NothingAsked,
+    }
 }
 
 /// The answer for a root that had exited when it was looked at, and for which no window was asked.
@@ -551,21 +563,32 @@ fn exited(target: &StopTarget<'_>) -> SendAnswer {
     ))
 }
 
-/// How the send went: [`attempt`], and when no window was asked, one look at the root.
-async fn outcome<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> SendAnswer {
-    match attempt(target) {
-        Some(sent) => sent,
-        None => match driver.root_exited(Duration::ZERO).await {
+/// How the send went: [`attempt`], and when no window was asked, or the desktop could not be listed for the
+/// root alone, one look at the root. After a failed listing the look says only whether the root had exited:
+/// otherwise, or when the look fails, the listing's failure is the answer.
+async fn outcome<D: StopWaits>(
+    driver: &D,
+    target: &StopTarget<'_>,
+    list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>,
+) -> SendAnswer {
+    let not_sent = |error| SendAnswer::NotSent(error, UnsentKind::NotSent);
+    match attempt(target, list) {
+        AttemptOutcome::Answered(sent) => sent,
+        AttemptOutcome::NothingAsked => match driver.root_exited(Duration::ZERO).await {
             Ok(true) => exited(target),
-            Ok(false) => SendAnswer::NotSent(no_visible_window(target.covers_tree()), UnsentKind::NotSent),
-            Err(look_failed) => SendAnswer::NotSent(look_failed, UnsentKind::NotSent),
+            Ok(false) => not_sent(no_visible_window(target.covers_tree())),
+            Err(look_failed) => not_sent(look_failed),
+        },
+        AttemptOutcome::RootUnlisted(unlisted) => match driver.root_exited(Duration::ZERO).await {
+            Ok(true) => exited(target),
+            Ok(false) | Err(_) => not_sent(unlisted),
         },
     }
 }
 
 /// The one body of `stop::send_wm_close` for any [`StopWaits`] driver.
 pub(super) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> Result<(), Error> {
-    conclude(target, NAME, outcome(driver, target).await)
+    conclude(target, NAME, outcome(driver, target, list_windows).await)
 }
 
 #[cfg(test)]

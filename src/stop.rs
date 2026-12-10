@@ -507,7 +507,7 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// the attach succeeds and the event is sent, though the start-up is not over. When the attach finds none,
 /// or fails as a child on this process's console fails it before its setup (Win32 error 31), the call reads
 /// the child once, through the handle it holds, to tell the two apart. The read of a child that has exited
-/// fails (measured on x64), so a read that succeeds was of a child that had not:
+/// fails (tested on x64 and ARM64), so a read that succeeds was of a child that had not:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
@@ -670,9 +670,9 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// itself may prompt, or refuse. The call does not wait for the program: wait with
 /// [`StopTarget::wait_exit`], or let `graceful_shutdown` do it.
 ///
-/// On a root target the windows are the child's. On a tree target they are those of every member of the
-/// contained tree, as its mechanism lists them (the root among them), so a descendant's window may be
-/// asked to close though its parent would also have sent it a close.
+/// On a root target the windows are the child's. On a tree target they are the child's and those of every
+/// other member of the contained tree, as its mechanism lists them, so a descendant's window may be asked to
+/// close though its parent would also have sent it a close.
 ///
 /// This is not what [`default`] does for a child with no console: pick it with
 /// `Command::graceful_stop(|target| stop::send_wm_close(target))`.
@@ -695,8 +695,11 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// Otherwise nothing was sent, each other miss is warned of, and the answer is the
 /// first row that applies:
 ///
-/// - the windows of the desktop, or the members of the tree, could not be listed: [`Error::Io`] or the
-///   listing's own error;
+/// - the members of the tree could not be listed: the listing's own error;
+/// - the windows of the desktop could not be listed: [`Error::Io`]. Where the child was the only process to
+///   ask (a root target, or a tree whose mechanism lists no other member and none it could not name), one
+///   look at the child is made then; a child it finds exited is answered as an exited child (the row below),
+///   and a look that fails leaves this error the answer;
 /// - a post failed with an error other than a refusal, or a member could not be named or opened:
 ///   [`Error::Io`], with that error as its cause;
 /// - every post was refused (`ERROR_ACCESS_DENIED`: the window belongs to a program of higher integrity, or

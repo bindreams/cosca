@@ -90,8 +90,9 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   mechanism its stop; the mechanism does not know an action exists. Under `graceful_shutdown_tree` the
   mechanism's outcome is left as a record on the target, which the call goes on from. On Windows no
   mechanism sends a console event or a window message: the prepared send makes it and hands the mechanism
-  its result. A `WM_CLOSE` send, which reaches only the windows it is given, first asks the mechanism for the
-  tree's members (`Contains::member_ids`: a job's listing, a tree walk's walk, a fake's stated table).
+  its result. A `WM_CLOSE` send, which reaches only the windows it is given, asks the root through the
+  child's handle and the mechanism for the tree's other members (`Contains::member_ids`: a job's listing, a
+  tree walk's walk, a fake's stated table).
 - **The record is also what `terminate` and `terminate_tree` answer from.** Every prepared send, to a root
   or to a tree and whatever it answered, leaves on the target how it went (`SendOutcome`: `Sent`,
   `NotSent`, `NotYet`, `Unknown`); the producer says which (an error found by a check after a send that went

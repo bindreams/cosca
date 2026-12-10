@@ -13,6 +13,7 @@ use crate::child::graceful::shutdown::{run_ready, BlockingDriver};
 use crate::containment::fake::FakeContains;
 use crate::containment::{Containment, SendAnswer};
 use crate::error::{first_os_code, said, Error};
+use crate::identity::{spawn_kernel, FakeKernel};
 use crate::os_process::fake::{Answer, FakeProcess};
 use crate::stop::{StopTarget, TreeCall};
 use crate::test_child::over_fake::child_with;
@@ -540,21 +541,38 @@ fn no_visible_window_says_what_it_covers_and_names_kill() {
 
 // The send over a fake-contained child -----
 //
-// No window is listed or posted to: each case is answered before the desktop is read.
+// The desktop's listing is stated, and no window is posted to.
 
-/// How the send of a child over a fake root answers, for a tree target (`tree`) or a root target.
-pub(super) fn sent_over(child: &Child, tree: bool) -> SendAnswer {
+/// A desktop with no window of any pid asked for.
+pub(super) fn no_window(_: &[u32]) -> io::Result<Vec<Listed>> {
+    Ok(Vec::new())
+}
+
+/// A desktop whose windows cannot be listed (`ERROR_ACCESS_DENIED`).
+fn unlistable(_: &[u32]) -> io::Result<Vec<Listed>> {
+    Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32))
+}
+
+/// How the send of a child over a fake root answers, for a tree target (`tree`) or a root target, over the
+/// desktop `list` lists.
+pub(super) fn sent_over(child: &Child, tree: bool, list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>) -> SendAnswer {
     let target = if tree {
         StopTarget::tree(child, TreeCall::SignalOnly)
     } else {
         StopTarget::from(child)
     };
-    run_ready(super::outcome(&BlockingDriver(child), &target))
+    run_ready(super::outcome(&BlockingDriver(child), &target, list))
+}
+
+/// A fake root whose looks answer `looks`, over a kernel that states nothing: the send lends it to the opens it
+/// makes, and none is reached here.
+fn fake_root(looks: impl IntoIterator<Item = Answer>) -> FakeProcess {
+    FakeProcess::new(looks).with_kernel(spawn_kernel(FakeKernel::new()))
 }
 
 /// A child over a root that has exited or runs, whose tree is `fake`.
 fn child_over_a_fake_tree(root_exited: bool, fake: FakeContains) -> Child {
-    let root = FakeProcess::new([if root_exited { Answer::Exited } else { Answer::Running }]);
+    let root = fake_root([if root_exited { Answer::Exited } else { Answer::Running }]);
     child_with(&root, fake)
 }
 
@@ -571,9 +589,8 @@ pub(super) fn detail_of(error: &Error) -> &str {
 }
 
 /// A child with no identity is asked as any other: its `Child` holds the root, so nothing names it by
-/// identity. On a tree target whose mechanism names no member, the answer is the look at the root: the
-/// refusal for a tree with no visible window over a root that runs, `RootExited` over one that exited. (A
-/// root target lists the desktop: its row is in `wm_close_real_tests.rs`.)
+/// identity. On a tree target whose mechanism names no other member, the answer is the look at the root: the
+/// refusal for a tree with no visible window over a root that runs, `RootExited` over one that exited.
 ///
 /// Mutant: a child with no identity is refused (an `Unsupported` that names the missing identity).
 #[skuld::test]
@@ -581,7 +598,7 @@ fn a_child_with_no_identity_is_asked() {
     for root_exited in [false, true] {
         let mut child = child_over_a_fake_tree(root_exited, fake_tree());
         child.id = None;
-        match (root_exited, sent_over(&child, true)) {
+        match (root_exited, sent_over(&child, true, no_window)) {
             (false, SendAnswer::NotSent(error, _)) => assert!(
                 detail_of(&error).contains("no member of the contained tree has an unowned top-level window"),
                 "{error:?}"
@@ -600,46 +617,120 @@ fn a_child_with_no_identity_is_asked() {
 /// Mutant: the child's own process is opened by its identity (nothing is asked, or it is a failure).
 #[skuld::test]
 fn the_childs_own_process_is_asked_without_an_open() {
-    use crate::identity::FakeKernel;
-
     let came = super::ask(&[plain(1)], &FakeKernel::new(), super::Whose::Child(PID));
 
     assert!(matches!(came.as_slice(), [Ok(Window::Gone)]), "{came:?}");
 }
 
-/// A listed member with the root's pid is the child's own process, which its `Child` holds: the handle keeps
-/// the pid the root's for the call, so no other process can be listed under it. Any other member is opened
-/// by its identity.
+/// A tree target asks the child's own process, whatever its mechanism names: the mechanism leaves the root
+/// out (a Job Object that cannot read the root's identity would name it as a gap, never asked), and the send
+/// asks it by the `Child`'s handle. The desktop is listed for the root, then for each member named.
 ///
-/// Mutant: the root listed as a member is opened by its identity (`Member`).
+/// Mutant: the root is taken from the mechanism's listing (no listing for a tree that names nothing, and the
+/// root's pid missing beside a member).
 #[skuld::test]
-fn a_member_with_the_roots_pid_is_the_childs_own_and_any_other_is_opened() {
-    use super::Whose;
+fn a_tree_target_asks_the_childs_own_process_whatever_the_mechanism_names() {
+    use std::cell::RefCell;
+
     use crate::identity::{Key, ProcessId};
 
-    let root = ProcessId::from_parts_for_test(PID, Key::for_test(1));
-    let other = ProcessId::from_parts_for_test(PID + 4, Key::for_test(2));
+    let member = ProcessId::from_parts_for_test(PID + 4, Key::for_test(2));
+    for (what, fake) in [
+        ("names nothing", fake_tree()),
+        ("names a member", fake_tree().naming([member])),
+    ] {
+        let mut child = child_over_a_fake_tree(false, fake);
+        child.id = None;
+        let listed_for = RefCell::new(Vec::new());
+        let answer = sent_over(&child, true, |pids: &[u32]| {
+            listed_for.borrow_mut().push(pids.to_vec());
+            no_window(pids)
+        });
 
-    assert!(matches!(Whose::of(root, PID), Whose::Child(PID)));
-    assert!(matches!(Whose::of(other, PID), Whose::Member(id) if id == other));
+        let mut expected = vec![child.pid()];
+        if what == "names a member" {
+            expected.push(member.pid());
+        }
+        assert_eq!(listed_for.into_inner(), [expected], "{what}");
+        let SendAnswer::NotSent(error, _) = &answer else {
+            panic!("{what}: {answer:?}")
+        };
+        assert!(
+            matches!(error, Error::Unsupported { .. }),
+            "{what}: the no-window refusal, not a failure: {error:?}"
+        );
+    }
 }
 
-/// What `terminate` (a root target) or `terminate_tree` (a tree target) answers of `send_wm_close` over `child`:
-/// the send's answer, concluded into the target's record, read as the calls read it. A root target lists the
-/// desktop: its rows are in `wm_close_real_tests.rs`.
-pub(super) fn wm_close_call(child: &Child, tree: bool) -> Result<(), crate::stop::StopError> {
+/// A desktop that cannot be listed while the root is the only process to ask (a root target, or a tree whose
+/// mechanism names no other member) is followed by one look at the root: one that had exited is `RootExited`,
+/// and one that runs, or a look that fails, leaves the listing's failure the answer. With another member to
+/// ask, the listing's failure is the answer and no look is made: an exited root does not say the member had
+/// no window.
+///
+/// Mutants: no look after a failed listing (the exited root is the listing's failure); the look's own failure
+/// is the answer; the look is made with a member named (`RootExited` for the tree with a member).
+#[skuld::test]
+fn a_desktop_that_cannot_be_listed_for_the_root_alone_is_answered_by_one_look() {
+    use crate::identity::{Key, ProcessId};
+
+    for tree in [false, true] {
+        for look in [Answer::Exited, Answer::Running, Answer::Err(io::ErrorKind::Other)] {
+            let root = fake_root([look]);
+            let child = child_with(&root, fake_tree());
+            let row = format!("tree: {tree}, look: {look:?}");
+            match (look, sent_over(&child, tree, unlistable)) {
+                (Answer::Exited, SendAnswer::RootExited(error)) => {
+                    assert!(
+                        detail_of(&error).contains("had exited when cosca looked"),
+                        "{row}: {error:?}"
+                    );
+                }
+                (Answer::Running | Answer::Err(_), SendAnswer::NotSent(error, _)) => {
+                    assert!(matches!(error, Error::Io(_)), "{row}: {error:?}");
+                    assert_eq!(
+                        first_os_code(&error),
+                        Some(ERROR_ACCESS_DENIED.0 as i32),
+                        "{row}: {error:?}"
+                    );
+                }
+                (_, other) => panic!("{row}: {other:?}"),
+            }
+            assert_eq!(root.looks(), 1, "{row}: one look");
+        }
+    }
+
+    let member = ProcessId::from_parts_for_test(PID + 4, Key::for_test(2));
+    let root = fake_root([Answer::Exited]);
+    let child = child_with(&root, fake_tree().naming([member]));
+    let SendAnswer::NotSent(error, _) = sent_over(&child, true, unlistable) else {
+        panic!("a tree with a member whose desktop cannot be listed sends nothing")
+    };
+    assert_eq!(first_os_code(&error), Some(ERROR_ACCESS_DENIED.0 as i32), "{error:?}");
+    assert_eq!(root.looks(), 0, "no look with a member to ask");
+}
+
+/// What `terminate` (a root target) or `terminate_tree` (a tree target) answers of `send_wm_close` over `child`,
+/// over the desktop `list` lists: the send's answer, concluded into the target's record, read as the calls
+/// read it.
+pub(super) fn wm_close_call(
+    child: &Child,
+    tree: bool,
+    list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>,
+) -> Result<(), crate::stop::StopError> {
     let target = if tree {
         StopTarget::tree(child, TreeCall::SignalOnly)
     } else {
         StopTarget::from(child)
     };
-    let acted = run_ready(super::send(&BlockingDriver(child), &target));
+    let sent = run_ready(super::outcome(&BlockingDriver(child), &target, list));
+    let acted = crate::stop::conclude(&target, super::NAME, sent);
     target.into_stop_result(acted)
 }
 
 /// The outcome a failed `terminate_tree` reports of a `send_wm_close` that sent nothing, for a tree that
-/// names no member (no window is listed for it), over a root that runs (no visible window) and over one that
-/// had exited. Each is `NotSent`: the tree records the answer of the stop it was given.
+/// names no other member and a root with no window, over a root that runs (no visible window) and over one
+/// that had exited. Each is `NotSent`: the tree records the answer of the stop it was given.
 ///
 /// Mutants: the send's end is not recorded (the failed call reads `Unknown`); an exited root's answer is
 /// recorded as a send; the fake tree states `Sent` whatever the stop answered.
@@ -649,7 +740,7 @@ fn a_wm_close_that_sent_nothing_to_a_tree_is_not_sent() {
 
     for (what, root_exited) in [("no visible window", false), ("an exited root", true)] {
         let child = child_over_a_fake_tree(root_exited, fake_tree());
-        let err = wm_close_call(&child, true).expect_err("no member asked, nothing sent");
+        let err = wm_close_call(&child, true, no_window).expect_err("no member asked, nothing sent");
         assert_eq!(err.outcome(), NotSent, "{what}: {err:?}");
     }
 }
@@ -659,22 +750,21 @@ fn a_wm_close_that_sent_nothing_to_a_tree_is_not_sent() {
 #[skuld::test]
 fn a_listing_that_could_not_be_made_is_the_answer() {
     let child = child_over_a_fake_tree(false, fake_tree().unable_to_list("the fake could not list"));
-    let SendAnswer::NotSent(error, _) = sent_over(&child, true) else {
+    let SendAnswer::NotSent(error, _) = sent_over(&child, true, no_window) else {
         panic!("a failed listing sends nothing")
     };
     assert_eq!(detail_of(&error), "the fake could not list");
 }
 
-/// A tree that names no member asks no window, and the answer is the look at the root: a root that has exited
-/// is `RootExited`, naming that no window of a member that outlived it was asked; a running one is the
-/// refusal for a tree with no visible window. No desktop listing is made for it.
+/// A tree that names no other member, over a root with no window, asks no window, and the answer is the look
+/// at the root: a root that has exited is `RootExited`, naming that no window of a member that outlived it was
+/// asked; a running one is the refusal for a tree with no visible window.
 ///
-/// Mutants: the exited root is answered as the no-window refusal, or the running one as `RootExited`; a
-/// listing is made for the empty list (it would read the desktop, so this test cannot run it).
+/// Mutants: the exited root is answered as the no-window refusal, or the running one as `RootExited`.
 #[skuld::test]
 fn a_tree_that_names_no_member_is_answered_by_the_look_at_the_root() {
     let exited = child_over_a_fake_tree(true, fake_tree());
-    let SendAnswer::RootExited(error) = sent_over(&exited, true) else {
+    let SendAnswer::RootExited(error) = sent_over(&exited, true, no_window) else {
         panic!("a root that exited with no member asked")
     };
     let detail = detail_of(&error);
@@ -685,7 +775,7 @@ fn a_tree_that_names_no_member_is_answered_by_the_look_at_the_root() {
     );
 
     let running = child_over_a_fake_tree(false, fake_tree());
-    let SendAnswer::NotSent(error, _) = sent_over(&running, true) else {
+    let SendAnswer::NotSent(error, _) = sent_over(&running, true, no_window) else {
         panic!("a running root with no member shows no window")
     };
     assert!(
@@ -710,7 +800,7 @@ fn a_tree_whose_members_could_not_all_be_named_is_a_failure_that_names_the_first
             .unable_to_name("pid 32 could not be named");
         let child = child_over_a_fake_tree(root_exited, fake);
 
-        let SendAnswer::NotSent(error, _) = sent_over(&child, true) else {
+        let SendAnswer::NotSent(error, _) = sent_over(&child, true, no_window) else {
             panic!("no member could be named, and nothing was sent")
         };
 

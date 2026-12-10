@@ -253,24 +253,40 @@ fn wait_tree_timeout_zero_reports_members_remain() {
     job.kill_tree().expect("kill_tree");
 }
 
-/// A job names the members of its tree for a send that reaches each by itself, the root among them.
+/// A job's listing for a send that reaches each member by itself leaves the root out, whether or not its
+/// identity can be read: the send asks the root by the handle that holds it. Here the root's identity read
+/// fails (a forced failure), and the root is neither named nor a member the listing could not name.
 ///
-/// Mutant: the listing leaves the root out, as a kill's wait does (its owner waits for it).
+/// Mutants: the listing names the root; it lists the root's failed identity read as a member it could not
+/// name.
 #[skuld::test]
-fn a_jobs_member_ids_name_the_root_among_its_members() {
+fn a_jobs_member_ids_leave_out_the_root() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    use crate::containment::windows::fault::{force_next_for_thread, Step};
     use crate::containment::Contains as _;
 
     let child = spawn_more_blocker();
-    let id = crate::identity::ProcessId::of(child.id())
-        .found()
-        .expect("the member's identity");
+    let root = child.id();
     let raw = child.as_raw_handle();
     // SAFETY: `child` outlives this borrow.
     let job = Job::assign(unsafe { BorrowedHandle::borrow_raw(raw) }).expect("assign to job");
+    let _failed = force_next_for_thread(Step::Identity, ERROR_ACCESS_DENIED.0, root);
 
-    let members = job.0.member_ids().expect("the job lists its members");
+    let members = job.0.member_ids(root).expect("the job lists its members");
 
-    assert!(members.named.contains(&id), "the root is a member: {members:?}");
+    assert!(
+        members.named.iter().all(|id| id.pid() != root),
+        "the root is named: {members:?}"
+    );
+    let root_named = format!("pid {root} ");
+    assert!(
+        members
+            .unnamed
+            .iter()
+            .all(|gap| !crate::error::said(gap).contains(&root_named)),
+        "the root is a member that could not be named: {members:?}"
+    );
 }
 
 /// A job whose members cannot be listed answers the listing's error: it names no member, and an empty list
@@ -291,7 +307,7 @@ fn a_jobs_member_ids_are_an_error_when_the_job_cannot_be_listed() {
     // A handle that may terminate the job and not query it: the OS refuses the listing.
     let unlistable = job.0.duplicate_with_access_for_test(JOB_OBJECT_TERMINATE);
 
-    let error = unlistable.member_ids().expect_err("the listing is refused");
+    let error = unlistable.member_ids(child.id()).expect_err("the listing is refused");
 
     assert!(
         matches!(&error, crate::error::Error::Unassessable { detail, .. }
