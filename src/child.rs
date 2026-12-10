@@ -413,20 +413,39 @@ impl Child {
     /// can make an `Ok` false, as [`Command::contain`](crate::Command::contain) says; `wait` stays
     /// truthful.
     ///
-    /// **macOS, a root launchd holds.** If a tracer reparented the root and died, launchd holds its
-    /// zombie and reaps it on its own schedule. The kill goes through the root's audit token, as for
-    /// any other root, so it reaches the root or nothing: the zombie has nothing to kill, and this
-    /// returns `Ok`.
+    /// **macOS, a root launchd holds** (a tracer reparented it and died) is a zombie: nothing is left
+    /// to kill, and this returns `Ok`.
     ///
     /// A root the handle cannot vouch for (`Unknown`: a failed peek or an unreadable unique id) is
     /// still killed through the handle on Linux: its pidfd names it whoever reaped it. On macOS
-    /// this root, like any other, is signalled through its audit token: the kernel refuses the
-    /// send if the pid now names another process. If the unique id read at spawn cannot be read
-    /// again, nothing is sent and `kill` returns the error.
+    /// every root is signalled through its audit token: the kernel refuses the send if the pid now
+    /// names another process. If the unique id read at spawn cannot be read again, nothing is sent
+    /// and `kill` returns the error.
     pub fn kill(&self) -> Result<(), Error> {
         #[cfg(unix)]
         {
-            self.kill_sent().map(drop)
+            let killed = self.proc.kill_root(
+                Some(&self.tree),
+                |_| {
+                    debug_assert_eq!(
+                        self.containment(),
+                        Containment::CgroupV2,
+                        "a front the rule leaves to its containment is in a cgroup"
+                    );
+                    // A cgroup kill names no group by the root's pid, so no root is given.
+                    AloneStep::<(), std::convert::Infallible>::Killed {
+                        result: self.tree.kill_settled(None),
+                        carry: (),
+                    }
+                },
+                |_| RootStep::ThenRoot(()),
+            );
+            match killed {
+                KillRootOutcome::Refused(refused) => Err(refused),
+                KillRootOutcome::Answered(never) => match never {},
+                KillRootOutcome::Contained { reached, .. } => reached,
+                KillRootOutcome::Root { sent, .. } => sent.map(drop),
+            }
         }
         // Returns Ok(()) for an already-exited child (std delegates to std::process::Child::kill;
         // the raw path maps an already-dead TerminateProcess to Ok). ACCESS_DENIED on a UAC child
@@ -434,33 +453,6 @@ impl Child {
         #[cfg(not(unix))]
         {
             self.proc.kill_root_only(None).map(drop)
-        }
-    }
-
-    /// [`kill`](Child::kill), reporting whether a signal was sent (see [`Sent`](crate::signal::Sent)).
-    #[cfg(unix)]
-    pub(crate) fn kill_sent(&self) -> Result<crate::signal::Sent, Error> {
-        let killed = self.proc.kill_root(
-            Some(&self.tree),
-            |_| {
-                debug_assert_eq!(
-                    self.containment(),
-                    Containment::CgroupV2,
-                    "a front the rule leaves to its containment is in a cgroup"
-                );
-                // A cgroup kill names no group by the root's pid, so no root is given.
-                AloneStep::<(), std::convert::Infallible>::Killed {
-                    result: self.tree.kill_settled(None),
-                    carry: (),
-                }
-            },
-            |_| RootStep::ThenRoot(()),
-        );
-        match killed {
-            KillRootOutcome::Refused(refused) => Err(refused),
-            KillRootOutcome::Answered(never) => match never {},
-            KillRootOutcome::Contained { reached, .. } => reached.map(|()| crate::signal::Sent::Delivered),
-            KillRootOutcome::Root { sent, .. } => sent,
         }
     }
 

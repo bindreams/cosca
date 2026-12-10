@@ -141,8 +141,8 @@ impl Child {
     /// end, not a failed one, reported `Ok`. For a send through the proxy in that window see
     /// [`stop::default`](crate::stop::default).
     ///
-    /// **macOS, a root launchd holds** and an `Unknown` root are signalled through the audit token, as
-    /// for [`kill`](Child::kill).
+    /// **macOS, a root launchd holds** is a zombie: nothing is signalled, and this is `Ok`. An `Unknown`
+    /// root is signalled as for [`kill`](Child::kill).
     ///
     /// # Panics
     ///
@@ -187,9 +187,8 @@ impl Child {
         ))
     }
 
-    /// What a call that kills after the stop goes on from, once the action answered `stopped`. A refused
-    /// send the action went on after, the record its last prepared send left on `target`, is logged at
-    /// `debug`.
+    /// What the lone shutdown goes on from once the action answered `stopped`. A refused last send the
+    /// action went on after is logged at `debug`.
     ///
     /// `Err`: the action's error, which ends the call. `Ok`: the action's `TimedOut` when it ran into the call's
     /// deadline ([`StopTarget::ran_into_deadline`]), which the call goes on to the kill after.
@@ -263,10 +262,10 @@ impl Child {
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) with the `ECHILD` as its
     /// `source()` and no warn, as [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) does.
     ///
-    /// **macOS, a root launchd holds**, from the start or from a point of the call, is a zombie: the
-    /// signal and the kill go through its audit token, as for [`kill`](Child::kill), and have nothing
-    /// to reach. It is not waited on, nothing warns, and the call returns `Unassessable` saying its
-    /// exit status cannot be collected.
+    /// **macOS, a root launchd holds** is a zombie. The stop signal goes through its audit token and
+    /// reaches nothing. An exit the grace watch saw is followed by no kill; a kill after a watch that did
+    /// not see it goes through the audit token too. The root is not waited on, nothing warns, and the
+    /// call returns `Unassessable` saying its exit status cannot be collected.
     ///
     /// **The wait for the killed root has no bound.** A caller that cannot wait for it without one uses
     /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout), which bounds every wait of the call by

@@ -385,7 +385,7 @@ impl<'a> StopTarget<'a> {
     }
 
     /// Leaves a send that found no root to send to (`NotSent(None)`) as what the last send did: nothing was
-    /// sent, no stop is named, and no refusal is reported.
+    /// sent, and no refusal is reported.
     pub(crate) fn note_root_gone(&self) {
         self.note_root(RootRecord::NotSent(None, UnsentKind::NotSent));
     }

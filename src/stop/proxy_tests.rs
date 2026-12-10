@@ -391,9 +391,8 @@ fn a_child_that_has_exited_is_answered_before_the_proxy_is_started() {
     }
 }
 
-/// A root target whose child had exited records that nothing was sent, with no refusal reported: the lone
-/// shutdown's call that goes on after the send logs no refused send, for a root that had simply exited
-/// refused nothing; and an action that fails after the send is `NotSent`.
+/// A root target whose child had exited records `NotSent` and no refusal: `stop_root` logs none, and an
+/// action that fails after the send answers `NotSent`.
 ///
 /// Mutants: the exited root is recorded as a send of the event (the failed action reads as `Sent`); it is
 /// recorded as a refusal (a refused send is logged).

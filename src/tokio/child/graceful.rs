@@ -61,8 +61,8 @@ impl Child {
     /// **A macOS graphically-elevated child** is refused, as for the sync
     /// [`Child::terminate`](crate::Child::terminate).
     ///
-    /// **macOS, a root launchd holds** and an `Unknown` root are signalled through the audit token, as
-    /// for the sync [`Child::kill`](crate::Child::kill).
+    /// **macOS, a root launchd holds** and an `Unknown` root are answered as for the sync
+    /// [`Child::kill`](crate::Child::kill).
     ///
     /// See [`terminate_timeout`](Child::terminate_timeout) to bound the waits.
     ///

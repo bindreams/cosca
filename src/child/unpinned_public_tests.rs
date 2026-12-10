@@ -4,7 +4,7 @@
 //! The lone `kill` and `terminate` read no state: they send through the handle, by audit token, and
 //! answer what the send answers. The tree paths send by identity alone, as the drop does: nothing
 //! named by the root's number (`killpg`, the walk from its pid, its kill by pid) runs; an fd marker
-//! still signals its holders. Each case forces the state with a peek, and a positive control then
+//! still signals its holders. Each tree case forces the state with a peek, and a positive control then
 //! signals the same child once its state reads true, so a refusal that never lets go fails too.
 //!
 //! A test that counts the peeks left empties the table with `fake.peeks([])` before it ends: the
@@ -272,7 +272,7 @@ pub(crate) fn assert_sent_by_identity(sends: &Capture, signo: i32, want: &[u32],
 // Lone kill and terminate =====
 
 /// What the lone send answers, by row: `None` is the real send, by audit token to the running
-/// blocker; the stated answers are a zombie's (what a zombie launchd holds answers) and a refusal.
+/// blocker; the stated answers are a launchd-held zombie's and a refusal.
 fn lone_sends() -> [(&'static str, Option<SignalAnswer>); 3] {
     [
         ("the real send", None),
@@ -290,9 +290,6 @@ fn assert_send_refused(err: &Error, what: impl std::fmt::Debug) {
     );
 }
 
-/// The lone `kill` reads no state of the root, whatever its handle would say: it sends through the
-/// audit token, which reaches the root or nothing, and answers what that send answers.
-///
 /// Mutant: `kill` refuses an `Unpinned` root before its send.
 #[skuld::test]
 fn kill_of_an_untrusted_root_answers_what_its_send_answers() {

@@ -193,8 +193,8 @@ pub(crate) async fn terminate_tree<W: Waits>(w: &W, deadline: Option<Deadline>) 
     target.into_stop_result(acted)
 }
 
-/// [`terminate`] for the kill after the grace: the action's error ends the call; see
-/// [`Child::after_root_stop`]. The action's waits end by `deadline`.
+/// The lone shutdown's [`terminate`]; [`Child::after_root_stop`] says what ends the call. The action's waits
+/// end by `deadline`.
 pub(crate) async fn stop_root<W: Waits>(w: &W, deadline: Option<Deadline>) -> Result<Option<Error>, Error> {
     let target = StopTarget::root(w.child()).with_deadline(deadline);
     let stopped = w.stop(&target).await;
@@ -227,8 +227,6 @@ pub(crate) async fn shutdown_lone<W: Waits>(
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
-    // `stop_root` decides what the action's error does, as `signal_tree_cooperatively` does for the tree: this
-    // function has no rule of its own.
     let mut stop_timeout = stop_root(&*w, deadline).await?;
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::AfterTerminate);

@@ -456,7 +456,7 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
                     target.note_root_unknown();
                     Err(unknown)
                 }
-                // Nothing was sent, no stop is named as sent, and no refusal is logged for a root that had exited.
+                // Nothing was sent, and no refusal is logged for a root that had exited.
                 SendAnswer::RootExited(_) | SendAnswer::NoneReached(Ok(())) => {
                     target.note_root_gone();
                     Ok(())

@@ -65,9 +65,7 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
     );
 }
 
-/// A root record reads back how its send went: `Sent` and `Unknown` for a send that may have gone out; a
-/// send that found the root gone or was refused is `NotSent`, and one that found the child not yet started
-/// `NotYet`.
+/// A root record reads back how its send went.
 ///
 /// Mutants: a root that was gone is recorded as a send; an unknown send reads as `Sent`; a send that found
 /// the child not yet started reads as `NotSent`.

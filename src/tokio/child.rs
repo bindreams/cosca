@@ -343,9 +343,6 @@ impl Child {
     /// otherwise it sends nothing. An elevated program that moves its front out of the cgroup and
     /// back again around the kill can make an `Ok` false; `wait` stays truthful. See the sync
     /// [`Child::kill`](crate::Child::kill).
-    ///
-    /// **macOS, a root launchd holds** and an `Unknown` root are killed through the audit token, as
-    /// for the sync [`Child::kill`](crate::Child::kill).
     pub fn kill(&mut self) -> Result<(), Error> {
         self.inner.kill()
     }

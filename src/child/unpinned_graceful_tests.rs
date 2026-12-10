@@ -72,6 +72,68 @@ fn graceful_shutdown_of_an_exited_root_launchd_holds_is_refused_without_a_warn()
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
 }
 
+/// A root launchd holds, from the start or from the escalation on, whose exit the grace watch did not
+/// see, is sent the `SIGTERM` and then the kill through its audit token, as any root is, and the call reads
+/// none of its state. The reap's answer, that launchd holds it, is the call's, and nothing warns.
+///
+/// Mutant: `shutdown_lone` refuses an unpinned root before its kill.
+#[skuld::test]
+fn graceful_shutdown_kills_a_root_launchd_holds_and_answers_its_reap() {
+    use crate::os_process::fake::Answer;
+    use crate::signal::Sent;
+    use crate::test_child::over_fake::{child_over, root_looking};
+
+    crate::log_capture::install();
+    for from_the_start in [true, false] {
+        let mark = crate::log_capture::mark();
+        // A zombie's send reaches nothing, and answers so.
+        let term = if from_the_start { Sent::Exited } else { Sent::Delivered };
+        let root = root_looking([Answer::Running])
+            .signals([Ok(term), Ok(Sent::Exited)])
+            .reaps([ReapAnswer::Foreign(Foreign::Orphaned)]);
+        let root = if from_the_start {
+            root.peeks([Untrusted::Unpinned.result()])
+        } else {
+            root
+        };
+        let child = child_over(&root);
+        let hook = (!from_the_start).then(|| {
+            crate::graceful_hooks::at(
+                crate::graceful_hooks::HookPoint::BeforeEscalation,
+                orphan_next_peek(&root),
+            )
+        });
+
+        let err = child
+            .graceful_shutdown(Duration::ZERO)
+            .expect_err("the status of a zombie launchd holds cannot be collected");
+        drop(hook);
+
+        assert!(
+            matches!(&err, Error::Unassessable { detail, source: None }
+                if detail.contains("graceful_shutdown: the root's exit status cannot be collected")
+                    && detail.contains("launchd")),
+            "from the start: {from_the_start}: {err:?}"
+        );
+        assert_eq!(
+            root.signal_calls(),
+            vec![Sig::Graceful(crate::signal::Signal::Term), Sig::Kill],
+            "from the start: {from_the_start}"
+        );
+        assert_eq!(
+            root.peeks_left(),
+            1,
+            "from the start: {from_the_start}: the call read the root's state"
+        );
+        assert_eq!(
+            warns_since(mark, ""),
+            Vec::<String>::new(),
+            "from the start: {from_the_start}"
+        );
+        drop(root.peeks([]));
+    }
+}
+
 /// Control for the quiet wait: the public `wait_timeout` still reports a zombie launchd holds.
 ///
 /// Mutant: every wait is quiet.
