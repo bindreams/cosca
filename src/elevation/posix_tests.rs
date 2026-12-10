@@ -179,7 +179,7 @@ mod shim_argv;
 
 #[cfg(unix)]
 mod rewrite_tests {
-    use super::super::{password_line, rewrite_with_host, sanitized_env, PendingPassword, PosixRewrite};
+    use super::super::{password_line, rewrite_with, PendingPassword, PosixRewrite};
     use crate::command::{Command, CommandInput, EnvOp};
     use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
     use crate::elevation::{Auth, Backend, ElevatedStdio, ElevatedVia};
@@ -206,10 +206,9 @@ mod rewrite_tests {
         }
     }
 
-    /// [`rewrite_with_host`] given `c`'s own [`sanitized_env`], as `rewrite` gives it.
+    /// [`rewrite_with`] on `host`'s OS, detecting `host`.
     pub(super) fn rewrite_on(c: &mut Command, host: &Host) -> Result<PosixRewrite, Error> {
-        let env = sanitized_env(c)?;
-        rewrite_with_host(c, host, env)
+        rewrite_with(c, host.os, |_| host.clone())
     }
 
     pub(super) fn derived_argv(rw: &PosixRewrite) -> Vec<OsString> {
@@ -428,6 +427,30 @@ mod rewrite_tests {
             .any(|o| matches!(o, EnvOp::Set(k, _) if k == "LD_PRELOAD")));
         // The caller's Command is left untouched.
         assert_eq!(c.env_ops().len(), 1, "caller env ops must be intact");
+    }
+
+    /// A request refused for its shape answers that refusal without being detected or planned.
+    ///
+    /// Mutant: `rewrite_with` does not refuse it before detecting, or sanitizes first.
+    #[skuld::test]
+    fn a_request_refused_for_its_shape_is_neither_detected_nor_planned() {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args(["id"])
+            .env("my.key", "1")
+            .elevation_backend(Backend::Sudo)
+            .elevation_auth(Auth::NonInteractive);
+        c.fd(3, Stdio::pipe_out()).unwrap();
+        let mut detected = false;
+        let result = rewrite_with(&mut c, Os::Unix, |_| {
+            detected = true;
+            sudo_host()
+        });
+        match result {
+            Err(Error::Unsupported { op, .. }) => assert!(op.contains("fd >= 3"), "{op}"),
+            Err(other) => panic!("expected the fd >= 3 refusal, got {other:?}"),
+            Ok(_) => panic!("expected the fd >= 3 refusal, got a rewrite"),
+        }
+        assert!(!detected, "a request refused for its shape was detected");
     }
 
     #[skuld::test]
