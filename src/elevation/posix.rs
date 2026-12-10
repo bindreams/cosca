@@ -760,19 +760,11 @@ fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) 
     Ok(())
 }
 
-/// Detect-then-plan-then-rewrite. Thin wrapper over the pure form.
-// Consumed by the sync POSIX spawn arm (`crate::child::spawn::spawn`); the pure
-// `rewrite_with_host` is what the tests drive directly.
+/// [`rewrite_with`] on this host: its OS, its `PATH`, its privilege.
 pub(crate) fn rewrite(cmd: &mut Command) -> Result<PosixRewrite, Error> {
-    // Before detection, so a request refused for its shape never runs pkexec's version probe.
-    reject_structural(cmd, host_os())?;
-    let env = sanitized_env(cmd)?;
-    let host = Host::detect(
-        &request_facts(cmd, &env),
-        std::env::var_os("PATH").as_deref(),
-        is_elevated(),
-    );
-    rewrite_with_host(cmd, &host, env)
+    rewrite_with(cmd, host_os(), |request| {
+        Host::detect(request, std::env::var_os("PATH").as_deref(), is_elevated())
+    })
 }
 
 /// Structural config gates — privilege-independent, so run before the already-elevated
@@ -789,13 +781,21 @@ fn reject_structural(cmd: &Command, os: Os) -> Result<(), Error> {
     }
 }
 
-/// PURE given `host` and `env` ([`sanitized_env`] of `cmd`): gate + plan + build a DERIVED command.
-/// Reads nothing. The caller's `Command` `input`/`env_ops` are left untouched (non-destructive):
-/// the caller's fd 0-2 stdio is MOVED into the derived command (`ResolvedStdio::File` is not
-/// `Clone`).
-pub(crate) fn rewrite_with_host(cmd: &mut Command, host: &Host, env: SanitizedEnv) -> Result<PosixRewrite, Error> {
-    reject_structural(cmd, host.os)?;
+/// Gate, detect, plan, and build a DERIVED command. A request refused for its shape on `os` is
+/// refused before `detect` runs, so it never runs pkexec's version probe. `detect` answers the
+/// host for the sanitized request. Host state comes only from `detect`. The caller's `Command`
+/// `input`/`env_ops` are left untouched (non-destructive): the caller's fd 0-2 stdio is MOVED into
+/// the derived command (`ResolvedStdio::File` is not `Clone`).
+pub(crate) fn rewrite_with(
+    cmd: &mut Command,
+    os: Os,
+    detect: impl FnOnce(&RequestFacts) -> Host,
+) -> Result<PosixRewrite, Error> {
+    reject_structural(cmd, os)?;
+    let env = sanitized_env(cmd)?;
     let request = request_facts(cmd, &env);
+    let host = detect(&request);
+    debug_assert_eq!(host.os, os, "detection answers for the OS the request was gated on");
     let SanitizedEnv { kept, stripped } = env;
 
     match host.plan(Privilege::Elevated, request) {
