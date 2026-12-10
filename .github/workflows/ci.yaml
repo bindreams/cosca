@@ -73,9 +73,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
+          fallback: none
 
       - name: Build tests (cosca-path)
         run: cargo nextest run --locked --no-run -p cosca-path --target x86_64-pc-windows-msvc --profile ci
@@ -165,9 +167,11 @@ jobs:
           components: ${{ matrix.lint && 'clippy' || '' }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
+          fallback: none
 
       # The "Platform hooks" steps run prek hooks; the version is the Lint job's.
       - uses: j178/prek-action@1382ad72dea72f9d53832f2bcb65b3e87a947204 # v3.0.1
@@ -915,9 +919,12 @@ jobs:
           d="$PWD"
           while [ "$d" != / ]; do modes+=("$d"); d=$(dirname "$d"); done
           bash .github/scripts/dir-modes.sh record "$RUNNER_TEMP/dir-modes" "${modes[@]}"
-          bash .github/scripts/dir-modes.sh record-tree "$RUNNER_TEMP/dir-modes-cargo" "$HOME/.cargo/bin"
+          # The user runs `cargo-nextest` from where install-action put it.
+          nextest=$(command -v cargo-nextest)
+          nextest_bin=$(dirname "$nextest")
+          bash .github/scripts/dir-modes.sh record-tree "$RUNNER_TEMP/dir-modes-nextest" "$nextest_bin"
           for d in "${modes[@]}"; do sudo chmod a+x "$d"; done
-          sudo chmod -R a+rX "$HOME/.cargo/bin"
+          sudo chmod -R a+rX "$nextest_bin"
 
       # No xtrace: the password is handled here. It goes to the run step as an output.
       - name: Elevation (macOS) - create the user and its sudo rules
@@ -981,7 +988,7 @@ jobs:
         run: |
           status=0
           bash .github/scripts/dir-modes.sh restore "$RUNNER_TEMP/dir-modes" || status=1
-          bash .github/scripts/dir-modes.sh restore "$RUNNER_TEMP/dir-modes-cargo" || status=1
+          bash .github/scripts/dir-modes.sh restore "$RUNNER_TEMP/dir-modes-nextest" || status=1
           exit "$status"
 
       - name: Elevation (macOS) - upload JUnit
