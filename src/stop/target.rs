@@ -164,18 +164,16 @@ pub(crate) enum TreeCall<'a> {
 }
 
 /// What the last prepared send of a call on the root did, for the call to go on from, and what
-/// `terminate` answers when the action fails ([`outcome`](RootRecord::outcome)). Only a record of a send that
-/// went out, or may have, names a stop: a later error says that stop was sent before it.
+/// `terminate` answers when the action fails ([`outcome`](RootRecord::outcome)).
 pub(crate) enum RootRecord {
-    /// The stop went out, by name (`TreeStop::name`), which the lone shutdown words what a refused kill after
-    /// it says was sent from.
-    Sent(&'static str),
+    /// The stop went out.
+    Sent,
     /// The stop may have gone out, and the answer cannot say ([`SendOutcome::Unknown`]).
     #[cfg_attr(
         not(windows),
         allow(dead_code, reason = "only the Windows proxy's answer is unknown")
     )]
-    Unknown(&'static str),
+    Unknown,
     /// Nothing was sent, and the kind says which outcome that is. `Some`: a refusal, with its error's report,
     /// for the call to log if the action goes on regardless. `None`: there was nothing to send to (the root
     /// had exited, or the handle found it gone), which is no refusal.
@@ -216,8 +214,8 @@ impl RootRecord {
     /// How the send this record is of went.
     pub(crate) fn outcome(&self) -> SendOutcome {
         match self {
-            RootRecord::Sent(_) => SendOutcome::Sent,
-            RootRecord::Unknown(_) => SendOutcome::Unknown,
+            RootRecord::Sent => SendOutcome::Sent,
+            RootRecord::Unknown => SendOutcome::Unknown,
             RootRecord::NotSent(_, kind) => kind.outcome(),
         }
     }
@@ -355,20 +353,20 @@ impl<'a> StopTarget<'a> {
         self.scope
     }
 
-    /// Leaves a send of the stop `name` to the root that went out as what the last send did, whatever it
-    /// answered: an answer that is an error but cannot say the stop did not arrive is not a refusal.
-    pub(crate) fn note_root_sent(&self, name: &'static str) {
-        self.note_root(RootRecord::Sent(name));
+    /// Leaves a send to the root that went out as what the last send did, whatever it answered: an answer
+    /// that is an error but cannot say the stop did not arrive is not a refusal.
+    pub(crate) fn note_root_sent(&self) {
+        self.note_root(RootRecord::Sent);
     }
 
-    /// Leaves a send of the stop `name` to the root that may have gone out, and whose answer cannot say, as
-    /// what the last send did.
+    /// Leaves a send to the root that may have gone out, and whose answer cannot say, as what the last send
+    /// did.
     #[cfg_attr(
         not(windows),
         allow(dead_code, reason = "only the Windows proxy's answer is unknown")
     )]
-    pub(crate) fn note_root_unknown(&self, name: &'static str) {
-        self.note_root(RootRecord::Unknown(name));
+    pub(crate) fn note_root_unknown(&self) {
+        self.note_root(RootRecord::Unknown);
     }
 
     /// Windows: leaves the stop `name` as a send that may have gone out, for either kind of target, before a
@@ -377,7 +375,7 @@ impl<'a> StopTarget<'a> {
     #[cfg(windows)]
     pub(crate) fn note_may_have_sent(&self, name: &'static str) {
         match self.scope {
-            Scope::Root => self.note_root_unknown(name),
+            Scope::Root => self.note_root_unknown(),
             Scope::Tree(_) => self.note_tree(TreeRecord::Sent {
                 earlier: Some(crate::containment::earlier_of(name)),
                 walk: None,
@@ -387,7 +385,7 @@ impl<'a> StopTarget<'a> {
     }
 
     /// Leaves a send that found no root to send to (`NotSent(None)`) as what the last send did: nothing was
-    /// sent, no stop is named, and no refusal is reported.
+    /// sent, and no refusal is reported.
     pub(crate) fn note_root_gone(&self) {
         self.note_root(RootRecord::NotSent(None, UnsentKind::NotSent));
     }

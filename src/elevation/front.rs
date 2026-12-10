@@ -111,6 +111,10 @@ pub(crate) enum AloneStep<K, A> {
     /// No containment kill completed: the rule answers that the front's cgroup was not killed.
     NotKilled(K),
     /// The caller answered: nothing is read or sent.
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "only `kill_root_only` answers, and macOS has no caller of it")
+    )]
     Answered(A),
 }
 

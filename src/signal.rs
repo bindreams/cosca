@@ -107,19 +107,6 @@ pub(crate) enum RootState {
 )]
 pub(crate) const UNPINNED_WHY: &str = "launchd holds its zombie (its tracer died), so it is not ours to reap";
 
-/// The refusal of a signal to a root that is [`RootState::Unpinned`]. `Unassessable` with no
-/// `source`: nothing was asked of the OS, and the crate refuses to act on a pid it does not pin.
-/// `op` names the call that sent nothing; `earlier` names what the same operation had already
-/// sent before it got here, if anything, so the message never claims more than `op` did.
-#[cfg(target_os = "macos")]
-pub(crate) fn unpinned_refusal(pid: u32, op: &str, earlier: Option<&str>) -> crate::error::Error {
-    let earlier = earlier.map_or_else(String::new, |sent| format!(", though {sent} was sent before it"));
-    crate::error::Error::Unassessable {
-        detail: format!("pid {pid}: the child cannot be shown to be ours: {UNPINNED_WHY}; {op} sent nothing{earlier}"),
-        source: None,
-    }
-}
-
 /// Whether the root's own handle says this process does not pin it: launchd holds its zombie, so
 /// its pid is not ours. macOS only: no other platform reports an unpinned root, and `state` is not
 /// read there.
@@ -142,25 +129,6 @@ pub(crate) fn unpinned_status(pid: u32, op: &str) -> crate::error::Error {
         detail: format!("pid {pid}: {op}: the root's exit status cannot be collected: {UNPINNED_WHY}"),
         source: None,
     }
-}
-
-/// Refuse `op` if [`is_unpinned`], so the lone `kill` and `terminate` send no signal by number to a
-/// pid launchd may reap and reuse. The tree paths do not refuse outright: each mechanism that names
-/// its tree by the root's number sends what it still may and says what it skipped.
-#[cfg(unix)]
-pub(crate) fn refuse_unpinned(
-    pid: u32,
-    op: &str,
-    earlier: Option<&str>,
-    state: impl FnOnce() -> RootState,
-) -> Result<(), crate::error::Error> {
-    #[cfg(target_os = "macos")]
-    if is_unpinned(state) {
-        return Err(unpinned_refusal(pid, op, earlier));
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (pid, op, earlier, state);
-    Ok(())
 }
 
 /// Why `state` leaves the root's number untrusted: this layer's words, without the error of a

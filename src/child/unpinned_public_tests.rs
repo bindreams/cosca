@@ -1,11 +1,11 @@
 //! macOS: the sync `Child`'s public kill and terminate paths while the root's state is `Unpinned`
 //! (launchd holds its zombie) or `Unknown` (the handle cannot vouch for it).
 //!
-//! The lone `kill` and `terminate` refuse an `Unpinned` root and send to an `Unknown` one through
-//! its handle. The tree paths send by identity alone, as the drop does: nothing named by the root's
-//! number (`killpg`, the walk from its pid, its kill by pid) runs; an fd marker still signals its
-//! holders. Each case forces the state with a peek, and a positive control then signals the same
-//! child once its state reads true, so a refusal that never lets go fails too.
+//! The lone `kill` and `terminate` read no state: they send through the handle, by audit token, and
+//! answer what the send answers. The tree paths send by identity alone, as the drop does: nothing
+//! named by the root's number (`killpg`, the walk from its pid, its kill by pid) runs; an fd marker
+//! still signals its holders. Each tree case forces the state with a peek, and a positive control then
+//! signals the same child once its state reads true, so a refusal that never lets go fails too.
 //!
 //! A test that counts the peeks left empties the table with `fake.peeks([])` before it ends: the
 //! answer left over must not reach the drop.
@@ -18,9 +18,9 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::log_capture::warns_since;
 use crate::os_process::child::{Foreign, PeekOutcome};
-use crate::os_process::fake::FakeProcess;
+use crate::os_process::fake::{failed_signal, FakeProcess, SignalAnswer};
 use crate::send_log::{Capture, Via};
-use crate::signal::Sig;
+use crate::signal::{Sent, Sig};
 use crate::ContainMode;
 
 /// A blocker whose spawn reports `elevation`: a child launched behind that elevation backend.
@@ -196,34 +196,6 @@ impl Cause {
     }
 }
 
-/// [`Untrusted::script`] for [`Untrusted::Unpinned`].
-pub(crate) fn orphan(child: &mut crate::Child) -> FakeProcess {
-    Untrusted::Unpinned.script(child)
-}
-
-/// The lone refusal: `Unassessable`, no source, naming launchd and the call that sent nothing.
-#[track_caller]
-pub(crate) fn assert_refused(err: &Error, op: &str) {
-    assert_refused_caused_by(err, op, Cause::None);
-}
-
-/// [`assert_refused`], for a call whose earlier failure is the refusal's `source`.
-#[track_caller]
-pub(crate) fn assert_refused_caused_by(err: &Error, op: &str, cause: Cause) {
-    match err {
-        Error::Unassessable { detail, source } => {
-            assert!(
-                detail.contains("launchd")
-                    && detail.contains(&format!("{op} sent nothing"))
-                    && !detail.contains("(launchd"),
-                "{detail}"
-            );
-            cause.assert(source);
-        }
-        other => panic!("expected Unassessable, got {other:?}"),
-    }
-}
-
 /// The tree refusal: `Unassessable` with the state's own cause ([`Untrusted::cause`]), naming the
 /// state, the call that sent nothing and that its signals are named by the root's number.
 #[track_caller]
@@ -299,88 +271,93 @@ pub(crate) fn assert_sent_by_identity(sends: &Capture, signo: i32, want: &[u32],
 
 // Lone kill and terminate =====
 
-/// Mutant: `kill` sends without reading the root's state.
-#[skuld::test]
-fn kill_of_an_orphaned_root_sends_nothing() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let mark = crate::log_capture::mark();
-    let fake = orphan(&mut child);
-
-    let err = child
-        .kill()
-        .expect_err("a root this process does not pin is not killed");
-
-    fake.assert_peeks_exhausted();
-    assert_refused(&err, "kill");
-    assert_nothing_sent(&sends);
-    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-
-    child.kill().expect("an unreaped root is killed");
-    assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)]);
-    drop(writer);
+/// What the lone send answers, by row: `None` is the real send, by audit token to the running
+/// blocker; the stated answers are a launchd-held zombie's and a refusal.
+fn lone_sends() -> [(&'static str, Option<SignalAnswer>); 3] {
+    [
+        ("the real send", None),
+        ("a zombie's answer", Some(Ok(Sent::Exited))),
+        ("a refused send", Some(failed_signal(libc::EPERM))),
+    ]
 }
 
-/// The handle pins an `Unknown` root: our own unreaped child, killed by its pid only while the
-/// pid's unique id is still the child's.
+/// `err` is the refused send's own error: `Io` with the raw `EPERM`.
+#[track_caller]
+fn assert_send_refused(err: &Error, what: impl std::fmt::Debug) {
+    assert!(
+        matches!(err, Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)),
+        "{what:?}: {err:?}"
+    );
+}
+
+/// Mutant: `kill` refuses an `Unpinned` root before its send.
+#[skuld::test]
+fn kill_of_an_untrusted_root_answers_what_its_send_answers() {
+    for state in BOTH {
+        for (what, answer) in lone_sends() {
+            let (mut child, writer) = walked_blocker();
+            let pid = child.pid();
+            let sends = Capture::start();
+            let real = answer.is_none();
+            let refused = matches!(answer, Some(Err(_)));
+            let fake = state.script(&mut child).signals(answer);
+
+            let killed = child.kill();
+
+            let row = (state, what);
+            match killed {
+                Err(err) if refused => assert_send_refused(&err, row),
+                answered => assert!(!refused && answered.is_ok(), "{row:?}: {answered:?}"),
+            }
+            assert_eq!(fake.signal_calls(), vec![Sig::Kill], "{row:?}");
+            assert_eq!(fake.peeks_left(), 1, "{row:?}: kill read the root's state");
+            drop(fake.peeks([]));
+            if real {
+                assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)], "{row:?}");
+            }
+            drop(writer);
+        }
+    }
+}
+
+/// `terminate`'s twin of [`kill_of_an_untrusted_root_answers_what_its_send_answers`]: a refused send
+/// is its own error, and nothing was sent.
 ///
-/// Mutant: `kill` refuses an `Unknown` root as it does an `Unpinned` one.
+/// Mutant: `terminate` refuses an `Unpinned` root before its send.
 #[skuld::test]
-fn kill_of_an_unknown_root_is_sent_through_its_handle() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let fake = Untrusted::Unknown.script(&mut child);
+fn terminate_of_an_untrusted_root_answers_what_its_send_answers() {
+    for state in BOTH {
+        for (what, answer) in lone_sends() {
+            let (mut child, writer) = walked_blocker();
+            let pid = child.pid();
+            let sends = Capture::start();
+            let real = answer.is_none();
+            let refused = matches!(answer, Some(Err(_)));
+            let fake = state.script(&mut child).signals(answer);
 
-    child.kill().expect("an unknown root is killed through its handle");
+            let terminated = child.terminate();
 
-    fake.assert_peeks_exhausted();
-    assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)]);
-    drop(writer);
-}
-
-/// Mutant: `terminate` signals the root without reading its state.
-#[skuld::test]
-fn terminate_of_an_orphaned_root_sends_nothing() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let mark = crate::log_capture::mark();
-    let fake = orphan(&mut child);
-
-    let err = child
-        .terminate()
-        .expect_err("a root this process does not pin is not signalled");
-
-    fake.assert_peeks_exhausted();
-    assert_refused(err.error(), "terminate");
-    assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent);
-    assert_nothing_sent(&sends);
-    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-
-    child.terminate().expect("an unreaped root is signalled");
-    assert_eq!(sends.by_identity(), vec![(pid, libc::SIGTERM)]);
-    drop(writer);
-}
-
-/// Mutant: `terminate` refuses an `Unknown` root as it does an `Unpinned` one.
-#[skuld::test]
-fn terminate_of_an_unknown_root_is_sent_through_its_handle() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let fake = Untrusted::Unknown.script(&mut child);
-
-    child.terminate().expect("an unknown root is signalled");
-
-    fake.assert_peeks_exhausted();
-    assert_eq!(sends.by_identity(), vec![(pid, libc::SIGTERM)]);
-    drop(writer);
+            let row = (state, what);
+            match terminated {
+                Err(err) if refused => {
+                    assert_send_refused(err.error(), row);
+                    assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent, "{row:?}");
+                }
+                answered => assert!(!refused && answered.is_ok(), "{row:?}: {answered:?}"),
+            }
+            assert_eq!(
+                fake.signal_calls(),
+                vec![Sig::Graceful(crate::signal::Signal::Term)],
+                "{row:?}"
+            );
+            assert_eq!(fake.peeks_left(), 1, "{row:?}: terminate read the root's state");
+            drop(fake.peeks([]));
+            if real {
+                assert_eq!(sends.by_identity(), vec![(pid, libc::SIGTERM)], "{row:?}");
+            }
+            drop(writer);
+        }
+    }
 }
 
 // kill_tree =====

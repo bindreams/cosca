@@ -279,7 +279,7 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///
 /// A send is made inside the rules `terminate` applies, whoever calls this function, to the root and to
 /// the tree alike: an elevation front that does not relay `signal` to its program is refused with
-/// nothing sent (see below), and on a root target a macOS root that launchd holds is refused too.
+/// nothing sent (see below).
 ///
 /// On a root target the signal goes to the root alone, through the child's own handle, which names the
 /// process exactly: it cannot reach another process that took a reaped child's number.
@@ -316,17 +316,14 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 #[cfg(unix)]
 pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
     let child = target.child();
-    // A front's refusal outranks a root launchd holds, as for `kill`: every send, to the root or to the
-    // tree, runs only once the rule has let it. The outer `Err` is the refusal, the inner `Result` the
-    // send's own answer.
+    // Every send, to the root or to the tree, runs only once the front's rule has let it. The outer
+    // `Err` is the refusal, the inner `Result` the send's own answer.
     let gated = child.proc.terminate_by(signal, || {
         Ok(match target.scope() {
             Scope::Root => {
-                let sent = child
-                    .refuse_unpinned("terminate", None)
-                    .and_then(|()| child.proc.signal(crate::signal::Sig::Graceful(signal)));
+                let sent = child.proc.signal(crate::signal::Sig::Graceful(signal));
                 match &sent {
-                    Ok(crate::signal::Sent::Delivered) => target.note_root_sent(signal.name()),
+                    Ok(crate::signal::Sent::Delivered) => target.note_root_sent(),
                     // Not delivered: the root was gone, or its exit had begun. Nothing was sent.
                     Ok(crate::signal::Sent::Gone | crate::signal::Sent::Exited) => target.note_root_gone(),
                     Err(refusal) => target.note_not_sent(refusal, UnsentKind::NotSent),
@@ -451,15 +448,15 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
             );
             match sent {
                 SendAnswer::Sent(answer) => {
-                    target.note_root_sent(name);
+                    target.note_root_sent();
                     answer
                 }
                 // The event may have gone out, and the answer cannot say.
                 SendAnswer::Unknown(unknown) => {
-                    target.note_root_unknown(name);
+                    target.note_root_unknown();
                     Err(unknown)
                 }
-                // Nothing was sent, no stop is named as sent, and no refusal is logged for a root that had exited.
+                // Nothing was sent, and no refusal is logged for a root that had exited.
                 SendAnswer::RootExited(_) | SendAnswer::NoneReached(Ok(())) => {
                     target.note_root_gone();
                     Ok(())
