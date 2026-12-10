@@ -8,7 +8,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::plan::{BackendSet, Host, Os};
+use super::plan::{BackendSet, Host, Os, RequestFacts};
 
 struct OwnedToken(HANDLE);
 impl Drop for OwnedToken {
@@ -400,13 +400,23 @@ pub(crate) fn launch_runas(
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<RunasOutcome, SpawnFailure> {
-    let request = cmd.elevation_request();
     launch_runas_with_host(
         cmd,
-        &Host::detect(request.backend, &request.auth, false, None, is_elevated()),
+        &Host::detect(&request_facts(cmd), None, is_elevated()),
         policy,
         kernel,
     )
+}
+
+/// What the planner reads of `cmd`'s request. `reject_unsupported_config` refuses every `.env()`,
+/// so nothing is forwarded.
+fn request_facts(cmd: &Command) -> RequestFacts {
+    let request = cmd.elevation_request();
+    RequestFacts {
+        backend: request.backend,
+        auth: request.auth.clone(),
+        forwards_env: false,
+    }
 }
 
 /// The validated `SHELLEXECUTEINFOW` payload: every string field, NUL-terminated, plus the show
@@ -437,8 +447,6 @@ pub(crate) enum RunasStep {
 /// verb `runas` — raising a UAC prompt and elevating the probe program on the developer's own
 /// machine. Returning the decision instead makes that outcome unreachable from a test.
 pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error> {
-    let req = cmd.elevation_request();
-    let (backend, auth) = (req.backend, req.auth.clone());
     // Structural config gate FIRST — privilege-independent (before the short-circuit), so
     // an already-elevated caller gets the same verdict for piped/env/contain/commandline.
     reject_unsupported_config(cmd)?;
@@ -497,8 +505,7 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         shell_file::reject_percent_in_directory(dir)?;
     }
 
-    // `reject_unsupported_config` refused every `.env()`, so nothing is forwarded.
-    match host.plan(Privilege::Elevated, backend, auth, false) {
+    match host.plan(Privilege::Elevated, request_facts(cmd)) {
         Transition::RunAsIs => return Ok(RunasStep::AlreadyElevated),
         Transition::Reject { error } => return Err(error),
         Transition::ElevatePosix { .. } => unreachable!("planner never yields ElevatePosix on a windows host"),

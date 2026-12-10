@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 use super::pkexec::PkexecVersion;
-use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, Transition};
+use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege, Secret};
 use crate::command::{Command, CommandInput, EnvOp};
@@ -39,25 +39,22 @@ fn unsupported_env_name(k: &OsStr) -> Error {
     }
 }
 
-/// `--preserve-env=A,B,…` (names validated; values are set in the backend's own env).
-fn preserve_env_flag(env: &[(OsString, OsString)]) -> Result<OsString, Error> {
+/// `--preserve-env=A,B,…` (values are set in the backend's own env).
+fn preserve_env_flag(env: &[(OsString, OsString)]) -> OsString {
     let mut flag = OsString::from("--preserve-env=");
     for (i, (k, _)) in env.iter().enumerate() {
-        if !valid_env_name(k) {
-            return Err(unsupported_env_name(k));
-        }
+        debug_assert!(valid_env_name(k), "sanitized_env refuses {k:?}");
         if i > 0 {
             flag.push(",");
         }
         flag.push(k);
     }
-    Ok(flag)
+    flag
 }
 
 /// Build the full elevated argv. argv[0] is the injected ABSOLUTE `backend_path`.
-/// `env` MUST be pre-sanitized and sorted (see [`super::sanitize::EnvSanitizer::apply`]).
-/// `pkexec` is told to run the program in the directory it is started in, as `sudo` and `doas` do
-/// unasked.
+/// `env` MUST be [`sanitized_env`]'s `kept`. `pkexec` is told to run the program in the directory
+/// it is started in, as `sudo` and `doas` do unasked.
 pub(crate) fn build_argv(
     backend: Backend,
     backend_path: &OsStr,
@@ -65,7 +62,7 @@ pub(crate) fn build_argv(
     program: &OsStr,
     args: &[OsString],
     env: &[(OsString, OsString)],
-) -> Result<Vec<OsString>, Error> {
+) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![backend_path.to_os_string()];
     match backend {
         Backend::Sudo => {
@@ -76,7 +73,7 @@ pub(crate) fn build_argv(
                 Auth::Interactive | Auth::Gui => {}
             }
             if !env.is_empty() {
-                argv.push(preserve_env_flag(env)?);
+                argv.push(preserve_env_flag(env));
             }
         }
         Backend::Doas => {
@@ -112,7 +109,7 @@ pub(crate) fn build_argv(
     }
     argv.push(program.to_os_string());
     argv.extend(args.iter().cloned());
-    Ok(argv)
+    argv
 }
 
 /// The program that sets the helper variable where the tool takes no assignment of its own. A fixed
@@ -217,7 +214,7 @@ pub(crate) fn build_shim_argv(
         refuse_polkit_exe(shim_exe)?;
     }
     if backend == Backend::Sudo {
-        let mut front = build_argv(backend, backend_path, auth, &argv[0], &argv[1..], env)?;
+        let mut front = build_argv(backend, backend_path, auth, &argv[0], &argv[1..], env);
         let end_of_options = front.iter().position(|a| a == "--").expect(
             "the first `--` is sudo's: argv[0] is an absolute path and the sudo arm's only flags are \
                  -n, -S, -A and --preserve-env=...",
@@ -226,7 +223,7 @@ pub(crate) fn build_shim_argv(
         return Ok(front);
     }
     let line = env_launch(&argv)?;
-    build_argv(backend, backend_path, auth, &line[0], &line[1..], env)
+    Ok(build_argv(backend, backend_path, auth, &line[0], &line[1..], env))
 }
 
 /// Does `program` begin with `-`? (Only pkexec, which has no `--` shield, cares.)
@@ -408,23 +405,17 @@ pub(super) fn host_os() -> Os {
 
 /// [`Host::detect`]'s unix arm over an explicit `PATH`, OS and privilege. The pkexec it stores is
 /// the one it probed.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the host's facts, the request's three and the two effects tests replace, passed through"
-)]
 pub(crate) fn detect_with(
     path_var: Option<&OsStr>,
     os: Os,
     elevated: bool,
-    backend: Backend,
-    auth: &Auth,
-    forwards_env: bool,
+    request: &RequestFacts,
     canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> Host {
     let (sudo, doas) = (find_front(path_var, "sudo"), find_front(path_var, "doas"));
     let found_pkexec = find_front(path_var, "pkexec");
-    let (pkexec, pkexec_pin, pkexec_version) = if !launches_pkexec(os, backend, auth, forwards_env, elevated) {
+    let (pkexec, pkexec_pin, pkexec_version) = if !launches_pkexec(os, request, elevated) {
         (found_pkexec, None, PkexecVersion::NotProbed)
     } else {
         // Every symlink followed to the real file, which is pinned ([`pin`]) so that the probe and the
@@ -655,17 +646,47 @@ pub(crate) struct PosixRewrite {
     pub backend_path: Option<PathBuf>,
 }
 
-/// The caller's `.env()` through the request's sanitizer: `(kept, stripped)`, the variables the
-/// backend forwards and the names it does not, both sorted (a later `Set` of a name wins).
-/// `Remove`/`Clear` are refused before this runs, so only `Set` is read.
-fn sanitized_env(cmd: &Command) -> (Vec<(OsString, OsString)>, Vec<OsString>) {
+/// The caller's `.env()` through the request's sanitizer, both lists sorted (a later `Set` of a
+/// name wins).
+pub(crate) struct SanitizedEnv {
+    /// The variables the backend forwards.
+    kept: Vec<(OsString, OsString)>,
+    /// The names it does not.
+    stripped: Vec<OsString>,
+}
+
+impl SanitizedEnv {
+    /// Whether a variable is kept for the backend to forward.
+    fn forwards(&self) -> bool {
+        !self.kept.is_empty()
+    }
+}
+
+/// The caller's `.env()` through the request's sanitizer. A kept name that is not
+/// `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller. `Remove`/`Clear` are refused before
+/// this runs, so only `Set` is read.
+fn sanitized_env(cmd: &Command) -> Result<SanitizedEnv, Error> {
     let mut map: std::collections::BTreeMap<OsString, OsString> = std::collections::BTreeMap::new();
     for op in cmd.env_ops() {
         if let EnvOp::Set(k, v) = op {
             map.insert(k.clone(), v.clone());
         }
     }
-    cmd.elevation_request().sanitizer.apply(map.into_iter().collect())
+    let (kept, stripped) = cmd.elevation_request().sanitizer.apply(map.into_iter().collect());
+    if let Some((k, _)) = kept.iter().find(|(k, _)| !valid_env_name(k)) {
+        return Err(unsupported_env_name(k));
+    }
+    Ok(SanitizedEnv { kept, stripped })
+}
+
+/// What the planner reads of `cmd`'s request, given its sanitized `.env()`.
+fn request_facts(cmd: &Command, env: &SanitizedEnv) -> RequestFacts {
+    let request = cmd.elevation_request();
+    RequestFacts {
+        backend: request.backend,
+        auth: request.auth.clone(),
+        forwards_env: env.forwards(),
+    }
 }
 
 /// The POSIX backends' words for [`super::elevation_argv`]'s refusals.
@@ -698,9 +719,7 @@ fn program_and_args(cmd: &Command) -> Result<Launch, Error> {
 /// Structural request-validation, evaluated against the REQUESTED backend so the verdict
 /// is privilege-independent. Run BEFORE the already-elevated short-circuit, so an
 /// already-elevated caller gets the same rejection. (NoTty is environmental and stays in the
-/// planner, after the short-circuit. Whether `.env()` may cross the backend is the planner's
-/// structural step too, which reads backend availability only for `Auto` under `Stdin`, `Askpass`
-/// or a forwarded variable, see the table in [`Backend::Auto`].)
+/// planner, after the short-circuit.)
 ///
 /// Reads nothing: an already-root caller runs no backend, and needs no path to its cwd.
 fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) -> Result<(), Error> {
@@ -752,12 +771,9 @@ fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) 
 pub(crate) fn rewrite(cmd: &mut Command) -> Result<PosixRewrite, Error> {
     // Before detection, so a request refused for its shape never runs pkexec's version probe.
     reject_structural(cmd, host_os())?;
-    let env = sanitized_env(cmd);
-    let request = cmd.elevation_request();
+    let env = sanitized_env(cmd)?;
     let host = Host::detect(
-        request.backend,
-        &request.auth,
-        !env.0.is_empty(),
+        &request_facts(cmd, &env),
         std::env::var_os("PATH").as_deref(),
         is_elevated(),
     );
@@ -782,17 +798,12 @@ fn reject_structural(cmd: &Command, os: Os) -> Result<(), Error> {
 /// Reads nothing. The caller's `Command` `input`/`env_ops` are left untouched (non-destructive):
 /// the caller's fd 0-2 stdio is MOVED into the derived command (`ResolvedStdio::File` is not
 /// `Clone`).
-pub(crate) fn rewrite_with_host(
-    cmd: &mut Command,
-    host: &Host,
-    env: (Vec<(OsString, OsString)>, Vec<OsString>),
-) -> Result<PosixRewrite, Error> {
-    let requested_backend = cmd.elevation_request().backend;
-    let requested_auth = cmd.elevation_request().auth.clone();
+pub(crate) fn rewrite_with_host(cmd: &mut Command, host: &Host, env: SanitizedEnv) -> Result<PosixRewrite, Error> {
     reject_structural(cmd, host.os)?;
-    let (kept, stripped) = env;
+    let request = request_facts(cmd, &env);
+    let SanitizedEnv { kept, stripped } = env;
 
-    match host.plan(Privilege::Elevated, requested_backend, requested_auth, !kept.is_empty()) {
+    match host.plan(Privilege::Elevated, request) {
         Transition::Reject { error } => Err(error),
         Transition::ElevateWindows { .. } => unreachable!("planner never yields ElevateWindows on a unix host"),
         Transition::ElevateMacosGui { osascript, arg_max } => {
@@ -853,7 +864,7 @@ pub(crate) fn rewrite_with_host(
                 _ => None,
             };
             let Launch { program, args, .. } = program_and_args(cmd)?;
-            let argv = build_argv(backend, path.as_os_str(), &auth, &program, &args, &kept)?;
+            let argv = build_argv(backend, path.as_os_str(), &auth, &program, &args, &kept);
 
             // --- build the DERIVED command (the caller's Command stays intact) ---
             let mut new_ops: Vec<EnvOp> = Vec::new();

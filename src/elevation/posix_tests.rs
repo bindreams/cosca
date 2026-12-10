@@ -21,8 +21,7 @@ fn sudo_noninteractive_names_env_in_preserve_env_with_terminator() {
         OsStr::new("/usr/bin/systemctl"),
         &s(&["restart", "nginx"]),
         &env(&[("FOO", "bar")]),
-    )
-    .unwrap();
+    );
     assert_eq!(
         argv,
         s(&[
@@ -48,8 +47,7 @@ fn sudo_preserve_env_joins_multiple_names() {
         OsStr::new("id"),
         &[],
         &env(&[("A", "1"), ("B", "2")]),
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-n", "--preserve-env=A,B", "--", "id"]));
 }
 
@@ -62,8 +60,7 @@ fn sudo_interactive_no_env_has_no_flags() {
         OsStr::new("id"),
         &s(&["-u"]),
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "--", "id", "-u"]));
 }
 
@@ -76,8 +73,7 @@ fn sudo_stdin_uses_dash_s() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-S", "--", "id"]));
 }
 
@@ -90,27 +86,8 @@ fn sudo_askpass_uses_dash_a() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-A", "--", "id"]));
-}
-
-#[skuld::test]
-fn sudo_rejects_an_unforwardable_env_name() {
-    for bad in [("A,B", "1"), ("A=C", "1"), ("PÄTH", "1"), ("", "1"), ("1BAD", "1")] {
-        let r = build_argv(
-            Backend::Sudo,
-            OsStr::new("/usr/bin/sudo"),
-            &Auth::NonInteractive,
-            OsStr::new("id"),
-            &[],
-            &env(&[bad]),
-        );
-        assert!(
-            matches!(r, Err(crate::error::Error::Unsupported { .. })),
-            "expected reject for {bad:?}"
-        );
-    }
 }
 
 #[skuld::test]
@@ -122,8 +99,7 @@ fn doas_noninteractive_no_env_emits_dash_n() {
         OsStr::new("id"),
         &s(&["-u"]),
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/doas", "-n", "--", "id", "-u"]));
 }
 
@@ -138,8 +114,7 @@ fn pkexec_gui_disables_internal_agent_and_uses_no_terminator() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(
         argv,
         s(&["/usr/bin/pkexec", "--disable-internal-agent", "--keep-cwd", "id"])
@@ -161,8 +136,7 @@ fn pkexec_takes_a_program_with_equals_as_written() {
         OsStr::new("/opt/we=ird"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(
         ok,
         s(&[
@@ -183,8 +157,7 @@ fn terminator_protects_a_program_with_equals_or_leading_dash() {
         OsStr::new("/opt/we=ird"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(eq, s(&["/usr/bin/sudo", "-n", "--", "/opt/we=ird"]));
     let dash = build_argv(
         Backend::Doas,
@@ -193,8 +166,7 @@ fn terminator_protects_a_program_with_equals_or_leading_dash() {
         OsStr::new("-prog"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(dash, s(&["/usr/bin/doas", "--", "-prog"]));
 }
 
@@ -236,7 +208,7 @@ mod rewrite_tests {
 
     /// [`rewrite_with_host`] given `c`'s own [`sanitized_env`], as `rewrite` gives it.
     pub(super) fn rewrite_on(c: &mut Command, host: &Host) -> Result<PosixRewrite, Error> {
-        let env = sanitized_env(c);
+        let env = sanitized_env(c)?;
         rewrite_with_host(c, host, env)
     }
 
@@ -569,6 +541,30 @@ mod rewrite_tests {
                 assert_eq!(report.via, via, "{case}");
                 assert_eq!(report.stripped_env, vec![OsString::from("LD_PRELOAD")], "{case}");
                 assert!(rw.derived.env_ops().is_empty(), "{case}: {:?}", rw.derived.env_ops());
+            }
+        }
+    }
+
+    /// A kept name outside `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller, naming it.
+    ///
+    /// Mutant: only the sudo argv checks the name, so a root caller runs it.
+    #[skuld::test]
+    fn a_kept_name_that_cannot_be_forwarded_is_refused_for_every_caller() {
+        for host in [sudo_host(), elevated_sudo_host()] {
+            for bad in ["my.key", "A,B", "A=C", "PÄTH", "", "1BAD"] {
+                let case = format!("{bad:?}, elevated {}", host.elevated);
+                let mut c = crate::test_child::command(Console::Hidden);
+                c.args(["id"])
+                    .env(bad, "1")
+                    .elevation_backend(Backend::Sudo)
+                    .elevation_auth(Auth::NonInteractive);
+                match rewrite_on(&mut c, &host) {
+                    Err(Error::Unsupported { detail, .. }) => {
+                        assert!(detail.contains(&format!("{bad:?}")), "{case}: {detail}")
+                    }
+                    Err(other) => panic!("{case}: expected Unsupported, got {other:?}"),
+                    Ok(_) => panic!("{case}: expected Unsupported, got a rewrite"),
+                }
             }
         }
     }

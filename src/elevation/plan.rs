@@ -118,6 +118,15 @@ pub struct Host {
     pub pkexec_pin: Option<std::sync::Arc<std::fs::File>>,
 }
 
+/// What the planner reads of one elevation request.
+#[derive(Debug, Clone)]
+pub struct RequestFacts {
+    pub backend: Backend,
+    pub auth: Auth,
+    /// The request's `.env()`, after the sanitizer, keeps a variable for the backend to forward.
+    pub forwards_env: bool,
+}
+
 /// The planner's decision. Not `PartialEq` — `Reject` wraps a non-comparable
 /// [`Error`]; tests use `matches!` and inspect fields.
 // Cross-platform like [`Os`]: the effect arm for the other platform (and its fields) is never
@@ -151,39 +160,29 @@ pub enum Transition {
 }
 
 impl Host {
-    /// The facts for a request naming `backend` and `auth`, and forwarding a variable when
-    /// `forwards_env` (see [`Host::plan`]); the three decide whether `pkexec` is asked its version.
-    /// `elevated` is the caller's privilege. Unix looks for `sudo`, `doas` and `pkexec`
-    /// on `path_var` (`None` finds none); macOS also finds the fixed `/usr/bin/osascript`. Windows
-    /// ignores `path_var`.
-    pub fn detect(
-        backend: Backend,
-        auth: &Auth,
-        forwards_env: bool,
-        path_var: Option<&std::ffi::OsStr>,
-        elevated: bool,
-    ) -> Host {
+    /// The facts for `request`, which decides whether `pkexec` is asked its version. `elevated` is
+    /// the caller's privilege. Unix looks for `sudo`, `doas` and `pkexec` on `path_var` (`None`
+    /// finds none); macOS also finds the fixed `/usr/bin/osascript`. Windows ignores `path_var`.
+    pub fn detect(request: &RequestFacts, path_var: Option<&std::ffi::OsStr>, elevated: bool) -> Host {
         #[cfg(unix)]
         {
             super::posix::detect_with(
                 path_var,
                 super::posix::host_os(),
                 elevated,
-                backend,
-                auth,
-                forwards_env,
+                request,
                 |p| std::fs::canonicalize(p),
                 super::posix::run_version_probe,
             )
         }
         #[cfg(windows)]
         {
-            let _ = (backend, auth, forwards_env, path_var);
+            let _ = (request, path_var);
             super::windows::detect(elevated)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (backend, auth, forwards_env, path_var);
+            let _ = (request, path_var);
             Host {
                 elevated,
                 has_tty: false,
@@ -196,18 +195,17 @@ impl Host {
         }
     }
 
-    /// `forwards_env`: the request's `.env()`, after the sanitizer, keeps a variable for the backend
-    /// to forward.
-    pub fn plan(&self, target: Privilege, backend: Backend, auth: Auth, forwards_env: bool) -> Transition {
+    pub fn plan(&self, target: Privilege, request: RequestFacts) -> Transition {
         if target != Privilege::Elevated {
             return Transition::RunAsIs;
         }
         // Runs BEFORE the already-elevated short-circuit, so an impossible request never passes under
         // root and an undecided one is not run as is.
         let structural = match self.os {
-            Os::Windows => structural_windows(backend, &auth),
-            os => structural_posix(os, backend, &auth, forwards_env, self),
+            Os::Windows => structural_windows(request.backend, &request.auth),
+            os => structural_posix(os, &request, self),
         };
+        let RequestFacts { backend, auth, .. } = request;
         match structural {
             StructuralOutcome::Valid => {}
             StructuralOutcome::Invalid(error) => return Transition::Reject { error },
@@ -284,7 +282,7 @@ impl Host {
 /// itself rather than restating its rules.
 // Only the POSIX detection calls it.
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the POSIX detection calls it"))]
-pub(crate) fn launches_pkexec(os: Os, backend: Backend, auth: &Auth, forwards_env: bool, elevated: bool) -> bool {
+pub(crate) fn launches_pkexec(os: Os, request: &RequestFacts, elevated: bool) -> bool {
     let host = Host {
         elevated,
         has_tty: true,
@@ -298,7 +296,7 @@ pub(crate) fn launches_pkexec(os: Os, backend: Backend, auth: &Auth, forwards_en
         pkexec_pin: None,
     };
     matches!(
-        host.plan(Privilege::Elevated, backend, auth.clone(), forwards_env),
+        host.plan(Privilege::Elevated, request.clone()),
         Transition::ElevatePosix {
             backend: Backend::Pkexec,
             ..
@@ -356,7 +354,12 @@ enum StructuralOutcome {
 }
 
 /// The POSIX (backend, auth, forwarded variable) matrix. The verdict is the same for every caller.
-fn structural_posix(os: Os, backend: Backend, auth: &Auth, forwards_env: bool, host: &Host) -> StructuralOutcome {
+fn structural_posix(os: Os, request: &RequestFacts, host: &Host) -> StructuralOutcome {
+    let RequestFacts {
+        backend,
+        ref auth,
+        forwards_env,
+    } = *request;
     let platform = if os == Os::MacOs { "macos" } else { "unix" };
     let unsupported = |op: String, detail: &str| {
         StructuralOutcome::Invalid(Error::Unsupported {
@@ -414,7 +417,7 @@ fn structural_posix(os: Os, backend: Backend, auth: &Auth, forwards_env: bool, h
         !(forwards_env && is_macos_gui_auto(os, backend, auth)),
         "the macOS graphical gate refuses every .env() before the plan"
     );
-    // What only sudo serves: a password on stdin or from an askpass program, and a variable to forward.
+    // What only sudo serves.
     let sudo_need = match auth {
         Auth::Askpass(_) => Some((
             "Askpass",

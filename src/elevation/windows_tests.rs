@@ -2,15 +2,12 @@
 //! then only planned over, so a test could see the value only by elevating. That wiring is not
 //! covered here: `detect_reports_the_elevation_it_is_given` pins that `detect` honours what it is given.
 
+use crate::elevation::elevation_tests::facts;
+use crate::elevation::{Auth, Backend};
+
 #[skuld::test]
 fn detect_reports_windows_os() {
-    let h = crate::elevation::plan::Host::detect(
-        crate::elevation::Backend::Auto,
-        &crate::elevation::Auth::Interactive,
-        false,
-        None,
-        false,
-    );
+    let h = crate::elevation::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
     assert_eq!(h.os, crate::elevation::plan::Os::Windows);
 }
 
@@ -18,13 +15,7 @@ fn detect_reports_windows_os() {
 #[skuld::test]
 fn detect_reports_the_elevation_it_is_given() {
     for elevated in [true, false] {
-        let h = crate::elevation::plan::Host::detect(
-            crate::elevation::Backend::Auto,
-            &crate::elevation::Auth::Interactive,
-            false,
-            None,
-            elevated,
-        );
+        let h = crate::elevation::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, elevated);
         assert_eq!(h.elevated, elevated);
     }
 }
@@ -33,9 +24,7 @@ fn detect_reports_the_elevation_it_is_given() {
 #[skuld::test]
 fn detect_ignores_the_path_it_is_given() {
     let h = crate::elevation::plan::Host::detect(
-        crate::elevation::Backend::Auto,
-        &crate::elevation::Auth::Interactive,
-        false,
+        &facts(Backend::Auto, Auth::Interactive),
         Some(std::ffi::OsStr::new(r"C:\Windows\System32")),
         false,
     );

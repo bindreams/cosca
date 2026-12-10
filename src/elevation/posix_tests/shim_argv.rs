@@ -124,7 +124,7 @@ fn sudo_doas_pkexec_argv_wrap_the_program_after_the_shim_separator() {
         for auth in every_auth() {
             // doas and pkexec forward no env.
             let env: &[_] = if backend == Backend::Sudo { &env } else { &[] };
-            let mut want_front = build_argv(backend, OsStr::new(FRONT), &auth, OsStr::new("PROBE"), &[], env).unwrap();
+            let mut want_front = build_argv(backend, OsStr::new(FRONT), &auth, OsStr::new("PROBE"), &[], env);
             assert_eq!(want_front.pop().unwrap(), "PROBE");
             match backend {
                 // `[front, options…, --]`: the assignment goes before the `--`.
