@@ -505,8 +505,9 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// has not run, or its start-up has not got that far) finds none, and so does a child that never has one.
 /// The start-up connects the console before the child's own image runs any code (measured), so from then on
 /// the attach succeeds and the event is sent, though the start-up is not over. When the attach finds none,
-/// or fails as a child on this process's console fails it before its setup (Win32 error 31), and the child
-/// has not exited, the call reads the child once, through the handle it holds, to tell the two apart:
+/// or fails as a child on this process's console fails it before its setup (Win32 error 31), the call reads
+/// the child once, through the handle it holds, to tell the two apart. The read of a child that has exited
+/// fails (measured on x64), so a read that succeeds was of a child that had not:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
@@ -518,10 +519,10 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///   [`NotYet`](SendOutcome::NotYet). Nothing was sent, and asking again can succeed. The caller owns how
 ///   often and for how long it asks: cosca makes one read and one answer, starts nothing more and waits for
 ///   nothing;
-/// - a read that cannot tell: the limit below. A read that fails is followed by one more look at whether the
+/// - a read that cannot tell: the limit below. A read that fails is followed by one look at whether the
 ///   child has exited, and a child that has is answered as one that had exited at the first look (see
-///   `# A child that has exited`); a second look that itself fails is answered with that look's error, as a
-///   failed first look is.
+///   `# A child that has exited`); a look that itself fails is answered with that look's error, as a failed
+///   first look is.
 ///
 /// # How long "not yet" lasted
 ///
@@ -577,16 +578,17 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// - the child is one a system service created on a UAC consent;
 /// - the child has no identity ([`Child::id`](crate::Child::id) is `None`), which the proxy names its
 ///   target by, so that a reused pid is never sent an event;
-/// - the proxy found no console to attach to for the child, the child had not exited when cosca looked,
-///   and the read found that it had finished starting without one, as a child created with
-///   [`detached`](crate::Command::detached) has none ([`NotSent`](SendOutcome::NotSent));
+/// - the proxy found no console to attach to for the child, and the read found that it had finished
+///   starting without one, as a child created with [`detached`](crate::Command::detached) has none
+///   ([`NotSent`](SendOutcome::NotSent));
 /// - the same, and the read found that the child had not set its console up when the proxy asked
 ///   ([`NotYet`](SendOutcome::NotYet)); the same for an attach that failed with Win32 error 31, which a
 ///   child on this process's console gives before its setup;
 /// - the same for the attach that found no console, and cosca could not tell whether the child had finished
-///   starting (the read failed, or the child's layout was not measured: see the limit above), with the
-///   failed read as the `source()` ([`NotSent`](SendOutcome::NotSent)); for the attach that failed with
-///   Win32 error 31 it is the failed step's `Io` below;
+///   starting (the read failed, or the child's layout was not measured: see the limit above) and found it
+///   had not exited when it looked after the failed read, with the failed read as the `source()`
+///   ([`NotSent`](SendOutcome::NotSent)); for the attach that failed with Win32 error 31 it is the failed
+///   step's `Io` below;
 /// - the child's console is this process's own, which an event would reach as well (send
 ///   [`Ctrl+Break` to the child's group](send_ctrl_break_to_group) instead);
 /// - the proxy's attach to the child's console was refused, and the child had not exited when cosca
@@ -603,11 +605,12 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// and code in its exit code, so no output of the proxy is read. The failed-step answers that are not an
 /// `Io` are those of `AttachConsole` with Win32 error 31 (the child's own console, before its setup): the
 /// [`Unsupported`](Error::Unsupported) above with outcome [`NotYet`](SendOutcome::NotYet) for a child that
-/// had not set its console up, and, for a child that had exited (at either look: see
-/// `# A child that has exited`), the answer given there, as for every refused attach; the look's own error,
-/// if the look fails, is the answer in its place. When the child had not exited and the read of it cannot
-/// tell (it failed, or the layout was not measured), or finds it finished starting without a console, the
-/// answer is the failed step's `Io`, with the OS code 31 as its `source()` (the read's failure is not in the chain).
+/// had not set its console up, and, for a child that had exited (at the first look, or at the look after a
+/// failed read: see `# A child that has exited`), the answer given there, as for every refused attach; the
+/// look's own error, if the look fails, is the answer in its place. When the read cannot tell (it failed and
+/// the child had not exited, or the layout was not measured), or finds the child finished starting without
+/// a console, the answer is the failed step's `Io`, with the OS code 31 as its `source()` (the read's failure
+/// is not in the chain).
 /// Every other step that fails before the event is generated is an `Io`.
 ///
 /// [`Error::Unassessable`]: the proxy ended without a known answer, or generated the event and did not see
@@ -636,9 +639,10 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// where the direct send to the group would have reached them.
 ///
 /// A child that exits after that look is answered the same way when the proxy's attach does not succeed
-/// (no console, refused, or Win32 error 31) and a look made after the proxy's answer finds the child
-/// exited: one look before the read of the child, and, when that read fails (as the read of an exited
-/// process does), one more after it. A read that succeeds needs no second look.
+/// (no console, refused, or Win32 error 31) and the one look made after the proxy's answer finds the child
+/// exited. For a refused attach that look follows the answer. Where the call reads the child (no console,
+/// Win32 error 31) it follows only a read that failed: the read of an exited child fails (measured on x64:
+/// `ERROR_PARTIAL_COPY`), so a read that succeeds was of a child that had not exited.
 ///
 /// # Panics
 ///
@@ -676,9 +680,9 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// # What the windows are
 ///
 /// The send reads the windows of the calling thread's desktop once, and asks each window of a process in
-/// turn. A process is opened by its identity and held while its windows are asked, so its pid cannot be
-/// taken by another program meanwhile, and right before each post the window's owning process is read
-/// again and must still be that process. Windows has no call that posts only to a window that belongs to a
+/// turn. The child is held by its handle, and a process other than the child is opened by its identity and
+/// held while its windows are asked, so no pid asked can be taken by another program meanwhile; right before
+/// each post the window's owning process is read again and must still be that process. Windows has no call that posts only to a window that belongs to a
 /// given process, so the owner check and the post are back to back. A window that was destroyed in between,
 /// or whose handle value another program's window took, is told by the check; what is left is a window
 /// destroyed and replaced by another program's after that read. A handle value recurs only after 32765
@@ -691,7 +695,6 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// Otherwise nothing was sent, each other miss is warned of, and the answer is the
 /// first row that applies:
 ///
-/// - the child has no identity ([`Child::id`](crate::Child::id) is `None`): [`Error::Unsupported`];
 /// - the windows of the desktop, or the members of the tree, could not be listed: [`Error::Io`] or the
 ///   listing's own error;
 /// - a post failed with an error other than a refusal, or a member could not be named or opened:
@@ -699,9 +702,9 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// - every post was refused (`ERROR_ACCESS_DENIED`: the window belongs to a program of higher integrity, or
 ///   has a message filter, which is set per window): [`Error::Unsupported`], whose
 ///   [`source`](std::error::Error::source) is that error;
-/// - no window was asked and the child had exited when cosca looked: `Ok` on a root target whose child has an
-///   identity, and on a tree target the tree call's own answer (see the module doc). A child with no identity
-///   is refused as above, exited or not;
+/// - no window was asked, and the one look at the child, made then, found it exited: `Ok` on a root target,
+///   and on a tree target the tree call's own answer (see the module doc). A look that fails is the answer,
+///   with its error;
 /// - no window was asked: [`Error::Unsupported`], which says the process has no unowned top-level window with
 ///   the `WS_VISIBLE` style on this desktop (on a tree target, that no member of the tree has one), and names [`Child::kill`](crate::Child::kill).
 ///

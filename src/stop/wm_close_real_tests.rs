@@ -28,7 +28,7 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WINSTA_ALL_ACCESS};
 
-use super::wm_close_tests::{detail_of, fake_tree, sent_over};
+use super::wm_close_tests::{detail_of, fake_tree, sent_over, wm_close_call};
 use super::{asked, list_windows, Class};
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::Error;
@@ -392,30 +392,74 @@ fn a_desktop_with_no_window_is_answered_as_no_window_asked(#[fixture(wm_close)] 
     child.wait().expect("reap the child");
 }
 
-/// A look at the root that fails the first time is not the answer: the send goes on, and the look made after it,
-/// when no window was asked, gives the answer: `RootExited` for a root that had exited, the refusal for a
-/// running one that shows no window. The root is a fake whose pid no process has, so no window is posted to,
-/// but the send lists this desktop's windows: the row is in the group.
+// The one look at the root, over a fake root -----
+//
+// The root is a fake whose pid no process has, so no window is asked or posted to, but a root target lists this
+// desktop's windows: these rows are in the group.
+
+/// A root target whose root asked no window is answered by the one look at the root, made after the listing:
+/// `RootExited` for a root that had exited (the call is `Ok`), whether or not the child has an identity, and
+/// the refusal for a running one that shows no window. The fake root states one look, and a second fails the
+/// call as asked past the stated facts.
 ///
-/// Mutants: the first look's failure is the answer (both rows fail); the failure is answered as an exit (the
-/// running row fails).
+/// Mutants: the look is dropped (the exited root is the no-window refusal); the exited root is answered as the
+/// running one, or the running one as exited; a child with no identity is refused; a look is made before the
+/// listing too (past the stated look).
 #[skuld::test]
-fn a_first_look_that_fails_is_not_the_answer(#[fixture(wm_close)] _group: &Group) {
-    for second in [Answer::Exited, Answer::Running] {
-        let root = FakeProcess::new([Answer::Err(std::io::ErrorKind::Other), second])
-            .with_kernel(spawn_kernel(FakeKernel::new()));
-        let child = child_with(&root, fake_tree());
-        match (second, sent_over(&child, false)) {
+fn a_root_target_is_answered_by_the_one_look_after_the_listing(#[fixture(wm_close)] _group: &Group) {
+    for (look, identity) in [(Answer::Exited, true), (Answer::Exited, false), (Answer::Running, true)] {
+        let root = FakeProcess::new([look]).with_kernel(spawn_kernel(FakeKernel::new()));
+        let mut child = child_with(&root, fake_tree());
+        if !identity {
+            child.id = None;
+        }
+        let row = format!("look: {look:?}, identity: {identity}");
+        match (look, sent_over(&child, false)) {
             (Answer::Exited, SendAnswer::RootExited(error)) => {
-                assert!(detail_of(&error).contains("had exited when cosca looked"), "{error:?}");
+                assert!(
+                    detail_of(&error).contains("had exited when cosca looked"),
+                    "{row}: {error:?}"
+                );
             }
             (Answer::Running, SendAnswer::NotSent(error, _)) => {
                 assert!(
                     detail_of(&error).contains("has no unowned top-level window"),
-                    "{error:?}"
+                    "{row}: {error:?}"
                 );
             }
-            (_, other) => panic!("the second look is {second:?}, and the answer is {other:?}"),
+            (_, other) => panic!("{row}: {other:?}"),
         }
+        assert_eq!(root.looks(), 1, "{row}: one look");
     }
+    let exited = FakeProcess::new([Answer::Exited]).with_kernel(spawn_kernel(FakeKernel::new()));
+    wm_close_call(&child_with(&exited, fake_tree()), false).expect("a root that had exited is answered Ok");
+}
+
+/// A look at the root that fails is the answer, with nothing sent: no other look stands in for it.
+///
+/// Mutants: the failure is answered as an exit, or as the refusal for a process with no window.
+#[skuld::test]
+fn a_look_that_fails_is_the_answer(#[fixture(wm_close)] _group: &Group) {
+    let root = FakeProcess::new([Answer::Err(std::io::ErrorKind::Other)]).with_kernel(spawn_kernel(FakeKernel::new()));
+    let child = child_with(&root, fake_tree());
+    let answer = sent_over(&child, false);
+    let SendAnswer::NotSent(error, UnsentKind::NotSent) = &answer else {
+        panic!("{answer:?}")
+    };
+    assert!(
+        !matches!(error, Error::Unsupported { .. }),
+        "the look's own error, not the no-window refusal: {error:?}"
+    );
+}
+
+/// A real child that has exited is answered `Ok`, with nothing asked: its desktop listing names no window of
+/// it, and the look at the root after the listing finds it exited.
+///
+/// Mutant: the look at the root is dropped, so the answer is the refusal for a process with no window.
+#[skuld::test]
+fn an_exited_child_is_answered_ok(#[fixture(wm_close)] _group: &Group) {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    drop(stdin);
+    child.wait().expect("the child ends on the EOF");
+    stop::send_wm_close(&StopTarget::from(&child)).expect("an exited child is answered Ok");
 }

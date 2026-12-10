@@ -570,29 +570,64 @@ pub(super) fn detail_of(error: &Error) -> &str {
     }
 }
 
-/// A child with no identity is refused for a root and for a tree target, naming `Child::kill`, before any
-/// member is listed or window read.
+/// A child with no identity is asked as any other: its `Child` holds the root, so nothing names it by
+/// identity. On a tree target whose mechanism names no member, the answer is the look at the root: the
+/// refusal for a tree with no visible window over a root that runs, `RootExited` over one that exited. (A
+/// root target lists the desktop: its row is in `wm_close_real_tests.rs`.)
 ///
-/// Mutant: the send goes on with the child's pid (it would read the desktop, so this test cannot run it).
+/// Mutant: a child with no identity is refused (an `Unsupported` that names the missing identity).
 #[skuld::test]
-fn a_child_with_no_identity_is_refused_naming_kill() {
-    for tree in [false, true] {
-        let mut child = child_over_a_fake_tree(false, fake_tree());
+fn a_child_with_no_identity_is_asked() {
+    for root_exited in [false, true] {
+        let mut child = child_over_a_fake_tree(root_exited, fake_tree());
         child.id = None;
-        let SendAnswer::NotSent(error, _) = sent_over(&child, tree) else {
-            panic!("a child with no identity sends nothing")
-        };
-        assert!(matches!(error, Error::Unsupported { .. }), "{error:?}");
-        let detail = detail_of(&error);
-        assert!(detail.contains("no identity"), "{detail}");
-        assert!(detail.contains("Child::kill"), "{detail}");
+        match (root_exited, sent_over(&child, true)) {
+            (false, SendAnswer::NotSent(error, _)) => assert!(
+                detail_of(&error).contains("no member of the contained tree has an unowned top-level window"),
+                "{error:?}"
+            ),
+            (true, SendAnswer::RootExited(error)) => {
+                assert!(detail_of(&error).contains("had exited when cosca looked"), "{error:?}");
+            }
+            (_, other) => panic!("root exited: {root_exited}, answer: {other:?}"),
+        }
     }
 }
 
+/// The child's own process is asked without being opened: its `Child` holds it. A process the send opens
+/// by identity here would be the stated pid, which no process has, and would come to no window.
+///
+/// Mutant: the child's own process is opened by its identity (nothing is asked, or it is a failure).
+#[skuld::test]
+fn the_childs_own_process_is_asked_without_an_open() {
+    use crate::identity::FakeKernel;
+
+    let came = super::ask(&[plain(1)], &FakeKernel::new(), super::Whose::Child(PID));
+
+    assert!(matches!(came.as_slice(), [Ok(Window::Gone)]), "{came:?}");
+}
+
+/// A listed member with the root's pid is the child's own process, which its `Child` holds: the handle keeps
+/// the pid the root's for the call, so no other process can be listed under it. Any other member is opened
+/// by its identity.
+///
+/// Mutant: the root listed as a member is opened by its identity (`Member`).
+#[skuld::test]
+fn a_member_with_the_roots_pid_is_the_childs_own_and_any_other_is_opened() {
+    use super::Whose;
+    use crate::identity::{Key, ProcessId};
+
+    let root = ProcessId::from_parts_for_test(PID, Key::for_test(1));
+    let other = ProcessId::from_parts_for_test(PID + 4, Key::for_test(2));
+
+    assert!(matches!(Whose::of(root, PID), Whose::Child(PID)));
+    assert!(matches!(Whose::of(other, PID), Whose::Member(id) if id == other));
+}
+
 /// What `terminate` (a root target) or `terminate_tree` (a tree target) answers of `send_wm_close` over `child`:
-/// the send's answer, concluded into the target's record, read as the calls read it. A root target with an
-/// identity over a root that runs lists the desktop: only the cases answered before that are run here.
-fn wm_close_call(child: &Child, tree: bool) -> Result<(), crate::stop::StopError> {
+/// the send's answer, concluded into the target's record, read as the calls read it. A root target lists the
+/// desktop: its rows are in `wm_close_real_tests.rs`.
+pub(super) fn wm_close_call(child: &Child, tree: bool) -> Result<(), crate::stop::StopError> {
     let target = if tree {
         StopTarget::tree(child, TreeCall::SignalOnly)
     } else {
@@ -602,31 +637,19 @@ fn wm_close_call(child: &Child, tree: bool) -> Result<(), crate::stop::StopError
     target.into_stop_result(acted)
 }
 
-/// The outcome a failed `terminate` and `terminate_tree` report of a `send_wm_close` that sent nothing, for
-/// every case that is answered before a window is listed: a child with no identity (a root and a tree
-/// target), and a tree that names no member (a tree target only: a root target over a root that runs always
-/// lists the desktop), over a root that runs (no visible window) and over one that had exited. Each is
-/// `NotSent`: the tree records the answer of the stop it was given.
+/// The outcome a failed `terminate_tree` reports of a `send_wm_close` that sent nothing, for a tree that
+/// names no member (no window is listed for it), over a root that runs (no visible window) and over one that
+/// had exited. Each is `NotSent`: the tree records the answer of the stop it was given.
 ///
 /// Mutants: the send's end is not recorded (the failed call reads `Unknown`); an exited root's answer is
 /// recorded as a send; the fake tree states `Sent` whatever the stop answered.
 #[skuld::test]
-fn a_wm_close_that_sent_nothing_is_not_sent_for_a_root_and_for_a_tree() {
+fn a_wm_close_that_sent_nothing_to_a_tree_is_not_sent() {
     use crate::stop::SendOutcome::NotSent;
 
-    let over_a_fake = |root_exited: bool, identity: bool| {
-        let mut child = child_over_a_fake_tree(root_exited, fake_tree());
-        if !identity {
-            child.id = None;
-        }
-        child
-    };
-    for tree in [false, true] {
-        let err = wm_close_call(&over_a_fake(false, false), tree).expect_err("no identity, nothing sent");
-        assert_eq!(err.outcome(), NotSent, "tree: {tree}, no identity: {err:?}");
-    }
     for (what, root_exited) in [("no visible window", false), ("an exited root", true)] {
-        let err = wm_close_call(&over_a_fake(root_exited, true), true).expect_err("no member asked, nothing sent");
+        let child = child_over_a_fake_tree(root_exited, fake_tree());
+        let err = wm_close_call(&child, true).expect_err("no member asked, nothing sent");
         assert_eq!(err.outcome(), NotSent, "{what}: {err:?}");
     }
 }
@@ -669,22 +692,6 @@ fn a_tree_that_names_no_member_is_answered_by_the_look_at_the_root() {
         detail_of(&error).contains("no member of the contained tree has an unowned top-level window"),
         "{error:?}"
     );
-}
-
-/// A root target whose root has exited is `RootExited` from the look at the root, which is made before the
-/// desktop is read: the call is answered `Ok`, and no window is listed for a process that is gone.
-///
-/// Mutants: the exited root is answered as the no-window refusal, or the look is dropped. A look made after the
-/// listing answers the same, so no assertion on the answer tells the orders apart; what pins the order is the
-/// read of the kernel the listing leads to, which the fake root states no answer for (the fake fails the call
-/// as asked "past the stated facts").
-#[skuld::test]
-fn a_root_target_whose_root_has_exited_is_answered_by_the_look_before_the_desktop_is_read() {
-    let SendAnswer::RootExited(error) = sent_over(&child_over_a_fake_tree(true, fake_tree()), false) else {
-        panic!("a root that had exited is answered RootExited")
-    };
-    assert!(detail_of(&error).contains("had exited when cosca looked"), "{error:?}");
-    wm_close_call(&child_over_a_fake_tree(true, fake_tree()), false).expect("a root that had exited is answered Ok");
 }
 
 /// A tree whose every member the mechanism could not name is the `Io` failure naming the first of them, with
@@ -748,7 +755,7 @@ fn a_process_whose_pid_names_another_process_has_no_window_to_ask() {
         ..plain(1)
     }];
 
-    assert!(super::ask(&listing, &HostKernel, another).is_empty());
+    assert!(super::ask(&listing, &HostKernel, super::Whose::Member(another)).is_empty());
 }
 
 /// A process with no listed window to ask is not opened: a live process whose open is refused (the DACL
@@ -779,21 +786,10 @@ fn a_process_with_no_listed_window_is_not_opened() {
         pid: id.pid(),
         ..plain(1)
     };
-    assert!(super::ask(&[], &HostKernel, id).is_empty(), "no window listed");
-    assert!(super::ask(&[hidden], &HostKernel, id).is_empty(), "no window selected");
-}
-
-// The send over a real child, with no window involved -----
-
-/// A real child that has exited is answered `Ok`, with nothing asked. The root target looks at the root before
-/// it reads the desktop, so no window is listed or posted to.
-///
-/// Mutant: both looks at the root are dropped, so the answer is the refusal for a process with no window. (Only
-/// the first look dropped is not caught: the look after the listing still answers `Ok`.)
-#[skuld::test]
-fn an_exited_child_is_answered_ok() {
-    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
-    drop(stdin);
-    child.wait().expect("the child ends on the EOF");
-    crate::stop::send_wm_close(&StopTarget::from(&child)).expect("an exited child is answered Ok");
+    let member = super::Whose::Member(id);
+    assert!(super::ask(&[], &HostKernel, member).is_empty(), "no window listed");
+    assert!(
+        super::ask(&[hidden], &HostKernel, member).is_empty(),
+        "no window selected"
+    );
 }

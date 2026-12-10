@@ -28,10 +28,6 @@ const NAME: &str = "WM_CLOSE";
 /// listed under.
 const CONSOLE_CLASSES: [&str; 2] = ["ConsoleWindowClass", "PseudoConsoleWindow"];
 
-const NO_IDENTITY_REASON: &str = "this child has no identity (Child::id() is None), and the windows are asked \
-     only of a process named by identity, so that a window of a process that took a reused pid is never sent a \
-     close: it cannot be named exactly.";
-
 // The rule -----
 
 /// What kind of window a class names.
@@ -412,24 +408,55 @@ fn read(hwnd: HWND, pid: u32) -> Listed {
     }
 }
 
-/// Asks the windows of the process `id` that the rule selects from `listing`, and what each came to, or that
-/// the process was not asked. A process with no window to ask is not opened. Otherwise it is opened through
-/// `kernel` by its identity (a process that is gone has no windows to ask) and held until its last post, so
-/// its pid cannot be taken by another program while its windows are asked; each window's owner is read again
-/// right before its post, which is made only if it still names the process.
-fn ask(listing: &[Listed], kernel: &dyn Kernel, id: ProcessId) -> Vec<Result<Window, Unasked>> {
-    let to_ask = asked(listing, id.pid());
+/// A process whose windows a send asks, by what keeps its pid its own while they are asked.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Whose {
+    /// The child's own process, by its pid: the `Child`'s handle holds it for the whole call.
+    Child(u32),
+    /// Any other process, opened by its identity and held while its windows are asked.
+    Member(ProcessId),
+}
+
+impl Whose {
+    /// A member a tree's mechanism listed as `id`, of the child whose root is `root`. The `Child`'s handle keeps
+    /// `root` the root's pid for the call, so a member listed under it is the root.
+    pub(super) fn of(id: ProcessId, root: u32) -> Whose {
+        if id.pid() == root {
+            Whose::Child(root)
+        } else {
+            Whose::Member(id)
+        }
+    }
+
+    fn pid(self) -> u32 {
+        match self {
+            Whose::Child(pid) => pid,
+            Whose::Member(id) => id.pid(),
+        }
+    }
+}
+
+/// Asks the windows of the process `whose` that the rule selects from `listing`, and what each came to, or that
+/// the process was not asked. A process with no window to ask is not opened. Otherwise a [`Whose::Member`] is
+/// opened through `kernel` by its identity (a process that is gone has no windows to ask) and held until its
+/// last post, so its pid cannot be taken by another program while its windows are asked; each window's owner
+/// is read again right before its post, which is made only if it still names the process.
+fn ask(listing: &[Listed], kernel: &dyn Kernel, whose: Whose) -> Vec<Result<Window, Unasked>> {
+    let to_ask = asked(listing, whose.pid());
     if to_ask.is_empty() {
         return Vec::new();
     }
-    let held = match crate::os_process::open_with(kernel, id) {
-        Ok(Some(held)) => held,
-        Ok(None) => return Vec::new(),
-        Err(failure) => {
-            return vec![Err(Unasked {
-                cause: failure.into_open_error(),
-            })]
-        }
+    let held = match whose {
+        Whose::Child(_) => None,
+        Whose::Member(id) => match crate::os_process::open_with(kernel, id) {
+            Ok(Some(held)) => Some(held),
+            Ok(None) => return Vec::new(),
+            Err(failure) => {
+                return vec![Err(Unasked {
+                    cause: failure.into_open_error(),
+                })]
+            }
+        },
     };
     let came = to_ask.into_iter().map(|asked| Ok(post(asked))).collect();
     drop(held);
@@ -477,43 +504,23 @@ fn after_failed_post(pid: u32, class: &str, error: io::Error) -> Window {
 
 // The send -----
 
-/// The identity of the root, for a root target whose child has one: the process whose windows a root target
-/// asks. A tree target asks its members', so it has none.
-fn root_identity(target: &StopTarget<'_>) -> Option<ProcessId> {
-    match target.scope() {
-        Scope::Root => target.id(),
-        Scope::Tree(_) => None,
-    }
-}
-
 /// The send, made without waiting: `None` when no window was asked; [`outcome`] then looks at the root.
 fn attempt(target: &StopTarget<'_>) -> Option<SendAnswer> {
     let not_sent = |error| Some(SendAnswer::NotSent(error, UnsentKind::NotSent));
-    if target.id().is_none() {
-        return not_sent(unsupported(format!("{NO_IDENTITY_REASON} {REMEDIES}"), None));
-    }
-    let Members { named, unnamed } = match root_identity(target) {
-        Some(id) => Members {
-            named: vec![id],
-            unnamed: Vec::new(),
+    let root = target.pid();
+    let (named, unnamed): (Vec<Whose>, _) = match target.scope() {
+        Scope::Root => (vec![Whose::Child(root)], Vec::new()),
+        Scope::Tree(_) => match target.child().tree.member_ids() {
+            Ok(Members { named, unnamed }) => (named.into_iter().map(|id| Whose::of(id, root)).collect(), unnamed),
+            Err(listing_failed) => return not_sent(listing_failed),
         },
-        None => {
-            debug_assert!(
-                target.covers_tree(),
-                "a root target has the identity the refusal above checked"
-            );
-            match target.child().tree.member_ids() {
-                Ok(members) => members,
-                Err(listing_failed) => return not_sent(listing_failed),
-            }
-        }
     };
     let unasked: Vec<Unasked> = unnamed.into_iter().map(|cause| Unasked { cause }).collect();
     let mut came = Vec::new();
     // With no process to ask, the desktop is not listed: a listing that fails would turn that case into a
     // failure of the send.
     if !named.is_empty() {
-        let pids: Vec<u32> = named.iter().map(ProcessId::pid).collect();
+        let pids: Vec<u32> = named.iter().map(|whose| whose.pid()).collect();
         let listing = match list_windows(&pids) {
             Ok(listing) => listing,
             Err(e) => {
@@ -527,7 +534,7 @@ fn attempt(target: &StopTarget<'_>) -> Option<SendAnswer> {
             }
         };
         let kernel = target.child().proc.kernel();
-        came.extend(named.into_iter().flat_map(|id| ask(&listing, kernel, id)));
+        came.extend(named.into_iter().flat_map(|whose| ask(&listing, kernel, whose)));
     }
     came.extend(unasked.into_iter().map(Err));
     answer(fold(came))
@@ -544,19 +551,8 @@ fn exited(target: &StopTarget<'_>) -> SendAnswer {
     ))
 }
 
-/// How the send went: on a root target with an identity, one look at the root first, so that a root that has
-/// exited costs no window listing; then [`attempt`], and when no window was asked, one look at the root.
+/// How the send went: [`attempt`], and when no window was asked, one look at the root.
 async fn outcome<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> SendAnswer {
-    if root_identity(target).is_some() {
-        match driver.root_exited(Duration::ZERO).await {
-            Ok(true) => return exited(target),
-            Ok(false) => {}
-            Err(look_failed) => log::debug!(
-                "WM_CLOSE: the first look at the root (pid {}) failed, the send goes on: {look_failed}",
-                target.pid()
-            ),
-        }
-    }
     match attempt(target) {
         Some(sent) => sent,
         None => match driver.root_exited(Duration::ZERO).await {
