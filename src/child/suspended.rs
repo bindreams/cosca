@@ -111,7 +111,8 @@ impl Command {
     /// directory, descriptors and signal dispositions [`spawn`](Self::spawn) gives it. A file the
     /// exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) runs through
     /// `/bin/sh`, as `spawn` runs it. `resume` sends the child `SIGCONT`, so any process allowed to
-    /// signal it can start the program early the same way.
+    /// signal it can start the program early the same way. A child that another process stops
+    /// before its exec holds `spawn_suspended_with` until it is continued and reaches the exec.
     ///
     /// If this process dies while the child is frozen:
     ///

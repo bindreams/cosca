@@ -80,13 +80,17 @@ pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
     Err(failed_after_the_spawn(cause, torn, behind_front))
 }
 
+/// `<sys/proc_info.h>` `pbsi_flags` bit: the process has called exec. Not in `libc`.
+pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
+
 /// Wait until the child `pid` is stopped at the start of its program. std's spawn returns once the
 /// exec has closed the close-on-exec descriptors, which the kernel does before it stops the child,
 /// so a `SIGCONT` sent before this wait could arrive before the stop and be lost.
 ///
 /// Re-reads the child's state through `kernel` with [`drive`]'s backoff, with no cap. The stop is
 /// set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The wait is
-/// bounded by the child's own progress through its exec.
+/// bounded by the child's own progress through its exec, and holds while another process keeps
+/// the child stopped before it.
 ///
 /// `Err` when a read finds the child a zombie or gone (something killed it before it stopped), or
 /// fails.
@@ -111,7 +115,15 @@ impl Waitable for Frozen<'_> {
 
     fn look(&mut self) -> Result<Step<'_, ()>, Error> {
         let errno = match self.kernel.short_bsd(self.pid) {
-            Ok(info) if info.pbsi_status == libc::SSTOP => return Ok(Step::Done(())),
+            // The exec's own stop, not one another process sent before it. XNU f6217f89: `forkproc`
+            // copies a mask of `p_flag` that leaves `P_EXEC` out (bsd/kern/kern_fork.c:1038-1040);
+            // `exec_mach_imgact` sets the start-suspended stop and then `P_EXEC`, in one call that has
+            // not returned to user space (bsd/kern/kern_exec.c:2223-2236); `proc_pidshortbsdinfo`
+            // reports `P_EXEC` as this flag (bsd/kern/proc_info.c:856-857). A stop without the flag
+            // is its sender's to continue.
+            Ok(info) if info.pbsi_status == libc::SSTOP && info.pbsi_flags & PROC_FLAG_EXEC != 0 => {
+                return Ok(Step::Done(()))
+            }
             Ok(info) if info.pbsi_status == libc::SZOMB => return Err(Error::Io(io::Error::other(ENDED))),
             Ok(_) => return Ok(Step::Recheck),
             Err(ReadErr::Gone) => {

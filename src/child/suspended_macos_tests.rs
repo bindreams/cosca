@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::platform::{await_frozen, spawn_suspended_with_kernel};
+use super::platform::{await_frozen, spawn_suspended_with_kernel, PROC_FLAG_EXEC};
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::child::spawn::identity_macos_tests::is_reaped;
 use crate::error::ChildFate;
@@ -20,9 +20,14 @@ use crate::SuspendMode;
 /// The pid the pure tests' rows are about.
 const PID: u32 = 4242;
 
-/// A state read of a process whose state is `status`.
-fn read(status: u32) -> Result<libc::proc_bsdshortinfo, ReadErr> {
-    Ok(short_info(1, status))
+/// The flags of a child that has not exec'd.
+const NOT_EXECED: u32 = 0;
+
+/// A state read of a process whose state is `status` and whose flags are `flags`.
+fn read(status: u32, flags: u32) -> Result<libc::proc_bsdshortinfo, ReadErr> {
+    let mut info = short_info(1, status);
+    info.pbsi_flags = flags;
+    Ok(info)
 }
 
 /// A frozen spawn of a program that would exit at once if it ran.
@@ -37,21 +42,39 @@ fn command() -> crate::Command {
 #[skuld::test]
 fn await_frozen_returns_only_after_a_stopped_read() {
     let kernel = FakeKernel::new()
-        .on_short_bsd(PID, read(libc::SRUN))
-        .on_short_bsd(PID, read(libc::SRUN))
-        .on_short_bsd(PID, read(libc::SSTOP));
+        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+        .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC));
 
     await_frozen(&kernel, PID).expect("the third read shows the stop");
 
     assert!(kernel.all_rows_taken(), "the wait read until it saw the stop");
 }
 
+/// A stop that another process sends before the exec does not end the wait: only the stop the
+/// exec sets, which a read shows with the exec flag, does.
+///
+/// Mutant: the wait ends on `SSTOP` alone, at the first read, leaving the second row.
+#[skuld::test]
+fn await_frozen_waits_past_a_stop_before_the_exec() {
+    let kernel = FakeKernel::new()
+        .on_short_bsd(PID, read(libc::SSTOP, NOT_EXECED))
+        .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC));
+
+    await_frozen(&kernel, PID).expect("the second read shows the exec's stop");
+
+    assert!(
+        kernel.all_rows_taken(),
+        "the wait read on past a stop without the exec flag"
+    );
+}
+
 /// Mutant: a zombie is read as "not stopped yet", and the wait reads on (no row: a panic).
 #[skuld::test]
 fn await_frozen_of_a_zombie_is_an_error() {
     let kernel = FakeKernel::new()
-        .on_short_bsd(PID, read(libc::SRUN))
-        .on_short_bsd(PID, read(libc::SZOMB));
+        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+        .on_short_bsd(PID, read(libc::SZOMB, NOT_EXECED));
 
     await_frozen(&kernel, PID).expect_err("a child that exited never stops");
 
@@ -79,8 +102,8 @@ fn spawn_returns_only_after_the_child_is_seen_stopped() {
         let kernel = Arc::clone(&kernel);
         move || {
             let pid = fault::spawn_pid();
-            kernel.state_short_bsd(pid, read(libc::SRUN));
-            kernel.state_short_bsd(pid, read(libc::SRUN));
+            kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
+            kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
         }
     });
 
@@ -107,7 +130,7 @@ fn spawn_of_a_child_seen_exited_before_its_stop_fails_as_may_have_started() {
         let (kernel, pid) = (Arc::clone(&kernel), Rc::clone(&pid));
         move || {
             pid.set(Some(fault::spawn_pid()));
-            kernel.state_short_bsd(fault::spawn_pid(), read(libc::SZOMB));
+            kernel.state_short_bsd(fault::spawn_pid(), read(libc::SZOMB, NOT_EXECED));
         }
     });
 
