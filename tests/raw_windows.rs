@@ -341,7 +341,7 @@ fn a_nul_bearing_program_token_is_refused_as_a_nul_on_either_side_of_the_batch_r
         match e {
             cosca::error::Error::Io(ref io) => {
                 assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput, "{e:?}");
-                assert!(io.to_string().contains("program token"), "{e}");
+                assert!(io.to_string().contains("program path"), "{e}");
             }
             other => panic!("a NUL-bearing program token must be refused as a NUL, got {other:?}"),
         }

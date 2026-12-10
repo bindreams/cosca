@@ -110,23 +110,10 @@ pub(crate) fn spawn_raw(
 
     let spawn_env = spawn_env(cmd).not_started()?;
     let target = target(cmd, &spawn_env).not_started()?;
-    let image = target.as_ref().map(|t| t.file.as_path());
-    if let Some(p) = image {
-        env_block::debug_assert_no_nul_wide("program image", p.as_os_str());
-    }
+    env_block::debug_assert_no_nul_wide("program image", target.file.as_os_str());
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
-    // AFTER `raw_program_and_line`, deliberately. Both reject the same three no-program states —
-    // `CommandInput::Empty`, an empty argv, and a blank `commandline()` with no `executable()` —
-    // but that function names WHICH one ("no program specified", "empty argv", "empty or
-    // whitespace-only command line..."), whereas this can only report the internal invariant.
-    // Ordering this first turned three ordinary caller mistakes into an `internal:` error and
-    // made `raw_program_and_line`'s own blank-command-line check unreachable in production.
-    //
-    // This stays as the backstop that makes a NULL `lpApplicationName` UNREPRESENTABLE if those
-    // two ever drift apart — a NULL would make `CreateProcessW` search for the image itself,
-    // including the calling process's current directory.
-    let app_name: Vec<u16> = app_name_wide(image).not_started()?;
+    let app_name = to_wide_nul(target.file.as_os_str());
 
     // Containment: mirror `prepare`'s pre-spawn decision on the raw path. An uncontained spawn keeps
     // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
@@ -147,13 +134,10 @@ pub(crate) fn spawn_raw(
     // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
     // have `CreateProcessW` read this process's cwd again.
     debug_assert!(
-        target.as_ref().is_none_or(|t| t.dir.is_some()),
+        target.dir.is_some(),
         "a Windows lookup answers its directory: {target:?}"
     );
-    let cwd_w = target
-        .as_ref()
-        .and_then(|t| t.dir.as_deref())
-        .map(|dir| to_wide_nul(dir.as_os_str()));
+    let cwd_w = target.dir.as_deref().map(|dir| to_wide_nul(dir.as_os_str()));
 
     // Cap the MSVCRT fd-table to the WORD-sized `cbReserved2` field BEFORE allocating anything.
     ensure_fd_table_fits(&fds).not_started()?;
@@ -251,9 +235,8 @@ pub(crate) fn spawn_raw(
 
 /// Reject a descriptor set whose dense MSVCRT fd-table would exceed the WORD-sized `cbReserved2`
 /// field, BEFORE any allocation (`encoded_len` is overflow-safe). `maxfd` is the largest configured
-/// slot; 0/1/2 always resolve, so the `2` floor covers an empty/low map. `pub(crate)`: shared with
-/// the async raw backend, which caps the same table.
-pub(crate) fn ensure_fd_table_fits(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<(), Error> {
+/// slot; 0/1/2 always resolve, so the `2` floor covers an empty/low map.
+fn ensure_fd_table_fits(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<(), Error> {
     let maxfd = fds.keys().map(|f| f.raw()).max().unwrap_or(2);
     if !crt_fds::table_fits(crt_fds::encoded_len(maxfd)) {
         return Err(Error::Unsupported {
@@ -269,10 +252,9 @@ pub(crate) fn ensure_fd_table_fits(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<
 /// Classify each resolved child end (0/1/2 + fd >= 3) for its CRT device flags, then encode the
 /// dense `0..=maxfd` MSVCRT fd-table the child CRT reads back from `lpReserved2`. The returned
 /// `handles` are the non-null ends (0/1/2 + fd >= 3, each a distinct fresh dup), so no duplicate
-/// reaches the HANDLE_LIST; [`Startup::handles`] says what is listed when there are none.
-/// `pub(crate)`: shared with the async raw backend, which builds the identical table. Gate the
+/// reaches the HANDLE_LIST; [`Startup::handles`] says what is listed when there are none. Gate the
 /// caller on [`ensure_fd_table_fits`] first.
-pub(crate) fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTable, Error> {
+fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTable, Error> {
     let mut entries: BTreeMap<Fd, (HANDLE, crt_fds::FdKind)> = BTreeMap::new();
     for (&slot, end) in child_ends {
         let h = HANDLE(end.as_raw_handle());
@@ -343,14 +325,13 @@ pub(crate) fn child_ops(ops: &[EnvOp], marker_env: bool) -> Cow<'_, [EnvOp]> {
 
 /// Mark each listed handle inheritable, then spawn. Returns a Result WITHOUT `?`-ing so the caller
 /// can close the child ends + attribute list before releasing the spawn lock on either arm.
-/// `pub(crate)`: the async raw backend reuses the inheritable-mark + `create_process` window.
 // `CreateProcessW`'s own parameter list, plus the request its failure is classified against.
 // Bundling them would only rename the same values one call site deep.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors CreateProcessW's own parameter list plus the request its failure is classified against"
 )]
-pub(crate) fn spawn_step(
+fn spawn_step(
     handles: &[HANDLE],
     app: &[u16],
     cmdline: &mut [u16],
@@ -373,7 +354,7 @@ pub(crate) fn spawn_step(
     // `Some`, never `None`: `app` is non-optional here precisely so a NULL `lpApplicationName`
     // cannot be expressed at this layer. `proc::create_process` keeps the `Option` because it is
     // the thin, faithful Win32 wrapper; the policy that this backend never passes NULL lives here.
-    // See [`app_name_wide`] for why NULL is a security boundary and not a convenience. `env` is
+    // See [`target_with`] for why NULL is a security boundary and not a convenience. `env` is
     // non-optional for the same reason: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
     proc::create_process(Some(app), cmdline, si, Some(env), cwd, flags)
@@ -381,14 +362,18 @@ pub(crate) fn spawn_step(
 }
 
 /// [`target_with`] on this process's cwd.
-pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Option<Target>, Error> {
+pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
     target_with(cmd, env, || std::env::current_dir().map_err(Error::Io))
 }
 
 /// Which file this backend will load and where the child runs, from at most one read of this
 /// process's cwd: [`Target::file`] is `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`,
-/// `current_dir` completed, else that read. `None` only when there is no program token, which
-/// [`app_name_wide`] refuses.
+/// `current_dir` completed, else that read.
+///
+/// A command with no program (neither setter, and no argv[0] or command-line first token) is
+/// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
+/// the image itself, the calling process's current directory included: the binary-planting hole
+/// (CWE-426/427) this lookup closes.
 ///
 /// The three arms:
 ///
@@ -400,8 +385,7 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Option<Target>, Er
 ///   no existence check.
 /// - neither setter — a route here never implies either was called (it can be reached purely by
 ///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies argv[0] or the command
-///   line's first token, and THAT is looked up as `Search` is, which is what keeps
-///   `lpApplicationName` non-NULL. See [`app_name_wide`] for why NULL is a security boundary.
+///   line's first token, and THAT is looked up as `Search` is.
 ///
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
 /// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
@@ -410,7 +394,7 @@ pub(crate) fn target_with(
     cmd: &Command,
     env: &SpawnEnv,
     mut process_cwd: impl FnMut() -> Result<PathBuf, Error>,
-) -> Result<Option<Target>, Error> {
+) -> Result<Target, Error> {
     let host = Host {
         process_cwd: &mut process_cwd,
         process_env: &env.snapshot,
@@ -418,12 +402,22 @@ pub(crate) fn target_with(
         is_dir: Path::is_dir,
     };
     match cmd.executable_spec() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, host).map(Some),
+        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, host),
         // Against this process's cwd, not `current_dir`: that is what `CreateProcessW` completes a
         // relative `lpApplicationName` against (see `Command::raw_executable`), from the same read.
-        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), host).map(Some),
-        None => program_token(cmd).map(|t| search(&t, cmd, env, host)).transpose(),
+        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), host),
+        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env, host),
     }
+}
+
+/// The refusal of a command with no `executable()` and no [`program_token`], naming which input
+/// has none.
+fn no_program(cmd: &Command) -> Error {
+    Error::Io(std::io::Error::other(match cmd.input() {
+        CommandInput::Empty => "no program specified",
+        CommandInput::Argv(_) => "empty argv",
+        CommandInput::CommandLine(_) => "empty or whitespace-only command line with no executable() set",
+    }))
 }
 
 /// [`find_with`] for a `Search` program of `cmd`: a miss is the spawn's `NotFound`.
@@ -434,37 +428,6 @@ fn search(program: &Path, cmd: &Command, env: &SpawnEnv, host: Host<'_>) -> Resu
             format!("could not resolve executable: {}", program.display()),
         ))
     })
-}
-
-/// The resolved image as the NUL-terminated wide string `CreateProcessW` takes for
-/// `lpApplicationName` — erroring rather than yielding NULL.
-///
-/// A NULL `lpApplicationName` makes `CreateProcessW` perform its OWN image search, and step 2 of
-/// that documented search is the CALLING process's current directory — the binary-planting hole
-/// (CWE-426/427) this module's resolution exists to close.
-///
-/// In practice nothing reaches here with no image, because [`raw_program_and_line`] runs FIRST
-/// and rejects the same three no-program states with a message naming which one. This is the
-/// backstop, not the primary gate — and it is deliberately not ordered first, because doing so
-/// reported ordinary caller mistakes as internal faults.
-///
-/// It earns its place because the primary gate is an argument rather than a check: `program_token`
-/// yielding `Some` for every `CommandInput` arm that `raw_program_and_line` rejects is a
-/// *pairwise agreement* between two functions, and
-/// the `CommandLine` arm re-derives `first_token_wide` independently rather than reusing
-/// `program_token`. A fourth `CommandInput` variant, or a change to `first_token_wide`'s
-/// empty-input contract, would break that agreement — and this is what stops the break becoming
-/// CWE-426 rather than an error.
-///
-/// A hard error, not a `debug_assert!`: a release build must fail closed rather than hand
-/// `CreateProcessW` a NULL and let it search.
-pub(crate) fn app_name_wide(image: Option<&Path>) -> Result<Vec<u16>, Error> {
-    let image = image.ok_or_else(|| {
-        Error::Io(std::io::Error::other(
-            "internal: the raw backend resolved no image; refusing to let CreateProcessW search for one",
-        ))
-    })?;
-    Ok(to_wide_nul(image.as_os_str()))
 }
 
 /// The `STARTUPINFOEXW` for a raw spawn, with what it points at.
@@ -562,30 +525,21 @@ pub(crate) fn to_wide_nul(s: &OsStr) -> Vec<u16> {
 }
 
 /// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` if
-/// set, else the argv[0] / command-line first token. Runs before resolution. `pub(crate)`: shared
-/// with the async raw backend.
+/// set, else the argv[0] / command-line first token. Runs before resolution. The shared gate
+/// refuses an interior NUL in the token too, first: it is the raw route's one NUL check of the
+/// program.
 pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
     let token = cmd.executable_path().map(PathBuf::from).or_else(|| program_token(cmd));
     if let Some(prog) = token {
-        // `reject_batch_path` refuses an interior NUL itself, ahead of its own batch rule (see its
-        // doc), so this check no longer decides the ORDER — it decides the WORDING. The raw
-        // backend names its fields "program token", "argument 0", "environment key"; the shared
-        // gate can only say "program path". `tests/raw_windows.rs` pins that vocabulary.
-        env_block::ensure_no_nul_wide("program token", prog.as_os_str())?;
         reject_batch_path(&prog)?;
     }
     Ok(())
 }
 
-/// The program token (argv[0] / command-line first token) when `executable()` is unset. Can
-/// itself return `None` — an empty argv, or a `commandline()` with no usable first token (see
-/// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input).
-/// `lpApplicationName` ends up NULL only if BOTH `executable()` is unset AND this returns `None` —
-/// [`raw_program_and_line`]'s three arms each reject that combination outright before
-/// `CreateProcessW` is ever reached, which is what actually keeps `lpApplicationName` from going
-/// NULL (a NULL `lpApplicationName` makes `CreateProcessW` perform its OWN search, which includes
-/// the current directory — the exact binary-planting hole this module's resolution otherwise
-/// closes).
+/// The program token (argv[0] / command-line first token) when `executable()` is unset. `None`
+/// for no input, an empty argv, or a `commandline()` with no usable first token (see
+/// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input), which
+/// [`target_with`] refuses when `executable()` is unset too.
 pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     match cmd.input() {
         CommandInput::Empty => None,
@@ -597,29 +551,19 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     }
 }
 
-/// Build the child's command line. argv[0] is always the user's name (independent of the loaded
-/// `executable()`); each token is NUL-checked. `commandline()` is passed through verbatim (the OS
-/// parses argv[0] as its first token); `argv` is joined via the MSVCRT quoter. `pub(crate)`: shared
-/// with the async raw backend.
-pub(crate) fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
+/// Build the child's command line, for a command [`target_with`] found a program for. argv[0] is
+/// always the user's name (independent of the loaded `executable()`); each token is NUL-checked.
+/// `commandline()` is passed through verbatim (the OS parses argv[0] as its first token); `argv` is
+/// joined via the MSVCRT quoter.
+fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     match cmd.input() {
-        CommandInput::Empty => {
-            // executable() alone, no argv/commandline: the OS uses lpApplicationName as argv[0].
-            if cmd.executable_path().is_some() {
-                Ok(Vec::new())
-            } else {
-                Err(Error::Io(std::io::Error::other("no program specified")))
-            }
-        }
+        // executable() alone, no argv/commandline: the OS uses lpApplicationName as argv[0].
+        CommandInput::Empty => Ok(Vec::new()),
         CommandInput::Argv(argv) => {
-            if argv.is_empty() && cmd.executable_path().is_none() {
-                return Err(Error::Io(std::io::Error::other("empty argv")));
-            }
             let mut wides: Vec<Vec<u16>> = Vec::with_capacity(argv.len());
             // Named by argv index: the command line is one joined string, so an unindexed label
             // would leave the caller to find which of `args([..])` carried the NUL. Index 0 is
-            // argv[0] even when `executable()` names the loaded image — that token is checked
-            // separately, as the "program token".
+            // argv[0] even when `executable()` names the loaded image.
             for (i, a) in argv.iter().enumerate() {
                 env_block::ensure_no_nul_wide(&format!("argument {i}"), a)?;
                 wides.push(a.encode_wide().collect());
@@ -629,22 +573,6 @@ pub(crate) fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
         }
         CommandInput::CommandLine(line) => {
             env_block::ensure_no_nul_wide("command line", line)?;
-            // Mirrors the `Empty`/`Argv` arms above: with no `executable()` set, `program_token`
-            // (and therefore `lpApplicationName`) depends on THIS line having a usable first
-            // token. `first_token_wide` is documented to return `None` for an empty or
-            // whitespace-only line, so without this check that case reached `CreateProcessW` with
-            // `lpApplicationName == NULL` — which makes it perform its OWN image search,
-            // including the current directory, reopening the binary-planting hole resolution
-            // otherwise closes.
-            if cmd.executable_path().is_none() {
-                let wide: Vec<u16> = line.encode_wide().collect();
-                if crate::quote::windows::first_token_wide(&wide).is_none() {
-                    return Err(Error::Io(std::io::Error::other(
-                        "empty or whitespace-only command line with no executable() set",
-                    )));
-                }
-            }
-
             Ok(line.encode_wide().collect())
         }
     }
@@ -687,15 +615,14 @@ fn add_handle_list_or_delete(list: LPPROC_THREAD_ATTRIBUTE_LIST, handles: &[HAND
 
 /// RAII owner of a `PROC_THREAD_ATTRIBUTE_LIST` carrying a HANDLE_LIST. Deletes the list on drop.
 /// The slice passed to [`AttributeList::build`] must outlive the list (per
-/// `UpdateProcThreadAttribute`): callers keep it alive across both `CreateProcessW` and this drop. `pub(crate)`: the async raw
-/// backend builds the identical scoped inheritance list.
-pub(crate) struct AttributeList {
+/// `UpdateProcThreadAttribute`): callers keep it alive across both `CreateProcessW` and this drop.
+struct AttributeList {
     _buf: Vec<u8>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 
 impl AttributeList {
-    pub(crate) fn build(handles: &[HANDLE]) -> Result<AttributeList, Error> {
+    fn build(handles: &[HANDLE]) -> Result<AttributeList, Error> {
         let mut size: usize = 0;
         // Sizing call: returns ERROR_INSUFFICIENT_BUFFER and writes the required byte count.
         // SAFETY: the null-list form is the documented way to query the buffer size.
@@ -706,7 +633,7 @@ impl AttributeList {
         Ok(AttributeList { _buf: buf, list })
     }
 
-    pub(crate) fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.list
     }
 }

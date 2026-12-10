@@ -24,7 +24,7 @@ pub(crate) fn exit_status(handle: HANDLE) -> io::Result<ExitStatus> {
     Ok(ExitStatus::from_raw(code))
 }
 
-/// The sole `CreateProcessW` call site, shared by the sync and async raw backends. The caller
+/// The sole `CreateProcessW` call site of the raw backend. The caller
 /// pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
 /// NUL-terminated `cmdline` (`CreateProcessW` may edit it in place). Sets `si.StartupInfo.cb` here
 /// so every caller gets the extended-struct size right. Returns the owned process handle + pid.

@@ -813,11 +813,7 @@ fn filename_candidates(name: &OsStr, windows: bool, shape: Shape) -> Vec<std::ff
         return vec![name.to_os_string()];
     }
     match shape {
-        // Nothing to append to: `.exe` would become the whole name (`.` -> `..exe`), a plant under
-        // a name the caller never wrote. A lookup refuses this shape before `search` runs, so the
-        // guard is defence in depth for a future caller that bypasses it — the located axis asks
-        // the same question, through [`takes_the_exe_fallback`].
-        Shape::BareName if names_no_file(name, windows) => vec![name.to_os_string()],
+        // A bare name names a file: `search`'s caller refused one that does not.
         Shape::BareName => vec![push_exe(name.as_encoded_bytes())],
         // A located name with SOME extension gets exactly one candidate, the name as written.
         // `main` keyed its `.exe` fallback on `Path::extension().is_none()`, so appending to a
@@ -856,8 +852,8 @@ fn push_exe(bytes: &[u8]) -> std::ffi::OsString {
 /// re-deriving it here, because the bare axis asks the same question and two spellings of one rule
 /// drift apart.
 ///
-/// A lookup refuses such a name before [`search`] runs, so this is defence in depth for any
-/// future caller of this function that does not go through it.
+/// A lookup refuses such a whole name before [`search`] runs, but not the rest of a drive-relative
+/// one, which is what reaches here for it: `C:D:` names a file, and its rest `D:` names none.
 fn takes_the_exe_fallback(name: &OsStr, windows: bool) -> bool {
     if names_no_file(name, windows) {
         return false;
