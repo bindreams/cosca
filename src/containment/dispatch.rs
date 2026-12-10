@@ -1439,7 +1439,7 @@ fn marks_environment(req: &ContainRequest, is_root: bool) -> bool {
 }
 
 /// Unix: whether a spawn of `req` gives its child the nesting marker, for an inherited environment that
-/// carries it or not (`marker_present`). The spawn passes [`prepare`] the same `marker_present`.
+/// carries it or not (`marker_present`).
 #[cfg(unix)]
 pub(crate) fn marks_child_environment(req: &ContainRequest, marker_present: bool) -> bool {
     req.mode.is_some() && marks_environment(req, !is_nested(marker_present))
@@ -1505,8 +1505,7 @@ pub(crate) fn prepare(
     // Windows: read once, above every branch, so the word is composed exactly once per spawn and no
     // two compositions can disagree. Reading it for an uncontained spawn too is unobservable. The
     // marker comes from one snapshot, and a contained child's whole environment is built from that
-    // same snapshot below: the decision and the child agree. Unix: `marker_present` is the caller's,
-    // from the reading the child's environment is built from.
+    // same snapshot below: the decision and the child agree.
     #[cfg(windows)]
     let snapshot = crate::child::spawn::windows_raw::env_snapshot::EnvSnapshot::read()?;
     #[cfg(windows)]
@@ -1544,7 +1543,6 @@ pub(crate) fn prepare(
             kernel: std::sync::Arc::clone(kernel),
         });
     }
-    // A Unix spawn sets the marker in the environment it builds itself (see [`marks_child_environment`]).
     #[cfg(windows)]
     let marker_env = marks_environment(req, is_root);
     // Windows: hand std the whole environment, rebuilt from the snapshot the marker was read from,

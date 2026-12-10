@@ -77,6 +77,13 @@ fn spawn_over(
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     let kill_on_drop = cmd.kill_on_drop_flag();
+    // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
+    // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
+    // so another thread's `set_var` is either wholly in it or wholly absent. Of a name it carries twice,
+    // when nothing changes the environment a Linux child gets every entry and a macOS child the first;
+    // when an env op or the nesting marker changes it, each child gets one entry, the last.
+    #[cfg(unix)]
+    let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
     // effect layers see/modify cmd.fds() while it is still populated (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
@@ -91,14 +98,14 @@ fn spawn_over(
                 mut derived,
                 password_write,
                 backend_path,
-            } = crate::elevation::posix::rewrite(cmd).not_started()?;
+            } = crate::elevation::posix::rewrite(cmd, child_env::path_of(&inherited)).not_started()?;
             // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
             // derived command carries, and by `finish_elevated`, from the report the child carries.
             // The derived program IS the backend; remap an exec failure to
             // BackendUnavailable ONLY when the backend path is the culprit (a bad cwd
             // yields the same kind and stays a plain Io). An already-elevated derived
             // (sanitized original) has no backend path, so it is never remapped.
-            let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel);
+            let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, inherited);
             let child = match backend_path.as_deref() {
                 Some(bp) => r.map_err(|f| f.map(|e| crate::elevation::remap_derived_spawn_error(e, bp)))?,
                 None => r?,
@@ -118,7 +125,14 @@ fn spawn_over(
             }));
         }
     }
-    spawn_unelevated(cmd, kill_on_drop, policy, kernel)
+    spawn_unelevated(
+        cmd,
+        kill_on_drop,
+        policy,
+        kernel,
+        #[cfg(unix)]
+        inherited,
+    )
 }
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
@@ -560,39 +574,34 @@ pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
 ///
 /// Every failure says whether the program could have started; see [`SpawnFailure`]. One that
 /// says so is marked as a front's when the command's report names one.
+///
+/// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
 pub(crate) fn spawn_unelevated(
     cmd: &mut Command,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
+    #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
     let elevation = cmd.elevation_report().cloned();
     let behind_front = elevation
         .as_ref()
         .is_some_and(|report| report.tracked().front().is_some());
-    // A Unix spawn reads this process's environment once, here: the nesting marker, the `PATH` searched
-    // and the child's environment are all made from this reading, so another thread's `set_var` is
-    // either wholly in it or wholly absent. A name this environment carries twice reaches a Linux child
-    // twice; a macOS child gets its first entry alone (`getenv`'s answer), since std takes the
-    // environment as a map.
-    #[cfg(unix)]
-    let reported = spawn_reported(
+    spawn_reported(
         cmd,
         kill_on_drop,
         policy,
         elevation,
         kernel,
-        std::env::vars_os().collect(),
-    );
-    #[cfg(windows)]
-    let reported = spawn_reported(cmd, kill_on_drop, policy, elevation, kernel);
-    reported.map_err(|failure| if behind_front { failure.behind_front() } else { failure })
+        #[cfg(unix)]
+        inherited,
+    )
+    .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
 /// [`spawn_unelevated`] for the report `elevation` the command carries; the kind of process the box
 /// tracks is the report's ([`ElevationReport::tracked`](crate::elevation::ElevationReport::tracked)).
-/// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
 fn spawn_reported(
     cmd: &mut Command,
     kill_on_drop: bool,
@@ -625,9 +634,7 @@ fn spawn_reported(
     #[cfg(unix)]
     let mut steps = in_child::InChild::default();
     #[cfg(unix)]
-    let marker_present = child_env::carries_marker(&inherited);
-    #[cfg(unix)]
-    let env = child_env::child_env_of(cmd, inherited, marker_present);
+    let (env, marker_present) = child_env::child_env_of(cmd, inherited);
     #[cfg(target_os = "linux")]
     let (invocation, candidates) = {
         let mut invocation = invocation(cmd).not_started()?;
@@ -1289,8 +1296,8 @@ pub(crate) fn build_std_command_with<R>(
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
     // std is handed the whole environment, so it reads none of this process's at the spawn. Its map
-    // keeps the last value set for a name, so the pairs go in reversed: the first entry, which the
-    // search and `getenv` read, is the one kept.
+    // keeps the last value set for a name, so the pairs go in reversed: where `env` still carries a name
+    // twice (nothing changed it), the first entry, which the search and `getenv` read, is the one kept.
     #[cfg(unix)]
     {
         std_cmd.env_clear();
