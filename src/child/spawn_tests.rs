@@ -2296,6 +2296,29 @@ fn same_object(a: &impl std::os::windows::io::AsRawHandle, b: &impl std::os::win
     unsafe { CompareObjectHandles(HANDLE(a.as_raw_handle()), HANDLE(b.as_raw_handle())) }.as_bool()
 }
 
+/// [`super::ParentStd`] copies the std handle of a slot that inherits and of no other: a piped
+/// stdin's handle is left untouched, and still counts as non-null.
+#[cfg(windows)]
+#[skuld::test]
+fn a_std_handle_whose_slot_does_not_inherit_is_not_copied() {
+    use crate::stdio::{Direction, ResolvedStdio};
+    use std::os::windows::io::AsRawHandle;
+
+    let stdin = StdinSwap::new();
+    let file = tempfile::tempfile().expect("tempfile");
+    stdin.set(file.as_raw_handle());
+    let parent = super::ParentStd::read([
+        &ResolvedStdio::Pipe(Direction::In),
+        &ResolvedStdio::Inherit,
+        &ResolvedStdio::Inherit,
+    ]);
+
+    assert!(
+        matches!(parent.slots[0], super::StdSlot::Live(None)),
+        "the piped stdin's handle was copied"
+    );
+}
+
 /// An inherited std end is a dup of the handle [`super::ParentStd`] read, not of a second read: a
 /// `SetStdHandle(NULL)` after the read leaves the end present, as `STARTF_USESTDHANDLES` was decided.
 #[cfg(windows)]
@@ -2306,7 +2329,7 @@ fn an_inherited_std_end_is_the_handle_parent_std_read() {
     let stdin = StdinSwap::new();
     let file = tempfile::tempfile().expect("tempfile");
     stdin.set(file.as_raw_handle());
-    let mut parent = super::ParentStd::read();
+    let mut parent = super::ParentStd::read([&crate::stdio::ResolvedStdio::Inherit; 3]);
     stdin.set(std::ptr::null_mut());
 
     let end = super::inherit_end(crate::stdio::Fd::STDIN, &mut parent).expect("inherit stdin");
@@ -2333,7 +2356,7 @@ fn an_inherited_std_end_outlives_the_std_handle_being_swapped_and_closed() {
     // Opened before `old` closes, so it cannot take `old`'s handle value.
     let new = tempfile::tempfile().expect("tempfile");
     stdin.set(old.as_raw_handle());
-    let mut parent = super::ParentStd::read();
+    let mut parent = super::ParentStd::read([&crate::stdio::ResolvedStdio::Inherit; 3]);
     stdin.set(new.as_raw_handle());
     drop(old);
 

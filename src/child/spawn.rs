@@ -1564,28 +1564,30 @@ pub(crate) fn apply_env(std_cmd: &mut std::process::Command, ops: &[EnvOp]) {
     }
 }
 
-/// The child-side ends (keyed by slot) and the parent ends of the piped slots — the result of
-/// [`resolve_stdio`].
-pub(crate) type ResolvedStdioEnds = (BTreeMap<Fd, ChildEnd>, BTreeMap<Fd, ParentEnd>);
+/// The child-side ends (keyed by slot), the parent ends of the piped slots, and this process's std
+/// handles as the spawn read them — the result of [`resolve_stdio`].
+pub(crate) type ResolvedStdioEnds = (BTreeMap<Fd, ChildEnd>, BTreeMap<Fd, ParentEnd>, ParentStd);
 
 /// Resolves every slot of a spawn to its child end, and every piped slot to its parent end: 0/1/2
 /// (inheriting when unconfigured) and every configured fd >= 3. The per-caller tails (the final
 /// `Stdio` assignment, the Windows raw backend's handle table) stay with each spawn.
 ///
 /// On macOS the caller holds `spawn_lock` (see `pipe::unix::child_pipe`).
-pub(crate) fn resolve_stdio(
-    fds: &BTreeMap<Fd, ResolvedStdio>,
-    parent_std: &mut ParentStd,
-) -> Result<ResolvedStdioEnds, Error> {
-    let slots: Vec<Fd> = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
+pub(crate) fn resolve_stdio(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<ResolvedStdioEnds, Error> {
+    // Each slot's configuration, decided here alone: 0/1/2 inherit when unconfigured, and an fd >= 3
+    // has a slot only when configured. `ParentStd::read` copies the handles of the std slots this
+    // marks `Inherit`, and `resolve_non_merge`'s `Inherit` arm takes those copies.
+    let std_slots = [Fd::STDIN, Fd::STDOUT, Fd::STDERR].map(|slot| fds.get(&slot).unwrap_or(&ResolvedStdio::Inherit));
+    let slots: Vec<(Fd, &ResolvedStdio)> = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
         .into_iter()
-        .chain(fds.keys().copied().filter(|f| f.raw() >= 3))
+        .zip(std_slots)
+        .chain(fds.iter().filter(|(f, _)| f.raw() >= 3).map(|(&f, r)| (f, r)))
         .collect();
     // Reject merge-targeting-a-merge: the two-pass algorithm resolves only one level of
     // indirection. Transitive chaining (a fixpoint loop) is an unsupported design limit — redirect
     // to a concrete slot (pipe/file/null/inherit) instead.
-    for &slot in &slots {
-        if let Some(ResolvedStdio::Merge(target)) = fds.get(&slot) {
+    for &(slot, r) in &slots {
+        if let ResolvedStdio::Merge(target) = r {
             if matches!(fds.get(target), Some(ResolvedStdio::Merge(_))) {
                 return Err(Error::Unsupported {
                     op: format!("merge {slot} -> {target} -> <another merge>"),
@@ -1599,29 +1601,25 @@ pub(crate) fn resolve_stdio(
         }
     }
 
+    let mut parent_std = ParentStd::read(std_slots);
     let mut child_ends: BTreeMap<Fd, ChildEnd> = BTreeMap::new();
     let mut parent_ends: BTreeMap<Fd, ParentEnd> = BTreeMap::new();
 
-    // First pass: resolve non-merge slots. Std slots 0/1/2 default to inherit when unconfigured;
-    // an n>=3 slot has no default, so skip an unconfigured one.
-    for &slot in &slots {
-        let resolved = fds.get(&slot);
-        match resolved {
-            Some(ResolvedStdio::Merge(_)) => continue, // second pass
-            None if slot.raw() >= 3 => continue,
-            _ => {
-                let (child_end, parent) = resolve_non_merge(slot, resolved, parent_std)?;
-                if let Some(p) = parent {
-                    parent_ends.insert(slot, p);
-                }
-                child_ends.insert(slot, child_end);
-            }
+    // First pass: resolve non-merge slots.
+    for &(slot, r) in &slots {
+        if matches!(r, ResolvedStdio::Merge(_)) {
+            continue; // second pass
         }
+        let (child_end, parent) = resolve_non_merge(slot, r, &mut parent_std)?;
+        if let Some(p) = parent {
+            parent_ends.insert(slot, p);
+        }
+        child_ends.insert(slot, child_end);
     }
 
     // Second pass: dup each merge from its already-resolved target.
-    for &slot in &slots {
-        if let Some(ResolvedStdio::Merge(target)) = fds.get(&slot) {
+    for &(slot, r) in &slots {
+        if let ResolvedStdio::Merge(target) = r {
             let src = child_ends.get(target).ok_or_else(|| Error::Unsupported {
                 op: format!("merge {slot} -> {target}"),
                 platform: std::env::consts::OS,
@@ -1632,7 +1630,7 @@ pub(crate) fn resolve_stdio(
         }
     }
 
-    Ok((child_ends, parent_ends))
+    Ok((child_ends, parent_ends, parent_std))
 }
 
 /// The fd map's mappings of the child ends above stdio: each `dup2`ed onto its number in the child.
@@ -1649,7 +1647,7 @@ fn resolve_into_fork(
     steps: &mut in_child::InChild,
     fds: &BTreeMap<Fd, ResolvedStdio>,
 ) -> Result<BTreeMap<Fd, ParentEnd>, Error> {
-    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read())?;
+    let (mut child_ends, parent_ends, _) = resolve_stdio(fds)?;
     let stdio = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
         .into_iter()
         .map(|slot| {
@@ -1679,7 +1677,7 @@ pub(crate) fn resolve_into_std(
         fds.keys().all(|f| f.raw() < 3),
         "an fd >= 3 routes to the raw backend, never the std path"
     );
-    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read())?;
+    let (mut child_ends, parent_ends, _) = resolve_stdio(fds)?;
     for slot in [Fd::STDIN, Fd::STDOUT, Fd::STDERR] {
         let end = child_ends
             .remove(&slot)
@@ -1710,15 +1708,15 @@ pub(crate) fn reserved_fds(fds: &BTreeMap<Fd, ResolvedStdio>) -> Vec<i32> {
 // Resolve a non-merge slot to its child-side end + the parent's pipe end (if any).
 pub(crate) fn resolve_non_merge(
     slot: Fd,
-    r: Option<&ResolvedStdio>,
+    r: &ResolvedStdio,
     parent_std: &mut ParentStd,
 ) -> Result<(ChildEnd, Option<ParentEnd>), Error> {
     match r {
-        None | Some(ResolvedStdio::Inherit) => Ok((inherit_end(slot, parent_std)?, None)),
-        Some(ResolvedStdio::Null) => Ok((null_end()?, None)),
-        Some(ResolvedStdio::File(f)) => Ok((file_end(f)?, None)),
-        Some(ResolvedStdio::Pipe(dir)) => make_pipe(*dir).map(|(child_end, parent_end)| (child_end, Some(parent_end))),
-        Some(ResolvedStdio::Merge(_)) => unreachable!("merge handled in second pass"),
+        ResolvedStdio::Inherit => Ok((inherit_end(slot, parent_std)?, None)),
+        ResolvedStdio::Null => Ok((null_end()?, None)),
+        ResolvedStdio::File(f) => Ok((file_end(f)?, None)),
+        ResolvedStdio::Pipe(dir) => make_pipe(*dir).map(|(child_end, parent_end)| (child_end, Some(parent_end))),
+        ResolvedStdio::Merge(_) => unreachable!("merge handled in second pass"),
     }
 }
 
@@ -1814,7 +1812,10 @@ fn inherit_end(slot: Fd, parent_std: &mut ParentStd) -> Result<ChildEnd, Error> 
         match std_slot {
             StdSlot::Null => Ok(ChildEnd::absent()),
             StdSlot::Live(copy) => {
-                debug_assert!(copy.is_some(), "resolve_stdio makes each slot's end once");
+                debug_assert!(
+                    copy.is_some(),
+                    "an inheriting slot has its copy: `ParentStd::read` copied it, and its end is made once"
+                );
                 copy.take()
                     .map_or_else(|| Ok(ChildEnd::absent()), |c| c.map(ChildEnd::from).map_err(Error::Io))
             }
@@ -1822,12 +1823,13 @@ fn inherit_end(slot: Fd, parent_std: &mut ParentStd) -> Result<ChildEnd, Error> 
     }
 }
 
-/// This process's stdin, stdout and stderr handles as read when a spawn began.
+/// This process's stdin, stdout and stderr handles, read once per spawn before any slot's end is made.
 ///
-/// Read once per spawn, before any slot's end is made: it holds its own dup of each non-null handle,
-/// which becomes the child's end of a slot that inherits, and the Windows `STARTF_USESTDHANDLES`
-/// decision reads their null-ness, so a concurrent `SetStdHandle`, or a `CloseHandle` of the handle
-/// it replaced, cannot change either. Empty off Windows.
+/// It holds whether each was null, which decides the Windows `STARTF_USESTDHANDLES`, and its own
+/// copy of each non-null handle whose slot inherits, which becomes that slot's child end. From the
+/// copy on, a concurrent `SetStdHandle`, or a `CloseHandle` of the handle it replaced, changes
+/// neither. Between `GetStdHandle` and the copy such a call reaches the copy, as it reaches `std`'s
+/// own uses of the handle. Empty off Windows.
 pub(crate) struct ParentStd {
     #[cfg(windows)]
     slots: [StdSlot; 3],
@@ -1838,32 +1840,35 @@ pub(crate) struct ParentStd {
 enum StdSlot {
     /// Null (a GUI process's or a service's; `std` reports -1 as null): an inherited end is absent.
     Null,
-    /// Non-null: the dup made at the read, or why it failed, until [`inherit_end`] takes it.
+    /// Non-null: for a slot that inherits, the copy, or why it failed, until [`inherit_end`] takes
+    /// it; `None` for any other slot.
     Live(Option<std::io::Result<std::os::windows::io::OwnedHandle>>),
 }
 
 impl ParentStd {
-    /// Reads the three std handles and dups each non-null one. Which slots inherit is
-    /// [`resolve_non_merge`]'s decision alone: a copy no slot takes is closed with this value, and a
-    /// dup that failed fails only a slot that inherits.
-    pub(crate) fn read() -> ParentStd {
+    /// Reads the three std handles and copies each non-null one whose configuration in `configs`
+    /// (stdin, stdout, stderr) is `Inherit`. A copy that failed fails only that slot's end.
+    #[cfg_attr(
+        not(windows),
+        allow(unused_variables, reason = "only Windows copies the parent's std handles")
+    )]
+    pub(crate) fn read(configs: [&ResolvedStdio; 3]) -> ParentStd {
         #[cfg(windows)]
         {
             use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
-            let slot = |h: BorrowedHandle<'_>| {
+            let slot = |h: BorrowedHandle<'_>, config: &ResolvedStdio| {
                 if h.as_raw_handle().is_null() {
                     return StdSlot::Null;
                 }
-                // `as_handle` read the handle with `GetStdHandle`: a `SetStdHandle` and `CloseHandle`
-                // on another thread before this dup reach it, as they reach `std`'s own uses of it.
-                StdSlot::Live(Some(h.try_clone_to_owned()))
+                StdSlot::Live(matches!(config, ResolvedStdio::Inherit).then(|| h.try_clone_to_owned()))
             };
             let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+            let [cin, cout, cerr] = configs;
             ParentStd {
                 slots: [
-                    slot(stdin.as_handle()),
-                    slot(stdout.as_handle()),
-                    slot(stderr.as_handle()),
+                    slot(stdin.as_handle(), cin),
+                    slot(stdout.as_handle(), cout),
+                    slot(stderr.as_handle(), cerr),
                 ],
             }
         }
