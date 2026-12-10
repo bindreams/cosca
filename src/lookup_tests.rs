@@ -1203,26 +1203,38 @@ fn a_verbatim_prefix_is_split_on_the_same_separators_as_the_rest_of_the_string()
 
 #[skuld::test]
 fn a_prefix_only_located_name_never_grows_an_exe_candidate() {
-    // A lookup refuses these before `search` runs; this pins the candidate rule
-    // itself, which `takes_the_exe_fallback`'s own doc promises is defence in depth for any
-    // future caller that does not go through `search`.
+    // Names whose final component the prefix swallows. A lookup refuses each of them before
+    // `search` runs, so this pins the candidate rule alone; what reaches the rule through a lookup is
+    // the test below.
     for n in [r"\\server\share", r"\\?\C:", r"\\?\UNC\server\share", r"\\.\pipe"] {
         let got = candidate(n, true);
         assert_eq!(got, vec![n.to_string()], "{n:?} must not grow a candidate: {got:?}");
     }
 }
 
+/// Mutant: `takes_the_exe_fallback` stops asking `names_no_file`, so the rest `D:` grows `D:.exe`.
 #[skuld::test]
-fn a_name_that_names_no_file_grows_no_candidate_on_either_axis() {
-    // A lookup refuses all of these before `filename_candidates` runs, but the candidate rule
-    // must not depend on that. The two axes must answer with ONE predicate: a `.`-terminated
-    // LOCATED name reads its final component as `.` exactly as a bare `.` does, and appending
-    // there yields `C:\t\..exe` — the plant the lookup's refusal exists to prevent, and the very
-    // file `a_dot_terminated_name_never_invents_a_planted_sibling` drops on disk.
+fn the_rest_of_a_drive_relative_name_that_names_no_file_grows_no_exe_candidate() {
+    // `C:D:` names a file, so a lookup does not refuse it, and `search` hands its rest to the
+    // candidate rule as a located name. That rest names no file.
+    for name in ["C:D:", "C:D:.", "C:D:.."] {
+        assert!(refusal(OsStr::new(name), true).is_none(), "{name:?} is not refused");
+        let (_, rest) = drive_relative::drive_base(OsStr::new(name), Path::new(r"C:\base"), &ascii_same_drive, |_| {
+            unreachable!("on the base's drive")
+        })
+        .unwrap();
+        assert!(names_no_file(rest, true), "{rest:?}");
+        let got = filename_candidates(rest, true, Shape::Located);
+        assert_eq!(got, vec![rest.to_os_string()], "{name:?}");
+    }
+}
+
+#[skuld::test]
+fn a_located_name_that_names_no_file_grows_no_candidate() {
+    // A `.`-terminated LOCATED name reads its final component as `.`, and appending there yields
+    // `C:\t\..exe`: the plant the lookup's refusal exists to prevent, and the very file
+    // `a_dot_terminated_name_never_invents_a_planted_sibling` drops on disk.
     for n in [
-        "",
-        ".",
-        "..",
         r"C:\t\.",
         r"C:\t\..",
         r"a\.",

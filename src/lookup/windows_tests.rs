@@ -1147,34 +1147,13 @@ fn absolutise_exact_refuses_a_program_that_names_no_file() {
     }
 }
 
-/// An INTERIOR NUL fails closed. `PCWSTR` stops at the first NUL, so without this check
-/// `raw_executable("C:\\a\\b.exe\0junk")` would silently become `C:\a\b.exe` — a different file
-/// than the caller named.
-///
-/// Note the empty-path guard alone does NOT catch this: the `OsStr` is non-empty.
+/// A program with a NUL is the caller's broken contract: the spawn refuses one before its lookup.
+/// `x` + NUL + `\` would otherwise be refused for its trailing separator, which Win32 never sees.
+#[cfg(debug_assertions)] // the contract is a debug assertion: release has none to trigger
 #[skuld::test]
-fn absolutise_exact_refuses_an_interior_nul() {
-    use std::os::windows::ffi::OsStringExt;
-    for units in [vec![0u16], "a.exe\0b".encode_utf16().collect::<Vec<u16>>()] {
-        let p = std::ffi::OsString::from_wide(&units);
-        match exact_reading_nothing(Path::new(&p)) {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
-            other => panic!("an interior NUL must be Io(InvalidInput), not truncated: {p:?}, got {other:?}"),
-        }
-    }
-}
-
-/// Kills moving `check_exact`'s NUL check below its shape check (see its comment): `x` + NUL + `\`
-/// must be blamed on the NUL.
-#[skuld::test]
-fn absolutise_exact_reports_an_interior_nul_ahead_of_the_shape() {
+#[should_panic(expected = "the raw_executable() path contains an embedded NUL")]
+fn a_nul_reaching_an_exact_program_is_a_contract_violation() {
     use std::os::windows::ffi::OsStringExt;
     let p = std::ffi::OsString::from_wide(&"x\0\\".encode_utf16().collect::<Vec<u16>>());
-    match exact_reading_nothing(Path::new(&p)) {
-        Err(Error::Io(e)) => {
-            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e:?}");
-            assert!(e.to_string().contains("embedded NUL"), "the NUL must be named: {e}");
-        }
-        other => panic!("expected Io(InvalidInput), got {other:?}"),
-    }
+    _ = exact_reading_nothing(Path::new(&p));
 }

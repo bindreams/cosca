@@ -39,8 +39,9 @@ fn invalid_input_message(via: &str, r: Result<(), Error>) -> String {
 }
 
 /// Every way a caller can name a program, in one place: `reject_batch_program` reads
-/// `executable()` when set and otherwise the argv[0] / command-line first token, so each arm needs
-/// its own leg.
+/// `executable()` or `raw_executable()` when set and otherwise the argv[0] / command-line first
+/// token, so each arm needs its own leg. For `raw_executable()` the gate is the only release-build
+/// refusal of a NUL: `check_exact` only debug-asserts it.
 fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     let mut by_argv = crate::test_child::command(Console::Hidden);
     by_argv.args([token.clone()]);
@@ -50,12 +51,16 @@ fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     let mut by_executable = crate::test_child::command(Console::Hidden);
     by_executable.executable(token).args(["ordinary.exe"]);
 
+    let mut by_raw_executable = crate::test_child::command(Console::Hidden);
+    by_raw_executable.raw_executable(token).args(["ordinary.exe"]);
+
     let mut by_commandline = crate::test_child::command(Console::Hidden);
     by_commandline.commandline(token.clone());
 
     vec![
         ("argv[0]", by_argv),
         ("executable()", by_executable),
+        ("raw_executable()", by_raw_executable),
         ("commandline()", by_commandline),
     ]
 }
@@ -94,24 +99,17 @@ fn a_clean_batch_token_is_still_refused_as_a_batch() {
     }
 }
 
-/// A NUL in the PROGRAM TOKEN must be blamed on the program token. The raw backend shares one NUL
-/// checker with the environment-block builder, so a message hardcoded to the environment sends the
-/// caller off to audit `env()` over a defect in `args()` or `executable()` — the same class of
-/// misattribution the NUL-before-batch ordering exists to prevent, one field over.
+/// A NUL in the program token is blamed on the program, as every spawn route blames it: the shared
+/// gate refuses it, naming the program path. A message naming the environment would send the caller
+/// to audit `env()` over a defect in `args()` or `executable()`.
 #[skuld::test]
 fn a_nul_in_the_program_token_is_not_blamed_on_the_environment() {
     let token = nul_between("setup.bat", "junk");
-    // Premise: the shared gate refuses this too, so the assertions below are about WHICH FIELD the
-    // refusal names and not about whether one arrives.
-    invalid_input_message(
-        "the shared gate",
-        crate::child::spawn::reject_batch_path(std::path::Path::new(&token)),
-    );
     for (via, c) in commands_with_token(&token) {
         let msg = invalid_input_message(via, reject_batch_program(&c));
         assert!(
-            msg.contains("program token"),
-            "{via}: must name the program token, got {msg}"
+            msg.contains("program path"),
+            "{via}: must name the program path, got {msg}"
         );
         assert!(
             !msg.contains("environment"),
@@ -131,53 +129,46 @@ fn a_nul_in_an_argument_is_blamed_on_its_index() {
     assert!(msg.contains("argument 1"), "must name the offending element, got {msg}");
 }
 
-// ===== command-line builder: a usable first token when executable() is unset =====
+// ===== `lpApplicationName` is never NULL =====
 
-// ── `lpApplicationName` must never silently end up NULL ────────────────────────────────
-//
-// `CreateProcessW` performs its OWN image search when `lpApplicationName` is NULL, including
-// the CALLING process's current directory — the exact binary-planting hole this module's
-// resolution otherwise closes (see `program_token`'s doc). `spawn_raw` keeps `lpApplicationName`
-// non-NULL by falling back to `program_token(cmd)` when `executable()` is unset, but
-// `program_token`'s `CommandLine` arm calls `first_token_wide`, which is documented to return
-// `None` for an empty or whitespace-only line. `raw_program_and_line`'s sibling arms (`Empty`,
-// `Argv`) both already error out loudly when `executable()` is unset and they have no usable
-// token; the `CommandLine` arm had no matching check, so an empty/whitespace `commandline()`
-// with no `executable()` silently produced `app_name: None` (`lpApplicationName == NULL`)
-// instead of erroring.
-
+/// Mutant: `no_program` answers "no program specified" for every input.
 #[skuld::test]
-fn raw_program_and_line_rejects_an_empty_command_line_with_no_executable_set() {
+fn target_refuses_a_command_with_no_program() {
+    let empty = crate::test_child::command(Console::Hidden);
+    let mut no_argv = crate::test_child::command(Console::Hidden);
+    no_argv.args(Vec::<OsString>::new());
+    let mut blank_line = crate::test_child::command(Console::Hidden);
+    blank_line.commandline("");
+    let mut whitespace_line = crate::test_child::command(Console::Hidden);
+    whitespace_line.commandline("   ");
+    let blank = "empty or whitespace-only command line with no executable() set";
+    for (what, cmd, said) in [
+        ("no input", empty, "no program specified"),
+        ("an empty argv", no_argv, "empty argv"),
+        ("an empty command line", blank_line, blank),
+        ("a whitespace-only command line", whitespace_line, blank),
+    ] {
+        match target(&cmd, &spawn_env(&cmd).unwrap()) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::Other, "{what}: {e}");
+                assert_eq!(e.to_string(), said, "{what}");
+            }
+            other => panic!("{what}: no program must be refused, got {other:?}"),
+        }
+    }
+}
+
+/// The control: `executable()` names the image whatever the command line holds.
+///
+/// Mutant: `target` refuses a command with no program token before it reads `executable()`.
+#[skuld::test]
+fn target_takes_an_executable_with_a_blank_command_line() {
+    let exe = std::env::current_exe().unwrap();
     let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.executable(exe.clone());
     cmd.commandline("");
-    let err = raw_program_and_line(&cmd).unwrap_err();
-    assert!(matches!(err, Error::Io(_)), "{err:?}");
-}
-
-#[skuld::test]
-fn raw_program_and_line_rejects_a_whitespace_only_command_line_with_no_executable_set() {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.commandline("   ");
-    let err = raw_program_and_line(&cmd).unwrap_err();
-    assert!(matches!(err, Error::Io(_)), "{err:?}");
-}
-
-#[skuld::test]
-fn raw_program_and_line_allows_an_empty_command_line_when_executable_is_set() {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    // executable() alone still supplies lpApplicationName, so an empty command line here is not
-    // the NULL-lpApplicationName hazard the check above exists to close — matches the existing
-    // `Empty` arm's own "executable() alone" case.
-    cmd.executable(std::path::PathBuf::from(r"C:\some\app.exe"));
-    cmd.commandline("");
-    assert!(raw_program_and_line(&cmd).is_ok());
-}
-
-#[skuld::test]
-fn raw_program_and_line_allows_a_non_empty_command_line_with_no_executable_set() {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.commandline("tool --flag");
-    assert!(raw_program_and_line(&cmd).is_ok());
+    let got = target(&cmd, &spawn_env(&cmd).unwrap()).expect("executable() names the image");
+    assert_eq!(got.file, exe);
 }
 
 /// The containment marker is an op after the user's, so it takes the name std gives it: after a
@@ -204,13 +195,13 @@ fn the_containment_marker_is_named_as_std_names_it() {
 // off Windows to be reached.
 
 /// [`target`]'s image, against the environment a spawn of `cmd` would read.
-fn image(cmd: &Command) -> Result<Option<PathBuf>, Error> {
-    Ok(target(cmd, &spawn_env(cmd)?)?.map(|t| t.file))
+fn image(cmd: &Command) -> Result<PathBuf, Error> {
+    Ok(target(cmd, &spawn_env(cmd)?)?.file)
 }
 
 /// [`target_with`]'s image with this process's cwd read as `process_cwd`.
-fn image_on(cmd: &Command, process_cwd: &Path) -> Result<Option<PathBuf>, Error> {
-    Ok(target_with(cmd, &spawn_env(cmd)?, || Ok(process_cwd.to_path_buf()))?.map(|t| t.file))
+fn image_on(cmd: &Command, process_cwd: &Path) -> Result<PathBuf, Error> {
+    Ok(target_with(cmd, &spawn_env(cmd)?, || Ok(process_cwd.to_path_buf()))?.file)
 }
 
 const EXACT_CWD: &str = r"C:\cosca-process-cwd";
@@ -222,7 +213,7 @@ fn target_completes_an_exact_program_without_searching_it() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.raw_executable("tool").args(["tool"]);
     let image = image_on(&cmd, Path::new(EXACT_CWD)).expect("an exact program is never searched, so it cannot miss");
-    assert_eq!(image.as_deref(), Some(Path::new(r"C:\cosca-process-cwd\tool")));
+    assert_eq!(image, Path::new(r"C:\cosca-process-cwd\tool"));
 }
 
 /// The file [`fixture_load_exact_probe`] loads by relative name: a copy of this test binary.
@@ -253,7 +244,7 @@ fn fixture_load_exact_probe() {
     crate::test_reexec::scrub_env(|var| _ = c.env_remove(var));
     c.stdout(crate::stdio::Stdio::null()).expect("stdout null");
     c.stderr(crate::stdio::Stdio::null()).expect("stderr null");
-    let image = image(&c).expect("target").unwrap();
+    let image = image(&c).expect("target");
     assert!(image.is_absolute() && image.ends_with(PROBE), "{image:?}");
     let not_found = windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     let code = match c.spawn() {
@@ -306,7 +297,7 @@ fn target_resolves_a_search_program_to_an_absolute_path() {
     // it lives in the System32 directory the bare-name search visits on any Windows host.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("cmd").args(["cmd"]);
-    let image = image(&cmd).expect("cmd resolves on any Windows host").unwrap();
+    let image = image(&cmd).expect("cmd resolves on any Windows host");
     assert!(
         image.is_absolute(),
         "a Search program must be absolute by the time the backend sees it, got {image:?}"
@@ -371,8 +362,8 @@ fn target_completes_an_exact_program_as_the_loader_does() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.raw_executable(r"t\tool.").args(["tool"]);
     assert_eq!(
-        image_on(&cmd, Path::new(EXACT_CWD)).unwrap().as_deref(),
-        Some(Path::new(r"C:\cosca-process-cwd\t\tool"))
+        image_on(&cmd, Path::new(EXACT_CWD)).unwrap(),
+        Path::new(r"C:\cosca-process-cwd\t\tool")
     );
 }
 
@@ -403,7 +394,7 @@ fn target_completes_an_exact_program_that_is_not_a_batch_file() {
         cmd.raw_executable(n).args(["tool"]);
         assert_eq!(
             image_on(&cmd, Path::new(EXACT_CWD)).unwrap(),
-            Some(Path::new(EXACT_CWD).join(n))
+            Path::new(EXACT_CWD).join(n)
         );
     }
 }
@@ -414,7 +405,7 @@ fn target_falls_back_to_the_program_token_when_no_executable_is_set() {
     // this fallback — and a NULL makes CreateProcessW search, including the calling process's cwd.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["cmd", "/C", "exit 0"]);
-    let image = image(&cmd).expect("argv[0] resolves").unwrap();
+    let image = image(&cmd).expect("argv[0] resolves");
     assert!(image.is_absolute(), "the fallback must resolve too, got {image:?}");
 }
 
@@ -515,7 +506,6 @@ fn target_pins_the_resolved_directory_as_the_childs() {
         })
         .unwrap();
         assert_eq!(reads.get(), 1, "{cmd_cwd:?}");
-        let got = got.expect("a program token");
         assert_eq!(got.dir, Some(want_dir.clone()), "{cmd_cwd:?}");
         let image = got.file;
         assert!(image.starts_with(&want_dir), "{cmd_cwd:?}: {image:?}");
@@ -549,7 +539,6 @@ fn target_completes_an_exact_program_and_its_current_dir_from_one_read() {
     })
     .unwrap();
     assert_eq!(reads.get(), 1);
-    let got = got.expect("a program token");
     assert_eq!(got.dir, Some(Path::new(EXACT_CWD).join("sub")));
     assert_eq!(got.file, Path::new(EXACT_CWD).join("tool.exe"));
 }
@@ -585,7 +574,7 @@ fn target_pins_the_process_cwd_for_every_program() {
     })
     .unwrap();
     assert_eq!(reads.get(), 1);
-    assert_eq!(got.expect("a program token").dir, Some(PathBuf::from(EXACT_CWD)));
+    assert_eq!(got.dir, Some(PathBuf::from(EXACT_CWD)));
 }
 
 // `executable("X:tool")`: a drive-relative name, completed against the child's own state ----------
@@ -620,13 +609,10 @@ fn a_drive_relative_executable_on_the_childs_drive_is_completed_against_its_dire
     cmd.executable(format!("{t}tool"))
         .args(["tool"])
         .current_dir(dir.path());
-    assert_eq!(
-        image_on(&cmd, elsewhere.path()).unwrap(),
-        Some(dir.path().join("tool.exe"))
-    );
+    assert_eq!(image_on(&cmd, elsewhere.path()).unwrap(), dir.path().join("tool.exe"));
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable(format!("{t}tool")).args(["tool"]);
-    assert_eq!(image_on(&cmd, dir.path()).unwrap(), Some(dir.path().join("tool.exe")));
+    assert_eq!(image_on(&cmd, dir.path()).unwrap(), dir.path().join("tool.exe"));
 }
 
 /// On another drive the name is appended to the child's `=X:` directory, which is the child's
@@ -635,7 +621,7 @@ fn a_drive_relative_executable_on_the_childs_drive_is_completed_against_its_dire
 #[skuld::test]
 fn a_drive_relative_executable_on_another_drive_follows_the_childs_environment() {
     let (dir, _, other) = tool_in_a_directory();
-    let want = Some(dir.path().join("tool.exe"));
+    let want = dir.path().join("tool.exe");
     let cwd = tempfile::tempdir().unwrap();
     for drive in [other, "1:"] {
         let command = |ops: &dyn Fn(&mut Command)| {
@@ -684,7 +670,7 @@ fn a_drive_relative_executable_ignores_a_drive_variable_win32_ignores() {
             .env(&var, &value);
         assert_not_found(&format!("{t}tool with =T:={value}"), image_on(&cmd, dir.path()));
         cmd.env(&var, dir.path());
-        assert_eq!(image_on(&cmd, dir.path()).unwrap(), Some(dir.path().join("tool.exe")));
+        assert_eq!(image_on(&cmd, dir.path()).unwrap(), dir.path().join("tool.exe"));
     }
 }
 
@@ -701,7 +687,7 @@ fn a_drive_relative_executable_does_not_read_this_processs_cwd() {
         !Path::new(&format!(r"{t}\tool.exe")).exists(),
         "precondition: the root of {t} holds no tool.exe"
     );
-    let want = Some(dir.path().join("tool.exe"));
+    let want = dir.path().join("tool.exe");
     let var = format!("={t}");
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable(format!("{t}tool"))
@@ -748,7 +734,7 @@ fn fixture_a_drive_relative_executable_is_not_resolved_through_the_real_cwd() {
         .current_dir(empty.path());
     assert_not_found(
         "a drive-relative name on a directory with no file",
-        target(&cmd, &spawn_env(&cmd).unwrap()).map(|t| t.map(|t| t.file)),
+        target(&cmd, &spawn_env(&cmd).unwrap()).map(|t| t.file),
     );
 }
 
@@ -765,7 +751,7 @@ fn a_completed_drive_relative_executable_is_read_as_the_located_name_written_out
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.executable(name).args(["tool"]).current_dir(cwd);
         match image_on(&cmd, cwd) {
-            Ok(image) => Ok(image.map(|p| p.canonicalize().unwrap())),
+            Ok(image) => Ok(image.canonicalize().unwrap()),
             Err(Error::Io(e)) => Err(e.kind()),
             Err(other) => panic!("{name}: {other:?}"),
         }
