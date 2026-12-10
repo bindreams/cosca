@@ -253,28 +253,37 @@ fn wait_tree_timeout_zero_reports_members_remain() {
     job.kill_tree().expect("kill_tree");
 }
 
-/// A job's listing for a send that reaches each member by itself leaves the root out, whether or not its
-/// identity can be read: the send asks the root by the handle that holds it. Here the root's identity read
-/// fails (a forced failure), and the root is neither named nor a member the listing could not name.
+/// A job's listing for a send that reaches each member by itself names the root's child, and leaves the
+/// root out whether or not its identity can be read: the send asks the root by the handle that holds it.
+/// Here the root's identity read fails (a forced failure), and the root is neither named nor a member the
+/// listing could not name.
 ///
-/// Mutants: the listing names the root; it lists the root's failed identity read as a member it could not
-/// name.
+/// Mutants: the listing names no member; it skips every listed pid; it names the root; it lists the root's
+/// failed identity read as a member it could not name.
 #[skuld::test]
-fn a_jobs_member_ids_leave_out_the_root() {
+fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
     use crate::containment::windows::fault::{force_next_for_thread, Step};
-    use crate::containment::Contains as _;
+    use crate::test_child::ctrl_break::{kill_release_reap, spawn_member, Handler};
 
-    let child = spawn_more_blocker();
-    let root = child.id();
-    let raw = child.as_raw_handle();
-    // SAFETY: `child` outlives this borrow.
-    let job = Job::assign(unsafe { BorrowedHandle::borrow_raw(raw) }).expect("assign to job");
+    let (child, sock, grand) = spawn_member(
+        Handler::Ignore,
+        Some(Handler::Ignore),
+        crate::ContainMode::Strongest,
+        |cmd| _ = cmd.no_window(),
+    );
+    assert_eq!(child.containment(), crate::Containment::JobObject);
+    let grand = grand.expect("a grandchild was asked for");
+    let root = child.id().expect("the root's identity").pid();
     let _failed = force_next_for_thread(Step::Identity, ERROR_ACCESS_DENIED.0, root);
 
-    let members = job.0.member_ids(root).expect("the job lists its members");
+    let members = child.tree.member_ids(root).expect("the job lists its members");
 
+    assert!(
+        members.named.contains(&grand.id),
+        "the root's child is not named: {members:?}"
+    );
     assert!(
         members.named.iter().all(|id| id.pid() != root),
         "the root is named: {members:?}"
@@ -287,6 +296,8 @@ fn a_jobs_member_ids_leave_out_the_root() {
             .all(|gap| !crate::error::said(gap).contains(&root_named)),
         "the root is a member that could not be named: {members:?}"
     );
+    drop(grand);
+    kill_release_reap(&child, sock, true);
 }
 
 /// A job whose members cannot be listed answers the listing's error: it names no member, and an empty list
