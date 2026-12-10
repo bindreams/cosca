@@ -143,7 +143,7 @@ pub(crate) mod drain_test_hooks {
 ///
 /// This process must hold no copy of the marker's write end, or the edge never fires: the spawn
 /// gives its only copy to the `std::process::Command` it drops right after spawning
-/// (`fdmarker::install`). Asserted in debug (`holds_write_end`).
+/// (`fdmarker::install`).
 pub(crate) fn arm(read_end: BorrowedFd<'_>) -> Result<Kqueue, Error> {
     debug_assert!(
         !holds_write_end(read_end),
@@ -346,8 +346,7 @@ use crate::containment::fdmarker::{fd_pipe_info, pipe_fds_of, FdPipeInfoQuery, P
 /// not describe our descriptors, or `read_end` is not a pipe: the scan found no copy.
 ///
 /// Exact rather than heuristic: the read end's `pipe_peerhandle` IS the write end's
-/// `pipe_handle`, so the comparison names one kernel object. Costs one `PROC_PIDLISTFDS` plus
-/// one `proc_pidfdinfo` per pipe descriptor of this process.
+/// `pipe_handle`, so the comparison names one kernel object.
 ///
 /// It catches a supervisor bug (its OWN retained copy) at the instant of the scan. A foreign
 /// process holding a copy is invisible to a self-scan, and a copy created in this process after

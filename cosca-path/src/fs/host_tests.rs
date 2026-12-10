@@ -655,6 +655,34 @@ fn host_filesystem_same_file_without_a_file_id_is_unsupported() {
     }
 }
 
+/// The Win32 codes of a `FileIdInfo` query that mean "no 128-bit id" become an `Unsupported` error
+/// naming the path, the code inside; any other code passes through unchanged.
+///
+/// Mutants: `ERROR_NOT_SUPPORTED` (50, a WSL share) left out of the codes; the match widened to
+/// another code, or to every code.
+#[cfg(windows)]
+#[skuld::test]
+fn file_id_error_maps_only_the_no_id_codes_to_unsupported() {
+    use std::error::Error as _;
+
+    use super::identity::file_id_error;
+
+    let path = std::path::Path::new(r"\\wsl.localhost\Ubuntu\proc");
+    for code in [1, 50, 87] {
+        let err = file_id_error(io::Error::from_raw_os_error(code), path);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "code {code}: {err}");
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "code {code}: the error names the path: {err}"
+        );
+        let os = err.source().and_then(|e| e.downcast_ref::<io::Error>());
+        assert_eq!(os.and_then(io::Error::raw_os_error), Some(code), "code {code}: {err:?}");
+    }
+    // ERROR_ACCESS_DENIED.
+    let err = file_id_error(io::Error::from_raw_os_error(5), path);
+    assert_eq!(err.raw_os_error(), Some(5), "{err:?}");
+}
+
 /// `canonical` and `same_file` say absence as `NotFound`, as the `Filesystem` trait documents,
 /// for every spelling of "nothing there": a missing leaf, a missing directory, a non-directory in
 /// the path, and (Windows) a name no filesystem takes.

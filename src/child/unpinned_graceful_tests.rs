@@ -1,7 +1,7 @@
 //! macOS: the sync `Child`'s graceful shutdowns while the root's state is `Unpinned` (launchd holds
-//! its zombie) or `Unknown`. The refusal is the one report: the waits on the way stay quiet and
-//! never reap a zombie launchd holds. Each refusal is followed by a call on the same child once its
-//! state reads true, which must send, so a refusal that never lets go fails too.
+//! its zombie) or `Unknown`. The error is the one report: the waits stay quiet and never reap a
+//! zombie launchd holds. Each tree refusal that sends nothing is followed by a call once the state
+//! reads true, which must send.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
