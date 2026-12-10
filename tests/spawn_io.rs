@@ -1831,7 +1831,7 @@ const DENY_PIDFD_ENV: &str = "COSCA_TESTCFG_DENY_PIDFD";
 /// forks, as a seccomp-filtered container does.
 #[cfg(target_os = "linux")]
 fn deny_pidfd_clones_on_this_thread() {
-    common::seccomp::deny_pidfd_clones_on_this_thread(libc::ENOSYS, Some(libc::EPERM));
+    common::seccomp::deny_pidfd_clones_on_this_thread(libc::EPERM);
 }
 
 #[cfg(target_os = "linux")]
