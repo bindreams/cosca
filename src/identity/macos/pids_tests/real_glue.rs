@@ -18,18 +18,18 @@ fn allocate_pids_surfaces_the_size_check_as_its_own_error() {
 /// the invariant `collect_pids`'s saturation check relies on for the production path.
 #[skuld::test]
 fn allocate_pids_returns_a_buffer_of_exactly_the_requested_length() {
-    let pids = allocate_pids(7).expect("a small allocation succeeds");
-    assert_eq!(pids.len(), 7, "allocate_pids must resize to exactly cap");
+    let buf = allocate_pids(7).expect("a small allocation succeeds");
+    assert_eq!(buf.pids.len(), 7, "allocate_pids must resize to exactly cap");
 }
 
 /// `fill_from_kernel` itself, not `collect_pids`'s loop logic standing in for it: a real,
 /// deliberately undersized 2-pid buffer against the live kernel. Any real host has far more
 /// than 2 processes, so this must report `written == 2` (the buffer saturating) - the real
-/// glue (`size_argument_for(pids.len())`, the syscall, `interpret_written`) wired correctly,
+/// glue (`allocate_pids`' size argument, the syscall, `interpret_written`) wired correctly,
 /// independent of the loose live completeness pins elsewhere in this module.
 #[skuld::test]
 fn fill_from_kernel_reports_written_equal_to_the_buffers_own_length() {
-    let mut buf = [0i32; 2];
+    let mut buf = allocate_pids(2).expect("a small allocation succeeds");
     let written = fill_from_kernel(&mut buf).expect("a live host always has more than 2 processes");
     assert_eq!(
         written, 2,

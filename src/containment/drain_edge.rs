@@ -76,17 +76,7 @@ impl DrainEdge<'_> {
             #[cfg(windows)]
             DrainEdge::Job(job) => job_wait_tree_drained(job, deadline, settled).await,
             #[cfg(target_os = "macos")]
-            DrainEdge::Marker(m) => {
-                // Same reissued-fd check as `Marker::wait_drained`: a reissued read-end fd would
-                // deliver a false `EV_EOF`.
-                m.check_read_end_still_valid()?;
-                debug_assert_ne!(
-                    crate::containment::marker_eof::write_end_check(m.read_end()),
-                    crate::containment::marker_eof::WriteEndCheck::HeldByUs,
-                    "the supervisor still holds a copy of the marker write end - the tree-drain edge can never fire"
-                );
-                wait_tree_deadline(m.read_end(), deadline).await
-            }
+            DrainEdge::Marker(m) => wait_tree_deadline(m.read_end(), deadline).await,
         }
     }
 }
@@ -113,7 +103,7 @@ pub(crate) async fn wait_tree_drained(read_end: std::os::fd::BorrowedFd<'_>) -> 
 /// arm of `tokio::Child::wait_tree`/`wait_tree_timeout`. `Duration::ZERO` delegates to the sync
 /// backend's one-shot, non-blocking probe (safe to call directly from async code).
 ///
-/// The bounded arm arms with `unbounded_wait: false`, as the sync `block_until_drained` does for a
+/// The bounded arm passes `unbounded_wait: false`, as the sync `block_until_drained` does for a
 /// real deadline; `wait_tree_drained` is always unbounded.
 #[cfg(all(feature = "tokio", target_os = "macos"))]
 pub(crate) async fn wait_tree_deadline(
@@ -219,7 +209,7 @@ async fn wait_tree_drained_watched(
 
 /// `unbounded_wait` must be the SAME expression the sync backend's `block_until_drained` uses
 /// (`crate::wait::remaining(deadline).is_none()`) for whichever deadline the caller is honoring,
-/// threaded through to both `arm` and `drain_kqueue`.
+/// threaded through to `drain_kqueue`.
 ///
 /// `armed`, if given, receives the raw fd of the kqueue this call just armed (test-only; see
 /// [`wait_tree_drained_for_test`]). That fd is valid only while this future is alive.
@@ -236,7 +226,7 @@ async fn wait_tree_drained_inner(
     use crate::tokio::wait::watch_readable;
     use ::tokio::io::unix::AsyncFd;
     use ::tokio::io::Interest;
-    let kq = crate::containment::marker_eof::arm(read_end, unbounded_wait)?;
+    let kq = crate::containment::marker_eof::arm(read_end)?;
     if let Some(tx) = armed {
         let sent = tx.send(kq.as_raw_fd());
         debug_assert!(

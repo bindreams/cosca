@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Read;
 #[cfg(not(target_os = "linux"))]
 use std::io::{BufRead, BufReader};
@@ -7,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 
 use super::InChild;
-use crate::child::spawn::fd_map::{self, FdMapping};
+use crate::child::spawn::fd_map;
 
 /// One line from `pipe`, without its newline. A pipe whose every write end is closed gives `""`.
 #[cfg(not(target_os = "linux"))]
@@ -45,12 +46,8 @@ fn every_in_child_step_takes_effect() {
         let highest = highest.max(marker_fd);
         highest + 8
     };
-    let mapping = FdMapping {
-        parent_fd: OwnedFd::from(mapped_write),
-        child_fd: mapped_fd,
-    };
-
-    fd_map::install(&mut steps, vec![mapping]).expect("install the mapping");
+    fd_map::install(&mut steps, BTreeMap::from([(mapped_fd, OwnedFd::from(mapped_write))]))
+        .expect("install the mapping");
     #[cfg(target_os = "macos")]
     steps.preserve(OwnedFd::from(marker_write));
     steps.session();
@@ -129,18 +126,9 @@ fn every_in_child_step_takes_effect() {
     // The map targets the descriptor the placement step writes to.
     let mapped_fd = procs_write.as_raw_fd();
 
-    steps.map_stdio(fd_map::Plan::stdio(vec![FdMapping {
-        parent_fd: OwnedFd::from(stdout_write),
-        child_fd: 1,
-    }]));
-    fd_map::install(
-        &mut steps,
-        vec![FdMapping {
-            parent_fd: OwnedFd::from(mapped_write),
-            child_fd: mapped_fd,
-        }],
-    )
-    .expect("install the mapping");
+    steps.map_stdio(fd_map::Plan::stdio(BTreeMap::from([(1, OwnedFd::from(stdout_write))])));
+    fd_map::install(&mut steps, BTreeMap::from([(mapped_fd, OwnedFd::from(mapped_write))]))
+        .expect("install the mapping");
     // SAFETY: `procs_write` stays open until the spawn has returned.
     unsafe { steps.place(procs_write.as_raw_fd(), false) };
     steps.session();
@@ -242,10 +230,6 @@ fn is_empty_counts_every_step() {
 
     let (_read, write) = std::io::pipe().expect("pipe");
     let mut steps = InChild::default();
-    let mapping = FdMapping {
-        parent_fd: OwnedFd::from(write),
-        child_fd: 9,
-    };
-    fd_map::install(&mut steps, vec![mapping]).expect("install the mapping");
+    fd_map::install(&mut steps, BTreeMap::from([(9, OwnedFd::from(write))])).expect("install the mapping");
     assert!(!steps.is_empty(), "is_empty ignores the fd map step");
 }

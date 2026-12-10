@@ -1610,14 +1610,8 @@ pub(crate) fn resolve_stdio(
 
 /// The fd map's mappings of the child ends above stdio: each `dup2`ed onto its number in the child.
 #[cfg(unix)]
-fn fd_mappings(child_ends: BTreeMap<Fd, ChildEnd>) -> Vec<fd_map::FdMapping> {
-    child_ends
-        .into_iter()
-        .map(|(fd, owned)| fd_map::FdMapping {
-            parent_fd: owned,
-            child_fd: fd.raw(),
-        })
-        .collect()
+fn fd_mappings(child_ends: BTreeMap<Fd, ChildEnd>) -> BTreeMap<std::os::fd::RawFd, ChildEnd> {
+    child_ends.into_iter().map(|(fd, end)| (fd.raw(), end)).collect()
 }
 
 /// [`resolve_stdio`] for the Linux spawn ([`fork_spawn`]): the child's own steps `dup2` each end onto its
@@ -1631,11 +1625,11 @@ fn resolve_into_fork(
     let (mut child_ends, parent_ends) = resolve_stdio(fds, ParentStd::read())?;
     let stdio = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
         .into_iter()
-        .map(|slot| fd_map::FdMapping {
-            parent_fd: child_ends
+        .map(|slot| {
+            let end = child_ends
                 .remove(&slot)
-                .unwrap_or_else(|| unreachable!("resolve_stdio resolves 0/1/2 always")),
-            child_fd: slot.raw(),
+                .unwrap_or_else(|| unreachable!("resolve_stdio resolves 0/1/2 always"));
+            (slot.raw(), end)
         })
         .collect();
     steps.map_stdio(fd_map::Plan::stdio(stdio));

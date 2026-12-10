@@ -59,32 +59,22 @@
 //! mapped fd instead of reaching the parent, and `spawn()` wrongly returns `Ok`. Not fixed there: a
 //! cosca-owned fork and error channel would fix it.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use super::in_child::InChild;
 
-/// A parent-fd -> child-fd mapping for the fd map's dup2 plan.
-/// Owns `parent_fd` so it stays open (and valid to dup2 from) until the spawn completes.
-#[derive(Debug)]
-pub(crate) struct FdMapping {
-    pub(crate) parent_fd: OwnedFd,
-    pub(crate) child_fd: RawFd,
-}
-
-/// Add `mappings` to `steps`, whose hook runs them last, after every step that may still need a
-/// descriptor they could replace (see [`InChild`]).
+/// Add `mappings` (child fd -> the parent fd `dup2`ed onto it) to `steps`, whose hook runs them
+/// last, after every step that may still need a descriptor they could replace (see [`InChild`]).
+/// The plan owns each parent fd, so it stays open until the spawn completes.
 ///
 /// A no-op (adds no step) for an empty `mappings`.
 ///
-/// Every `child_fd` must already be non-negative — enforced once, upstream, at
-/// [`Command::fd`](crate::Command::fd); only asserted here, not re-checked (it is a contract,
-/// not user input at this point). A duplicate `child_fd` IS re-checked here, in every build
-/// profile, and rejected with an ordinary `Err`: both production callers build `mappings` from a
-/// `BTreeMap<Fd, _>`, whose keys are already unique, but nothing about this function's own
-/// `Vec<FdMapping>` signature enforces that for every caller. An out-of-range `child_fd` is NOT
-/// rejected here — see the module docs for why that is a normal (child-side, `EBADF`) spawn
-/// failure rather than a parent-side refusal.
+/// Every child fd must already be non-negative — enforced once, upstream, at
+/// [`Command::fd`](crate::Command::fd) — a contract, asserted in debug. An out-of-range
+/// child fd is NOT rejected here — see the module docs for why that is a normal (child-side,
+/// `EBADF`) spawn failure rather than a parent-side refusal.
 ///
 /// Before building the plan, relocates (in the parent, before any fork) any mapping whose
 /// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by platform: on
@@ -103,46 +93,28 @@ pub(crate) struct FdMapping {
 /// ever got a chance to run, and a post-fork failure would then have nowhere left to report to.
 /// On Linux the spawn core's channel and the clone's pidfd are moved above stdio, so the
 /// retention is not needed for them; it is the same on both platforms.
-pub(crate) fn install(steps: &mut InChild, mut mappings: Vec<FdMapping>) -> io::Result<()> {
+pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd>) -> io::Result<()> {
     if mappings.is_empty() {
         return Ok(());
     }
-    for m in &mappings {
+    for &child_fd in mappings.keys() {
         debug_assert!(
-            m.child_fd >= 0,
-            "Command::fd must reject a negative fd before it reaches fd_map::install, got {}",
-            m.child_fd
+            child_fd >= 0,
+            "Command::fd must reject a negative fd before it reaches fd_map::install, got {child_fd}"
         );
-    }
-    // Both production callers build `mappings` from a `BTreeMap<Fd, _>`, whose keys are already
-    // unique, so this is unreachable from them today — but `install` itself takes a plain
-    // `Vec<FdMapping>`, and nothing about that signature stops some OTHER caller from handing it
-    // a duplicate. Checked in every build profile, not just debug: a release build that hit this
-    // would otherwise have `Plan::apply`'s pass 2 dup2 both mappings onto the same child fd in
-    // order, silently letting the second mapping's source win and misrouting the first — no
-    // error, no crash.
-    {
-        let mut child_fds: Vec<RawFd> = mappings.iter().map(|m| m.child_fd).collect();
-        child_fds.sort_unstable();
-        if let Some(dup) = child_fds.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("duplicate child fd {dup} in a mapping set: child fd numbers must be unique"),
-            ));
-        }
     }
 
     // Relocate any source at fd 0/1/2 before the fork — see the doc comment above for why the
     // original stays open in `retired`.
     let mut retired: Vec<OwnedFd> = Vec::new();
-    for m in mappings.iter_mut() {
-        let parent_raw = m.parent_fd.as_raw_fd();
+    for parent_fd in mappings.values_mut() {
+        let parent_raw = parent_fd.as_raw_fd();
         if parent_raw < 3 {
             let tmp = dup_fd_cloexec_at_or_above(parent_raw, 3)?;
             // SAFETY: `tmp` was just returned by a successful F_DUPFD_CLOEXEC — a fresh,
             // uniquely-owned descriptor nothing else references yet.
             let relocated = unsafe { OwnedFd::from_raw_fd(tmp) };
-            retired.push(std::mem::replace(&mut m.parent_fd, relocated));
+            retired.push(std::mem::replace(parent_fd, relocated));
         }
     }
 
@@ -152,8 +124,9 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: Vec<FdMapping>) -> io::
 
 /// The dup2 plan, precomputed in the parent so the `pre_exec` closure does no allocation.
 pub(super) struct Plan {
-    mappings: Vec<FdMapping>,
-    /// Every child fd number in `mappings`, sorted+deduped — used post-fork both to detect a
+    /// Child fd -> the parent fd `dup2`ed onto it.
+    mappings: BTreeMap<RawFd, OwnedFd>,
+    /// Every child fd number in `mappings`, sorted — used post-fork both to detect a
     /// parent fd that collides with ANOTHER mapping's child fd (needs a temporary first) and,
     /// via [`dup_avoiding`], to pick a temporary that avoids every one of them.
     child_fds: Vec<RawFd>,
@@ -169,15 +142,12 @@ impl Plan {
     /// The plan of the child's stdio: `mappings` put onto 0 to 2. Its sources may sit on any number,
     /// 0 to 2 included: pass 1 moves a source that sits on another mapping's number out of the way.
     #[cfg(target_os = "linux")]
-    pub(super) fn stdio(mappings: Vec<FdMapping>) -> Plan {
+    pub(super) fn stdio(mappings: BTreeMap<RawFd, OwnedFd>) -> Plan {
         Plan::build(mappings, Vec::new())
     }
 
-    fn build(mappings: Vec<FdMapping>, retired: Vec<OwnedFd>) -> Plan {
-        let mut child_fds: Vec<RawFd> = mappings.iter().map(|m| m.child_fd).collect();
-        child_fds.sort_unstable();
-        child_fds.dedup();
-
+    fn build(mappings: BTreeMap<RawFd, OwnedFd>, retired: Vec<OwnedFd>) -> Plan {
+        let child_fds = mappings.keys().copied().collect();
         Plan {
             mappings,
             child_fds,
@@ -205,23 +175,23 @@ impl Plan {
         // number cannot close a not-yet-processed parent fd out from under it. Mappings whose
         // parent fd already sits on its OWN child fd number are exempt (pass 2 handles that
         // case by clearing CLOEXEC in place, without a dup2).
-        for m in self.mappings.iter_mut() {
-            let parent_raw = m.parent_fd.as_raw_fd();
-            if parent_raw != m.child_fd && self.child_fds.binary_search(&parent_raw).is_ok() {
+        for (&child_fd, parent_fd) in self.mappings.iter_mut() {
+            let parent_raw = parent_fd.as_raw_fd();
+            if parent_raw != child_fd && self.child_fds.binary_search(&parent_raw).is_ok() {
                 let tmp = dup_avoiding(parent_raw, &self.child_fds)?;
                 // SAFETY: `tmp` was just returned by a successful F_DUPFD_CLOEXEC — a fresh,
                 // uniquely-owned descriptor nothing else references yet.
-                m.parent_fd = unsafe { OwnedFd::from_raw_fd(tmp) };
+                *parent_fd = unsafe { OwnedFd::from_raw_fd(tmp) };
             }
         }
 
         // Pass 2: land each parent fd on its requested child fd number.
-        for m in &self.mappings {
-            let parent_raw = m.parent_fd.as_raw_fd();
-            if parent_raw == m.child_fd {
+        for (&child_fd, parent_fd) in &self.mappings {
+            let parent_raw = parent_fd.as_raw_fd();
+            if parent_raw == child_fd {
                 clear_cloexec(parent_raw)?;
             } else {
-                dup2_onto(parent_raw, m.child_fd)?;
+                dup2_onto(parent_raw, child_fd)?;
             }
         }
 
