@@ -7,18 +7,33 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::platform::{await_frozen, spawn_suspended_with_kernel, CONTINUED, PROC_FLAG_EXEC};
+use super::platform::{await_frozen, spawn_suspended_with_kernel, CONTINUED, ENDED, PROC_FLAG_EXEC};
+use crate::child::owned::OwnedChild;
 use crate::child::spawn::fault::{self, SpawnPoint};
-use crate::child::spawn::identity_macos_tests::is_reaped;
+use crate::child::spawn::identity_macos_tests::{is_reaped, other_unique_id};
+use crate::elevation::front::TrackedKind;
 use crate::error::{ChildFate, Error};
-use crate::identity::{short_info, FakeKernel, HostKernel, ReadErr};
+use crate::identity::{short_info, spawn_kernel, FakeKernel, HostKernel, Kernel, ReadErr, UniqRead};
+use crate::os_process::child::PeekOutcome;
+use crate::os_process::fake::FakeProcess;
 use crate::test_child::Console;
 use crate::SuspendMode;
 
 /// The pid the pure tests' rows are about.
 const PID: u32 = 4242;
+
+/// The box of a child at [`PID`] whose reads ask `kernel`, and whose own identity check finds the
+/// pid still naming the child at every look.
+fn child_of(kernel: &Arc<FakeKernel<'static>>) -> OwnedChild {
+    let os = FakeProcess::new([])
+        .with_pid(PID)
+        .with_kernel(spawn_kernel(Arc::clone(kernel)))
+        .peeks_always(|| Ok(PeekOutcome::Running));
+    OwnedChild::new(Box::new(os), TrackedKind::Own)
+}
 
 /// The flags of a child that has not exec'd.
 const NOT_EXECED: u32 = 0;
@@ -41,12 +56,14 @@ fn command() -> crate::Command {
 /// row and panics).
 #[skuld::test]
 fn await_frozen_returns_only_after_a_stopped_read() {
-    let kernel = FakeKernel::new()
-        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
-        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
-        .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC));
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+            .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+            .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC)),
+    );
 
-    await_frozen(&kernel, PID).expect("the third read shows the stop");
+    await_frozen(&child_of(&kernel)).expect("the third read shows the stop");
 
     assert!(kernel.all_rows_taken(), "the wait read until it saw the stop");
 }
@@ -57,11 +74,13 @@ fn await_frozen_returns_only_after_a_stopped_read() {
 /// Mutant: the wait ends on `SSTOP` alone, at the first read, leaving the second row.
 #[skuld::test]
 fn await_frozen_waits_past_a_stop_before_the_exec() {
-    let kernel = FakeKernel::new()
-        .on_short_bsd(PID, read(libc::SSTOP, NOT_EXECED))
-        .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC));
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_short_bsd(PID, read(libc::SSTOP, NOT_EXECED))
+            .on_short_bsd(PID, read(libc::SSTOP, PROC_FLAG_EXEC)),
+    );
 
-    await_frozen(&kernel, PID).expect("the second read shows the exec's stop");
+    await_frozen(&child_of(&kernel)).expect("the second read shows the exec's stop");
 
     assert!(
         kernel.all_rows_taken(),
@@ -72,11 +91,13 @@ fn await_frozen_waits_past_a_stop_before_the_exec() {
 /// Mutant: a zombie is read as "not stopped yet", and the wait reads on (no row: a panic).
 #[skuld::test]
 fn await_frozen_of_a_zombie_is_an_error() {
-    let kernel = FakeKernel::new()
-        .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
-        .on_short_bsd(PID, read(libc::SZOMB, NOT_EXECED));
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_short_bsd(PID, read(libc::SRUN, NOT_EXECED))
+            .on_short_bsd(PID, read(libc::SZOMB, NOT_EXECED)),
+    );
 
-    await_frozen(&kernel, PID).expect_err("a child that exited never stops");
+    await_frozen(&child_of(&kernel)).expect_err("a child that exited never stops");
 
     assert!(kernel.all_rows_taken());
 }
@@ -84,9 +105,9 @@ fn await_frozen_of_a_zombie_is_an_error() {
 /// Mutant: a gone child is read as "not stopped yet", and the wait reads on (no row: a panic).
 #[skuld::test]
 fn await_frozen_of_a_gone_process_is_an_error() {
-    let kernel = FakeKernel::new().on_short_bsd(PID, Err(ReadErr::Gone));
+    let kernel = Arc::new(FakeKernel::new().on_short_bsd(PID, Err(ReadErr::Gone)));
 
-    await_frozen(&kernel, PID).expect_err("a child that is gone never stops");
+    await_frozen(&child_of(&kernel)).expect_err("a child that is gone never stops");
 
     assert!(kernel.all_rows_taken());
 }
@@ -174,4 +195,98 @@ fn spawn_of_a_child_continued_before_resume_fails_as_may_have_started() {
     assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
     let pid = pid.get().expect("the hook saw the child");
     assert!(is_reaped(pid), "the child {pid} was reaped");
+}
+
+/// What the spawn's child's reads saw, from its first state read on.
+#[derive(Default)]
+struct AfterTheStop {
+    /// The first state read was made: it showed the exec's stop.
+    seen: AtomicBool,
+    /// Unique-id reads of the child made after it.
+    id_reads: AtomicUsize,
+}
+
+/// States, from the spawn hook, that the child's first state read shows the exec's stop, and that
+/// the first unique-id read after it answers `id_after(pid)`. Every other read of the child is the
+/// host's, so the teardown reaches the real child.
+fn exec_stop_then(
+    kernel: &Arc<FakeKernel<'static>>,
+    id_after: fn(u32) -> UniqRead,
+) -> (Arc<AfterTheStop>, Rc<Cell<Option<u32>>>, crate::oneshot_hook::Armed) {
+    let after = Arc::new(AfterTheStop::default());
+    let pid = Rc::new(Cell::new(None));
+    let hook = fault::set_at(SpawnPoint::BeforeAttach, {
+        let (kernel, after, seen_pid) = (Arc::clone(kernel), Arc::clone(&after), Rc::clone(&pid));
+        move || {
+            let pid = fault::spawn_pid();
+            seen_pid.set(Some(pid));
+            let state = Arc::clone(&after);
+            kernel.state_every_short_bsd(pid, move || {
+                if state.seen.swap(true, Ordering::SeqCst) {
+                    HostKernel.short_bsd(pid)
+                } else {
+                    read(libc::SSTOP, PROC_FLAG_EXEC)
+                }
+            });
+            kernel.state_every_unique_info(pid, move || {
+                if after.seen.load(Ordering::SeqCst) && after.id_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    id_after(pid)
+                } else {
+                    HostKernel.unique_info(pid)
+                }
+            });
+        }
+    });
+    (after, pid, hook)
+}
+
+/// A state read that shows the exec's stop counts only once the pid is seen, after it, still to
+/// name the child: here another process has taken the pid by then (the child was killed and reaped
+/// by someone else, and the pid reused). The spawn fails as one whose child ended, and is torn
+/// down.
+///
+/// Mutants: the wait trusts the state read with no identity check, or checks the identity before
+/// the read instead of after (the check then sees the child, the read the stranger): either way the
+/// spawn returns `Ok`.
+#[skuld::test]
+fn spawn_whose_child_pid_names_another_process_after_the_stop_read_fails_as_ended() {
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (after, pid, _hook) = exec_stop_then(&kernel, other_unique_id);
+
+    let error = spawn_suspended_with_kernel(&mut command(), SuspendMode::StartSuspended, Arc::clone(&kernel))
+        .expect_err("a stop read of a pid that no longer names the child fails the spawn");
+
+    assert!(after.seen.load(Ordering::SeqCst), "the spawn read the child's state");
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    let Error::Io(cause) = cause else {
+        panic!("expected the wait's own error, got {cause:?}");
+    };
+    assert_eq!(
+        cause.to_string(),
+        ENDED,
+        "the error says the child ended before it was seen stopped"
+    );
+    assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
+    let pid = pid.get().expect("the hook saw the child");
+    assert!(is_reaped(pid), "the child {pid} was reaped");
+}
+
+/// A state read that shows the exec's stop, with the pid still naming the child when its identity
+/// is read after it, returns the child frozen.
+///
+/// Mutant: the stop read is trusted with no identity read after it (no unique-id read follows it).
+#[skuld::test]
+fn spawn_whose_child_is_still_its_pid_after_the_stop_read_returns_it_frozen() {
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (after, _pid, _hook) = exec_stop_then(&kernel, |pid| HostKernel.unique_info(pid));
+
+    let frozen = spawn_suspended_with_kernel(&mut command(), SuspendMode::StartSuspended, Arc::clone(&kernel))
+        .expect("a stop read confirmed by the child's identity returns the child");
+
+    assert!(after.seen.load(Ordering::SeqCst), "the spawn read the child's state");
+    assert!(
+        after.id_reads.load(Ordering::SeqCst) >= 1,
+        "the spawn read the child's identity after its state"
+    );
+    drop(frozen);
 }

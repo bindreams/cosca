@@ -6,12 +6,14 @@ use std::io;
 
 use super::{spawn_frozen, SuspendMode, Suspension};
 use crate::child::owned::teardown::Disposition;
+use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_the_spawn, spawn_uncommitted, SpawnFailure};
 use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
 use crate::error::Error;
 use crate::identity::{Kernel, RawPid, ReadErr};
+use crate::os_process::child::PeekOutcome;
 use crate::os_process::drive::{self, RunOutcome, Step, Waitable};
 use crate::signal::{Sent, Sig, Signal};
 
@@ -72,7 +74,7 @@ pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
     kernel: K,
 ) -> Result<Child, SpawnFailure> {
     let child = spawn_uncommitted(cmd, policy, kernel)?;
-    let Err(cause) = await_frozen(child.proc.kernel(), child.pid()) else {
+    let Err(cause) = await_frozen(&child.proc) else {
         return Ok(child);
     };
     let behind_front = child.proc.tracked_kind().front().is_some();
@@ -84,34 +86,41 @@ pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
 /// `<sys/proc_info.h>` `pbsi_flags` bit: the process has called exec. Not in `libc`.
 pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
 
-/// Wait until the child `pid` is stopped at the start of its program. std's spawn returns once the
-/// exec has closed the close-on-exec descriptors, which the kernel does before it stops the child,
-/// so a `SIGCONT` sent before this wait could arrive before the stop and be lost.
+/// Wait until `child` is stopped at the start of its program. std's spawn returns once the exec has
+/// closed the close-on-exec descriptors, which the kernel does before it stops the child, so a
+/// `SIGCONT` sent before this wait could arrive before the stop and be lost.
 ///
-/// Re-reads the child's state through `kernel` with [`drive`]'s backoff, with no cap. The stop is
-/// set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The wait is
-/// bounded by the child's own progress through its exec, and holds while another process keeps
-/// the child stopped before it. The first read that shows the exec done ends it.
+/// Re-reads the child's state by its pid, through its kernel, with [`drive`]'s backoff, with no cap.
+/// The stop is set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The
+/// wait is bounded by the child's own progress through its exec, and holds while another process
+/// keeps the child stopped before it. The first read that shows the exec done ends it.
+///
+/// A read by pid proves nothing alone: something else may have reaped the child and its pid named
+/// another process by then. So each read that the wait goes on from is followed by the box's own
+/// check of the child's unique id ([`OwnedChild::peek`]). The same id after the read proves the
+/// read was the child's, since a unique id is never reused.
 ///
 /// `Err` when that read finds the child not stopped (someone else's `SIGCONT` started the
 /// program, and the exec will not stop it again; one continued and stopped again between reads is
-/// taken as frozen), when a read finds the child a zombie or gone (something
-/// killed it before it stopped), or when a read fails.
-pub(crate) fn await_frozen(kernel: &dyn Kernel, pid: RawPid) -> Result<(), Error> {
-    match drive::run(&mut Frozen { kernel, pid }, None)? {
+/// taken as frozen), when a read finds the child a zombie or gone, or its pid naming another process
+/// (something killed it before it stopped), or when a read fails.
+pub(crate) fn await_frozen(child: &OwnedChild) -> Result<(), Error> {
+    let pid = child.pid().expect("a macOS child's box holds its pid");
+    match drive::run(&mut Frozen { child, pid }, None)? {
         RunOutcome::Done(()) => Ok(()),
         RunOutcome::DeadlinePassed => unreachable!("a wait with no deadline runs until it is done"),
     }
 }
 
-/// The child's stop at the start of its program, as a [`Waitable`]: each look is one state read.
+/// The child's stop at the start of its program, as a [`Waitable`]: each look is one state read,
+/// checked against the child's identity.
 struct Frozen<'a> {
-    kernel: &'a dyn Kernel,
+    child: &'a OwnedChild,
     pid: RawPid,
 }
 
 /// What [`await_frozen`] answers for a child that ended before it was seen stopped.
-const ENDED: &str = "the child ended before it was seen stopped at the start of its program";
+pub(crate) const ENDED: &str = "the child ended before it was seen stopped at the start of its program";
 
 /// What [`await_frozen`] answers for a child whose program someone else continued before `resume`.
 pub(crate) const CONTINUED: &str = "the child's program was continued before resume, by a SIGCONT cosca did not send";
@@ -120,37 +129,52 @@ impl Waitable for Frozen<'_> {
     type Output = ();
 
     fn look(&mut self) -> Result<Step<'_, ()>, Error> {
-        let errno = match self.kernel.short_bsd(self.pid) {
+        // A zombie or no process at the pid needs no identity check: the child has ended either way.
+        let info = match self.child.kernel().short_bsd(self.pid) {
             Ok(info) if info.pbsi_status == libc::SZOMB => return Err(Error::Io(io::Error::other(ENDED))),
-            // Once the flag shows, the exec's own stop has been set. XNU f6217f89: `forkproc` copies
-            // a mask of `p_flag` that leaves `P_EXEC` out (bsd/kern/kern_fork.c:1038-1040);
-            // `exec_mach_imgact` sets the start-suspended stop and then `P_EXEC`, in one call that has
-            // not returned to user space (bsd/kern/kern_exec.c:2223-2236); `proc_pidshortbsdinfo`
-            // reports `P_EXEC` as this flag (bsd/kern/proc_info.c:856-857). Without the flag, a stop
-            // is its sender's to continue; with it, a child not stopped was continued, and its exec
-            // will not stop it again.
-            Ok(info) if info.pbsi_flags & PROC_FLAG_EXEC != 0 => {
-                if info.pbsi_status == libc::SSTOP {
-                    return Ok(Step::Done(()));
-                }
-                return Err(Error::Io(io::Error::other(CONTINUED)));
-            }
-            Ok(_) => return Ok(Step::Recheck),
-            Err(ReadErr::Gone) => {
-                return Err(Error::Io(crate::error::io_context(
-                    ENDED,
-                    io::Error::from_raw_os_error(libc::ESRCH),
-                )))
-            }
-            Err(ReadErr::Refused(errno)) => errno,
+            Ok(info) => info,
+            Err(ReadErr::Gone) => return Err(gone()),
+            Err(ReadErr::Refused(errno)) => return Err(read_refused(errno)),
             // The host kernel has warned of it.
-            Err(ReadErr::Partial { .. }) => libc::EIO,
+            Err(ReadErr::Partial { .. }) => return Err(read_refused(libc::EIO)),
         };
-        Err(Error::Io(crate::error::io_context(
-            "reading whether the child has stopped at the start of its program",
-            io::Error::from_raw_os_error(errno),
-        )))
+        // Right after the read: `Running` is the child's unique id still at its pid.
+        match self.child.peek()? {
+            PeekOutcome::Running => {}
+            PeekOutcome::Exit(_) => return Err(Error::Io(io::Error::other(ENDED))),
+            PeekOutcome::Foreign(_) => return Err(gone()),
+        }
+        // Once the flag shows, the exec's own stop has been set. XNU f6217f89: `forkproc` copies a
+        // mask of `p_flag` that leaves `P_EXEC` out (bsd/kern/kern_fork.c:1038-1040);
+        // `exec_mach_imgact` sets the start-suspended stop and then `P_EXEC`, in one call that has
+        // not returned to user space (bsd/kern/kern_exec.c:2223-2236); `proc_pidshortbsdinfo`
+        // reports `P_EXEC` as this flag (bsd/kern/proc_info.c:856-857). Without the flag, a stop is
+        // its sender's to continue; with it, a child not stopped was continued, and its exec will not
+        // stop it again.
+        if info.pbsi_flags & PROC_FLAG_EXEC == 0 {
+            return Ok(Step::Recheck);
+        }
+        if info.pbsi_status == libc::SSTOP {
+            return Ok(Step::Done(()));
+        }
+        Err(Error::Io(io::Error::other(CONTINUED)))
     }
+}
+
+/// [`ENDED`] for a child that was reaped, by something else, before it was seen stopped.
+fn gone() -> Error {
+    Error::Io(crate::error::io_context(
+        ENDED,
+        io::Error::from_raw_os_error(libc::ESRCH),
+    ))
+}
+
+/// A state read of the child that failed with `errno`.
+fn read_refused(errno: i32) -> Error {
+    Error::Io(crate::error::io_context(
+        "reading whether the child has stopped at the start of its program",
+        io::Error::from_raw_os_error(errno),
+    ))
 }
 
 /// Continue the child with `SIGCONT`, through its box's exact send. A send that reached no process
