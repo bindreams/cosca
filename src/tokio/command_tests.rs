@@ -201,8 +201,8 @@ async fn a_failure_after_the_spawn_leaves_a_child_that_opted_out() {
 
 /// A child whose teardown after a failed run had its kills refused, handed back as the caller gets it,
 /// with the child's id, the [`ExitGuard`] that releases it and waits for its exit, and the log mark from
-/// before the teardown. The refusals are stated to the child's process (`FakeProcess`) over the real
-/// one: the teardown's kill, then the one a let-go drop makes.
+/// before the teardown. The teardown's kill is refused by a statement to the child's process
+/// (`FakeProcess`) over the real one.
 async fn handed_back_after_refused_kills() -> (crate::Unreaped, crate::identity::ProcessId, ExitGuard, usize) {
     crate::tokio::test_runtime::assert_current_thread();
     crate::log_capture::install();
@@ -210,7 +210,7 @@ async fn handed_back_after_refused_kills() -> (crate::Unreaped, crate::identity:
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let exit = ExitGuard::new(Some(writer), id);
     let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    child.inner.proc.script_over(|f| f.signals([refused(), refused()]));
+    child.inner.proc.script_over(|f| f.signals([refused()]));
     let mark = crate::log_capture::mark();
 
     let error = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), child).await;

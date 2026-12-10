@@ -10,7 +10,7 @@ use crate::log_capture::warns_since;
 use crate::os_process::fake::FakeProcess;
 #[cfg(target_os = "linux")]
 use crate::test_child::Console;
-use crate::test_child::{held_uncontained_blocker, held_uncontained_blocker_reporting, tear_down_holding, ExitGuard};
+use crate::test_child::{held_uncontained_blocker, tear_down_holding, ExitGuard};
 
 /// Make the next kill of `child` fail with `PermissionDenied`, as an elevated child's does.
 fn refuse_the_kill(child: &mut Child) -> FakeProcess {
@@ -50,53 +50,30 @@ fn a_refused_kill_hands_the_child_back_and_says_so() {
 }
 
 /// The `Unreaped` a child hands back does what its spawn's policy says when dropped: one built under
-/// an async spawn's policy lets the child go (one more kill, one look), and does not wait for it.
+/// an async spawn's policy looks once and reaps the exited child, and does not wait for it.
 ///
 /// Mutant: `into_unreaped` hands `Unreaped::new` the sync drop kind.
 #[skuld::test]
 fn the_unreaped_a_child_hands_back_does_what_its_spawns_policy_says_on_drop() {
     use crate::child::spawn::policy::SpawnPolicy;
-    use crate::signal::Sig;
 
+    crate::log_capture::install();
     let (mut child, stdin) = held_uncontained_blocker(true);
     let exit = ExitGuard::new(Some(stdin), child.id().expect(crate::test_child::IDENTITY_READ));
     child.policy = SpawnPolicy::LET_GO;
-    let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    let fake = child.proc.script_over(|f| f.signals([refused(), refused()]));
+    refuse_the_kill(&mut child);
     let (_, handed_back) = tear_down_holding(child, exit, Disposition::HandBack);
     handed_back.unreaped();
-    assert_eq!(fake.signal_calls(), [Sig::Kill], "the teardown's own kill");
+    let mark = crate::log_capture::mark();
 
+    // The guard drops first and waits for the released child to exit, so the drop's look reaps it.
     drop(handed_back);
 
-    assert_eq!(fake.signal_calls(), [Sig::Kill, Sig::Kill], "the drop's kill");
-}
-
-/// The `Unreaped` of a child reported as a launch that leaves no front is not a front's: its drop
-/// sends the one more kill.
-///
-/// Mutant: `Unreaped::let_go` decides its kill from `TrackedKind::runs_as_another_user` instead of
-/// `TrackedKind::front`.
-#[skuld::test]
-fn the_unreaped_a_child_without_a_front_hands_back_is_sent_the_drops_kill() {
-    use crate::child::spawn::policy::SpawnPolicy;
-    use crate::elevation::elevation_tests::{report, VIAS_WITHOUT_A_FRONT};
-    use crate::signal::Sig;
-
-    for via in VIAS_WITHOUT_A_FRONT {
-        let (mut child, stdin) = held_uncontained_blocker_reporting(true, Some(report(via.clone())));
-        let exit = ExitGuard::new(Some(stdin), child.id().expect(crate::test_child::IDENTITY_READ));
-        child.policy = SpawnPolicy::LET_GO;
-        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        let fake = child.proc.script_over(|f| f.signals([refused(), refused()]));
-        let (_, handed_back) = tear_down_holding(child, exit, Disposition::HandBack);
-        handed_back.unreaped();
-        assert_eq!(fake.signal_calls(), [Sig::Kill], "{via:?}: the teardown's own kill");
-
-        drop(handed_back);
-
-        assert_eq!(fake.signal_calls(), [Sig::Kill, Sig::Kill], "{via:?}: the drop's kill");
-    }
+    let warns = warns_since(mark, "");
+    assert!(
+        matches!(warns.as_slice(), [said] if said.contains("dropped without wait or leak: reaped it")),
+        "{warns:?}"
+    );
 }
 
 /// A caller that leaves a child whose kill is refused gets it left, warned, and no `Unreaped`.
