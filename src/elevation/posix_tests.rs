@@ -21,8 +21,7 @@ fn sudo_noninteractive_names_env_in_preserve_env_with_terminator() {
         OsStr::new("/usr/bin/systemctl"),
         &s(&["restart", "nginx"]),
         &env(&[("FOO", "bar")]),
-    )
-    .unwrap();
+    );
     assert_eq!(
         argv,
         s(&[
@@ -48,8 +47,7 @@ fn sudo_preserve_env_joins_multiple_names() {
         OsStr::new("id"),
         &[],
         &env(&[("A", "1"), ("B", "2")]),
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-n", "--preserve-env=A,B", "--", "id"]));
 }
 
@@ -62,8 +60,7 @@ fn sudo_interactive_no_env_has_no_flags() {
         OsStr::new("id"),
         &s(&["-u"]),
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "--", "id", "-u"]));
 }
 
@@ -76,8 +73,7 @@ fn sudo_stdin_uses_dash_s() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-S", "--", "id"]));
 }
 
@@ -90,27 +86,8 @@ fn sudo_askpass_uses_dash_a() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/sudo", "-A", "--", "id"]));
-}
-
-#[skuld::test]
-fn sudo_rejects_an_unforwardable_env_name() {
-    for bad in [("A,B", "1"), ("A=C", "1"), ("PÄTH", "1"), ("", "1"), ("1BAD", "1")] {
-        let r = build_argv(
-            Backend::Sudo,
-            OsStr::new("/usr/bin/sudo"),
-            &Auth::NonInteractive,
-            OsStr::new("id"),
-            &[],
-            &env(&[bad]),
-        );
-        assert!(
-            matches!(r, Err(crate::error::Error::Unsupported { .. })),
-            "expected reject for {bad:?}"
-        );
-    }
 }
 
 #[skuld::test]
@@ -122,8 +99,7 @@ fn doas_noninteractive_no_env_emits_dash_n() {
         OsStr::new("id"),
         &s(&["-u"]),
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(argv, s(&["/usr/bin/doas", "-n", "--", "id", "-u"]));
 }
 
@@ -138,8 +114,7 @@ fn pkexec_gui_disables_internal_agent_and_uses_no_terminator() {
         OsStr::new("id"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(
         argv,
         s(&["/usr/bin/pkexec", "--disable-internal-agent", "--keep-cwd", "id"])
@@ -161,8 +136,7 @@ fn pkexec_takes_a_program_with_equals_as_written() {
         OsStr::new("/opt/we=ird"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(
         ok,
         s(&[
@@ -183,8 +157,7 @@ fn terminator_protects_a_program_with_equals_or_leading_dash() {
         OsStr::new("/opt/we=ird"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(eq, s(&["/usr/bin/sudo", "-n", "--", "/opt/we=ird"]));
     let dash = build_argv(
         Backend::Doas,
@@ -193,8 +166,7 @@ fn terminator_protects_a_program_with_equals_or_leading_dash() {
         OsStr::new("-prog"),
         &[],
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(dash, s(&["/usr/bin/doas", "--", "-prog"]));
 }
 
@@ -207,8 +179,8 @@ mod shim_argv;
 
 #[cfg(unix)]
 mod rewrite_tests {
-    use super::super::{password_line, rewrite_with_host, PendingPassword, PosixRewrite};
-    use crate::command::{CommandInput, EnvOp};
+    use super::super::{password_line, rewrite_with_host, sanitized_env, PendingPassword, PosixRewrite};
+    use crate::command::{Command, CommandInput, EnvOp};
     use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
     use crate::elevation::{Auth, Backend, ElevatedStdio, ElevatedVia};
     use crate::error::Error;
@@ -234,6 +206,12 @@ mod rewrite_tests {
         }
     }
 
+    /// [`rewrite_with_host`] given `c`'s own [`sanitized_env`], as `rewrite` gives it.
+    pub(super) fn rewrite_on(c: &mut Command, host: &Host) -> Result<PosixRewrite, Error> {
+        let env = sanitized_env(c)?;
+        rewrite_with_host(c, host, env)
+    }
+
     pub(super) fn derived_argv(rw: &PosixRewrite) -> Vec<OsString> {
         match rw.derived.input() {
             CommandInput::Argv(v) => v.clone(),
@@ -249,7 +227,7 @@ mod rewrite_tests {
             .env("FOO", "bar")
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
-        let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
         let report = rw.derived.elevation_report().expect("report");
         assert_eq!(report.via, ElevatedVia::Wrapped(Backend::Sudo));
         assert_eq!(report.stripped_env, vec![OsString::from("LD_PRELOAD")]);
@@ -280,8 +258,8 @@ mod rewrite_tests {
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
-        let a1 = derived_argv(&rewrite_with_host(&mut c, &sudo_host()).unwrap());
-        let a2 = derived_argv(&rewrite_with_host(&mut c, &sudo_host()).unwrap());
+        let a1 = derived_argv(&rewrite_on(&mut c, &sudo_host()).unwrap());
+        let a2 = derived_argv(&rewrite_on(&mut c, &sudo_host()).unwrap());
         assert_eq!(a1, a2, "reusing an elevated Command must not double-wrap");
     }
 
@@ -294,7 +272,7 @@ mod rewrite_tests {
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
         assert!(matches!(
-            rewrite_with_host(&mut c, &sudo_host()),
+            rewrite_on(&mut c, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
         let mut c2 = crate::test_child::command(Console::Hidden);
@@ -304,7 +282,7 @@ mod rewrite_tests {
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
         assert!(matches!(
-            rewrite_with_host(&mut c2, &sudo_host()),
+            rewrite_on(&mut c2, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -325,10 +303,7 @@ mod rewrite_tests {
             .env("A", "1")
             .elevation_backend(Backend::Doas)
             .elevation_auth(Auth::NonInteractive);
-        assert!(matches!(
-            rewrite_with_host(&mut c, &doas_host),
-            Err(Error::Unsupported { .. })
-        ));
+        assert!(matches!(rewrite_on(&mut c, &doas_host), Err(Error::Unsupported { .. })));
 
         let pk_host = Host {
             available: BackendSet {
@@ -344,10 +319,7 @@ mod rewrite_tests {
             .env("A", "1")
             .elevation_backend(Backend::Pkexec)
             .elevation_auth(Auth::Gui);
-        assert!(matches!(
-            rewrite_with_host(&mut c2, &pk_host),
-            Err(Error::Unsupported { .. })
-        ));
+        assert!(matches!(rewrite_on(&mut c2, &pk_host), Err(Error::Unsupported { .. })));
     }
 
     #[skuld::test]
@@ -356,7 +328,7 @@ mod rewrite_tests {
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::Askpass(PathBuf::from("/usr/bin/ssh-askpass")));
-        let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
         assert!(rw
             .derived
             .env_ops()
@@ -370,7 +342,7 @@ mod rewrite_tests {
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
-        let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
         // Stdio::from_file(reader) resolves to ResolvedStdio::File(_).
         assert!(matches!(rw.derived.fds().get(&Fd::STDIN), Some(ResolvedStdio::File(_))));
         assert!(
@@ -392,7 +364,7 @@ mod rewrite_tests {
             .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
         c.stdin(Stdio::pipe()).unwrap();
         assert!(matches!(
-            rewrite_with_host(&mut c, &sudo_host()),
+            rewrite_on(&mut c, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -405,7 +377,7 @@ mod rewrite_tests {
             .elevation_auth(Auth::NonInteractive);
         c.fd(3, Stdio::pipe_out()).unwrap();
         assert!(matches!(
-            rewrite_with_host(&mut c, &sudo_host()),
+            rewrite_on(&mut c, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -417,7 +389,7 @@ mod rewrite_tests {
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
         assert!(matches!(
-            rewrite_with_host(&mut c, &sudo_host()),
+            rewrite_on(&mut c, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -439,7 +411,7 @@ mod rewrite_tests {
             .env("LD_PRELOAD", "/evil.so")
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
-        let rw = rewrite_with_host(&mut c, &elevated_sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &elevated_sudo_host()).expect("rewrite");
         // No backend wrapper: the derived command is the sanitized original.
         let derived = rw.derived;
         assert!(rw.backend_path.is_none());
@@ -469,7 +441,7 @@ mod rewrite_tests {
                 .elevation_auth(Auth::NonInteractive);
             a.fd(3, Stdio::pipe_out()).unwrap();
             assert!(
-                matches!(rewrite_with_host(&mut a, &host), Err(Error::Unsupported { .. })),
+                matches!(rewrite_on(&mut a, &host), Err(Error::Unsupported { .. })),
                 "fd>=3 must reject with elevated={}",
                 host.elevated
             );
@@ -489,7 +461,7 @@ mod rewrite_tests {
                 ..host.clone()
             };
             assert!(
-                matches!(rewrite_with_host(&mut b, &doas_host), Err(Error::Unsupported { .. })),
+                matches!(rewrite_on(&mut b, &doas_host), Err(Error::Unsupported { .. })),
                 ".env()+doas must reject with elevated={}",
                 host.elevated
             );
@@ -499,10 +471,101 @@ mod rewrite_tests {
                 .elevation_backend(Backend::Sudo)
                 .elevation_auth(Auth::NonInteractive);
             assert!(
-                matches!(rewrite_with_host(&mut d, &host), Err(Error::Unsupported { .. })),
+                matches!(rewrite_on(&mut d, &host), Err(Error::Unsupported { .. })),
                 "commandline() must reject with elevated={}",
                 host.elevated
             );
+        }
+    }
+
+    /// A kept variable needs `sudo` for every caller: `Auto` naming `doas` refuses it as a named `Doas`
+    /// or `Pkexec` does. A variable the sanitizer strips crosses nothing, so all three run and report it
+    /// stripped.
+    ///
+    /// Mutants: `Auto`'s table leaves out a forwarded variable (a root caller runs it); the refusal reads
+    /// the `.env()` as given, not as sanitized (the stripped-only request is refused).
+    #[skuld::test]
+    fn a_kept_variable_needs_sudo_and_a_stripped_one_does_not_for_every_caller() {
+        for elevated in [false, true] {
+            // Linux, for pkexec: found, pinned on `/dev/null` and probed, as detection leaves it.
+            let host = Host {
+                elevated,
+                available: BackendSet {
+                    sudo: FrontState::Absent,
+                    pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
+                    ..sudo_host().available
+                },
+                os: Os::Linux,
+                pkexec_version: crate::elevation::pkexec::PkexecVersion::Parsed {
+                    version: "121".into(),
+                    release: Some(121),
+                },
+                pkexec_pin: Some(std::sync::Arc::new(
+                    std::fs::File::open("/dev/null").expect("open /dev/null"),
+                )),
+                ..sudo_host()
+            };
+            for (backend, auth) in [
+                (Backend::Auto, Auth::NonInteractive),
+                (Backend::Doas, Auth::NonInteractive),
+                (Backend::Pkexec, Auth::Gui),
+            ] {
+                let case = format!("{backend:?}, elevated {elevated}");
+                let mut kept = crate::test_child::command(Console::Hidden);
+                kept.args(["id"])
+                    .env("FOO", "bar")
+                    .elevation_backend(backend)
+                    .elevation_auth(auth.clone());
+                match rewrite_on(&mut kept, &host) {
+                    Err(Error::Unsupported { op, detail, .. }) => {
+                        assert!(op.contains(".env()"), "{case}: {op}");
+                        assert!(detail.contains("only through sudo"), "{case}: {detail}");
+                    }
+                    Err(other) => panic!("{case}: expected Unsupported, got {other:?}"),
+                    Ok(_) => panic!("{case}: expected Unsupported, got a rewrite"),
+                }
+
+                let mut stripped = crate::test_child::command(Console::Hidden);
+                stripped
+                    .args(["id"])
+                    .env("LD_PRELOAD", "/evil.so")
+                    .elevation_backend(backend)
+                    .elevation_auth(auth);
+                let rw = rewrite_on(&mut stripped, &host).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let report = rw.derived.elevation_report().expect("report");
+                let via = match (elevated, backend) {
+                    (true, _) => ElevatedVia::AlreadyElevated,
+                    (false, Backend::Pkexec) => ElevatedVia::Wrapped(Backend::Pkexec),
+                    (false, _) => ElevatedVia::Wrapped(Backend::Doas),
+                };
+                assert_eq!(report.via, via, "{case}");
+                assert_eq!(report.stripped_env, vec![OsString::from("LD_PRELOAD")], "{case}");
+                assert!(rw.derived.env_ops().is_empty(), "{case}: {:?}", rw.derived.env_ops());
+            }
+        }
+    }
+
+    /// A kept name outside `[A-Za-z_][A-Za-z0-9_]*` is `Unsupported` for every caller, naming it.
+    ///
+    /// Mutant: only the sudo argv checks the name, so a root caller runs it.
+    #[skuld::test]
+    fn a_kept_name_that_cannot_be_forwarded_is_refused_for_every_caller() {
+        for host in [sudo_host(), elevated_sudo_host()] {
+            for bad in ["my.key", "A,B", "A=C", "PÄTH", "", "1BAD"] {
+                let case = format!("{bad:?}, elevated {}", host.elevated);
+                let mut c = crate::test_child::command(Console::Hidden);
+                c.args(["id"])
+                    .env(bad, "1")
+                    .elevation_backend(Backend::Sudo)
+                    .elevation_auth(Auth::NonInteractive);
+                match rewrite_on(&mut c, &host) {
+                    Err(Error::Unsupported { detail, .. }) => {
+                        assert!(detail.contains(&format!("{bad:?}")), "{case}: {detail}")
+                    }
+                    Err(other) => panic!("{case}: expected Unsupported, got {other:?}"),
+                    Ok(_) => panic!("{case}: expected Unsupported, got a rewrite"),
+                }
+            }
         }
     }
 
@@ -629,7 +692,7 @@ mod rewrite_tests {
     fn macos_gui_rewrites_to_osascript() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["/usr/bin/id", "-u"]).elevation_auth(Auth::Gui);
-        let rw = rewrite_with_host(&mut c, &macos_gui_host(false)).expect("macos gui rewrite");
+        let rw = rewrite_on(&mut c, &macos_gui_host(false)).expect("macos gui rewrite");
         let derived = rw.derived;
         let CommandInput::Argv(argv) = derived.input() else {
             panic!("argv expected")
@@ -652,7 +715,7 @@ mod rewrite_tests {
         c.args(["/usr/bin/id"]).contain().elevation_auth(Auth::Gui);
         // `PosixRewrite` has no `Debug`, so the error is named rather than the whole
         // Result — the same reason the sibling arms below spell `Ok(_)` out.
-        match rewrite_with_host(&mut c, &macos_gui_host(false)) {
+        match rewrite_on(&mut c, &macos_gui_host(false)) {
             Err(Error::Unsupported { platform, .. }) => assert_eq!(platform, "macos"),
             Err(other) => panic!("expected a macos Unsupported, got {other}"),
             Ok(_) => panic!("expected a macos Unsupported, got a successful rewrite"),
@@ -668,7 +731,7 @@ mod rewrite_tests {
         for elevated in [false, true] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args(["/usr/bin/id"]).contain().elevation_auth(Auth::Gui);
-            match rewrite_with_host(&mut c, &macos_gui_host(elevated)) {
+            match rewrite_on(&mut c, &macos_gui_host(elevated)) {
                 Err(Error::Unsupported { platform, .. }) => assert_eq!(platform, "macos"),
                 Err(other) => panic!("expected a macos Unsupported (elevated={elevated}), got {other}"),
                 Ok(_) => panic!("the verdict must not flip on ambient privilege (elevated={elevated})"),
@@ -681,7 +744,7 @@ mod rewrite_tests {
         // With a clean config the short-circuit still applies: no osascript.
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["/usr/bin/id"]).elevation_auth(Auth::Gui);
-        let rw = rewrite_with_host(&mut c, &macos_gui_host(true)).expect("already-root rewrite");
+        let rw = rewrite_on(&mut c, &macos_gui_host(true)).expect("already-root rewrite");
         assert_eq!(
             rw.derived.elevation_report().expect("a report").via,
             ElevatedVia::AlreadyElevated
@@ -697,7 +760,7 @@ mod rewrite_tests {
         c.args(["/usr/bin/id"])
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::Gui);
-        match rewrite_with_host(&mut c, &macos_gui_host(false)) {
+        match rewrite_on(&mut c, &macos_gui_host(false)) {
             Err(Error::Unsupported { detail, .. }) => {
                 assert!(detail.contains("Backend::Auto"), "{detail}");
                 assert!(!detail.contains("trampoline"), "{detail}");
@@ -717,7 +780,7 @@ mod rewrite_tests {
         host.available.osascript = FrontState::Absent;
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["/usr/bin/id"]).elevation_auth(Auth::Gui);
-        match rewrite_with_host(&mut c, &host) {
+        match rewrite_on(&mut c, &host) {
             Err(Error::Elevation { kind, detail, .. }) => {
                 assert_eq!(kind, crate::error::ElevationErrorKind::BackendUnavailable);
                 assert!(detail.contains("osascript"), "{detail}");
@@ -731,7 +794,7 @@ mod rewrite_tests {
     fn macos_non_gui_auth_still_takes_the_posix_path() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["/usr/bin/id"]).elevation_auth(Auth::NonInteractive);
-        let rw = rewrite_with_host(&mut c, &macos_gui_host(false)).expect("sudo rewrite");
+        let rw = rewrite_on(&mut c, &macos_gui_host(false)).expect("sudo rewrite");
         assert_eq!(rw.backend_path, Some(PathBuf::from("/usr/bin/sudo")));
     }
 
@@ -745,7 +808,7 @@ mod rewrite_tests {
             .contain_with(crate::ContainMode::Strongest)
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
-        let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
         let derived = &rw.derived;
         assert!(
             derived.fd_marker_suppressed(),
@@ -771,7 +834,7 @@ mod rewrite_tests {
             .contain_with(crate::ContainMode::Strongest)
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
-        let rw = rewrite_with_host(&mut c, &elevated_sudo_host()).expect("rewrite");
+        let rw = rewrite_on(&mut c, &elevated_sudo_host()).expect("rewrite");
         let derived = &rw.derived;
         assert!(
             !derived.fd_marker_suppressed(),

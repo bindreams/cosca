@@ -1,6 +1,7 @@
 //! Asking the installed `pkexec` its version.
 
 use super::super::{detect_with, probe_pkexec, run_version_probe};
+use crate::elevation::elevation_tests::{facts, forwarding};
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::launches_pkexec;
 use crate::elevation::plan::{FrontState, Os, Transition};
@@ -62,13 +63,18 @@ fn the_probe_execs_the_pinned_file_with_dash_dash_version() {
     assert!(matches!(&v, PkexecVersion::Unparsed(text) if text == "seen"), "{v:?}");
 }
 
-/// Only `Backend::Pkexec` with `Auth::Gui`, from a caller not already root, on Linux, launches
-/// pkexec: every other request is refused by the planner, runs another backend, or runs none.
+/// Only `Backend::Pkexec` with `Auth::Gui`, forwarding no variable, from a caller not already root, on
+/// Linux, launches pkexec: every other request is refused by the planner, runs another backend, or
+/// runs none.
 #[skuld::test]
 fn only_a_linux_gui_pkexec_request_from_a_non_root_caller_launches_pkexec() {
-    assert!(launches_pkexec(Os::Linux, Backend::Pkexec, &Auth::Gui, false));
+    let pkexec_gui = facts(Backend::Pkexec, Auth::Gui);
+    assert!(launches_pkexec(Os::Linux, &pkexec_gui, false));
     for backend in [Backend::Auto, Backend::Sudo, Backend::Doas] {
-        assert!(!launches_pkexec(Os::Linux, backend, &Auth::Gui, false), "{backend:?}");
+        assert!(
+            !launches_pkexec(Os::Linux, &facts(backend, Auth::Gui), false),
+            "{backend:?}"
+        );
     }
     for auth in [
         Auth::Interactive,
@@ -76,14 +82,19 @@ fn only_a_linux_gui_pkexec_request_from_a_non_root_caller_launches_pkexec() {
         Auth::Askpass("/usr/bin/ssh-askpass".into()),
         Auth::Stdin(Secret::new("pw")),
     ] {
-        assert!(!launches_pkexec(Os::Linux, Backend::Pkexec, &auth, false), "{auth:?}");
+        let case = format!("{auth:?}");
+        assert!(
+            !launches_pkexec(Os::Linux, &facts(Backend::Pkexec, auth), false),
+            "{case}"
+        );
     }
     assert!(
-        !launches_pkexec(Os::Linux, Backend::Pkexec, &Auth::Gui, true),
-        "already root"
+        !launches_pkexec(Os::Linux, &forwarding(Backend::Pkexec, Auth::Gui), false),
+        "forwarding a variable"
     );
+    assert!(!launches_pkexec(Os::Linux, &pkexec_gui, true), "already root");
     for os in [Os::MacOs, Os::Unix, Os::Windows] {
-        assert!(!launches_pkexec(os, Backend::Pkexec, &Auth::Gui, false), "{os:?}");
+        assert!(!launches_pkexec(os, &pkexec_gui, false), "{os:?}");
     }
 }
 
@@ -155,8 +166,7 @@ fn detect_stores_the_pkexec_it_probed() {
         Some(bin.as_os_str()),
         Os::Linux,
         false,
-        Backend::Pkexec,
-        &Auth::Gui,
+        &facts(Backend::Pkexec, Auth::Gui),
         |p| std::fs::canonicalize(p),
         |probe| {
             *probed.borrow_mut() = Some(PathBuf::from(probe.get_program()));
@@ -194,21 +204,22 @@ fn detect_stores_the_pkexec_it_probed() {
 #[skuld::test]
 fn detect_opens_and_probes_only_for_a_request_that_launches_pkexec() {
     let (_root, bin, _real) = linked_pkexec();
-    for (os, backend, auth, elevated) in [
-        (Os::MacOs, Backend::Pkexec, Auth::Gui, false),
-        (Os::Unix, Backend::Pkexec, Auth::Gui, false),
-        (Os::Linux, Backend::Pkexec, Auth::Gui, true),
-        (Os::Linux, Backend::Pkexec, Auth::Interactive, false),
-        (Os::Linux, Backend::Sudo, Auth::Gui, false),
+    for (os, request, elevated) in [
+        (Os::MacOs, facts(Backend::Pkexec, Auth::Gui), false),
+        (Os::Unix, facts(Backend::Pkexec, Auth::Gui), false),
+        (Os::Linux, facts(Backend::Pkexec, Auth::Gui), true),
+        (Os::Linux, forwarding(Backend::Pkexec, Auth::Gui), false),
+        (Os::Linux, facts(Backend::Pkexec, Auth::Interactive), false),
+        (Os::Linux, facts(Backend::Sudo, Auth::Gui), false),
     ] {
+        let case = format!("{os:?} {request:?} elevated {elevated}");
         let host = detect_with(
             Some(bin.as_os_str()),
             os,
             elevated,
-            backend,
-            &auth,
-            |_| panic!("{os:?} {backend:?} {auth:?} {elevated}: canonicalised pkexec"),
-            |_| panic!("{os:?} {backend:?} {auth:?} {elevated}: probed pkexec"),
+            &request,
+            |_| panic!("{case}: canonicalised pkexec"),
+            |_| panic!("{case}: probed pkexec"),
         );
         assert!(
             matches!(host.pkexec_version, PkexecVersion::NotProbed),
@@ -241,8 +252,7 @@ fn a_pkexec_that_cannot_be_canonicalised_is_unexamined_and_not_probed() {
         Some(bin.as_os_str()),
         Os::Linux,
         false,
-        Backend::Pkexec,
-        &Auth::Gui,
+        &facts(Backend::Pkexec, Auth::Gui),
         |_| Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
         |_| panic!("probed a pkexec that was never resolved"),
     );
@@ -252,7 +262,7 @@ fn a_pkexec_that_cannot_be_canonicalised_is_unexamined_and_not_probed() {
     assert_eq!(code, Some(libc::ELOOP), "{chain}");
     assert!(chain.contains(&bin.join("pkexec").display().to_string()), "{chain}");
     // The planner reports it as a backend that could not be examined, not as one missing.
-    match host.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui) {
+    match host.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)) {
         Transition::Reject {
             error:
                 Error::Elevation {
@@ -277,8 +287,7 @@ fn a_canonical_path_that_is_a_symlink_is_not_pinned() {
         Some(bin.as_os_str()),
         Os::Linux,
         false,
-        Backend::Pkexec,
-        &Auth::Gui,
+        &facts(Backend::Pkexec, Auth::Gui),
         |p| Ok(p.to_path_buf()),
         |_| panic!("probed a pkexec that was never pinned"),
     );
@@ -315,8 +324,7 @@ fn a_fifo_at_the_canonical_path_is_not_pinned() {
         Some(bin.as_os_str()),
         Os::Linux,
         false,
-        Backend::Pkexec,
-        &Auth::Gui,
+        &facts(Backend::Pkexec, Auth::Gui),
         |_| Ok(fifo.clone()),
         |_| panic!("probed a FIFO"),
     );

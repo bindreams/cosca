@@ -183,11 +183,12 @@ pub fn is_elevated() -> bool {
 /// needs `/usr/bin/osascript`, and cannot examine it, fails with `BackendUnavailable` too (source:
 /// the error).
 ///
-/// `Auth::Stdin` and `Auth::Askpass` need `sudo`, so under `Auto` the state of the `sudo` and `doas`
-/// searches decides the request. These answers are the same for a caller that is already elevated and
-/// one that is not; "runs" is a valid request, which a root caller runs as is and any other caller
-/// needs the front for, so it is `BackendUnavailable` where there is none or it could not be
-/// examined.
+/// `Auth::Stdin` and `Auth::Askpass` need `sudo`, and so does an `.env()` that keeps a variable after
+/// the [`EnvSanitizer`]: cosca forwards `.env()` only through `sudo`. Under `Auto` the state of the
+/// `sudo` and `doas` searches decides such a request. These answers are the same for a caller that is
+/// already elevated and one that is not; "runs" is a valid request, which a root caller runs as is and
+/// any other caller needs the front for, so it is `BackendUnavailable` where there is none or it could
+/// not be examined.
 ///
 /// | `sudo` | `doas` | Answer |
 /// |---|---|---|

@@ -1,5 +1,5 @@
-use super::{BackendSet, FrontState, Host, Os, Transition};
-use crate::elevation::elevation_tests::unavailable;
+use super::{BackendSet, FrontState, Host, Os, RequestFacts, Transition};
+use crate::elevation::elevation_tests::{facts, forwarding, unavailable};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
 use std::path::PathBuf;
@@ -67,7 +67,7 @@ fn unix_host(available: BackendSet, elevated: bool, has_tty: bool) -> Host {
 fn unprivileged_target_runs_as_is() {
     let h = unix_host(all_backends(), false, true);
     assert!(matches!(
-        h.plan(Privilege::Unprivileged, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Unprivileged, facts(Backend::Auto, Auth::Interactive)),
         Transition::RunAsIs
     ));
 }
@@ -76,7 +76,7 @@ fn unprivileged_target_runs_as_is() {
 fn already_elevated_runs_as_is() {
     let h = unix_host(all_backends(), true, true);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::RunAsIs
     ));
 }
@@ -85,7 +85,7 @@ fn already_elevated_runs_as_is() {
 fn auto_prefers_sudo_then_doas() {
     let h = unix_host(all_backends(), false, true);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
             backend: Backend::Sudo,
             ..
@@ -103,7 +103,7 @@ fn auto_prefers_sudo_then_doas() {
         true,
     );
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
             backend: Backend::Doas,
             ..
@@ -125,7 +125,7 @@ fn auto_never_selects_pkexec() {
         true,
     );
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::Reject { .. }
     ));
 }
@@ -133,7 +133,7 @@ fn auto_never_selects_pkexec() {
 #[skuld::test]
 fn resolved_transition_carries_the_absolute_backend_path() {
     let h = unix_host(all_backends(), false, true);
-    match h.plan(Privilege::Elevated, Backend::Doas, Auth::Interactive) {
+    match h.plan(Privilege::Elevated, facts(Backend::Doas, Auth::Interactive)) {
         Transition::ElevatePosix {
             backend: Backend::Doas,
             path,
@@ -157,7 +157,7 @@ fn windows_unprivileged_elevates_via_uac() {
         pkexec_pin: None,
     };
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevateWindows { .. }
     ));
 }
@@ -178,7 +178,7 @@ fn structural_posix_matrix_is_privilege_independent() {
         for elevated in [false, true] {
             let h = unix_host(all_backends(), elevated, true);
             assert!(
-                is_unsupported(h.plan(Privilege::Elevated, *backend, auth.clone())),
+                is_unsupported(h.plan(Privilege::Elevated, facts(*backend, auth.clone()))),
                 "expected Unsupported for {backend:?} + {auth:?} (elevated={elevated})",
             );
         }
@@ -188,25 +188,19 @@ fn structural_posix_matrix_is_privilege_independent() {
 #[skuld::test]
 fn structural_windows_matrix_is_privilege_independent() {
     for elevated in [false, true] {
+        assert!(is_unsupported(
+            win_host(elevated).plan(Privilege::Elevated, facts(Backend::Sudo, Auth::Interactive))
+        ));
+        assert!(is_unsupported(
+            win_host(elevated).plan(Privilege::Elevated, facts(Backend::Auto, Auth::NonInteractive))
+        ));
         assert!(is_unsupported(win_host(elevated).plan(
             Privilege::Elevated,
-            Backend::Sudo,
-            Auth::Interactive
+            facts(Backend::Auto, Auth::Askpass(PathBuf::from("/x")))
         )));
         assert!(is_unsupported(win_host(elevated).plan(
             Privilege::Elevated,
-            Backend::Auto,
-            Auth::NonInteractive
-        )));
-        assert!(is_unsupported(win_host(elevated).plan(
-            Privilege::Elevated,
-            Backend::Auto,
-            Auth::Askpass(PathBuf::from("/x"))
-        )));
-        assert!(is_unsupported(win_host(elevated).plan(
-            Privilege::Elevated,
-            Backend::Auto,
-            Auth::Stdin(crate::elevation::Secret::new("p"))
+            facts(Backend::Auto, Auth::Stdin(crate::elevation::Secret::new("p")))
         )));
     }
 }
@@ -214,11 +208,11 @@ fn structural_windows_matrix_is_privilege_independent() {
 #[skuld::test]
 fn windows_accepts_only_interactive_and_gui() {
     assert!(matches!(
-        win_host(false).plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        win_host(false).plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevateWindows { .. }
     ));
     assert!(matches!(
-        win_host(false).plan(Privilege::Elevated, Backend::Auto, Auth::Gui),
+        win_host(false).plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)),
         Transition::ElevateWindows { .. }
     ));
 }
@@ -226,7 +220,7 @@ fn windows_accepts_only_interactive_and_gui() {
 #[skuld::test]
 fn interactive_without_tty_is_no_tty() {
     let h = unix_host(all_backends(), false, /* has_tty */ false);
-    let e = reject_error(h.plan(Privilege::Elevated, Backend::Sudo, Auth::Interactive));
+    let e = reject_error(h.plan(Privilege::Elevated, facts(Backend::Sudo, Auth::Interactive)));
     assert!(
         matches!(
             e,
@@ -243,7 +237,7 @@ fn interactive_without_tty_is_no_tty() {
 fn noninteractive_without_tty_is_allowed() {
     let h = unix_host(all_backends(), false, false);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Sudo, Auth::NonInteractive),
+        h.plan(Privilege::Elevated, facts(Backend::Sudo, Auth::NonInteractive)),
         Transition::ElevatePosix {
             backend: Backend::Sudo,
             ..
@@ -270,8 +264,7 @@ fn auto_resolving_to_doas_rejects_stdin() {
         assert!(
             is_unsupported(h.plan(
                 Privilege::Elevated,
-                Backend::Auto,
-                Auth::Stdin(crate::elevation::Secret::new("p"))
+                facts(Backend::Auto, Auth::Stdin(crate::elevation::Secret::new("p")))
             )),
             "expected Unsupported for Auto+Stdin on a doas-only host (elevated={elevated})",
         );
@@ -282,12 +275,39 @@ fn auto_resolving_to_doas_rejects_stdin() {
 fn pkexec_with_gui_is_accepted() {
     let h = unix_host(all_backends(), false, true);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui),
+        h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)),
         Transition::ElevatePosix {
             backend: Backend::Pkexec,
             ..
         }
     ));
+}
+
+/// A named `Sudo` forwards a variable and a named `Pkexec` is `Unsupported` for it, for every caller.
+///
+/// Mutant: a forwarded variable is refused only under `doas`, so `pkexec` runs it.
+#[skuld::test]
+fn a_forwarded_variable_runs_through_a_named_sudo_and_not_pkexec() {
+    for elevated in [false, true] {
+        let h = unix_host(all_backends(), elevated, true);
+        let sudo = h.plan(Privilege::Elevated, forwarding(Backend::Sudo, Auth::NonInteractive));
+        if elevated {
+            assert!(matches!(sudo, Transition::RunAsIs), "elevated: {sudo:?}");
+        } else {
+            assert!(
+                matches!(
+                    sudo,
+                    Transition::ElevatePosix {
+                        backend: Backend::Sudo,
+                        ..
+                    }
+                ),
+                "not elevated: {sudo:?}"
+            );
+        }
+        let pkexec = h.plan(Privilege::Elevated, forwarding(Backend::Pkexec, Auth::Gui));
+        assert!(is_unsupported(pkexec), "elevated={elevated}");
+    }
 }
 
 /// cosca launches pkexec through Linux's `/proc`, so a non-Linux Unix refuses it up front, naming
@@ -299,7 +319,7 @@ fn pkexec_off_linux_is_refused_naming_linux() {
             os: Os::Unix,
             ..unix_host(all_backends(), elevated, true)
         };
-        match reject_error(h.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui)) {
+        match reject_error(h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui))) {
             Error::Unsupported { detail, .. } => {
                 assert!(detail.contains("Linux"), "{detail}");
                 assert!(!detail.contains("121"), "{detail}");
@@ -350,7 +370,7 @@ fn an_elevated_caller_runs_as_is_where_the_front_is_unusable_and_one_that_is_not
                     };
                     assert!(
                         matches!(
-                            root.plan(Privilege::Elevated, backend, auth.clone()),
+                            root.plan(Privilege::Elevated, facts(backend, auth.clone())),
                             Transition::RunAsIs
                         ),
                         "root, {case}"
@@ -359,7 +379,8 @@ fn an_elevated_caller_runs_as_is_where_the_front_is_unusable_and_one_that_is_not
                         os,
                         ..unix_host(available, false, has_tty)
                     };
-                    let (_, got, report) = unavailable(non_root.plan(Privilege::Elevated, backend, auth.clone()));
+                    let (_, got, report) =
+                        unavailable(non_root.plan(Privilege::Elevated, facts(backend, auth.clone())));
                     assert_eq!(got, cause, "non-root, {case}: {report}");
                 }
             }
@@ -397,7 +418,7 @@ fn an_elevated_caller_runs_as_is_where_a_non_sudo_front_or_a_graphical_one_is_un
             };
             assert!(
                 matches!(
-                    root.plan(Privilege::Elevated, backend, auth.clone()),
+                    root.plan(Privilege::Elevated, facts(backend, auth.clone())),
                     Transition::RunAsIs
                 ),
                 "root, {case}"
@@ -406,7 +427,7 @@ fn an_elevated_caller_runs_as_is_where_a_non_sudo_front_or_a_graphical_one_is_un
                 os,
                 ..unix_host(available, false, true)
             };
-            let (_, got, report) = unavailable(non_root.plan(Privilege::Elevated, backend, auth.clone()));
+            let (_, got, report) = unavailable(non_root.plan(Privilege::Elevated, facts(backend, auth.clone())));
             assert_eq!(got, cause, "non-root, {case}: {report}");
         }
     }
@@ -423,17 +444,29 @@ enum Verdict {
 }
 
 /// The detail of a `BackendUnavailable` for a `sudo` or `doas` that could not be examined.
-const SUDO_OPEN: &str = "Auth::Stdin and Auth::Askpass need sudo; whether sudo is on PATH could not be told";
-const DOAS_OPEN: &str =
-    "Auth::Stdin and Auth::Askpass need sudo, which is not on PATH; whether doas is there could not be told";
+const SUDO_OPEN: &str =
+    "Auth::Stdin, Auth::Askpass and a forwarded .env() need sudo; whether sudo is on PATH could not be told";
+const DOAS_OPEN: &str = "Auth::Stdin, Auth::Askpass and a forwarded .env() need sudo, which is not on PATH; \
+                         whether doas is there could not be told";
+
+/// The requests that need `sudo`: `Auth::Stdin`, `Auth::Askpass`, and a variable to forward. Each is
+/// the auth and whether the request forwards a variable.
+fn sudo_needs() -> [(Auth, bool); 3] {
+    [
+        (Auth::Stdin(crate::elevation::Secret::new("p")), false),
+        (Auth::Askpass("/usr/bin/ssh-askpass".into()), false),
+        (Auth::NonInteractive, true),
+    ]
+}
 
 /// The table in [`Backend::Auto`]'s doc, row by row. Each row is `sudo`, `doas`, then the answer for a
 /// root caller and for one that is not.
 ///
 /// Mutants: an unexamined `sudo` is taken as `sudo` whatever the `doas` is; the cause is the `doas`'s
-/// where the `sudo`'s is expected.
+/// where the `sudo`'s is expected; a forwarded variable is left out of the table (a root caller runs
+/// it as is where `Auto` names the `doas`).
 #[skuld::test]
-fn stdin_and_askpass_with_auto_are_decided_by_both_fronts() {
+fn what_needs_sudo_under_auto_is_decided_by_both_fronts() {
     use Verdict::{RunAsIs, Sudo, Unavailable, Unsupported};
     let found = FrontState::Found;
     let doas_found = || found(PathBuf::from("/usr/bin/doas"));
@@ -471,12 +504,11 @@ fn stdin_and_askpass_with_auto_are_decided_by_both_fronts() {
     ];
     for os in [Os::Linux, Os::Unix, Os::MacOs] {
         for (sudo, doas, root, non_root) in &rows {
-            for auth in [
-                Auth::Stdin(crate::elevation::Secret::new("p")),
-                Auth::Askpass("/usr/bin/ssh-askpass".into()),
-            ] {
+            for (auth, forwards_env) in sudo_needs() {
                 for (elevated, want) in [(true, root), (false, non_root)] {
-                    let case = format!("{os:?}, sudo {sudo:?}, doas {doas:?}, {auth:?}, elevated {elevated}");
+                    let case = format!(
+                        "{os:?}, sudo {sudo:?}, doas {doas:?}, {auth:?}, env {forwards_env}, elevated {elevated}"
+                    );
                     let available = BackendSet {
                         sudo: sudo.clone(),
                         doas: doas.clone(),
@@ -486,7 +518,13 @@ fn stdin_and_askpass_with_auto_are_decided_by_both_fronts() {
                         os,
                         ..unix_host(available, elevated, true)
                     };
-                    let plan = host.plan(Privilege::Elevated, Backend::Auto, auth.clone());
+                    let plan = host.plan(
+                        Privilege::Elevated,
+                        RequestFacts {
+                            forwards_env,
+                            ..facts(Backend::Auto, auth.clone())
+                        },
+                    );
                     match want {
                         RunAsIs => assert!(matches!(plan, Transition::RunAsIs), "{case}: {plan:?}"),
                         Sudo => assert!(
@@ -514,19 +552,17 @@ fn stdin_and_askpass_with_auto_are_decided_by_both_fronts() {
     }
 }
 
-/// A named `Doas` under `Stdin` or `Askpass` is `Unsupported` for every caller, whatever its search
-/// found.
+/// A named `Doas` under `Stdin` or `Askpass`, or forwarding a variable, is `Unsupported` for every
+/// caller, whatever its search found.
 ///
-/// Mutant: a named `Doas` that could not be examined is `BackendUnavailable`.
+/// Mutants: a named `Doas` that could not be examined is `BackendUnavailable`; a root caller runs a
+/// forwarded variable through a named `Doas` as is.
 #[skuld::test]
-fn stdin_and_askpass_with_a_named_doas_are_unsupported_whatever_the_lookup_found() {
+fn what_needs_sudo_with_a_named_doas_is_unsupported_whatever_the_lookup_found() {
     for os in [Os::Linux, Os::Unix, Os::MacOs] {
         for state in [FrontState::Absent, unexamined(), all_backends().doas] {
             for elevated in [true, false] {
-                for auth in [
-                    Auth::Stdin(crate::elevation::Secret::new("p")),
-                    Auth::Askpass("/usr/bin/ssh-askpass".into()),
-                ] {
+                for (auth, forwards_env) in sudo_needs() {
                     let h = Host {
                         os,
                         ..unix_host(
@@ -538,10 +574,16 @@ fn stdin_and_askpass_with_a_named_doas_are_unsupported_whatever_the_lookup_found
                             true,
                         )
                     };
-                    let error = reject_error(h.plan(Privilege::Elevated, Backend::Doas, auth.clone()));
+                    let error = reject_error(h.plan(
+                        Privilege::Elevated,
+                        RequestFacts {
+                            forwards_env,
+                            ..facts(Backend::Doas, auth.clone())
+                        },
+                    ));
                     assert!(
                         matches!(error, Error::Unsupported { .. }),
-                        "{os:?}, doas {state:?}, elevated {elevated}, {auth:?}: {error:?}"
+                        "{os:?}, doas {state:?}, elevated {elevated}, {auth:?}, env {forwards_env}: {error:?}"
                     );
                 }
             }
@@ -577,7 +619,7 @@ fn auto_names_an_unexamined_front_for_the_auths_doas_serves() {
                     };
                     assert!(
                         matches!(
-                            root.plan(Privilege::Elevated, Backend::Auto, auth.clone()),
+                            root.plan(Privilege::Elevated, facts(Backend::Auto, auth.clone())),
                             Transition::RunAsIs
                         ),
                         "root, {case}"
@@ -587,7 +629,7 @@ fn auto_names_an_unexamined_front_for_the_auths_doas_serves() {
                         ..unix_host(available, false, has_tty)
                     };
                     let (_, cause, report) =
-                        unavailable(non_root.plan(Privilege::Elevated, Backend::Auto, auth.clone()));
+                        unavailable(non_root.plan(Privilege::Elevated, facts(Backend::Auto, auth.clone())));
                     assert_eq!(cause, Some(40), "{case}: {report}");
                 }
             }
@@ -611,7 +653,7 @@ fn a_lookup_error_for_a_front_the_plan_does_not_use_changes_nothing() {
     for backend in [Backend::Auto, Backend::Sudo] {
         assert!(
             matches!(
-                h.plan(Privilege::Elevated, backend, Auth::Interactive),
+                h.plan(Privilege::Elevated, facts(backend, Auth::Interactive)),
                 Transition::ElevatePosix {
                     backend: Backend::Sudo,
                     ..
@@ -655,7 +697,7 @@ fn macos_pkexec_is_unsupported_not_backend_unavailable() {
     let mut h = macos_host(false, true);
     h.available.pkexec = FrontState::Found(PathBuf::from("/usr/bin/pkexec"));
     assert_eq!(
-        unsupported_platform(h.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui)),
+        unsupported_platform(h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui))),
         "macos"
     );
 }
@@ -669,7 +711,7 @@ fn macos_keeps_the_backends_that_really_do_run_there() {
     for backend in [Backend::Sudo, Backend::Doas] {
         assert!(
             matches!(
-                h.plan(Privilege::Elevated, backend, Auth::Interactive),
+                h.plan(Privilege::Elevated, facts(backend, Auth::Interactive)),
                 Transition::ElevatePosix { .. }
             ),
             "{backend:?} must still be usable on macOS"
@@ -681,7 +723,7 @@ fn macos_keeps_the_backends_that_really_do_run_there() {
 fn macos_sudo_still_works_like_other_unix() {
     let h = macos_host(false, true);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
             backend: Backend::Sudo,
             ..
@@ -693,19 +735,21 @@ fn macos_sudo_still_works_like_other_unix() {
 fn non_macos_unix_gui_still_requires_pkexec() {
     let h = unix_host(all_backends(), false, true);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui),
+        h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)),
         Transition::ElevatePosix {
             backend: Backend::Pkexec,
             ..
         }
     ));
-    assert!(is_unsupported(h.plan(Privilege::Elevated, Backend::Sudo, Auth::Gui)));
+    assert!(is_unsupported(
+        h.plan(Privilege::Elevated, facts(Backend::Sudo, Auth::Gui))
+    ));
 }
 
 #[skuld::test]
 fn macos_gui_resolves_to_the_osascript_transition() {
     let h = macos_host(false, /* has_tty */ false);
-    match h.plan(Privilege::Elevated, Backend::Auto, Auth::Gui) {
+    match h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)) {
         Transition::ElevateMacosGui { osascript, arg_max } => {
             assert_eq!(osascript, PathBuf::from("/usr/bin/osascript"));
             assert_eq!(arg_max, Some(1_048_576));
@@ -720,11 +764,11 @@ fn macos_gui_needs_no_controlling_terminal() {
     // NoTty gate the way Auth::Interactive does.
     let h = macos_host(false, false);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Gui),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)),
         Transition::ElevateMacosGui { .. }
     ));
     assert!(matches!(
-        reject_error(h.plan(Privilege::Elevated, Backend::Auto, Auth::Interactive)),
+        reject_error(h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive))),
         Error::Elevation {
             kind: ElevationErrorKind::NoTty,
             ..
@@ -740,7 +784,7 @@ fn macos_gui_with_a_non_auto_backend_is_still_unsupported() {
         let h = macos_host(false, true);
         // `plan_tests.rs` is NOT platform-gated, so asserting the message HERE is
         // what keeps this arm's wording checked on the Windows CI leg too.
-        match reject_error(h.plan(Privilege::Elevated, backend, Auth::Gui)) {
+        match reject_error(h.plan(Privilege::Elevated, facts(backend, Auth::Gui))) {
             Error::Unsupported { platform, detail, .. } => {
                 assert_eq!(platform, "macos", "{backend:?}");
                 assert!(detail.contains("Backend::Auto"), "{backend:?}: {detail}");
@@ -759,11 +803,11 @@ fn macos_gui_with_a_non_auto_backend_is_still_unsupported() {
 fn macos_gui_without_osascript_is_a_backend_problem_not_a_platform_one() {
     let mut h = macos_host(false, true);
     h.available.osascript = FrontState::Absent;
-    let (detail, cause, report) = unavailable(h.plan(Privilege::Elevated, Backend::Auto, Auth::Gui));
+    let (detail, cause, report) = unavailable(h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)));
     assert!(detail.contains("missing") && !detail.contains("executable"), "{detail}");
     assert_eq!(cause, None, "{report}");
     h.available.osascript = unexamined();
-    let (_, cause, report) = unavailable(h.plan(Privilege::Elevated, Backend::Auto, Auth::Gui));
+    let (_, cause, report) = unavailable(h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)));
     assert_eq!(cause, Some(40), "{report}");
 }
 
@@ -771,7 +815,7 @@ fn macos_gui_without_osascript_is_a_backend_problem_not_a_platform_one() {
 fn macos_gui_already_elevated_runs_as_is() {
     let h = macos_host(true, false);
     assert!(matches!(
-        h.plan(Privilege::Elevated, Backend::Auto, Auth::Gui),
+        h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Gui)),
         Transition::RunAsIs
     ));
 }

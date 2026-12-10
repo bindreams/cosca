@@ -1,9 +1,8 @@
 //! An elevated program is named by argv[0] alone: `executable()` and `raw_executable()` are
 //! refused on every POSIX backend, root or not, before anything is read or run.
 
-use super::super::rewrite_with_host;
 use super::cwd::every_backend_host;
-use super::rewrite_tests::{derived_argv, macos_gui_host};
+use super::rewrite_tests::{derived_argv, macos_gui_host, rewrite_on};
 use crate::command::Command;
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::Host;
@@ -83,7 +82,7 @@ fn assert_refused(setter: &str, set: fn(&mut Command, &str), programs: &[&str]) 
                     let mut host = host.clone();
                     apply(&mut c, &mut host, backend);
                     let at = format!("{name}, elevated={elevated}, {setter}({program:?}), {fault}");
-                    match rewrite_with_host(&mut c, &host) {
+                    match rewrite_on(&mut c, &host) {
                         Err(Error::Unsupported {
                             op, platform, detail, ..
                         }) => {

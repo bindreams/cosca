@@ -1,7 +1,6 @@
 //! The front the rewrite names on its derived command: the one source a spawn's kill gates read.
 
-use super::super::rewrite_with_host;
-use super::rewrite_tests::{elevated_sudo_host, sudo_host};
+use super::rewrite_tests::{elevated_sudo_host, rewrite_on, sudo_host};
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
 use crate::elevation::{Auth, Backend};
@@ -38,7 +37,7 @@ fn front_named(backend: Backend, host: &Host) -> Option<&'static str> {
         Auth::NonInteractive
     };
     c.args(["id"]).elevation_backend(backend).elevation_auth(auth);
-    let rewrite = rewrite_with_host(&mut c, host).expect("rewrite");
+    let rewrite = rewrite_on(&mut c, host).expect("rewrite");
     rewrite
         .derived
         .elevation_report()

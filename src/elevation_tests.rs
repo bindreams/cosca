@@ -16,6 +16,23 @@ fn secret_exposes_bytes_for_the_effect_layer() {
 
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Privilege};
 
+/// A request for `backend` and `auth` that forwards no variable.
+pub(crate) fn facts(backend: Backend, auth: Auth) -> super::plan::RequestFacts {
+    super::plan::RequestFacts {
+        backend,
+        auth,
+        forwards_env: false,
+    }
+}
+
+/// A request for `backend` and `auth` whose `.env()` keeps a variable.
+pub(crate) fn forwarding(backend: Backend, auth: Auth) -> super::plan::RequestFacts {
+    super::plan::RequestFacts {
+        forwards_env: true,
+        ..facts(backend, auth)
+    }
+}
+
 /// The report of a child launched as `via`: nothing stripped, stdio passed through.
 pub(crate) fn report(via: ElevatedVia) -> ElevationReport {
     ElevationReport {
@@ -219,8 +236,7 @@ fn detect_finds_backends_on_the_path_it_is_given() {
     std::fs::write(&sudo, "#!/bin/sh\n").expect("write the fake sudo");
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let h = super::plan::Host::detect(
-        super::Backend::Auto,
-        &super::Auth::Interactive,
+        &facts(Backend::Auto, Auth::Interactive),
         Some(dir.path().as_os_str()),
         false,
     );
@@ -232,7 +248,7 @@ fn detect_finds_backends_on_the_path_it_is_given() {
 #[skuld::test]
 fn detect_reports_the_elevation_it_is_given() {
     for elevated in [true, false] {
-        let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, elevated);
+        let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, elevated);
         assert_eq!(h.elevated, elevated);
     }
 }
@@ -287,7 +303,7 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
         );
     }
     for backend in [super::Backend::Auto, super::Backend::Pkexec] {
-        let h = super::plan::Host::detect(backend, &super::Auth::Interactive, None, false);
+        let h = super::plan::Host::detect(&facts(backend, Auth::Interactive), None, false);
         for front in [&h.available.sudo, &h.available.doas, &h.available.pkexec] {
             assert!(
                 matches!(front, super::plan::FrontState::Absent),
@@ -300,14 +316,14 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn detect_reports_linux() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
     assert_eq!(h.os, super::plan::Os::Linux);
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[skuld::test]
 fn detect_reports_unix_os() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
     assert_eq!(h.os, super::plan::Os::Unix);
 }
 
@@ -316,7 +332,7 @@ fn detect_reports_unix_os() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn detect_reports_macos() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
     assert_eq!(h.os, super::plan::Os::MacOs);
     assert!(
         matches!(h.available.osascript, super::plan::FrontState::Found(_)),

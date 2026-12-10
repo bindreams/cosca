@@ -1218,13 +1218,13 @@ fn main() {
             assert!(status.success(), "the elevated `true` failed: {status:?}");
         }
         // `tests/elevation_pkexec_version.rs`: a `Backend::Pkexec` + `Auth::Gui` spawn of
-        // `/bin/true`, from a non-root uid, reported as `OK` or `UNSUPPORTED <detail>`. The test
-        // gives this process a `PATH` holding only a fake pkexec.
+        // `/bin/true`, from a non-root uid, reported as `OK stripped_env=[…]` or
+        // `UNSUPPORTED <detail>`. The test gives this process a `PATH` holding only a fake pkexec.
         #[cfg(unix)]
         "elevate-pkexec-report" => {
             drop_root();
-            // `elevate-pkexec-report <argv0|raw> <program>`: the program as argv[0]
-            // only, or also as `raw_executable()`.
+            // `elevate-pkexec-report <argv0|raw> <program> [NAME=VALUE…]`: the program as argv[0]
+            // only, or also as `raw_executable()`, with each `NAME=VALUE` given to `.env()`.
             let mut c = cosca::Command::new();
             c.args([&args[3]]);
             match args[2].as_str() {
@@ -1234,11 +1234,22 @@ fn main() {
                 }
                 other => panic!("elevate-pkexec-report: expected argv0 or raw, got {other:?}"),
             }
+            for pair in &args[4..] {
+                let (k, v) = pair.split_once('=').expect("NAME=VALUE");
+                c.env(k, v);
+            }
             c.elevation_backend(cosca::elevation::Backend::Pkexec)
                 .elevation_auth(cosca::elevation::Auth::Gui);
-            match c.output() {
-                Ok(o) if o.status.success() => outln!("OK"),
-                Ok(o) => outln!("EXIT {:?}", o.status),
+            match c.spawn() {
+                Ok(child) => {
+                    let stripped = child.elevation().expect("elevation requested").stripped_env;
+                    let status = child.wait().expect("wait for the fake pkexec");
+                    if status.success() {
+                        outln!("OK stripped_env={stripped:?}");
+                    } else {
+                        outln!("EXIT {status:?}");
+                    }
+                }
                 Err(cosca::error::Error::Unsupported { detail, .. }) => outln!("UNSUPPORTED {detail}"),
                 Err(e) => outln!("ERROR {}", cosca::error::Report::new(&e)),
             }
