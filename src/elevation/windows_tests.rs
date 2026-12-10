@@ -7,6 +7,7 @@ fn detect_reports_windows_os() {
     let h = crate::elevation::plan::Host::detect(
         crate::elevation::Backend::Auto,
         &crate::elevation::Auth::Interactive,
+        false,
         None,
         false,
     );
@@ -20,6 +21,7 @@ fn detect_reports_the_elevation_it_is_given() {
         let h = crate::elevation::plan::Host::detect(
             crate::elevation::Backend::Auto,
             &crate::elevation::Auth::Interactive,
+            false,
             None,
             elevated,
         );
@@ -33,6 +35,7 @@ fn detect_ignores_the_path_it_is_given() {
     let h = crate::elevation::plan::Host::detect(
         crate::elevation::Backend::Auto,
         &crate::elevation::Auth::Interactive,
+        false,
         Some(std::ffi::OsStr::new(r"C:\Windows\System32")),
         false,
     );

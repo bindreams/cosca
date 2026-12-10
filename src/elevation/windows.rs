@@ -403,7 +403,7 @@ pub(crate) fn launch_runas(
     let request = cmd.elevation_request();
     launch_runas_with_host(
         cmd,
-        &Host::detect(request.backend, &request.auth, None, is_elevated()),
+        &Host::detect(request.backend, &request.auth, false, None, is_elevated()),
         policy,
         kernel,
     )
@@ -497,7 +497,8 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         shell_file::reject_percent_in_directory(dir)?;
     }
 
-    match host.plan(Privilege::Elevated, backend, auth) {
+    // `reject_unsupported_config` refused every `.env()`, so nothing is forwarded.
+    match host.plan(Privilege::Elevated, backend, auth, false) {
         Transition::RunAsIs => return Ok(RunasStep::AlreadyElevated),
         Transition::Reject { error } => return Err(error),
         Transition::ElevatePosix { .. } => unreachable!("planner never yields ElevatePosix on a windows host"),

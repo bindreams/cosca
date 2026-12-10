@@ -1,9 +1,11 @@
 //! What detection makes of the one `PATH` lookup's answers for `sudo`, `doas` and `pkexec`, and what
 //! the planner then does with them. The lookup's own rules are held by `resolve::posix`'s tests.
 
+#[cfg(target_os = "linux")]
+use super::super::run_version_probe;
 use super::super::{detect_with, find_fixed_front, front_of};
 #[cfg(target_os = "linux")]
-use super::super::{rewrite_with_host, run_version_probe};
+use super::rewrite_tests::rewrite_on;
 use crate::elevation::elevation_tests::unavailable;
 use crate::elevation::plan::{FrontState, Host, Os, Transition};
 use crate::elevation::{Auth, Backend, Privilege};
@@ -44,6 +46,7 @@ fn detect(path_var: &OsString, backend: Backend, auth: &Auth) -> Host {
         false,
         backend,
         auth,
+        false,
         |_| panic!("canonicalised a pkexec"),
         |_| panic!("probed a pkexec"),
     )
@@ -71,7 +74,7 @@ fn the_file_the_lookup_finds_is_the_front() {
     assert!(is_found(&host.available.sudo, &sudo), "{:?}", host.available.sudo);
     assert!(is_found(&host.available.doas, &doas), "{:?}", host.available.doas);
     assert!(is_found(&host.available.pkexec, &pkexec), "{:?}", host.available.pkexec);
-    match host.plan(Privilege::Elevated, Backend::Auto, Auth::NonInteractive) {
+    match host.plan(Privilege::Elevated, Backend::Auto, Auth::NonInteractive, false) {
         Transition::ElevatePosix { backend, path, .. } => assert_eq!((backend, path), (Backend::Sudo, sudo)),
         other => panic!("expected the sudo found, got {other:?}"),
     }
@@ -88,7 +91,7 @@ fn a_miss_is_an_absent_front_without_an_error() {
     for front in [&host.available.sudo, &host.available.doas, &host.available.pkexec] {
         assert!(matches!(front, FrontState::Absent), "{front:?}");
     }
-    let (detail, cause, _) = unavailable(host.plan(Privilege::Elevated, Backend::Auto, Auth::NonInteractive));
+    let (detail, cause, _) = unavailable(host.plan(Privilege::Elevated, Backend::Auto, Auth::NonInteractive, false));
     assert!(detail.contains("no sudo/doas on PATH"), "{detail}");
     assert_eq!(cause, None);
 }
@@ -130,7 +133,7 @@ fn an_error_that_is_not_a_miss_is_the_cause_when_the_plan_picks_the_front() {
             "{backend:?}: {:?}",
             host.available.sudo
         );
-        let (detail, cause, report) = unavailable(host.plan(Privilege::Elevated, backend, Auth::NonInteractive));
+        let (detail, cause, report) = unavailable(host.plan(Privilege::Elevated, backend, Auth::NonInteractive, false));
         assert!(detail.contains("could not be found or opened"), "{backend:?}: {detail}");
         assert_eq!(cause, Some(libc::ELOOP), "{backend:?}");
         assert!(report.contains(&format!("{looping:?}")), "{backend:?}: {report}");
@@ -153,7 +156,7 @@ fn an_error_that_is_not_a_miss_is_the_cause_when_the_plan_picks_pkexec() {
         host.available.pkexec
     );
     assert!(host.pkexec_pin.is_none());
-    let (_, cause, _) = unavailable(host.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui));
+    let (_, cause, _) = unavailable(host.plan(Privilege::Elevated, Backend::Pkexec, Auth::Gui, false));
     assert_eq!(cause, Some(libc::ELOOP));
 }
 
@@ -182,7 +185,7 @@ fn an_error_for_a_front_the_plan_does_not_pick_fails_nothing() {
                 "{backend:?}: the searches that went past the match stop on the entry: {front:?}"
             );
         }
-        match host.plan(Privilege::Elevated, backend, Auth::NonInteractive) {
+        match host.plan(Privilege::Elevated, backend, Auth::NonInteractive, false) {
             Transition::ElevatePosix {
                 backend: picked, path, ..
             } => {
@@ -211,6 +214,7 @@ fn a_pkexec_without_the_execute_bit_is_backend_unavailable_with_the_launch_error
         false,
         Backend::Pkexec,
         &Auth::Gui,
+        false,
         |p| std::fs::canonicalize(p),
         run_version_probe,
     );
@@ -218,7 +222,7 @@ fn a_pkexec_without_the_execute_bit_is_backend_unavailable_with_the_launch_error
     cmd.arg("id")
         .elevation_backend(Backend::Pkexec)
         .elevation_auth(Auth::Gui);
-    match rewrite_with_host(&mut cmd, &host) {
+    match rewrite_on(&mut cmd, &host) {
         Err(Error::Elevation {
             kind: ElevationErrorKind::BackendUnavailable,
             source: Some(cause),
@@ -240,7 +244,7 @@ fn a_sudo_without_the_execute_bit_is_found_and_its_failed_launch_is_backend_unav
     let path = path_of(&[dir.path()]);
     let host = detect(&path, Backend::Sudo, &Auth::NonInteractive);
     let Transition::ElevatePosix { path: front, .. } =
-        host.plan(Privilege::Elevated, Backend::Sudo, Auth::NonInteractive)
+        host.plan(Privilege::Elevated, Backend::Sudo, Auth::NonInteractive, false)
     else {
         panic!("expected the sudo found to be planned");
     };

@@ -221,6 +221,7 @@ fn detect_finds_backends_on_the_path_it_is_given() {
     let h = super::plan::Host::detect(
         super::Backend::Auto,
         &super::Auth::Interactive,
+        false,
         Some(dir.path().as_os_str()),
         false,
     );
@@ -232,7 +233,7 @@ fn detect_finds_backends_on_the_path_it_is_given() {
 #[skuld::test]
 fn detect_reports_the_elevation_it_is_given() {
     for elevated in [true, false] {
-        let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, elevated);
+        let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, false, None, elevated);
         assert_eq!(h.elevated, elevated);
     }
 }
@@ -287,7 +288,7 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
         );
     }
     for backend in [super::Backend::Auto, super::Backend::Pkexec] {
-        let h = super::plan::Host::detect(backend, &super::Auth::Interactive, None, false);
+        let h = super::plan::Host::detect(backend, &super::Auth::Interactive, false, None, false);
         for front in [&h.available.sudo, &h.available.doas, &h.available.pkexec] {
             assert!(
                 matches!(front, super::plan::FrontState::Absent),
@@ -300,14 +301,14 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn detect_reports_linux() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, false, None, false);
     assert_eq!(h.os, super::plan::Os::Linux);
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[skuld::test]
 fn detect_reports_unix_os() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, false, None, false);
     assert_eq!(h.os, super::plan::Os::Unix);
 }
 
@@ -316,7 +317,7 @@ fn detect_reports_unix_os() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn detect_reports_macos() {
-    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, None, false);
+    let h = super::plan::Host::detect(super::Backend::Auto, &super::Auth::Interactive, false, None, false);
     assert_eq!(h.os, super::plan::Os::MacOs);
     assert!(
         matches!(h.available.osascript, super::plan::FrontState::Found(_)),

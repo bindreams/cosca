@@ -1,7 +1,6 @@
 //! Where an elevated POSIX child runs, and the program each backend is handed for it.
 
-use super::super::rewrite_with_host;
-use super::rewrite_tests::{derived_argv, elevated_sudo_host, sudo_host};
+use super::rewrite_tests::{derived_argv, elevated_sudo_host, rewrite_on, sudo_host};
 use crate::command::Command;
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
@@ -70,7 +69,7 @@ fn an_already_elevated_raw_executable_is_refused() {
     for cwd in [Some("/work"), Some("sub"), None] {
         let mut c = argv0_tool(cwd);
         c.raw_executable("tool");
-        match rewrite_with_host(&mut c, &elevated_sudo_host()) {
+        match rewrite_on(&mut c, &elevated_sudo_host()) {
             Err(Error::Unsupported { op, .. }) => assert!(op.ends_with("raw_executable()"), "{cwd:?}: {op}"),
             Err(other) => panic!("{cwd:?}: expected Unsupported, got {other}"),
             Ok(rw) => panic!("{cwd:?}: accepted as {:?}", derived_argv(&rw)),
@@ -82,7 +81,7 @@ fn an_already_elevated_raw_executable_is_refused() {
 #[skuld::test]
 fn an_elevated_search_programs_relative_cwd_is_passed_through() {
     let mut c = argv0_tool(Some("sub"));
-    let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+    let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
     assert_eq!(rw.derived.cwd(), Some(Path::new("sub")));
 }
 
@@ -98,7 +97,7 @@ fn pkexec_refuses_a_leading_dash_program() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["-x", "y"]);
         let mut c = under(c, Backend::Pkexec);
-        match rewrite_with_host(&mut c, &host) {
+        match rewrite_on(&mut c, &host) {
             Err(Error::Unsupported { op, .. }) => assert!(op.contains("leading-dash"), "{op}"),
             Err(other) => panic!("expected Unsupported, got {other}"),
             Ok(rw) => panic!("accepted as {:?}", derived_argv(&rw)),
@@ -112,7 +111,7 @@ fn pkexec_refuses_a_leading_dash_program() {
 fn pkexec_gets_every_other_program_as_written() {
     for want in ["/opt/tool", "bin/tool", "tool", "./tool"] {
         let mut c = under(argv0(want), Backend::Pkexec);
-        let a = derived_argv(&rewrite_with_host(&mut c, &every_backend_host()).expect("rewrite"));
+        let a = derived_argv(&rewrite_on(&mut c, &every_backend_host()).expect("rewrite"));
         assert_eq!(a.last(), Some(&OsString::from(want)), "{a:?}");
     }
 }
@@ -126,7 +125,7 @@ fn pkexec_is_launched_through_the_pinned_descriptor() {
     let host = every_backend_host();
     let pin = host.pkexec_pin.clone().expect("pinned");
     let mut c = under(argv0("/opt/tool"), Backend::Pkexec);
-    let rw = rewrite_with_host(&mut c, &host).expect("rewrite");
+    let rw = rewrite_on(&mut c, &host).expect("rewrite");
     let derived = &rw.derived;
     assert!(
         derived_argv(&rw).contains(&"--keep-cwd".into()),
@@ -155,7 +154,7 @@ fn pkexec_is_launched_through_the_pinned_descriptor() {
 fn a_leading_dash_argv0_program_reaches_the_others_as_written() {
     for backend in [Backend::Sudo, Backend::Doas] {
         let mut c = under(argv0("-x/tool"), backend);
-        let a = derived_argv(&rewrite_with_host(&mut c, &every_backend_host()).expect("rewrite"));
+        let a = derived_argv(&rewrite_on(&mut c, &every_backend_host()).expect("rewrite"));
         assert!(a.ends_with(&["--".into(), "-x/tool".into()]), "{backend:?}: {a:?}");
     }
 }
@@ -185,7 +184,7 @@ fn a_pkexec_older_than_121_is_refused() {
             under(argv0("/opt/tool"), Backend::Pkexec),
             under(in_dir, Backend::Pkexec),
         ] {
-            match rewrite_with_host(&mut c, &host) {
+            match rewrite_on(&mut c, &host) {
                 Err(Error::Unsupported { detail, .. }) => assert!(detail.contains("121"), "{detail}"),
                 Err(other) => panic!("{version:?}: expected Unsupported, got {other}"),
                 Ok(rw) => panic!("{version:?}: accepted as {:?}", derived_argv(&rw)),
@@ -203,7 +202,7 @@ fn an_already_root_pkexec_request_runs_whatever_the_version() {
         ..every_backend_host()
     };
     let mut c = under(argv0("/opt/tool"), Backend::Pkexec);
-    let rw = rewrite_with_host(&mut c, &host).expect("rewrite");
+    let rw = rewrite_on(&mut c, &host).expect("rewrite");
     assert_eq!(
         rw.derived.elevation_report().expect("report").via,
         ElevatedVia::AlreadyElevated
@@ -214,7 +213,7 @@ fn an_already_root_pkexec_request_runs_whatever_the_version() {
 #[skuld::test]
 fn an_elevated_argv0_program_is_passed_as_written() {
     let mut c = argv0_tool(Some("/work"));
-    let rw = rewrite_with_host(&mut c, &sudo_host()).expect("rewrite");
+    let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
     let a = derived_argv(&rw);
     assert_eq!(
         a[a.len() - 3..],

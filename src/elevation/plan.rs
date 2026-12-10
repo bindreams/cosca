@@ -151,11 +151,18 @@ pub enum Transition {
 }
 
 impl Host {
-    /// The facts for a request naming `backend` and `auth`, which decide whether `pkexec` is asked
-    /// its version. `elevated` is the caller's privilege. Unix looks for `sudo`, `doas` and `pkexec`
+    /// The facts for a request naming `backend` and `auth`, and forwarding a variable when
+    /// `forwards_env` (see [`Host::plan`]); the three decide whether `pkexec` is asked its version.
+    /// `elevated` is the caller's privilege. Unix looks for `sudo`, `doas` and `pkexec`
     /// on `path_var` (`None` finds none); macOS also finds the fixed `/usr/bin/osascript`. Windows
     /// ignores `path_var`.
-    pub fn detect(backend: Backend, auth: &Auth, path_var: Option<&std::ffi::OsStr>, elevated: bool) -> Host {
+    pub fn detect(
+        backend: Backend,
+        auth: &Auth,
+        forwards_env: bool,
+        path_var: Option<&std::ffi::OsStr>,
+        elevated: bool,
+    ) -> Host {
         #[cfg(unix)]
         {
             super::posix::detect_with(
@@ -164,18 +171,19 @@ impl Host {
                 elevated,
                 backend,
                 auth,
+                forwards_env,
                 |p| std::fs::canonicalize(p),
                 super::posix::run_version_probe,
             )
         }
         #[cfg(windows)]
         {
-            let _ = (backend, auth, path_var);
+            let _ = (backend, auth, forwards_env, path_var);
             super::windows::detect(elevated)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (backend, auth, path_var);
+            let _ = (backend, auth, forwards_env, path_var);
             Host {
                 elevated,
                 has_tty: false,
@@ -188,7 +196,9 @@ impl Host {
         }
     }
 
-    pub fn plan(&self, target: Privilege, backend: Backend, auth: Auth) -> Transition {
+    /// `forwards_env`: the request's `.env()`, after the sanitizer, keeps a variable for the backend
+    /// to forward.
+    pub fn plan(&self, target: Privilege, backend: Backend, auth: Auth, forwards_env: bool) -> Transition {
         if target != Privilege::Elevated {
             return Transition::RunAsIs;
         }
@@ -196,7 +206,7 @@ impl Host {
         // root and an undecided one is not run as is.
         let structural = match self.os {
             Os::Windows => structural_windows(backend, &auth),
-            os => structural_posix(os, backend, &auth, self),
+            os => structural_posix(os, backend, &auth, forwards_env, self),
         };
         match structural {
             StructuralOutcome::Valid => {}
@@ -274,7 +284,7 @@ impl Host {
 /// itself rather than restating its rules.
 // Only the POSIX detection calls it.
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the POSIX detection calls it"))]
-pub(crate) fn launches_pkexec(os: Os, backend: Backend, auth: &Auth, elevated: bool) -> bool {
+pub(crate) fn launches_pkexec(os: Os, backend: Backend, auth: &Auth, forwards_env: bool, elevated: bool) -> bool {
     let host = Host {
         elevated,
         has_tty: true,
@@ -288,7 +298,7 @@ pub(crate) fn launches_pkexec(os: Os, backend: Backend, auth: &Auth, elevated: b
         pkexec_pin: None,
     };
     matches!(
-        host.plan(Privilege::Elevated, backend, auth.clone()),
+        host.plan(Privilege::Elevated, backend, auth.clone(), forwards_env),
         Transition::ElevatePosix {
             backend: Backend::Pkexec,
             ..
@@ -309,9 +319,10 @@ fn unexamined(program: &str, error: &std::sync::Arc<Error>) -> Error {
 fn undecided_by_front(open: Backend, error: std::sync::Arc<Error>) -> Error {
     let detail = match open {
         Backend::Doas => {
-            "Auth::Stdin and Auth::Askpass need sudo, which is not on PATH; whether doas is there could not be told"
+            "Auth::Stdin, Auth::Askpass and a forwarded .env() need sudo, which is not on PATH; \
+             whether doas is there could not be told"
         }
-        _ => "Auth::Stdin and Auth::Askpass need sudo; whether sudo is on PATH could not be told",
+        _ => "Auth::Stdin, Auth::Askpass and a forwarded .env() need sudo; whether sudo is on PATH could not be told",
     };
     backend_unavailable(detail, Some(error))
 }
@@ -344,8 +355,8 @@ enum StructuralOutcome {
     },
 }
 
-/// The POSIX (backend, auth) matrix. The verdict is the same for every caller.
-fn structural_posix(os: Os, backend: Backend, auth: &Auth, host: &Host) -> StructuralOutcome {
+/// The POSIX (backend, auth, forwarded variable) matrix. The verdict is the same for every caller.
+fn structural_posix(os: Os, backend: Backend, auth: &Auth, forwards_env: bool, host: &Host) -> StructuralOutcome {
     let platform = if os == Os::MacOs { "macos" } else { "unix" };
     let unsupported = |op: String, detail: &str| {
         StructuralOutcome::Invalid(Error::Unsupported {
@@ -399,7 +410,24 @@ fn structural_posix(os: Os, backend: Backend, auth: &Auth, host: &Host) -> Struc
             "pkexec is the graphical backend; pair it with Auth::Gui",
         );
     }
-    if matches!(auth, Auth::Askpass(_) | Auth::Stdin(_)) {
+    debug_assert!(
+        !(forwards_env && is_macos_gui_auto(os, backend, auth)),
+        "the macOS graphical gate refuses every .env() before the plan"
+    );
+    // What only sudo serves: a password on stdin or from an askpass program, and a variable to forward.
+    let sudo_need = match auth {
+        Auth::Askpass(_) => Some((
+            "Askpass",
+            "askpass auth is sudo-only; doas/pkexec have no askpass mechanism",
+        )),
+        Auth::Stdin(_) => Some((
+            "Stdin",
+            "Stdin (sudo -S) auth is sudo-only; doas has no -S and non-sudo targets would leak the password",
+        )),
+        _ if forwards_env => Some((".env()", "cosca forwards .env() only through sudo")),
+        _ => None,
+    };
+    if let Some((kind, detail)) = sudo_need {
         // The table in `Backend::Auto`'s doc, row by row.
         let refused = match backend {
             Backend::Sudo => None,
@@ -424,17 +452,6 @@ fn structural_posix(os: Os, backend: Backend, auth: &Auth, host: &Host) -> Struc
             named => Some(named),
         };
         if let Some(eff) = refused {
-            let (kind, detail) = if matches!(auth, Auth::Askpass(_)) {
-                (
-                    "Askpass",
-                    "askpass auth is sudo-only; doas/pkexec have no askpass mechanism",
-                )
-            } else {
-                (
-                    "Stdin",
-                    "Stdin (sudo -S) auth is sudo-only; doas has no -S and non-sudo targets would leak the password",
-                )
-            };
             let op = if backend == Backend::Auto {
                 format!("Auto (resolves to {eff:?}) + {kind}")
             } else {
