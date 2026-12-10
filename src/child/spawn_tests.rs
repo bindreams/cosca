@@ -579,6 +579,8 @@ fn spawn_unelevated_runs_a_plain_child() {
         kill_on_drop,
         SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
+        #[cfg(unix)]
+        std::env::vars_os().collect(),
     )
     .expect("spawn");
     assert!(child.wait().expect("wait").success());

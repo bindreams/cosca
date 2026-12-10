@@ -760,11 +760,10 @@ fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) 
     Ok(())
 }
 
-/// [`rewrite_with`] on this host: its OS, its `PATH`, its privilege.
-pub(crate) fn rewrite(cmd: &mut Command) -> Result<PosixRewrite, Error> {
-    rewrite_with(cmd, host_os(), |request| {
-        Host::detect(request, std::env::var_os("PATH").as_deref(), is_elevated())
-    })
+/// [`rewrite_with`] on this host: its OS and privilege, and the backends on `path_var`, the `PATH` of
+/// the spawn's one reading of this process's environment.
+pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<PosixRewrite, Error> {
+    rewrite_with(cmd, host_os(), |request| Host::detect(request, path_var, is_elevated()))
 }
 
 /// Structural config gates — privilege-independent, so run before the already-elevated

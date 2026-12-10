@@ -1439,16 +1439,16 @@ fn marks_environment(req: &ContainRequest, is_root: bool) -> bool {
 }
 
 /// Unix: whether a spawn of `req` gives its child the nesting marker, for an inherited environment that
-/// carries it or not (`marker_present`). [`prepare`] decides the same for the spawn, from this process's
-/// environment; the spawn builds the child's environment before it, so the program is searched for over
-/// the `PATH` the child has.
+/// carries it or not (`marker_present`).
 #[cfg(unix)]
 pub(crate) fn marks_child_environment(req: &ContainRequest, marker_present: bool) -> bool {
     req.mode.is_some() && marks_environment(req, !is_nested(marker_present))
 }
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. On Unix, what the child
-/// does for itself between `fork` and `exec` goes into `steps`, which the caller registers.
+/// does for itself between `fork` and `exec` goes into `steps`, which the caller registers, and
+/// `marker_present` is whether the spawn's one reading of this process's environment carries the
+/// nesting marker.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
@@ -1470,6 +1470,7 @@ pub(crate) fn prepare(
     #[cfg(not(target_os = "linux"))] std_cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
+    #[cfg(unix)] marker_present: bool,
     #[cfg_attr(
         not(windows),
         allow(
@@ -1501,21 +1502,16 @@ pub(crate) fn prepare(
     kernel: &crate::identity::SpawnKernel,
 ) -> Result<Prepared, Error> {
     let mode = req.mode;
-    // Read once, above every branch, so the word is composed exactly once per spawn and no two
-    // compositions can disagree. Reading it for an uncontained spawn too is unobservable.
-    //
-    // On Unix cosca never sets this variable in its own process, so it can only change here if the
-    // user `set_var`s it concurrently, which is the user's data race. On Windows `set_var` is sound
-    // from any thread, so the marker comes from one snapshot, and a contained child's whole
-    // environment is built from that same snapshot below: the decision and the child agree.
+    // Windows: read once, above every branch, so the word is composed exactly once per spawn and no
+    // two compositions can disagree. Reading it for an uncontained spawn too is unobservable. The
+    // marker comes from one snapshot, and a contained child's whole environment is built from that
+    // same snapshot below: the decision and the child agree.
     #[cfg(windows)]
     let snapshot = crate::child::spawn::windows_raw::env_snapshot::EnvSnapshot::read()?;
     #[cfg(windows)]
     let marker_present = snapshot
         .var(std::ffi::OsStr::new(crate::containment::NESTED_ENV))
         .is_some();
-    #[cfg(not(windows))]
-    let marker_present = std::env::var_os(crate::containment::NESTED_ENV).is_some();
     let is_root = !is_nested(marker_present);
 
     #[cfg(windows)]
@@ -1547,8 +1543,7 @@ pub(crate) fn prepare(
             kernel: std::sync::Arc::clone(kernel),
         });
     }
-    // Linux sets the marker in the environment it builds itself (see [`marks_child_environment`]).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     let marker_env = marks_environment(req, is_root);
     // Windows: hand std the whole environment, rebuilt from the snapshot the marker was read from,
     // so std does not read this process's environment again at `CreateProcessW`. The marker is an
@@ -1559,12 +1554,6 @@ pub(crate) fn prepare(
         let env = ChildEnv::capture(&snapshot, &child_ops(env_ops, marker_env));
         std_cmd.env_clear();
         std_cmd.envs(env.captured_vars().expect("a capture is never inherited"));
-    }
-    // macOS: set AFTER any user env ops (env_clear) have been applied to std_cmd by the spawn
-    // engine, so the marker survives env_clear. `env` appends.
-    #[cfg(target_os = "macos")]
-    if marker_env {
-        std_cmd.env(crate::containment::NESTED_ENV, "1");
     }
 
     // Linux: session mode or (cgroup v2 + process group).

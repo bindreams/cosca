@@ -234,7 +234,8 @@ fn an_empty_cwd_fails_an_exact_program_as_it_fails_a_search_one() {
 #[cfg(target_os = "macos")]
 fn std_command_of(c: &Command) -> std::process::Command {
     let mut steps = crate::child::spawn::in_child::InChild::default();
-    let (std_cmd, ()) = crate::child::spawn::build_std_command_with(c, &mut steps, |_| ()).expect("build");
+    let env: Vec<_> = std::env::vars_os().collect();
+    let (std_cmd, ()) = crate::child::spawn::build_std_command_with(c, &mut steps, &env, |_| ()).expect("build");
     std_cmd
 }
 
