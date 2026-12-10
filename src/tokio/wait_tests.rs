@@ -589,9 +589,8 @@ async fn wait_tree_deadline_reports_an_eof_pending_when_the_timer_wins_the_first
     assert_eq!(drain, crate::containment::TreeDrain::AllMarkersClosed);
 }
 
-/// `wait_tree_deadline` (site 2) arms the caller's own instant. A real `/bin/sh` holds the
-/// marker's write end on fd 3 until this test closes its stdin; this process holds no copy, as a
-/// supervisor holds none. No `test_spawn_lock()`: `Command::spawn` takes it itself.
+/// `wait_tree_deadline` arms the caller's own instant. A real `/bin/sh` holds the
+/// marker's write end on fd 3 until this test closes its stdin; this process holds no copy. No `test_spawn_lock()`: `Command::spawn` takes it itself.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 async fn wait_tree_deadline_arms_the_callers_deadline_instant() {

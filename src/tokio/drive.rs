@@ -106,8 +106,8 @@ async fn pause(step: Duration, deadline: Option<std::time::Instant>) {
     _ = crate::tokio::wait::arm_at(end, std::future::pending::<()>()).await;
 }
 
-/// No Windows `Waitable` asks for a recheck ([`crate::os_process::child::OsChild::try_reap`] answers
-/// `Running` or an exit there), so there is nothing to pause on.
+/// No Windows `Waitable` asks for a recheck ([`crate::os_process::child::OsChild::try_observe`]
+/// answers `Running` or `Exited` there), so there is nothing to pause on.
 #[cfg(windows)]
 async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) {
     debug_assert!(false, "a Windows Waitable asked for a recheck");

@@ -48,9 +48,8 @@ pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std:
 
 /// The ONLY place a bounded async wait is armed: `tokio::time::timeout_at(at, fut)`, with the
 /// caller's deadline instant (never a duration re-derived from it, which would arm later).
-/// `None` = the deadline elapsed first. `at` must clear
-/// [`crate::wait::TOKIO_TIMER_ROUNDING_MARGIN`], as every [`deadline_from`] result does, and
-/// every instant below one; asserted in debug.
+/// `None` = the deadline elapsed first. `at` must be no later than a [`deadline_from`] result, which
+/// keeps it clear of [`crate::wait::TOKIO_TIMER_ROUNDING_MARGIN`]; asserted in debug.
 #[cfg(unix)]
 pub(crate) async fn arm_at<F: std::future::Future>(at: std::time::Instant, fut: F) -> Option<F::Output> {
     debug_assert!(

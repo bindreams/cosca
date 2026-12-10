@@ -50,8 +50,8 @@ fn never_allocated_fd() -> BorrowedFd<'static> {
 
 /// A live tree member: `/bin/sh` holding the marker on fd 3 and blocked on stdin, so a test
 /// ends it by closing a descriptor rather than by timing anything. Returns the owned child,
-/// the marker read end, and the stdin write end whose close makes it exit. The write end is held
-/// in another process, as a member holds it; the supervisor holds no copy.
+/// the marker read end, and the stdin write end whose close makes it exit. The supervisor keeps no
+/// copy of the write end.
 fn spawn_marker_holder(script: &str) -> (crate::Child, crate::PipeReader, crate::PipeWriter) {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("/bin/sh").args(["sh", "-c", script]);
@@ -224,35 +224,32 @@ fn arm_on_an_invalid_descriptor_reports_an_io_error() {
 }
 
 #[skuld::test]
-fn write_end_check_finds_a_write_end_this_process_holds() {
+fn holds_write_end_finds_a_write_end_this_process_holds() {
     let _serialize = test_spawn_lock();
     let (r, w) = marker_pipe();
-    assert_eq!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
+    assert!(super::holds_write_end(r.as_fd()));
     drop(w);
-    // NOT `assert_eq!(..., Clear)`: when trials overlap (see `marker_pipe`'s doc), this
-    // process's fd table is being churned by every other running test. The
-    // property under test is that a CLEARED write end is never mistaken for a still-held one.
-    assert_ne!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
+    assert!(!super::holds_write_end(r.as_fd()));
 }
 
 #[skuld::test]
-fn write_end_check_ignores_unrelated_pipes_this_process_holds() {
+fn holds_write_end_ignores_unrelated_pipes_this_process_holds() {
     // The check must key on the marker's own kernel object, not on "this process holds some
-    // pipe write end" — a supervisor holds many (every child's stdin). Same concurrency note
-    // as above: assert the property (not HeldByUs), not an exact Clear.
+    // pipe write end": a supervisor holds many (every child's stdin).
     let _serialize = test_spawn_lock();
     let (r, w) = marker_pipe();
     let (_other_r, _other_w) = marker_pipe();
     drop(w);
-    assert_ne!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
+    assert!(!super::holds_write_end(r.as_fd()));
 }
 
+#[cfg(debug_assertions)]
 #[skuld::test]
-fn write_end_check_is_unassessable_for_a_descriptor_that_is_not_a_pipe() {
-    // proc_pidfdinfo(PROC_PIDFDPIPEINFO) on a non-pipe fd fails (wrong type) — the check must
-    // say "inconclusive", never misreport it as Clear.
-    let f = std::fs::File::open("/dev/null").expect("open /dev/null");
-    assert_eq!(super::write_end_check(f.as_fd()), super::WriteEndCheck::Unassessable);
+#[should_panic(expected = "the supervisor still holds a copy of the marker write end")]
+fn arm_debug_asserts_this_process_holds_no_write_end() {
+    let _serialize = test_spawn_lock();
+    let (r, _w) = marker_pipe();
+    _ = arm(r.as_fd());
 }
 
 #[skuld::test]
@@ -460,9 +457,8 @@ fn note_lowat_suppresses_a_wakeup_for_bytes_under_the_clamp() {
     // the underlying event fired or not, which is exactly why a verdict-only assertion cannot
     // tell "suppressed" from "delivered but harmless" apart. No timing is involved: the write
     // completes (kernel-buffered) before the poll call runs, both on this same thread, in
-    // program order — nothing is awaited. A real child (not a bare in-process pipe) holds the
-    // write end: `arm` itself refuses a write end this process retains, so proving "arm even
-    // succeeds here" needs a holder `write_end_check` reports as `Clear`, not `HeldByUs`.
+    // program order — nothing is awaited. A real child holds the write end, as a member holds a
+    // marker's.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("/bin/sh")
         .args(["sh", "-c", "echo noise >&3; echo ready >&4; exec cat >/dev/null"]);

@@ -1,15 +1,15 @@
 //! The grow loop: `collect_pids` driven with synthetic `fill`/`allocate` seams.
 
-use super::super::{allocate_pids, collect_pids};
+use super::super::{allocate_pids, collect_pids, PidBuffer};
 
 /// A kernel holding `total` pids that fills whatever buffer it is handed and reports how
 /// many it wrote — the real `proc_listallpids` contract, including its silence about
 /// truncation. Simulated because the host's kernel cannot be made to under-report its own
 /// sizing answer on demand; the live pins in `live_pid_list` drive the real syscall.
-fn kernel_with(total: usize) -> impl FnMut(&mut [libc::c_int]) -> std::io::Result<usize> {
+fn kernel_with(total: usize) -> impl FnMut(&mut PidBuffer) -> std::io::Result<usize> {
     move |buf| {
-        let n = total.min(buf.len());
-        for (slot, pid) in buf[..n].iter_mut().zip(1..) {
+        let n = total.min(buf.pids.len());
+        for (slot, pid) in buf.pids[..n].iter_mut().zip(1..) {
             *slot = pid;
         }
         Ok(n)
@@ -57,7 +57,7 @@ fn a_failing_fill_is_an_error_not_a_short_list() {
 /// refusal path is pinned separately, in `doubling_then_refusal_ends_in_an_error`.
 #[skuld::test]
 fn an_immediate_overflow_ends_in_an_error_without_allocating() {
-    let err = collect_pids(libc::c_int::MAX as usize, |buf| Ok(buf.len()), allocate_pids)
+    let err = collect_pids(libc::c_int::MAX as usize, |buf| Ok(buf.pids.len()), allocate_pids)
         .expect_err("a pid count this large cannot be described in the size argument");
     assert!(
         err.to_string().contains("int size argument"),
@@ -68,14 +68,14 @@ fn an_immediate_overflow_ends_in_an_error_without_allocating() {
 /// A synthetic `allocate` step with a tiny ceiling, so a doubling sequence can be driven to
 /// refusal in a few rounds without paying for real allocation anywhere near the true
 /// ~536M-pid boundary `size_argument_for` enforces in production.
-fn allocate_with_ceiling(limit: usize) -> impl FnMut(usize) -> std::io::Result<Vec<libc::c_int>> {
+fn allocate_with_ceiling(limit: usize) -> impl FnMut(usize) -> std::io::Result<PidBuffer> {
     move |cap| {
         if cap > limit {
             return Err(std::io::Error::other(format!(
                 "synthetic ceiling of {limit} pids exceeded"
             )));
         }
-        Ok(vec![0; cap])
+        allocate_pids(cap)
     }
 }
 
@@ -84,7 +84,7 @@ fn allocate_with_ceiling(limit: usize) -> impl FnMut(usize) -> std::io::Result<V
 /// 64 all succeed against the ceiling of 100; 128 does not.
 #[skuld::test]
 fn doubling_then_refusal_ends_in_an_error() {
-    let err = collect_pids(4, |buf| Ok(buf.len()), allocate_with_ceiling(100))
+    let err = collect_pids(4, |buf| Ok(buf.pids.len()), allocate_with_ceiling(100))
         .expect_err("a ceiling crossed after several successful rounds must still be an error");
     assert!(
         err.to_string().contains("ceiling"),
@@ -100,12 +100,61 @@ fn doubling_then_refusal_ends_in_an_error() {
 fn a_failing_allocation_is_an_error_not_an_abort() {
     let err = collect_pids(
         16,
-        |buf| Ok(buf.len()),
+        |buf| Ok(buf.pids.len()),
         |_cap| Err(std::io::Error::other("synthetic allocation failure")),
     )
     .expect_err("an allocation failure must be an Err, not an abort");
     assert!(
         err.to_string().contains("synthetic allocation failure"),
         "expected the injected allocation failure, got: {err}"
+    );
+}
+
+// Broken contracts. A build without the assertion must fail these by assertion, not loop: each
+// `fill` stops the loop on its second call.
+
+#[cfg(debug_assertions)]
+#[skuld::test]
+#[should_panic(expected = "collect_pids needs a nonzero cap")]
+fn a_zero_cap_is_a_debug_assertion() {
+    let mut fills = 0;
+    _ = collect_pids(
+        0,
+        |_| {
+            fills += 1;
+            assert_eq!(fills, 1, "a zero cap went round again");
+            Ok(0)
+        },
+        allocate_pids,
+    );
+}
+
+#[cfg(debug_assertions)]
+#[skuld::test]
+#[should_panic(expected = "allocate answers a buffer of exactly cap pids")]
+fn an_allocate_that_ignores_cap_is_a_debug_assertion() {
+    let mut fills = 0;
+    _ = collect_pids(
+        8,
+        |buf| {
+            fills += 1;
+            Ok(if fills == 1 { buf.pids.len() } else { 0 })
+        },
+        |_cap| allocate_pids(4),
+    );
+}
+
+#[cfg(debug_assertions)]
+#[skuld::test]
+#[should_panic(expected = "pids into a 4-pid buffer")]
+fn a_fill_reporting_more_than_the_buffer_holds_is_a_debug_assertion() {
+    let mut fills = 0;
+    _ = collect_pids(
+        4,
+        |buf| {
+            fills += 1;
+            Ok(if fills == 1 { buf.pids.len() + 1 } else { 0 })
+        },
+        allocate_pids,
     );
 }

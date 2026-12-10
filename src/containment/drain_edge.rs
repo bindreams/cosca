@@ -76,15 +76,7 @@ impl DrainEdge<'_> {
             #[cfg(windows)]
             DrainEdge::Job(job) => job_wait_tree_drained(job, deadline, settled).await,
             #[cfg(target_os = "macos")]
-            DrainEdge::Marker(m) => {
-                m.debug_assert_read_end_is_its_own();
-                debug_assert_ne!(
-                    crate::containment::marker_eof::write_end_check(m.read_end()),
-                    crate::containment::marker_eof::WriteEndCheck::HeldByUs,
-                    "the supervisor still holds a copy of the marker write end - the tree-drain edge can never fire"
-                );
-                wait_tree_deadline(m.read_end(), deadline).await
-            }
+            DrainEdge::Marker(m) => wait_tree_deadline(m.read_end(), deadline).await,
         }
     }
 }

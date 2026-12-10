@@ -3026,11 +3026,9 @@ fn a_marker_tree_is_actionable() {
     use crate::containment::{Containment, Mechanism, Tree};
     let (read, write) = std::io::pipe().expect("pipe");
     let handle = crate::containment::fdmarker::pipe_handle_of(write.as_fd()).expect("handle");
-    let read_handle = crate::containment::fdmarker::pipe_handle_of(read.as_fd()).expect("read handle");
     let prepared = crate::containment::fdmarker::PreparedMarker {
         read: std::os::fd::OwnedFd::from(read),
         handle,
-        read_handle,
         fd: write.as_fd().as_raw_fd(),
         kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
     };
@@ -3268,14 +3266,11 @@ fn wait_drained_reports_members_remain_then_all_markers_closed() {
     let marker = child.fd_read_end(3.into()).expect("marker read end");
     let stdin = child.fd_write_end(crate::Fd::STDIN).expect("stdin write end");
 
-    // wait_drained asserts read_handle in debug, as hard_kill/terminate do — so this uses the
-    // read end's REAL current handle for both fields, standing in for install()'s full
-    // write-end capture sequence without replicating it.
+    // A drain wait reads no handle: the read end's own stands in for install()'s write-end one.
     let handle = pipe_handle_of(marker.as_fd()).expect("handle");
     let prepared = PreparedMarker {
         read: OwnedFd::from(marker),
         handle,
-        read_handle: handle,
         fd: 3,
         kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
     };

@@ -2,6 +2,7 @@
 //! single digit and fails with "Bad fd number" past 9 — so reads go through `/dev/fd/N`
 //! (`read_fd`).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io::Read;
@@ -12,7 +13,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(not(target_os = "linux"))]
 use std::process::{Command, Stdio};
 
-use super::{install, FdMapping};
+use super::install;
 #[cfg(not(target_os = "linux"))]
 use crate::child::spawn::in_child::register_alone;
 use crate::child::spawn::in_child::InChild;
@@ -32,14 +33,14 @@ fn file_with(content: &str) -> File {
 
 /// `install` on `cmd`, as the only step of its hook.
 #[cfg(not(target_os = "linux"))]
-fn install_on(cmd: &mut Command, mappings: Vec<FdMapping>) -> std::io::Result<()> {
+fn install_on(cmd: &mut Command, mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Result<()> {
     register_alone(cmd, |steps| install(steps, mappings))
 }
 
 /// Spawn `/bin/sh -c script` with `mappings` installed exactly as a real `Command::fd()` caller
 /// would, and return its captured stdout as a `String`.
 #[cfg(not(target_os = "linux"))]
-fn run_sh(script: &str, mappings: Vec<FdMapping>) -> String {
+fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(script).stdout(Stdio::piped());
     install_on(&mut cmd, mappings).expect("install");
@@ -51,7 +52,7 @@ fn run_sh(script: &str, mappings: Vec<FdMapping>) -> String {
 /// Spawn `/bin/sh -c script` through the ordinary spawn's entry with `mappings` installed exactly as a real
 /// `Command::fd()` caller would, and return its captured stdout as a `String`.
 #[cfg(target_os = "linux")]
-fn run_sh(script: &str, mappings: Vec<FdMapping>) -> String {
+fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
     let (mut stdout_read, mut steps) = sh_steps(mappings);
     let started = crate::child::spawn::in_child::spawn_sh(script, &mut steps).expect("spawn /bin/sh");
     // The parent's copy of the stdout pipe's write end: it reads EOF once the child is done with its own.
@@ -68,13 +69,10 @@ fn run_sh(script: &str, mappings: Vec<FdMapping>) -> String {
 
 /// The steps of a child whose stdout is a pipe (its read end is returned) and whose fds are `mappings`.
 #[cfg(target_os = "linux")]
-fn sh_steps(mappings: Vec<FdMapping>) -> (std::io::PipeReader, InChild) {
+fn sh_steps(mappings: BTreeMap<RawFd, OwnedFd>) -> (std::io::PipeReader, InChild) {
     let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     let mut steps = InChild::default();
-    steps.map_stdio(super::Plan::stdio(vec![FdMapping {
-        parent_fd: OwnedFd::from(stdout_write),
-        child_fd: 1,
-    }]));
+    steps.map_stdio(super::Plan::stdio(BTreeMap::from([(1, OwnedFd::from(stdout_write))])));
     install(&mut steps, mappings).expect("install");
     (stdout_read, steps)
 }
@@ -89,19 +87,13 @@ fn read_fd(fd: RawFd) -> String {
 #[skuld::test]
 fn a_simple_mapping_lands_the_parent_fd_on_the_requested_child_number() {
     let f = file_with("hello-fd5");
-    let out = run_sh(
-        &read_fd(5),
-        vec![FdMapping {
-            parent_fd: f.into(),
-            child_fd: 5,
-        }],
-    );
+    let out = run_sh(&read_fd(5), BTreeMap::from([(5, f.into())]));
     assert_eq!(out, "hello-fd5");
 }
 
 #[skuld::test]
 fn empty_mappings_installs_nothing_and_spawns_normally() {
-    assert_eq!(run_sh("echo ok", vec![]).trim(), "ok");
+    assert_eq!(run_sh("echo ok", BTreeMap::new()).trim(), "ok");
 }
 
 // The "already on the right number" branch: CLOEXEC cleared in place, fd survives exec =====
@@ -111,13 +103,7 @@ fn a_mapping_onto_its_own_current_number_clears_cloexec_so_the_fd_survives_exec(
     let f = file_with("self-mapped");
     let owned: OwnedFd = f.into();
     let raw = owned.as_raw_fd();
-    let out = run_sh(
-        &read_fd(raw),
-        vec![FdMapping {
-            parent_fd: owned,
-            child_fd: raw,
-        }],
-    );
+    let out = run_sh(&read_fd(raw), BTreeMap::from([(raw, owned)]));
     assert_eq!(out, "self-mapped");
 }
 
@@ -138,16 +124,7 @@ fn colliding_mappings_deliver_each_files_own_content() {
     let b_raw = b_owned.as_raw_fd();
     let out = run_sh(
         &format!("{}; {}", read_fd(b_raw), read_fd(a_raw)),
-        vec![
-            FdMapping {
-                parent_fd: a_owned,
-                child_fd: b_raw,
-            },
-            FdMapping {
-                parent_fd: b_owned,
-                child_fd: a_raw,
-            },
-        ],
+        BTreeMap::from([(b_raw, a_owned), (a_raw, b_owned)]),
     );
     // a's content now lives at b's old number (a -> b_raw), and vice versa.
     assert_eq!(
@@ -171,20 +148,7 @@ fn a_three_way_rotation_of_colliding_mappings_resolves_correctly() {
     let c_raw = c_owned.as_raw_fd();
     let out = run_sh(
         &format!("{}; {}; {}", read_fd(a_raw), read_fd(b_raw), read_fd(c_raw)),
-        vec![
-            FdMapping {
-                parent_fd: c_owned,
-                child_fd: a_raw,
-            },
-            FdMapping {
-                parent_fd: a_owned,
-                child_fd: b_raw,
-            },
-            FdMapping {
-                parent_fd: b_owned,
-                child_fd: c_raw,
-            },
-        ],
+        BTreeMap::from([(a_raw, c_owned), (b_raw, a_owned), (c_raw, b_owned)]),
     );
     assert_eq!(out, "CCCAAABBB");
 }
@@ -233,10 +197,7 @@ fn without_preserve_the_fd_is_closed_at_exec() {
 #[skuld::test]
 fn an_i32_max_child_fd_fails_at_spawn_not_at_install() {
     let f = file_with("x");
-    let mapping = vec![FdMapping {
-        parent_fd: f.into(),
-        child_fd: i32::MAX,
-    }];
+    let mapping = BTreeMap::from([(i32::MAX, f.into())]);
     #[cfg(not(target_os = "linux"))]
     let err = {
         let mut cmd = Command::new("/bin/sh");
@@ -255,7 +216,7 @@ fn an_i32_max_child_fd_fails_at_spawn_not_at_install() {
 
 /// The error of the spawn of `true` with `mappings` installed, which must fail.
 #[cfg(target_os = "linux")]
-fn failed_spawn_of_true(mappings: Vec<FdMapping>) -> std::io::Error {
+fn failed_spawn_of_true(mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Error {
     let (_stdout, mut steps) = sh_steps(mappings);
     match crate::child::spawn::in_child::spawn_sh("true", &mut steps) {
         Err(err) => err,
@@ -302,10 +263,7 @@ fn an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install() {
             return;
         };
         lower_the_limit_to_256(&done);
-        let mapping = vec![FdMapping {
-            parent_fd: file_with("x").into(),
-            child_fd: 1_000_000,
-        }];
+        let mapping = BTreeMap::from([(1_000_000, file_with("x").into())]);
         let err = failed_spawn_of_true(mapping);
         assert!(err.raw_os_error().is_some(), "expected an OS error, got {err:?}");
     }
@@ -330,14 +288,8 @@ fn an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install() {
             });
         }
 
-        install_on(
-            &mut cmd,
-            vec![FdMapping {
-                parent_fd: f.into(),
-                child_fd: 1_000_000,
-            }],
-        )
-        .expect("1_000_000 must be accepted by install (representable, just not achievable)");
+        install_on(&mut cmd, BTreeMap::from([(1_000_000, f.into())]))
+            .expect("1_000_000 must be accepted by install (representable, just not achievable)");
         let err = crate::test_spawn::spawn(&mut cmd)
             .and_then(|c| c.wait_with_output())
             .expect_err("dup2 onto an unachievable fd number must fail the spawn with an Err, not abort the child");
@@ -375,22 +327,13 @@ fn a_distant_high_target_does_not_inflate_every_other_temporary_past_a_tight_rli
     let a_raw = a_owned.as_raw_fd();
     let b_raw = b_owned.as_raw_fd();
     let script = format!("{}; {}", read_fd(b_raw), read_fd(a_raw));
-    let mappings = vec![
-        FdMapping {
-            parent_fd: a_owned,
-            child_fd: b_raw,
-        },
-        FdMapping {
-            parent_fd: b_owned,
-            child_fd: a_raw,
-        },
+    let mappings = BTreeMap::from([
+        (b_raw, a_owned),
+        (a_raw, b_owned),
         // Numerically distant but still a valid fd under the 256 rlimit (0..255) — must not push
         // the swap's temporary search past the rlimit ceiling.
-        FdMapping {
-            parent_fd: c_owned,
-            child_fd: 255,
-        },
-    ];
+        (255, c_owned),
+    ]);
 
     #[cfg(target_os = "linux")]
     let stdout = {
@@ -467,14 +410,7 @@ fn a_source_starting_below_fd_3_is_moved_before_stdio_dup2_can_clobber_it() {
         ))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    install_on(
-        &mut cmd,
-        vec![FdMapping {
-            parent_fd: owned,
-            child_fd: 3,
-        }],
-    )
-    .expect("install");
+    install_on(&mut cmd, BTreeMap::from([(3, owned)])).expect("install");
 
     let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn /bin/sh");
     assert!(out.status.success(), "child failed: {out:?}");
@@ -518,24 +454,11 @@ fn a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it() 
     let (mut stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     let (mut stderr_read, stderr_write) = std::io::pipe().expect("pipe");
     let mut steps = InChild::default();
-    steps.map_stdio(super::Plan::stdio(vec![
-        FdMapping {
-            parent_fd: OwnedFd::from(stdout_write),
-            child_fd: 1,
-        },
-        FdMapping {
-            parent_fd: OwnedFd::from(stderr_write),
-            child_fd: 2,
-        },
-    ]));
-    install(
-        &mut steps,
-        vec![FdMapping {
-            parent_fd: owned,
-            child_fd: 3,
-        }],
-    )
-    .expect("install");
+    steps.map_stdio(super::Plan::stdio(BTreeMap::from([
+        (1, OwnedFd::from(stdout_write)),
+        (2, OwnedFd::from(stderr_write)),
+    ])));
+    install(&mut steps, BTreeMap::from([(3, owned)])).expect("install");
 
     let script = format!(
         // Without the relocation fd 3 is the stderr pipe, and `cat` on it would block on its own writer.
@@ -593,14 +516,7 @@ fn a_relocated_low_parent_fd_stays_open_in_the_parent_until_its_steps_drop() {
     );
 
     let mut steps = InChild::default();
-    install(
-        &mut steps,
-        vec![FdMapping {
-            parent_fd: owned,
-            child_fd: 5,
-        }],
-    )
-    .expect("install");
+    install(&mut steps, BTreeMap::from([(5, owned)])).expect("install");
 
     // fd 2, in THIS process, must still be a live descriptor right after `install` returns —
     // freeing it earlier is exactly the bug: it must stay open until `steps` itself (and the

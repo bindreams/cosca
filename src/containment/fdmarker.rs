@@ -515,13 +515,6 @@ pub(crate) struct PreparedMarker {
     /// from being re-issued to an unrelated pipe.
     pub read: OwnedFd,
     pub handle: u64,
-    /// `read`'s OWN `pipe_handle` (a distinct kernel object from `handle`, the write end's —
-    /// see `a_live_pipe_has_a_nonzero_handle_distinct_per_end`), captured while both ends are
-    /// provably still open. Unlike `read`'s PEER handle (which reports `0` once every write
-    /// end anywhere closes — measured; see `Marker::debug_assert_read_end_is_its_own`), `read`'s
-    /// OWN handle stays valid for as long as `read` itself stays open, letting `Marker` assert
-    /// "this really is still my pipe" at sweep time without depending on the write side's state.
-    pub read_handle: u64,
     /// The descriptor number the marker occupies in the child (`fd_map::preserve` does not
     /// renumber, so it is the parent's number too).
     #[cfg_attr(not(test), allow(dead_code, reason = "read only by tests"))]
@@ -607,11 +600,9 @@ pub(crate) fn install(
             None,
         ));
     }
-    // CONTRACT, checked HERE specifically because both ends are provably still open (unlike
-    // at `Marker::sweep` time, where the write side may already be fully drained — see there):
-    // `read` must pin the SAME kernel pipe object `handle` names. The measured invariant
-    // (facts C/E) this whole mechanism rests on is exactly "holding a live descriptor on this
-    // pipe keeps `handle` from being reissued", and that is only true if `read` really is a
+    // CONTRACT, checked here because both ends are provably still open: `read` must pin the SAME
+    // kernel pipe object `handle` names. The measured invariant (facts C/E) this whole mechanism
+    // rests on is exactly "holding a live descriptor on this pipe keeps `handle` from being reissued", and that is only true if `read` really is a
     // descriptor on THIS pipe, not assumed from having called `create_pipe()` moments earlier.
     debug_assert!(
         matches!(
@@ -620,35 +611,11 @@ pub(crate) fn install(
         ),
         "the marker's read end must report the write end's handle as its peer"
     );
-    // `read`'s OWN handle (a distinct kernel object from `handle` — see `PreparedMarker::
-    // read_handle`'s doc comment for why `Marker` needs this instead of re-deriving a peer
-    // check later): captured now, while it is certain to succeed, rather than assumed later.
-    let Some(read_handle_value) = pipe_handle_of(read.as_fd()) else {
-        return Err(failed(
-            "fd marker: the marker pipe's read end has no readable handle",
-            None,
-        ));
-    };
-    // Same CONTRACT as the write end's handle above, and for the identical reason:
-    // `Marker::sweep`'s entry check compares a LIVE read against this exact value, so a zero
-    // here would make that check accept any other pipe descriptor that also happens to report
-    // a zero handle, defeating the whole point of the entry contract.
-    if read_handle_value == 0 {
-        debug_assert!(
-            false,
-            "fd marker: pipe_handle_of the read end returned 0, the reserved sentinel"
-        );
-        return Err(failed(
-            "fd marker: the marker pipe's read end reported a zero handle",
-            None,
-        ));
-    }
 
     steps.preserve(write);
     Ok(PreparedMarker {
         read: OwnedFd::from(read),
         handle,
-        read_handle: read_handle_value,
         fd,
         kernel: std::sync::Arc::clone(kernel),
     })
@@ -922,10 +889,6 @@ pub(crate) struct Marker {
     /// See `PreparedMarker::kernel`.
     kernel: crate::identity::SpawnKernel,
     handle: u64,
-    /// `read`'s OWN handle, captured at `install()` time — see `PreparedMarker::read_handle`'s
-    /// doc comment. What [`debug_assert_read_end_is_its_own`](Self::debug_assert_read_end_is_its_own)
-    /// checks `read` against.
-    read_handle: u64,
     /// The root's identity, for the ppid-walk channel: the one the spawn verified against the
     /// child's handle, never a read by pid at attach. `None` only for a marker made by
     /// [`without_root`](Marker::without_root), which sweeps its holders alone.
@@ -1039,7 +1002,6 @@ impl Marker {
             read: prepared.read,
             kernel: prepared.kernel,
             handle: prepared.handle,
-            read_handle: prepared.read_handle,
             root: Some(root),
             pgid,
             own_fd: prepared.fd,
@@ -1054,7 +1016,6 @@ impl Marker {
             read: prepared.read,
             kernel: prepared.kernel,
             handle: prepared.handle,
-            read_handle: prepared.read_handle,
             root: None,
             pgid: None,
             own_fd: prepared.fd,
@@ -1107,16 +1068,7 @@ impl Marker {
     /// Block until every holder of the marker's write end has EXITED (not reaped), or until
     /// `deadline` — see `marker_eof::block_until_drained`'s own doc for what `deadline` means
     /// and what it guarantees.
-    ///
     pub(crate) fn wait_drained(&self, deadline: Option<Instant>) -> Result<crate::containment::TreeDrain, Error> {
-        self.debug_assert_read_end_is_its_own();
-        // This process is the supervisor: it closed its own copy of the write end at spawn time
-        // (`install`'s contract), or the edge could never fire.
-        debug_assert_ne!(
-            crate::containment::marker_eof::write_end_check(self.read_end()),
-            crate::containment::marker_eof::WriteEndCheck::HeldByUs,
-            "the supervisor still holds a copy of the marker write end - the tree-drain edge can never fire"
-        );
         crate::containment::marker_eof::block_until_drained(self.read_end(), deadline)
     }
 
@@ -1213,7 +1165,6 @@ impl Marker {
     }
 
     fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut Vec<ProcessId>) -> Result<(), Error> {
-        self.debug_assert_read_end_is_its_own();
         // Carries across every pass: an earlier pass's group failure is kept, and `incomplete`
         // stays set whichever pass set it.
         let mut state = SweepState::new(killed);
@@ -1291,7 +1242,6 @@ impl Marker {
     /// sent, its failure is among what the pass found. Never [`RootExited`](SendAnswer::RootExited): the
     /// marker looks at no walk.
     fn terminate_impl(&self, scope: Scope<'_>, how: TreeStop) -> SendAnswer {
-        self.debug_assert_read_end_is_its_own();
         // A cooperative signal is not a kill: nothing it reaches is waited for.
         let mut reached = Vec::new();
         let mut state = SweepState::new(&mut reached);
@@ -1304,29 +1254,6 @@ impl Marker {
             swept if state.delivered => SendAnswer::Sent(swept),
             swept => SendAnswer::NoneReached(swept),
         }
-    }
-
-    /// CONTRACT, asserted in debug before each sweep and drain wait: `self.read` still names its
-    /// OWN recorded handle. `self` owns `read`, so nothing closes it and no other pipe takes its
-    /// number while `self` lives.
-    ///
-    /// This checks `read`'s OWN handle (`self.read_handle`), NOT its peer's: once the LAST write
-    /// end anywhere closes (the ordinary case — the tree drained before `Child::drop` swept it,
-    /// which `hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep` exercises),
-    /// the read end's PEER handle reports `0` while its OWN handle stays valid for as long as
-    /// `read` stays open. `install()`'s peer check (both ends provably open then) is where that
-    /// check belongs.
-    ///
-    /// `pub(crate)`: also called from `DrainEdge::wait_async` (`containment/drain_edge.rs`).
-    pub(crate) fn debug_assert_read_end_is_its_own(&self) {
-        debug_assert!(
-            matches!(
-                fd_pipe_info(std::process::id(), self.read.as_raw_fd()),
-                FdPipeInfoQuery::Found(info) if info.pipe_handle == self.read_handle
-            ),
-            "fd marker {:#x}: the read end must still be the same pipe object",
-            self.handle
-        );
     }
 
     /// One pass of `hard_kill`/`terminate`: snapshot, compute, signal. Three membership

@@ -90,19 +90,20 @@ fn interpret_written(written: libc::c_int) -> std::io::Result<usize> {
     Ok(written as usize)
 }
 
-/// One `proc_listallpids` fill into `pids`, answering in PIDS (see [`capacity_for`]).
-///
-/// `pids` comes from [`allocate_pids`], which refused a length `size_argument_for` cannot
-/// describe.
-fn fill_from_kernel(pids: &mut [libc::c_int]) -> std::io::Result<usize> {
-    let buf_bytes = size_argument_for(pids.len());
-    debug_assert!(buf_bytes.is_ok(), "allocate_pids refuses a {}-pid buffer", pids.len());
-    // Clamped, never wrapped: a size below the buffer's stays in bounds.
-    let buf_bytes = buf_bytes.unwrap_or(libc::c_int::MAX);
-    // SAFETY: `pids` owns at least `buf_bytes` writable bytes (`size_argument_for` derives
-    // the size from the slice's own length, and the clamp only lowers it); proc_listallpids
-    // writes c_ints into it and never past the size it is given.
-    let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut libc::c_void, buf_bytes) };
+/// A pid buffer, as [`allocate_pids`] made it.
+#[derive(Debug)]
+struct PidBuffer {
+    pids: Vec<libc::c_int>,
+    /// `pids`' length in bytes, as `proc_listallpids`' size argument ([`size_argument_for`]).
+    size_argument: libc::c_int,
+}
+
+/// One `proc_listallpids` fill into `buf`, answering in PIDS (see [`capacity_for`]).
+fn fill_from_kernel(buf: &mut PidBuffer) -> std::io::Result<usize> {
+    // SAFETY: `buf.pids` owns `buf.size_argument` writable bytes (`allocate_pids` computed the
+    // size from the length it allocated); proc_listallpids writes c_ints into it and never past
+    // the size it is given.
+    let written = unsafe { libc::proc_listallpids(buf.pids.as_mut_ptr().cast(), buf.size_argument) };
     interpret_written(written)
 }
 
@@ -115,9 +116,8 @@ fn fill_from_kernel(pids: &mut [libc::c_int]) -> std::io::Result<usize> {
 /// ask again with more room. This is why a fixed headroom is not enough: it narrows the
 /// window in which the answer is a silent truncation instead of closing it.
 ///
-/// Termination is by real conditions, never a counter. Each round doubles the capacity
-/// actually produced (`pids.len()`, not the `cap` requested), so either the
-/// kernel's answer fits (the process table is bounded by `maxproc`) or the byte size stops
+/// Termination is by real conditions, never a counter. Each round doubles the capacity, so either
+/// the kernel's answer fits (the process table is bounded by `maxproc`) or the byte size stops
 /// fitting in an `int` and `allocate` errors. The production `allocate_pids` checks the size
 /// BEFORE allocating, so the error is reachable without first attempting the allocation it
 /// would have rejected, and doubling cannot overflow because `size_argument_for` refuses
@@ -137,29 +137,25 @@ fn fill_from_kernel(pids: &mut [libc::c_int]) -> std::io::Result<usize> {
 /// zero or non-growing buffer would never end the loop.
 fn collect_pids(
     mut cap: usize,
-    mut fill: impl FnMut(&mut [libc::c_int]) -> std::io::Result<usize>,
-    mut allocate: impl FnMut(usize) -> std::io::Result<Vec<libc::c_int>>,
+    mut fill: impl FnMut(&mut PidBuffer) -> std::io::Result<usize>,
+    mut allocate: impl FnMut(usize) -> std::io::Result<PidBuffer>,
 ) -> std::io::Result<Filled> {
+    debug_assert!(cap > 0, "collect_pids needs a nonzero cap");
     let mut rounds = 0;
-    let mut prev = 0;
     loop {
         rounds += 1;
-        let mut pids = allocate(cap)?;
-        let n = pids.len();
-        debug_assert!(
-            n > prev,
-            "allocate gives a buffer larger than the last ({prev}) for a nonzero, growing cap, got {n}"
-        );
-        prev = n;
+        let mut buf = allocate(cap)?;
+        let n = buf.pids.len();
+        debug_assert_eq!(n, cap, "allocate answers a buffer of exactly cap pids");
 
-        let written = fill(&mut pids)?;
+        let written = fill(&mut buf)?;
         debug_assert!(written <= n, "fill wrote {written} pids into a {n}-pid buffer");
         if written < n {
-            pids.truncate(written);
-            return Ok(Filled { pids, rounds });
+            buf.pids.truncate(written);
+            return Ok(Filled { pids: buf.pids, rounds });
         }
         // The buffer was the limit (or exactly matched it) — ask again with room.
-        cap = n * 2;
+        cap *= 2;
     }
 }
 
@@ -168,8 +164,8 @@ fn collect_pids(
 /// the listing's caller reports (`process_parents`: `Unassessable`; `snapshot`: a blind
 /// pass) rather than the abort `handle_alloc_error` would take. `resize` after a
 /// successful reservation cannot reallocate, so it cannot abort either.
-fn allocate_pids(cap: usize) -> std::io::Result<Vec<libc::c_int>> {
-    size_argument_for(cap)?;
+fn allocate_pids(cap: usize) -> std::io::Result<PidBuffer> {
+    let size_argument = size_argument_for(cap)?;
     let mut pids: Vec<libc::c_int> = Vec::new();
     pids.try_reserve_exact(cap).map_err(|e| {
         crate::error::io_context(
@@ -178,7 +174,7 @@ fn allocate_pids(cap: usize) -> std::io::Result<Vec<libc::c_int>> {
         )
     })?;
     pids.resize(cap, 0);
-    Ok(pids)
+    Ok(PidBuffer { pids, size_argument })
 }
 
 /// The two live syscalls wired together. Separate from [`host_pids`] so tests can see the

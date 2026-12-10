@@ -4,6 +4,7 @@
 //! Each row runs in a process of its own: it fills the descriptor table and closes std fds.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -385,10 +386,7 @@ fn start_placed_expecting(
 fn failing_fd_map(steps: &mut InChild) {
     crate::child::spawn::fd_map::install(
         steps,
-        vec![crate::child::spawn::fd_map::FdMapping {
-            parent_fd: File::open("/dev/null").expect("open /dev/null").into(),
-            child_fd: i32::MAX,
-        }],
+        BTreeMap::from([(i32::MAX, File::open("/dev/null").expect("open /dev/null").into())]),
     )
     .expect("install the mapping");
 }
