@@ -1649,7 +1649,7 @@ fn resolve_into_fork(
     steps: &mut in_child::InChild,
     fds: &BTreeMap<Fd, ResolvedStdio>,
 ) -> Result<BTreeMap<Fd, ParentEnd>, Error> {
-    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read(fds))?;
+    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read())?;
     let stdio = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
         .into_iter()
         .map(|slot| {
@@ -1679,7 +1679,7 @@ pub(crate) fn resolve_into_std(
         fds.keys().all(|f| f.raw() < 3),
         "an fd >= 3 routes to the raw backend, never the std path"
     );
-    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read(fds))?;
+    let (mut child_ends, parent_ends) = resolve_stdio(fds, &mut ParentStd::read())?;
     for slot in [Fd::STDIN, Fd::STDOUT, Fd::STDERR] {
         let end = child_ends
             .remove(&slot)
@@ -1813,21 +1813,21 @@ fn inherit_end(slot: Fd, parent_std: &mut ParentStd) -> Result<ChildEnd, Error> 
         };
         match std_slot {
             StdSlot::Null => Ok(ChildEnd::absent()),
-            StdSlot::Live(copy) => copy
-                .take()
-                .expect("ParentStd::read dups each std slot that inherits, and its end is made once")
-                .map(ChildEnd::from)
-                .map_err(Error::Io),
+            StdSlot::Live(copy) => {
+                debug_assert!(copy.is_some(), "resolve_stdio makes each slot's end once");
+                copy.take()
+                    .map_or_else(|| Ok(ChildEnd::absent()), |c| c.map(ChildEnd::from).map_err(Error::Io))
+            }
         }
     }
 }
 
 /// This process's stdin, stdout and stderr handles as read when a spawn began.
 ///
-/// Read once per spawn, before any slot's end is made: each slot that inherits holds its own dup of
-/// the handle, which becomes the child's end, and the Windows `STARTF_USESTDHANDLES` decision reads
-/// their null-ness, so a concurrent `SetStdHandle`, or a `CloseHandle` of the handle it replaced,
-/// cannot change either. Empty off Windows.
+/// Read once per spawn, before any slot's end is made: it holds its own dup of each non-null handle,
+/// which becomes the child's end of a slot that inherits, and the Windows `STARTF_USESTDHANDLES`
+/// decision reads their null-ness, so a concurrent `SetStdHandle`, or a `CloseHandle` of the handle
+/// it replaced, cannot change either. Empty off Windows.
 pub(crate) struct ParentStd {
     #[cfg(windows)]
     slots: [StdSlot; 3],
@@ -1838,34 +1838,32 @@ pub(crate) struct ParentStd {
 enum StdSlot {
     /// Null (a GUI process's or a service's; `std` reports -1 as null): an inherited end is absent.
     Null,
-    /// Non-null. For a slot that inherits, the dup made at the read, or why it failed, until
-    /// [`inherit_end`] takes it; `None` for any other slot, or once taken.
+    /// Non-null: the dup made at the read, or why it failed, until [`inherit_end`] takes it.
     Live(Option<std::io::Result<std::os::windows::io::OwnedHandle>>),
 }
 
 impl ParentStd {
-    /// Reads the three std handles, and dups the non-null ones whose slot inherits in `fds` (an
-    /// unconfigured std slot inherits). A dup that fails fails only the slot that inherits.
-    #[cfg_attr(not(windows), allow(unused_variables, reason = "only Windows dups the handles here"))]
-    pub(crate) fn read(fds: &BTreeMap<Fd, ResolvedStdio>) -> ParentStd {
+    /// Reads the three std handles and dups each non-null one. Which slots inherit is
+    /// [`resolve_non_merge`]'s decision alone: a copy no slot takes is closed with this value, and a
+    /// dup that failed fails only a slot that inherits.
+    pub(crate) fn read() -> ParentStd {
         #[cfg(windows)]
         {
             use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
-            let slot = |fd: Fd, h: BorrowedHandle<'_>| {
+            let slot = |h: BorrowedHandle<'_>| {
                 if h.as_raw_handle().is_null() {
                     return StdSlot::Null;
                 }
-                let inherits = matches!(fds.get(&fd), None | Some(ResolvedStdio::Inherit));
                 // `as_handle` read the handle with `GetStdHandle`: a `SetStdHandle` and `CloseHandle`
                 // on another thread before this dup reach it, as they reach `std`'s own uses of it.
-                StdSlot::Live(inherits.then(|| h.try_clone_to_owned()))
+                StdSlot::Live(Some(h.try_clone_to_owned()))
             };
             let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
             ParentStd {
                 slots: [
-                    slot(Fd::STDIN, stdin.as_handle()),
-                    slot(Fd::STDOUT, stdout.as_handle()),
-                    slot(Fd::STDERR, stderr.as_handle()),
+                    slot(stdin.as_handle()),
+                    slot(stdout.as_handle()),
+                    slot(stderr.as_handle()),
                 ],
             }
         }

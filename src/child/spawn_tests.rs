@@ -2306,7 +2306,7 @@ fn an_inherited_std_end_is_the_handle_parent_std_read() {
     let stdin = StdinSwap::new();
     let file = tempfile::tempfile().expect("tempfile");
     stdin.set(file.as_raw_handle());
-    let mut parent = super::ParentStd::read(&std::collections::BTreeMap::new());
+    let mut parent = super::ParentStd::read();
     stdin.set(std::ptr::null_mut());
 
     let end = super::inherit_end(crate::stdio::Fd::STDIN, &mut parent).expect("inherit stdin");
@@ -2333,7 +2333,7 @@ fn an_inherited_std_end_outlives_the_std_handle_being_swapped_and_closed() {
     // Opened before `old` closes, so it cannot take `old`'s handle value.
     let new = tempfile::tempfile().expect("tempfile");
     stdin.set(old.as_raw_handle());
-    let mut parent = super::ParentStd::read(&std::collections::BTreeMap::new());
+    let mut parent = super::ParentStd::read();
     stdin.set(new.as_raw_handle());
     drop(old);
 

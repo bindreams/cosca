@@ -142,7 +142,7 @@ pub(crate) fn spawn_raw(
     ensure_fd_table_fits(&fds).not_started()?;
 
     // Resolve 0/1/2 (always) plus any configured fd >= 3. `resolve_stdio` rejects inherit on fd >= 3.
-    let mut parent_std = ParentStd::read(&fds);
+    let mut parent_std = ParentStd::read();
     let (child_ends, parent_ends) = resolve_stdio(&fds, &mut parent_std).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
