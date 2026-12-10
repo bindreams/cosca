@@ -2787,13 +2787,21 @@ pub(crate) use batch_gate::reject_batch_path;
 #[path = "spawn/fd_map.rs"]
 pub(crate) mod fd_map;
 
-// The environment a unix child gets, and the one search that reads its `PATH`.
+// The environment a unix child gets; the one search that reads its `PATH`, and what the child's exec is
+// given, built in the parent.
 #[cfg(unix)]
 #[path = "spawn/child_env.rs"]
 pub(crate) mod child_env;
 #[cfg(unix)]
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        dead_code,
+        reason = "macOS's start-suspended exec step is the first there to exec a Program"
+    )
+)]
 #[path = "spawn/program.rs"]
-mod program;
+pub(crate) mod program;
 
 // Every in-child step of a spawn: one `pre_exec` hook on macOS, the steps of the fork-exec core on Linux.
 #[cfg(unix)]

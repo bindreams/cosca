@@ -5,9 +5,10 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::process::{pidfd_send_signal, waitid, Signal, WaitId, WaitIdOptions};
 
 use super::{
-    channel, spawn, Failure, Program, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status,
-    StepFailure, INDEX_RECORDS,
+    channel, spawn, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure,
+    INDEX_RECORDS,
 };
+use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};

@@ -3081,7 +3081,8 @@ fn take_placement_reads_the_childs_state_before_cgroup_procs() {
 /// `procs_fd` and then `/bin/true`, with the core's status channel to read.
 #[cfg(target_os = "linux")]
 fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::child::spawn::fork_exec::Spawned {
-    use crate::child::spawn::fork_exec::{spawn, Program, StepFailure};
+    use crate::child::spawn::fork_exec::{spawn, StepFailure};
+    use crate::child::spawn::program::Program;
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
     use std::ffi::OsStr;
 
@@ -3228,7 +3229,8 @@ fn a_write_that_wrote_nothing_is_reported_as_failed() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_placement_whose_report_cannot_be_written_ends_the_child() {
-    use crate::child::spawn::fork_exec::{spawn, Program, Progress};
+    use crate::child::spawn::fork_exec::{spawn, Progress};
+    use crate::child::spawn::program::Program;
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
     use std::ffi::OsStr;
     use std::os::fd::AsRawFd;
