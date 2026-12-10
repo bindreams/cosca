@@ -199,18 +199,17 @@ async fn a_failure_after_the_spawn_leaves_a_child_that_opted_out() {
     drop(exit);
 }
 
-/// A child whose teardown after a failed run had its kills refused, handed back as the caller gets it,
-/// with the child's id, the [`ExitGuard`] that releases it and waits for its exit, and the log mark from
-/// before the teardown. The refusals are stated to the child's process (`FakeProcess`) over the real
-/// one: the teardown's kill, then the one a let-go drop makes.
-async fn handed_back_after_refused_kills() -> (crate::Unreaped, crate::identity::ProcessId, ExitGuard, usize) {
+/// A child whose teardown after a failed run had its kill refused (scripted with `FakeProcess` over
+/// the real process), handed back as the caller gets it, with the child's id, the [`ExitGuard`] that
+/// releases it and waits for its exit, and the log mark from before the teardown.
+async fn handed_back_after_a_refused_kill() -> (crate::Unreaped, crate::identity::ProcessId, ExitGuard, usize) {
     crate::tokio::test_runtime::assert_current_thread();
     crate::log_capture::install();
     let (mut child, writer) = held_uncontained_blocker_async(true).await;
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let exit = ExitGuard::new(Some(writer), id);
     let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    child.inner.proc.script_over(|f| f.signals([refused(), refused()]));
+    child.inner.proc.script_over(|f| f.signals([refused()]));
     let mark = crate::log_capture::mark();
 
     let error = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), child).await;
@@ -242,7 +241,7 @@ async fn handed_back_after_refused_kills() -> (crate::Unreaped, crate::identity:
 /// `Child::drop`.
 #[skuld::test]
 async fn a_failure_after_the_spawn_whose_kill_is_refused_hands_the_child_back_and_warns() {
-    let (unreaped, id, exit, mark) = handed_back_after_refused_kills().await;
+    let (unreaped, id, exit, mark) = handed_back_after_a_refused_kill().await;
 
     assert_eq!(unreaped.pid(), Some(id.pid()));
     let warns = crate::log_capture::records_since(mark, "handed back to the caller");
@@ -265,7 +264,7 @@ async fn a_failure_after_the_spawn_whose_kill_is_refused_hands_the_child_back_an
 /// Mutant: the hand-back builds its `Unreaped` with the sync drop kind.
 #[skuld::test]
 async fn the_child_a_failed_async_run_hands_back_is_let_go_when_dropped() {
-    let (unreaped, _id, exit, mark) = handed_back_after_refused_kills().await;
+    let (unreaped, _id, exit, mark) = handed_back_after_a_refused_kill().await;
     drop(exit);
 
     drop(unreaped);

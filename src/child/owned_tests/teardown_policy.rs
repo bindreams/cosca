@@ -197,16 +197,17 @@ mod failed_spawn {
     }
 
     /// The `Unreaped` a failed spawn hands back does what the spawn's policy says when dropped: under
-    /// `LetGo` one more kill, and no wait.
+    /// `LetGo` one look, which reaps the exited child, and no wait.
     ///
     /// Mutant: `say_failed_spawn` hands `Unreaped::new` the sync drop kind.
     #[skuld::test]
     fn the_unreaped_a_failed_spawn_hands_back_does_what_its_policy_says_on_drop() {
+        crate::log_capture::install();
         let mut fake = None;
         // The kill is scripted: the child runs until `stdin` closes, below.
         let (owned, stdin) = held_owned_blocker(|f| {
             fake = Some(f.clone());
-            f.signals([Ok(Sent::Delivered), Ok(Sent::Delivered)])
+            f.signals([Ok(Sent::Delivered)])
                 .reaps([ReapAnswer::Err(std::io::ErrorKind::Other)])
         });
         let fake = fake.expect("the script ran");
@@ -225,11 +226,17 @@ mod failed_spawn {
         );
         let handed_back = torn.unreaped.expect("a child whose wait failed is handed back");
         assert_eq!(fake.signal_calls(), [Sig::Kill], "the teardown's own kill");
-        // So that a drop that waits ends with the child, not never.
+        // The guard releases the child and waits for its exit: the drop's look reaps it, and a mutant
+        // that waits still returns.
         drop(exit);
+        let mark = crate::log_capture::mark();
 
         drop(handed_back);
 
-        assert_eq!(fake.signal_calls(), [Sig::Kill, Sig::Kill], "the drop's kill");
+        let warns = crate::log_capture::warns_since(mark, "");
+        assert!(
+            matches!(warns.as_slice(), [said] if said.contains("dropped without wait or leak: reaped it")),
+            "{warns:?}"
+        );
     }
 }

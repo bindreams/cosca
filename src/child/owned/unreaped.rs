@@ -4,7 +4,7 @@
 use std::process::ExitStatus;
 
 use super::slot::ChildSlot;
-use super::teardown::{kill_refused, Disposition, LEAVING_RUNNING, LEFT};
+use super::teardown::{Disposition, LEFT};
 use super::OwnedChild;
 #[cfg(feature = "tokio")]
 use crate::child::lifecycle::unbounded_status;
@@ -12,7 +12,6 @@ use crate::child::lifecycle::{wait_for_status, wait_to_exit, Orphaned, Settlemen
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::os_process::child_named;
-use crate::signal::{Sent, Sig};
 
 /// A child a failed spawn, or a [`Command::status`](crate::Command::status),
 /// [`output`](crate::Command::output) or [`read`](crate::Command::read) (sync or tokio) that failed
@@ -59,15 +58,14 @@ pub struct Unreaped {
 pub(crate) enum DropKind {
     /// Block until the child exits and reap it; while the thread is panicking, give it up and warn.
     Wait,
-    /// Kill it once more (not a front), look once without waiting and reap it if it exited; warn
-    /// once naming the pid, and if it was not reaped, give it up, unreaped. A child someone else
-    /// reaped is logged at `debug` instead, unless the kill was refused.
+    /// Look once without waiting and reap it if it exited; warn once naming the pid, and if it was
+    /// not reaped, give it up. A child someone else reaped is logged at `debug` instead.
     LetGo,
 }
 
 impl Unreaped {
     /// Own `child`, whose identity the spawn read as `id`, if it did. Its drop does what `drop_kind`
-    /// says (the spawn's, [`SpawnPolicy::unreaped_drop`]); an elevation front is sent no kill.
+    /// says (the spawn's, [`SpawnPolicy::unreaped_drop`]).
     ///
     /// [`SpawnPolicy::unreaped_drop`]: crate::child::spawn::policy::SpawnPolicy::unreaped_drop
     pub(crate) fn new(child: OwnedChild, id: Option<ProcessId>, drop_kind: DropKind) -> Unreaped {
@@ -96,11 +94,10 @@ impl Unreaped {
     }
 
     /// [`wait`](Unreaped::wait), awaited: the same status and errors, without blocking the runtime
-    /// thread. Dropping the future, polled or not, lets the child go, warned: it kills the child
-    /// once more (a front, which is sent nothing, excepted), looks at it once without waiting and
-    /// reaps it if it exited. It warns once naming the pid, except a child someone else reaped,
-    /// which is logged at `debug` (a refused kill is warned regardless); a child not reaped is
-    /// given up (a zombie once it exits).
+    /// thread. Dropping the future, polled or not, lets the child go: it sends no kill, looks at
+    /// the child once without waiting and reaps it if it exited. It warns once naming the pid,
+    /// except a child someone else reaped, which is logged at `debug`; a child not reaped is given
+    /// up (a zombie once it exits).
     ///
     /// Needs the `tokio` feature. Portable code needs a runtime with the IO and time drivers (the
     /// `#[tokio::main]` / `#[tokio::test]` defaults): on Unix a runtime missing either makes tokio
@@ -135,57 +132,24 @@ fn reaped_it(status: ExitStatus) -> String {
     format!("reaped it ({status})")
 }
 
-/// The one line of a [`LetGo`](DropKind::LetGo) drop, and its level: `kill` is what the kill
-/// answered (`None`: none was sent, a front) and `look` the one look at the present moment after it
-/// (never given the kill: it has a deadline, and a settlement after a kill has none). Every case is
-/// worded here and nowhere else.
-///
-/// - The level is `warn`, except a child someone else reaped, which is `debug` (principle 7), and
-///   a refused kill, which is at least `warn` whatever the look found.
-/// - The kill is said whenever one was attempted, a refusal with its error.
-/// - A child the look did not collect says where it goes: given up, so nothing waits for it
-///   ([`LEFT`], [`LEAVING_RUNNING`]). A kill that found nothing to signal never calls the child
-///   running: it says what is known, that the look saw no exit yet.
-pub(crate) fn let_go_line(
-    pid: Option<u32>,
-    kill: Option<&Result<Sent, Error>>,
-    look: &Settlement,
-) -> (log::Level, String) {
+/// The one line of a [`LetGo`](DropKind::LetGo) drop, and its level, from its one `look` at the
+/// present moment: `warn`, except a child someone else reaped, which is `debug` (principle 7).
+pub(crate) fn let_go_line(pid: Option<u32>, look: &Settlement) -> (log::Level, String) {
     let dropped = dropped(&child_named(pid));
-    let subject = match kill {
-        None => dropped,
-        Some(Ok(Sent::Delivered | Sent::Exited)) => format!("{dropped} (killed it)"),
-        Some(Ok(Sent::Gone)) => format!("{dropped} (its kill found nothing to signal)"),
-        Some(Err(refused)) => format!("{dropped} and {}", kill_refused(&crate::error::Report(refused))),
-    };
-    let (level, line) = match look.status() {
-        Some(status) => (log::Level::Warn, format!("{subject}: {}", reaped_it(status))),
-        None => {
-            let running = match kill {
-                Some(Ok(Sent::Delivered | Sent::Exited)) => format!("{subject}; it had not exited yet{LEFT}"),
-                Some(Ok(Sent::Gone)) => format!("{subject}; the look saw no exit yet{LEFT}"),
-                _ => format!("{subject}{LEAVING_RUNNING}"),
-            };
-            let said = look.wording(&subject, Some(&running), Some(Disposition::Leave));
-            (said.level(), said.text().to_owned())
-        }
-    };
-    // Principle 7: a failed kill logs at least at `warn`.
-    let level = if matches!(kill, Some(Err(_))) {
-        level.min(log::Level::Warn)
-    } else {
-        level
-    };
-    (level, line)
+    if let Some(status) = look.status() {
+        return (log::Level::Warn, format!("{dropped}: {}", reaped_it(status)));
+    }
+    let running = format!("{dropped}; it had not exited yet{LEFT}");
+    let said = look.wording(&dropped, Some(&running), Some(Disposition::Leave));
+    (said.level(), said.text().to_owned())
 }
 
 impl Unreaped {
-    /// The [`LetGo`](DropKind::LetGo) drop: the one kill (a front is sent none), the one look, and
-    /// the one line [`let_go_line`] words.
+    /// The [`LetGo`](DropKind::LetGo) drop. It sends no kill: that was the teardown's, which handed
+    /// the child back.
     fn let_go(&self, child: &OwnedChild) {
-        let kill = child.tracked_kind().front().is_none().then(|| child.signal(Sig::Kill));
         let look = Settlement::new(child.wait(Some(crate::wait::now())), false);
-        let (level, line) = let_go_line(child.pid(), kill.as_ref(), &look);
+        let (level, line) = let_go_line(child.pid(), &look);
         log::log!(level, "{line}");
     }
 }
