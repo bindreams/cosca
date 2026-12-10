@@ -39,10 +39,8 @@ use crate::windows::{Path, PathBuf};
 ///   either path can change it. An object with no such id is an
 ///   [`Unsupported`](io::ErrorKind::Unsupported) error naming the path, with the query's OS error
 ///   as its source: a device such as `\\.\NUL`, and any path on a WSL share (`\\wsl.localhost`,
-///   `\\wsl$`) or a WinFsp/FUSE mount (such as rclone's). The comparison is never weakened to the
-///   64-bit index of `GetFileInformationByHandle`: no volume states that it is unique, and on a WSL
-///   share it is the Linux inode number with volume serial 0, so `\proc` and `\run` would compare
-///   equal.
+///   `\\wsl$`) or a WinFsp/FUSE mount (such as rclone's). The comparison never falls back to the
+///   64-bit index of `GetFileInformationByHandle`, which is not unique.
 /// - **Linux and Android:** both files are opened with `O_PATH` and `(st_dev, st_ino)` is read from
 ///   the open files, so no change to either path while it runs can change the answer. A FIFO is not
 ///   opened.
@@ -344,23 +342,27 @@ mod identity {
                 size_of::<FILE_ID_INFO>() as u32,
             )
         }
-        .map_err(|e| {
-            let e = win32_error(e);
-            // INVALID_FUNCTION (a volume handle), NOT_SUPPORTED (a WSL share), INVALID_PARAMETER (a
-            // device, the pipe root, a WinFsp mount).
-            if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    NoFileId {
-                        path: p.to_owned(),
-                        source: e,
-                    },
-                )
-            } else {
-                e
-            }
-        })?;
+        .map_err(|e| file_id_error(win32_error(e), p))?;
         Ok(info)
+    }
+
+    /// `e`, a failed `FileIdInfo` query of `p`: an [`Unsupported`](io::ErrorKind::Unsupported)
+    /// [`NoFileId`] where its code says the object or its volume has no id, else `e` unchanged.
+    #[cfg(windows)]
+    pub(super) fn file_id_error(e: io::Error, p: &Path) -> io::Error {
+        // INVALID_FUNCTION (a volume handle), NOT_SUPPORTED (a WSL share), INVALID_PARAMETER (a
+        // device, the pipe root, a WinFsp mount).
+        if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoFileId {
+                    path: p.to_owned(),
+                    source: e,
+                },
+            )
+        } else {
+            e
+        }
     }
 }
 

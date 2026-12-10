@@ -327,7 +327,6 @@ jobs:
         run: ${{ matrix.nextest }} release cargo nextest run --locked --release --lib --target ${{ matrix.target }}
 
 
-      # The same lane with `tokio`.
       - name: Build unit tests (release — debug_assertions off, tokio feature)
         if: matrix.os == 'darwin' || matrix.os == 'linux'
         run: cargo nextest run --locked --no-run --release --lib --features tokio --target ${{ matrix.target }} --profile ci

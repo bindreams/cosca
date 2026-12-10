@@ -600,10 +600,8 @@ pub(crate) fn install(
             None,
         ));
     }
-    // CONTRACT, checked here because both ends are provably still open: `read` must pin the SAME
-    // kernel pipe object `handle` names. The measured invariant (facts C/E) this whole mechanism
-    // rests on is exactly "holding a live descriptor on this pipe keeps `handle` from being reissued", and that is only true if `read` really is a
-    // descriptor on THIS pipe, not assumed from having called `create_pipe()` moments earlier.
+    // CONTRACT, checked while both ends are still open: `read` must be on the pipe `handle` names,
+    // because holding `read` is what keeps `handle` from being reissued.
     debug_assert!(
         matches!(
             fd_pipe_info(std::process::id(), read.as_raw_fd()),

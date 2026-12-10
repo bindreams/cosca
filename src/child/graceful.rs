@@ -187,11 +187,10 @@ impl Child {
         ))
     }
 
-    /// What the lone shutdown goes on from once the action answered `stopped`. A refused last send the
-    /// action went on after is logged at `debug`.
-    ///
-    /// `Err`: the action's error, which ends the call. `Ok`: the action's `TimedOut` when it ran into the call's
-    /// deadline ([`StopTarget::ran_into_deadline`]), which the call goes on to the kill after.
+    /// How the lone shutdown proceeds after the action answered `stopped`. `Err` ends the call.
+    /// `Ok(Some)` is the action's `TimedOut` from running into the call's deadline
+    /// ([`StopTarget::ran_into_deadline`]) and `Ok(None)` is success; both go on to the grace and kill.
+    /// A refused last send is logged at `debug`.
     pub(crate) fn after_root_stop(
         &self,
         target: StopTarget<'_>,
@@ -262,10 +261,8 @@ impl Child {
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) with the `ECHILD` as its
     /// `source()` and no warn, as [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) does.
     ///
-    /// **macOS, a root launchd holds** is a zombie. The stop signal goes through its audit token and
-    /// reaches nothing. An exit the grace watch saw is followed by no kill; a kill after a watch that did
-    /// not see it goes through the audit token too. The root is not waited on, nothing warns, and the
-    /// call returns `Unassessable` saying its exit status cannot be collected.
+    /// **macOS, a root launchd holds** is a zombie: no signal reaches anything, nothing waits or warns,
+    /// and the call returns `Unassessable` saying its exit status cannot be collected.
     ///
     /// **The wait for the killed root has no bound.** A caller that cannot wait for it without one uses
     /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout), which bounds every wait of the call by
