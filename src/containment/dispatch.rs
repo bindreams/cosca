@@ -1443,15 +1443,38 @@ pub(crate) fn windows_contain_setup(req: &ContainRequest, is_root: bool) -> Wind
 
 /// Whether the child's environment carries the nesting marker: it is the root of a tree, and the request
 /// marks. A nested spawn inherits the marker it found.
+#[cfg(windows)]
 fn marks_environment(req: &ContainRequest, is_root: bool) -> bool {
     is_root && req.nesting == Nesting::Mark
 }
 
-/// Unix: whether a spawn of `req` gives its child the nesting marker, for an inherited environment that
-/// carries it or not (`marker_present`).
+/// What a unix spawn does to the nesting marker in its child's environment, after the caller's env ops.
 #[cfg(unix)]
-pub(crate) fn marks_child_environment(req: &ContainRequest, marker_present: bool) -> bool {
-    req.mode.is_some() && marks_environment(req, is_root_spawn(marker_present, req.mode))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerOp {
+    /// The child's environment has the marker exactly when the inherited one does.
+    Keep,
+    /// The child gets the marker.
+    Set,
+    /// The child loses an inherited marker.
+    Remove,
+}
+
+/// Unix: what a spawn of `req` does to the nesting marker, for an inherited environment that carries it
+/// or not (`marker_present`).
+///
+/// A contained root's child has the marker exactly when the root marks: an opaque root, here a nested
+/// `Session`, removes the one it inherited. Any other spawn keeps what it inherited.
+#[cfg(unix)]
+pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> MarkerOp {
+    if req.mode.is_none() || !is_root_spawn(marker_present, req.mode) {
+        return MarkerOp::Keep;
+    }
+    match req.nesting {
+        Nesting::Mark => MarkerOp::Set,
+        Nesting::Opaque if marker_present => MarkerOp::Remove,
+        Nesting::Opaque => MarkerOp::Keep,
+    }
 }
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. On Unix, what the child

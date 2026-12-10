@@ -397,8 +397,6 @@ mod root;
 
 #[path = "containment/skip.rs"]
 mod skip;
-#[cfg(unix)]
-pub(crate) use dispatch::marks_child_environment;
 #[cfg(target_os = "linux")]
 pub(crate) use dispatch::ChildHandle;
 #[cfg(unix)]
@@ -408,6 +406,8 @@ pub(crate) use dispatch::DropView;
     reason = "not every re-exported name here is consumed on every target/feature combination; re-exporting uniformly beats per-item cfg_attr gating"
 )]
 pub(crate) use dispatch::{attach, prepare, Attachment, Prepared, TreeKilled};
+#[cfg(unix)]
+pub(crate) use dispatch::{child_marker_op, MarkerOp};
 #[allow(
     unused_imports,
     reason = "a mechanism is named outside containment/ only by tests and the macOS late spawn"

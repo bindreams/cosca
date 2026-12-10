@@ -290,26 +290,38 @@ fn a_nested_windows_spawn_is_never_a_root() {
     }
 }
 
-/// A unix spawn gives its child the nesting marker exactly when it is contained, a root (the inherited
-/// environment has no marker, or the spawn is a `Session`) and marks.
+/// A unix child's environment has the nesting marker exactly when the spawn is contained, a root (the
+/// inherited environment has no marker, or the spawn is a `Session`) and marks. An opaque root takes an
+/// inherited marker out; a nested spawn keeps it.
 ///
 /// Mutants: an uncontained spawn marks; a nested non-`Session` spawn marks; a nested `Session` spawn
-/// does not; an opaque request marks.
+/// does not; an opaque request marks; an opaque nested `Session` keeps the inherited marker; a nested
+/// spawn removes it.
 #[cfg(unix)]
 #[skuld::test]
 fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
-    use crate::containment::{marks_child_environment, ContainMode, ContainRequest, Nesting};
+    use crate::containment::{child_marker_op, ContainMode, ContainRequest, MarkerOp, Nesting};
 
-    let request = |mode, nesting| ContainRequest { mode, nesting };
-    let contained = Some(ContainMode::Strongest);
-    assert!(marks_child_environment(&request(contained, Nesting::Mark), false));
-    assert!(!marks_child_environment(&request(None, Nesting::Mark), false));
-    assert!(!marks_child_environment(&request(contained, Nesting::Mark), true));
-    assert!(marks_child_environment(
-        &request(Some(ContainMode::Session), Nesting::Mark),
-        true
-    ));
-    assert!(!marks_child_environment(&request(contained, Nesting::Opaque), false));
+    let strongest = Some(ContainMode::Strongest);
+    let session = Some(ContainMode::Session);
+    // (mode, nesting, marker present in this process, what the spawn does to the child's marker)
+    let rows = [
+        (strongest, Nesting::Mark, false, MarkerOp::Set),
+        (None, Nesting::Mark, false, MarkerOp::Keep),
+        (None, Nesting::Mark, true, MarkerOp::Keep),
+        (strongest, Nesting::Mark, true, MarkerOp::Keep),
+        (session, Nesting::Mark, true, MarkerOp::Set),
+        (strongest, Nesting::Opaque, false, MarkerOp::Keep),
+        (strongest, Nesting::Opaque, true, MarkerOp::Keep),
+        (session, Nesting::Opaque, true, MarkerOp::Remove),
+    ];
+    for (mode, nesting, marker_present, expected) in rows {
+        assert_eq!(
+            child_marker_op(&ContainRequest { mode, nesting }, marker_present),
+            expected,
+            "{mode:?} {nesting:?}, marker present: {marker_present}"
+        );
+    }
 }
 
 // unix_setup_for mutual-exclusivity tests (S3) =====

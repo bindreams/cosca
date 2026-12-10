@@ -11,33 +11,34 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 
 use crate::command::{Command, EnvOp};
+use crate::containment::MarkerOp;
 
 /// The environment `cmd`'s child gets: `inherited` (this process's, as the spawn read it) with `cmd`'s ops
-/// applied, then the nesting marker if the spawn gives one (see [`child_env_over`] for the form), and
+/// applied, then the spawn's change to the nesting marker (see [`child_env_over`] for the form), and
 /// whether `inherited` carries the marker (this process is inside a contained root's tree), for
-/// [`prepare`](crate::containment::prepare). The marker is decided here so that the program is searched
+/// [`prepare`](crate::containment::prepare). The change is decided here so that the program is searched
 /// for over the `PATH` the child has.
 pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) -> (Vec<(OsString, OsString)>, bool) {
     let marker_present = inherited.iter().any(|(key, _)| key == crate::containment::NESTED_ENV);
-    let marker = crate::containment::marks_child_environment(&cmd.contain_request(), marker_present);
+    let marker = crate::containment::child_marker_op(&cmd.contain_request(), marker_present);
     (
         child_env_over(inherited.into_iter(), cmd.env_ops(), marker),
         marker_present,
     )
 }
 
-/// `inherited` with `ops` applied in order, then the nesting marker if `marker`.
+/// `inherited` with `ops` applied in order, then `marker` to the nesting marker.
 ///
 /// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
 /// gets every entry, and a macOS child the first entry of a duplicated name (`getenv`'s answer, the one
-/// [`path_of`] reads), in name order. When anything changes it (an op or the marker), it is in name order
-/// with one entry per name, the last, on both.
+/// [`path_of`] reads), in name order. When anything changes it (an op, or a `marker` other than `Keep`), it
+/// is in name order with one entry per name, the last, on both.
 pub(super) fn child_env_over(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     ops: &[EnvOp],
-    marker: bool,
+    marker: MarkerOp,
 ) -> Vec<(OsString, OsString)> {
-    if ops.is_empty() && !marker {
+    if ops.is_empty() && marker == MarkerOp::Keep {
         return inherited.collect();
     }
     let mut env: BTreeMap<OsString, OsString> = inherited.collect();
@@ -52,8 +53,14 @@ pub(super) fn child_env_over(
             EnvOp::Clear => env.clear(),
         }
     }
-    if marker {
-        env.insert(OsString::from(crate::containment::NESTED_ENV), OsString::from("1"));
+    match marker {
+        MarkerOp::Keep => {}
+        MarkerOp::Set => {
+            env.insert(OsString::from(crate::containment::NESTED_ENV), OsString::from("1"));
+        }
+        MarkerOp::Remove => {
+            env.remove(OsStr::new(crate::containment::NESTED_ENV));
+        }
     }
     env.into_iter().collect()
 }
