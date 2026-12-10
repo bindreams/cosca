@@ -942,10 +942,8 @@ fn only_the_attach_that_found_no_console_reads_the_child() {
 }
 
 /// A child that exited before the read is answered `RootExited`, as the first look answers an exited child:
-/// the read of an exited process fails (measured on x64: `ERROR_PARTIAL_COPY`, 299, at the read of `Ldr`),
-/// and the one look after the failed read finds the exit, so that failure is not "could not tell". A read
-/// that succeeds makes no look (`the_state_the_read_returns_decides_not_yet_from_finished_without_a_console`
-/// states none for those rows).
+/// the read of an exited process fails, and the one look after the failed read finds the exit, so that
+/// failure is not "could not tell".
 ///
 /// Mutants: no look after a failed read (the answer is `NotSent`, "could not tell"); the look is made for
 /// the arm of the failed attach only, or the no-console arm only; a look is made before the read too (two

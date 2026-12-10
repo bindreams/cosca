@@ -255,8 +255,7 @@ fn wait_tree_timeout_zero_reports_members_remain() {
 
 /// A job's listing for a send that reaches each member by itself names the root's child, and leaves the
 /// root out whether or not its identity can be read: the send asks the root by the handle that holds it.
-/// Here the root's identity read fails (a forced failure), and the root is neither named nor a member the
-/// listing could not name.
+/// Here the root's identity read is forced to fail.
 ///
 /// Mutants: the listing names no member; it skips every listed pid; it names the root; it lists the root's
 /// failed identity read as a member it could not name.

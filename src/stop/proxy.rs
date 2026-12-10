@@ -512,9 +512,8 @@ async fn result_of<D: StopWaits>(
                  (answer {answer:?}, exit {code}), and the child had exited when cosca looked",
                 target.pid()
             );
-            // The child's own exit is the one thing the proxy's answer cannot say. A read that succeeds was of a
-            // child that had not exited (the read of an exited one fails), so only a failed read is followed by a
-            // look; with no read, one look.
+            // The child's own exit is the one thing the proxy's answer cannot say: one look, after a failed read
+            // where the arm reads.
             let attach_refused = |looked: &str, cause: &str, remedies: &str| {
                 SendAnswer::NotSent(
                     unsupported(format!("{saw}{looked}, so nothing was sent. {cause} {remedies}"), None),
@@ -527,9 +526,15 @@ async fn result_of<D: StopWaits>(
                         attach_refused("", NO_CONSOLE_FINISHED, NO_CONSOLE_REMEDIES)
                     }
                     Ok(_) => not_yet(target, &saw),
-                    Err(read) => answer_if_exited(driver, &exited)
-                        .await
-                        .unwrap_or_else(|| start_unread(&saw, read)),
+                    Err(read) => {
+                        log::debug!(
+                            "console-event proxy for pid {}: reading the child's start-up state failed: {read}",
+                            target.pid()
+                        );
+                        answer_if_exited(driver, &exited)
+                            .await
+                            .unwrap_or_else(|| start_unread(&saw, read))
+                    }
                 },
                 _ => answer_if_exited(driver, &exited).await.unwrap_or_else(|| {
                     attach_refused(

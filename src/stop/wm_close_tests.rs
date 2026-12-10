@@ -564,8 +564,7 @@ pub(super) fn sent_over(child: &Child, tree: bool, list: impl Fn(&[u32]) -> io::
     run_ready(super::outcome(&BlockingDriver(child), &target, list))
 }
 
-/// A fake root whose looks answer `looks`, over a kernel that states nothing: the send lends it to the opens it
-/// makes, and none is reached here.
+/// A fake root whose looks answer `looks`, over a kernel that states nothing, as no open is reached here.
 fn fake_root(looks: impl IntoIterator<Item = Answer>) -> FakeProcess {
     FakeProcess::new(looks).with_kernel(spawn_kernel(FakeKernel::new()))
 }
@@ -623,8 +622,8 @@ fn the_childs_own_process_is_asked_without_an_open() {
 }
 
 /// A tree target asks the child's own process, whatever its mechanism names: the mechanism leaves the root
-/// out (a Job Object that cannot read the root's identity would name it as a gap, never asked), and the send
-/// asks it by the `Child`'s handle. The desktop is listed for the root, then for each member named.
+/// out, and the send asks it by the `Child`'s handle. The desktop is listed for the root, then for each member
+/// named.
 ///
 /// Mutant: the root is taken from the mechanism's listing (no listing for a tree that names nothing, and the
 /// root's pid missing beside a member).
@@ -708,6 +707,86 @@ fn a_desktop_that_cannot_be_listed_for_the_root_alone_is_answered_by_one_look() 
     };
     assert_eq!(first_os_code(&error), Some(ERROR_ACCESS_DENIED.0 as i32), "{error:?}");
     assert_eq!(root.looks(), 0, "no look with a member to ask");
+}
+
+/// A desktop that cannot be listed, for a tree whose other members the mechanism could not name, is the
+/// listing's failure with no look at the root, and each unnamed member is warned of: an exited root does not
+/// answer for them.
+///
+/// Mutants: only named members count as others to ask (`RootExited` after a look); the unnamed members are
+/// not warned of.
+#[skuld::test]
+fn a_desktop_that_cannot_be_listed_for_unnamed_members_is_the_listings_failure() {
+    crate::log_capture::install();
+    for unnamed in [
+        &["pid 31 could not be named"][..],
+        &["pid 31 could not be named", "pid 32 could not be named"],
+    ] {
+        let mark = crate::log_capture::mark();
+        let root = fake_root([Answer::Exited]);
+        let fake = unnamed
+            .iter()
+            .fold(fake_tree(), |fake, detail| fake.unable_to_name(detail));
+        let child = child_with(&root, fake);
+
+        let SendAnswer::NotSent(error, _) = sent_over(&child, true, unlistable) else {
+            panic!("{unnamed:?}: a desktop that cannot be listed sends nothing")
+        };
+
+        assert_eq!(
+            first_os_code(&error),
+            Some(ERROR_ACCESS_DENIED.0 as i32),
+            "{unnamed:?}: {error:?}"
+        );
+        assert_eq!(root.looks(), 0, "{unnamed:?}: no look with a member to ask");
+        let warned: Vec<String> = unnamed
+            .iter()
+            .map(|detail| {
+                format!(
+                    "WM_CLOSE was not sent to every window asked: {}",
+                    said(&Error::Unassessable {
+                        detail: (*detail).into(),
+                        source: None
+                    })
+                )
+            })
+            .collect();
+        assert_eq!(crate::log_capture::warns_since(mark, ""), warned, "{unnamed:?}");
+    }
+}
+
+/// The one look at the root is made after the desktop is listed, so a root that exits between the two is
+/// `RootExited`, not the no-window refusal. Rows: a root target and a tree whose mechanism names no other
+/// member, over a desktop with no window and one that cannot be listed, a root that exited and one that runs.
+///
+/// Mutant: the root is looked at before the listing (the listing sees a look made, or is not made).
+#[skuld::test]
+fn the_root_is_looked_at_after_the_listing() {
+    use std::cell::RefCell;
+
+    type List = fn(&[u32]) -> io::Result<Vec<Listed>>;
+    for tree in [false, true] {
+        for (desktop, list) in [("no window", no_window as List), ("unlistable", unlistable)] {
+            for look in [Answer::Exited, Answer::Running] {
+                let row = format!("tree: {tree}, desktop: {desktop}, look: {look:?}");
+                let root = fake_root([look]);
+                let child = child_with(&root, fake_tree());
+                let looks_at_listing = RefCell::new(Vec::new());
+
+                sent_over(&child, tree, |pids: &[u32]| {
+                    looks_at_listing.borrow_mut().push(root.looks());
+                    list(pids)
+                });
+
+                assert_eq!(
+                    looks_at_listing.into_inner(),
+                    [0],
+                    "{row}: one listing, before any look"
+                );
+                assert_eq!(root.looks(), 1, "{row}: one look, after the listing");
+            }
+        }
+    }
 }
 
 /// What `terminate` (a root target) or `terminate_tree` (a tree target) answers of `send_wm_close` over `child`,

@@ -580,8 +580,23 @@ async fn outcome<D: StopWaits>(
             Err(look_failed) => not_sent(look_failed),
         },
         AttemptOutcome::RootUnlisted(unlisted) => match driver.root_exited(Duration::ZERO).await {
-            Ok(true) => exited(target),
-            Ok(false) | Err(_) => not_sent(unlisted),
+            Ok(true) => {
+                log::debug!(
+                    "WM_CLOSE to pid {}, which had exited: {}",
+                    target.pid(),
+                    crate::error::Report(&unlisted)
+                );
+                exited(target)
+            }
+            Ok(false) => not_sent(unlisted),
+            Err(look_failed) => {
+                log::debug!(
+                    "WM_CLOSE to pid {}: after the desktop could not be listed, the look at the child failed: {}",
+                    target.pid(),
+                    crate::error::Report(&look_failed)
+                );
+                not_sent(unlisted)
+            }
         },
     }
 }

@@ -67,7 +67,7 @@
 //! |---|---|
 //! | direct (`send_ctrl_break_to_group`) | when the child is on this process's console, every process in its console process group: the child, and the descendants that stayed in the group, not a nested contained descendant, which leads a group of its own. A child with a console of its own, or with none, is sent nothing, and the send still answers `Ok` |
 //! | through the proxy (`send_console_event_via_proxy`) | every process on the child's console, in whatever process group: the child, its descendants that share the console, and any other process attached to it |
-//! | `WM_CLOSE` (`send_wm_close`) | a root target: the visible unowned windows of the child. A tree target: those of every member of the contained tree, the root included, as the mechanism lists them (a job's members, or the descendants a tree walk finds from the root's identity) |
+//! | `WM_CLOSE` (`send_wm_close`) | a root target: the visible unowned windows of the child. A tree target: the child's, asked by its handle, and those of every other member of the contained tree, as the mechanism lists them (a job's members, or the descendants a tree walk finds from the root's identity) |
 //!
 //! Neither console event reaches a descendant that has a console of its own or was started detached. A
 //! root that has already exited changes what the proxy reaches: it sends nothing, even to descendants on
@@ -507,7 +507,7 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// the attach succeeds and the event is sent, though the start-up is not over. When the attach finds none,
 /// or fails as a child on this process's console fails it before its setup (Win32 error 31), the call reads
 /// the child once, through the handle it holds, to tell the two apart. The read of a child that has exited
-/// fails (tested on x64 and ARM64), so a read that succeeds was of a child that had not:
+/// fails, so a read that succeeds was of a child that had not:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
@@ -640,9 +640,7 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// A child that exits after that look is answered the same way when the proxy's attach does not succeed
 /// (no console, refused, or Win32 error 31) and the one look made after the proxy's answer finds the child
-/// exited. For a refused attach that look follows the answer. Where the call reads the child (no console,
-/// Win32 error 31) it follows only a read that failed: the read of an exited child fails (measured on x64:
-/// `ERROR_PARTIAL_COPY`), so a read that succeeds was of a child that had not exited.
+/// exited. Where the call reads the child (no console, Win32 error 31), the look follows only a failed read.
 ///
 /// # Panics
 ///
@@ -705,7 +703,7 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// - every post was refused (`ERROR_ACCESS_DENIED`: the window belongs to a program of higher integrity, or
 ///   has a message filter, which is set per window): [`Error::Unsupported`], whose
 ///   [`source`](std::error::Error::source) is that error;
-/// - no window was asked, and the one look at the child, made then, found it exited: `Ok` on a root target,
+/// - no window was asked, and the one look at the child found it exited: `Ok` on a root target,
 ///   and on a tree target the tree call's own answer (see the module doc). A look that fails is the answer,
 ///   with its error;
 /// - no window was asked: [`Error::Unsupported`], which says the process has no unowned top-level window with

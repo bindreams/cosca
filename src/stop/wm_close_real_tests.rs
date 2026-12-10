@@ -399,8 +399,7 @@ fn a_desktop_with_no_window_is_answered_as_no_window_asked(#[fixture(wm_close)] 
 
 /// A root target whose root asked no window is answered by the one look at the root, made after the listing:
 /// `RootExited` for a root that had exited (the call is `Ok`), whether or not the child has an identity, and
-/// the refusal for a running one that shows no window. The fake root states one look, and a second fails the
-/// call as asked past the stated facts.
+/// the refusal for a running one that shows no window.
 ///
 /// Mutants: the look is dropped (the exited root is the no-window refusal); the exited root is answered as the
 /// running one, or the running one as exited; a child with no identity is refused; a look is made before the

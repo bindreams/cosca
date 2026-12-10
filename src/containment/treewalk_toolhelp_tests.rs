@@ -145,7 +145,7 @@ fn a_walks_member_ids_are_the_roots_descendants() {
 ///
 /// Mutant: a root that has exited lists nothing.
 #[skuld::test]
-fn a_walks_member_ids_leave_out_a_root_that_has_exited_and_keep_its_descendants() {
+fn a_walks_member_ids_keep_the_descendants_of_a_root_that_has_exited() {
     use crate::containment::treewalk::Walker;
     use crate::containment::Contains as _;
     use crate::identity::Liveness;
@@ -172,4 +172,26 @@ fn a_walks_member_ids_leave_out_a_root_that_has_exited_and_keep_its_descendants(
     assert_eq!(members.named, descendants);
     drop(sock);
     drop(grand);
+}
+
+/// A root whose pid names another process now names no member: a walk from it finds nothing, though that
+/// process has a live child. The pid here is this process's, with an identity it does not have.
+///
+/// Mutant: the walk starts from the pid's current holder (the live child is named).
+#[skuld::test]
+fn a_walks_member_ids_are_none_for_a_root_whose_pid_names_another_process() {
+    use crate::containment::treewalk::Walker;
+    use crate::containment::Contains as _;
+    use crate::identity::Key;
+
+    let (child, _) = live_member();
+    let another = ProcessId::from_parts_for_test(std::process::id(), Key::for_test(1));
+
+    let members = Walker::over(another, crate::identity::HostKernel)
+        .member_ids(another.pid())
+        .expect("a root whose pid names another process lists nothing");
+
+    assert!(members.named.is_empty(), "{members:?}");
+    assert!(members.unnamed.is_empty(), "{members:?}");
+    release(child);
 }
