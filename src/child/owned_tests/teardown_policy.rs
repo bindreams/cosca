@@ -226,8 +226,8 @@ mod failed_spawn {
         );
         let handed_back = torn.unreaped.expect("a child whose wait failed is handed back");
         assert_eq!(fake.signal_calls(), [Sig::Kill], "the teardown's own kill");
-        // The guard waits for the released child to exit, so the drop's look reaps it, and a drop
-        // that waits ends with the child, not never.
+        // The guard releases the child and waits for its exit: the drop's look reaps it, and a mutant
+        // that waits still returns.
         drop(exit);
         let mark = crate::log_capture::mark();
 

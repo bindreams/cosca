@@ -76,6 +76,44 @@ fn the_unreaped_a_child_hands_back_does_what_its_spawns_policy_says_on_drop() {
     );
 }
 
+/// An async spawn's `Unreaped` whose teardown kill landed and whose wait then failed, dropped while
+/// its look sees no exit: the one warn says the child had not exited yet, not that it was left
+/// running.
+///
+/// Mutant: `let_go_line` words a look that sees no exit as leaving the child running.
+#[skuld::test]
+fn the_let_go_drop_after_a_landed_kill_and_a_failed_wait_says_the_child_had_not_exited() {
+    use crate::child::spawn::policy::SpawnPolicy;
+    use crate::os_process::fake::ReapAnswer;
+    use crate::signal::Sent;
+
+    crate::log_capture::install();
+    let (mut child, stdin) = held_uncontained_blocker(true);
+    // Declared first so it drops last: it releases the given-up child and waits for its exit.
+    let _exit = ExitGuard::new(Some(stdin), child.id().expect(crate::test_child::IDENTITY_READ));
+    child.policy = SpawnPolicy::LET_GO;
+    // The kill is scripted, so the real child runs on; the drop's look is scripted to see it run.
+    child.proc.script_over(|f| {
+        f.signals([Ok(Sent::Delivered)])
+            .reaps([ReapAnswer::Err(std::io::ErrorKind::Other), ReapAnswer::Running])
+    });
+    let (fate, handed_back) = tear_down_holding(child, (), Disposition::HandBack);
+    assert_eq!(fate, ChildFate::Killed);
+    handed_back.unreaped();
+    let mark = crate::log_capture::mark();
+
+    drop(handed_back);
+
+    let warns = warns_since(mark, "");
+    assert!(
+        matches!(
+            warns.as_slice(),
+            [said] if said.contains("it had not exited yet") && !said.contains("leaving it running")
+        ),
+        "{warns:?}"
+    );
+}
+
 /// A caller that leaves a child whose kill is refused gets it left, warned, and no `Unreaped`.
 ///
 /// Mutant: the teardown hands the child back whatever the caller said.

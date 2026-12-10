@@ -344,16 +344,20 @@ async fn wait_async_on_a_child_reaped_elsewhere_is_the_error_wait_gives() {
     assert_eq!(asynchronous.raw_os_error(), sync.raw_os_error());
 }
 
-/// A cancelled `wait_async` lets a real child go: the drop on the runtime thread returns without
-/// waiting (the child's stdin stays open, so a drop that waited would hang the test), looks at the
-/// child once, and warns once naming its pid. It sends no kill: once its stdin closes, the child
-/// exits by itself, with status 0.
+/// A cancelled `wait_async` lets a real child go: the drop on the runtime thread does not block,
+/// looks at the child once, and warns once naming its pid. The stdin that ends the child stays
+/// with the test; a drop that waited would close it from the blocking hook, so it fails by
+/// assertion, not by a hang. It sends no kill: once its stdin closes, the child exits by itself,
+/// with status 0.
 ///
 /// Mutants: the drop waits; it kills the child (the status is the kill's); it looks more than once;
 /// it says nothing, or twice.
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use crate::child::lifecycle::{wait_for_status, Orphaned};
     use crate::child::owned::OwnedChild;
     use crate::os_process::child::adopted_blocker;
@@ -367,12 +371,19 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
         Some(blocker_id),
         DropKind::Wait,
     );
+    let stdin = Rc::new(RefCell::new(Some(stdin)));
+    crate::wait::block_probe::take();
+    let _end = crate::wait::block_probe::on_blocking({
+        let stdin = Rc::clone(&stdin);
+        move || drop(stdin.borrow_mut().take())
+    });
     let mark = crate::log_capture::mark();
     {
         let mut wait = std::pin::pin!(child.wait_async());
         assert!(poll_once(wait.as_mut()).is_pending(), "a running child is waited for");
         assert_eq!(fake.looks(), 1);
     }
+    assert_eq!(crate::wait::block_probe::take(), [], "the drop did not block");
     assert_eq!(fake.looks(), 2, "one look");
     let records = drop_records(mark);
     let [(log::Level::Warn, said)] = records.as_slice() else {
@@ -380,29 +391,30 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
     };
     assert!(said.contains(&blocker_id.pid().to_string()), "{said}");
     // The test's clone of the fake still holds the real child, which the drop gave up running.
-    drop(stdin);
+    drop(stdin.borrow_mut().take());
     let status = wait_for_status(&OwnedChild::new(Box::new(fake), TrackedKind::Own), Orphaned::Warn)
         .expect("the child exits once its stdin closes");
     assert!(status.success(), "the child exited by itself, not by a kill: {status}");
 }
 
 /// Every line a let-go drop can say, and its level: one row per look that can occur, over the pure
-/// `let_go_line`, so no process is involved. A row says the key phrases of its line; every line
-/// names the child, is one line, and says "unreaped" at most once. Where a child is still ours
-/// (running, or its wait failed), Windows wording says nothing of reaping.
+/// `let_go_line`, so no process is involved. Every line names the child, is one line, and says
+/// "unreaped" at most once. Where a child is still ours (running, or its wait failed), Windows
+/// wording says nothing of reaping.
 ///
-/// Mutants: any row worded another way: a foreign reap above `debug`, a running child said reaped,
-/// the wrong per-OS clause, a doubled "unreaped".
+/// Mutants: any row worded another way: a foreign reap above `debug`, a running child said reaped
+/// or left running, the wrong per-OS clause, a doubled "unreaped".
 #[skuld::test]
 fn the_let_go_line_is_pinned_for_every_look() {
     use crate::child::lifecycle::Settlement;
-    use crate::child::owned::teardown::{LEAVING_RUNNING, LEFT};
+    use crate::child::owned::teardown::LEFT;
     use crate::child::owned::unreaped::let_go_line;
     use crate::child::owned::ChildWaitOutcome;
     use log::Level::{Debug, Warn};
 
     let status = std::process::ExitStatus::default().to_string();
     let boom = format!("the wait failed: {}", crate::error::io_said("boom"));
+    let not_exited = format!("child 4242 was dropped without wait or leak; it had not exited yet{LEFT}");
     let rows: [(Result<ChildWaitOutcome, Error>, log::Level, Vec<&str>); 5] = [
         (Ok(ChildWaitOutcome::Exited(exit())), Warn, vec!["reaped it", &status]),
         (
@@ -416,7 +428,7 @@ fn the_let_go_line_is_pinned_for_every_look() {
             Warn,
             vec![boom.as_str(), LEFT],
         ),
-        (Ok(ChildWaitOutcome::DeadlinePassed), Warn, vec![LEAVING_RUNNING]),
+        (Ok(ChildWaitOutcome::DeadlinePassed), Warn, vec![not_exited.as_str()]),
     ];
     for (look, level, says) in rows {
         let look = Settlement::new(look, false);
@@ -438,10 +450,42 @@ fn the_let_go_line_is_pinned_for_every_look() {
     }
 }
 
-/// A child someone else reaped, dropped with its `wait_async` future never polled: the drop lets
-/// it go (the kind is set at the call), looks once without waiting, and says so at `debug`.
+/// A running child, dropped with its `wait_async` future never polled: the drop lets it go (the
+/// kind is set at the call), looks once without blocking, and warns once that it had not exited.
+/// A drop that waited would block and then meet the scripted foreign reap.
 ///
-/// Mutants: the unpolled future's drop waits; the line is a `warn`.
+/// Mutant: `self.drop_kind = DropKind::LetGo` moves inside the `async move` block.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn an_unpolled_wait_async_lets_a_running_child_go_without_blocking() {
+    use crate::child::owned::OwnedChild;
+
+    crate::log_capture::install();
+    let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Gone)]);
+    let child = Unreaped::new(
+        OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own),
+        Some(id()),
+        DropKind::Wait,
+    );
+    crate::wait::block_probe::take();
+    let mark = crate::log_capture::mark();
+    drop(child.wait_async());
+    assert_eq!(crate::wait::block_probe::take(), [], "the drop did not block");
+    assert_eq!(fake.looks(), 1, "one look");
+    let records = crate::log_capture::records_since_on_current_thread(mark, "");
+    assert!(
+        matches!(
+            records.as_slice(),
+            [(log::Level::Warn, said)] if said.contains("child 4242") && said.contains("had not exited yet")
+        ),
+        "{records:?}"
+    );
+}
+
+/// A child someone else reaped, dropped with its `wait_async` future never polled: the drop looks
+/// once and says so at `debug`.
+///
+/// Mutant: the line is a `warn`.
 #[cfg(feature = "tokio")]
 #[skuld::test]
 async fn a_let_go_of_a_child_someone_else_reaped_logs_one_debug_line() {

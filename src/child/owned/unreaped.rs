@@ -4,7 +4,7 @@
 use std::process::ExitStatus;
 
 use super::slot::ChildSlot;
-use super::teardown::{Disposition, LEAVING_RUNNING};
+use super::teardown::{Disposition, LEFT};
 use super::OwnedChild;
 #[cfg(feature = "tokio")]
 use crate::child::lifecycle::unbounded_status;
@@ -59,7 +59,7 @@ pub(crate) enum DropKind {
     /// Block until the child exits and reap it; while the thread is panicking, give it up and warn.
     Wait,
     /// Look once without waiting and reap it if it exited; warn once naming the pid, and if it was
-    /// not reaped, give it up, unreaped. A child someone else reaped is logged at `debug` instead.
+    /// not reaped, give it up. A child someone else reaped is logged at `debug` instead.
     LetGo,
 }
 
@@ -94,10 +94,10 @@ impl Unreaped {
     }
 
     /// [`wait`](Unreaped::wait), awaited: the same status and errors, without blocking the runtime
-    /// thread. Dropping the future, polled or not, lets the child go, warned: it sends no kill,
-    /// looks at the child once without waiting and reaps it if it exited. It warns once naming the
-    /// pid, except a child someone else reaped, which is logged at `debug`; a child not reaped is
-    /// given up (a zombie once it exits).
+    /// thread. Dropping the future, polled or not, lets the child go: it sends no kill, looks at
+    /// the child once without waiting and reaps it if it exited. It warns once naming the pid,
+    /// except a child someone else reaped, which is logged at `debug`; a child not reaped is given
+    /// up (a zombie once it exits).
     ///
     /// Needs the `tokio` feature. Portable code needs a runtime with the IO and time drivers (the
     /// `#[tokio::main]` / `#[tokio::test]` defaults): on Unix a runtime missing either makes tokio
@@ -133,21 +133,20 @@ fn reaped_it(status: ExitStatus) -> String {
 }
 
 /// The one line of a [`LetGo`](DropKind::LetGo) drop, and its level, from its one `look` at the
-/// present moment: `warn`, except a child someone else reaped, which is `debug` (principle 7). A
-/// child the look did not collect is given up, so nothing waits for it ([`LEAVING_RUNNING`]).
+/// present moment: `warn`, except a child someone else reaped, which is `debug` (principle 7).
 pub(crate) fn let_go_line(pid: Option<u32>, look: &Settlement) -> (log::Level, String) {
     let dropped = dropped(&child_named(pid));
     if let Some(status) = look.status() {
         return (log::Level::Warn, format!("{dropped}: {}", reaped_it(status)));
     }
-    let running = format!("{dropped}{LEAVING_RUNNING}");
+    let running = format!("{dropped}; it had not exited yet{LEFT}");
     let said = look.wording(&dropped, Some(&running), Some(Disposition::Leave));
     (said.level(), said.text().to_owned())
 }
 
 impl Unreaped {
-    /// The [`LetGo`](DropKind::LetGo) drop: the one look, and the one line [`let_go_line`] words.
-    /// It sends no kill: that is the teardown's, which handed the child back.
+    /// The [`LetGo`](DropKind::LetGo) drop. It sends no kill: that was the teardown's, which handed
+    /// the child back.
     fn let_go(&self, child: &OwnedChild) {
         let look = Settlement::new(child.wait(Some(crate::wait::now())), false);
         let (level, line) = let_go_line(child.pid(), &look);

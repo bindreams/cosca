@@ -180,9 +180,9 @@ as principle 7 says (principle 5).
 On Windows the `Drop` terminates the tree and the root, then waits for the root.
 
 An [`Unreaped`](../src/child/owned/unreaped.rs) a tokio call hands back does not block when it is
-dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and warns
-naming its pid. A child it did not reap is given up (a zombie once it exits). An `Unreaped` from a
-sync call waits, as the `Drop` does.
+dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and logs one
+line naming its pid. A child it did not reap is given up (a zombie once it exits). An `Unreaped`
+from a sync call waits, as the `Drop` does.
 
 **Why:** a kill that landed makes the wait as bounded as the kernel makes it, whether the drop or an
 earlier `kill_tree()` or `send_kill_tree()` sent it, and a drop that returns early leaks the zombie and the cgroup leaf.
