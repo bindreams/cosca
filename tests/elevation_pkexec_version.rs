@@ -37,14 +37,15 @@ enum Launch {
 }
 
 #[cfg(target_os = "linux")]
-/// Run the `elevate-pkexec-report` mode with a fake `pkexec` that prints `version_line`.
+/// Run the `elevate-pkexec-report` mode with a fake `pkexec` that prints `version_line`, giving
+/// `.env()` each `NAME=VALUE` of `env`.
 ///
 /// This process may be root, so it never writes through a path another user could swap. The
 /// temp root is its own, under a root-owned sticky `/tmp` (traversable by every uid, where
 /// `TMPDIR` may be private), and is made 0o755 through a descriptor. The log and the fake are
 /// created fresh (`O_EXCL`, `O_NOFOLLOW`), the fake relative to a held descriptor for `bin`.
 /// The log is 0o600 and owned by the uid the child runs as, so no other user can rewrite it.
-fn elevate_with_fake_pkexec(version_line: &str, launch: Launch) -> Outcome {
+fn elevate_with_fake_pkexec(version_line: &str, launch: Launch, env: &[&str]) -> Outcome {
     use std::os::unix::fs::OpenOptionsExt;
     // SAFETY: geteuid has no preconditions.
     let as_root = unsafe { libc::geteuid() } == 0;
@@ -120,6 +121,7 @@ fn elevate_with_fake_pkexec(version_line: &str, launch: Launch) -> Outcome {
         Launch::BinTrue => testbin.args(["argv0", "/bin/true"]),
         Launch::RawBinTrue => testbin.args(["raw", "/bin/true"]),
     };
+    testbin.args(env);
     if let Some((uid, gid)) = drop_to {
         testbin.env(common::DROP_TO_ENV, format!("{uid}:{gid}"));
     }
@@ -267,30 +269,59 @@ fn read_log(log: &Path) -> Vec<String> {
 /// A pkexec older than polkit 121 is asked only its version, and the spawn is refused.
 #[skuld::test]
 fn an_old_pkexec_is_refused_after_only_being_asked_its_version() {
-    let o = elevate_with_fake_pkexec("pkexec version 0.105", Launch::BinTrue);
+    let o = elevate_with_fake_pkexec("pkexec version 0.105", Launch::BinTrue, &[]);
     assert!(o.report.starts_with("UNSUPPORTED "), "{}", o.report);
     assert!(o.report.contains("reports version 0.105"), "{}", o.report);
     assert_eq!(o.pkexec_argvs, [format!("argv0={0} exe={0} args=--version", o.real)]);
 }
 
 #[cfg(target_os = "linux")]
-/// A pkexec of polkit 121 or later is launched with `--keep-cwd`: the same file the probe ran
-/// (`exe`), with the canonical path as `argv[0]`.
+/// What the fake logs for a `--version` probe and then a launch of `/bin/true` from this
+/// directory, both of the same file (`exe`), with the canonical path as `argv[0]`.
+fn probed_then_launched(o: &Outcome) -> [String; 2] {
+    let cwd = std::env::current_dir().expect("cwd").display().to_string();
+    [
+        format!("argv0={0} exe={0} args=--version", o.real),
+        format!(
+            "argv0={0} exe={0} args=--disable-internal-agent --keep-cwd /bin/true f_ok=true x_ok=true cwd={cwd}",
+            o.real
+        ),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+/// A pkexec of polkit 121 or later is launched with `--keep-cwd`.
 #[skuld::test]
 fn a_new_pkexec_is_launched_with_keep_cwd() {
-    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::BinTrue);
-    assert_eq!(o.report, "OK", "the fake pkexec exits 0");
-    let cwd = std::env::current_dir().expect("cwd").display().to_string();
-    assert_eq!(
-        o.pkexec_argvs,
-        [
-            format!("argv0={0} exe={0} args=--version", o.real),
-            format!(
-                "argv0={0} exe={0} args=--disable-internal-agent --keep-cwd /bin/true f_ok=true x_ok=true cwd={cwd}",
-                o.real
-            )
-        ]
-    );
+    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::BinTrue, &[]);
+    assert_eq!(o.report, "OK stripped_env=[]", "the fake pkexec exits 0");
+    assert_eq!(o.pkexec_argvs, probed_then_launched(&o));
+}
+
+#[cfg(target_os = "linux")]
+/// An `.env()` variable the sanitizer keeps needs sudo, so the request is refused before pkexec
+/// runs, not even asked its version.
+///
+/// Mutant: `rewrite` tells detection that nothing is forwarded, so pkexec is probed first.
+#[skuld::test]
+fn a_kept_variable_is_refused_before_pkexec_runs() {
+    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::BinTrue, &["FOO=bar"]);
+    assert!(o.report.starts_with("UNSUPPORTED "), "{}", o.report);
+    assert!(o.report.contains("only through sudo"), "{}", o.report);
+    assert!(o.pkexec_argvs.is_empty(), "{:?}", o.pkexec_argvs);
+}
+
+#[cfg(target_os = "linux")]
+/// An `.env()` holding only variables the sanitizer strips forwards nothing: pkexec is probed
+/// and launched, and the report names what was stripped.
+///
+/// Mutant: whether the request forwards a variable is read from the `.env()` as given, not as
+/// sanitized, so pkexec is never probed.
+#[skuld::test]
+fn a_stripped_only_variable_is_launched_through_pkexec_and_reported() {
+    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::BinTrue, &["LD_PRELOAD=/evil.so"]);
+    assert_eq!(o.report, r#"OK stripped_env=["LD_PRELOAD"]"#, "the fake pkexec exits 0");
+    assert_eq!(o.pkexec_argvs, probed_then_launched(&o));
 }
 
 #[cfg(target_os = "linux")]
@@ -298,7 +329,7 @@ fn a_new_pkexec_is_launched_with_keep_cwd() {
 /// version. `/bin/true` is the very program the launch test runs as argv[0].
 #[skuld::test]
 fn an_elevated_raw_executable_is_refused_before_pkexec_runs() {
-    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::RawBinTrue);
+    let o = elevate_with_fake_pkexec("pkexec version 121", Launch::RawBinTrue, &[]);
     assert!(o.report.starts_with("UNSUPPORTED "), "{}", o.report);
     assert!(
         o.report.contains("name the elevated program as argv[0]"),
