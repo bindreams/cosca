@@ -37,9 +37,7 @@ use super::fd_map;
 #[cfg(target_os = "linux")]
 use super::fork_exec::Reporter;
 #[cfg(target_os = "macos")]
-use super::program::{ExecCandidatesOutcome, Program};
-#[cfg(target_os = "macos")]
-use crate::lookup::Candidate;
+use super::program::Program;
 
 /// The in-child steps of one spawn. Every field is made in the parent, so running them allocates
 /// nothing.
@@ -252,7 +250,7 @@ impl InChild {
             plan.apply().map_err(|error| Step::FdMap.failed(error))?;
         }
         #[cfg(target_os = "macos")]
-        if let Some(exec) = &mut self.exec {
+        if let Some(exec) = &self.exec {
             // SAFETY: this is the forked child, after every other step.
             return Err(Step::ExecSuspended.failed(unsafe { exec.run() }));
         }
@@ -263,37 +261,30 @@ impl InChild {
 /// macOS: the exec of a start-suspended spawn. `posix_spawn` with `POSIX_SPAWN_SETEXEC |
 /// POSIX_SPAWN_START_SUSPENDED` replaces the child's image with the program, stopped before its
 /// first instruction, as `execve` replaces it: the same descriptors close, and the signal mask and
-/// dispositions carry over. The candidates are walked as the Linux child walks them
-/// ([`Program::exec_candidates`]), and a file the exec refuses with `ENOEXEC` runs through `/bin/sh`,
-/// as std's `execvp` runs it. Everything the calls are given is made in the parent, and the attributes
-/// are destroyed there.
+/// dispositions carry over. It execs the one file the parent's search found, and a file the exec
+/// refuses with `ENOEXEC` runs through `/bin/sh`, as std's `execvp` runs it. Everything the calls are
+/// given is made in the parent, and the attributes are destroyed there.
 #[cfg(target_os = "macos")]
 pub(crate) struct SuspendedExec {
     program: Program,
-    /// `/bin/sh` with `["sh", path, argv[1..]]`, the arguments `execvp` gives it. `path` is the first
-    /// candidate's until the child sets the one that answered `ENOEXEC`.
+    /// `/bin/sh` with `["sh", path, argv[1..]]`, the arguments `execvp` gives it.
     shell: Program,
     attributes: SpawnAttributes,
 }
 
 #[cfg(target_os = "macos")]
 impl SuspendedExec {
-    /// The exec of `candidates` (not empty, the find's, in order) with `argv` (its first element is
-    /// `argv[0]`) and exactly the environment `env` names. `InvalidInput` if any of them holds a NUL.
-    pub(crate) fn new(
-        candidates: &[Candidate],
-        argv: &[&OsStr],
-        env: &[(OsString, OsString)],
-    ) -> io::Result<SuspendedExec> {
+    /// The exec of the file `path` with `argv` (its first element is `argv[0]`) and exactly the
+    /// environment `env` names. `InvalidInput` if any of them holds a NUL.
+    pub(crate) fn new(path: &OsStr, argv: &[&OsStr], env: &[(OsString, OsString)]) -> io::Result<SuspendedExec> {
         let nul = |_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the program, an argument or the environment holds a NUL",
             )
         };
-        let paths: Vec<&OsStr> = candidates.iter().map(|c| c.path.as_os_str()).collect();
-        let program = Program::new(&paths, argv, env.iter().cloned()).map_err(nul)?;
-        let shell_argv: Vec<&OsStr> = [OsStr::new("sh"), paths[0]]
+        let program = Program::new(&[path], argv, env.iter().cloned()).map_err(nul)?;
+        let shell_argv: Vec<&OsStr> = [OsStr::new("sh"), path]
             .into_iter()
             .chain(argv.iter().skip(1).copied())
             .collect();
@@ -305,37 +296,27 @@ impl SuspendedExec {
         })
     }
 
-    /// The exec; returns only if it failed, with its error. A walk that stops at a candidate it cannot
-    /// examine gives that errno alone: std's error channel carries no more.
+    /// The exec; returns only if it failed, with its error.
     ///
     /// # Safety
     ///
     /// Called only in the forked child: on success it replaces the image.
-    unsafe fn run(&mut self) -> io::Error {
+    unsafe fn run(&self) -> io::Error {
         let SuspendedExec {
             program,
             shell,
             attributes,
         } = self;
-        let exec = |path| {
-            // SAFETY: the caller's contract; `path` is one of `program`'s, and the attributes and
-            // programs were made before the fork.
-            unsafe {
-                let errno = attributes.exec(path, program);
-                if errno != libc::ENOEXEC {
-                    return errno;
-                }
-                // `execvp`'s retry, of the file that answered.
-                shell.argv[1] = path;
-                attributes.exec(shell.paths[0], shell)
+        // SAFETY: the caller's contract; the paths are the programs' own, and the attributes and
+        // programs were made before the fork.
+        let errno = unsafe {
+            match attributes.exec(program.paths[0], program) {
+                // `execvp`'s retry.
+                libc::ENOEXEC => attributes.exec(shell.paths[0], shell),
+                errno => errno,
             }
         };
-        // SAFETY: the caller's contract; `exec` makes only `posix_spawn` calls.
-        match unsafe { program.exec_candidates(exec) } {
-            ExecCandidatesOutcome::Failed(errno) | ExecCandidatesOutcome::Unexamined { errno, .. } => {
-                io::Error::from_raw_os_error(errno)
-            }
-        }
+        io::Error::from_raw_os_error(errno)
     }
 }
 

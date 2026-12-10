@@ -1292,20 +1292,16 @@ pub(crate) fn build_std_command_with<R>(
     // Found here, in the parent, over the `PATH` the child will have: std is handed a path with a `/` in
     // it, which it does not search for.
     #[cfg(unix)]
-    #[cfg_attr(
-        not(target_os = "macos"),
-        expect(unused_variables, reason = "only macOS's start-suspended exec walks the candidates")
-    )]
-    let candidates = invocation.find(env)?;
-    // A start-suspended child execs in its last step: the candidates the find returned, with `env` as
-    // the list it is, as a Linux child gets it.
+    invocation.find(env)?;
+    // A start-suspended child execs in its last step: the file the find put in the program, with `env`
+    // as the list it is, as a Linux child gets it.
     #[cfg(target_os = "macos")]
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         let arg0 = invocation.arg0.as_ref().unwrap_or(&invocation.program);
         let argv: Vec<&std::ffi::OsStr> = std::iter::once(arg0.as_os_str())
             .chain(invocation.args.iter().map(std::ffi::OsString::as_os_str))
             .collect();
-        let exec = in_child::SuspendedExec::new(&candidates, &argv, env).map_err(Error::Io)?;
+        let exec = in_child::SuspendedExec::new(&invocation.program, &argv, env).map_err(Error::Io)?;
         steps.exec_suspended(exec);
     }
     let mut std_cmd = invocation.std_command();

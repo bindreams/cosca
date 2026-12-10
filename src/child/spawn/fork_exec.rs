@@ -72,7 +72,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 
-use super::program::{ExecCandidatesOutcome, Program};
+use super::program::Program;
 use crate::above_stdio::above_stdio;
 use crate::os_process::linux::fork::{CloneKind, Fork, ForkFn, NewChild};
 
@@ -546,11 +546,7 @@ unsafe fn run_child(
             Ok(()) | Err(libc::EPIPE) => {}
             Err(_) => libc::_exit(step_exit),
         }
-        let execve = |path| {
-            libc::execve(path, program.argv.as_ptr(), program.envp.as_ptr());
-            *libc::__errno_location()
-        };
-        match program.exec_candidates(execve) {
+        match exec_candidates(program) {
             ExecCandidatesOutcome::Failed(errno) => {
                 write_record(write, Record::Exec(errno as u16)).unwrap_or(());
             }
@@ -565,6 +561,96 @@ unsafe fn run_child(
         }
         libc::_exit(127)
     }
+}
+
+/// What a candidate path is, by `fstatat` following symlinks.
+enum Entry {
+    RegularFile,
+    /// Something there that is not a regular file (a directory of the name).
+    NotAFile,
+    /// `ENOENT` or `ENOTDIR`, with the errno.
+    Absent(i32),
+    /// The entry cannot be examined (any other errno).
+    Unexaminable(i32),
+}
+
+/// What `path` is. One `fstatat` on a path built before the clone.
+///
+/// # Safety
+///
+/// Called only in the child of the clone, with a NUL-terminated `path`.
+unsafe fn entry(path: *const libc::c_char) -> Entry {
+    // SAFETY: a zeroed `stat` is a valid record for `fstatat` to fill; the caller's contract for `path`.
+    let (status, errno, st) = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        let status = libc::fstatat(libc::AT_FDCWD, path, &mut st, 0);
+        (status, *libc::__errno_location(), st)
+    };
+    match (status, errno) {
+        (0, _) if st.st_mode & libc::S_IFMT == libc::S_IFREG => Entry::RegularFile,
+        (0, _) => Entry::NotAFile,
+        (_, errno @ (libc::ENOENT | libc::ENOTDIR)) => Entry::Absent(errno),
+        (_, errno) => Entry::Unexaminable(errno),
+    }
+}
+
+/// How [`exec_candidates`] ended. It returns only on a failure.
+enum ExecCandidatesOutcome {
+    /// The last `execve` failed with this errno, or ended the candidates with it.
+    Failed(i32),
+    /// The walk could not examine the path at `index` (`fstatat` answered `errno`), and went no further.
+    Unexamined { errno: i32, index: usize },
+}
+
+/// `execve` of the program's paths in order; returns how it ended, and only on a failure. The first
+/// existing file is the program, and no later file runs in its place:
+///
+/// - a later path (the first is the caller's find) is looked at first: a directory of the name is not a
+///   file and is passed over, a name that is not there is passed over, and an entry that cannot be examined
+///   ends the search ([`ExecCandidatesOutcome::Unexamined`], with its errno and index);
+/// - an `execve` that fails with `ENOENT` or `ENOTDIR` goes on to the next path only if the path is no
+///   longer there (the file was removed); a path that is there (a script whose interpreter is missing
+///   gives `ENOENT` too) ends the search with the `execve`'s errno; a path that cannot be examined then
+///   ends it as a later one does;
+/// - any other failure of an `execve` (`EACCES`, `ENOEXEC` included) ends it.
+///
+/// Makes `execve` and `fstatat` calls over pointers built before the clone, and nothing else.
+///
+/// # Safety
+///
+/// Called only in the child of the clone, bound by the module's contract.
+unsafe fn exec_candidates(program: &Program) -> ExecCandidatesOutcome {
+    let mut errno = libc::ENOENT;
+    for (index, &path) in program.paths.iter().enumerate() {
+        // SAFETY: the caller's contract; the pointers are into `program`'s strings, which outlive the child.
+        unsafe {
+            if index > 0 {
+                match entry(path) {
+                    Entry::RegularFile => {}
+                    Entry::NotAFile => {
+                        errno = libc::ENOENT;
+                        continue;
+                    }
+                    Entry::Absent(gone) => {
+                        errno = gone;
+                        continue;
+                    }
+                    Entry::Unexaminable(errno) => return ExecCandidatesOutcome::Unexamined { errno, index },
+                }
+            }
+            libc::execve(path, program.argv.as_ptr(), program.envp.as_ptr());
+            errno = *libc::__errno_location();
+            if !matches!(errno, libc::ENOENT | libc::ENOTDIR) {
+                break;
+            }
+            match entry(path) {
+                Entry::Absent(_) => {}
+                Entry::RegularFile | Entry::NotAFile => break,
+                Entry::Unexaminable(errno) => return ExecCandidatesOutcome::Unexamined { errno, index },
+            }
+        }
+    }
+    ExecCandidatesOutcome::Failed(errno)
 }
 
 #[cfg(test)]
