@@ -2259,42 +2259,87 @@ fn piping_one_childs_stdout_into_anothers_stdin_delivers_the_bytes() {
     first.wait().expect("reap the writer");
 }
 
+/// This test process's stdin, set by the tests below in place of another thread's `SetStdHandle`
+/// made during a real spawn. Dropping it puts the original stdin back.
+#[cfg(windows)]
+struct StdinSwap(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl StdinSwap {
+    fn new() -> StdinSwap {
+        use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+        // SAFETY: a call with a plain argument.
+        StdinSwap(unsafe { GetStdHandle(STD_INPUT_HANDLE) }.expect("GetStdHandle"))
+    }
+
+    fn set(&self, h: std::os::windows::io::RawHandle) {
+        use windows::Win32::System::Console::{SetStdHandle, STD_INPUT_HANDLE};
+        // SAFETY: a handle the test holds open while it is stdin, or null.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, windows::Win32::Foundation::HANDLE(h)) }.expect("SetStdHandle");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdinSwap {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::{SetStdHandle, STD_INPUT_HANDLE};
+        // SAFETY: the handle this process had as its stdin.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, self.0) }.expect("restore stdin");
+    }
+}
+
+/// Whether two open handles name one object.
+#[cfg(windows)]
+fn same_object(a: &impl std::os::windows::io::AsRawHandle, b: &impl std::os::windows::io::AsRawHandle) -> bool {
+    use windows::Win32::Foundation::{CompareObjectHandles, HANDLE};
+    // SAFETY: both handles are open; `CompareObjectHandles` only reads them.
+    unsafe { CompareObjectHandles(HANDLE(a.as_raw_handle()), HANDLE(b.as_raw_handle())) }.as_bool()
+}
+
 /// An inherited std end is a dup of the handle [`super::ParentStd`] read, not of a second read: a
 /// `SetStdHandle(NULL)` after the read leaves the end present, as `STARTF_USESTDHANDLES` was decided.
-/// The `SetStdHandle` calls stand in for another thread's, made between the two in a real spawn; they
-/// change only this test's process, and the guard puts its stdin back.
 #[cfg(windows)]
 #[skuld::test]
 fn an_inherited_std_end_is_the_handle_parent_std_read() {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    use windows::Win32::Foundation::{CompareObjectHandles, HANDLE};
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_INPUT_HANDLE};
+    use std::os::windows::io::AsRawHandle;
 
-    struct RestoreStdin(HANDLE);
-    impl Drop for RestoreStdin {
-        fn drop(&mut self) {
-            // SAFETY: the handle this process had as its stdin.
-            unsafe { SetStdHandle(STD_INPUT_HANDLE, self.0) }.expect("restore stdin");
-        }
-    }
-    let set_stdin = |h: RawHandle| {
-        // SAFETY: a handle this test owns for the call's duration, or null.
-        unsafe { SetStdHandle(STD_INPUT_HANDLE, HANDLE(h)) }.expect("SetStdHandle");
-    };
-
-    // SAFETY: a call with a plain argument.
-    let _restore = RestoreStdin(unsafe { GetStdHandle(STD_INPUT_HANDLE) }.expect("GetStdHandle"));
+    let stdin = StdinSwap::new();
     let file = tempfile::tempfile().expect("tempfile");
-    set_stdin(file.as_raw_handle());
-    let parent = super::ParentStd::read();
-    set_stdin(std::ptr::null_mut());
+    stdin.set(file.as_raw_handle());
+    let mut parent = super::ParentStd::read(&std::collections::BTreeMap::new());
+    stdin.set(std::ptr::null_mut());
 
-    let end = super::inherit_end(crate::stdio::Fd::STDIN, parent).expect("inherit stdin");
+    let end = super::inherit_end(crate::stdio::Fd::STDIN, &mut parent).expect("inherit stdin");
     assert!(
         !end.as_raw_handle().is_null(),
         "the end was decided absent by a second read of the std handle"
     );
-    // SAFETY: both handles are open; `CompareObjectHandles` only reads them.
-    let same = unsafe { CompareObjectHandles(HANDLE(end.as_raw_handle()), HANDLE(file.as_raw_handle())) };
-    assert!(same.as_bool(), "the end is not a dup of the handle `ParentStd` read");
+    assert!(
+        same_object(&end, &file),
+        "the end is not a dup of the handle `ParentStd` read"
+    );
+}
+
+/// [`super::ParentStd`] holds its own copy of an inherited std handle: another thread swapping stdin
+/// and closing the old handle before the end is made leaves the end on the old handle's object.
+#[cfg(windows)]
+#[skuld::test]
+fn an_inherited_std_end_outlives_the_std_handle_being_swapped_and_closed() {
+    use std::os::windows::io::AsRawHandle;
+
+    let stdin = StdinSwap::new();
+    let file = tempfile::tempfile().expect("tempfile");
+    let old = file.try_clone().expect("a second handle to the file");
+    // Opened before `old` closes, so it cannot take `old`'s handle value.
+    let new = tempfile::tempfile().expect("tempfile");
+    stdin.set(old.as_raw_handle());
+    let mut parent = super::ParentStd::read(&std::collections::BTreeMap::new());
+    stdin.set(new.as_raw_handle());
+    drop(old);
+
+    let end = match super::inherit_end(crate::stdio::Fd::STDIN, &mut parent) {
+        Ok(end) => end,
+        Err(e) => panic!("the end was made from the closed handle: {e}"),
+    };
+    assert!(same_object(&end, &file), "the end is not the old stdin's object");
 }

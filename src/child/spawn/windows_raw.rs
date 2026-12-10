@@ -142,17 +142,17 @@ pub(crate) fn spawn_raw(
     ensure_fd_table_fits(&fds).not_started()?;
 
     // Resolve 0/1/2 (always) plus any configured fd >= 3. `resolve_stdio` rejects inherit on fd >= 3.
-    let parent_std = ParentStd::read();
-    let (child_ends, parent_ends) = resolve_stdio(&fds, parent_std).not_started()?;
+    let mut parent_std = ParentStd::read(&fds);
+    let (child_ends, parent_ends) = resolve_stdio(&fds, &mut parent_std).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
     // fd-table the child CRT reads back from `lpReserved2`.
     let table = build_fd_table(&child_ends).not_started()?;
 
     // The table (`bytes`) and the attribute list stay alive until after CreateProcessW.
-    let startup = startup_info(&child_ends, &table, parent_std).not_started()?;
+    let startup = startup_info(&child_ends, &table, &parent_std).not_started()?;
     // The listed handles: `table.handles` (the non-null ends among 0/1/2 + fd >= 3, each a distinct
-    // fresh dup from `resolve_stdio`, its 0/1/2 entries being the hStd* handles) or, when that is
+    // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
     // The complete word, composed above by the ONE function all three backends share — the two
@@ -473,7 +473,7 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 pub(crate) fn startup_info(
     child_ends: &BTreeMap<Fd, ChildEnd>,
     table: &crt_fds::FdTable,
-    parent_std: ParentStd,
+    parent_std: &ParentStd,
 ) -> Result<Startup, Error> {
     // resolve_stdio with the 0/1/2 slot list always resolves all three (None -> inherit).
     let std_handle = |slot: Fd| HANDLE(child_ends[&slot].as_raw_handle());
