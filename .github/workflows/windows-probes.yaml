@@ -87,7 +87,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # Skipped by a dispatch that refuses it: `run_canary` for the path-resolution canaries, `elevating` for the probes.
@@ -129,7 +129,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       # Survey probes print what they measured; probes with a specific expectation assert on it and
