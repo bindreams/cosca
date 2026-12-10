@@ -140,7 +140,7 @@ mod reexec {
         "os_process::linux::open::open_namespace_tests::namespaces_a_status_mounted_over_below_proc_keeps_live_foreign_kills_working";
 
     /// A real `ROOT` test: it needs a DAC bypass, so only a granted group may run it.
-    const ROOT_TEST: &str = "resolve::resolve_base_tests::a_denied_candidate_is_denied_by_an_exec_child";
+    const ROOT_TEST: &str = "lookup::lookup_base_tests::a_denied_candidate_is_denied_by_an_exec_child";
 
     /// A real `CGROUP` test, outside `containment::cgroup`, so only its fixture labels it `cgroup`.
     /// It makes cgroup leaves, so only a granted group may run it.

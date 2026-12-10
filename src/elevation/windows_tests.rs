@@ -69,7 +69,7 @@ fn is_unsupported<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Unsupported { .. }))
 }
 
-/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::resolve::reject_unloadable_image`]'s refusal.
+/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::lookup::reject_unloadable_image`]'s refusal.
 fn is_pathext_refusal<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("PATHEXT"))
 }
@@ -371,7 +371,7 @@ fn an_elevated_raw_executable_is_refused() {
     );
 }
 
-/// The consent path applies [`crate::resolve::reject_unloadable_image`] to argv[0]: an absolute
+/// The consent path applies [`crate::lookup::reject_unloadable_image`] to argv[0]: an absolute
 /// extensionless `lpFile` may still be PATHEXT-completed by `ShellExecuteEx` (measured without a
 /// class, unmeasured for the `exefile` consent launch).
 #[skuld::test]
@@ -717,7 +717,7 @@ fn the_elevated_and_raw_paths_word_the_nul_refusal_identically() {
         ),
     };
 
-    let raw = match crate::child::spawn::windows_raw::resolve::ensure_no_nul_wide("program path", &token) {
+    let raw = match crate::child::spawn::windows_raw::env_block::ensure_no_nul_wide("program path", &token) {
         Err(Error::Io(e)) => e.to_string(),
         other => panic!("the raw backend refuses the same token as an Io error, got {other:?}"),
     };

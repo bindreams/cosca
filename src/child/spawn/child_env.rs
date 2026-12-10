@@ -1,5 +1,5 @@
 //! The environment a unix child gets, built in the parent: this process's, changed by the command's
-//! ops. The one reading of it that the program lookup ([`super::lookup`]) and the Linux spawn's env block
+//! ops. The one reading of it that the program lookup ([`super::program`]) and the Linux spawn's env block
 //! share, so the `PATH` that is searched is the `PATH` the child has.
 
 use std::collections::BTreeMap;
@@ -49,7 +49,7 @@ pub(super) fn child_env_over(
 }
 
 /// The `PATH` of `env`: the first entry, as `getenv` reads it. `None` when it has none.
-pub(super) fn path_of(env: &[(OsString, OsString)]) -> Option<&OsStr> {
+pub(crate) fn path_of(env: &[(OsString, OsString)]) -> Option<&OsStr> {
     env.iter()
         .find(|(key, _)| key == "PATH")
         .map(|(_, value)| value.as_os_str())

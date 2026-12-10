@@ -62,8 +62,8 @@ pub enum FrontState {
     Unexamined(std::sync::Arc<Error>),
 }
 
-/// What the search for each elevation front found, filled by `detect` (the one POSIX program lookup,
-/// [`crate::resolve::posix::lookup`]) and faked in tests.
+/// What the search for each elevation front found, filled by `detect` (through
+/// [`crate::lookup::find`]) and faked in tests.
 #[derive(Debug, Clone, Default)]
 pub struct BackendSet {
     pub sudo: FrontState,

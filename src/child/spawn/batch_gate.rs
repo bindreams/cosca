@@ -161,7 +161,7 @@ pub(super) fn reject_batch_path_on(prog: &std::path::Path, win32: bool) -> Resul
             detail: BATCH.into(),
             source: None,
         }),
-        // Refused on its shape before any search, so `InvalidInput`, as `crate::resolve` refuses a
+        // Refused on its shape before any search, so `InvalidInput`, as `crate::lookup` refuses a
         // name that names no file.
         Some(detail) => Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

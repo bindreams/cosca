@@ -7,7 +7,6 @@
 use super::*;
 use crate::command::Command;
 use crate::error::Error;
-use crate::resolve::resolve_tests::assert_not_found;
 use crate::test_child::Console;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -21,6 +20,14 @@ fn nul_between(prefix: &str, suffix: &str) -> OsString {
             .chain(suffix.encode_utf16())
             .collect::<Vec<u16>>(),
     )
+}
+
+/// The name was accepted and searched, and nothing matched: the spawn's miss.
+fn assert_not_found<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
+    match got {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("{name:?} was searched and missed, so it must be NotFound, got {other:?}"),
+    }
 }
 
 /// The `Display` of an `Io(InvalidInput)` refusal; panics on anything else, naming what came back.
@@ -186,7 +193,7 @@ fn the_containment_marker_is_named_as_std_names_it() {
     let snapshot = env_snapshot::EnvSnapshot::from_block("A=1\0\0".encode_utf16().collect());
     let user_ops = [EnvOp::Remove(removed.into())];
     let ops = child_ops(&user_ops, true);
-    let block = resolve::ChildEnv::capture(&snapshot, &ops).into_block().unwrap();
+    let block = env_block::ChildEnv::capture(&snapshot, &ops).into_block().unwrap();
     assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
 }
 
@@ -198,12 +205,12 @@ fn the_containment_marker_is_named_as_std_names_it() {
 
 /// [`target`]'s image, against the environment a spawn of `cmd` would read.
 fn image(cmd: &Command) -> Result<Option<PathBuf>, Error> {
-    Ok(target(cmd, &spawn_env(cmd)?)?.image)
+    Ok(target(cmd, &spawn_env(cmd)?)?.map(|t| t.file))
 }
 
 /// [`target_with`]'s image with this process's cwd read as `process_cwd`.
 fn image_on(cmd: &Command, process_cwd: &Path) -> Result<Option<PathBuf>, Error> {
-    Ok(target_with(cmd, &spawn_env(cmd)?, || Ok(process_cwd.to_path_buf()))?.image)
+    Ok(target_with(cmd, &spawn_env(cmd)?, || Ok(process_cwd.to_path_buf()))?.map(|t| t.file))
 }
 
 const EXACT_CWD: &str = r"C:\cosca-process-cwd";
@@ -508,8 +515,9 @@ fn target_pins_the_resolved_directory_as_the_childs() {
         })
         .unwrap();
         assert_eq!(reads.get(), 1, "{cmd_cwd:?}");
-        assert_eq!(got.cwd, want_dir, "{cmd_cwd:?}");
-        let image = got.image.unwrap();
+        let got = got.expect("a program token");
+        assert_eq!(got.dir, Some(want_dir.clone()), "{cmd_cwd:?}");
+        let image = got.file;
         assert!(image.starts_with(&want_dir), "{cmd_cwd:?}: {image:?}");
     }
 }
@@ -541,8 +549,9 @@ fn target_completes_an_exact_program_and_its_current_dir_from_one_read() {
     })
     .unwrap();
     assert_eq!(reads.get(), 1);
-    assert_eq!(got.cwd, Path::new(EXACT_CWD).join("sub"));
-    assert_eq!(got.image, Some(Path::new(EXACT_CWD).join("tool.exe")));
+    let got = got.expect("a program token");
+    assert_eq!(got.dir, Some(Path::new(EXACT_CWD).join("sub")));
+    assert_eq!(got.file, Path::new(EXACT_CWD).join("tool.exe"));
 }
 
 /// `current_dir("")` gets one verdict on both arms: it names no directory.
@@ -576,7 +585,7 @@ fn target_pins_the_process_cwd_for_every_program() {
     })
     .unwrap();
     assert_eq!(reads.get(), 1);
-    assert_eq!(got.cwd, PathBuf::from(EXACT_CWD));
+    assert_eq!(got.expect("a program token").dir, Some(PathBuf::from(EXACT_CWD)));
 }
 
 // `executable("X:tool")`: a drive-relative name, completed against the child's own state ----------
@@ -591,6 +600,14 @@ fn tool_in_a_directory() -> (tempfile::TempDir, String, &'static str) {
     let t = dir.path().to_str().unwrap()[..2].to_owned();
     let other = if t.eq_ignore_ascii_case("Q:") { "R:" } else { "Q:" };
     (dir, t, other)
+}
+
+/// An existing directory written verbatim, which a drive-relative name treats as on no drive, so
+/// the name is completed from its own drive's directory and never against this one.
+fn a_directory_on_no_drive() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let verbatim = format!(r"\\?\{}", dir.path().display());
+    (dir, verbatim)
 }
 
 /// On the drive of the child's directory the name is appended to that directory: `current_dir`'s,
@@ -651,7 +668,8 @@ fn a_drive_relative_executable_on_another_drive_follows_the_childs_environment()
 /// Mutant: the value is used whenever it is fully qualified and an existing directory.
 #[skuld::test]
 fn a_drive_relative_executable_ignores_a_drive_variable_win32_ignores() {
-    let (dir, t, other) = tool_in_a_directory();
+    let (dir, t, _) = tool_in_a_directory();
+    let (_base, on_no_drive) = a_directory_on_no_drive();
     assert!(
         !Path::new(&format!(r"{t}\tool.exe")).exists(),
         "precondition: the root of {t} holds no tool.exe"
@@ -662,7 +680,7 @@ fn a_drive_relative_executable_ignores_a_drive_variable_win32_ignores() {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.executable(format!("{t}tool"))
             .args(["tool"])
-            .current_dir(format!(r"{other}\cosca-149-nowhere"))
+            .current_dir(&on_no_drive)
             .env(&var, &value);
         assert_not_found(&format!("{t}tool with =T:={value}"), image_on(&cmd, dir.path()));
         cmd.env(&var, dir.path());
@@ -677,7 +695,8 @@ fn a_drive_relative_executable_ignores_a_drive_variable_win32_ignores() {
 /// Mutant: the name is appended to this process's cwd.
 #[skuld::test]
 fn a_drive_relative_executable_does_not_read_this_processs_cwd() {
-    let (dir, t, other) = tool_in_a_directory();
+    let (dir, t, _) = tool_in_a_directory();
+    let (_base, on_no_drive) = a_directory_on_no_drive();
     assert!(
         !Path::new(&format!(r"{t}\tool.exe")).exists(),
         "precondition: the root of {t} holds no tool.exe"
@@ -687,7 +706,7 @@ fn a_drive_relative_executable_does_not_read_this_processs_cwd() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable(format!("{t}tool"))
         .args(["tool"])
-        .current_dir(format!(r"{other}\cosca-149-nowhere"))
+        .current_dir(&on_no_drive)
         .env_remove(&var);
     assert_not_found(&format!("{t}tool"), image_on(&cmd, dir.path()));
     cmd.env(&var, dir.path());
@@ -729,7 +748,7 @@ fn fixture_a_drive_relative_executable_is_not_resolved_through_the_real_cwd() {
         .current_dir(empty.path());
     assert_not_found(
         "a drive-relative name on a directory with no file",
-        target(&cmd, &spawn_env(&cmd).unwrap()).map(|t| t.image),
+        target(&cmd, &spawn_env(&cmd).unwrap()).map(|t| t.map(|t| t.file)),
     );
 }
 

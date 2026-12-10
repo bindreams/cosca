@@ -1,11 +1,12 @@
 //! This process's environment block, read once per raw spawn.
 
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 use windows::core::PCWSTR;
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 
+use super::env_block::ensure_no_nul_wide;
 use super::env_key::EnvKey;
 use crate::error::{win32_io_error, Error};
 
@@ -56,6 +57,26 @@ impl EnvSnapshot {
             block.push(0);
         }
         Self(block)
+    }
+
+    /// The block holding `pairs` in order, as a child given them reads them: the first entry of a
+    /// name is the one [`var`](Self::var) reads. `InvalidInput` for a NUL in a name or a value,
+    /// which Win32 would truncate the entry at.
+    pub(crate) fn from_pairs(
+        pairs: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    ) -> Result<Self, Error> {
+        let mut block = Vec::new();
+        for (key, val) in pairs {
+            let (key, val) = (key.as_ref(), val.as_ref());
+            ensure_no_nul_wide("environment key", key)?;
+            ensure_no_nul_wide("environment value", val)?;
+            block.extend(key.encode_wide());
+            block.push(u16::from(b'='));
+            block.extend(val.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        Ok(Self::from_block(block))
     }
 
     /// The block, verbatim.

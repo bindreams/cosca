@@ -1,5 +1,6 @@
-//! The POSIX program lookup: [`super::resolve`] on the POSIX grammar, the one search every unix spawn
-//! makes in the parent (the Linux ordinary spawn, the Linux elevation shim, the macOS spawn).
+//! The POSIX program lookup: [`super::search`] on the POSIX grammar, the one search every unix spawn
+//! makes in the parent (the Linux ordinary spawn, the Linux elevation shim, the macOS spawn, through
+//! [`lookup`]) and elevation's detection of its front makes (through [`crate::lookup::find`]).
 //!
 //! The rules:
 //!
@@ -26,10 +27,10 @@
 //! - A bare name's match comes with the candidates after it ([`Found::later`]): the launch goes on to
 //!   them only if the file found is gone when it starts it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use super::{names_no_file, names_no_file_refusal, needs_base, search, Candidate, ResolveInput};
+use super::{check_base, needs_base, refusal, search, Candidate, ErrorPolicy, ResolveInput, Target};
 use crate::error::Error;
 
 /// What [`lookup`] found.
@@ -69,34 +70,11 @@ impl Found {
 /// doc); for a located name, the OS's own error, bare, whether its `cwd` cannot be entered or its file
 /// cannot be examined.
 pub(crate) fn lookup(program: &Path, cwd: Option<&Path>, path_var: Option<&OsStr>) -> Result<Found, Error> {
-    if program.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "nul byte found in provided data",
-        )));
-    }
-    // Before the directory is looked at: a name that names no file is no file's, whatever the directory.
-    if names_no_file(program.as_os_str(), false) {
-        return Err(names_no_file_refusal(program));
-    }
+    let Some((found, later)) = search_posix(program, cwd, path_var, &ErrorPolicy::STOP)? else {
+        // A spawn's caller branches on the errno.
+        return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT)));
+    };
     let located = needs_base(program.as_os_str(), false);
-    if let Some(dir) = cwd.filter(|_| located) {
-        if !std::fs::metadata(dir).map_err(Error::Io)?.is_dir() {
-            return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOTDIR)));
-        }
-    }
-    let (found, later) = search(ResolveInput {
-        program,
-        cwd,
-        system_dirs: &|| Ok(Vec::new()),
-        path_var,
-        windows: false,
-        loadable_only: false,
-        normalise: &|path| Ok(path.to_path_buf()),
-        child_drive_dir: &|_| None,
-        same_drive: &|_, _| false,
-    })
-    .map_err(miss_as_enoent)?;
     Ok(Found {
         path: if located { program.to_path_buf() } else { found.path },
         entry: found.entry,
@@ -104,20 +82,63 @@ pub(crate) fn lookup(program: &Path, cwd: Option<&Path>, path_var: Option<&OsStr
     })
 }
 
-/// Whether `error` is a miss, as [`search`] gives it or as [`lookup`] does (`ENOENT`): the one
-/// `NotFound` that has no cause. A stop (an entry that cannot be examined) wraps its cause, so it has
-/// a `source()`, whatever kind it has.
-pub(crate) fn is_miss(error: &Error) -> bool {
-    matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound && std::error::Error::source(e).is_none())
+/// The file `program` resolves to for a spawn with `current_dir(base)` and the environment `env`, by
+/// the module doc's rules, under `policy`. `None`: searched, nothing found.
+///
+/// `PATH` is the first pair named exactly `PATH`. A NUL in a pair is `InvalidInput`, before the
+/// search (the spawn meets it only after its lookup). `base` is read only for a relative name (a missing or non-directory
+/// base is its own error), and nothing reads this process's directory.
+pub(super) fn find(
+    program: &OsStr,
+    base: Option<&Path>,
+    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    policy: &ErrorPolicy,
+) -> Result<Option<Target>, Error> {
+    let env: Vec<(OsString, OsString)> = env
+        .into_iter()
+        .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string()))
+        .collect();
+    for (what, text) in env.iter().flat_map(|(key, value)| [("key", key), ("value", value)]) {
+        if text.as_encoded_bytes().contains(&0) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("the environment {what} contains a NUL"),
+            )));
+        }
+    }
+    let path_var = crate::child::spawn::child_env::path_of(&env);
+    Ok(
+        search_posix(Path::new(program), base, path_var, policy)?.map(|(found, _)| Target {
+            file: found.path,
+            dir: base.map(Path::to_path_buf),
+        }),
+    )
 }
 
-/// [`search`]'s miss as `ENOENT` itself: a caller of a spawn branches on the errno.
-fn miss_as_enoent(error: Error) -> Error {
-    if is_miss(&error) {
-        Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT))
-    } else {
-        error
+/// [`search`] on the POSIX grammar, after the name's [`refusal`] and [`check_base`]: the one search
+/// of [`lookup`] and [`find`].
+fn search_posix(
+    program: &Path,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+    policy: &ErrorPolicy,
+) -> Result<Option<(Candidate, Vec<Candidate>)>, Error> {
+    if let Some(refused) = refusal(program.as_os_str(), false) {
+        return Err(refused);
     }
+    let input = ResolveInput {
+        program,
+        cwd,
+        system_dirs: &|| Ok(Vec::new()),
+        path_var,
+        windows: false,
+        policy,
+        normalise: &|path| Ok(path.to_path_buf()),
+        child_drive_dir: &|_| None,
+        same_drive: &|_, _| false,
+    };
+    check_base(&input)?;
+    search(input)
 }
 
 /// The error for a walk of `candidates` that stopped at index `at` (`None`: not reported) on `errno`:

@@ -1,11 +1,11 @@
-//! A REAL Windows ACL proof for [`resolve`]'s undeterminable-candidate disposition.
+//! A REAL Windows ACL proof for what [`search`] does at a candidate it cannot examine.
 //!
-//! `src/resolve_base_tests.rs` has a Unix-side test that simulates the Windows grammar
+//! `src/lookup_base_tests.rs` has Unix-side tests that simulate the Windows grammar
 //! (`windows: true`) on a Unix HOST, using a directory this process is denied read access to —
-//! useful for pinning the DISPOSITION (fail closed under `loadable_only`, skip and continue
-//! otherwise), but not a real Windows `ERROR_ACCESS_DENIED` (raw code 5) from a real Windows
-//! ACL, since it does not run on a Windows host. This file is that: it builds an actual deny ACE
-//! with the Win32 Authorization APIs and checks the same two dispositions against it.
+//! useful for pinning what each [`ErrorPolicy`] does, but not a real Windows `ERROR_ACCESS_DENIED`
+//! (raw code 5) from a real Windows ACL, since they do not run on a Windows host. This file is
+//! that: it builds an actual deny ACE with the Win32 Authorization APIs and checks the policies
+//! against it.
 //!
 //! # Where the deny ACE has to sit
 //!
@@ -43,7 +43,7 @@
 //! included, this is not a CI-runner peculiarity — which skips the ACL check for that bit
 //! entirely regardless of what the DACL says. [`ImpersonationGuard`] strips the privilege from a
 //! DUPLICATE of this process's own token and impersonates the CURRENT THREAD with it, so the
-//! DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`resolve`] call
+//! DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`search`] call
 //! that follow — and nothing else: the strip lives on a thread-scoped impersonation token, never
 //! this process's own, so no other thread is affected. See [`ImpersonationGuard`]'s own doc for
 //! why a process-wide strip is unsound here.
@@ -54,38 +54,46 @@
 //! whichever host runs this test, rather than resting on the reasoning above.
 
 use super::*;
+use crate::lookup::lookup_tests::assert_unexamined;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 
-use windows::core::{Owned, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, ERROR_NO_TOKEN, HANDLE, HLOCAL, LUID};
-use windows::Win32::Security::Authorization::{
+use ::windows::core::{Owned, PCWSTR};
+use ::windows::Win32::Foundation::{LocalFree, ERROR_NO_TOKEN, HANDLE, HLOCAL, LUID};
+use ::windows::Win32::Security::Authorization::{
     BuildTrusteeWithSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS,
     EXPLICIT_ACCESS_W, SE_FILE_OBJECT, TRUSTEE_W,
 };
-use windows::Win32::Security::{
+use ::windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW, SecurityImpersonation,
     TokenImpersonation, TokenPrivileges, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
     NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_TRAVERSE};
-use windows::Win32::System::Threading::{
+use ::windows::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_TRAVERSE};
+use ::windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
 };
 
-fn search_tool(path_var: &OsStr, loadable_only: bool) -> Result<PathBuf, Error> {
-    resolve(ResolveInput {
+/// `tool` searched in `dirs` under `policy`.
+fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
+    // `std::env::join_paths`, not a bare `";"` join: NTFS permits `;` in a directory name, and
+    // `split_path_var_windows` splits on any unquoted one, so a literal join could tear a
+    // directory whose own name contains `;` into two elements. `join_paths` quotes an entry that
+    // needs it, matching how this crate's own splitter reads a quoted entry back.
+    let path_var = std::env::join_paths(dirs).unwrap();
+    search(ResolveInput {
         program: Path::new("tool"),
         cwd: None,
         system_dirs: &no_system_dirs,
-        path_var: Some(path_var),
+        path_var: Some(&path_var),
         windows: true,
-        loadable_only,
+        policy,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
+    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 /// [`OpenProcessToken`] wrapped to return the handle by value instead of through an out-param,
@@ -94,7 +102,7 @@ fn search_tool(path_var: &OsStr, loadable_only: bool) -> Result<PathBuf, Error> 
 ///
 /// Safe: an invalid `TOKEN_ACCESS_MASK` is rejected by the kernel (surfaced as `Err`, not
 /// undefined behaviour) — there is no precondition on `access` for a caller to uphold.
-fn open_process_token(access: windows::Win32::Security::TOKEN_ACCESS_MASK) -> windows::core::Result<HANDLE> {
+fn open_process_token(access: ::windows::Win32::Security::TOKEN_ACCESS_MASK) -> ::windows::core::Result<HANDLE> {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle needing no close; `token` is a valid
     // `&mut` out-param.
@@ -103,10 +111,10 @@ fn open_process_token(access: windows::Win32::Security::TOKEN_ACCESS_MASK) -> wi
 }
 
 /// [`CurrentUserSid`] in its own module so its one field is private to more than just the type:
-/// `resolve_windows_tests` at large — the module this file otherwise is — cannot name `.0`, so it
+/// `lookup_windows_tests` at large — the module this file otherwise is — cannot name `.0`, so it
 /// cannot construct a `CurrentUserSid` around an arbitrary buffer and call [`CurrentUserSid::sid`]
 /// on it. A bare `#[allow]`-free private field on a type defined directly in
-/// `resolve_windows_tests` would NOT have achieved that: Rust field privacy is scoped to the
+/// `lookup_windows_tests` would NOT have achieved that: Rust field privacy is scoped to the
 /// DEFINING MODULE, and every function in this whole file lives in that same module, so
 /// `CurrentUserSid(vec![]).sid()` compiled there regardless of the field lacking a `pub`.
 mod current_user_sid {
@@ -286,7 +294,7 @@ impl ImpersonationGuard {
         // SAFETY: `GetCurrentThread` returns a pseudo-handle needing no close; `existing` is a
         // valid `&mut` out-param.
         match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, &mut existing) } {
-            Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_NO_TOKEN.0) => {} // expected: none yet
+            Err(e) if e.code() == ::windows::core::HRESULT::from_win32(ERROR_NO_TOKEN.0) => {} // expected: none yet
             Err(e) => panic!("OpenThreadToken: unexpected error probing for prior impersonation: {e}"),
             Ok(()) => {
                 // SAFETY: `existing` is a handle this branch just opened, owned from here on —
@@ -511,7 +519,6 @@ struct LockedThenOpen {
     root: Option<tempfile::TempDir>,
     locked: PathBuf,
     open: PathBuf,
-    path: std::ffi::OsString,
 }
 
 impl Drop for LockedThenOpen {
@@ -542,22 +549,15 @@ fn locked_then_open() -> LockedThenOpen {
     let locked_tool = locked.join("tool.exe");
     std::fs::write(&locked_tool, b"x").unwrap();
 
-    // `std::env::join_paths`, not a bare `";"` join: NTFS permits `;` in a directory name, and
-    // `split_path_var_windows` splits on any unquoted one, so a literal join could tear a
-    // directory whose own name contains `;` into two elements. `join_paths` quotes an entry that
-    // needs it, matching how this crate's own splitter reads a quoted entry back.
-    let path = std::env::join_paths([&locked, &open]).unwrap();
-
     // Denies the DIRECTORY, not `locked_tool` — see the module doc.
     let guard = DenyAclGuard::deny_traversal_and_listing(&locked);
     let impersonation = ImpersonationGuard::without_change_notify();
 
-    // The precondition lives HERE, not in each `#[test]`, so it covers BOTH tests: an ordinary
-    // (non-`loadable_only`) search treats an absence code and an undeterminable one identically
-    // (skip and continue), so a caller that only checked this from the `loadable_only` test could
-    // have the ACL silently produce an absence code instead of code 5, and the ordinary-search
-    // test would still pass — for the wrong reason, proving nothing about the ACL this file
-    // exists to build.
+    // The precondition lives HERE, not in each `#[test]`, so it covers every test: a search that
+    // passes over an entry treats an absence code and an undeterminable one alike, so a test that
+    // finds the later file would still pass if the ACL produced an absence code instead of code 5 —
+    // for the wrong reason, proving nothing about the ACL this file exists to build. It is also the
+    // code `ErrorPolicy::PASS_OVER_DENIED` passes over on Windows.
     let probe = std::fs::metadata(&locked_tool).unwrap_err();
     assert_eq!(probe.raw_os_error(), Some(5), "precondition: {probe}");
 
@@ -567,39 +567,24 @@ fn locked_then_open() -> LockedThenOpen {
         root: Some(root),
         locked,
         open,
-        path,
     }
 }
 
-/// Under `loadable_only`, a candidate a real Windows ACL denies fails the search closed: the
-/// entry after it must not win because a check errored with `ERROR_ACCESS_DENIED`.
+/// The default policy stops at a candidate a real Windows ACL denies: the entry after it must not win
+/// because a check errored with `ERROR_ACCESS_DENIED`.
 ///
 /// [`locked_then_open`]'s own precondition assertion is what proves the ACL built there really
 /// does yield raw Windows code 5 on THIS host, not merely a failure that happens to also map to
 /// `PermissionDenied` — see the module doc for how easy that is to get wrong on Windows
 /// specifically. This test additionally checks the same raw code survives through to
-/// [`resolve`]'s own returned error, via its wrapped `source()`.
+/// [`search`]'s own returned error, via its wrapped `source()`.
+///
+/// Mutant: the entry is passed over with a warning.
 #[skuld::test]
-fn an_undeterminable_windows_acl_fails_a_loadable_only_search_closed() {
+fn stop_ends_at_unexaminable_entry() {
     let fixture = locked_then_open();
-
-    match search_tool(&fixture.path, true) {
-        Err(e @ Error::Io(_)) => {
-            // The first `io::Error` is `Error::Io`'s own: its kind is the error's kind.
-            let kind = e.io_errors().next().map(std::io::Error::kind);
-            assert_eq!(kind, Some(std::io::ErrorKind::PermissionDenied), "{e}");
-            assert_eq!(crate::error::first_os_code(&e), Some(5), "{e}");
-            // A searched name has a `PATH` entry: the error names it and the candidate.
-            let report = crate::error::Report(&e).to_string();
-            for named in [&fixture.locked, &fixture.locked.join("tool.exe")] {
-                assert!(
-                    report.contains(&format!("{named:?}")),
-                    "{named:?} is not named: {report}"
-                );
-            }
-        }
-        other => panic!("a loadable_only search must not skip an undeterminable candidate: {other:?}"),
-    }
+    let got = search_tool(&[&fixture.locked, &fixture.open], &ErrorPolicy::STOP);
+    assert_unexamined(got, 5, &[&fixture.locked, &fixture.locked.join("tool.exe")]);
 }
 
 /// A located name has no `PATH` entry: the error names the candidate alone, not an entry (the empty
@@ -610,41 +595,107 @@ fn an_undeterminable_windows_acl_fails_a_loadable_only_search_closed() {
 fn an_undeterminable_located_candidate_names_no_entry() {
     let fixture = locked_then_open();
     let candidate = fixture.locked.join("tool.exe");
-    let found = resolve(ResolveInput {
-        program: &candidate,
+    let report = assert_unexamined(search_located(&candidate, &ErrorPolicy::STOP), 5, &[&candidate]);
+    assert!(
+        !report.contains(" exists in "),
+        "an entry is named for a located name: {report}"
+    );
+}
+
+/// A located name whose probe fails ends there, whatever the policy: `name.exe` is not tried in its
+/// place. The policy is a bare name's.
+///
+/// Mutants: the failed probe is passed over and `tool.exe` probed next; the policy applies to a located
+/// name.
+#[skuld::test]
+fn windows_located_probe_failure_stops_before_exe() {
+    let fixture = locked_then_open();
+    let candidate = fixture.locked.join("tool");
+    for policy in [ErrorPolicy::STOP, ErrorPolicy::PASS_OVER_ANY] {
+        let report = assert_unexamined(search_located(&candidate, &policy), 5, &[&candidate]);
+        let exe = fixture.locked.join("tool.exe");
+        assert!(!report.contains(&format!("{exe:?}")), "{policy:?}: {report}");
+    }
+}
+
+/// A passed-over entry is logged at `warn`, naming the candidate skipped.
+///
+/// Mutants: a passed-over entry still stops the search; it is logged below `warn`, or not at all.
+#[skuld::test]
+fn pass_over_any_finds_later() {
+    let fixture = locked_then_open();
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let got = search_tool(&[&fixture.locked, &fixture.open], &ErrorPolicy::PASS_OVER_ANY);
+    assert_eq!(got.unwrap(), Some(fixture.open.join("tool.exe")));
+    let skipped = format!("{:?}", fixture.locked.join("tool.exe"));
+    let levels: Vec<log::Level> = crate::log_capture::records_since_on_current_thread(mark, &skipped)
+        .into_iter()
+        .map(|(level, _)| level)
+        .collect();
+    assert_eq!(levels, [log::Level::Warn], "the records naming {skipped}");
+}
+
+/// Mutant: `PASS_OVER_DENIED` holds another code than the one a denied ACL gives.
+#[skuld::test]
+fn pass_over_denied_finds_later() {
+    let fixture = locked_then_open();
+    let got = search_tool(&[&fixture.locked, &fixture.open], &ErrorPolicy::PASS_OVER_DENIED);
+    assert_eq!(got.unwrap(), Some(fixture.open.join("tool.exe")));
+}
+
+/// Under `Absent`, a search that passed over an entry and found nothing is a miss.
+///
+/// Mutant: the passed-over error ends the search whatever the miss.
+#[skuld::test]
+fn pass_over_any_then_absent() {
+    let fixture = locked_then_open();
+    assert_eq!(
+        search_tool(&[&fixture.locked], &ErrorPolicy::PASS_OVER_ANY).unwrap(),
+        None
+    );
+}
+
+/// Under `FirstError`, a search that passed over two entries and found nothing ends with the first
+/// one's error. Both entries are under the denied directory, so neither can be traversed.
+///
+/// Mutants: the search answers `Ok(None)` whatever the miss; the last passed-over entry is reported.
+#[skuld::test]
+fn pass_over_denied_then_first_error() {
+    let fixture = locked_then_open();
+    let (first, second) = (fixture.locked.join("a"), fixture.locked.join("b"));
+    let denied = std::fs::metadata(second.join("tool.exe")).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(5), "precondition: {denied}");
+    let empty = fixture.open.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let got = search_tool(&[&first, &second, &empty], &ErrorPolicy::PASS_OVER_DENIED);
+    let report = assert_unexamined(got, 5, &[&first, &first.join("tool.exe")]);
+    assert!(report.contains("no later entry holds the program"), "{report}");
+    assert!(!report.contains(&format!("{second:?}")), "{report}");
+}
+
+/// A code the policy does not list stops the search as the default does.
+///
+/// Mutant: any code is passed over.
+#[skuld::test]
+fn pass_over_unlisted_code_stops() {
+    let fixture = locked_then_open();
+    // ERROR_SHARING_VIOLATION: a code that is not the denied entry's.
+    let got = search_tool(&[&fixture.locked, &fixture.open], &ErrorPolicy::pass_over([32]));
+    assert_unexamined(got, 5, &[&fixture.locked, &fixture.locked.join("tool.exe")]);
+}
+
+/// `program`, a located name, searched under `policy`.
+fn search_located(program: &Path, policy: &ErrorPolicy) -> Result<Option<(Candidate, Vec<Candidate>)>, Error> {
+    search(ResolveInput {
+        program,
         cwd: None,
         system_dirs: &no_system_dirs,
         path_var: None,
         windows: true,
-        loadable_only: true,
+        policy,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
-    });
-    match found {
-        Err(e @ Error::Io(_)) => {
-            assert_eq!(crate::error::first_os_code(&e), Some(5), "{e}");
-            let report = crate::error::Report(&e).to_string();
-            assert!(
-                report.contains(&format!("{candidate:?}")),
-                "{candidate:?} is not named: {report}"
-            );
-            assert!(
-                !report.contains(" exists in "),
-                "an entry is named for a located name: {report}"
-            );
-        }
-        other => panic!("a loadable_only search must not skip an undeterminable candidate: {other:?}"),
-    }
-}
-
-/// An ordinary spawn skips the denied candidate and goes on, as before, so one ACL-denied `PATH`
-/// directory does not break every unelevated spawn.
-#[skuld::test]
-fn an_undeterminable_windows_acl_is_skipped_by_an_ordinary_search() {
-    let fixture = locked_then_open();
-    assert_eq!(
-        search_tool(&fixture.path, false).unwrap(),
-        fixture.open.join("tool.exe")
-    );
+    })
 }

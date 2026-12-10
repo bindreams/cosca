@@ -262,13 +262,16 @@ In order:
    S2): a clone kind (vfork without `CLONE_VM`, or plain), the env block built in the parent, the
    caller's async-signal-safe steps, and a status channel of errno, ready and report records read
    without blocking. The elevation shim uses it, and so does the ordinary spawn
-   (`child::spawn::fork_spawn`, the vfork kind): its outcome is the core's records alone. Every unix
-   spawn finds its program in the parent, by the one search `resolve::posix::lookup` (the POSIX
-   grammar of `crate::resolve`: the child's `PATH` only, the first file that exists, an entry that
-   cannot be examined ends the search). So does elevation's detection of its front (`sudo`, `doas`,
-   `pkexec`) on this process's `PATH`: a miss is an absent front, and an entry that cannot be examined
-   is kept as the cause of the `BackendUnavailable` for a front the plan picks, or for a request it
-   leaves open (the table in `Backend::Auto`'s doc). The Linux child only `execve`s the path it is
-   given (and the `PATH` entries after it that are files, if that file is gone at the `execve`), and
-   macOS hands std the path. macOS still launches through std, whose `execvp` gives a file with no
-   `#!` to `/bin/sh` until macOS forks itself.
+   (`child::spawn::fork_spawn`, the vfork kind): its outcome is the core's records alone. Program
+   lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every
+   unix spawn finds its program in the parent through `lookup::posix::lookup`, over that search on
+   the POSIX grammar (the child's `PATH` only, the first file that exists, an entry that cannot be
+   examined ends the search). Elevation's detection of its front (`sudo`, `doas`, `pkexec`) on this
+   process's `PATH` calls the public `lookup::find`: a miss is an absent front, and an entry that
+   cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
+   for a request it leaves open (the table in `Backend::Auto`'s doc). The
+   Linux child only `execve`s the path it is given (and the `PATH` entries after it that are files,
+   if that file is gone at the `execve`), and macOS hands std the path. macOS still launches through
+   std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. The Windows
+   raw backend takes its program and working directory from `lookup::windows::find_with`, the
+   Windows half of `lookup::find`, handed the spawn's own reading of this process's state.

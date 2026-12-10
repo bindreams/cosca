@@ -65,7 +65,7 @@ fn a_fully_qualified_image_path_passes() {
 /// `PRF_TRYPROGRAMEXTENSIONS`, `PathFileExistsDefExtW`), trying `.bat` and `.cmd` among others, and
 /// whether the `exefile` launch does on the consent route is unmeasured, so the elevated path takes
 /// only a token that already names an image. The rule is
-/// [`crate::resolve::reject_unloadable_image`]'s, so it refuses with `InvalidInput` and names
+/// [`crate::lookup::reject_unloadable_image`]'s, so it refuses with `InvalidInput` and names
 /// `PATHEXT`, ahead of the fully-qualified rule.
 #[skuld::test]
 fn an_elevated_token_must_end_in_exe_or_com() {

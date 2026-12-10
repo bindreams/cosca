@@ -25,7 +25,7 @@ pub(crate) struct EnvKey {
 }
 
 impl EnvKey {
-    pub(super) fn new(key: &OsStr) -> Self {
+    pub(crate) fn new(key: &OsStr) -> Self {
         Self {
             name: key.to_os_string(),
             wide: key.encode_wide().collect(),

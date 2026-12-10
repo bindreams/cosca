@@ -7,7 +7,7 @@ use crate::elevation::shim::protocol::{Errno, NotExecuted, Signal};
 use crate::elevation::shim::run::child::{died_before_exec, not_spawned};
 use crate::elevation::shim::run::log::Log;
 use crate::elevation::shim::step::Control;
-use crate::resolve::Candidate;
+use crate::lookup::Candidate;
 use std::path::PathBuf;
 
 /// The candidates the child was to run: a file found in `/bin/d`, and the same name in `/usr/d`.
@@ -110,7 +110,7 @@ fn a_failure_is_the_report_of_its_kind_and_the_end_is_eof() {
 /// no index names a candidate; an `Exec` failure is logged as a stop.
 #[skuld::test]
 fn a_stop_in_the_walk_is_logged_with_its_candidate_and_entry() {
-    use crate::resolve::posix::walk_stop;
+    use crate::lookup::posix::walk_stop;
 
     let line = |candidate| {
         let stop = walk_stop(&candidates(), candidate, libc::ELOOP);

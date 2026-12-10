@@ -1,9 +1,9 @@
 //! What detection makes of the one `PATH` lookup's answers for `sudo`, `doas` and `pkexec`, and what
-//! the planner then does with them. The lookup's own rules are held by `resolve::posix`'s tests.
+//! the planner then does with them. The lookup's own rules are held by `lookup::posix`'s tests.
 
 #[cfg(target_os = "linux")]
 use super::super::run_version_probe;
-use super::super::{detect_with, find_fixed_front, front_of};
+use super::super::{detect_with, find_fixed_front, find_front};
 #[cfg(target_os = "linux")]
 use super::rewrite_tests::rewrite_on;
 use crate::elevation::elevation_tests::{facts, unavailable};
@@ -94,19 +94,22 @@ fn a_miss_is_an_absent_front_without_an_error() {
     assert_eq!(cause, None);
 }
 
-/// A front is absent for a miss only: a stop whose cause reads as `NotFound` is the lookup's error and
-/// no answer to whether the front is there, as a miss is the search's own `ENOENT`.
+/// The front is the lookup's answer: the file found, absent for a miss, and unexamined with the
+/// lookup's error for an entry that cannot be examined, which is no answer to whether it is there.
 ///
-/// Mutant: a front is absent when the lookup's error has kind `NotFound`.
+/// Mutants: an error is an absent front; a miss is an unexamined one.
 #[skuld::test]
-fn a_stop_whose_cause_is_not_found_is_not_an_absent_front() {
-    let cause = std::io::Error::new(std::io::ErrorKind::NotFound, "a cause that reads as a miss");
-    let stop = Error::Io(crate::error::io_context("could not tell, so the search stops", cause));
-    let state = front_of(Err(stop));
-    assert!(matches!(state, FrontState::Unexamined(_)), "{state:?}");
-    let miss = Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT));
-    let state = front_of(Err(miss));
+fn a_front_is_the_lookups_found_miss_or_error() {
+    let root = tempfile::tempdir().unwrap();
+    let looping = looping_entry(root.path());
+    let good = root.path().join("good");
+    std::fs::create_dir(&good).unwrap();
+    let sudo = plant(&good, "sudo", 0o755);
+    assert!(is_found(&find_front(Some(&path_of(&[&good])), "sudo"), &sudo));
+    let state = find_front(Some(&path_of(&[&good])), "doas");
     assert!(matches!(state, FrontState::Absent), "{state:?}");
+    let state = find_front(Some(&path_of(&[&looping, &good])), "sudo");
+    assert!(is_unexamined_by(&state, libc::ELOOP), "{state:?}");
 }
 
 /// An entry that cannot be examined is not a miss: the front is unexamined with the entry's error,

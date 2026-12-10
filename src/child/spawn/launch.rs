@@ -5,9 +5,9 @@
 use std::ffi::{NulError, OsStr, OsString};
 
 use super::fork_exec::Program;
-use crate::resolve::Candidate;
+use crate::lookup::Candidate;
 
-/// What a launch runs: the candidates a search returned ([`crate::resolve::posix::Found::into_candidates`])
+/// What a launch runs: the candidates a search returned ([`crate::lookup::posix::Found::into_candidates`])
 /// and the [`Program`] that `execve`s their paths in order.
 pub(crate) struct Launch {
     program: Program,

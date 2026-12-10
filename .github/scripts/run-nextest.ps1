@@ -4,7 +4,7 @@
 # the profile in $env:NEXTEST_PROFILE (the shared `ci` when unset) to $env:RUNNER_TEMP/junit/<name>.xml. It is not bash because Git bash's MSYS runtime
 # enables SeBackupPrivilege and SeRestorePrivilege in its token, and the tests inherit it (measured:
 # `whoami /priv` shows them Disabled under pwsh, Enabled under bash). An enabled backup privilege
-# bypasses a DACL deny, so the two ACL tests in `resolve_windows_tests` fail their precondition
+# bypasses a DACL deny, so the two ACL tests in `lookup_windows_tests` fail their precondition
 # there (#495). Re-launching pwsh from bash does not help: the token is inherited.
 #
 # Teardown: the command runs in a Job Object with KILL_ON_JOB_CLOSE. This script holds the job's only

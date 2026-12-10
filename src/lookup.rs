@@ -1,66 +1,98 @@
-//! Which file a `Command` loads — on the spawn paths that currently consult it.
+//! Which file a program name loads, found by the rules a [`Command`](crate::Command) spawn follows,
+//! for a program that checks a command line or shows where a name resolves before it spawns
+//! anything.
 //!
-//! **Coverage: every unix spawn, on the POSIX grammar (`posix::lookup`), and the Windows raw
-//! `CreateProcessW` backend (sync and its tokio mirror), on the Windows grammar — in both, only for a
-//! `Search` program**, i.e. one recorded by `Command::executable()`, or the argv[0]/first-token
-//! fallback when neither setter was called. The Windows backend is reached when
-//! `Command::executable_path()` is set or an fd >= 3 is mapped.
+//! [`classify`] says how a program string names its file: a bare name is searched, a relative name
+//! is read against a base directory, an absolute name is its own location. [`find`] answers which
+//! file that is for a given base directory and environment.
 //!
-//! An `Exact` program, from `Command::raw_executable()`, deliberately does NOT come through
-//! [`resolve`]: "load exactly this file" is the absence of this module's SEARCH policy, not an
-//! application of it. Where a sink would search a relative name, it is put in a form no sink
-//! searches: on the POSIX spawn a `./`-anchored name ([`exact::anchor_posix`]), and on the Windows
-//! raw backend an absolute path (`windows_raw::resolve::absolutise_exact_on`). An elevated spawn
-//! refuses both setters, so neither reaches an elevation backend.
+//! A bare name is searched in the system directories (Windows only: System32, then the Windows
+//! directory) and then the `PATH` of the environment `find` is handed, never this process's. A
+//! relative or empty `PATH` element is skipped, and with no `PATH` there is no default. The search
+//! never looks in the current directory, the base, or the directory this program's own image is in.
+//! On Windows a bare name is looked for as `name.exe` alone, unless it already ends in `.exe` or
+//! `.com`; a name with a separator is tried as written, then as `name.exe` when it carries no
+//! extension. POSIX appends nothing. Whether the file found can start (its mode, its format) is the
+//! launch's concern, not the search's.
 //!
-//! It does, however, share this module's naming CLASSIFIERS: every `Exact` arm refuses a program
-//! that names no file via [`names_no_file`], so the two axes cannot drift apart on what counts as
-//! a filename. Classifying is not searching.
+//! # Answers
 //!
-//! The Windows elevated (`ShellExecuteEx`) path passes argv[0] to `ShellExecuteEx` unresolved, and
-//! `executable()` is refused under elevation. Producing an ABSOLUTE path is what lets a backend skip
-//! its own search: the unix spawns hand the child (Linux) or std (macOS) a path with a `/`, which
-//! `execve` and `execvp` do not search for, and `ShellExecuteEx` skips its directory search for an
-//! absolute `lpFile` (though not `PATHEXT`; see [`reject_unloadable_image`]) — that wiring has not
-//! happened yet for it.
+//! - `Ok(Some(target))`: the file, and the directory a spawn runs it in ([`Target`]).
+//! - `Ok(None)`: a miss. The name was searched and no candidate exists. A spawn reports a miss as
+//!   [`std::io::ErrorKind::NotFound`].
+//! - [`std::io::ErrorKind::InvalidInput`]: the name was refused on its shape and nothing was looked
+//!   for, because no filesystem could make it name a file (`""`, `tool/`, `..`, a NUL).
+//! - Another error: the base cannot be used, or the search could not tell whether a candidate exists
+//!   (a denied `PATH` directory, a symlink loop, an unreachable share). The second names the
+//!   candidate, and for a bare name the entry it was joined to, with the OS code down its
+//!   [`source()`](std::error::Error::source) chain; for a POSIX name with a `/` it is the OS's own
+//!   error.
 //!
-//! Classification is byte-level and parameterised by [`ResolveInput::windows`] rather than using
-//! `std::path`, whose parsing is host-specific — `Path::new("C:tool").prefix()` is `None` off
-//! Windows, so a `Path`-based rule could not be exercised from a POSIX host at all.
+//! # Entries the search cannot examine
 //!
-//! A bare name is resolved from [`ResolveInput::system_dirs`] (Windows only) and then `PATH` —
-//! **never** the current directory, in either sense of that phrase: bare-name resolution never
-//! reads [`ResolveInput::cwd`] (the CHILD's working directory) at all, a structural guarantee of
-//! this module, and never reaches THIS PROCESS's own cwd either, because [`accepted`] rejects any
-//! joined candidate that is not fully qualified, so a relative `PATH` element (which would resolve
-//! against this process's cwd if followed) never produces a match. And, in practice, never the app
-//! directory (the directory this process's own image loaded from) either: `system_dirs` is an
-//! arbitrary caller-supplied closure, so this module CAN be handed the app directory (the test
-//! suite does exactly that as a positive control), but the one production caller,
-//! `windows_raw::resolve::windows_system_dirs`, never includes it. `system_dirs` is likewise taken
-//! as a parameter rather than queried from the OS here, for the
-//! same host-independence reason; see its doc for what it contains and why it precedes `PATH`.
+//! [`ErrorPolicy`] decides what a bare name's search does at a directory whose candidate it cannot
+//! examine. The default on every host, [`ErrorPolicy::STOP`], ends the search there with that
+//! error, even when a later directory holds the program: going on would let a later entry, perhaps
+//! one an attacker can write, supply it. A policy that passes over an entry logs it at `warn` and
+//! goes on; its [`MissKind`] says whether a search that then finds nothing is a miss or the first
+//! passed-over entry's error.
 //!
-//! # Which error kind
+//! A name with a separator is no search, and the policy does not apply to it: its first probe that
+//! fails ends the lookup. On Windows `name.exe` is then not tried in place of a `name` that may
+//! exist.
 //!
-//! The two kinds [`resolve`] returns answer different questions, and the split is part of the
-//! public contract (see [`crate::Command::executable`]):
+//! # The file and the directory
 //!
-//! - [`std::io::ErrorKind::InvalidInput`] — the string was NOT ACCEPTED. It was refused on its
-//!   shape; no search ran, and no filesystem result is being reported.
-//! - [`std::io::ErrorKind::NotFound`] — the string was acceptable, the search ran to this
-//!   module's policy, and nothing matched.
+//! On POSIX, `find` reads nothing of this process, and reads the base only for a relative name:
 //!
-//! The operational test for a new rule is **could a different filesystem make this input
-//! succeed?** No — the refusal is a property of the string, not of the disk — means
-//! `InvalidInput`. Yes means `NotFound`. So `C:\` (a directory, whatever is on the disk) is a
-//! refusal, while a missing `tool` or `C:\abs\missing.exe` is a miss. A refusal must be stated
-//! explicitly and early, never left to fall out of candidate filtering: that reports the right
-//! kind by accident and changes it silently when the filtering does.
+//! - [`Target::file`]: for a bare name the absolute path found; for a relative name the base joined
+//!   to the name, or the name as written with no base; an absolute name as written.
+//! - [`Target::dir`]: the base as given; `None` with no base, for the directory the OS reads itself.
 //!
-//! A drive-relative name (`C:tool`) is completed onto a directory by [`drive_relative::drive_base`]
-//! and is from there exactly a relative located name: its candidates, error kinds and normalisation
-//! are that name's.
+//! On Windows, `find` completes the base for every name, as `CreateProcessW` completes
+//! `lpCurrentDirectory`, from this process's current directory (read at most once) and its `=X:`
+//! entries:
+//!
+//! - [`Target::dir`]: the completed base, always `Some`; this process's directory with no base.
+//! - [`Target::file`]: an absolute path. For a relative name it is completed against `dir`; a
+//!   drive-relative name on another drive (`D:tool`) is completed from the `=D:` entry of the
+//!   environment `find` is handed, by the rule [`Command::executable`](crate::Command::executable)
+//!   states.
+//!
+//! # Spawns that use this lookup
+//!
+//! On Windows, the raw `CreateProcessW` backend looks up a command's program with `find`'s rules
+//! under [`ErrorPolicy::STOP`], and runs it in the directory `find` returns, when the program is
+//! set by [`executable`](crate::Command::executable), or is `argv[0]` of a command that maps a
+//! descriptor from 3 up. An unelevated command with neither, and no
+//! [`raw_executable`](crate::Command::raw_executable), is spawned by std, which searches by its own
+//! rules, the app directory included. On Linux and macOS an unelevated spawn finds its program by
+//! the same search under `STOP`, and elevation detects `sudo`, `doas` and `pkexec` with `find` on
+//! this process's `PATH`.
+
+// Maintainer notes.
+//
+// The one search is the private `search`, which the host's `find` and the unix spawn's
+// `posix::lookup` drive. Each of those fronts first makes the name's `refusal`, before it reads or
+// completes the base, then `check_base`, which makes the refusals that depend on the base before
+// it probes the base; `search` asserts the refusals were made and reads no base. `classify` makes
+// the name's refusal. `search` is byte-level and takes its grammar as `ResolveInput::windows`
+// rather than using `std::path`, whose parsing is host-specific (`Path::new("C:tool").prefix()` is
+// `None` off Windows), and the OS state it needs (system directories, normalisation, a drive's
+// directory) as `ResolveInput`'s closures, so both grammars' rules run from any host.
+//
+// A refusal is made explicitly and early (`refusal`, at the front, and `check_base`'s, before the
+// base is probed and any candidate), never left to fall out of candidate filtering: that reports
+// the right kind by accident and changes it silently when the filtering does. The test for a new
+// rule: could a different filesystem make this input succeed? No means `InvalidInput`, yes means a
+// miss. So `C:\` is a refusal, while a missing `C:\abs\missing.exe` is a miss.
+//
+// A `raw_executable()` (`Exact`) program does not come through `search`: loading exactly a file is
+// the absence of a search. Where a sink would search a relative name it is put in a form none
+// searches (POSIX: `exact::anchor_posix`; Windows: `windows::absolutise_exact_on`). It is refused
+// through the same `names_no_file`, so the two cannot disagree on what names a file. An elevated
+// spawn refuses both setters; the Windows elevated path hands `argv[0]` to `ShellExecuteEx`
+// unresolved, held to `.exe`/`.com` by `reject_unloadable_image`.
 
 use crate::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -69,8 +101,152 @@ use std::path::{Path, PathBuf};
 pub(crate) mod drive_relative;
 pub(crate) mod exact;
 pub(crate) mod join;
+mod policy;
 #[cfg(unix)]
 pub(crate) mod posix;
+#[cfg(windows)]
+pub(crate) mod windows;
+
+#[cfg(unix)]
+use posix as host;
+#[cfg(windows)]
+use windows as host;
+
+pub use policy::{ErrorPolicy, MissKind};
+
+/// How a program string names its file, by the host's grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NameKind {
+    /// No separator and (Windows) no drive: searched, in the system directories (Windows) and `PATH`.
+    Bare,
+    /// Read against a base directory: `bin/tool`, `../tool`; on Windows also `\tool` (the base's drive
+    /// root) and `C:tool` (drive C's own directory, from the environment's `=C:` entry).
+    Relative,
+    /// Its own location.
+    Absolute,
+}
+
+/// How `program` names its file, by this host's grammar.
+///
+/// # Errors
+///
+/// `InvalidInput` for a string that names no file whatever the base (empty, ends in a separator, a
+/// final `.` or `..`, a UNC name with no share) or holds a NUL. A lookup makes these refusals through
+/// the same rules.
+pub fn classify(program: &OsStr) -> Result<NameKind, Error> {
+    let windows = cfg!(windows);
+    if let Some(refused) = refusal(program, windows) {
+        return Err(refused);
+    }
+    Ok(match shape(program, windows) {
+        Shape::BareName => NameKind::Bare,
+        Shape::Located if needs_base(program, windows) => NameKind::Relative,
+        Shape::Located => NameKind::Absolute,
+    })
+}
+
+/// The file a lookup resolved, and the directory a spawn runs it in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The candidate that matched. For a bare name, the file found. For a located name on POSIX, the
+    /// name joined to the base, or the name as written. On Windows, an absolute path: a relative name
+    /// is completed against `dir`, except that a drive-relative name on another drive is completed
+    /// from that drive's `=X:` entry or its root. It may carry an appended `.exe`, and is normalised
+    /// (`GetFullPathNameW`) when the base is verbatim.
+    pub file: PathBuf,
+    /// Windows: the base completed as a spawn completes `current_dir` (fully qualified; this
+    /// process's directory, read once, for `None`). POSIX: the base as given, nothing read; `None` is
+    /// the directory the OS reads itself.
+    pub dir: Option<PathBuf>,
+}
+
+/// The file `program` resolves to, as a spawn of a [`Command`](crate::Command) with
+/// `executable(program)`, `current_dir(base)` and the environment `env` would look it up on this
+/// host, under `policy`, and the directory that spawn runs it in. `None`: searched, nothing found.
+///
+/// This answers the lookup, not whether a spawn accepts the program: a refusal a spawn makes of the
+/// program itself is the spawn's. On Windows a spawn refuses a batch file (`tool.bat`), which `find`
+/// still looks up by its rules (as `tool.bat.exe`).
+///
+/// - A relative name is joined onto the base. On POSIX the base is read only for a relative name,
+///   and nothing reads this process's directory. On Windows the base is completed for every name,
+///   as a spawn completes `current_dir`, from this process's directory and its environment's `=X:`
+///   entries.
+/// - A name with a separator is no search. On POSIX the answer is the entry a spawn hands its
+///   launch, a directory or device included, which the launch then refuses.
+/// - On both hosts a relative name's base that is missing or not a directory is the base's own
+///   error, never `None`; a bare or absolute name's directory is left to the spawn.
+///
+/// `env` is the child's whole environment, as name and value pairs: `PATH` is the first pair named
+/// exactly `PATH` on POSIX, and the first that Windows' own comparison matches there, as are the
+/// `=X:` entries a Windows drive-relative name is completed from. A NUL in a pair is `InvalidInput`,
+/// before the search. A spawn refuses such an environment too, on Windows before its lookup; on Linux
+/// and macOS it refuses it after the lookup, so a lookup error or miss is what that spawn reports.
+///
+/// # Errors
+///
+/// `InvalidInput` for a name [`classify`] refuses, and for the refusals that depend on the base;
+/// the base's own error; and the error of an entry the search cannot examine that `policy` does not
+/// pass over, naming the entry and the candidate, with the OS code down its `source()` chain.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::ffi::OsStr;
+/// use std::path::Path;
+///
+/// use cosca::lookup::{self, ErrorPolicy, NameKind};
+///
+/// # fn main() -> Result<(), cosca::error::Error> {
+/// let program = OsStr::new("tool");
+/// let base = Path::new("/srv/app");
+/// let found = lookup::find(program, Some(base), std::env::vars_os(), &ErrorPolicy::default())?;
+/// match lookup::classify(program)? {
+///     NameKind::Bare => println!("searched: {:?}", found.map(|t| t.file)),
+///     NameKind::Relative | NameKind::Absolute => println!("named: {:?}", found.map(|t| t.file)),
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn find(
+    program: &OsStr,
+    base: Option<&Path>,
+    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    policy: &ErrorPolicy,
+) -> Result<Option<Target>, Error> {
+    host::find(program, base, env, policy)
+}
+
+/// The refusal of `program` on its own, whatever the base: a NUL, a name that names no file
+/// ([`names_no_file`]), a UNC name with no share. `None` for a name a search may look for.
+fn refusal(program: &OsStr, windows: bool) -> Option<Error> {
+    let invalid = |message: String| {
+        Some(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        )))
+    };
+    if program.as_encoded_bytes().contains(&0) {
+        return invalid("nul byte found in provided data".into());
+    }
+    // A name with no stem does not merely fail to resolve, it INVENTS one: the `.exe` rule turned
+    // `""` into the candidate `.exe`, `.` into `..exe`, and `C:\t\.` into `C:\t\..exe` — each a
+    // file that a writer of the searched directory can plant under a name the caller never wrote.
+    // Guarding one candidate rule at a time leaves the next spelling open, so the shape is refused
+    // outright.
+    if names_no_file(program, windows) {
+        return invalid(format!("program does not name a file: {program:?}"));
+    }
+    // `PathBuf::join` would read such a name as rooted and keep the base's own drive, loading a
+    // local file where Win32 reads a UNC path the caller named.
+    if is_unc_without_share(program, windows) {
+        return invalid(format!(
+            "program starts with two separators, which Win32 reads as a UNC path, but names no share: \
+             {program:?}"
+        ));
+    }
+    None
+}
 
 /// Everything the policy reads. Taken as parameters so the rules are testable without touching
 /// the ambient environment.
@@ -80,7 +256,7 @@ pub(crate) struct ResolveInput<'a> {
     /// The directory the CHILD will run in, the base a relative located name is read against.
     ///
     /// On the Windows grammar it must be fully qualified: the caller completes it as Win32 does
-    /// (`windows_raw::resolve::complete_on`), since that needs this process's cwd, which this module
+    /// (`windows::complete_on`), since that needs this process's cwd, which this module
     /// does not read. On the POSIX grammar a relative base is probed as given and `None` is the
     /// inherited directory: see `posix::lookup`.
     ///
@@ -88,14 +264,14 @@ pub(crate) struct ResolveInput<'a> {
     /// which then reads nothing; for any other name it is a contract violation and panics.
     pub cwd: Option<&'a Path>,
     /// Directories searched for a bare name BEFORE `PATH`, in order, queried lazily: called at
-    /// most once, and only from the `Shape::BareName` arm of [`resolve`] — after every shape
+    /// most once, and only from the `Shape::BareName` arm of [`search`] — after every shape
     /// refusal above it has already passed. A `Located` or absolute name never calls it at all, so
     /// a query that can fail (the production caller reaches the OS; see
-    /// `windows_raw::resolve::windows_system_dirs`) cannot break resolution of a name that was
+    /// `windows::windows_system_dirs`) cannot break resolution of a name that was
     /// never going to consult it. Ignored entirely when `windows` is `false` — POSIX has no
     /// analogous search order to preserve.
     ///
-    /// On Windows, the production caller (`windows_raw::resolve::windows_system_dirs`) passes the
+    /// On Windows, the production caller (`windows::windows_system_dirs`) passes the
     /// System32 directory, then the Windows directory — this field itself enforces no particular
     /// order or content, only that whatever it holds is searched before `PATH`.
     /// `CreateProcessW`'s own documented NULL-`lpApplicationName` search order has six steps: app
@@ -106,7 +282,7 @@ pub(crate) struct ResolveInput<'a> {
     /// - The 16-bit system directory is left out because Win32 exposes no function to obtain its
     ///   path directly. This crate could in principle reconstruct it from the Windows directory
     ///   plus the name `System` Microsoft gives it, but does not (see
-    ///   `windows_raw::resolve::windows_system_dirs`'s doc for Microsoft's own wording and why
+    ///   `windows::windows_system_dirs`'s doc for Microsoft's own wording and why
     ///   not).
     /// - The current directory and the app directory (the directory this process's own image
     ///   loaded from) ARE queryable, and excluding both is a deliberate choice: each is a
@@ -147,31 +323,21 @@ pub(crate) struct ResolveInput<'a> {
     pub path_var: Option<&'a OsStr>,
     /// Apply Windows rules: `;` separated `PATH`, `\` a separator, drive prefixes, the `.exe` rule.
     pub windows: bool,
-    /// Keep only candidates ending in `.exe`/`.com`, for a caller that hands the result to a sink
-    /// that extends a name, as `ShellExecuteEx` does: see [`reject_unloadable_image`]. Windows
-    /// only.
-    ///
-    /// A FILTER, so a non-loadable candidate is skipped rather than chosen and then refused: with
-    /// both `bin/tool` and `bin/tool.exe` present, `bin/tool` resolves to `bin/tool.exe`. Refusing
-    /// after the choice would report `InvalidInput` for a string a file on disk satisfies, and let
-    /// whoever can write an extensionless `tool` into `bin/` block the spawn. `false` leaves
-    /// resolution exactly as an ordinary spawn sees it.
-    ///
-    /// It also makes the search fail closed on a candidate whose existence cannot be determined,
-    /// where an ordinary Windows search skips it with a warning (a POSIX search never does: it stops
-    /// with an error that names the entry): see [`resolve`].
-    pub loadable_only: bool,
+    /// What a bare name's search does at a directory it cannot examine, on either grammar. A located
+    /// name stops at its first failed probe whatever this says.
+    pub policy: &'a ErrorPolicy,
     /// How Win32 completes a located name that is verbatim (`\\?\`) only because the cwd base is:
     /// `GetFullPathNameW`, which the raw backend passes. Win32 normalises a name it completes
     /// against a verbatim cwd (`sub.\tool.exe` on `\\?\C:\d` is `\\?\C:\d\sub\tool.exe`), and
-    /// the candidate is probed and returned as that. Nothing else reaches it: a name written
-    /// verbatim, one joined onto a non-verbatim cwd, and every candidate of a `PATH` or system
-    /// directory search, whose directories are written verbatim by whoever set them. Windows only.
+    /// the candidate is probed and returned as that. [`check_base`] completes the name so too, to
+    /// refuse one that names no file. Nothing else reaches it: a name written verbatim, one joined
+    /// onto a non-verbatim cwd, and every candidate of a `PATH` or system directory search, whose
+    /// directories are written verbatim by whoever set them. Windows only.
     pub normalise: &'a dyn Fn(&Path) -> std::io::Result<PathBuf>,
     /// The CHILD's own current directory on a drive, by the drive's prefix (`E:`): the directory
     /// `E:tool` is completed onto when `E:` is not the drive of [`cwd`](Self::cwd). `None` for none,
     /// which completes onto the drive's root. The caller decides what counts as one (on Windows,
-    /// `windows_raw::resolve::DriveDirs`); an answer is fully qualified. Called lazily, at most
+    /// `windows::DriveDirs`); an answer is fully qualified. Called lazily, at most
     /// once, and only for a drive-relative name that names a file. Ignored on the POSIX grammar.
     pub child_drive_dir: &'a dyn Fn(&OsStr) -> Option<OsString>,
     /// Whether two drive prefixes (`C:`, any one unit and `:`) name one drive. The OS-bound caller
@@ -281,7 +447,7 @@ pub(crate) fn split_drive(program: &OsStr) -> Option<(&OsStr, &OsStr)> {
     })
 }
 
-pub(crate) fn classify(program: &OsStr, windows: bool) -> Shape {
+pub(crate) fn shape(program: &OsStr, windows: bool) -> Shape {
     let bytes = program.as_encoded_bytes();
     if bytes.iter().any(|&b| is_sep(b, windows)) {
         return Shape::Located;
@@ -296,19 +462,62 @@ pub(crate) fn classify(program: &OsStr, windows: bool) -> Shape {
     Shape::BareName
 }
 
-/// Whether [`resolve`] reads [`ResolveInput::cwd`] for `program`: exactly for a relative located
+/// Whether [`search`] reads [`ResolveInput::cwd`] for `program`: exactly for a relative located
 /// name, and a drive-relative one. A bare name is searched, an absolute one is its own location,
 /// and a share-less UNC-shaped one is refused before any base is read. A caller that supplies the
 /// base itself asks this to know whether it must.
 pub(crate) fn needs_base(program: &OsStr, windows: bool) -> bool {
     if windows {
-        return classify(program, true) == Shape::Located
+        return shape(program, true) == Shape::Located
             && matches!(
                 path_type(program),
                 PathType::Rooted | PathType::Relative | PathType::DriveRelative
             );
     }
-    classify(program, false) == Shape::Located && !is_absolute_name(program, false)
+    shape(program, false) == Shape::Located && !is_absolute_name(program, false)
+}
+
+/// The checks of `input`'s base, which each front makes after [`refusal`] and before [`search`]:
+/// first the refusals that depend on the base and read no disk, `InvalidInput`; then, for a name
+/// read against the base ([`needs_base`]), the OS's error for a base that is missing or not a
+/// directory: the child could not run there, so a name under it is no miss. On the Windows grammar
+/// that error names the base; on the POSIX one it is bare, as the child's `chdir` gives it.
+pub(crate) fn check_base(input: &ResolveInput<'_>) -> Result<(), Error> {
+    let name = input.program.as_os_str();
+    // Win32 completes a rooted name against a verbatim directory off that directory's volume
+    // (`\\t.exe` on `\\?\UNC\srv\shr\d`, measured), so no file there could be the one it names.
+    if input.windows && is_rooted_on_verbatim(name, input.cwd.map(Path::as_os_str)) {
+        return Err(rooted_on_verbatim(input.program));
+    }
+    let Some(base) = input.cwd.filter(|_| needs_base(name, input.windows)) else {
+        return Ok(());
+    };
+    // A relative name the verbatim base made verbatim, as `search` completes it. Win32's floor lets
+    // `..` climb past a verbatim share, to a share root or a path on no share (measured), where no
+    // disk could put a file. A completion that fails is left to `search`, which names the candidate.
+    if input.windows && !is_drive_relative(name, true) && join::is_verbatim(base.as_os_str().as_encoded_bytes()) {
+        let joined = PathBuf::from(join::concat(base.as_os_str(), name, "\\"));
+        if let Ok(path) = (input.normalise)(&joined) {
+            if names_no_file(path.as_os_str(), true) {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{:?} completes against {base:?} to {path:?}, which names no file",
+                        input.program
+                    ),
+                )));
+            }
+        }
+    }
+    // The trailing separator makes the OS refuse a non-directory (`ENOTDIR`; Windows
+    // `ERROR_DIRECTORY`, measured).
+    std::fs::metadata(base.join("")).map(drop).map_err(|e| {
+        Error::Io(if input.windows {
+            crate::error::io_context(format!("the base {base:?} cannot be used"), e)
+        } else {
+            e
+        })
+    })
 }
 
 /// Whether Win32 reads `program` as UNC — it starts with two separators, either kind — while no
@@ -465,7 +674,7 @@ fn windows_prefix_len(bytes: &[u8]) -> usize {
 /// `\` nor any prefix, so a `Path`-based rule could not be exercised from a POSIX host at all.
 /// Byte-level and parameterised, like every other classifier here — see the module doc.
 ///
-/// `pub(crate)` for `windows_raw::resolve::reject_unnameable_program`: the `Exact` arms refuse the
+/// `pub(crate)` for `windows::reject_unnameable_program`: the `Exact` arms refuse the
 /// same shapes, and sharing the predicate is what stops the two axes drifting apart on what counts
 /// as a filename.
 pub(crate) fn names_no_file(program: &OsStr, windows: bool) -> bool {
@@ -605,7 +814,7 @@ fn filename_candidates(name: &OsStr, windows: bool, shape: Shape) -> Vec<std::ff
     }
     match shape {
         // Nothing to append to: `.exe` would become the whole name (`.` -> `..exe`), a plant under
-        // a name the caller never wrote. `resolve` refuses this shape before reaching here, so the
+        // a name the caller never wrote. A lookup refuses this shape before `search` runs, so the
         // guard is defence in depth for a future caller that bypasses it — the located axis asks
         // the same question, through [`takes_the_exe_fallback`].
         Shape::BareName if names_no_file(name, windows) => vec![name.to_os_string()],
@@ -647,7 +856,7 @@ fn push_exe(bytes: &[u8]) -> std::ffi::OsString {
 /// re-deriving it here, because the bare axis asks the same question and two spellings of one rule
 /// drift apart.
 ///
-/// [`resolve`] refuses such a name before reaching here, so this is defence in depth for any
+/// A lookup refuses such a name before [`search`] runs, so this is defence in depth for any
 /// future caller of this function that does not go through it.
 fn takes_the_exe_fallback(name: &OsStr, windows: bool) -> bool {
     if names_no_file(name, windows) {
@@ -665,11 +874,11 @@ fn takes_the_exe_fallback(name: &OsStr, windows: bool) -> bool {
 ///
 /// Unlike its sibling classifiers this does NOT split off the final component first, and so takes
 /// no `windows` flag. Neither suffix contains a separator, so for every input that REACHES here
-/// the two readings coincide: both callers ([`resolve`] and [`reject_unloadable_image`]) refuse a
-/// [`names_no_file`] name first, and only such a name can have its final component swallowed by a
-/// prefix (`\\server\share.exe` ends in `.exe` while its final component is empty). A future
-/// caller bypassing that refusal would get the whole-string answer; compare
-/// `final_component(name, windows)` instead if it needs the other.
+/// the two readings coincide: a [`names_no_file`] name never reaches this call ([`search`]'s
+/// callers refuse it first, [`reject_unloadable_image`] tests it first), and only such a name can
+/// have its final component swallowed by a prefix (`\\server\share.exe` ends in `.exe` while its
+/// final component is empty). A future caller bypassing that refusal would get the whole-string
+/// answer; compare `final_component(name, windows)` instead if it needs the other.
 fn has_loadable_extension(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     ends_with_ignore_ascii_case(bytes, b".exe") || ends_with_ignore_ascii_case(bytes, b".com")
@@ -805,7 +1014,7 @@ fn split_path_var_windows(bytes: &[u8]) -> Vec<PathBuf> {
 /// error); a miss would say the program is not there when it is.
 ///
 /// `Err` when the filesystem could not say whether `path` exists (a permission, I/O or network
-/// failure), as distinct from saying it does not: see [`resolve`] for what each caller does with
+/// failure), as distinct from saying it does not: see [`search`] for what each caller does with
 /// that. Only a missing file or directory, a non-directory in the path, and a name no filesystem
 /// accepts are a definite "not here".
 pub(crate) fn is_file(path: &Path, named: bool) -> std::io::Result<bool> {
@@ -867,7 +1076,7 @@ fn accepted(joined: &Path, windows: bool) -> bool {
 }
 
 /// Whether `name` is rooted (`\x`) and `base` verbatim: a name Win32 completes off the base's
-/// volume, which [`resolve`] and the raw backend's completion both refuse.
+/// volume, which [`check_base`] and the raw backend's completion both refuse.
 pub(crate) fn is_rooted_on_verbatim(name: &OsStr, base: Option<&OsStr>) -> bool {
     path_type(name) == PathType::Rooted && base.is_some_and(|b| join::is_verbatim(b.as_encoded_bytes()))
 }
@@ -881,25 +1090,6 @@ pub(crate) fn rooted_on_verbatim(name: &Path) -> Error {
              directory to a path off that directory's volume; spell it in full"
         ),
     ))
-}
-
-/// The refusal of a program for which [`names_no_file`] holds.
-fn names_no_file_refusal(program: &Path) -> Error {
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("program does not name a file: {program:?}"),
-    ))
-}
-
-#[cfg_attr(
-    not(any(windows, test)),
-    allow(
-        dead_code,
-        reason = "a unix spawn calls `search`; the Windows backend and the tests call this"
-    )
-)]
-pub(crate) fn resolve(input: ResolveInput<'_>) -> Result<PathBuf, Error> {
-    search(input).map(|(found, _)| found.path)
 }
 
 /// A file a search names.
@@ -926,11 +1116,16 @@ pub(crate) fn unexamined_context(candidate: Option<&Path>, dir: Option<&Path>) -
     }
 }
 
-/// [`resolve`], and with the match the candidates after it: for a POSIX bare name, the `PATH`
-/// elements after the one the match is in, joined to the name, in order and fully qualified only
-/// (not probed), each with its element; empty for any other name and for the Windows grammar. The
-/// match carries the element it was found in when the name is bare, on the POSIX grammar.
-pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidate>), Error> {
+/// The file `input.program` names, and with the match the candidates after it: for a POSIX bare
+/// name, the `PATH` elements after the one the match is in, joined to the name, in order and fully
+/// qualified only (not probed), each with its element; empty for any other name and for the Windows
+/// grammar. The match carries the element it was found in when the name is bare, on the POSIX
+/// grammar.
+///
+/// `None` for a miss: the name was accepted and searched, and nothing matched. A refusal or a stop is
+/// an `Err` (see the module doc). The caller has refused the name ([`refusal`]) and checked the base
+/// ([`check_base`]), with its refusals, first: this reads no base.
+pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<(Candidate, Vec<Candidate>)>, Error> {
     let name = input.program.as_os_str();
     // The base contract, reported at the call boundary rather than where the base is first used.
     debug_assert!(
@@ -942,31 +1137,15 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
         "a Windows base must be fully qualified: {:?}",
         input.cwd
     );
-    // A name with no stem does not merely fail to resolve, it INVENTS one: the `.exe` rule turned
-    // `""` into the candidate `.exe`, `.` into `..exe`, and `C:\t\.` into `C:\t\..exe` — each a
-    // file that a writer of the searched directory can plant under a name the caller never wrote.
-    // Guarding one candidate rule at a time leaves the next spelling open, so the shape is refused
-    // outright. `InvalidInput`, not `NotFound`: nothing was looked for.
-    if names_no_file(name, input.windows) {
-        return Err(names_no_file_refusal(input.program));
-    }
-    // `PathBuf::join` would read such a name as rooted and keep the base's own drive, loading a
-    // local file where Win32 reads a UNC path the caller named.
-    if is_unc_without_share(name, input.windows) {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "program starts with two separators, which Win32 reads as a UNC path, but names no \
-                 share: {:?}",
-                input.program
-            ),
-        )));
-    }
-    // Win32 completes a rooted name against a verbatim directory off that directory's volume
-    // (`\\t.exe` on `\\?\UNC\srv\shr\d`, measured), so no file there could be the one it names.
-    if input.windows && is_rooted_on_verbatim(name, input.cwd.map(Path::as_os_str)) {
-        return Err(rooted_on_verbatim(input.program));
-    }
+    debug_assert!(
+        refusal(name, input.windows).is_none(),
+        "{name:?} is refused, and the caller searched it"
+    );
+    debug_assert!(
+        !(input.windows && is_rooted_on_verbatim(name, input.cwd.map(Path::as_os_str))),
+        "{name:?} is rooted on the verbatim {:?}, and the caller searched it",
+        input.cwd
+    );
     // From here on a drive-relative name is the located name it completes to, based on
     // `drive_base`'s directory.
     let drive_based = if is_drive_relative(name, input.windows) {
@@ -988,22 +1167,9 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
     let shape = if drive_based.is_some() {
         Shape::Located
     } else {
-        classify(name, input.windows)
+        shape(name, input.windows)
     };
-    let mut candidates = filename_candidates(name, input.windows, shape);
-    debug_assert!(
-        input.windows || !input.loadable_only,
-        "loadable_only is a Windows rule: {:?}",
-        input.program
-    );
-    if input.loadable_only {
-        candidates.retain(|c| has_loadable_extension(c));
-        // Candidates depend on the string alone, so none surviving is a refusal on shape
-        // (`bin/tool.bat`), stated here rather than left to the loop's `NotFound`.
-        if candidates.is_empty() {
-            return Err(unloadable_image(input.program));
-        }
-    }
+    let candidates = filename_candidates(name, input.windows, shape);
 
     let dirs: Vec<PathBuf> = match shape {
         // An absolute name is its own location: joining it onto any directory yields it again, so
@@ -1025,7 +1191,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
             // read that caller cannot see.
             None => unreachable!("{:?} needs a base, and none was given", input.program),
         }],
-        // `system_dirs` precedes `PATH`, and is called HERE — the one place in `resolve` that
+        // `system_dirs` precedes `PATH`, and is called HERE — the one place in `search` that
         // invokes it — so a query that can fail is only ever reached once every shape refusal above
         // has already passed and the name is confirmed bare; a `Located` or absolute name returns
         // through one of the arms above without calling it at all. The cwd is never read on this
@@ -1047,6 +1213,8 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
         }
     };
 
+    // The first entry the policy passed over, for a `FirstError` end.
+    let mut passed_over: Option<(PathBuf, &Path, std::io::Error)> = None;
     for (at, dir) in dirs.iter().enumerate() {
         for candidate in &candidates {
             let made_verbatim = input.windows
@@ -1075,20 +1243,14 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
                 continue;
             }
             let probed = if made_verbatim {
-                match (input.normalise)(&joined) {
-                    // Win32's floor lets `..` climb past a verbatim share, to a share root or a
-                    // path on no share (measured). No disk could put a file there.
-                    Ok(path) if names_no_file(path.as_os_str(), true) => {
-                        return Err(Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!(
-                                "{:?} completes against {dir:?} to {path:?}, which names no file",
-                                input.program
-                            ),
-                        )))
-                    }
-                    other => other,
-                }
+                (input.normalise)(&joined).inspect(|path| {
+                    debug_assert!(
+                        !names_no_file(path.as_os_str(), true),
+                        "{:?} completes against {dir:?} to {path:?}, which names no file, and the caller \
+                         searched it",
+                        input.program
+                    );
+                })
             } else {
                 Ok(joined.clone())
             }
@@ -1115,50 +1277,53 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<(Candidate, Vec<Candidat
                         Vec::new()
                     };
                     let entry = (!input.windows && shape == Shape::BareName).then(|| dir.clone());
-                    return Ok((Candidate { path, entry }, later));
+                    return Ok(Some((Candidate { path, entry }, later)));
                 }
                 Ok(None) => {}
-                // A `loadable_only` search fails closed: skipping a candidate it could not check
-                // would let a later directory, perhaps one on `PATH` an attacker can write, supply
-                // the image. So does every POSIX search: an entry that cannot be examined means the
-                // search cannot be carried out as written. The error names the candidate and the
-                // entry; the OS code is down its `source()` chain, as the `Error` docs say.
-                //
                 // A POSIX located name is no search: its error is the OS's own, bare, for a spawn's
                 // caller to branch on.
                 Err(e) if !input.windows && shape == Shape::Located => return Err(Error::Io(e)),
-                Err(e) if !input.windows || input.loadable_only => {
+                // Only a bare name's search consults the policy: a Windows located name ends at its
+                // first failed probe, so `name.exe` is not tried in place of a `name` that may exist.
+                Err(e) if shape == Shape::BareName && input.policy.passes_over(&e) => {
+                    log::warn!(
+                        "skipping {joined:?}, whose existence could not be determined: {report}",
+                        report = crate::error::Report(&e)
+                    );
+                    passed_over.get_or_insert((joined, dir, e));
+                }
+                // Going on would let a later directory, perhaps one on `PATH` an attacker can write,
+                // supply the program. The error names the candidate and the entry; the OS code is
+                // down its `source()` chain, as the `Error` docs say.
+                Err(e) => {
                     let context =
                         unexamined_context(Some(&joined), (shape == Shape::BareName).then_some(dir.as_path()));
                     return Err(Error::Io(crate::error::io_context(context, e)));
                 }
-                // An ordinary Windows spawn goes on, so one unreadable `PATH` directory does not
-                // break every search, as `CreateProcessW`'s own does not.
-                Err(e) => log::warn!(
-                    "skipping {joined:?}, whose existence could not be determined: {report}",
-                    report = crate::error::Report(&e)
-                ),
             }
         }
     }
-    Err(Error::Io(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!("could not resolve executable: {}", input.program.display()),
-    )))
+    match (passed_over, input.policy.miss()) {
+        (Some((candidate, dir, e)), MissKind::FirstError) => Err(Error::Io(crate::error::io_context(
+            format!("could not tell whether {candidate:?} exists in {dir:?}, and no later entry holds the program"),
+            e,
+        ))),
+        (None, _) | (Some(_), MissKind::Absent) => Ok(None),
+    }
 }
 
 #[cfg(test)]
-#[path = "resolve_tests.rs"]
-pub(crate) mod resolve_tests;
+#[path = "lookup_tests.rs"]
+pub(crate) mod lookup_tests;
 
 #[cfg(test)]
-#[path = "resolve_loadable_tests.rs"]
-mod resolve_loadable_tests;
+#[path = "lookup_base_tests.rs"]
+mod lookup_base_tests;
 
 #[cfg(test)]
-#[path = "resolve_base_tests.rs"]
-mod resolve_base_tests;
+#[path = "lookup_classify_tests.rs"]
+mod lookup_classify_tests;
 
 #[cfg(all(test, windows))]
-#[path = "resolve_windows_tests.rs"]
-mod resolve_windows_tests;
+#[path = "lookup_windows_tests.rs"]
+mod lookup_windows_tests;

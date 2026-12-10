@@ -298,7 +298,7 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
     let process_path = std::env::var_os("PATH").expect("the outer test sets PATH");
     for program in ["sudo", "doas", "pkexec"] {
         assert!(
-            crate::resolve::posix::lookup(std::path::Path::new(program), None, Some(&process_path)).is_ok(),
+            crate::lookup::posix::lookup(std::path::Path::new(program), None, Some(&process_path)).is_ok(),
             "the process PATH must hold a {program}, or this test proves nothing"
         );
     }

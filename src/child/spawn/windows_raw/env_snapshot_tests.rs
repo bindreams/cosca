@@ -99,3 +99,33 @@ fn freed_failure_carries_the_win32_code() {
     };
     assert_eq!(io.raw_os_error(), Some(ERROR_NOT_ENOUGH_MEMORY.0 as i32), "{io:?}");
 }
+
+/// Pairs are read as a block of them is: a name's first entry is the one read, whatever the case of
+/// a later one.
+#[skuld::test]
+fn from_pairs_keeps_the_first_entry_of_a_name() {
+    let snapshot = EnvSnapshot::from_pairs([("Path", "a"), ("PATH", "b"), ("=C:", r"C:\x")]).unwrap();
+    assert_eq!(snapshot.var(OsStr::new("PATH")), Some("a".into()));
+    assert_eq!(snapshot.var(OsStr::new("=C:")), Some(r"C:\x".into()));
+    assert_eq!(
+        EnvSnapshot::from_pairs(std::iter::empty::<(&str, &str)>())
+            .unwrap()
+            .block(),
+        [0, 0]
+    );
+}
+
+/// A NUL in a name or a value is `InvalidInput` naming which: Win32 would truncate the entry at it.
+#[skuld::test]
+fn from_pairs_refuses_a_nul() {
+    for (pair, what) in [(("a\0b", "1"), "environment key"), (("K", "a\0b"), "environment value")] {
+        match EnvSnapshot::from_pairs([pair]) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{pair:?}: {e}");
+                assert!(e.to_string().contains(what), "{pair:?}: {e}");
+            }
+            Err(other) => panic!("{pair:?}: expected Io, got {other:?}"),
+            Ok(_) => panic!("{pair:?}: a NUL must be refused"),
+        }
+    }
+}

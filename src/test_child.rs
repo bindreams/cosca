@@ -1317,7 +1317,7 @@ fn watch_windows(listener: &std::net::TcpListener, target: crate::identity::Proc
 }
 
 /// Runs the libtest fixture at fully-qualified path `fixture` (e.g.
-/// `"resolve::resolve_tests::fixture_foo"`) in a FRESH re-exec of this test binary whose OS-level
+/// `"lookup::lookup_tests::fixture_foo"`) in a FRESH re-exec of this test binary whose OS-level
 /// cwd is `cwd`. This proves what the fixture's body proves about a process's real cwd without
 /// mutating this shared, multithreaded binary's own cwd. `Command::current_dir` sets the child's
 /// cwd before its `exec`/`CreateProcessW`.
@@ -1740,8 +1740,8 @@ pub(crate) fn assert_fn_item<R>(_: impl Fn() -> R) {}
 pub(crate) fn assert_fn_item_taking<A: ?Sized, R>(_: impl Fn(&A) -> R) {}
 
 /// Strips the crate-name segment `module_path!()` always carries as its own first component
-/// (e.g. `"cosca::resolve::resolve_tests"`), since libtest's `--exact` filter never includes it
-/// (e.g. `"resolve::resolve_tests"`). Panics if `path` does not start with that segment, which
+/// (e.g. `"cosca::lookup::lookup_tests"`), since libtest's `--exact` filter never includes it
+/// (e.g. `"lookup::lookup_tests"`). Panics if `path` does not start with that segment, which
 /// would mean `module_path!()`'s documented contract no longer holds.
 pub(crate) fn strip_crate_prefix(path: &'static str) -> &'static str {
     let prefix = concat!(env!("CARGO_PKG_NAME"), "::");

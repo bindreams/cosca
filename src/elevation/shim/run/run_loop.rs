@@ -19,8 +19,8 @@ use super::reap::{kill, reap};
 use crate::child::spawn::fork_exec::{Failure, Progress, Status};
 use crate::elevation::shim::protocol::NotExecuted;
 use crate::elevation::shim::step::{decide, Actions, Control, Events, ExecEvent, LoopState};
+use crate::lookup::Candidate;
 use crate::os_process::linux::fork::NewChild;
-use crate::resolve::Candidate;
 
 /// What the loop ended with: the inputs of [`conclude`](crate::elevation::shim::step::conclude).
 pub(super) struct Finished {
@@ -74,7 +74,7 @@ fn drained(progress: std::io::Result<Progress>, candidates: &[Candidate], log: &
         Ok(Progress::Failed(failure)) => match not_executed(failure) {
             Ok(report) => {
                 if let Failure::Unexamined { errno, candidate } = failure {
-                    let stop = crate::resolve::posix::walk_stop(candidates, candidate, errno);
+                    let stop = crate::lookup::posix::walk_stop(candidates, candidate, errno);
                     log.line(format_args!("status pipe: {}", crate::error::Report(&stop)));
                 }
                 Drained::Report(report)

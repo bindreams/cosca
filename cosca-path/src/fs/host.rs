@@ -80,7 +80,7 @@ fn is_absence(e: &io::Error) -> bool {
     #[cfg(windows)]
     {
         // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_NAME, BAD_PATHNAME, DIRECTORY.
-        // Intentionally not `cosca`'s list (`resolve::is_absence`), which also holds 15
+        // Intentionally not `cosca`'s list (`lookup::is_absence`), which also holds 15
         // (ERROR_INVALID_DRIVE): no call through here was measured to return it, so it is not
         // claimed as absence. Merging the two lists is for when `cosca` adopts this crate.
         matches!(code, 2 | 3 | 123 | 161 | 267)

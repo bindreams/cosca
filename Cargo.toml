@@ -87,7 +87,7 @@ static_assertions = "1"
 # genuine additions:
 # - `Wdk_System_SystemServices`: only `windows_path_resolution`'s `provenance.rs` needs it, for
 #   `RtlGetVersion` (stamps each measurement with its OS build).
-# - `Win32_Security_Authorization`: only `resolve_windows_tests.rs` needs it, for
+# - `Win32_Security_Authorization`: only `lookup_windows_tests.rs` needs it, for
 #   `SetNamedSecurityInfoW`, `GetNamedSecurityInfoW`, `SetEntriesInAclW`, `EXPLICIT_ACCESS_W` and
 #   `TRUSTEE_W`, to build a real deny ACE on a real Windows host rather than simulate one. (Its
 #   thread-impersonation guard needs no feature beyond `Win32_Security`/`Win32_System_Threading`,

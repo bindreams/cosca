@@ -1555,7 +1555,7 @@ pub(crate) fn prepare(
     // op after the user's, named as std names it; it survives a user `env_clear`.
     #[cfg(windows)]
     {
-        use crate::child::spawn::windows_raw::{child_ops, resolve::ChildEnv};
+        use crate::child::spawn::windows_raw::{child_ops, env_block::ChildEnv};
         let env = ChildEnv::capture(&snapshot, &child_ops(env_ops, marker_env));
         std_cmd.env_clear();
         std_cmd.envs(env.captured_vars().expect("a capture is never inherited"));

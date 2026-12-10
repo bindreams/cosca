@@ -1294,7 +1294,7 @@ pub(crate) fn build_std_command_with<R>(
 
 /// `chdir` to `dir` in the child, after std's own setup and just before its `execvp`, so a
 /// relative program is read against the directory the child runs in, both relative to the cwd it
-/// inherited (see `crate::resolve::exact::anchor_posix`).
+/// inherited (see `crate::lookup::exact::anchor_posix`).
 ///
 /// This is what std's `current_dir` would mostly do already, and it is done here because std does
 /// not promise it: "If the program path is relative (e.g., `"./script.sh"`), it's ambiguous
@@ -1321,7 +1321,7 @@ fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) -> Resul
 struct Resolved {
     program: std::ffi::OsString,
     cwd: Option<std::path::PathBuf>,
-    /// The child enters `cwd` itself; see `crate::resolve::exact::Anchored::enter`.
+    /// The child enters `cwd` itself; see `crate::lookup::exact::Anchored::enter`.
     enter: bool,
     /// The program is a name to search for ([`Invocation::find`]); `false` for an `Exact` one.
     #[cfg(unix)]
@@ -1329,7 +1329,7 @@ struct Resolved {
 }
 
 // Pick the executable file to load (`executable` overrides argv[0]/first-token). On POSIX an
-// `Exact` program arrives in a form no exec searches (see `crate::resolve::exact::anchor_posix`);
+// `Exact` program arrives in a form no exec searches (see `crate::lookup::exact::anchor_posix`);
 // on Windows a set executable never reaches this std path, routing to the raw backend instead.
 fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
     let as_given = |exe: Option<&std::path::Path>| Resolved {
@@ -1341,7 +1341,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
     };
     #[cfg(unix)]
     if let Some(crate::command::ExecutableSpec::Exact(p)) = cmd.executable_spec() {
-        let a = crate::resolve::exact::anchor_posix(p.as_os_str(), cmd.cwd())?;
+        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.cwd())?;
         return Ok(Resolved {
             program: a.program.into_os_string(),
             cwd: a.cwd,
@@ -1387,7 +1387,7 @@ pub(crate) struct Invocation {
     #[cfg(windows)]
     raw_args: Option<std::ffi::OsString>,
     pub(crate) cwd: Option<std::path::PathBuf>,
-    /// The child enters `cwd` itself; see `crate::resolve::exact::Anchored::enter`.
+    /// The child enters `cwd` itself; see `crate::lookup::exact::Anchored::enter`.
     #[cfg_attr(
         target_os = "linux",
         allow(dead_code, reason = "the Linux child enters every directory itself, asked or not")
@@ -2862,10 +2862,10 @@ pub(crate) mod fd_map;
 // The environment a unix child gets, and the one search that reads its `PATH`.
 #[cfg(unix)]
 #[path = "spawn/child_env.rs"]
-mod child_env;
+pub(crate) mod child_env;
 #[cfg(unix)]
-#[path = "spawn/lookup.rs"]
-mod lookup;
+#[path = "spawn/program.rs"]
+mod program;
 
 // Every in-child step of a spawn: one `pre_exec` hook on macOS, the steps of the fork-exec core on Linux.
 #[cfg(unix)]
