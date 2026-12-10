@@ -34,8 +34,9 @@ use crate::windows::{Path, PathBuf};
 ///
 /// Links are followed, and no read access to the file is needed.
 ///
-/// - **Windows:** two handles opened with no data access, compared by volume serial number and file
-///   id. Both stay open until the comparison is made, so no change to either path can change it.
+/// - **Windows:** two handles opened with no data access, compared by volume serial number and
+///   128-bit file id (`FileIdInfo`). Both stay open until the comparison is made, so no change to
+///   either path can change it. An object with no such id (a device such as `\\.\NUL`) is an error.
 /// - **Linux and Android:** both files are opened with `O_PATH` and `(st_dev, st_ino)` is read from
 ///   the open files, so no change to either path while it runs can change the answer. A FIFO is not
 ///   opened.
@@ -253,29 +254,12 @@ mod identity {
     /// The volume serial number and 128-bit file id of two handles opened with no data access.
     /// `GetFileInformationByHandle`'s 64-bit index is not unique on ReFS. Both handles stay open
     /// until the comparison is made, so neither file can be deleted and its id reused between the
-    /// two queries.
-    ///
-    /// Where the 128-bit query fails for either handle, both are compared by the volume serial
-    /// number and 64-bit index of `GetFileInformationByHandle` instead, so two kinds of id are
-    /// never compared. The 128-bit query is unsupported before Windows 8 / Server 2012, so the
-    /// 64-bit call is the fallback wherever it fails.
+    /// two queries. A failed query's error is returned.
     #[cfg(windows)]
     pub(super) fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
-        same_file_with(a, b, wide_file_id)
-    }
-
-    /// [`same_file`] with the 128-bit id query given, so a test can make it fail.
-    #[cfg(windows)]
-    pub(super) fn same_file_with(
-        a: impl AsRef<Path>,
-        b: impl AsRef<Path>,
-        wide_id: impl Fn(&std::fs::File) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO>,
-    ) -> io::Result<bool> {
         let (a, b) = (open(a.as_ref())?, open(b.as_ref())?);
-        if let (Ok(a), Ok(b)) = (wide_id(&a), wide_id(&b)) {
-            return Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier);
-        }
-        Ok(narrow_file_id(&a)? == narrow_file_id(&b)?)
+        let (a, b) = (file_id(&a)?, file_id(&b)?);
+        Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier)
     }
 
     /// `p` with no access rights, full sharing and `FILE_FLAG_BACKUP_SEMANTICS` (which lets a
@@ -309,7 +293,7 @@ mod identity {
 
     /// The 128-bit file id of `f`, or the Win32 code of the failure.
     #[cfg(windows)]
-    pub(super) fn wide_file_id(f: &std::fs::File) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO> {
+    fn file_id(f: &std::fs::File) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO> {
         use std::os::windows::io::AsRawHandle;
 
         use windows::Win32::Foundation::HANDLE;
@@ -327,23 +311,6 @@ mod identity {
         }
         .map_err(win32_error)?;
         Ok(info)
-    }
-
-    /// The volume serial number and 64-bit file index of `f`, or the Win32 code of the failure.
-    #[cfg(windows)]
-    pub(super) fn narrow_file_id(f: &std::fs::File) -> io::Result<(u32, u64)> {
-        use std::os::windows::io::AsRawHandle;
-
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open for the call, and `info` is a `BY_HANDLE_FILE_INFORMATION`.
-        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.map_err(win32_error)?;
-        Ok((
-            info.dwVolumeSerialNumber,
-            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-        ))
     }
 }
 
