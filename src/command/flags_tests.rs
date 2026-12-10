@@ -442,7 +442,7 @@ fn suspended_request_adds_create_suspended_for_every_containment_shape() {
         nesting: Nesting::Mark,
     };
     let suspended = FlagsRequest {
-        suspended: true,
+        suspended: Some(crate::Suspension::StartSuspended),
         ..Default::default()
     };
     for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
@@ -493,7 +493,7 @@ fn suspended_request_adds_no_other_bit_so_the_console_facts_are_unchanged() {
         let frozen = word(
             &contain,
             FlagsRequest {
-                suspended: true,
+                suspended: Some(crate::Suspension::StartSuspended),
                 ..Default::default()
             },
             is_root,

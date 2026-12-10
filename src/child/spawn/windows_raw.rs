@@ -204,7 +204,7 @@ pub(crate) fn spawn_raw(
         // decision: a derivation reading only the containment half would report an in-process
         // route for a child this spawn deliberately put in another console.
         console,
-        frozen: cmd.flags_request().suspended,
+        frozen: cmd.flags_request().suspended.is_some(),
         kernel: std::sync::Arc::clone(&kernel),
     };
     let tracked = cmd

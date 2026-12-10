@@ -270,7 +270,7 @@ pub use init::init_helpers_with_test_hooks;
 pub use init::{helpers_initialized, init_helpers};
 
 mod child;
-pub use child::{Child, SuspendedChild, Unreaped};
+pub use child::{Child, SuspendMode, SuspendedChild, Suspension, Unreaped};
 
 mod pipe;
 pub use pipe::{PipeReader, PipeWriter};
