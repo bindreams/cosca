@@ -34,8 +34,15 @@ use crate::windows::{Path, PathBuf};
 ///
 /// Links are followed, and no read access to the file is needed.
 ///
-/// - **Windows:** two handles opened with no data access, compared by volume serial number and file
-///   id. Both stay open until the comparison is made, so no change to either path can change it.
+/// - **Windows:** two handles opened with no data access, compared by volume serial number and
+///   128-bit file id (`FileIdInfo`). Both stay open until the comparison is made, so no change to
+///   either path can change it. An object with no such id is an
+///   [`Unsupported`](io::ErrorKind::Unsupported) error naming the path, with the query's OS error
+///   as its source: a device such as `\\.\NUL`, and any path on a WSL share (`\\wsl.localhost`,
+///   `\\wsl$`) or a WinFsp/FUSE mount (such as rclone's). The comparison is never weakened to the
+///   64-bit index of `GetFileInformationByHandle`: no volume states that it is unique, and on a WSL
+///   share it is the Linux inode number with volume serial 0, so `\proc` and `\run` would compare
+///   equal.
 /// - **Linux and Android:** both files are opened with `O_PATH` and `(st_dev, st_ino)` is read from
 ///   the open files, so no change to either path while it runs can change the answer. A FIFO is not
 ///   opened.
@@ -254,28 +261,39 @@ mod identity {
     /// `GetFileInformationByHandle`'s 64-bit index is not unique on ReFS. Both handles stay open
     /// until the comparison is made, so neither file can be deleted and its id reused between the
     /// two queries.
-    ///
-    /// Where the 128-bit query fails for either handle, both are compared by the volume serial
-    /// number and 64-bit index of `GetFileInformationByHandle` instead, so two kinds of id are
-    /// never compared. The 128-bit query is unsupported before Windows 8 / Server 2012, so the
-    /// 64-bit call is the fallback wherever it fails.
     #[cfg(windows)]
     pub(super) fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
-        same_file_with(a, b, wide_file_id)
+        let (a, b) = (a.as_ref(), b.as_ref());
+        let (a_file, b_file) = (open(a)?, open(b)?);
+        let (a, b) = (file_id(&a_file, a)?, file_id(&b_file, b)?);
+        Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier)
     }
 
-    /// [`same_file`] with the 128-bit id query given, so a test can make it fail.
+    /// The error inside an [`Unsupported`](io::ErrorKind::Unsupported) `same_file`: `path`'s
+    /// volume gives no 128-bit file id. `source` is the query's Win32 error.
     #[cfg(windows)]
-    pub(super) fn same_file_with(
-        a: impl AsRef<Path>,
-        b: impl AsRef<Path>,
-        wide_id: impl Fn(&std::fs::File) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO>,
-    ) -> io::Result<bool> {
-        let (a, b) = (open(a.as_ref())?, open(b.as_ref())?);
-        if let (Ok(a), Ok(b)) = (wide_id(&a), wide_id(&b)) {
-            return Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier);
+    #[derive(Debug)]
+    struct NoFileId {
+        path: std::path::PathBuf,
+        source: io::Error,
+    }
+
+    #[cfg(windows)]
+    impl std::fmt::Display for NoFileId {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "the volume of {} gives no 128-bit file id, so its identity cannot be told from another file's",
+                self.path.display()
+            )
         }
-        Ok(narrow_file_id(&a)? == narrow_file_id(&b)?)
+    }
+
+    #[cfg(windows)]
+    impl std::error::Error for NoFileId {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.source)
+        }
     }
 
     /// `p` with no access rights, full sharing and `FILE_FLAG_BACKUP_SEMANTICS` (which lets a
@@ -307,9 +325,10 @@ mod identity {
         }
     }
 
-    /// The 128-bit file id of `f`, or the Win32 code of the failure.
+    /// The 128-bit file id of `f`, opened from `p`. Where the object or its volume has none, an
+    /// [`Unsupported`](io::ErrorKind::Unsupported) [`NoFileId`]; any other failure as its Win32 code.
     #[cfg(windows)]
-    pub(super) fn wide_file_id(f: &std::fs::File) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO> {
+    fn file_id(f: &std::fs::File, p: &Path) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO> {
         use std::os::windows::io::AsRawHandle;
 
         use windows::Win32::Foundation::HANDLE;
@@ -325,25 +344,23 @@ mod identity {
                 size_of::<FILE_ID_INFO>() as u32,
             )
         }
-        .map_err(win32_error)?;
+        .map_err(|e| {
+            let e = win32_error(e);
+            // INVALID_FUNCTION (a volume handle), NOT_SUPPORTED (a WSL share), INVALID_PARAMETER (a
+            // device, the pipe root, a WinFsp mount).
+            if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    NoFileId {
+                        path: p.to_owned(),
+                        source: e,
+                    },
+                )
+            } else {
+                e
+            }
+        })?;
         Ok(info)
-    }
-
-    /// The volume serial number and 64-bit file index of `f`, or the Win32 code of the failure.
-    #[cfg(windows)]
-    pub(super) fn narrow_file_id(f: &std::fs::File) -> io::Result<(u32, u64)> {
-        use std::os::windows::io::AsRawHandle;
-
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open for the call, and `info` is a `BY_HANDLE_FILE_INFORMATION`.
-        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.map_err(win32_error)?;
-        Ok((
-            info.dwVolumeSerialNumber,
-            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-        ))
     }
 }
 

@@ -615,27 +615,44 @@ fn host_filesystem_same_file_identifies_by_file_id() {
     );
 }
 
-/// An object with no file id (a device) fails each id query with the Win32 code, as every other
-/// error of the module carries it, not the `HRESULT` of the `windows` crate; `same_file`, which
-/// falls back from the wide query to the narrow one, returns the narrow query's.
+/// For an object with no 128-bit file id, `same_file` is an `Unsupported` error naming the path,
+/// the query's Win32 code inside.
 ///
-/// Mutants: either id query's error converted through `From<windows::core::Error>`, whose code is
-/// `0x80070001`.
+/// Mutants: a fallback to `GetFileInformationByHandle`'s 64-bit index, which answers for the pipe
+/// root (`Ok(true)`); `Ok(false)` when only the second path has no id; the query's error returned
+/// as it is; the query's error converted through `From<windows::core::Error>`, whose code is the
+/// `HRESULT`; `ERROR_INVALID_FUNCTION` left out of the codes that mean "no id".
 #[cfg(windows)]
 #[skuld::test]
-fn host_filesystem_same_file_reports_the_win32_code() {
-    use super::identity::{narrow_file_id, wide_file_id};
+fn host_filesystem_same_file_without_a_file_id_is_unsupported() {
+    use std::error::Error as _;
 
-    let nul = std::fs::OpenOptions::new().read(true).open(r"\\.\NUL").unwrap();
-    // ERROR_INVALID_PARAMETER from the wide query, ERROR_INVALID_FUNCTION from the narrow one.
-    let wide = wide_file_id(&nul).unwrap_err();
-    assert_eq!(wide.raw_os_error(), Some(87), "wide: {wide}");
-    let narrow = narrow_file_id(&nul).unwrap_err();
-    assert_eq!(narrow.raw_os_error(), Some(1), "narrow: {narrow}");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let file = host(&file);
+    // `FileIdInfo` fails on the pipe root with ERROR_INVALID_PARAMETER, and on a volume handle with
+    // ERROR_INVALID_FUNCTION (measured on build 26100).
+    let pipes = r"\\.\pipe\".to_owned();
+    let volume = format!(r"\\.\{}", std::env::var("SystemDrive").unwrap());
+    let (pipes_p, volume_p) = (PathBuf::parse(&pipes).unwrap(), PathBuf::parse(&volume).unwrap());
 
-    let nul = PathBuf::parse(r"\\.\NUL").unwrap();
-    let err = HostFilesystem.same_file(&nul, &nul).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(1), "{err}");
+    for (a, b, named, code) in [
+        (&pipes_p, &pipes_p, &pipes, 87),
+        (&file, &pipes_p, &pipes, 87),
+        (&volume_p, &volume_p, &volume, 1),
+    ] {
+        let err = HostFilesystem
+            .same_file(a, b)
+            .expect_err("an object with no 128-bit id has no answer");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{a:?} {b:?}: {err}");
+        assert!(
+            err.to_string().contains(named.as_str()),
+            "the error names {named}: {err}"
+        );
+        let os = err.source().and_then(|e| e.downcast_ref::<io::Error>());
+        assert_eq!(os.and_then(io::Error::raw_os_error), Some(code), "{a:?} {b:?}: {err:?}");
+    }
 }
 
 /// `canonical` and `same_file` say absence as `NotFound`, as the `Filesystem` trait documents,
@@ -676,61 +693,4 @@ fn host_filesystem_reports_every_absence_as_not_found() {
             "same_file {p:?}"
         );
     }
-}
-
-/// Where `FileIdInfo` fails (a filesystem that lacks it), `same_file` answers from
-/// `GetFileInformationByHandle` on the same handles: the same file is `true`, two files `false`,
-/// a hard link `true`, a directory works. The failure of either handle's query moves both
-/// handles to the fallback, so two different kinds of id are never compared.
-///
-/// Mutants: no fallback (the error is returned); a fallback that compares the volume only; a
-/// fallback used for the failing handle alone, or only when the second handle's query fails.
-#[cfg(windows)]
-#[skuld::test]
-fn host_filesystem_same_file_falls_back_without_file_id_info() {
-    use std::cell::Cell;
-
-    use windows::Win32::Storage::FileSystem::FILE_ID_INFO;
-
-    use super::identity::{same_file_with, wide_file_id};
-
-    // ERROR_INVALID_PARAMETER: what a filesystem without the class answers.
-    let unsupported = || Err::<FILE_ID_INFO, _>(io::Error::from_raw_os_error(87));
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("file");
-    let link = dir.path().join("link");
-    let other = dir.path().join("other");
-    std::fs::write(&file, b"").unwrap();
-    std::fs::write(&other, b"").unwrap();
-    std::fs::hard_link(&file, &link).unwrap();
-
-    // Both queries fail.
-    let both = |a: &std::path::Path, b: &std::path::Path| same_file_with(a, b, |_| unsupported());
-    assert!(both(&file, &file).expect("fallback answers"));
-    assert!(both(&file, &link).expect("fallback answers"));
-    assert!(!both(&file, &other).expect("fallback answers"));
-    assert!(both(dir.path(), dir.path()).expect("fallback answers"));
-    assert!(!both(dir.path(), &file).expect("fallback answers"));
-
-    // Only one handle's query fails (the first is queried first): the other is not compared by its
-    // wide id.
-    let failing = |nth: usize, a: &std::path::Path, b: &std::path::Path| {
-        let calls = Cell::new(0);
-        same_file_with(a, b, |f| {
-            calls.set(calls.get() + 1);
-            if calls.get() == nth {
-                unsupported()
-            } else {
-                wide_file_id(f)
-            }
-        })
-    };
-    for nth in [1, 2] {
-        assert!(failing(nth, &file, &link).expect("fallback answers"), "handle {nth}");
-        assert!(!failing(nth, &file, &other).expect("fallback answers"), "handle {nth}");
-    }
-
-    // An absent path is still `NotFound` through the seam: the fallback is not a way around it.
-    let missing = dir.path().join("missing");
-    assert_eq!(both(&file, &missing).unwrap_err().kind(), io::ErrorKind::NotFound);
 }
