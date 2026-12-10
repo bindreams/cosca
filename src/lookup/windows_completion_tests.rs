@@ -573,7 +573,7 @@ fn a_verbatim_current_dir_finds_a_dot_relative_name() {
     assert_eq!(got.file, Path::new(&verbatim).join("tool.exe"));
 }
 
-/// Every caller NUL-checks a path before completing it, naming its field; a NUL reaching
+/// No caller passes a NUL: each input was refused upstream or cannot hold one. A NUL reaching
 /// `GetFullPathNameW` would complete a truncated path, and the assertion catches it.
 #[cfg(debug_assertions)] // the contract is a debug assertion: release has none to trigger
 #[skuld::test]

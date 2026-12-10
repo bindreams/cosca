@@ -111,11 +111,10 @@ impl ChildEnv {
 /// backend's environment block, working directory, argv tokens and command line, and the elevated
 /// `SHELLEXECUTEINFOW`'s fields (via `elevation::windows::wide_nul`). `what` names the offending
 /// field, so the refusal does not blame one caller's field for another's defect. Shared rather than
-/// restated per path — the predicate and the sentence are the same, and two copies of them drifted
-/// apart once already.
+/// restated per path — the predicate and the sentence are the same.
 ///
-/// The raw backend's program is refused by the shared batch gate (`reject_batch_path`), which
-/// every spawn route runs first; past it the program is checked by [`debug_assert_no_nul_wide`].
+/// A NUL in the raw backend's program is refused first, by the batch gate (`reject_batch_path`);
+/// see [`debug_assert_no_nul_wide`].
 pub(crate) fn ensure_no_nul_wide(what: &str, s: &OsStr) -> Result<(), Error> {
     if s.encode_wide().any(|unit| unit == 0) {
         return Err(Error::Io(std::io::Error::new(
@@ -126,12 +125,10 @@ pub(crate) fn ensure_no_nul_wide(what: &str, s: &OsStr) -> Result<(), Error> {
     Ok(())
 }
 
-/// Assert the same property of a wide string that is ALREADY REFUSED upstream, rather than one
-/// received unchecked here: the raw backend's program as written (`reject_batch_program` refused a
-/// NUL in it), and what is completed from it and from a checked base, up to `spawn_raw`'s image.
-///
-/// A NUL here would be a broken contract upstream, not a caller defect, and refusing it at runtime
-/// advertises a caller-facing vector that does not exist.
+/// Assert that a wide string built from input that was NUL-checked or cannot hold one holds none:
+/// the program and the base were checked, and `PATH`, the system directories and an environment's
+/// `=X:` values are checked or cannot hold one. A NUL here is a broken contract upstream, not a
+/// caller defect.
 pub(crate) fn debug_assert_no_nul_wide(what: &str, s: &OsStr) {
     debug_assert!(
         !s.encode_wide().any(|unit| unit == 0),

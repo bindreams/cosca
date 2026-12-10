@@ -130,13 +130,8 @@ fn a_nul_in_an_argument_is_blamed_on_its_index() {
 }
 
 // ===== `lpApplicationName` is never NULL =====
-//
-// A NULL `lpApplicationName` makes `CreateProcessW` search for the image itself, the calling
-// process's current directory included. With `executable()` unset the program is the command's
-// first token, and a command with none is refused by `target`, which makes the image.
 
-/// Mutant: `target` answers no image for a command with no program token, as it did when the
-/// command-line builder made this refusal.
+/// Mutant: `no_program` answers "no program specified" for every input.
 #[skuld::test]
 fn target_refuses_a_command_with_no_program() {
     let empty = crate::test_child::command(Console::Hidden);
@@ -146,35 +141,34 @@ fn target_refuses_a_command_with_no_program() {
     blank_line.commandline("");
     let mut whitespace_line = crate::test_child::command(Console::Hidden);
     whitespace_line.commandline("   ");
-    for (what, cmd) in [
-        ("no input", empty),
-        ("an empty argv", no_argv),
-        ("an empty command line", blank_line),
-        ("a whitespace-only command line", whitespace_line),
+    let blank = "empty or whitespace-only command line with no executable() set";
+    for (what, cmd, said) in [
+        ("no input", empty, "no program specified"),
+        ("an empty argv", no_argv, "empty argv"),
+        ("an empty command line", blank_line, blank),
+        ("a whitespace-only command line", whitespace_line, blank),
     ] {
         match target(&cmd, &spawn_env(&cmd).unwrap()) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::Other, "{what}: {e}"),
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::Other, "{what}: {e}");
+                assert_eq!(e.to_string(), said, "{what}");
+            }
             other => panic!("{what}: no program must be refused, got {other:?}"),
         }
     }
 }
 
+/// The control: `executable()` names the image whatever the command line holds.
+///
+/// Mutant: `target` refuses a command with no program token before it reads `executable()`.
 #[skuld::test]
-fn raw_program_and_line_allows_an_empty_command_line_when_executable_is_set() {
+fn target_takes_an_executable_with_a_blank_command_line() {
+    let exe = std::env::current_exe().unwrap();
     let mut cmd = crate::test_child::command(Console::Hidden);
-    // executable() alone still supplies lpApplicationName, so an empty command line here is not
-    // the NULL-lpApplicationName hazard the check above exists to close — matches the existing
-    // `Empty` arm's own "executable() alone" case.
-    cmd.executable(std::path::PathBuf::from(r"C:\some\app.exe"));
+    cmd.executable(exe.clone());
     cmd.commandline("");
-    assert!(raw_program_and_line(&cmd).is_ok());
-}
-
-#[skuld::test]
-fn raw_program_and_line_allows_a_non_empty_command_line_with_no_executable_set() {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.commandline("tool --flag");
-    assert!(raw_program_and_line(&cmd).is_ok());
+    let got = target(&cmd, &spawn_env(&cmd).unwrap()).expect("executable() names the image");
+    assert_eq!(got.file, exe);
 }
 
 /// The containment marker is an op after the user's, so it takes the name std gives it: after a

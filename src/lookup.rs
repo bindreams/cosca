@@ -848,12 +848,10 @@ fn push_exe(bytes: &[u8]) -> std::ffi::OsString {
 /// dotfile INSIDE the directory (`C:\tools\dir\` -> `C:\tools\dir\.exe`) or a sibling of it
 /// (`C:\t\.` -> `C:\t\..exe`), either of which a writer of that directory can plant and which
 /// `main` — whose `Path::with_extension` is a no-op on a path with no file name — never looked
-/// for. That second question is [`names_no_file`]'s, and is asked by calling it rather than by
-/// re-deriving it here, because the bare axis asks the same question and two spellings of one rule
-/// drift apart.
+/// for.
 ///
-/// A lookup refuses such a whole name before [`search`] runs, but not the rest of a drive-relative
-/// one, which is what reaches here for it: `C:D:` names a file, and its rest `D:` names none.
+/// Reachable: a lookup refuses a whole name that names no file, but not a drive-relative name's
+/// rest (`C:D:` passes; its rest `D:` names none).
 fn takes_the_exe_fallback(name: &OsStr, windows: bool) -> bool {
     if names_no_file(name, windows) {
         return false;
@@ -869,12 +867,13 @@ fn takes_the_exe_fallback(name: &OsStr, windows: bool) -> bool {
 /// image; see `filename_candidates`'s doc for why exactly these two and no others.
 ///
 /// Unlike its sibling classifiers this does NOT split off the final component first, and so takes
-/// no `windows` flag. Neither suffix contains a separator, so for every input that REACHES here
-/// the two readings coincide: a [`names_no_file`] name never reaches this call ([`search`]'s
-/// callers refuse it first, [`reject_unloadable_image`] tests it first), and only such a name can
-/// have its final component swallowed by a prefix (`\\server\share.exe` ends in `.exe` while its
-/// final component is empty). A future caller bypassing that refusal would get the whole-string
-/// answer; compare `final_component(name, windows)` instead if it needs the other.
+/// no `windows` flag. Neither suffix contains a separator, so the two readings differ only for a
+/// name whose final component a prefix swallows (`\\server\share.exe` ends in `.exe` while its
+/// final component is empty), which is a [`names_no_file`] name. [`search`]'s callers refuse such a
+/// whole name and [`reject_unloadable_image`] tests it first, so only the rest of a drive-relative
+/// name reaches here as one: `X:`, `X:.` or `X:..` (the rest of `C:D:` is `D:`). None of those
+/// ends in `.exe` or `.com`, so the whole-string answer is the final component's. A caller that
+/// can pass another such name compares `final_component(name, windows)` instead.
 fn has_loadable_extension(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     ends_with_ignore_ascii_case(bytes, b".exe") || ends_with_ignore_ascii_case(bytes, b".com")

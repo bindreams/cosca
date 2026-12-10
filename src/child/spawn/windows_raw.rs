@@ -1,6 +1,6 @@
 //! Windows raw `CreateProcessW` spawn backend.
 //!
-//! [`spawn_raw`] is the sync entry point: it loads an `executable()` file
+//! [`spawn_raw`] is the entry point: it loads an `executable()` file
 //! independently of argv[0] (the case std cannot express on Windows), wiring the
 //! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block and
@@ -526,8 +526,7 @@ pub(crate) fn to_wide_nul(s: &OsStr) -> Vec<u16> {
 
 /// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
 /// `raw_executable()` if set, else the argv[0] / command-line first token. Runs before resolution.
-/// The shared gate refuses an interior NUL in the token too, first: it is the raw route's one NUL
-/// check of the program.
+/// The shared gate refuses an interior NUL in the token too, first.
 pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
     let token = cmd.executable_path().map(PathBuf::from).or_else(|| program_token(cmd));
     if let Some(prog) = token {
@@ -556,6 +555,10 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
 /// `commandline()` is passed through verbatim (the OS parses argv[0] as its first token); `argv` is
 /// joined via the MSVCRT quoter.
 fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
+    debug_assert!(
+        cmd.executable_path().is_some() || program_token(cmd).is_some(),
+        "the command has no program, and target_with did not refuse it"
+    );
     match cmd.input() {
         // executable() alone, no argv/commandline: the OS uses lpApplicationName as argv[0].
         CommandInput::Empty => Ok(Vec::new()),

@@ -115,8 +115,7 @@ pub(crate) fn find_with(
 
 /// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the
 /// directory it runs in, `base` completed as [`find_with`] completes it. Both complete against one
-/// read of this process's cwd, and the same `=X:` probes. `program` holds no NUL (the spawn's batch
-/// gate refuses one; asserted).
+/// read of this process's cwd, and the same `=X:` probes.
 pub(crate) fn exact_with(program: &Path, base: Option<&Path>, host: Host<'_>) -> Result<Target, Error> {
     let mut read: Option<PathBuf> = None;
     let mut process_cwd = || -> Result<PathBuf, Error> {
@@ -583,7 +582,7 @@ fn is_verbatim(path: &Path) -> bool {
 /// `GetFullPathNameW` on `path`.
 fn full_path_name(path: &Path) -> Result<PathBuf, Error> {
     // `to_wide_nul` would truncate at an interior NUL, so `GetFullPathNameW` would complete a path
-    // the caller never named. No caller passes one: each input was refused for a NUL upstream.
+    // the caller never named.
     debug_assert_no_nul_wide("path to complete", path.as_os_str());
     let wide = to_wide_nul(path.as_os_str());
     grow_wide_buffer(|buf| unsafe {
@@ -634,8 +633,8 @@ fn complete_exact(program: &Path, anchored: impl FnOnce() -> Result<PathBuf, Err
 }
 
 /// [`crate::lookup::ResolveInput::normalise`]: `GetFullPathNameW`, as [`complete_exact`] completes
-/// a `raw_executable()` token on a verbatim cwd. A candidate holds no NUL: [`find_with`] refused one
-/// in the name, [`check_current_dir`] in the base, and an environment block's `=X:` value holds none.
+/// a `raw_executable()` token on a verbatim cwd. A candidate holds no NUL: the name, the base and the
+/// environment it is built from were each checked or cannot hold one.
 fn normalise_candidate(candidate: &Path) -> std::io::Result<PathBuf> {
     full_path_name(candidate).map_err(Error::into_io)
 }
