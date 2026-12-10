@@ -1292,7 +1292,22 @@ pub(crate) fn build_std_command_with<R>(
     // Found here, in the parent, over the `PATH` the child will have: std is handed a path with a `/` in
     // it, which it does not search for.
     #[cfg(unix)]
-    invocation.find(env)?;
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(unused_variables, reason = "only macOS's start-suspended exec walks the candidates")
+    )]
+    let candidates = invocation.find(env)?;
+    // A start-suspended child execs in its last step: the candidates the find returned, with `env` as
+    // the list it is, as a Linux child gets it.
+    #[cfg(target_os = "macos")]
+    if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
+        let arg0 = invocation.arg0.as_ref().unwrap_or(&invocation.program);
+        let argv: Vec<&std::ffi::OsStr> = std::iter::once(arg0.as_os_str())
+            .chain(invocation.args.iter().map(std::ffi::OsString::as_os_str))
+            .collect();
+        let exec = in_child::SuspendedExec::new(&candidates, &argv, env).map_err(Error::Io)?;
+        steps.exec_suspended(exec);
+    }
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
     // std is handed the whole environment, so it reads none of this process's at the spawn. Its map
@@ -2793,13 +2808,6 @@ pub(crate) mod fd_map;
 #[path = "spawn/child_env.rs"]
 pub(crate) mod child_env;
 #[cfg(unix)]
-#[cfg_attr(
-    target_os = "macos",
-    expect(
-        dead_code,
-        reason = "macOS's start-suspended exec step is the first there to exec a Program"
-    )
-)]
 #[path = "spawn/program.rs"]
 pub(crate) mod program;
 

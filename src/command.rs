@@ -980,7 +980,10 @@ impl Command {
 
     /// Set the suspension request, which only `spawn_suspended_with` makes, for the duration of one
     /// spawn. Returns the previous value.
-    #[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        expect(dead_code, reason = "no spawn here holds a child yet")
+    )]
     pub(crate) fn set_suspended(&mut self, suspension: Option<crate::Suspension>) -> Option<crate::Suspension> {
         std::mem::replace(&mut self.flags.suspended, suspension)
     }

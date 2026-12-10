@@ -273,6 +273,9 @@ In order:
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
    Linux child only `execve`s the path it is given (and the `PATH` entries after it that are files,
    if that file is gone at the `execve`), and macOS hands std the path. macOS still launches through
-   std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. The Windows
+   std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. A
+   start-suspended macOS spawn execs in its last in-child step instead (`posix_spawn` with
+   `POSIX_SPAWN_SETEXEC`): it walks the candidates as the Linux child does
+   (`child::spawn::program`), with the same `/bin/sh` retry on `ENOEXEC`. The Windows
    raw backend takes its program and working directory from `lookup::windows::find_with`, the
    Windows half of `lookup::find`, handed the spawn's own reading of this process's state.

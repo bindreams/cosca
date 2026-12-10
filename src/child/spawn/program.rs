@@ -57,6 +57,13 @@ pub(crate) struct Program {
     _strings: Vec<CString>,
 }
 
+// SAFETY: the pointers point into the heap buffers of `_strings`, which the `Program` owns and nothing
+// mutates, so moving or sharing it moves or shares only the pointers to them. (macOS hands one to
+// std's `pre_exec` hook, which must be `Send + Sync`.)
+unsafe impl Send for Program {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Program {}
+
 impl Program {
     /// The files `paths`, which the child execs in order (a name with no `/` is read against the
     /// child's directory, not searched for: the search is the caller's), `argv` (its first element is
@@ -149,7 +156,17 @@ pub(super) enum ExecCandidatesOutcome {
     /// The last exec failed with this errno, or ended the candidates with it.
     Failed(i32),
     /// The walk could not examine the path at `index` (`fstatat` answered `errno`), and went no further.
-    Unexamined { errno: i32, index: usize },
+    Unexamined {
+        errno: i32,
+        #[cfg_attr(
+            target_os = "macos",
+            expect(
+                dead_code,
+                reason = "macOS's exec fails through std's error channel, which carries the errno alone"
+            )
+        )]
+        index: usize,
+    },
 }
 
 /// What a candidate path is, by `fstatat` following symlinks.

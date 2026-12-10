@@ -393,6 +393,11 @@ path = "tests/windows_suspended.rs"
 harness = false
 
 [[test]]
+name = "macos_suspended"
+path = "tests/macos_suspended.rs"
+harness = false
+
+[[test]]
 name = "windows_testbin_ack"
 path = "tests/windows_testbin_ack.rs"
 harness = false

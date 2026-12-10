@@ -18,7 +18,10 @@ use crate::tokio::Command;
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 mod platform;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "suspended/macos.rs"]
+mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "suspended/unsupported.rs"]
 mod platform;
 
@@ -69,7 +72,9 @@ impl Command {
     /// [`elevate`](Self::elevate), before the command is touched and inside or outside a runtime,
     /// and [`Error::Containment`] (inside [`Error::MayHaveStarted`]) for a
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
-    /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails.
+    /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
+    /// [`Error::MayHaveStarted`] also for a child seen exited, or whose state could not be read,
+    /// before it was seen stopped.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
         platform::spawn(self, mode).await
     }
@@ -100,9 +105,9 @@ impl SuspendedChild {
 
     /// Let the child run, returning the ordinary async [`Child`].
     ///
-    /// The resume itself walks one snapshot of the system's threads on the calling thread, which is
-    /// bounded work that waits for no process exit; so does the commit of `kill_on_drop`, which asks
-    /// the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
+    /// The resume itself is bounded work on the calling thread that waits for no process exit (on
+    /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send); so is
+    /// the commit of `kill_on_drop`, which on Windows asks the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
     /// work does: the teardown of a child whose resume failed or whose disarm was refused (a kill and
     /// the wait for the child to be reaped). A future dropped during that work leaves it running to
     /// its end on the pool.

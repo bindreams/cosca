@@ -12,18 +12,24 @@ use crate::error::Error;
 
 assert_impl_all!(SuspendedChild: Send);
 
-/// Off Windows no child is held yet: every mode is refused, naming the mode, before the command is
-/// touched. `spawn_suspended()` is refused as `Portable`.
+/// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): every mode on
+/// Linux, all but `StartSuspended` on macOS.
+#[cfg(not(windows))]
+pub(crate) const REFUSED_MODES: &[Option<crate::SuspendMode>] = &[
+    None,
+    Some(crate::SuspendMode::Portable),
+    #[cfg(not(target_os = "macos"))]
+    Some(crate::SuspendMode::StartSuspended),
+    Some(crate::SuspendMode::HoldBeforeExec),
+];
+
+/// A mode this platform does not offer is refused, naming the mode, before the command is touched.
+/// `spawn_suspended()` is refused as `Portable`.
 #[cfg(not(windows))]
 #[skuld::test]
-fn every_mode_is_unsupported_off_windows() {
+fn modes_this_platform_lacks_are_unsupported() {
     use crate::SuspendMode;
-    for mode in [
-        None,
-        Some(SuspendMode::Portable),
-        Some(SuspendMode::StartSuspended),
-        Some(SuspendMode::HoldBeforeExec),
-    ] {
+    for &mode in REFUSED_MODES {
         let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
         cmd.kill_on_drop(false);
@@ -44,6 +50,27 @@ fn every_mode_is_unsupported_off_windows() {
             "{mode:?}: the refusal must leave the command as it was"
         );
     }
+}
+
+/// macOS: a start-suspended spawn with `elevate()` is refused, naming both, before the command is
+/// touched.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn start_suspended_with_elevate_is_unsupported_on_macos() {
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args(["/usr/bin/true"]);
+    cmd.elevate();
+    cmd.kill_on_drop(false);
+
+    let err = cmd
+        .spawn_suspended_with(crate::SuspendMode::StartSuspended)
+        .expect_err("a frozen spawn cannot be elevated");
+
+    let Error::Unsupported { op, .. } = &err else {
+        panic!("expected Unsupported, got {err:?}");
+    };
+    assert!(op.contains("StartSuspended") && op.contains("elevate"), "{op}");
+    assert!(!cmd.kill_on_drop_flag(), "the refusal must leave the command as it was");
 }
 
 #[cfg(windows)]

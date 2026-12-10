@@ -28,18 +28,13 @@ fn answered_at_once<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-/// What `spawn_suspended_with` is refused with off Windows, for every mode, before the runtime
+/// What `spawn_suspended_with` is refused with for each mode this platform lacks, before the runtime
 /// check: the same verdict inside and outside a runtime, naming the mode. `spawn_suspended()` is
 /// refused as `Portable`.
 #[cfg(not(windows))]
 fn assert_spawn_suspended_is_refused() {
     use crate::SuspendMode;
-    for mode in [
-        None,
-        Some(SuspendMode::Portable),
-        Some(SuspendMode::StartSuspended),
-        Some(SuspendMode::HoldBeforeExec),
-    ] {
+    for &mode in crate::child::suspended::suspended_tests::REFUSED_MODES {
         let mut cmd = crate::test_child::tokio_command(Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
         cmd.kill_on_drop(false);
@@ -64,13 +59,13 @@ fn assert_spawn_suspended_is_refused() {
 
 #[cfg(not(windows))]
 #[skuld::test]
-fn spawn_suspended_is_unsupported_off_windows() {
+fn modes_this_platform_lacks_are_unsupported() {
     assert_spawn_suspended_is_refused();
 }
 
 #[cfg(not(windows))]
 #[skuld::test]
-async fn spawn_suspended_is_unsupported_off_windows_inside_a_runtime() {
+async fn modes_this_platform_lacks_are_unsupported_inside_a_runtime() {
     assert_spawn_suspended_is_refused();
 }
 
@@ -1202,5 +1197,97 @@ mod on_windows {
             .await
             .expect("the resuming task");
         end(child).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod on_macos {
+    //! The async twins of `tests/macos_suspended.rs`'s first, second and drop tests. The program is
+    //! `/usr/bin/touch <marker>`: the marker exists once it has run, and never before.
+
+    use std::path::{Path, PathBuf};
+
+    use super::Console;
+    use crate::tokio::Command;
+    use crate::{ContainMode, SuspendMode};
+
+    /// A frozen spawn of `/usr/bin/touch marker`.
+    fn touch(marker: &Path) -> Command {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args([Path::new("/usr/bin/touch"), marker]);
+        cmd
+    }
+
+    /// A temporary directory, and the path of the marker [`touch`] makes in it.
+    fn marker() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        (dir, marker)
+    }
+
+    #[skuld::test]
+    async fn start_suspended_program_runs_only_after_resume() {
+        let (_dir, marker) = marker();
+        let frozen = touch(&marker)
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+
+        assert!(!marker.exists(), "the program has not run before resume");
+
+        let status = frozen.resume().await.expect("resume").wait().await.expect("wait");
+        assert!(status.success(), "{status:?}");
+        assert!(marker.exists(), "the program ran after resume");
+    }
+
+    #[skuld::test]
+    async fn start_suspended_reports_id_and_containment_before_resume() {
+        let (_dir, marker) = marker();
+        let mut cmd = touch(&marker);
+        cmd.contain();
+        let frozen = cmd
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+
+        let id = frozen.id().expect("the frozen child's identity");
+        assert_eq!(frozen.containment(), crate::test_child::contain_without_cgroup_gives());
+        assert!(!marker.exists(), "the program has not run before resume");
+
+        let mut child = frozen.resume().await.expect("resume");
+        assert_eq!(child.id(), Some(id), "the resumed child is the frozen one");
+        assert!(child.wait().await.expect("wait").success());
+    }
+
+    /// A frozen child dropped before `resume` is killed and reaped, under every containment, and its
+    /// program never runs.
+    #[skuld::test]
+    async fn unresumed_drop_kills_and_reaps() {
+        for mode in [
+            Some(ContainMode::Strongest),
+            Some(ContainMode::Session),
+            Some(ContainMode::TreeWalk),
+            None,
+        ] {
+            let (_dir, marker) = marker();
+            let mut cmd = touch(&marker);
+            if let Some(mode) = mode {
+                cmd.contain_with(mode);
+            }
+            let frozen = cmd
+                .spawn_suspended_with(SuspendMode::StartSuspended)
+                .await
+                .expect("spawn start-suspended");
+            let id = frozen.id().expect("the frozen child's identity");
+
+            drop(frozen);
+
+            assert_eq!(
+                id.exists(),
+                crate::identity::Existence::Gone,
+                "{mode:?}: the drop killed and reaped the child"
+            );
+            assert!(!marker.exists(), "{mode:?}: the program never ran");
+        }
     }
 }

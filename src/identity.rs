@@ -1142,7 +1142,7 @@ pub(crate) use backend::{
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) use backend::ReadErr;
 
 /// `containment::enumerate::macos`'s parent-pid resolver, reused whole (primary

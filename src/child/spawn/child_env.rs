@@ -2,10 +2,10 @@
 //! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
-//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A macOS child gets one
-//! entry per name, in name order, even when nothing changes the environment: std takes it as a map. That
-//! holds until the macOS spawn hands `execve` a list, as the Linux one does. [`child_env_over`] says which
-//! entry of a duplicated name a child gets.
+//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A macOS child that std
+//! execs gets one entry per name, in name order, even when nothing changes the environment: std takes it
+//! as a map. A start-suspended macOS child, whose exec cosca makes, gets the list, as a Linux child does.
+//! [`child_env_over`] says which entry of a duplicated name a child gets.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -29,10 +29,10 @@ pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) 
 
 /// `inherited` with `ops` applied in order, then `marker`.
 ///
-/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
-/// gets every entry, and a macOS child the first entry of a duplicated name (`getenv`'s answer, the one
-/// [`path_of`] reads), in name order. When anything changes it (an op, or a `marker` other than `Keep`), it
-/// is in name order with one entry per name, the last, on both.
+/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux or
+/// start-suspended macOS child gets every entry, and another macOS child the first entry of a duplicated
+/// name (`getenv`'s answer, the one [`path_of`] reads), in name order. When anything changes it (an op, or
+/// a `marker` other than `Keep`), it is in name order with one entry per name, the last, on every child.
 pub(super) fn child_env_over(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     ops: &[EnvOp],
