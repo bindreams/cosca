@@ -266,6 +266,11 @@ pub(crate) fn spawn_frozen<T>(
     suspension: Suspension,
     spawn: impl FnOnce(&mut Command) -> Result<T, SpawnFailure>,
 ) -> Result<(T, bool), SpawnFailure> {
+    // What every `platform::resolve` accepts today: start-suspended, not elevated.
+    debug_assert!(
+        suspension == Suspension::StartSuspended && !cmd.elevation_request().enabled,
+        "spawn_frozen takes only a suspension platform::resolve gave for this command"
+    );
     let wanted_kill_on_drop = cmd.kill_on_drop_flag();
     let borrowed = Borrowed::new(cmd, suspension);
     let spawned = spawn(&mut *borrowed.cmd);
