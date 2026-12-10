@@ -37,6 +37,22 @@ fn a_child_with_a_console_reads_finished_with_a_real_console_handle() {
     kill_release_reap(&child, sock, false);
 }
 
+/// A child that has exited cannot be read, though its handle is held: the read fails, and answers no state.
+/// The proxy route reads the child first and looks at it only after a failed read (`stop/proxy.rs`), which
+/// rests on this.
+///
+/// Mutant: a failed read of `Ldr` is taken for a null word (the exited child reads `NotBegun`).
+#[skuld::test]
+fn a_child_that_has_exited_cannot_be_read() {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    drop(stdin);
+    child.wait().expect("the child ends on the EOF");
+
+    let read = start_state(process_of(&child));
+
+    assert!(read.is_err(), "the read of an exited child answered {read:?}");
+}
+
 /// A `DETACHED_PROCESS` child has, after its first line, finished starting with console handle `0`.
 ///
 /// Mutants: the console handle is read from another offset; the parameters pointer is read at another

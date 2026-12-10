@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::test_child::{self, Console};
+#[cfg(windows)]
+use crate::test_groups::{wm_close, Group};
 use crate::tokio::stop::{self, StopFuture};
 use crate::tokio::test_runtime::{assert_current_thread, never_blocking};
 use crate::StopTarget;
@@ -1425,11 +1427,12 @@ fn asking_the_windows() -> impl for<'t, 'c> Fn(&'t StopTarget<'c>) -> StopFuture
 }
 
 /// The async `send_wm_close` for a child that has exited is answered `Ok` with nothing asked, as the sync one
-/// answers it. Mutant: both looks at the root are dropped (answered `Unsupported`). That the twin's future is
-/// `Send` is checked by `asking_the_windows` compiling.
+/// answers it. It lists this desktop's windows, so it is in the `WM_CLOSE` group. Mutant: the one look at the
+/// root, after the listing, is dropped (answered `Unsupported`). That the twin's future is `Send` is checked by
+/// `asking_the_windows` compiling.
 #[cfg(windows)]
 #[skuld::test]
-async fn async_wm_close_answers_an_exited_child_ok() {
+async fn async_wm_close_answers_an_exited_child_ok(#[fixture(wm_close)] _group: &Group) {
     assert_current_thread();
     let (mut child, stdin) = blocker_stopping_by(|_| Box::pin(async { Ok(()) }), false).await;
     drop(stdin);

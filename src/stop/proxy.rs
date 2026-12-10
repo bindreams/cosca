@@ -477,11 +477,9 @@ async fn result_of<D: StopWaits>(
                 ERROR_GEN_FAILURE.0,
                 exit_text(exit.code())
             );
-            // A child that exited is answered as for the other refused attach, before any read.
+            // The read of an exited child fails, so a read that succeeds was of a child that had not exited, and
+            // only a failed read is followed by a look.
             let exited = format!("{saw}, and the child had exited when cosca looked");
-            if let Some(answer) = answer_if_exited(driver, &exited).await {
-                return answer;
-            }
             let failed = || SendAnswer::NotSent(Error::Io(failed_step(cause, sent)), UnsentKind::NotSent);
             return match read_start(target) {
                 Ok(read) if read.finished_without_console() => failed(),
@@ -514,34 +512,37 @@ async fn result_of<D: StopWaits>(
                  (answer {answer:?}, exit {code}), and the child had exited when cosca looked",
                 target.pid()
             );
-            if let Some(answer) = answer_if_exited(driver, &exited).await {
-                return answer;
-            }
-            // The attach did not succeed, and the child had not exited when cosca looked: the child's own
-            // exit is the one thing the proxy's answer cannot say.
-            let attach_refused = |cause: &str, remedies: &str| {
+            // The child's own exit is the one thing the proxy's answer cannot say: one look, after a failed read
+            // where the arm reads.
+            let attach_refused = |looked: &str, cause: &str, remedies: &str| {
                 SendAnswer::NotSent(
-                    unsupported(
-                        format!(
-                            "{saw}, and the child had not exited when cosca looked, so nothing was sent. {cause} \
-                         {remedies}"
-                        ),
-                        None,
-                    ),
+                    unsupported(format!("{saw}{looked}, so nothing was sent. {cause} {remedies}"), None),
                     UnsentKind::NotSent,
                 )
             };
             match answer {
                 ProxyAnswer::TargetHasNoConsole => match read_start(target) {
                     Ok(read) if read.finished_without_console() => {
-                        attach_refused(NO_CONSOLE_FINISHED, NO_CONSOLE_REMEDIES)
+                        attach_refused("", NO_CONSOLE_FINISHED, NO_CONSOLE_REMEDIES)
                     }
                     Ok(_) => not_yet(target, &saw),
-                    Err(read) => answer_if_exited(driver, &exited)
-                        .await
-                        .unwrap_or_else(|| start_unread(&saw, read)),
+                    Err(read) => {
+                        log::debug!(
+                            "console-event proxy for pid {}: reading the child's start-up state failed: {read}",
+                            target.pid()
+                        );
+                        answer_if_exited(driver, &exited)
+                            .await
+                            .unwrap_or_else(|| start_unread(&saw, read))
+                    }
                 },
-                _ => attach_refused(ATTACH_DENIED_CAUSE, REMEDIES),
+                _ => answer_if_exited(driver, &exited).await.unwrap_or_else(|| {
+                    attach_refused(
+                        ", and the child had not exited when cosca looked",
+                        ATTACH_DENIED_CAUSE,
+                        REMEDIES,
+                    )
+                }),
             }
         }
         ProxyAnswer::ConsoleIsCallers => not_sent(unsupported(

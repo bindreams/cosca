@@ -444,10 +444,10 @@ impl crate::containment::Contains for JobHandle {
         )
     }
 
-    /// The job's own listing, the root among its members; each member it could not name, worded for a
-    /// send. A pid list that cannot be read at all is the error.
-    fn member_ids(&self) -> Result<Members, crate::error::Error> {
-        let (named, gaps) = self.look_up_members(None);
+    /// The job's own listing, the root left out; each member it could not name, worded for a send. A pid
+    /// list that cannot be read at all is the error.
+    fn member_ids(&self, root: u32) -> Result<Members, crate::error::Error> {
+        let (named, gaps) = self.look_up_members(Some(root));
         let mut unnamed = Vec::new();
         for gap in gaps {
             if matches!(gap, Gap::Listing(_)) {

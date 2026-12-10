@@ -212,21 +212,17 @@ impl Contains for Walker {
         terminate_tree(&*self.kernel, self.root, root, how)
     }
 
-    /// The root while it runs, then the descendants a walk from its identity finds: none for a root that
-    /// is gone or whose pid names another process. A root that has exited but is held still anchors the
-    /// walk, which finds its descendants, but is no member (it has no windows to ask), so it is left out;
-    /// one whose liveness cannot be read is kept, for the send to report. A candidate the walk could not
-    /// assess is unnamed ([`listed_members`]).
+    /// The descendants a walk from the root's identity finds: none for a root that is gone or whose pid
+    /// names another process. A root that has exited but is held still anchors the walk. A candidate the
+    /// walk could not assess is unnamed ([`listed_members`]).
     #[cfg(windows)]
-    fn member_ids(&self) -> Result<Members, Error> {
-        use crate::identity::Liveness;
-
+    fn member_ids(&self, root: u32) -> Result<Members, Error> {
+        debug_assert_eq!(root, self.root.pid(), "a walk lists the tree of the root it holds");
         let table = crate::containment::enumerate::process_table(&*self.kernel)?;
         let Some(walk) = walk_from(&*self.kernel, self.root, &table.parents, Recursive::Yes)? else {
             return Ok(Members::default());
         };
-        let root = (self.root.is_alive_with(&*self.kernel) != Liveness::Dead).then_some(self.root);
-        Ok(listed_members(root, walk))
+        Ok(listed_members(walk))
     }
 
     /// No kernel object says "every member has exited".
@@ -351,12 +347,12 @@ impl Walk {
     }
 }
 
-/// The members `Contains::member_ids` gives for a walk: `root` (`None` when it is not one) and the walk's
-/// members, and each candidate the walk could not assess as unnamed, worded for a send ([`not_asked`]).
+/// The members `Contains::member_ids` gives for a walk: the walk's members, and each candidate the walk
+/// could not assess as unnamed, worded for a send ([`not_asked`]).
 #[cfg(windows)]
-fn listed_members(root: Option<ProcessId>, walk: Walk) -> Members {
+fn listed_members(walk: Walk) -> Members {
     Members {
-        named: root.into_iter().chain(walk.members).collect(),
+        named: walk.members,
         unnamed: walk
             .unassessed
             .into_iter()

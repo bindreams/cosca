@@ -808,7 +808,8 @@ fn a_member_a_send_cannot_name_is_not_asked_and_the_error_says_so() {
         .expect("assign the restricted member to the job");
     let _failed = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
 
-    let listed = job.member_ids().expect("the listing is made");
+    // The member is not the root: this process is.
+    let listed = job.member_ids(std::process::id()).expect("the listing is made");
     assert!(listed.named.is_empty(), "{listed:?}");
     let [error] = &listed.unnamed[..] else {
         panic!("the one member that could not be named: {listed:?}")
