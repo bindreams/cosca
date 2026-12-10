@@ -23,12 +23,6 @@ impl SuspendedChild {
     pub fn test_job_kills_on_close(&self) -> bool {
         self.child.inner.tree.job_kills_on_close_for_test()
     }
-
-    /// The containment the child has (and keeps after `resume`).
-    #[doc(hidden)]
-    pub fn test_containment(&self) -> crate::Containment {
-        self.child.containment()
-    }
 }
 
 pub(super) async fn spawn(cmd: &mut Command) -> Result<SuspendedChild, Error> {
