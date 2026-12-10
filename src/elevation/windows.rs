@@ -232,7 +232,7 @@ pub(crate) fn runas_show_command(
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::core::PCWSTR;
@@ -309,11 +309,8 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// `plan_runas`, not here.
 ///
 /// Fallible rather than a check at each call site, so the unchecked sink does not exist: every
-/// string field of the `SHELLEXECUTEINFOW` is built here. `what` names the field for the error.
-/// `lpParameters` is additionally checked per argv ELEMENT by [`ensure_no_nul_wide`] before the
-/// join, because by the time it is one string the refusal can no longer say which `args([..])`
-/// entry carried the NUL; the check here stays as the field's own, so removing that loop cannot
-/// open an unchecked sink.
+/// string field of the `SHELLEXECUTEINFOW` but `lpParameters` is built here. `what` names the field
+/// for the error. `lpParameters` is checked per argv element, in [`elevated_params`].
 ///
 /// The predicate and its message come from the raw `CreateProcessW` backend rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
@@ -382,16 +379,20 @@ pub(crate) const ARGV_REFUSALS: super::ArgvRefusals = super::ArgvRefusals {
     setter: super::SETTER_REFUSAL,
 };
 
-/// The joined `lpParameters` line, NUL-checked per element BEFORE the join: `lpParameters` is one
-/// string, so a refusal built from it could only say that SOME element carried a NUL.
-fn elevated_params(argv: &[OsString]) -> Result<OsString, Error> {
+/// The joined `lpParameters` line, NUL-terminated, NUL-checked per element before the join:
+/// `lpParameters` is one string, so a refusal built from it could only say that SOME element
+/// carried a NUL. The join adds only quotes and backslashes, so the line holds none either.
+fn elevated_params(argv: &[OsString]) -> Result<Vec<u16>, Error> {
     let mut tail_wide: Vec<Vec<u16>> = Vec::with_capacity(argv.len() - 1);
     for (i, a) in argv.iter().enumerate().skip(1) {
         ensure_no_nul_wide(&format!("argument {i}"), a)?;
         tail_wide.push(a.encode_wide().collect());
     }
     let tail_refs: Vec<&[u16]> = tail_wide.iter().map(|v| v.as_slice()).collect();
-    Ok(OsString::from_wide(&crate::quote::windows::join_wide(&tail_refs)))
+    let mut line = crate::quote::windows::join_wide(&tail_refs);
+    debug_assert!(!line.contains(&0), "the joined argument line holds a NUL: {line:?}");
+    line.push(0);
+    Ok(line)
 }
 
 // Both the sync (`spawn_elevated`) and async spawn arms route an elevated `Command` here.
@@ -473,12 +474,11 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // directory is a defect the caller can fix, and "batch escaping is not implemented" would hide
     // it — a clean `.bat` next to a poisoned `current_dir()` would never mention that `lpDirectory`
     // truncates too. `params` is checked per element, by index, inside `elevated_params`.
-    let params = elevated_params(argv)?;
+    let params_w = elevated_params(argv)?;
     let dir = cmd
         .cwd()
         .map(|d| wide_nul("working directory", d.as_os_str()))
         .transpose()?;
-    let params_w = wide_nul("argument line", params.as_os_str())?;
     let verb_w = wide_nul("verb", OsStr::new("runas"))?;
 
     // Refuse a `.bat`/`.cmd` spelled in the program, argv[0]. `ShellExecuteEx`'s `runas` resolves

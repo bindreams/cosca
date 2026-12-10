@@ -639,10 +639,9 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
 ///
-/// The `lpParameters` leg lands on the per-ELEMENT check, which is what can name `argument 1`;
-/// `plan_runas` has two further `wide_nul(...)?` sites with no failing input reachable from the
-/// public builder (`verb_w` is the literal `"runas"`, and `params_w` is the join of elements this
-/// leg already checked), so neither is tested here.
+/// The `lpParameters` leg lands on the per-ELEMENT check, which is what can name `argument 1`, and
+/// is the line's only check. `verb_w`'s `wide_nul` has no failing input reachable from the public
+/// builder (it is the literal `"runas"`), so it is not tested here.
 ///
 /// Run for both privilege levels because the check now sits above the short-circuit: an
 /// already-elevated caller must get the same refusal, not a silent `AlreadyElevated`.
