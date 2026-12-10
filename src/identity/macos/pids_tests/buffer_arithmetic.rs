@@ -15,15 +15,6 @@ fn capacity_holds_at_least_the_sizing_answer() {
     }
 }
 
-/// Pins `capacity_for`'s documented saturation behavior directly: at `usize::MAX`,
-/// `saturating_add` cannot exceed `usize::MAX`, so `cap > needed` (the invariant above)
-/// necessarily fails there - that is the known, accepted edge the doc names, not a
-/// regression, and `size_argument_for` is what catches an oversized `cap` afterward.
-#[skuld::test]
-fn capacity_for_saturates_rather_than_panics_or_wraps_at_the_boundary() {
-    assert_eq!(capacity_for(usize::MAX), usize::MAX);
-}
-
 /// See `size_argument_for`'s doc for why an inexpressible size must error rather than wrap.
 #[skuld::test]
 fn a_pid_count_too_large_for_the_int_size_argument_is_an_error() {

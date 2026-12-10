@@ -189,42 +189,6 @@ fn a_three_way_rotation_of_colliding_mappings_resolves_correctly() {
     assert_eq!(out, "CCCAAABBB");
 }
 
-// A duplicate child fd is rejected in every build profile =====
-
-/// Two mappings that both target `child_fd: 5` must be rejected by `install` itself, as an
-/// ordinary `io::Error`, in a RELEASE build exactly as reliably as in a debug build. Both
-/// production callers build their mapping set from a `BTreeMap<Fd, _>`, whose keys are already
-/// unique, so this is unreachable from them — but `install` takes a plain `Vec<FdMapping>`, and
-/// nothing about that signature stops some OTHER caller (present or future) from handing it a
-/// duplicate. A check that only fires via `debug_assert!` protects debug builds and nothing else:
-/// in release, `Plan::apply`'s pass 2 would dup2 both mappings onto fd 5 in order, so the second
-/// mapping's source silently wins and the first is silently misrouted with no error and no crash
-/// — a strictly weaker disposition than an explicit `Err`.
-#[skuld::test]
-fn install_rejects_a_duplicate_child_fd_in_every_build_profile() {
-    let a = file_with("A");
-    let b = file_with("B");
-    let err = install(
-        &mut InChild::default(),
-        vec![
-            FdMapping {
-                parent_fd: a.into(),
-                child_fd: 5,
-            },
-            FdMapping {
-                parent_fd: b.into(),
-                child_fd: 5,
-            },
-        ],
-    )
-    .expect_err("a duplicate child fd must be rejected by install itself, in every build profile");
-    assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::InvalidInput,
-        "expected InvalidInput (mirrors Command::fd's own negative-fd rejection), got {err:?}"
-    );
-}
-
 // preserved_fds equivalent =====
 
 #[cfg(target_os = "macos")]

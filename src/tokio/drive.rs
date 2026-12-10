@@ -83,7 +83,7 @@ pub(crate) async fn run<W: Waitable + ?Sized>(
             (next, _) => unreachable!("{next:?} answers a look that found something else"),
         };
         match act {
-            Act::Pause(step) => pause(step, deadline).await?,
+            Act::Pause(step) => pause(step, deadline).await,
             Act::Wait(wait_for) => {
                 let waited = wait(&wait_for, deadline).await;
                 control.waited(wait_ended(w, waited)?);
@@ -95,26 +95,22 @@ pub(crate) async fn run<W: Waitable + ?Sized>(
 /// [`run`]'s pause for a [`Step::Recheck`]. Nothing wakes it early, so a `Waitable` that others must
 /// reach during the pause holds no lock across it.
 #[cfg(unix)]
-async fn pause(step: Duration, deadline: Option<std::time::Instant>) -> Result<(), Error> {
+async fn pause(step: Duration, deadline: Option<std::time::Instant>) {
     let now = crate::tokio::wait::tokio_now();
     let Some(end) = pause_end(now, step, deadline) else {
-        return Ok(());
+        return;
     };
     #[cfg(test)]
     crate::wait::block_probe::record_pause(end.saturating_duration_since(now));
     // An instant, never a duration re-derived from the deadline (`arm_at`'s contract).
     _ = crate::tokio::wait::arm_at(end, std::future::pending::<()>()).await;
-    Ok(())
 }
 
 /// No Windows `Waitable` asks for a recheck ([`crate::os_process::child::OsChild::try_reap`] answers
 /// `Running` or an exit there), so there is nothing to pause on.
 #[cfg(windows)]
-async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) -> Result<(), Error> {
+async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) {
     debug_assert!(false, "a Windows Waitable asked for a recheck");
-    Err(Error::Io(std::io::Error::other(
-        "a Windows Waitable asked for a recheck, which no Windows wait has",
-    )))
 }
 
 /// The time left to `deadline` on the clock this platform's wait runs on.

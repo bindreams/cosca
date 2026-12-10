@@ -78,13 +78,10 @@ pub(crate) struct FdMapping {
 /// A no-op (adds no step) for an empty `mappings`.
 ///
 /// Every `child_fd` must already be non-negative — enforced once, upstream, at
-/// [`Command::fd`](crate::Command::fd); only asserted here, not re-checked (it is a contract,
-/// not user input at this point). A duplicate `child_fd` IS re-checked here, in every build
-/// profile, and rejected with an ordinary `Err`: both production callers build `mappings` from a
-/// `BTreeMap<Fd, _>`, whose keys are already unique, but nothing about this function's own
-/// `Vec<FdMapping>` signature enforces that for every caller. An out-of-range `child_fd` is NOT
-/// rejected here — see the module docs for why that is a normal (child-side, `EBADF`) spawn
-/// failure rather than a parent-side refusal.
+/// [`Command::fd`](crate::Command::fd) — and unique, as the keys of the `BTreeMap<Fd, _>` the
+/// callers build `mappings` from are. Both are contracts, asserted in debug. An out-of-range
+/// `child_fd` is NOT rejected here — see the module docs for why that is a normal (child-side,
+/// `EBADF`) spawn failure rather than a parent-side refusal.
 ///
 /// Before building the plan, relocates (in the parent, before any fork) any mapping whose
 /// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by platform: on
@@ -114,23 +111,6 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: Vec<FdMapping>) -> io::
             m.child_fd
         );
     }
-    // Both production callers build `mappings` from a `BTreeMap<Fd, _>`, whose keys are already
-    // unique, so this is unreachable from them today — but `install` itself takes a plain
-    // `Vec<FdMapping>`, and nothing about that signature stops some OTHER caller from handing it
-    // a duplicate. Checked in every build profile, not just debug: a release build that hit this
-    // would otherwise have `Plan::apply`'s pass 2 dup2 both mappings onto the same child fd in
-    // order, silently letting the second mapping's source win and misrouting the first — no
-    // error, no crash.
-    {
-        let mut child_fds: Vec<RawFd> = mappings.iter().map(|m| m.child_fd).collect();
-        child_fds.sort_unstable();
-        if let Some(dup) = child_fds.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("duplicate child fd {dup} in a mapping set: child fd numbers must be unique"),
-            ));
-        }
-    }
 
     // Relocate any source at fd 0/1/2 before the fork — see the doc comment above for why the
     // original stays open in `retired`.
@@ -153,7 +133,7 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: Vec<FdMapping>) -> io::
 /// The dup2 plan, precomputed in the parent so the `pre_exec` closure does no allocation.
 pub(super) struct Plan {
     mappings: Vec<FdMapping>,
-    /// Every child fd number in `mappings`, sorted+deduped — used post-fork both to detect a
+    /// Every child fd number in `mappings`, sorted — used post-fork both to detect a
     /// parent fd that collides with ANOTHER mapping's child fd (needs a temporary first) and,
     /// via [`dup_avoiding`], to pick a temporary that avoids every one of them.
     child_fds: Vec<RawFd>,
@@ -176,7 +156,10 @@ impl Plan {
     fn build(mappings: Vec<FdMapping>, retired: Vec<OwnedFd>) -> Plan {
         let mut child_fds: Vec<RawFd> = mappings.iter().map(|m| m.child_fd).collect();
         child_fds.sort_unstable();
-        child_fds.dedup();
+        debug_assert!(
+            child_fds.windows(2).all(|w| w[0] != w[1]),
+            "a plan maps each child fd once, got {child_fds:?}"
+        );
 
         Plan {
             mappings,

@@ -3268,10 +3268,9 @@ fn wait_drained_reports_members_remain_then_all_markers_closed() {
     let marker = child.fd_read_end(3.into()).expect("marker read end");
     let stdin = child.fd_write_end(crate::Fd::STDIN).expect("stdin write end");
 
-    // wait_drained now consults read_handle too (Marker::wait_drained calls
-    // check_read_end_still_valid first, same as hard_kill/terminate) — so this uses the read
-    // end's REAL current handle for both fields, standing in for install()'s full write-end
-    // capture sequence without replicating it.
+    // wait_drained asserts read_handle in debug, as hard_kill/terminate do — so this uses the
+    // read end's REAL current handle for both fields, standing in for install()'s full
+    // write-end capture sequence without replicating it.
     let handle = pipe_handle_of(marker.as_fd()).expect("handle");
     let prepared = PreparedMarker {
         read: OwnedFd::from(marker),

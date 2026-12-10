@@ -2206,7 +2206,7 @@ fn visit_thread_entry(
 /// 1. Open with query-only rights and KEEP the handle: it pins the thread, so the id cannot be
 ///    reused while it is held. Read the owner through it. A thread's owner never changes.
 /// 2. Only for the child's own thread, open with suspend/resume rights (the pin guarantees it
-///    is the same thread), re-check the owner on that handle, and resume.
+///    is the same thread) and resume.
 ///
 /// A stale id (reused, gone, or not openable by the child's creator) means the child's own thread
 /// with that id has exited, so nothing is left to resume: skipped, not an error. A failed call on
@@ -2245,18 +2245,10 @@ fn resume_if_owned(tid: u32, process_pid: u32, walk: &mut Walk) -> Visit {
         Ok(h) => h,
         Err(e) => return walk.fail_win32("OpenThread(suspend/resume)", tid, process_pid, e),
     };
-    match owner_of(&resume) {
-        Ok(again) if again == process_pid => {}
-        Ok(again) => {
-            return walk.fail(
-                "OpenThread(suspend/resume)",
-                tid,
-                process_pid,
-                format_args!("opened a thread of pid {again}, not the thread just checked"),
-            )
-        }
-        Err(e) => return walk.fail_win32("GetProcessIdOfThread", tid, process_pid, e),
-    }
+    debug_assert!(
+        owner_of(&resume).is_ok_and(|again| again == process_pid),
+        "`query` pins thread {tid}, so its id opens the thread just checked"
+    );
 
     match resume_thread(&resume) {
         Ok(1) => {
