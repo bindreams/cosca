@@ -10,6 +10,7 @@ use crate::elevation::elevation_tests::{facts, unavailable};
 use crate::elevation::plan::{FrontState, Host, Os, Transition};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
+use crate::test_groups::{unprivileged, Group};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -258,6 +259,36 @@ fn a_sudo_without_the_execute_bit_is_found_and_its_failed_launch_is_backend_unav
         } => assert_eq!(crate::error::first_os_code(&cause), Some(libc::EACCES)),
         other => panic!("expected BackendUnavailable caused by EACCES, got {other:?}"),
     }
+}
+
+/// `rewrite` looks for the backend on the `PATH` it is handed (the spawn's one reading of this
+/// process's environment), not on this process's.
+///
+/// Mutant: `rewrite` reads `std::env::var_os("PATH")` again.
+#[skuld::test]
+fn rewrite_finds_the_backend_on_the_path_it_is_handed(#[fixture(unprivileged)] _group: &Group) {
+    assert!(
+        !crate::elevation::is_elevated(),
+        "an elevated caller runs the program as is, with no backend: run as an unprivileged user, or set \
+         COSCA_TEST_UNPRIVILEGED=0 to opt out"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let sudo = plant(dir.path(), "sudo", 0o755);
+    let path = path_of(&[dir.path()]);
+    assert_ne!(
+        std::env::var_os("PATH"),
+        Some(path.clone()),
+        "precondition: this process's PATH is not the one handed in"
+    );
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.arg("id")
+        .elevation_backend(Backend::Sudo)
+        .elevation_auth(Auth::NonInteractive);
+    let front = super::super::rewrite(&mut cmd, Some(&path)).map(|rewritten| rewritten.backend_path);
+    assert!(
+        matches!(&front, Ok(Some(front)) if *front == sudo),
+        "expected the sudo on the PATH handed in, {sudo:?}, got {front:?}"
+    );
 }
 
 /// The fixed front is its file, whatever its mode, as for the `PATH` fronts: a file is found, a

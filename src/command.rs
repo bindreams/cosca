@@ -16,6 +16,15 @@ use crate::stdio::{Fd, ResolvedStdio, Stdio};
 pub(crate) mod flags;
 
 /// A process to be configured and (later) spawned.
+///
+/// # The child's environment
+///
+/// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
+/// calls applied in order. An `environ` entry with no `=` is not passed on. A macOS child gets one entry
+/// per name, in name order, a limit of the std spawn macOS still goes through. Of a name this process
+/// carries twice, when nothing changes the environment a Linux child gets every entry and a macOS child
+/// the first; when an `env` call or the [nesting](Command::nesting) marker changes it, the child gets the
+/// last.
 #[derive(Debug)]
 pub struct Command {
     input: CommandInput,
