@@ -33,7 +33,7 @@ mod platform;
 /// opt-out applies to the [`Child`] `resume` returns. The drop is the async [`Child`]'s.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -57,7 +57,7 @@ impl Command {
     /// [`resume`](SuspendedChild::resume) it. Mirrors
     /// [`cosca::Command::spawn_suspended_with`](crate::Command::spawn_suspended_with); see there
     /// for the modes each platform offers, and for what a frozen child's lifetime guarantees are in
-    /// each containment.
+    /// each containment and, on macOS, each process group.
     ///
     /// Like [`spawn`](Self::spawn), an `async fn` that must run inside a Tokio runtime with I/O
     /// enabled, runs on the blocking pool until the process exists, and has the same contract for
@@ -73,8 +73,8 @@ impl Command {
     /// and [`Error::Containment`] (inside [`Error::MayHaveStarted`]) for a
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
     /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
-    /// [`Error::MayHaveStarted`] also for a child seen exited, or whose state could not be read,
-    /// before it was seen stopped.
+    /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
+    /// not be read, before it was seen stopped.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
         platform::spawn(self, mode).await
     }

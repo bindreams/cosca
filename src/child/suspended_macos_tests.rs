@@ -9,10 +9,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::platform::{await_frozen, spawn_suspended_with_kernel, PROC_FLAG_EXEC};
+use super::platform::{await_frozen, spawn_suspended_with_kernel, CONTINUED, PROC_FLAG_EXEC};
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::child::spawn::identity_macos_tests::is_reaped;
-use crate::error::ChildFate;
+use crate::error::{ChildFate, Error};
 use crate::identity::{short_info, FakeKernel, HostKernel, ReadErr};
 use crate::test_child::Console;
 use crate::SuspendMode;
@@ -139,6 +139,38 @@ fn spawn_of_a_child_seen_exited_before_its_stop_fails_as_may_have_started() {
 
     assert!(kernel.all_rows_taken(), "the spawn read the child's state");
     let (_cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
+    let pid = pid.get().expect("the hook saw the child");
+    assert!(is_reaped(pid), "the child {pid} was reaped");
+}
+
+/// A child seen running after its exec (a `SIGCONT` from someone else reached it before the wait
+/// looked) never reads as stopped again. The spawn fails as one whose program was continued before
+/// `resume`, and tears the child down: killed and reaped.
+///
+/// Mutant: a running read with the exec flag is "not stopped yet"; the wait reads on, the real
+/// reads find the real child's exec stop, and the spawn returns the child.
+#[skuld::test]
+fn spawn_of_a_child_continued_before_resume_fails_as_may_have_started() {
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let pid = Rc::new(Cell::new(None));
+    let _rows = fault::set_at(SpawnPoint::BeforeAttach, {
+        let (kernel, pid) = (Arc::clone(&kernel), Rc::clone(&pid));
+        move || {
+            pid.set(Some(fault::spawn_pid()));
+            kernel.state_short_bsd(fault::spawn_pid(), read(libc::SRUN, PROC_FLAG_EXEC));
+        }
+    });
+
+    let error = spawn_suspended_with_kernel(&mut command(), SuspendMode::StartSuspended, Arc::clone(&kernel))
+        .expect_err("a child continued before resume fails the spawn");
+
+    assert!(kernel.all_rows_taken(), "the spawn read the child's state");
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    let Error::Io(cause) = cause else {
+        panic!("expected the wait's own error, got {cause:?}");
+    };
+    assert_eq!(cause.to_string(), CONTINUED, "the error says the program was continued");
     assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
     let pid = pid.get().expect("the hook saw the child");
     assert!(is_reaped(pid), "the child {pid} was reaped");

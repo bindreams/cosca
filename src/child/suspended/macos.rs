@@ -63,8 +63,9 @@ pub(crate) fn spawn_suspended_with_kernel<K: Kernel + Send + 'static>(
 }
 
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
-/// child is seen stopped ([`await_frozen`]). A child that ended first is torn down, and the spawn
-/// fails as one that may have started. The async frozen spawn runs it on the blocking pool.
+/// child is seen stopped ([`await_frozen`]). A child that ended first, or was continued, is torn
+/// down, and the spawn fails as one that may have started. The async frozen spawn runs it on the
+/// blocking pool.
 pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
@@ -90,10 +91,11 @@ pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
 /// Re-reads the child's state through `kernel` with [`drive`]'s backoff, with no cap. The stop is
 /// set inside the exec, not through the signal-stop path a `waitid(WSTOPPED)` sees. The wait is
 /// bounded by the child's own progress through its exec, and holds while another process keeps
-/// the child stopped before it.
+/// the child stopped before it. The first read that shows the exec done ends it.
 ///
-/// `Err` when a read finds the child a zombie or gone (something killed it before it stopped), or
-/// fails.
+/// `Err` when that read finds the child not stopped (someone else's `SIGCONT` started the
+/// program, and the exec will not stop it again), when a read finds the child a zombie or gone (something
+/// killed it before it stopped), or when a read fails.
 pub(crate) fn await_frozen(kernel: &dyn Kernel, pid: RawPid) -> Result<(), Error> {
     match drive::run(&mut Frozen { kernel, pid }, None)? {
         RunOutcome::Done(()) => Ok(()),
@@ -110,21 +112,28 @@ struct Frozen<'a> {
 /// What [`await_frozen`] answers for a child that ended before it was seen stopped.
 const ENDED: &str = "the child ended before it was seen stopped at the start of its program";
 
+/// What [`await_frozen`] answers for a child whose program someone else continued before `resume`.
+pub(crate) const CONTINUED: &str = "the child's program was continued before resume, by a SIGCONT cosca did not send";
+
 impl Waitable for Frozen<'_> {
     type Output = ();
 
     fn look(&mut self) -> Result<Step<'_, ()>, Error> {
         let errno = match self.kernel.short_bsd(self.pid) {
-            // The exec's own stop, not one another process sent before it. XNU f6217f89: `forkproc`
-            // copies a mask of `p_flag` that leaves `P_EXEC` out (bsd/kern/kern_fork.c:1038-1040);
+            Ok(info) if info.pbsi_status == libc::SZOMB => return Err(Error::Io(io::Error::other(ENDED))),
+            // Once the flag shows, the exec's own stop has been set. XNU f6217f89: `forkproc` copies
+            // a mask of `p_flag` that leaves `P_EXEC` out (bsd/kern/kern_fork.c:1038-1040);
             // `exec_mach_imgact` sets the start-suspended stop and then `P_EXEC`, in one call that has
             // not returned to user space (bsd/kern/kern_exec.c:2223-2236); `proc_pidshortbsdinfo`
-            // reports `P_EXEC` as this flag (bsd/kern/proc_info.c:856-857). A stop without the flag
-            // is its sender's to continue.
-            Ok(info) if info.pbsi_status == libc::SSTOP && info.pbsi_flags & PROC_FLAG_EXEC != 0 => {
-                return Ok(Step::Done(()))
+            // reports `P_EXEC` as this flag (bsd/kern/proc_info.c:856-857). Without the flag, a stop
+            // is its sender's to continue; with it, a child not stopped was continued, and its exec
+            // will not stop it again.
+            Ok(info) if info.pbsi_flags & PROC_FLAG_EXEC != 0 => {
+                if info.pbsi_status == libc::SSTOP {
+                    return Ok(Step::Done(()));
+                }
+                return Err(Error::Io(io::Error::other(CONTINUED)));
             }
-            Ok(info) if info.pbsi_status == libc::SZOMB => return Err(Error::Io(io::Error::other(ENDED))),
             Ok(_) => return Ok(Step::Recheck),
             Err(ReadErr::Gone) => {
                 return Err(Error::Io(crate::error::io_context(

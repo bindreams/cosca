@@ -52,7 +52,7 @@ pub enum Suspension {
 /// opt-out applies to the [`Child`] `resume` returns.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -113,18 +113,24 @@ impl Command {
     /// `/bin/sh`, as `spawn` runs it. `resume` sends the child `SIGCONT`, so any process allowed to
     /// signal it can start the program early the same way. A child that another process stops
     /// before its exec holds `spawn_suspended_with` until it is continued and reaches the exec.
+    /// One continued before `spawn_suspended_with` sees it stopped (a `SIGCONT` to its process
+    /// group, such as a shell's `fg`) fails the spawn.
     ///
-    /// If this process dies while the child is frozen:
+    /// If this process dies while the child is frozen, the child's process group decides:
     ///
-    /// - A [`Strongest`] or [`BestEffort`] root leads its own process group, which this death
-    ///   orphans: the kernel sends the group `SIGHUP` and `SIGCONT`, and the child dies of the
-    ///   `SIGHUP` before its program runs. **A child that inherited `SIGHUP` ignored is only
-    ///   continued: its program runs.** The program's `SIGHUP` disposition is this process's, as
-    ///   for `spawn`.
-    /// - Any other child (a [`Session`] root, which leads a session; a [`TreeWalk`] root; no
-    ///   containment; a member of an enclosing cosca tree) is sent nothing. **It stays frozen until
-    ///   someone kills it, and its program never runs**; its recorded [`id`](SuspendedChild::id)
-    ///   names it.
+    /// - **A group this death orphans** (no member is left whose parent is in another group of the
+    ///   same session) is sent `SIGHUP` and `SIGCONT` by the kernel, and the child dies of the
+    ///   `SIGHUP` before its program runs. That is the child's own group (a [`Strongest`] or
+    ///   [`BestEffort`] root), or the group it shares with this process (a [`TreeWalk`] root, no
+    ///   containment, a member of an enclosing cosca tree) when this process was what tied that
+    ///   group to its session, as the lone process of a job an interactive shell started is.
+    ///   **A child that inherited `SIGHUP` ignored is only continued: its program runs.** The
+    ///   program's `SIGHUP` disposition is this process's, as for `spawn`.
+    /// - **A session of its own** (a [`Session`] root) is sent nothing.
+    /// - **A shared group that another member still ties to its session** is sent nothing.
+    ///
+    /// A child sent nothing **stays frozen until someone kills it, and its program never runs**;
+    /// its recorded [`id`](SuspendedChild::id) names it.
     ///
     /// # Errors
     ///
@@ -134,8 +140,8 @@ impl Command {
     /// without a Job Object is not worth having, so there is no [`TreeWalk`] fallback (which `spawn`
     /// makes under `BestEffort`). Unlike `spawn`'s, which answers not started under `Strongest` and
     /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate. On macOS, a
-    /// child that something else killed before it was seen stopped, or whose state could not be
-    /// read, is torn down, and the spawn fails with [`Error::MayHaveStarted`].
+    /// child that something else killed or continued before it was seen stopped, or whose state
+    /// could not be read, is torn down, and the spawn fails with [`Error::MayHaveStarted`].
     /// A suspended spawn with [`elevate`](Self::elevate) is [`Error::Unsupported`] on every platform,
     /// even for an already-elevated caller.
     ///

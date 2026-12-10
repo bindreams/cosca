@@ -297,17 +297,21 @@ enum Row {
     Session,
     TreeWalk,
     Uncontained,
+    /// No containment, from a parent that leads its own process group, which the child shares: as
+    /// a job an interactive shell starts.
+    UncontainedFromGroupLeader,
 }
 
 #[cfg(target_os = "macos")]
 impl Row {
-    const ALL: [Row; 6] = [
+    const ALL: [Row; 7] = [
         Row::Strongest,
         Row::BestEffort,
         Row::StrongestHupIgnored,
         Row::Session,
         Row::TreeWalk,
         Row::Uncontained,
+        Row::UncontainedFromGroupLeader,
     ];
 
     fn name(self) -> &'static str {
@@ -318,6 +322,7 @@ impl Row {
             Row::Session => "session",
             Row::TreeWalk => "tree-walk",
             Row::Uncontained => "uncontained",
+            Row::UncontainedFromGroupLeader => "uncontained-from-group-leader",
         }
     }
 
@@ -327,14 +332,40 @@ impl Row {
             Row::BestEffort => Some(ContainMode::BestEffort),
             Row::Session => Some(ContainMode::Session),
             Row::TreeWalk => Some(ContainMode::TreeWalk),
-            Row::Uncontained => None,
+            Row::Uncontained | Row::UncontainedFromGroupLeader => None,
         }
     }
 
     fn ignores_hup(self) -> bool {
         match self {
             Row::StrongestHupIgnored => true,
-            Row::Strongest | Row::BestEffort | Row::Session | Row::TreeWalk | Row::Uncontained => false,
+            Row::Strongest
+            | Row::BestEffort
+            | Row::Session
+            | Row::TreeWalk
+            | Row::Uncontained
+            | Row::UncontainedFromGroupLeader => false,
+        }
+    }
+
+    fn leads_group(self) -> bool {
+        match self {
+            Row::UncontainedFromGroupLeader => true,
+            Row::Strongest
+            | Row::BestEffort
+            | Row::StrongestHupIgnored
+            | Row::Session
+            | Row::TreeWalk
+            | Row::Uncontained => false,
+        }
+    }
+
+    /// The leader of the child's process group, for a row whose group the parent's death orphans.
+    fn orphaned_group_leader(self, child: u32, parent: u32) -> Option<u32> {
+        match self {
+            Row::Strongest | Row::BestEffort | Row::StrongestHupIgnored => Some(child),
+            Row::UncontainedFromGroupLeader => Some(parent),
+            Row::Session | Row::TreeWalk | Row::Uncontained => None,
         }
     }
 
@@ -375,9 +406,9 @@ impl Drop for Killed {
 }
 
 /// Re-exec this binary as a parent that spawns `touch` frozen as `row` says, then `SIGKILL` it.
-/// Returns the frozen child, opened while the parent held it, and the marker. A row whose child
-/// leads its own process group is checked to, before the kill: a child left in the parent's group
-/// would stay frozen, and the wait for its end would never return.
+/// Returns the frozen child, opened while the parent held it, and the marker. A row whose group the
+/// parent's death orphans is checked to have that group's leader, before the kill: a child left in
+/// a group that is not orphaned would stay frozen, and the wait for its end would never return.
 #[cfg(target_os = "macos")]
 fn parent_dies_while_frozen(row: Row) -> (Orphan, tempfile::TempDir, PathBuf) {
     let (dir, marker) = marker();
@@ -403,11 +434,14 @@ fn parent_dies_while_frozen(row: Row) -> (Orphan, tempfile::TempDir, PathBuf) {
         .expect("open the frozen child")
         .expect("the frozen child exists");
     let orphan = Orphan { process, pid };
-    if matches!(row.mode(), Some(ContainMode::Strongest | ContainMode::BestEffort)) {
-        let pid = libc::pid_t::try_from(pid).expect("a pid fits");
+    if let Some(leader) = row.orphaned_group_leader(pid, parent.0.id()) {
         // SAFETY: `getpgid` has no preconditions.
-        let group = unsafe { libc::getpgid(pid) };
-        assert_eq!(group, pid, "{row:?}: the child leads its own group");
+        let group = unsafe { libc::getpgid(libc::pid_t::try_from(pid).expect("a pid fits")) };
+        assert_eq!(
+            group,
+            libc::pid_t::try_from(leader).expect("a pid fits"),
+            "{row:?}: the child's group is led by {leader}"
+        );
     }
 
     parent.0.kill().expect("kill the parent");
@@ -419,8 +453,8 @@ fn parent_dies_while_frozen(row: Row) -> (Orphan, tempfile::TempDir, PathBuf) {
     (orphan, dir, marker)
 }
 
-/// The parent's death orphans the child's own process group, and the kernel sends the group
-/// `SIGHUP` and `SIGCONT`: the child dies of the `SIGHUP` before its first instruction.
+/// The parent's death orphans the child's process group, and the kernel sends the group `SIGHUP`
+/// and `SIGCONT`: the child dies of the `SIGHUP` before its first instruction.
 #[cfg(target_os = "macos")]
 fn assert_killed_and_never_ran(row: Row) {
     let (orphan, _dir, marker) = parent_dies_while_frozen(row);
@@ -476,6 +510,14 @@ fn parent_death_leaves_an_uncontained_frozen_child_frozen() {
     assert_left_frozen(Row::Uncontained);
 }
 
+/// An uncontained child shares its parent's group, which the death of a parent that leads it
+/// orphans.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn parent_death_kills_an_uncontained_frozen_child_of_a_group_leader() {
+    assert_killed_and_never_ran(Row::UncontainedFromGroupLeader);
+}
+
 /// The re-exec'd parent: spawns `touch marker` frozen as `row` says, prints `pid=<pid>`, and blocks
 /// until it is killed, holding the frozen child.
 #[cfg(target_os = "macos")]
@@ -485,6 +527,10 @@ fn frozen_parent_main(row: Row, marker: &str) -> ! {
     if row.ignores_hup() {
         // SAFETY: setting a disposition that is not a handler; this process is the parent alone.
         assert_ne!(unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) }, libc::SIG_ERR);
+    }
+    if row.leads_group() {
+        // SAFETY: `setpgid` has no preconditions; this moves the parent out of the test's group.
+        assert_eq!(unsafe { libc::setpgid(0, 0) }, 0, "{}", std::io::Error::last_os_error());
     }
     let mut cmd = touch(Path::new(marker));
     cmd.env_remove(FROZEN_PARENT_ENV);
