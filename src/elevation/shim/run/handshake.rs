@@ -1,5 +1,5 @@
-//! Everything before the program starts: the connection, who cosca is, the owner watch, hello, and
-//! the answer.
+//! Everything up to the answer: the connection, who cosca is, the owner watch, hello, and the
+//! answer.
 //!
 //! Nothing is written until the listener is verified and the owner watch is open. A refusal before
 //! hello writes nothing, so cosca, which answers a connection only after hello, never sees it, and
@@ -14,15 +14,13 @@ use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFla
 use rustix::process::{pidfd_open, Pid, PidfdFlags};
 
 use super::fds::{readable_now, wait_readable};
-use super::reap;
 use super::{Exit, Shim};
 use crate::elevation::shim::codes;
 use crate::elevation::shim::creds::{peer_credentials, recv_with_credentials, set_passcred, Received};
-use crate::elevation::shim::hooks::{Gate, Inject};
+use crate::elevation::shim::hooks::Inject;
 use crate::elevation::shim::link::SOCKET_NAME;
 use crate::elevation::shim::owner_watch::OwnerPidfdFailure;
 use crate::elevation::shim::protocol::{Frame, Refusal, ShimArgs};
-use crate::os_process::linux::fork::NewChild;
 
 /// Sends all of `bytes` without raising `SIGPIPE`.
 pub(super) fn send_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
@@ -37,7 +35,7 @@ pub(super) fn send_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Why the start must not go on.
-enum Stop {
+pub(super) enum Stop {
     OwnerExited,
     Signaled,
 }
@@ -179,7 +177,7 @@ impl Shim {
 
     /// Whether the start must not go on: cosca has exited, or a signal has reached the shim. A failed
     /// poll is an error, so it is never taken for "nothing".
-    fn why_stop(&self, owner: &OwnedFd) -> Result<Option<Stop>, Errno> {
+    pub(super) fn why_stop(&self, owner: &OwnedFd) -> Result<Option<Stop>, Errno> {
         let polled = if self.injected(Inject::OwnerPollFails) {
             // `poll` fails with `EINVAL` when it is given more descriptors than `RLIMIT_NOFILE` allows.
             let previous = lower_nofile(0);
@@ -194,34 +192,6 @@ impl Shim {
             [false, true] => Some(Stop::Signaled),
             [false, false] => None,
         })
-    }
-
-    /// Cosca's exit, or a signal to the shim, between the answer and the program's start means never
-    /// start. `held` is the program's process, held before `exec`: it is killed and reaped first, so
-    /// the program never runs.
-    pub(super) fn check_owner(&self, owner: &OwnedFd, held: &NewChild) -> Result<(), Exit> {
-        let stop = self.why_stop(owner);
-        if !matches!(stop, Ok(None)) {
-            self.gate(Gate::BeforeAbandon);
-            self.abandon(held);
-        }
-        match stop {
-            Ok(None) => Ok(()),
-            Ok(Some(Stop::OwnerExited)) => Err(self.refuse_with(Refusal::CoscaGone, "cosca exited before the start")),
-            Ok(Some(Stop::Signaled)) => {
-                self.log
-                    .line(format_args!("a signal reached the shim before the start"));
-                Err(self.refuse_with(Refusal::NoAnswer, "a signal reached the shim before the start"))
-            }
-            Err(e) => Err(self.setup_failed("cannot tell whether cosca is alive", e)),
-        }
-    }
-
-    /// Kills the held process and collects it. It cannot have reached `exec`, so the program never ran.
-    fn abandon(&self, child: &NewChild) {
-        reap::kill(child, &self.log);
-        let status = reap::reap(child, false, &self.log);
-        self.log.line(format_args!("held child reaped status {status:?}"));
     }
 }
 

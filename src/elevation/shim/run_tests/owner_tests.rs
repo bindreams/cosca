@@ -47,8 +47,7 @@ fn owner_exit_before_answer_is_123() {
     assert!(done.logged("cosca exited before the start"), "{:#?}", done.lines);
 }
 
-/// cosca exits after its `A`, before the shim acts on it. The one owner check, after the clone, sees
-/// it: the held child is killed unreleased and reaped, and cosca's end gets `R`, `CoscaGone`.
+/// cosca exits after its `A`, before the shim acts on it: the program is never released.
 #[skuld::test]
 fn owner_exit_after_a_is_123() {
     let rig = ShimRig::new();

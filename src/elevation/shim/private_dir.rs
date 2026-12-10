@@ -202,9 +202,8 @@ impl PrivateDir {
             Mode::empty(),
         )
         .map_err(|e| tmp_err(io_err(e)))?;
-        // The temp directory is checked on the descriptor the directory is made in (its ACL by path).
-        // Only the temp directory is checked for its filesystem: a local one under a network root is
-        // fine.
+        // By descriptor, so a rename cannot swap what was checked (the ACL is still read by path).
+        // A local temp directory under a network root is fine: no ancestor's filesystem is checked.
         let st = fstat(&parent).map_err(|e| tmp_err(io_err(e)))?;
         let facts = DirFacts::read_fd(parent.as_fd(), &real, &st, euid, over).map_err(tmp_err)?;
         match check_dir(&facts, euid) {

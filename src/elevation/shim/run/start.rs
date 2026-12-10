@@ -1,6 +1,9 @@
 //! After the answer `A`: the release pipe, the program's resolution, the clone (the spawn core's, with
 //! its status channel), the check that cosca is still there, and the supervision loop, ending with the
 //! one frame.
+//!
+//! Cosca's exit or a signal after `A` is seen only by that check, after the clone: a step before the
+//! clone that fails meanwhile answers its own failure (117), not 123 or 124.
 
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -10,6 +13,8 @@ use rustix::process::{Pid, WaitOptions};
 
 use super::child::{self, Prepared};
 use super::fds::replace_stdio;
+use super::handshake::Stop;
+use super::reap;
 use super::run_loop::Loop;
 use super::signals;
 use super::{Exit, Shim};
@@ -17,9 +22,9 @@ use crate::child::spawn::fork_exec::Spawned;
 use crate::child::spawn::launch::Launch;
 use crate::elevation::shim::codes;
 use crate::elevation::shim::hooks::{Gate, Inject};
-use crate::elevation::shim::protocol::{Errno, Frame, NotExecuted, ShimArgs};
+use crate::elevation::shim::protocol::{Errno, Frame, NotExecuted, Refusal, ShimArgs};
 use crate::elevation::shim::step::{conclude, LoopState};
-use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, ForkFn};
+use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, ForkFn, NewChild};
 
 /// A pipe, both ends close-on-exec.
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -215,6 +220,35 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
         shim.send(verdict.frame);
     }
     Ok(verdict.exit_code)
+}
+
+impl Shim {
+    /// Cosca's exit, or a signal to the shim, between the answer and the program's start means never
+    /// start. `held` is the program's process, held before `exec`: it is killed and reaped first.
+    fn check_owner(&self, owner: &OwnedFd, held: &NewChild) -> Result<(), Exit> {
+        let stop = self.why_stop(owner);
+        if !matches!(stop, Ok(None)) {
+            self.gate(Gate::BeforeAbandon);
+            self.abandon(held);
+        }
+        match stop {
+            Ok(None) => Ok(()),
+            Ok(Some(Stop::OwnerExited)) => Err(self.refuse_with(Refusal::CoscaGone, "cosca exited before the start")),
+            Ok(Some(Stop::Signaled)) => {
+                self.log
+                    .line(format_args!("a signal reached the shim before the start"));
+                Err(self.refuse_with(Refusal::NoAnswer, "a signal reached the shim before the start"))
+            }
+            Err(e) => Err(self.setup_failed("cannot tell whether cosca is alive", e)),
+        }
+    }
+
+    /// Kills the held process and collects it. It cannot have reached `exec`, so the program never ran.
+    fn abandon(&self, child: &NewChild) {
+        reap::kill(child, &self.log);
+        let status = reap::reap(child, false, &self.log);
+        self.log.line(format_args!("held child reaped status {status:?}"));
+    }
 }
 
 fn os_error(e: &std::io::Error) -> i32 {

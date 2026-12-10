@@ -62,8 +62,8 @@ pub enum Inject {
     StealReap,
     /// A host thread of the shim reaps with `waitpid(-1)` once released.
     ReapingHostThread,
-    /// The `poll` of the owner check after the clone fails: `RLIMIT_NOFILE`'s soft limit is 0 around
-    /// it, and the kernel answers `EINVAL` to a `poll` of more descriptors than that.
+    /// The `poll` of the owner check fails: `RLIMIT_NOFILE`'s soft limit is 0 around it, and the
+    /// kernel answers `EINVAL` to a `poll` of more descriptors than that.
     OwnerPollFails,
     /// The child asks `PR_SET_PDEATHSIG` for a signal that does not exist, which the kernel refuses
     /// with `EINVAL`.
