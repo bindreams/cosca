@@ -217,7 +217,9 @@ process:
 On Linux cosca requires a pidfd for every child it spawns, and itself never reaps by pid. Every
 Linux spawn goes through the spawn core (`child::spawn::fork_exec`), which takes the pidfd from the
 clone itself (`clone(CLONE_PIDFD)`), and answers `Error::Unsupported` when that clone is refused
-(`ENOSYS` or `EPERM`, a seccomp profile that blocks it). macOS has no pidfd, so it reaps by pid,
+(`ENOSYS` or `EPERM`, a seccomp profile that blocks it). On a kernel before 5.2 the legacy `clone`
+ignores `CLONE_PIDFD` and makes a child with no pidfd: the spawn is the same `Unsupported` (`ENOSYS`),
+and the child is left, because cosca never reaps by pid. macOS has no pidfd, so it reaps by pid,
 only while the process is an unreaped child. A macOS `Drop` that cannot confirm its child is ours
 leaks the child with a `warn` naming the pid; it never reaps on a guess.
 

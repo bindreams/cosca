@@ -70,7 +70,8 @@ const CLONE_VFORK: u64 = 0x4000;
 
 /// Forks this process, as `fork` does, by `clone(CLONE_PIDFD)`, and hands the parent a pidfd for the
 /// child. `kind` says whether the parent is suspended until the child's `execve` or exit. `Err` is the
-/// errno, and no child was made. Allocates and logs nothing, in either process.
+/// errno, and no child was made, except on a kernel before 5.2: there the child is made, `Err` is
+/// `ENOSYS`, and the child is left. Allocates and logs nothing, in either process.
 ///
 /// # Safety
 ///
@@ -108,8 +109,11 @@ pub(crate) unsafe fn fork_with_pidfd(kind: CloneKind) -> Result<Fork, i32> {
         // Read right after the call, so that `errno` is the clone's.
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
     }
-    // A kernel before 5.2 ignores `CLONE_PIDFD` and stores nothing; such kernels are below the 5.6 floor.
-    debug_assert!(pidfd >= 0, "clone(CLONE_PIDFD) made a child and stored no pidfd");
+    if pidfd < 0 {
+        // A kernel before 5.2 ignores `CLONE_PIDFD`: the child is made and no pidfd stored. Nothing names
+        // the child and cosca never reaps by pid, so it is left.
+        return Err(libc::ENOSYS);
+    }
     // SAFETY: the kernel made `pidfd` for this call and nothing else owns it.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     Ok(Fork::Parent(NewChild {
