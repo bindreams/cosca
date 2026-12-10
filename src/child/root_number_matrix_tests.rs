@@ -292,7 +292,7 @@ impl Reap {
     }
 
     /// Whether the scripted answers must be lifted before the cell's cleanup kills and reaps the
-    /// root: a macOS root scripted untrusted would refuse both.
+    /// root: a macOS root scripted untrusted would refuse the reap.
     fn lift_before_cleanup(self) -> bool {
         cfg!(target_os = "macos") && self.untrusted()
     }

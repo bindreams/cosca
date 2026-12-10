@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use super::graceful::fault as graceful_fault;
 use super::unpinned_public_tests::{
-    assert_descendant_dies, assert_holders_only, assert_nothing_sent, assert_refused, assert_sent_by_identity,
-    assert_tree_refused, group_blocker, orphan, session_tree, walked_blocker, Untrusted, BOTH,
+    assert_descendant_dies, assert_holders_only, assert_nothing_sent, assert_sent_by_identity, assert_tree_refused,
+    group_blocker, session_tree, walked_blocker, Untrusted, BOTH,
 };
 use crate::error::Error;
 use crate::log_capture::warns_since;
@@ -32,123 +32,6 @@ fn orphan_next_reap(fake: &FakeProcess) -> impl FnOnce() + 'static {
 }
 
 // graceful_shutdown =====
-
-/// A root that is orphaned when the shutdown begins is refused by its `terminate`, with no grace
-/// and no kill. Once it reads true the same call shuts it down.
-///
-/// Mutants: `terminate` sends without reading the root's state, so the shutdown goes on; the
-/// refusal never lets go.
-#[skuld::test]
-fn graceful_shutdown_of_an_orphaned_root_sends_nothing() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let sends = Capture::start();
-    let mark = crate::log_capture::mark();
-    let fake = orphan(&mut child);
-
-    let err = child
-        .graceful_shutdown(Duration::ZERO)
-        .expect_err("a root this process does not pin is not shut down");
-
-    fake.assert_peeks_exhausted();
-    assert_refused(&err, "terminate");
-    assert_nothing_sent(&sends);
-    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-
-    child
-        .graceful_shutdown(Duration::ZERO)
-        .expect("a root that reads true is shut down");
-    assert_ne!(sends.by_identity(), vec![], "the second call sent nothing");
-    drop(writer);
-}
-
-/// A root that goes orphaned during the grace is not killed by the escalation. The child ignores
-/// `SIGTERM`, so the escalation is reached; the hook makes the next peek `Orphaned`. The refusal
-/// says the `SIGTERM` was sent, and the `SIGTERM` is the only signal the root was sent. Once the
-/// root reads true the escalation kills it.
-///
-/// Mutants: the escalation kills through the handle without reading the root's state; it says it
-/// sent nothing at all; the refusal never lets go.
-#[skuld::test]
-fn graceful_shutdown_does_not_escalate_to_a_root_orphaned_during_the_grace() {
-    crate::log_capture::install();
-    let (mut child, writer) = crate::test_child::term_ignoring_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let mark = crate::log_capture::mark();
-    let fake = child.proc.script_over(|f| f);
-    let hook = crate::graceful_hooks::at(
-        crate::graceful_hooks::HookPoint::BeforeEscalation,
-        orphan_next_peek(&fake),
-    );
-
-    let err = child
-        .graceful_shutdown(Duration::ZERO)
-        .expect_err("a root this process does not pin is not killed");
-
-    fake.assert_peeks_exhausted();
-    assert_refused(&err, "kill");
-    assert!(
-        matches!(&err, Error::Unassessable { detail, .. } if detail.contains("though the SIGTERM was sent before it")),
-        "{err:?}"
-    );
-    assert_eq!(
-        sends.entries(),
-        vec![(pid, Sig::Graceful(crate::signal::Signal::Term), Via::Identity)],
-        "the escalation must send nothing to a root we do not pin: the terminate's SIGTERM is the only send"
-    );
-    assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-    drop(hook);
-
-    let status = child
-        .graceful_shutdown(Duration::ZERO)
-        .expect("a root that reads true is escalated to");
-    crate::test_child::assert_killed("the term-ignoring root", status);
-    drop(writer);
-}
-
-/// [`graceful_shutdown_does_not_escalate_to_a_root_orphaned_during_the_grace`] for a caller's own action
-/// that sent no prepared send: the refusal words what was sent before it as "the stop action", not as the
-/// default's signal.
-///
-/// Mutants: the refusal names the `SIGTERM` whatever the action did; it says it sent nothing at all.
-#[skuld::test]
-fn graceful_shutdown_words_a_callers_own_action_in_the_escalations_refusal() {
-    use crate::test_child::{command, Console, BLOCKER_ARGV};
-
-    crate::log_capture::install();
-    let mut cmd = command(Console::Hidden);
-    cmd.args(BLOCKER_ARGV.iter().copied());
-    cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-    cmd.stdout(crate::Stdio::null()).expect("set stdout null");
-    cmd.contain();
-    cmd.graceful_stop(|_| Ok(()));
-    let mut child = cmd.spawn().expect("spawn");
-    let writer = child.stdin().expect("piped stdin");
-    let fake = child.proc.script_over(|f| f);
-    let hook = crate::graceful_hooks::at(
-        crate::graceful_hooks::HookPoint::BeforeEscalation,
-        orphan_next_peek(&fake),
-    );
-
-    let err = child
-        .graceful_shutdown(Duration::ZERO)
-        .expect_err("a root this process does not pin is not killed");
-
-    fake.assert_peeks_exhausted();
-    assert_refused(&err, "kill");
-    assert!(
-        matches!(&err, Error::Unassessable { detail, .. } if detail.contains("though the stop action was sent before it")),
-        "{err:?}"
-    );
-    drop(hook);
-
-    let status = child
-        .graceful_shutdown(Duration::ZERO)
-        .expect("a root that reads true is escalated to");
-    crate::test_child::assert_killed("the blocker", status);
-    drop(writer);
-}
 
 /// A root that exited and is held by launchd is neither killed nor looked at before the reap, and
 /// nothing warns that the zombie is not ours to reap: the grace watch ends at once on the exit, with
@@ -187,6 +70,68 @@ fn graceful_shutdown_of_an_exited_root_launchd_holds_is_refused_without_a_warn()
     );
     assert_eq!(root.looks(), 2, "one look at the exit, and the reap's");
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
+}
+
+/// A root launchd holds, from the start or from the escalation on, whose exit the grace watch did not
+/// see, is sent the `SIGTERM` and then the kill through its audit token, as any root is, and the call reads
+/// none of its state. The reap's answer, that launchd holds it, is the call's, and nothing warns.
+///
+/// Mutant: `shutdown_lone` refuses an unpinned root before its kill.
+#[skuld::test]
+fn graceful_shutdown_kills_a_root_launchd_holds_and_answers_its_reap() {
+    use crate::os_process::fake::Answer;
+    use crate::signal::Sent;
+    use crate::test_child::over_fake::{child_over, root_looking};
+
+    crate::log_capture::install();
+    for from_the_start in [true, false] {
+        let mark = crate::log_capture::mark();
+        // A zombie's send reaches nothing, and answers so.
+        let term = if from_the_start { Sent::Exited } else { Sent::Delivered };
+        let root = root_looking([Answer::Running])
+            .signals([Ok(term), Ok(Sent::Exited)])
+            .reaps([ReapAnswer::Foreign(Foreign::Orphaned)]);
+        let root = if from_the_start {
+            root.peeks([Untrusted::Unpinned.result()])
+        } else {
+            root
+        };
+        let child = child_over(&root);
+        let hook = (!from_the_start).then(|| {
+            crate::graceful_hooks::at(
+                crate::graceful_hooks::HookPoint::BeforeEscalation,
+                orphan_next_peek(&root),
+            )
+        });
+
+        let err = child
+            .graceful_shutdown(Duration::ZERO)
+            .expect_err("the status of a zombie launchd holds cannot be collected");
+        drop(hook);
+
+        assert!(
+            matches!(&err, Error::Unassessable { detail, source: None }
+                if detail.contains("graceful_shutdown: the root's exit status cannot be collected")
+                    && detail.contains("launchd")),
+            "from the start: {from_the_start}: {err:?}"
+        );
+        assert_eq!(
+            root.signal_calls(),
+            vec![Sig::Graceful(crate::signal::Signal::Term), Sig::Kill],
+            "from the start: {from_the_start}"
+        );
+        assert_eq!(
+            root.peeks_left(),
+            1,
+            "from the start: {from_the_start}: the call read the root's state"
+        );
+        assert_eq!(
+            warns_since(mark, ""),
+            Vec::<String>::new(),
+            "from the start: {from_the_start}"
+        );
+        drop(root.peeks([]));
+    }
 }
 
 /// Control for the quiet wait: the public `wait_timeout` still reports a zombie launchd holds.

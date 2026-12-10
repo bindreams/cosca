@@ -821,25 +821,16 @@ fn graceful_shutdown_tree_ends_on_an_error_with_nothing_sent() {
     assert_nothing_was_sent(&child, stdin);
 }
 
-/// What a call that goes on after the action's last send says was sent before its kill is that send's stop,
-/// by name, or "the stop action" when the action made none, or nothing when the last send was refused: for
-/// the lone shutdown's escalation (`stop_root`) and for the tree shutdown's sweep (the `earlier` its
-/// cooperative signal hands it). An action that goes on after a refused send leaves a trace of the refusal
-/// at `debug`.
+/// An action that goes on after a refused send leaves a trace of the refusal at `debug`, in the lone
+/// shutdown (`stop_root`); one that sent, or sent nothing, leaves none.
 ///
-/// Mutants: a wording is hard-coded; a refused send names the stop action, as before; the refusal is not
-/// logged.
+/// Mutants: the refusal is not logged; a send that went out is logged as refused.
 #[skuld::test]
-fn a_call_words_what_the_action_sent_before_its_kill() {
+fn a_lone_call_logs_a_refused_send_the_action_went_on_after() {
     type Action = Box<dyn Fn(&StopTarget<'_>) -> Result<(), Error> + Send + Sync>;
-    let rows: [(&str, Action, Option<&str>, bool); 3] = [
-        (
-            "an action that sends nothing",
-            Box::new(|_| Ok(())),
-            Some("the stop action"),
-            false,
-        ),
-        ("a prepared send", Box::new(prepared_send), Some(PREPARED_SENT), false),
+    let rows: [(&str, Action, bool); 3] = [
+        ("an action that sends nothing", Box::new(|_| Ok(())), false),
+        ("a prepared send", Box::new(prepared_send), false),
         (
             "a prepared send, then one that was refused",
             Box::new(|target| {
@@ -847,7 +838,6 @@ fn a_call_words_what_the_action_sent_before_its_kill() {
                 target.note_not_sent(&refused(), crate::containment::UnsentKind::NotSent);
                 Ok(())
             }),
-            None,
             true,
         ),
     ];
@@ -861,15 +851,14 @@ fn a_call_words_what_the_action_sent_before_its_kill() {
                     && text.contains("refused by the test action")
             })
     };
-    for (what, action, says, logs_a_refusal) in rows {
+    for (what, action, logs_a_refusal) in rows {
         let (child, stdin) = blocker_stopping_by(action, true);
         let mark = crate::log_capture::mark();
-        let (_, earlier) = crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::stop_root(
+        crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::stop_root(
             &crate::child::graceful::shutdown::BlockingDriver(&child),
             None,
         ))
         .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        assert_eq!(earlier.as_deref(), says, "the lone shutdown's kill, after {what}");
         assert_eq!(
             refusal_logged(mark, &format!("graceful_shutdown({})", child.pid())),
             logs_a_refusal,
@@ -882,8 +871,11 @@ fn a_call_words_what_the_action_sent_before_its_kill() {
     }
 }
 
-/// [`a_call_words_what_the_action_sent_before_its_kill`] for the tree shutdown's cooperative signal: what
-/// its sweep's error will say was sent before it.
+/// What the tree shutdown's cooperative signal says its sweep's error will name as sent before it: the last
+/// send's stop, by name, or "the stop action" when the action made none, or nothing when the last send was
+/// refused. An action that goes on after a refused send leaves a trace of the refusal at `debug`.
+///
+/// Mutants: a wording is hard-coded; a refused send names the stop action; the refusal is not logged.
 #[skuld::test]
 fn a_tree_call_words_what_the_action_sent_before_its_sweep() {
     use crate::child::graceful::SignalTreeCooperativelyOutcome;

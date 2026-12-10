@@ -1109,15 +1109,15 @@ async fn a_dropped_terminate_has_ended_its_proxy() {
 /// A proxy send dropped while its proxy runs leaves the record of a send that may have gone out, whatever
 /// an earlier send of the same target recorded: the proxy was started, and may have sent before it was ended.
 /// The target holds a refused send, then the send's future is polled to its wait for the proxy and dropped;
-/// the record is `Unknown` and names the `CTRL_BREAK` as sent, for a root and for a tree target.
+/// the record is `Unknown`, for a root and for a tree target, and a tree target's names the `CTRL_BREAK` as
+/// sent.
 ///
 /// Mutants: the record is written only when the answer is in (`conclude`), so the dropped send leaves the
 /// earlier refusal, `NotSent`; the record of a tree target does not name the stop.
 #[cfg(windows)]
 #[skuld::test]
 async fn a_dropped_proxy_send_records_a_send_that_may_have_gone_out() {
-    use crate::containment::earlier_of;
-    use crate::stop::{RootRecord, SendOutcome, TreeCall, TreeRecord};
+    use crate::stop::{SendOutcome, TreeCall, TreeRecord};
     use crate::test_child::ctrl_break::kill_release_reap_async;
 
     assert_current_thread();
@@ -1134,22 +1134,23 @@ async fn a_dropped_proxy_send_records_a_send_that_may_have_gone_out() {
             let mut send = Box::pin(stop::send_console_event_via_proxy(&target, crate::CtrlEvent::CtrlBreak));
             polled_to_the_proxy_wait(&mut send, &mut held).await;
         }
-        // The outcome, and the stop the record names as sent.
-        let (recorded, named) = if tree {
+        let recorded = if tree {
             let Some(TreeRecord::Sent { earlier, outcome, .. }) = target.into_tree_record() else {
                 panic!("the tree target holds no record of a send that was made")
             };
-            (outcome, earlier)
+            assert_eq!(
+                earlier.as_deref(),
+                Some("the CTRL_BREAK"),
+                "the stop the tree record names as sent"
+            );
+            outcome
         } else {
-            let record = target.into_root_record().expect("the root target holds a record");
-            let outcome = record.outcome();
-            let RootRecord::Unknown(name) = record else {
-                panic!("the root's record names no send that may have gone out")
-            };
-            (outcome, Some(earlier_of(name)))
+            target
+                .into_root_record()
+                .expect("the root target holds a record")
+                .outcome()
         };
         assert_eq!(recorded, SendOutcome::Unknown, "tree: {tree}");
-        assert_eq!(named.as_deref(), Some("the CTRL_BREAK"), "tree: {tree}");
         held.release();
         kill_release_reap_async(&mut child, sock, false).await;
     }

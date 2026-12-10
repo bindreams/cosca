@@ -141,8 +141,8 @@ impl Child {
     /// end, not a failed one, reported `Ok`. For a send through the proxy in that window see
     /// [`stop::default`](crate::stop::default).
     ///
-    /// **macOS, a root launchd holds** is refused with nothing sent, and an `Unknown` root is signalled
-    /// through the handle, as for [`kill`](Child::kill).
+    /// **macOS, a root launchd holds** is a zombie: nothing is signalled, and this is `Ok`. An `Unknown`
+    /// root is signalled as for [`kill`](Child::kill).
     ///
     /// # Panics
     ///
@@ -187,37 +187,28 @@ impl Child {
         ))
     }
 
-    /// What a call that kills after the stop says the action sent ([`kill_after`](Child::kill_after)), from
-    /// the record the action's last prepared send left on `target`: that send's stop when it went out or may
-    /// have, [`STOP_ACTION`] when the action made no prepared send, and nothing when the last send was not
-    /// sent. `stopped` is what the action answered.
+    /// What the lone shutdown goes on from once the action answered `stopped`. A refused last send the
+    /// action went on after is logged at `debug`.
     ///
     /// `Err`: the action's error, which ends the call. `Ok`: the action's `TimedOut` when it ran into the call's
-    /// deadline ([`StopTarget::ran_into_deadline`]), which the call goes on to the kill after, and what the kill says
-    /// was sent before it.
+    /// deadline ([`StopTarget::ran_into_deadline`]), which the call goes on to the kill after.
     pub(crate) fn after_root_stop(
         &self,
         target: StopTarget<'_>,
         stopped: Result<(), Error>,
-    ) -> Result<(Option<Error>, Option<String>), Error> {
+    ) -> Result<Option<Error>, Error> {
         let deadline_timeout = match stopped {
             Ok(()) => None,
             Err(error) if target.ran_into_deadline(&error) => Some(error),
             Err(error) => return Err(error),
         };
-        let earlier = match target.into_root_record() {
-            Some(RootRecord::Sent(name) | RootRecord::Unknown(name)) => Some(crate::containment::earlier_of(name)),
-            Some(RootRecord::NotSent(Some(report), _)) => {
-                log::debug!(
-                    "graceful_shutdown({}): the action went on after a refused send: {report}",
-                    self.pid()
-                );
-                None
-            }
-            Some(RootRecord::NotSent(None, _)) => None,
-            None => Some(STOP_ACTION.to_owned()),
-        };
-        Ok((deadline_timeout, earlier))
+        if let Some(RootRecord::NotSent(Some(report), _)) = target.into_root_record() {
+            log::debug!(
+                "graceful_shutdown({}): the action went on after a refused send: {report}",
+                self.pid()
+            );
+        }
+        Ok(deadline_timeout)
     }
 
     /// Cooperative-then-forced lone shutdown: [`terminate`](Child::terminate), wait up to
@@ -232,9 +223,7 @@ impl Child {
     /// ([`Command::graceful_stop`](crate::Command::graceful_stop), else
     /// [`stop::default`](crate::stop::default)) run on a root target, and every caveat on it applies. An
     /// error of the action propagates immediately: no grace is waited, nothing is killed, and the child
-    /// is left running for the caller to `kill`. The escalation after the grace names what was sent
-    /// before it as what the action's last prepared send sent, or "the stop action" when it made none, and
-    /// as nothing when the last send was not sent.
+    /// is left running for the caller to `kill`.
     ///
     /// The grace starts when the stop action returns: an action that does not return holds the call.
     ///
@@ -273,11 +262,10 @@ impl Child {
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) with the `ECHILD` as its
     /// `source()` and no warn, as [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) does.
     ///
-    /// **macOS, a root launchd holds** is refused by the cooperative half, as for
-    /// [`kill`](Child::kill). A root launchd comes to hold during the call is not killed or waited
-    /// on, and nothing warns. If its exit was seen, the call returns `Unassessable` saying its exit
-    /// status cannot be collected. If it was orphaned after the grace ran out, the escalation returns
-    /// `Unassessable` saying the kill sent nothing though the `SIGTERM` was sent.
+    /// **macOS, a root launchd holds** is a zombie. The stop signal goes through its audit token and
+    /// reaches nothing. An exit the grace watch saw is followed by no kill; a kill after a watch that did
+    /// not see it goes through the audit token too. The root is not waited on, nothing warns, and the
+    /// call returns `Unassessable` saying its exit status cannot be collected.
     ///
     /// **The wait for the killed root has no bound.** A caller that cannot wait for it without one uses
     /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout), which bounds every wait of the call by
