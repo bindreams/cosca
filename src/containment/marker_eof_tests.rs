@@ -50,14 +50,8 @@ fn never_allocated_fd() -> BorrowedFd<'static> {
 
 /// A live tree member: `/bin/sh` holding the marker on fd 3 and blocked on stdin, so a test
 /// ends it by closing a descriptor rather than by timing anything. Returns the owned child,
-/// the marker read end, and the stdin write end whose close makes it exit.
-///
-/// Deliberately used even by tests below that just want "the write end is open, held by
-/// SOMETHING that isn't me": once `refuse_if_write_end_held` is added to `arm`, a bare second
-/// in-process fd (as plain `marker_pipe()` would give) is indistinguishable from the exact
-/// supervisor bug the guard exists to catch, and would make `arm`/`probe` refuse rather
-/// than report `MembersRemain`. A real holder in ANOTHER process is what "the write end is
-/// open" is supposed to mean here.
+/// the marker read end, and the stdin write end whose close makes it exit. The supervisor keeps no
+/// copy of the write end.
 fn spawn_marker_holder(script: &str) -> (crate::Child, crate::PipeReader, crate::PipeWriter) {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("/bin/sh").args(["sh", "-c", script]);
@@ -118,7 +112,7 @@ fn probe_reports_drained_even_with_bytes_still_buffered() {
 fn drain_kqueue_reports_spurious_for_an_armed_empty_pipe() {
     // Nothing is pending, so `interpret_read_event` never runs.
     let (_child, marker, _stdin) = spawn_marker_holder("exec cat >/dev/null");
-    let kq = arm(marker.as_fd(), false).expect("arm");
+    let kq = arm(marker.as_fd()).expect("arm");
     let outcome = drain_kqueue(&kq, marker.as_fd(), true).expect("drain_kqueue");
     assert!(
         matches!(outcome, DrainOutcome::Spurious),
@@ -138,7 +132,7 @@ fn drain_kqueue_reports_declined_for_a_full_pipe_and_leaves_its_bytes() {
     let mut child = cmd.spawn().expect("spawn /bin/sh");
     let stdin = child.fd_write_end(crate::Fd::STDIN).expect("stdin write end");
 
-    let kq = arm(marker_r.as_fd(), false).expect("arm");
+    let kq = arm(marker_r.as_fd()).expect("arm");
     let outcome = drain_kqueue(&kq, marker_r.as_fd(), true).expect("drain_kqueue");
     assert!(
         matches!(outcome, DrainOutcome::Declined),
@@ -157,7 +151,7 @@ fn drain_kqueue_reports_declined_for_a_full_pipe_and_leaves_its_bytes() {
 #[skuld::test]
 fn drain_kqueue_reports_drained_once_the_write_end_is_closed() {
     let (child, marker, stdin) = spawn_marker_holder("exec cat >/dev/null");
-    let kq = arm(marker.as_fd(), false).expect("arm");
+    let kq = arm(marker.as_fd()).expect("arm");
     drop(stdin); // cat exits, closing the last write end
     child.wait().expect("reap");
     let outcome = drain_kqueue(&kq, marker.as_fd(), true).expect("drain_kqueue");
@@ -222,7 +216,7 @@ fn block_until_drained_with_a_past_deadline_still_reports_an_already_drained_tre
 fn arm_on_an_invalid_descriptor_reports_an_io_error() {
     // Exercises `ensure_nonblocking`'s guard inside `arm`, the failure a bad descriptor reaches
     // first. `Kqueue::subscribe`'s refusal of a closed descriptor is tested in `kqueue_tests`.
-    let err = super::arm(never_allocated_fd(), false).expect_err("arming an invalid descriptor must error");
+    let err = super::arm(never_allocated_fd()).expect_err("arming an invalid descriptor must error");
     assert!(
         matches!(err, crate::error::Error::Io(_)),
         "expected Error::Io, got {err:?}"
@@ -230,69 +224,32 @@ fn arm_on_an_invalid_descriptor_reports_an_io_error() {
 }
 
 #[skuld::test]
-fn a_retained_supervisor_write_end_is_refused_not_waited_on() {
-    // Measured: with the supervisor's own copy of the write end open, the edge NEVER fires
-    // though every member exited. A wait here could only ever burn the caller's deadline, so
-    // the primitive must refuse instead of pretending to watch.
+fn holds_write_end_finds_a_write_end_this_process_holds() {
     let _serialize = test_spawn_lock();
     let (r, w) = marker_pipe();
-    assert_eq!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
-    let err = probe(r.as_fd()).expect_err("a retained write end must be refused");
-    assert!(
-        matches!(err, crate::error::Error::Containment { .. }),
-        "expected Error::Containment, got {err:?}"
-    );
+    assert!(super::holds_write_end(r.as_fd()));
     drop(w);
-    // NOT `assert_eq!(..., Clear)`: when trials overlap (see `marker_pipe`'s doc), this
-    // process's fd table is being churned by every other running test. The
-    // property under test is that a CLEARED write end is never mistaken for a still-held one.
-    assert_ne!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
-    assert_eq!(probe(r.as_fd()).expect("probe"), TreeDrain::AllMarkersClosed);
+    assert!(!super::holds_write_end(r.as_fd()));
 }
 
 #[skuld::test]
-fn write_end_check_ignores_unrelated_pipes_this_process_holds() {
+fn holds_write_end_ignores_unrelated_pipes_this_process_holds() {
     // The check must key on the marker's own kernel object, not on "this process holds some
-    // pipe write end" — a supervisor holds many (every child's stdin). Same concurrency note
-    // as above: assert the property (not HeldByUs), not an exact Clear.
+    // pipe write end": a supervisor holds many (every child's stdin).
     let _serialize = test_spawn_lock();
     let (r, w) = marker_pipe();
     let (_other_r, _other_w) = marker_pipe();
     drop(w);
-    assert_ne!(super::write_end_check(r.as_fd()), super::WriteEndCheck::HeldByUs);
+    assert!(!super::holds_write_end(r.as_fd()));
 }
 
+#[cfg(debug_assertions)]
 #[skuld::test]
-fn write_end_check_is_unassessable_for_a_descriptor_that_is_not_a_pipe() {
-    // proc_pidfdinfo(PROC_PIDFDPIPEINFO) on a non-pipe fd fails (wrong type) — the check must
-    // say "inconclusive", never misreport it as Clear (which `probe`/`arm` would then trust).
-    let f = std::fs::File::open("/dev/null").expect("open /dev/null");
-    assert_eq!(super::write_end_check(f.as_fd()), super::WriteEndCheck::Unassessable);
-}
-
-#[skuld::test]
-fn an_unassessable_write_end_check_refuses_only_an_unbounded_wait() {
-    // `Unassessable` is not evidence of a bug (an ordinary transient
-    // scan gap under concurrent spawning), so a BOUNDED wait proceeds — its own deadline
-    // already caps the exposure. Only an UNBOUNDED wait is refused, because that combination
-    // is exactly the condition under which the primitive could otherwise hang forever with no
-    // elevated runtime signal at all.
-    let f = std::fs::File::open("/dev/null").expect("open /dev/null");
-    assert_eq!(super::write_end_check(f.as_fd()), super::WriteEndCheck::Unassessable);
-    // Bounded (a real, already-past deadline): proceeds past the write-end guard, then fails
-    // for the ordinary reason (not a pipe, so `EVFILT_READ` cannot be armed on it) — never
-    // `Error::Unassessable`.
-    let bounded = block_until_drained(f.as_fd(), Some(Instant::now()));
-    assert!(
-        !matches!(bounded, Err(crate::error::Error::Unassessable { .. })),
-        "a bounded wait must not be refused on an Unassessable write-end check, got {bounded:?}"
-    );
-    // Unbounded: refused outright.
-    let unbounded = block_until_drained(f.as_fd(), None);
-    assert!(
-        matches!(unbounded, Err(crate::error::Error::Unassessable { .. })),
-        "an unbounded wait must be refused on an Unassessable write-end check, got {unbounded:?}"
-    );
+#[should_panic(expected = "the supervisor still holds a copy of the marker write end")]
+fn arm_debug_asserts_this_process_holds_no_write_end() {
+    let _serialize = test_spawn_lock();
+    let (r, _w) = marker_pipe();
+    _ = arm(r.as_fd());
 }
 
 #[skuld::test]
@@ -500,9 +457,8 @@ fn note_lowat_suppresses_a_wakeup_for_bytes_under_the_clamp() {
     // the underlying event fired or not, which is exactly why a verdict-only assertion cannot
     // tell "suppressed" from "delivered but harmless" apart. No timing is involved: the write
     // completes (kernel-buffered) before the poll call runs, both on this same thread, in
-    // program order — nothing is awaited. A real child (not a bare in-process pipe) holds the
-    // write end: `arm` itself refuses a write end this process retains, so proving "arm even
-    // succeeds here" needs a holder `write_end_check` reports as `Clear`, not `HeldByUs`.
+    // program order — nothing is awaited. A real child holds the write end, as a member holds a
+    // marker's.
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("/bin/sh")
         .args(["sh", "-c", "echo noise >&3; echo ready >&4; exec cat >/dev/null"]);
@@ -520,7 +476,7 @@ fn note_lowat_suppresses_a_wakeup_for_bytes_under_the_clamp() {
         .read_exact(&mut byte)
         .expect("the child wrote to fd 3 before this returns");
 
-    let kq = super::arm(marker.as_fd(), false).expect("arm");
+    let kq = super::arm(marker.as_fd()).expect("arm");
     assert!(
         !crate::os_process::poll::look_readable(kq.as_fd()).expect("poll the kqueue"),
         "NOTE_LOWAT must suppress a wakeup for bytes under the clamp, but the kqueue reports ready"

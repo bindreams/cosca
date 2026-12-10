@@ -141,11 +141,15 @@ pub(crate) mod drain_test_hooks {
 /// kqueues compose (two waiters both see the edge) where two registrations of the same
 /// descriptor on one shared queue would take each other's place.
 ///
-/// `unbounded_wait` says whether the caller intends to wait with no deadline — see
-/// `refuse_if_write_end_held` for why that matters.
-pub(crate) fn arm(read_end: BorrowedFd<'_>, unbounded_wait: bool) -> Result<Kqueue, Error> {
+/// This process must hold no copy of the marker's write end, or the edge never fires: the spawn
+/// gives its only copy to the `std::process::Command` it drops right after spawning
+/// (`fdmarker::install`). Asserted in debug (`holds_write_end`).
+pub(crate) fn arm(read_end: BorrowedFd<'_>) -> Result<Kqueue, Error> {
+    debug_assert!(
+        !holds_write_end(read_end),
+        "the supervisor still holds a copy of the marker write end - the tree-drain edge can never fire"
+    );
     ensure_nonblocking(read_end)?;
-    refuse_if_write_end_held(read_end, unbounded_wait)?;
     let kq = Kqueue::new()?;
     let readable = Subscription::Readable {
         fd: read_end.as_raw_fd(),
@@ -183,12 +187,6 @@ pub(crate) fn arm(read_end: BorrowedFd<'_>, unbounded_wait: bool) -> Result<Kque
 ///     deadline left to fund another round.
 ///   - `probe`, always: a zero-timeout check IS a check at expiry, the same one a bounded wait
 ///     performs on its own final round — see `probe`'s own doc.
-///
-/// `suppress_drain` does NOT have to equal whatever `unbounded_wait` the kqueue was armed with
-/// (`arm`'s own, separate parameter, which governs `refuse_if_write_end_held`'s policy, not
-/// draining) — `probe`'s caller arms bounded (an `Unassessable` write-end scan should still
-/// proceed, capped by its own deadline) but always suppresses draining, per the three call
-/// sites above.
 ///
 /// `Err` = a read failure.
 fn interpret_read_event(
@@ -261,7 +259,7 @@ fn interpret_events(
 /// Takes every event pending on an armed kqueue through `Kqueue::poll`, without blocking, and
 /// interprets them in order until one is a verdict. `suppress_drain` is `interpret_read_event`'s
 /// own parameter of the same name, passed straight through — see that function's own doc for what
-/// it means and why it need not equal `arm`'s `unbounded_wait`.
+/// it means.
 pub(crate) fn drain_kqueue(kq: &Kqueue, read_end: BorrowedFd<'_>, suppress_drain: bool) -> Result<DrainOutcome, Error> {
     let events = kq.poll()?;
     if events.is_empty() {
@@ -281,8 +279,7 @@ pub(crate) fn drain_kqueue(kq: &Kqueue, read_end: BorrowedFd<'_>, suppress_drain
 /// `AllMarkersClosed` is only ever reported when the kernel itself said `EV_EOF`.
 ///
 /// A zero-timeout check IS a check at expiry (principle 13) — see `interpret_read_event`'s doc
-/// for why this always passes `suppress_drain = true` to `drain_kqueue` while still arming
-/// bounded (`false` for `arm`'s separate `unbounded_wait`).
+/// for why this always passes `suppress_drain = true` to `drain_kqueue`.
 ///
 /// Called from `wait_tree_deadline`'s zero-duration case (`drain_edge`) — a one-shot
 /// check never blocks, so it never risks a caller-invisible hang there. That caller lives
@@ -295,7 +292,7 @@ pub(crate) fn drain_kqueue(kq: &Kqueue, read_end: BorrowedFd<'_>, suppress_drain
     allow(dead_code, reason = "only caller is wait_tree_deadline behind the tokio feature")
 )]
 pub(crate) fn probe(read_end: BorrowedFd<'_>) -> Result<TreeDrain, Error> {
-    let kq = arm(read_end, false)?;
+    let kq = arm(read_end)?;
     Ok(drain_kqueue(&kq, read_end, true)?
         .into_option()
         .unwrap_or(TreeDrain::MembersRemain))
@@ -322,7 +319,7 @@ pub(crate) fn probe(read_end: BorrowedFd<'_>) -> Result<TreeDrain, Error> {
 /// (principle 13) — same `suppress_drain` flag, just also true for that reason.
 pub(crate) fn block_until_drained(read_end: BorrowedFd<'_>, deadline: Option<Instant>) -> Result<TreeDrain, Error> {
     let unbounded_wait = crate::wait::remaining(deadline).is_none();
-    let kq = arm(read_end, unbounded_wait)?;
+    let kq = arm(read_end)?;
     loop {
         let events = match kq.wait(deadline)? {
             WaitOutcome::Events(events) => events,
@@ -345,105 +342,25 @@ pub(crate) fn block_until_drained(read_end: BorrowedFd<'_>, deadline: Option<Ins
 
 use crate::containment::fdmarker::{fd_pipe_info, pipe_fds_of, FdPipeInfoQuery, PipeQuery};
 
-/// Whether THIS process still holds a copy of the marker's write end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteEndCheck {
-    /// No descriptor in this process refers to the marker's write end.
-    Clear,
-    /// The supervisor kept a copy — the edge can never fire.
-    HeldByUs,
-    /// The kernel would not describe our own descriptors, or `read_end` is not a pipe at all —
-    /// the check is inconclusive.
-    Unassessable,
-}
-
-/// Scan this process's own descriptors for a copy of the marker's write end.
+/// Whether a descriptor of THIS process is the marker's write end. `false` when the kernel would
+/// not describe our descriptors, or `read_end` is not a pipe: the scan found no copy.
 ///
 /// Exact rather than heuristic: the read end's `pipe_peerhandle` IS the write end's
 /// `pipe_handle`, so the comparison names one kernel object. Costs one `PROC_PIDLISTFDS` plus
-/// one `proc_pidfdinfo` per pipe descriptor of this process, once per arm.
+/// one `proc_pidfdinfo` per pipe descriptor of this process.
 ///
-/// **Scope, stated honestly:** this catches a supervisor bug (its OWN retained copy) at the
-/// instant of the scan. It is not a general liveness oracle for the write end: a foreign
-/// process holding a copy is invisible to a self-scan by construction (mitigated instead by
-/// the marker's parent-side descriptor not being inheritable), and a copy created in THIS
-/// process after the scan (e.g. a `dup()` racing the caller) is a snapshot gap of the same
-/// irreducible-window kind already documented at the `kill(2)` re-verify in
-/// `probe_member` (`src/containment/unix/group.rs`) — checked-then-acted-on, not held under
-/// a lock.
-pub(crate) fn write_end_check(read_end: BorrowedFd<'_>) -> WriteEndCheck {
+/// It catches a supervisor bug (its OWN retained copy) at the instant of the scan. A foreign
+/// process holding a copy is invisible to a self-scan, and a copy created in this process after
+/// the scan is not seen.
+fn holds_write_end(read_end: BorrowedFd<'_>) -> bool {
     let me = std::process::id();
-    let write_handle = match fd_pipe_info(me, read_end.as_raw_fd()) {
-        FdPipeInfoQuery::Found(info) => info.pipe_peerhandle,
-        FdPipeInfoQuery::Absent | FdPipeInfoQuery::Denied => return WriteEndCheck::Unassessable,
+    let FdPipeInfoQuery::Found(info) = fd_pipe_info(me, read_end.as_raw_fd()) else {
+        return false;
     };
-    let fds = match pipe_fds_of(me) {
-        PipeQuery::Found(fds) => fds,
-        PipeQuery::Gone | PipeQuery::Denied => return WriteEndCheck::Unassessable,
+    let PipeQuery::Found(fds) = pipe_fds_of(me) else {
+        return false;
     };
-    let mut any_probe_failed = false;
-    for fd in fds {
-        if fd == read_end.as_raw_fd() {
-            continue; // the read end itself
-        }
-        match fd_pipe_info(me, fd) {
-            FdPipeInfoQuery::Found(info) if info.pipe_handle == write_handle => return WriteEndCheck::HeldByUs,
-            FdPipeInfoQuery::Found(_) => {}
-            // `pipe_fds_of` just reported this exact fd as a pipe (moments ago), so this is
-            // the routine "vanished between the two calls" case, not a probe failure.
-            FdPipeInfoQuery::Absent => {}
-            // A per-fd probe can fail transiently (the fd closed between listing and query).
-            // Folded into Unassessable rather than silently treated as "not a match": the ONE
-            // probe that would have found the retained copy is exactly the one that can fail
-            // this way, and "exact rather than heuristic" (above) must not quietly degrade to
-            // "exact except when it isn't."
-            FdPipeInfoQuery::Denied => any_probe_failed = true,
-        }
-    }
-    if any_probe_failed {
-        return WriteEndCheck::Unassessable;
-    }
-    WriteEndCheck::Clear
-}
-
-/// Refuse to watch an edge that provably cannot fire. `Unassessable` proceeds UNLESS the
-/// caller intends to wait with no deadline: an inconclusive scan combined with a bounded wait
-/// is still bounded by the caller's own deadline (no new rounds after it), but combined with
-/// an UNBOUNDED wait it is exactly the condition under which this primitive could hang forever
-/// with no elevated runtime signal at all — so only that combination is refused.
-fn refuse_if_write_end_held(read_end: BorrowedFd<'_>, unbounded_wait: bool) -> Result<(), Error> {
-    match write_end_check(read_end) {
-        WriteEndCheck::Clear => Ok(()),
-        WriteEndCheck::Unassessable if !unbounded_wait => {
-            log::debug!("marker EOF: could not confirm this process holds no copy of the marker write end");
-            Ok(())
-        }
-        WriteEndCheck::Unassessable => {
-            log::warn!(
-                "marker EOF: could not confirm this process holds no copy of the marker write end, \
-                 and the caller is waiting with no deadline - refusing rather than risking an \
-                 unbounded hang"
-            );
-            Err(Error::Unassessable {
-                detail: "could not confirm this process holds no copy of the containment marker's \
-                         write end, and the wait has no deadline"
-                    .into(),
-                source: None,
-            })
-        }
-        WriteEndCheck::HeldByUs => {
-            // No debug_assert here: a deliberately-constructed HeldByUs condition must return
-            // Err, not panic, so callers (including tests) can observe it.
-            log::error!(
-                "marker EOF: this process still holds a copy of the marker write end - the tree-drain \
-                 edge can never fire. This is a cosca bug: the write end must be closed after spawn."
-            );
-            Err(Error::Containment {
-                detail: "the supervisor still holds a copy of the containment marker's write end, so the \
-                         tree-drain edge can never fire"
-                    .into(),
-                source: None,
-            })
-        }
-    }
+    fds.into_iter().filter(|&fd| fd != read_end.as_raw_fd()).any(
+        |fd| matches!(fd_pipe_info(me, fd), FdPipeInfoQuery::Found(other) if other.pipe_handle == info.pipe_peerhandle),
+    )
 }

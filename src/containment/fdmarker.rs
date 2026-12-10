@@ -515,14 +515,6 @@ pub(crate) struct PreparedMarker {
     /// from being re-issued to an unrelated pipe.
     pub read: OwnedFd,
     pub handle: u64,
-    /// `read`'s OWN `pipe_handle` (a distinct kernel object from `handle`, the write end's —
-    /// see `a_live_pipe_has_a_nonzero_handle_distinct_per_end`), captured while both ends are
-    /// provably still open. Unlike `read`'s PEER handle (which reports `0` once every write
-    /// end anywhere closes — measured; see `Marker::sweep`'s entry contract for why that
-    /// matters), `read`'s OWN handle stays valid for as long as `read` itself stays open,
-    /// letting `Marker` re-assert "this really is still my pipe" at sweep time without
-    /// depending on the write side's state.
-    pub read_handle: u64,
     /// The descriptor number the marker occupies in the child (`fd_map::preserve` does not
     /// renumber, so it is the parent's number too).
     #[cfg_attr(not(test), allow(dead_code, reason = "read only by tests"))]
@@ -608,11 +600,9 @@ pub(crate) fn install(
             None,
         ));
     }
-    // CONTRACT, checked HERE specifically because both ends are provably still open (unlike
-    // at `Marker::sweep` time, where the write side may already be fully drained — see there):
-    // `read` must pin the SAME kernel pipe object `handle` names. The measured invariant
-    // (facts C/E) this whole mechanism rests on is exactly "holding a live descriptor on this
-    // pipe keeps `handle` from being reissued", and that is only true if `read` really is a
+    // CONTRACT, checked here because both ends are provably still open: `read` must pin the SAME
+    // kernel pipe object `handle` names. The measured invariant (facts C/E) this whole mechanism
+    // rests on is exactly "holding a live descriptor on this pipe keeps `handle` from being reissued", and that is only true if `read` really is a
     // descriptor on THIS pipe, not assumed from having called `create_pipe()` moments earlier.
     debug_assert!(
         matches!(
@@ -621,35 +611,11 @@ pub(crate) fn install(
         ),
         "the marker's read end must report the write end's handle as its peer"
     );
-    // `read`'s OWN handle (a distinct kernel object from `handle` — see `PreparedMarker::
-    // read_handle`'s doc comment for why `Marker` needs this instead of re-deriving a peer
-    // check later): captured now, while it is certain to succeed, rather than assumed later.
-    let Some(read_handle_value) = pipe_handle_of(read.as_fd()) else {
-        return Err(failed(
-            "fd marker: the marker pipe's read end has no readable handle",
-            None,
-        ));
-    };
-    // Same CONTRACT as the write end's handle above, and for the identical reason:
-    // `Marker::sweep`'s entry check compares a LIVE read against this exact value, so a zero
-    // here would make that check accept any other pipe descriptor that also happens to report
-    // a zero handle, defeating the whole point of the entry contract.
-    if read_handle_value == 0 {
-        debug_assert!(
-            false,
-            "fd marker: pipe_handle_of the read end returned 0, the reserved sentinel"
-        );
-        return Err(failed(
-            "fd marker: the marker pipe's read end reported a zero handle",
-            None,
-        ));
-    }
 
     steps.preserve(write);
     Ok(PreparedMarker {
         read: OwnedFd::from(read),
         handle,
-        read_handle: read_handle_value,
         fd,
         kernel: std::sync::Arc::clone(kernel),
     })
@@ -923,9 +889,6 @@ pub(crate) struct Marker {
     /// See `PreparedMarker::kernel`.
     kernel: crate::identity::SpawnKernel,
     handle: u64,
-    /// `read`'s OWN handle, captured at `install()` time — see `PreparedMarker::read_handle`'s
-    /// doc comment. What `sweep`'s entry contract re-checks against `read` at signal time.
-    read_handle: u64,
     /// The root's identity, for the ppid-walk channel: the one the spawn verified against the
     /// child's handle, never a read by pid at attach. `None` only for a marker made by
     /// [`without_root`](Marker::without_root), which sweeps its holders alone.
@@ -1039,7 +1002,6 @@ impl Marker {
             read: prepared.read,
             kernel: prepared.kernel,
             handle: prepared.handle,
-            read_handle: prepared.read_handle,
             root: Some(root),
             pgid,
             own_fd: prepared.fd,
@@ -1054,7 +1016,6 @@ impl Marker {
             read: prepared.read,
             kernel: prepared.kernel,
             handle: prepared.handle,
-            read_handle: prepared.read_handle,
             root: None,
             pgid: None,
             own_fd: prepared.fd,
@@ -1107,28 +1068,7 @@ impl Marker {
     /// Block until every holder of the marker's write end has EXITED (not reaped), or until
     /// `deadline` — see `marker_eof::block_until_drained`'s own doc for what `deadline` means
     /// and what it guarantees.
-    ///
-    /// Calls [`check_read_end_still_valid`](Self::check_read_end_still_valid) FIRST, exactly
-    /// like `hard_kill`/`terminate` do: `marker_eof::block_until_drained` takes a bare
-    /// `BorrowedFd` and has no way to know it is still the SAME kernel object `self` was built
-    /// around, only that the number is still open. Skipping this check here would let a
-    /// reissued fd (an unrelated pipe with no open write end) deliver `EV_EOF` immediately and
-    /// report `AllMembersExited` for a fully live tree — the same false-edge risk `hard_kill`
-    /// refuses on, not merely a discrepancy between two code paths.
     pub(crate) fn wait_drained(&self, deadline: Option<Instant>) -> Result<crate::containment::TreeDrain, Error> {
-        self.check_read_end_still_valid()?;
-        // This process is the supervisor: it must have closed its own copy of the write end at
-        // spawn time (`install`'s contract), or the edge could never fire. A deliberately
-        // constructed `HeldByUs` condition still needs a real `Err`, not a panic, so the
-        // enforcement lives in `refuse_if_write_end_held`'s `Err` return, not here; this assert
-        // instead catches a violation of that contract reaching THIS, the crate's own call
-        // site, in debug builds — the crate's own code path, not a test deliberately
-        // constructing the condition.
-        debug_assert_ne!(
-            crate::containment::marker_eof::write_end_check(self.read_end()),
-            crate::containment::marker_eof::WriteEndCheck::HeldByUs,
-            "the supervisor still holds a copy of the marker write end - the tree-drain edge can never fire"
-        );
         crate::containment::marker_eof::block_until_drained(self.read_end(), deadline)
     }
 
@@ -1225,7 +1165,6 @@ impl Marker {
     }
 
     fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut Vec<ProcessId>) -> Result<(), Error> {
-        self.check_read_end_still_valid()?;
         // Carries across every pass: an earlier pass's group failure is kept, and `incomplete`
         // stays set whichever pass set it.
         let mut state = SweepState::new(killed);
@@ -1296,17 +1235,13 @@ impl Marker {
     }
 
     /// One pass of `scope` with the stop `how`'s signal: [`NotSent`](SendAnswer::NotSent) is a signal
-    /// never sent (a read end that no longer names its pipe, or a group that cannot be signalled while
-    /// no other channel sent anything), [`Sent`](SendAnswer::Sent) what the pass found when a signal
+    /// never sent (a group that cannot be signalled while no other channel sent anything), [`Sent`](SendAnswer::Sent) what the pass found when a signal
     /// reached a process (a holder, a walked member, or the group), and
     /// [`NoneReached`](SendAnswer::NoneReached) what it found when none did (a holders-only scope in which no holder was
     /// reached: none, or every one gone, exiting, refused or unassessable; no group). A group that cannot be signalled is one failed channel: when another channel
     /// sent, its failure is among what the pass found. Never [`RootExited`](SendAnswer::RootExited): the
     /// marker looks at no walk.
     fn terminate_impl(&self, scope: Scope<'_>, how: TreeStop) -> SendAnswer {
-        if let Err(stale) = self.check_read_end_still_valid() {
-            return SendAnswer::NotSent(stale, UnsentKind::NotSent);
-        }
         // A cooperative signal is not a kill: nothing it reaches is waited for.
         let mut reached = Vec::new();
         let mut state = SweepState::new(&mut reached);
@@ -1319,60 +1254,6 @@ impl Marker {
             swept if state.delivered => SendAnswer::Sent(swept),
             swept => SendAnswer::NoneReached(swept),
         }
-    }
-
-    /// CONTRACT, re-checked on every `hard_kill`/`terminate` call, not just at `Marker::new`
-    /// time: `self.read` must STILL be a pipe descriptor naming its OWN recorded handle. Rust
-    /// ownership already makes "a sweep cannot run after `self.read` is dropped" a compile error
-    /// (both callers borrow `&self`), but that only proves the FD IS STILL OPEN, not that it
-    /// still names the SAME kernel object.
-    ///
-    /// This checks `read`'s OWN handle (`self.read_handle`), NOT its peer's — a peer check
-    /// is wrong here and was measured to be wrong: once the LAST write end anywhere closes
-    /// (the ordinary, ROUTINE case — the tree drained before `Child::drop` swept it, which
-    /// is exactly what `hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_
-    /// sweep` exercises), the read end's PEER handle reports `0` while the read end's OWN
-    /// handle stays valid for as long as `read` itself stays open. A peer check here would
-    /// fire on that ordinary path; `install()`'s peer check (both ends provably open then)
-    /// is where that check belongs, not here.
-    ///
-    /// **This is not an ordinary internal-consistency assertion, so it is not `debug_assert!`
-    /// -only.** Its documented failure mode is the worst outcome this whole design exists to
-    /// prevent: a stale `read_handle` means `self.handle`/`self.read_handle` could now name
-    /// ANY unrelated live pipe the OS has reissued the identity onto, and `holders()`
-    /// matching by raw handle equality would then confirm-and-SIGKILL a stranger with no
-    /// indication anything was wrong. A single debug-only line is not enough defense for that
-    /// severity; it is checked in EVERY build, and a violation refuses to sweep at all rather
-    /// than proceeding on a handle that may no longer mean what `self` claims.
-    ///
-    /// `pub(crate)`: also called from `DrainEdge::wait_async` (`containment/drain_edge.rs`) before
-    /// it reads `self.read`'s raw fd directly, for the same reason — a reissued fd there would
-    /// falsely report `EV_EOF` just as readily as it would here.
-    pub(crate) fn check_read_end_still_valid(&self) -> Result<(), Error> {
-        let read_still_valid = matches!(
-            fd_pipe_info(std::process::id(), self.read.as_raw_fd()),
-            FdPipeInfoQuery::Found(info) if info.pipe_handle == self.read_handle
-        );
-        debug_assert!(
-            read_still_valid,
-            "fd marker {:#x}: the read end must still be the same pipe object at sweep time",
-            self.handle
-        );
-        if !read_still_valid {
-            let msg = format!(
-                "fd marker {:#x}: the read end no longer names its recorded pipe object at \
-                 sweep entry — refusing to sweep rather than signal against a handle that may \
-                 now name an unrelated live pipe",
-                self.handle
-            );
-            log::error!("{msg}");
-            // This process's own bookkeeping is stale, not a member's refusal.
-            return Err(Error::Containment {
-                detail: msg,
-                source: None,
-            });
-        }
-        Ok(())
     }
 
     /// One pass of `hard_kill`/`terminate`: snapshot, compute, signal. Three membership

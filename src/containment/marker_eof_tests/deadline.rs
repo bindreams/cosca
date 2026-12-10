@@ -78,7 +78,7 @@ fn arm_sets_ev_clear_so_a_repeated_poll_without_a_new_edge_reports_nothing() {
     // stayed there ever since, unchanged and undrained, must not re-fire.
     let cap = measure_pipe_capacity();
     let (child, marker, stdin) = spawn_marker_holder(&format!("yes | head -c {cap} >&3; exec cat >/dev/null"));
-    let kq = arm(marker.as_fd(), false).expect("arm");
+    let kq = arm(marker.as_fd()).expect("arm");
     let mut events = [KEvent::new(
         0,
         EventFilter::EVFILT_READ,
@@ -116,7 +116,7 @@ fn interpret_read_event_suppresses_drain_when_told_to() {
     // White-box: `suppress_drain = true` must never consume bytes, exercised with a real event.
     let cap = measure_pipe_capacity();
     let (child, marker, stdin) = spawn_marker_holder(&format!("yes | head -c {cap} >&3; exec cat >/dev/null"));
-    let kq = arm(marker.as_fd(), true).expect("arm");
+    let kq = arm(marker.as_fd()).expect("arm");
     let mut events = [KEvent::new(
         0,
         EventFilter::EVFILT_READ,
@@ -157,7 +157,7 @@ fn full_marker_with_a_live_holder() -> (crate::Child, crate::PipeWriter, std::io
     cmd.executable("/bin/sh").args(["sh", "-c", "exec cat >/dev/null"]);
     cmd.fd(0, crate::Stdio::pipe_in()).expect("stdin pipe");
     // Moves `marker_w` in — this test's own copy is gone from here on, before the wait ever
-    // runs, so `arm`'s write-end-retained check sees a clean `Clear`, not `HeldByUs`.
+    // runs, as a supervisor's is.
     cmd.fd(
         3,
         crate::Stdio::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(marker_w))),

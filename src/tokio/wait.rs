@@ -48,21 +48,14 @@ pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std:
 
 /// The ONLY place a bounded async wait is armed: `tokio::time::timeout_at(at, fut)`, with the
 /// caller's deadline instant (never a duration re-derived from it, which would arm later).
-/// `None` = the deadline elapsed first. `at` must clear
-/// [`crate::wait::TOKIO_TIMER_ROUNDING_MARGIN`], as every [`deadline_from`] result does; a
-/// violation `debug_assert`s, and in release waits unbounded with no timer.
+/// `None` = the deadline elapsed first. `at` must be no later than a [`deadline_from`] result, which
+/// keeps it clear of [`crate::wait::TOKIO_TIMER_ROUNDING_MARGIN`]; asserted in debug.
 #[cfg(unix)]
 pub(crate) async fn arm_at<F: std::future::Future>(at: std::time::Instant, fut: F) -> Option<F::Output> {
-    let holds = crate::wait::clears_tokio_timer_margin(at);
     debug_assert!(
-        holds,
+        crate::wait::clears_tokio_timer_margin(at),
         "deadline_from's contract should prevent a deadline inside tokio's timer margin"
     );
-    if !holds {
-        #[cfg(test)]
-        armed_deadline_seam::notify(armed_deadline_seam::Armed::Unbounded);
-        return Some(fut.await);
-    }
     #[cfg(test)]
     armed_deadline_seam::notify(armed_deadline_seam::Armed::At(at));
     #[expect(clippy::disallowed_methods, reason = "the one sanctioned timeout_at call")]
@@ -280,7 +273,8 @@ pub(crate) mod armed_deadline_seam {
     pub(crate) enum Armed {
         /// `arm_at` armed a timer for this instant.
         At(Instant),
-        /// Parked with no timer.
+        /// The cgroup drain wait parked with no timer.
+        #[cfg(target_os = "linux")]
         Unbounded,
     }
 

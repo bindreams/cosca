@@ -351,7 +351,8 @@ fn install_places_the_marker_above_every_reserved_child_fd() {
 #[skuld::test]
 fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
     let _serialize = test_spawn_lock();
-    use crate::child::spawn::fd_map::{self, FdMapping};
+    use crate::child::spawn::fd_map;
+    use std::collections::BTreeMap;
 
     let (_probe_r, probe_w) = std::io::pipe().expect("probe pipe");
     // The number `install` would pick with nothing reserved.
@@ -369,14 +370,7 @@ fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
     let host = host_kernel();
     let prepared = super::install(&mut steps, &[natural], &host).expect("install");
     let handle = prepared.handle;
-    fd_map::install(
-        &mut steps,
-        vec![FdMapping {
-            parent_fd: filler.into(),
-            child_fd: natural,
-        }],
-    )
-    .expect("unique child fd");
+    fd_map::install(&mut steps, BTreeMap::from([(natural, filler.into())])).expect("unique child fd");
     steps.register(&mut cmd);
 
     #[allow(

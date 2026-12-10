@@ -589,10 +589,8 @@ async fn wait_tree_deadline_reports_an_eof_pending_when_the_timer_wins_the_first
     assert_eq!(drain, crate::containment::TreeDrain::AllMarkersClosed);
 }
 
-/// `wait_tree_deadline` (site 2) arms the caller's own instant. The marker's write end must be
-/// held by something other than this process (`arm`'s `refuse_if_write_end_held` refuses
-/// otherwise), so a real `/bin/sh` holds it on fd 3 until this test closes its stdin. No
-/// `test_spawn_lock()`: `Command::spawn` takes it itself.
+/// `wait_tree_deadline` arms the caller's own instant. A real `/bin/sh` holds the
+/// marker's write end on fd 3 until this test closes its stdin; this process holds no copy. No `test_spawn_lock()`: `Command::spawn` takes it itself.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 async fn wait_tree_deadline_arms_the_callers_deadline_instant() {
@@ -626,7 +624,7 @@ async fn wait_tree_deadline_arms_the_callers_deadline_instant() {
 
 // `arm_at` owns the timer-margin contract, on every unix platform -----
 // A deadline inside tokio's timer margin reaches `arm_at` only by bypassing `deadline_from`, which
-// no real caller does. Debug builds assert; release builds wait unbounded.
+// no real caller does. Debug builds assert.
 
 #[cfg(all(unix, debug_assertions))]
 #[skuld::test]
@@ -635,26 +633,6 @@ async fn arm_at_debug_asserts_a_deadline_inside_the_timer_margin() {
     let violating = crate::wait::instant_near_ceiling(super::tokio_now());
     let mut fut = std::pin::pin!(super::arm_at(violating, std::future::pending::<()>()));
     _ = poll_once(fut.as_mut());
-}
-
-/// Release counterpart of the debug-assert test: the wait resolves with the future's own output,
-/// reports an unbounded park, and no timer of any length bounds it.
-#[cfg(all(unix, not(debug_assertions)))]
-#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
-async fn arm_at_waits_unbounded_for_a_deadline_inside_the_timer_margin_in_release() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _seam = super::armed_deadline_seam::install(tx);
-    let violating = crate::wait::instant_near_ceiling(super::tokio_now());
-
-    assert_eq!(super::arm_at(violating, std::future::ready(7)).await, Some(7));
-
-    let mut fut = std::pin::pin!(super::arm_at(violating, std::future::pending::<()>()));
-    assert!(poll_once(fut.as_mut()).is_pending());
-    ::tokio::time::advance(Duration::from_secs(86_400 * 365)).await;
-    if let std::task::Poll::Ready(r) = poll_once(fut.as_mut()) {
-        panic!("an unbounded wait answered {r:?}");
-    }
-    assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Armed::Unbounded; 2]);
 }
 
 /// The Windows registered waits are timed by the OS in real time: a tokio-clock deadline keeps its
