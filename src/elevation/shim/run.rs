@@ -73,7 +73,6 @@ impl Shim {
         self.say_hello()?;
         self.await_answer(args, &owner)?;
         self.gate(Gate::AfterAnswer);
-        self.recheck_owner(&owner)?;
         start::start_and_supervise(self, args, &owner)
     }
 

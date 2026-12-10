@@ -11,12 +11,19 @@ pub(super) fn owned_by(rig: &ShimRig, owner: &Owner, spec: Spec) -> rig::Run {
 }
 
 pub(super) fn assert_never_started(done: &rig::Finished, marker: &Path, code: i32) {
-    assert_never_started_after_the_clone(done, marker, code);
+    assert_refused(done, marker, code);
     assert!(!done.logged("forked child"), "{:#?}", done.lines);
 }
 
-/// As [`assert_never_started`], for a shim that has created the program's process and held it.
-fn assert_never_started_after_the_clone(done: &rig::Finished, marker: &Path, code: i32) {
+/// As [`assert_never_started`], for a shim that has created the program's process, held it, and
+/// killed and reaped it.
+pub(super) fn assert_never_started_after_the_clone(done: &rig::Finished, marker: &Path, code: i32) {
+    assert_refused(done, marker, code);
+    assert!(done.logged("forked child"), "{:#?}", done.lines);
+    assert!(done.logged("held child reaped"), "{:#?}", done.lines);
+}
+
+fn assert_refused(done: &rig::Finished, marker: &Path, code: i32) {
     assert_eq!(done.code, Some(code), "{}\n{:#?}", done.stderr, done.lines);
     assert!(done.stderr.contains(&format!("(exit {code})")), "{}", done.stderr);
     assert!(!marker.exists(), "the program ran");
@@ -40,24 +47,10 @@ fn owner_exit_before_answer_is_123() {
     assert!(done.logged("cosca exited before the start"), "{:#?}", done.lines);
 }
 
+/// cosca exits after its `A`, before the shim acts on it. The one owner check, after the clone, sees
+/// it: the held child is killed unreleased and reaped, and cosca's end gets `R`, `CoscaGone`.
 #[skuld::test]
 fn owner_exit_after_a_is_123() {
-    let rig = ShimRig::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let marker = tmp.path().join("ran");
-    let mut owner = Owner::start("plain");
-    let mut run = owned_by(&rig, &owner, marker_program(&marker).gate(Gate::AfterAnswer));
-    // The `A` is read; cosca exits before the shim acts on it.
-    run.wait_for("gate: waiting at after-answer");
-    owner.kill();
-    run.release(Gate::AfterAnswer);
-    let done = run.finish();
-    assert!(done.logged("first byte: A"), "{:#?}", done.lines);
-    assert_never_started(&done, &marker, 123);
-}
-
-#[skuld::test]
-fn owner_exit_between_the_recheck_and_the_clone_never_starts_the_program() {
     let rig = ShimRig::new();
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("ran");
@@ -66,16 +59,15 @@ fn owner_exit_between_the_recheck_and_the_clone_never_starts_the_program() {
         &rig,
         &owner,
         marker_program(&marker)
-            .gate(Gate::BeforeClone)
+            .gate(Gate::AfterAnswer)
             .gate(Gate::BeforeAbandon),
     );
-    // The `A` is read and the owner re-check passed; cosca exits before the clone. A copy of the owner
-    // keeps the connection, to read what the shim says to a cosca that is gone.
-    run.wait_for("gate: waiting at before-clone");
+    // A copy of the owner keeps the connection, to read what the shim says to a cosca that is gone.
+    run.wait_for("gate: waiting at after-answer");
     owner.wait_answered();
     owner.fork_reader();
     owner.kill();
-    run.release(Gate::BeforeClone);
+    run.release(Gate::AfterAnswer);
     // The shim has seen the owner gone and is about to kill the child: the child must still be held,
     // not released, which is to say the shim still has the write end of the pipe the child waits on.
     run.wait_for("gate: waiting at before-abandon");
@@ -85,9 +77,7 @@ fn owner_exit_between_the_recheck_and_the_clone_never_starts_the_program() {
     );
     run.release(Gate::BeforeAbandon);
     let done = run.finish();
-    // The child was created, and held before it armed anything.
-    assert!(done.logged("forked child"), "{:#?}", done.lines);
-    assert!(done.logged("held child reaped"), "{:#?}", done.lines);
+    assert!(done.logged("first byte: A"), "{:#?}", done.lines);
     assert_never_started_after_the_clone(&done, &marker, 123);
     assert_eq!(
         owner.frames(),
@@ -111,8 +101,7 @@ fn a_failed_owner_poll_never_reads_as_alive() {
         "{}",
         done.stderr
     );
-    assert!(!done.logged("forked child"), "{:#?}", done.lines);
-    assert!(!marker.exists(), "the program ran");
+    assert_never_started_after_the_clone(&done, &marker, 117);
 }
 
 #[skuld::test]

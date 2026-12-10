@@ -197,15 +197,13 @@ impl Shim {
     }
 
     /// Cosca's exit, or a signal to the shim, between the answer and the program's start means never
-    /// start. `held` is the program's process when the clone has happened and the process is held
-    /// before `exec`: it is killed and reaped first, so the program never runs.
-    pub(super) fn check_owner(&self, owner: &OwnedFd, held: Option<&NewChild>) -> Result<(), Exit> {
+    /// start. `held` is the program's process, held before `exec`: it is killed and reaped first, so
+    /// the program never runs.
+    pub(super) fn check_owner(&self, owner: &OwnedFd, held: &NewChild) -> Result<(), Exit> {
         let stop = self.why_stop(owner);
         if !matches!(stop, Ok(None)) {
-            if let Some(child) = held {
-                self.gate(Gate::BeforeAbandon);
-                self.abandon(child);
-            }
+            self.gate(Gate::BeforeAbandon);
+            self.abandon(held);
         }
         match stop {
             Ok(None) => Ok(()),
@@ -224,11 +222,6 @@ impl Shim {
         reap::kill(child, &self.log);
         let status = reap::reap(child, false, &self.log);
         self.log.line(format_args!("held child reaped status {status:?}"));
-    }
-
-    /// The re-check before the clone.
-    pub(super) fn recheck_owner(&mut self, owner: &OwnedFd) -> Result<(), Exit> {
-        self.check_owner(owner, None)
     }
 }
 

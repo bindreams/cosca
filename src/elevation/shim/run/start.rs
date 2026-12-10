@@ -162,7 +162,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     signals::restore(&saved_mask);
     // The child is held before it arms anything. If cosca left, or a signal came, while the shim
     // prepared the start, the program never runs.
-    shim.check_owner(owner, Some(&child))?;
+    shim.check_owner(owner, &child)?;
     drop(release_tx);
     if let Some(reaper) = &reaper {
         _ = rustix::io::write(&reaper.go, b"g");
