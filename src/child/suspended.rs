@@ -111,10 +111,11 @@ impl Command {
     /// directory, descriptors and signal dispositions [`spawn`](Self::spawn) gives it. A file the
     /// exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) runs through
     /// `/bin/sh`, as `spawn` runs it. `resume` sends the child `SIGCONT`, so any process allowed to
-    /// signal it can start the program early the same way. A child that another process stops
-    /// before its exec holds `spawn_suspended_with` until it is continued and reaches the exec.
-    /// One continued before `spawn_suspended_with` sees it stopped (a `SIGCONT` to its process
-    /// group, such as a shell's `fg`) fails the spawn.
+    /// signal it can start the program early the same way, before `spawn_suspended_with` returns or
+    /// after; a child in this process's process group also gets a shell's `fg`. A child that
+    /// another process stops before its exec holds `spawn_suspended_with` until it is continued and
+    /// reaches the exec. The spawn fails when it sees the program running; a program continued and
+    /// stopped again before that read looks frozen and is returned as one.
     ///
     /// If this process dies while the child is frozen, the child's process group decides:
     ///
@@ -140,7 +141,7 @@ impl Command {
     /// without a Job Object is not worth having, so there is no [`TreeWalk`] fallback (which `spawn`
     /// makes under `BestEffort`). Unlike `spawn`'s, which answers not started under `Strongest` and
     /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate. On macOS, a
-    /// child that something else killed or continued before it was seen stopped, or whose state
+    /// child that something else killed, or that was seen running, or whose state
     /// could not be read, is torn down, and the spawn fails with [`Error::MayHaveStarted`].
     /// A suspended spawn with [`elevate`](Self::elevate) is [`Error::Unsupported`] on every platform,
     /// even for an already-elevated caller.

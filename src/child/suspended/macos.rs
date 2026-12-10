@@ -63,7 +63,7 @@ pub(crate) fn spawn_suspended_with_kernel<K: Kernel + Send + 'static>(
 }
 
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
-/// child is seen stopped ([`await_frozen`]). A child that ended first, or was continued, is torn
+/// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
 /// down, and the spawn fails as one that may have started. The async frozen spawn runs it on the
 /// blocking pool.
 pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
@@ -94,7 +94,8 @@ pub(crate) const PROC_FLAG_EXEC: u32 = 0x4000;
 /// the child stopped before it. The first read that shows the exec done ends it.
 ///
 /// `Err` when that read finds the child not stopped (someone else's `SIGCONT` started the
-/// program, and the exec will not stop it again), when a read finds the child a zombie or gone (something
+/// program, and the exec will not stop it again; one continued and stopped again between reads is
+/// taken as frozen), when a read finds the child a zombie or gone (something
 /// killed it before it stopped), or when a read fails.
 pub(crate) fn await_frozen(kernel: &dyn Kernel, pid: RawPid) -> Result<(), Error> {
     match drive::run(&mut Frozen { kernel, pid }, None)? {
