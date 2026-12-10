@@ -96,7 +96,7 @@ pub fn spawn_frozen_report(addr: &str, backend: &str) -> ! {
     writeln!(
         sock,
         "frozen pid={child_pid} containment={:?} job={} kill_on_close={}",
-        frozen.test_containment(),
+        frozen.containment(),
         u8::from(frozen.test_job_handle_contains_self()),
         u8::from(frozen.test_job_kills_on_close()),
     )
@@ -119,7 +119,7 @@ pub fn spawn_frozen_report_async(addr: &str, backend: &str) -> ! {
     writeln!(
         sock,
         "frozen pid={child_pid} containment={:?} job={} kill_on_close={}",
-        frozen.test_containment(),
+        frozen.containment(),
         u8::from(frozen.test_job_handle_contains_self()),
         u8::from(frozen.test_job_kills_on_close()),
     )

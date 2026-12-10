@@ -74,6 +74,12 @@ impl SuspendedChild {
         self.child.pid()
     }
 
+    /// The containment the child got at spawn, which it keeps after [`resume`](Self::resume); see
+    /// [`Child::containment`].
+    pub fn containment(&self) -> crate::Containment {
+        self.child.containment()
+    }
+
     /// Let the child run, returning the ordinary async [`Child`].
     ///
     /// The resume itself walks one snapshot of the system's threads on the calling thread, which is
