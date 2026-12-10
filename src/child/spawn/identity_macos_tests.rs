@@ -287,8 +287,8 @@ fn macos_sync_spawn_identity_failure_under_a_tree_walk_notes_no_group() {
     assert!(!notes_a_group(&warns), "{warns:?}");
 }
 
-/// A nested spawn (the marker is in the environment) leads no group of its own, so the cleanup
-/// notes none. Runs in a process of its own, since the marker is process-wide. Mutant: the note is
+/// A nested `Strongest` spawn (the marker is in the environment) leads no group of its own, so the
+/// cleanup notes none (a nested `Session` spawn is a root). Runs in a process of its own, since the marker is process-wide. Mutant: the note is
 /// made for a nested root.
 #[skuld::test]
 fn macos_sync_spawn_identity_failure_of_a_nested_root_notes_no_group() {
@@ -302,7 +302,7 @@ fn macos_sync_spawn_identity_failure_of_a_nested_root_notes_no_group() {
         return;
     };
     std::env::set_var(crate::containment::NESTED_ENV, "1");
-    let (_, warns) = foreign_reread_warns(crate::ContainMode::Session, None);
+    let (_, warns) = foreign_reread_warns(crate::ContainMode::Strongest, None);
     assert!(!notes_a_group(&warns), "{warns:?}");
 }
 

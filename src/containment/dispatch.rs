@@ -1369,6 +1369,15 @@ pub(crate) fn is_nested(marker_present: bool) -> bool {
     marker_present
 }
 
+/// Whether a spawn of `mode` is the root of a tree of its own, for an environment that carries the
+/// nesting marker or not (`marker_present`). A spawn with no marker is a root. Below a root that marks
+/// its descendants, a `Session` spawn on Unix is a root too: it leads a session of its own, out of an
+/// enclosing process group's or session's reach, so `Delegated` would be false. On Windows every nested
+/// spawn stays in the enclosing job.
+pub(crate) fn is_root_spawn(marker_present: bool, mode: Option<ContainMode>) -> bool {
+    !is_nested(marker_present) || (cfg!(unix) && mode == Some(ContainMode::Session))
+}
+
 /// Which Unix setup action to apply to a root `Command` for a given mode.
 /// Pure function: used by `prepare` and unit-tested separately to verify
 /// mutual exclusivity: Session → setsid only; Strongest/default → pgroup
@@ -1442,7 +1451,7 @@ fn marks_environment(req: &ContainRequest, is_root: bool) -> bool {
 /// carries it or not (`marker_present`).
 #[cfg(unix)]
 pub(crate) fn marks_child_environment(req: &ContainRequest, marker_present: bool) -> bool {
-    req.mode.is_some() && marks_environment(req, !is_nested(marker_present))
+    req.mode.is_some() && marks_environment(req, is_root_spawn(marker_present, req.mode))
 }
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. On Unix, what the child
@@ -1512,7 +1521,7 @@ pub(crate) fn prepare(
     let marker_present = snapshot
         .var(std::ffi::OsStr::new(crate::containment::NESTED_ENV))
         .is_some();
-    let is_root = !is_nested(marker_present);
+    let is_root = is_root_spawn(marker_present, mode);
 
     #[cfg(windows)]
     let console = {

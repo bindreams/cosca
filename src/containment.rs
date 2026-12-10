@@ -199,9 +199,10 @@ impl fmt::Display for Containment {
 /// The teardown strategy a caller *requests* via `Command::contain_with`.
 ///
 /// What a spawn gets is the request's mechanism, except under a contained root that marks its
-/// descendants (see [`Nesting`]): that spawn is [`Containment::Delegated`] whatever the mode. It gets
-/// no container of its own and owns no tree, and [`Child::containment`](crate::Child::containment)
-/// reports it.
+/// descendants (see [`Nesting`]): that spawn is [`Containment::Delegated`] whatever the mode, except
+/// a [`Session`](ContainMode::Session) spawn on Unix, which is a root of its own. A `Delegated` spawn
+/// gets no container of its own and owns no tree, and
+/// [`Child::containment`](crate::Child::containment) reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContainMode {
@@ -280,6 +281,11 @@ pub enum ContainMode {
     ///
     /// On macOS this request installs the fd marker as well, and still degrades to the session
     /// when that fails. On Windows this request is treated as `Strongest`, failures included.
+    ///
+    /// On Unix a `Session` spawn below a root that marks its descendants (see [`Nesting`]) is not
+    /// [`Containment::Delegated`]: it is a root of its own, as under [`Nesting::Opaque`], and gets
+    /// what a root `Session` spawn gets. Where the enclosing root is a process group or a session,
+    /// that root's teardown does not reach it.
     Session,
 }
 
@@ -299,7 +305,11 @@ impl ContainMode {
 /// Whether a kill-group root marks its descendants as already-contained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Nesting {
-    /// Mark descendants (default): nested contained spawns join THIS group.
+    /// Mark descendants (default): a contained spawn below this root is
+    /// [`Containment::Delegated`], except a [`ContainMode::Session`] spawn on Unix, which is a root
+    /// of its own, as under [`Opaque`](Nesting::Opaque): it leads its own session and reports its
+    /// own containment. Where this root is a process group or a session, this root's teardown does
+    /// not reach it.
     #[default]
     Mark,
     /// Leave descendants unmarked: a contained child's own contained spawns
@@ -327,8 +337,8 @@ impl Default for ContainRequest {
 
 /// The reserved, inherited env marker for kill-group root detection. Windows
 /// jobs nest but Unix process groups do not, so only the OUTERMOST `.contain()`
-/// creates a group; descendants inherit this marker and join it. **Reserved and
-/// load-bearing: nothing outside this crate may set it.**
+/// creates a group; descendants inherit this marker and join it, except a `Session` spawn on Unix,
+/// which is a root of its own. **Reserved and load-bearing: nothing outside this crate may set it.**
 pub(crate) const NESTED_ENV: &str = "__COSCA_GROUP_ROOT";
 
 #[cfg(unix)]

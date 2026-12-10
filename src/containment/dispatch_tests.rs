@@ -241,20 +241,74 @@ fn is_nested_with_marker_is_true() {
     assert!(is_nested(true));
 }
 
-/// A unix spawn gives its child the nesting marker exactly when it is contained, a root (the inherited
-/// environment has no marker) and marks.
+/// Every mode a spawn can request, `None` for an uncontained one.
+const REQUESTS: [Option<crate::containment::ContainMode>; 5] = {
+    use crate::containment::ContainMode;
+    [
+        None,
+        Some(ContainMode::Strongest),
+        Some(ContainMode::BestEffort),
+        Some(ContainMode::TreeWalk),
+        Some(ContainMode::Session),
+    ]
+};
+
+/// A spawn whose environment has no nesting marker is a root, whatever it requests.
 ///
-/// Mutants: an uncontained spawn marks; a nested spawn marks; an opaque request marks.
+/// Mutant: root-ness depends on the mode for a spawn with no marker.
+#[skuld::test]
+fn a_spawn_without_the_marker_is_a_root() {
+    for mode in REQUESTS {
+        assert!(super::is_root_spawn(false, mode), "{mode:?}");
+    }
+}
+
+/// On Unix a nested `Session` spawn is a root of its own; a nested spawn of any other request is not.
+///
+/// Mutants: a nested `Session` is not a root; a nested spawn of another mode is a root.
+#[cfg(unix)]
+#[skuld::test]
+fn a_nested_unix_spawn_is_a_root_only_for_session() {
+    use super::is_root_spawn;
+    use crate::containment::ContainMode;
+
+    assert!(is_root_spawn(true, Some(ContainMode::Session)));
+    assert!(!is_root_spawn(true, Some(ContainMode::Strongest)));
+    assert!(!is_root_spawn(true, Some(ContainMode::BestEffort)));
+    assert!(!is_root_spawn(true, Some(ContainMode::TreeWalk)));
+    assert!(!is_root_spawn(true, None));
+}
+
+/// On Windows no nested spawn is a root: it inherits the enclosing root's job, `Session` included.
+///
+/// Mutant: a nested `Session` is a root on Windows.
+#[cfg(windows)]
+#[skuld::test]
+fn a_nested_windows_spawn_is_never_a_root() {
+    for mode in REQUESTS {
+        assert!(!super::is_root_spawn(true, mode), "{mode:?}");
+    }
+}
+
+/// A unix spawn gives its child the nesting marker exactly when it is contained, a root (the inherited
+/// environment has no marker, or the spawn is a `Session`) and marks.
+///
+/// Mutants: an uncontained spawn marks; a nested non-`Session` spawn marks; a nested `Session` spawn
+/// does not; an opaque request marks.
 #[cfg(unix)]
 #[skuld::test]
 fn a_unix_child_gets_the_marker_when_contained_root_and_marking() {
     use crate::containment::{marks_child_environment, ContainMode, ContainRequest, Nesting};
 
     let request = |mode, nesting| ContainRequest { mode, nesting };
-    let contained = Some(ContainMode::Session);
+    let contained = Some(ContainMode::Strongest);
     assert!(marks_child_environment(&request(contained, Nesting::Mark), false));
     assert!(!marks_child_environment(&request(None, Nesting::Mark), false));
     assert!(!marks_child_environment(&request(contained, Nesting::Mark), true));
+    assert!(marks_child_environment(
+        &request(Some(ContainMode::Session), Nesting::Mark),
+        true
+    ));
     assert!(!marks_child_environment(&request(contained, Nesting::Opaque), false));
 }
 
@@ -514,6 +568,99 @@ fn nested_attach_is_delegated() {
             tree.containment()
         );
     }
+}
+
+/// The session `pid` belongs to: 0 for this process, else an unreaped child, whose number is still its own.
+#[cfg(unix)]
+fn session_of(pid: libc::pid_t) -> libc::pid_t {
+    // SAFETY: `getsid` reads only its argument.
+    let sid = unsafe { libc::getsid(pid) };
+    assert!(sid >= 0, "getsid({pid}): {}", std::io::Error::last_os_error());
+    sid
+}
+
+/// Spawns a held blocker with `mode` from a process whose environment carries the nesting marker,
+/// asserts it reports `expected`, ends it, and returns its pid and the session it was in, both read
+/// while it was held. Run only in a fixture re-exec: the marker is process-wide, and
+/// [`run_fixture_with_cwd`](crate::test_child::run_fixture_with_cwd) gives it to the fixture alone.
+#[cfg(unix)]
+fn nested_blocker_session(
+    mode: crate::containment::ContainMode,
+    expected: crate::containment::Containment,
+) -> (libc::pid_t, libc::pid_t) {
+    let (child, stdin) = crate::test_child::held_blocker(crate::Stdio::null(), Console::Hidden, |cmd| {
+        cmd.contain_with(mode);
+    });
+    assert_eq!(child.containment(), expected, "a nested {mode:?} spawn");
+    let pid = child.pid() as libc::pid_t;
+    let sid = session_of(pid);
+    drop(stdin);
+    assert!(child.wait().expect("wait").success(), "the blocker ends at EOF");
+    (pid, sid)
+}
+
+/// A `Session` spawn under a root that marks its descendants is a root of its own: it leads its own
+/// session and reports a root `Session` spawn's containment (on macOS its own fd marker).
+///
+/// Mutants: a nested `Session` spawn reports `Delegated`; it skips the `setsid` step.
+#[cfg(unix)]
+#[skuld::test]
+fn nested_session_spawn_leads_its_own_session() {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    crate::test_child::run_fixture_with_cwd(
+        crate::test_child::fixture_path!(fixture_nested_session_spawn_leads_its_own_session),
+        cwd.path(),
+        crate::containment::NESTED_ENV,
+    );
+}
+
+/// The child half of [`nested_session_spawn_leads_its_own_session`]. The nesting marker carries the
+/// fixture's directory; only its presence counts.
+#[cfg(unix)]
+#[skuld::test]
+fn fixture_nested_session_spawn_leads_its_own_session() {
+    if crate::test_child::expected_cwd(crate::containment::NESTED_ENV).is_none() {
+        return; // picked up by an ordinary suite run: inert
+    }
+    #[cfg(target_os = "macos")]
+    let expected = crate::containment::Containment::FdMarker;
+    #[cfg(not(target_os = "macos"))]
+    let expected = crate::containment::Containment::Session;
+    let (pid, sid) = nested_blocker_session(crate::containment::ContainMode::Session, expected);
+    assert_eq!(sid, pid, "the nested Session child leads its own session");
+}
+
+/// A `Strongest` spawn under a root that marks its descendants stays in the caller's session (it joins
+/// the ancestor's tree and sets up nothing), and is `Delegated`.
+///
+/// Mutant: a nested spawn of any mode calls `setsid`.
+#[cfg(unix)]
+#[skuld::test]
+fn nested_strongest_spawn_stays_in_the_callers_session() {
+    let cwd = tempfile::tempdir().expect("tempdir");
+    crate::test_child::run_fixture_with_cwd(
+        crate::test_child::fixture_path!(fixture_nested_strongest_spawn_stays_in_the_callers_session),
+        cwd.path(),
+        crate::containment::NESTED_ENV,
+    );
+}
+
+/// The child half of [`nested_strongest_spawn_stays_in_the_callers_session`].
+#[cfg(unix)]
+#[skuld::test]
+fn fixture_nested_strongest_spawn_stays_in_the_callers_session() {
+    if crate::test_child::expected_cwd(crate::containment::NESTED_ENV).is_none() {
+        return; // picked up by an ordinary suite run: inert
+    }
+    let (_, sid) = nested_blocker_session(
+        crate::containment::ContainMode::Strongest,
+        crate::containment::Containment::Delegated,
+    );
+    assert_eq!(
+        sid,
+        session_of(0),
+        "the nested Strongest child is in the caller's session"
+    );
 }
 
 /// A root's tree holds the kernel its `Prepared` carries (the same `Arc`), on every platform: a tree walk
