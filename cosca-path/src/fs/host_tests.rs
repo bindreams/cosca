@@ -615,19 +615,44 @@ fn host_filesystem_same_file_identifies_by_file_id() {
     );
 }
 
-/// An object with no 128-bit file id (a device) makes `same_file` the `FileIdInfo` query's error,
-/// with the Win32 code, as every other error of the module carries it, not the `HRESULT` of the
-/// `windows` crate.
+/// For an object with no 128-bit file id, `same_file` is an `Unsupported` error naming the path,
+/// the query's Win32 code inside.
 ///
-/// Mutants: the query's error converted through `From<windows::core::Error>`, whose code is
-/// `0x80070057`; a fallback to `GetFileInformationByHandle`, whose code is 1.
+/// Mutants: a fallback to `GetFileInformationByHandle`'s 64-bit index, which answers for the pipe
+/// root (`Ok(true)`); `Ok(false)` when only the second path has no id; the query's error returned
+/// as it is; the query's error converted through `From<windows::core::Error>`, whose code is the
+/// `HRESULT`; `ERROR_INVALID_FUNCTION` left out of the codes that mean "no id".
 #[cfg(windows)]
 #[skuld::test]
-fn host_filesystem_same_file_reports_the_win32_code() {
-    let nul = PathBuf::parse(r"\\.\NUL").unwrap();
-    let err = HostFilesystem.same_file(&nul, &nul).unwrap_err();
-    // ERROR_INVALID_PARAMETER
-    assert_eq!(err.raw_os_error(), Some(87), "{err}");
+fn host_filesystem_same_file_without_a_file_id_is_unsupported() {
+    use std::error::Error as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let file = host(&file);
+    // `FileIdInfo` fails on the pipe root with ERROR_INVALID_PARAMETER, and on a volume handle with
+    // ERROR_INVALID_FUNCTION (measured on build 26100).
+    let pipes = r"\\.\pipe\".to_owned();
+    let volume = format!(r"\\.\{}", std::env::var("SystemDrive").unwrap());
+    let (pipes_p, volume_p) = (PathBuf::parse(&pipes).unwrap(), PathBuf::parse(&volume).unwrap());
+
+    for (a, b, named, code) in [
+        (&pipes_p, &pipes_p, &pipes, 87),
+        (&file, &pipes_p, &pipes, 87),
+        (&volume_p, &volume_p, &volume, 1),
+    ] {
+        let err = HostFilesystem
+            .same_file(a, b)
+            .expect_err("an object with no 128-bit id has no answer");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{a:?} {b:?}: {err}");
+        assert!(
+            err.to_string().contains(named.as_str()),
+            "the error names {named}: {err}"
+        );
+        let os = err.source().and_then(|e| e.downcast_ref::<io::Error>());
+        assert_eq!(os.and_then(io::Error::raw_os_error), Some(code), "{a:?} {b:?}: {err:?}");
+    }
 }
 
 /// `canonical` and `same_file` say absence as `NotFound`, as the `Filesystem` trait documents,
