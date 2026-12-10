@@ -291,13 +291,14 @@ pub enum Error {
     /// refusing errno is the `source`, and the failure of the pid it was met beside, if any, a
     /// second cause.
     ///
-    /// `spawn` (sync and `tokio`) needs a pidfd for its child too, and takes it from the clone that
-    /// makes the child (`clone3`, or `clone` with `CLONE_PIDFD` where `clone3` is refused), so it calls
-    /// no `pidfd_open`. When both clones are refused with `ENOSYS` or `EPERM` (a seccomp filter that
-    /// blocks them), the spawn is this variant with `op` `spawn`, the refusing errno as its `source`,
-    /// and no child was made: the program did not run. A kernel before 5.2 ignores `CLONE_PIDFD`, so
-    /// its `clone` makes a child with no pidfd: the spawn is the same variant, but that child exists
-    /// and is left, since cosca never reaps by pid; such kernels are below the 5.6 floor.
+    /// `spawn` (sync and `tokio`) needs a pidfd for its child too, and takes it from the
+    /// `clone(CLONE_PIDFD)` that makes the child, so it calls no `pidfd_open`. When that clone is
+    /// refused with `ENOSYS` or `EPERM` (a seccomp filter that blocks it), the spawn is this variant
+    /// with `op` `spawn`, the refusing errno as its `source`, and no child was made: the program did
+    /// not run. A kernel before 5.2 (below the 5.6 floor) ignores `CLONE_PIDFD`, so its `clone` makes a
+    /// child with no pidfd:
+    /// the spawn is the same variant (`ENOSYS`), but that child runs the program, unsupervised and
+    /// never reaped (cosca never reaps by pid).
     ///
     /// A process that is gone (`ESRCH`, or `EINVAL`/`ENOENT`
     /// for a non-leader thread) is not an error: the operation reports it as exited.

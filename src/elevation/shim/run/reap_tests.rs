@@ -2,7 +2,7 @@ use std::os::fd::OwnedFd;
 
 use super::super::log::Log;
 use super::{kill, reap};
-use crate::os_process::linux::fork::{NewChild, Path};
+use crate::os_process::linux::fork::NewChild;
 
 /// A `NewChild` whose handle is not a pidfd: every call on it fails with `EBADF`.
 fn not_a_process() -> NewChild {
@@ -10,7 +10,6 @@ fn not_a_process() -> NewChild {
     NewChild {
         pid: 0,
         pidfd: not_a_pidfd,
-        path: Path::Clone3,
     }
 }
 
@@ -24,7 +23,6 @@ fn collected_process() -> NewChild {
     NewChild {
         pid: pid.as_raw_nonzero().get(),
         pidfd,
-        path: Path::Clone3,
     }
 }
 

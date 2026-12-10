@@ -215,14 +215,14 @@ process:
 - on Windows, a process handle or Job Object.
 
 On Linux cosca requires a pidfd for every child it spawns, and itself never reaps by pid. Every
-Linux spawn goes through the spawn core (`child::spawn::fork_exec`), which takes the pidfd from the
-clone itself, and answers `Error::Unsupported` when both `clone3` and `clone(CLONE_PIDFD)` are
-refused (`ENOSYS` or `EPERM`, a kernel before 5.3 or a seccomp profile that blocks them). On a
-kernel before 5.2 the legacy `clone` ignores `CLONE_PIDFD` and makes a child with no pidfd: the spawn
-is the same `Unsupported`, and the child is left, because cosca never reaps by pid; such kernels are
-below the 5.6 floor. macOS has no pidfd, so it reaps by pid, only while the process is an unreaped child. A
-macOS `Drop` that cannot confirm its child is ours leaks the child with a
-`warn` naming the pid; it never reaps on a guess.
+Linux spawn goes through the spawn core (`child::spawn::fork_exec`), which takes the pidfd from
+`clone(CLONE_PIDFD)` itself, and answers `Error::Unsupported` when that clone is refused (`ENOSYS` or
+`EPERM`, a seccomp profile that blocks it). On a kernel before 5.2 (below the 5.6 floor) the legacy
+`clone` ignores `CLONE_PIDFD` and makes a child with no pidfd: the spawn is the same `Unsupported`
+(`ENOSYS`), and the child goes on to run the program, unsupervised and never reaped. macOS has no
+pidfd, so it reaps by pid,
+only while the process is an unreaped child. A macOS `Drop` that cannot confirm its child is ours
+leaks the child with a `warn` naming the pid; it never reaps on a guess.
 
 Where a group ID must be used (process-group or fd-marker containment), keep the root an unreaped
 zombie until the group kill is done. The handle does: `wait` observes the exit and consumes nothing,

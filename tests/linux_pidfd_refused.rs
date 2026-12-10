@@ -371,50 +371,35 @@ fn a_seccomp_refused_pidfd_open_does_not_fail_a_spawn() {
     }
 }
 
-/// A row of [`assert_clone_refused`]: `clone3`'s errno, then `clone`'s (`None`: allowed), the name of the
-/// errno the spawn ends on, and whether it is a refusal.
+/// The errnos [`assert_clone_refused`] has `clone(CLONE_PIDFD)` answer, with each one's name and whether
+/// it is a refusal.
 #[cfg(target_os = "linux")]
-type CloneRow = (i32, Option<i32>, &'static str, bool);
-
-/// The rows where `clone3` answers `ENOSYS`, so libc falls back to `clone` and threads still start: the
-/// async spawn's runtime can run on a filtered thread.
-#[cfg(target_os = "linux")]
-const FALLBACK_ROWS: [CloneRow; 3] = [
-    (libc::ENOSYS, Some(libc::EPERM), "EPERM", true),
-    (libc::ENOSYS, Some(libc::ENOSYS), "ENOSYS", true),
-    (libc::ENOSYS, Some(libc::EAGAIN), "EAGAIN", false),
+const CLONE_ROWS: [(i32, &str, bool); 3] = [
+    (libc::EPERM, "EPERM", true),
+    (libc::ENOSYS, "ENOSYS", true),
+    (libc::EAGAIN, "EAGAIN", false),
 ];
 
-/// A `clone3` answering `EAGAIN` is the kernel's own failure: no fallback to the `clone` that would have
-/// worked. Sync only: libc does not fall back on `EAGAIN` for a thread either, so a runtime could not start
-/// its pool thread under it.
-#[cfg(target_os = "linux")]
-const CLONE3_FAILS_ROW: CloneRow = (libc::EAGAIN, None, "EAGAIN", false);
-
-/// A spawn whose clone is refused on both paths (`clone3`, then `clone(CLONE_PIDFD)`) is
-/// `Unsupported` naming `spawn`, for the two errnos that are refusals (`ENOSYS`, `EPERM`), and makes
-/// no child: this thread has none, live or zombie, and the program never ran. Any other errno is
-/// the clone's own failure, `Io`. `build` makes the command that writes `ran` to the file; `spawn`
-/// spawns it, on the filtered thread.
+/// A spawn whose `clone(CLONE_PIDFD)` is refused is `Unsupported` naming `spawn`, for the two errnos
+/// that are refusals (`ENOSYS`, `EPERM`), and makes no child: this thread has none, live or zombie, and
+/// the program never ran. Any other errno is the clone's own failure, `Io`. `build` makes the command
+/// that writes `ran` to the file; `spawn` spawns it, on the filtered thread.
 ///
-/// Mutants: the refusal is mapped to `Io`; an errno other than the two is a refusal; a `clone3` failing
-/// with `EAGAIN` falls back to `clone`.
+/// Mutants: the refusal is mapped to `Io`; an errno other than the two is a refusal.
 #[cfg(target_os = "linux")]
 fn assert_clone_refused<C: Send, T: std::fmt::Debug + Send>(
-    rows: &[CloneRow],
     build: impl Fn(std::fs::File) -> C,
     spawn: impl Fn(&mut C) -> Result<T, Error> + Send + Sync,
 ) {
     use std::io::Read;
 
-    for &(clone3, clone, name, refusal) in rows {
-        let code = clone.unwrap_or(clone3);
+    for (code, name, refusal) in CLONE_ROWS {
         let (mut reader, writer) = std::io::pipe().expect("pipe");
         let mut cmd = build(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
         let (result, waitid) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    common::seccomp::deny_pidfd_clones_on_this_thread(clone3, clone);
+                    common::seccomp::deny_pidfd_clones_on_this_thread(code);
                     let result = spawn(&mut cmd);
                     // `__WNOTHREAD`: only this thread's children. ECHILD: it has none.
                     // SAFETY: a `waitid` with no output buffer, `WNOWAIT`: it consumes nothing.
@@ -438,7 +423,7 @@ fn assert_clone_refused<C: Send, T: std::fmt::Debug + Send>(
                     e.to_string(),
                     format!(
                         "spawn is not supported on linux: cosca requires a clone that returns the child's \
-                         pidfd (clone3, or clone with CLONE_PIDFD; Linux \u{2265} 5.3), refused here: \
+                         pidfd (clone with CLONE_PIDFD; Linux \u{2265} 5.2), refused here: \
                          clone answered {name} (kernel {})",
                         release.trim_end()
                     )
@@ -464,7 +449,6 @@ fn assert_clone_refused<C: Send, T: std::fmt::Debug + Send>(
 #[skuld::test]
 fn a_refused_clone_fails_the_spawn_unsupported_with_no_child() {
     assert_clone_refused(
-        &[FALLBACK_ROWS.as_slice(), &[CLONE3_FAILS_ROW]].concat(),
         |stdout| {
             let mut cmd = common::command(common::Console::Hidden);
             cmd.args(["sh", "-c", "echo ran"]);
@@ -475,38 +459,6 @@ fn a_refused_clone_fails_the_spawn_unsupported_with_no_child() {
     );
 }
 
-/// A `clone3` refused with `EPERM` (a profile whose default action is `EPERM`) falls back to
-/// `clone(CLONE_PIDFD)`, which the filter allows: the spawn succeeds and the program runs.
-///
-/// Mutant: `EPERM` from `clone3` is not a refusal the fallback reads.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn a_clone3_refused_with_eperm_falls_back_to_clone_and_spawns() {
-    use std::io::Read;
-
-    let (mut reader, writer) = std::io::pipe().expect("pipe");
-    let mut cmd = common::command(common::Console::Hidden);
-    cmd.args(["sh", "-c", "echo ran"]);
-    cmd.stdout(cosca::Stdio::from_file(std::fs::File::from(
-        std::os::fd::OwnedFd::from(writer),
-    )))
-    .expect("set stdout");
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                common::seccomp::deny_pidfd_clones_on_this_thread(libc::EPERM, None);
-                let child = cmd.spawn().unwrap_or_else(|e| panic!("the fallback must spawn: {e:?}"));
-                child.wait().expect("reap");
-            })
-            .join()
-            .expect("the filtered thread");
-    });
-    drop(cmd);
-    let mut out = String::new();
-    reader.read_to_string(&mut out).expect("read to EOF");
-    assert_eq!(out, "ran\n");
-}
-
 /// [`a_refused_clone_fails_the_spawn_unsupported_with_no_child`] for the async spawn. `tokio::Command::spawn`
 /// refuses outside a runtime, so the filtered thread enters one.
 #[cfg(target_os = "linux")]
@@ -514,7 +466,6 @@ fn a_clone3_refused_with_eperm_falls_back_to_clone_and_spawns() {
 #[skuld::test]
 fn a_refused_clone_fails_the_async_spawn_unsupported_with_no_child() {
     assert_clone_refused(
-        &FALLBACK_ROWS,
         |stdout| {
             let mut cmd = common::tokio_command(common::Console::Hidden);
             cmd.args(["sh", "-c", "echo ran"]);

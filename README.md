@@ -127,12 +127,11 @@ with a consent column of "yes" fails without `<GROUP>_CONSENT=1`.
 | `WM_CLOSE`           | Windows tests that open windows, desktops and a window station and post `WM_CLOSE`        | yes     | off        |
 | `PIDFD_GROUP_SIGNAL` | tests that need Linux 6.9+ (`pidfd_send_signal` on a process group)                       | no      | on         |
 | `PIDFD_GET_INFO`     | tests that need Linux 6.13+ (`PIDFD_GET_INFO` answers a cgroup id)                        | no      | on         |
-| `CLONE3`             | tests that need a host that allows `clone3`; Docker's default seccomp profile does not    | no      | on         |
 | `UNPRIVILEGED`       | tests that mean something only without privilege (`RLIMIT_NPROC` does not bind root)      | no      | on         |
 | `NON_ROOT`           | `cosca-path` tests of permission denial, which root bypasses                              | no      | on         |
 
 A group with no consent variable asks for no consent. Where the host lacks what its tests need (a
-kernel floor, `clone3`, a non-root user), they fail naming the switch, and `=0` turns the group off
+kernel floor, a non-root user), they fail naming the switch, and `=0` turns the group off
 there.
 
 `ELEVATION` is an ordinary group of this kind: tests that really elevate with `sudo`, `doas`, `pkexec`,

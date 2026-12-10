@@ -20,7 +20,7 @@ use crate::child::owned::teardown::Reach;
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::error::Error;
 use crate::os_process::child::{ExitRecord, PeekOutcome};
-use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork, Path};
+use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::signal::{Sent, Sig};
 
 /// `PIDFD_GET_INFO` for the first version of `struct pidfd_info` (`PIDFD_INFO_SIZE_VER0` bytes): `_IOWR(PIDFS_IOCTL_MAGIC
@@ -609,13 +609,7 @@ fn fork_probe(
         Fork::Parent(new) => new,
     };
     drop(child_end);
-    // A user's logger runs outside the process-wide lock.
     drop(guard);
-    if new.path == Path::Clone {
-        log::debug!(
-            "containment::cgroup: the placement probe's child was made by clone(CLONE_PIDFD): clone3 was refused"
-        );
-    }
     Ok(Probe {
         pid: new.pid,
         child: OwnedChild::over_pidfd(

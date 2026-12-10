@@ -16,7 +16,7 @@ use super::{start_via, OnFailure};
 use crate::child::spawn::fault::release_between_kill_and_wait;
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::os_process::linux::fork::{NewChild, Path};
+use crate::os_process::linux::fork::NewChild;
 use crate::test_groups::{tracer_group, Group};
 use crate::test_support::foreign_tracer::{
     self, assert_no_warn_before_the_threshold, assert_reaped_by_sigkill, assert_warns_once_before_blocking, Names,
@@ -44,7 +44,6 @@ fn dead_child() -> (
                 *handed.borrow_mut() = Some(NewChild {
                     pid: pid as i32,
                     pidfd: crate::containment::cgroup::test_support::pidfd_of(pid),
-                    path: Path::Clone3,
                 });
             });
             pid_tx.send(pid).expect("report the pid");

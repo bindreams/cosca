@@ -135,29 +135,22 @@ fn reaped_childs_pid_reused_leaves_the_stranger_alive(#[fixture(namespaces)] _gr
     )) {
         return;
     }
-    // On `clone3`, and on `clone` where `clone3` is refused (Docker's default seccomp profile).
-    for (refuse_clone3, path) in [(false, "via Clone3"), (true, "via Clone")] {
-        let rig = ShimRig::new();
-        let mut spec = Spec::sh("exit 0")
+    let rig = ShimRig::new();
+    let mut run = rig.spawn(
+        Spec::sh("exit 0")
             .gate(Gate::BeforeLoop)
-            .inject(Inject::ReapingHostThread);
-        if refuse_clone3 {
-            spec = spec.inject(Inject::Clone3Enosys);
-        }
-        let mut run = rig.spawn(spec);
-        let forked = run.wait_for("forked child pid=");
-        assert!(forked.ends_with(path), "{forked}");
-        let pid = run.program_pid();
-        // A host thread of the shim reaps the program, and a stranger takes its pid, before `K`.
-        run.wait_for("host thread: reaped pid");
-        let mut stranger = Stranger::take_pid(pid as u32);
-        run.wait_for("gate: waiting at before-loop");
-        assert_eq!(rig.link.link.kill().unwrap(), KillOutcome::Delivered);
-        run.release(Gate::BeforeLoop);
-        assert_eq!(rig.link.link.wait().unwrap(), LinkOutcome::StatusLost);
-        run.finish();
-        assert!(stranger.echoes(), "{path}: the stranger was signalled");
-    }
+            .inject(Inject::ReapingHostThread),
+    );
+    let pid = run.program_pid();
+    // A host thread of the shim reaps the program, and a stranger takes its pid, before `K`.
+    run.wait_for("host thread: reaped pid");
+    let mut stranger = Stranger::take_pid(pid as u32);
+    run.wait_for("gate: waiting at before-loop");
+    assert_eq!(rig.link.link.kill().unwrap(), KillOutcome::Delivered);
+    run.release(Gate::BeforeLoop);
+    assert_eq!(rig.link.link.wait().unwrap(), LinkOutcome::StatusLost);
+    run.finish();
+    assert!(stranger.echoes(), "the stranger was signalled");
 }
 
 // A real root -----

@@ -249,8 +249,8 @@ fn parse_search(a: &OsStr) -> Result<Option<OsString>, ShimArgsError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotExecuted {
     ForkFailed(Errno),
-    /// The kernel or its filter refuses both clones that give a child a pidfd (`clone3` and
-    /// `clone(CLONE_PIDFD)`), so cosca can never spawn there (principle 4); the errno is the second's.
+    /// The kernel or its filter refuses `clone(CLONE_PIDFD)`, so cosca can never spawn there
+    /// (principle 4); the errno is the clone's.
     Unsupported(Errno),
     ExecFailed(Errno),
     SetupFailed(Errno),
