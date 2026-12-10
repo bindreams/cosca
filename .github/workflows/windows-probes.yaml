@@ -90,6 +90,8 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
+          fallback: none
       # Skipped by a dispatch that refuses it: `run_canary` for the path-resolution canaries, `elevating` for the probes.
       - name: Windows canaries
         uses: ./.github/actions/windows-canaries
@@ -132,6 +134,8 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          # No cargo-binstall fallback: a pin whose manifest lacks NEXTEST_VERSION fails here, saying so.
+          fallback: none
       # Survey probes print what they measured; probes with a specific expectation assert on it and
       # fail if it doesn't hold. `--no-capture` is the point, and also forces nextest to run every
       # test in this invocation serially, independent of the `windows-elevation-routes` test group

@@ -5,8 +5,7 @@
 # Run it from the checkout, as root (CI runs `sudo python3 forward.py bash -ux cgroup-lane.sh ...` under
 # `run-nextest.py cgroup`) or, after sourcing `devvm/lane-env.sh`, as an ordinary user that may `sudo`: it runs
 # itself again under `sudo`, keeping that script's kernel-floor switches. `sudo`'s `secure_path` drops
-# `~/.cargo/bin`, so the unprivileged user passes in
-# `cargo-nextest`'s resolved path, the archive it built (`cgroup-archive.sh`) and its own `uid:gid`, which gets
+# `cargo-nextest`'s directory, so the unprivileged user passes in its resolved path, the archive it built (`cgroup-archive.sh`) and its own `uid:gid`, which gets
 # `target/` back.
 #
 # The live cgroup tests belong to the CGROUP group: on unless COSCA_TEST_CGROUP=0 and, enabled, they need

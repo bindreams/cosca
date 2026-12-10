@@ -5,8 +5,8 @@
 # Run it from the checkout, after `setuid-root-archive.sh`, as root (CI runs `sudo python3 forward.py bash -eux
 # setuid-root-lane.sh ...` under `run-nextest.py setuid-root`) or, after sourcing `devvm/lane-env.sh`, as an
 # ordinary user that may `sudo`: it runs itself again under `sudo`, keeping that script's kernel-floor switches.
-# `sudo` resets the environment, drops `~/.cargo/bin` from `PATH` (so
-# `cargo-nextest`'s resolved path is an argument) and, on Ubuntu 26.04 (sudo-rs), ignores `-E`: the lane sets the
+# `sudo` resets the environment, drops `cargo-nextest`'s directory from `PATH` (so its
+# resolved path is an argument) and, on Ubuntu 26.04 (sudo-rs), ignores `-E`: the lane sets the
 # group's variables itself. `<helper>` is the setuid-root copy `setuid-helper.sh` made.
 set -eux
 
