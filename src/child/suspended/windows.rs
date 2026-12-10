@@ -21,12 +21,6 @@ impl SuspendedChild {
     pub fn test_job_kills_on_close(&self) -> bool {
         self.child.tree.job_kills_on_close_for_test()
     }
-
-    /// Test-only: the containment the child has (and keeps after `resume`).
-    #[doc(hidden)]
-    pub fn test_containment(&self) -> crate::Containment {
-        self.child.containment()
-    }
 }
 
 /// A command borrowed for one frozen spawn: its `kill_on_drop` forced on and the suspended request

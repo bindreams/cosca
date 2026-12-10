@@ -366,11 +366,27 @@ mod on_windows {
         for raw in BACKENDS {
             let frozen = blocker(raw).spawn_suspended().expect("spawn suspended");
             assert!(!frozen.test_job_handle_contains_self(), "raw={raw}: no containment job");
-            assert_eq!(frozen.test_containment(), Containment::None, "raw={raw}");
+            assert_eq!(frozen.containment(), Containment::None, "raw={raw}");
 
             let child = frozen.resume().expect("resume");
 
             assert_eq!(child.containment(), Containment::None, "raw={raw}");
+            end(child);
+        }
+    }
+
+    #[skuld::test]
+    fn suspended_child_reports_the_containment_it_keeps() {
+        for raw in BACKENDS {
+            let mut cmd = blocker(raw);
+            cmd.contain();
+            let frozen = cmd.spawn_suspended().expect("spawn suspended");
+            let reported = frozen.containment();
+
+            let child = frozen.resume().expect("resume");
+
+            assert_eq!(reported, Containment::JobObject, "raw={raw}");
+            assert_eq!(child.containment(), reported, "raw={raw}");
             end(child);
         }
     }
