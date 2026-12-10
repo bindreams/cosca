@@ -343,7 +343,9 @@ fn report_of_a_spawn_after_removing(found: &Path, dirs: &[&OsStr]) -> String {
     let mut cmd = command();
     cmd.args(["tool"]).env("PATH", dirs.join(OsStr::new(":")));
     let mut invocation = super::super::invocation(&cmd).expect("an invocation");
-    let env = child_env::child_env_of(&cmd);
+    let inherited: Vec<_> = std::env::vars_os().collect();
+    let marker_present = child_env::carries_marker(&inherited);
+    let env = child_env::child_env_of(&cmd, inherited, marker_present);
     let candidates = invocation.find(&env).expect("the search finds the file");
     assert_eq!(
         Path::new(&invocation.program),

@@ -23,7 +23,7 @@ pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 use crate::command::EnvOp;
 use crate::command::{Command, CommandInput};
 use crate::elevation::front::TrackedKind;
@@ -571,23 +571,35 @@ pub(crate) fn spawn_unelevated(
     let behind_front = elevation
         .as_ref()
         .is_some_and(|report| report.tracked().front().is_some());
-    spawn_reported(cmd, kill_on_drop, policy, elevation, kernel).map_err(|failure| {
-        if behind_front {
-            failure.behind_front()
-        } else {
-            failure
-        }
-    })
+    // A Unix spawn reads this process's environment once, here: the nesting marker, the `PATH` searched
+    // and the child's environment are all made from this reading, so another thread's `set_var` is
+    // either wholly in it or wholly absent. A name this environment carries twice reaches a Linux child
+    // twice; a macOS child gets its first entry alone (`getenv`'s answer), since std takes the
+    // environment as a map.
+    #[cfg(unix)]
+    let reported = spawn_reported(
+        cmd,
+        kill_on_drop,
+        policy,
+        elevation,
+        kernel,
+        std::env::vars_os().collect(),
+    );
+    #[cfg(windows)]
+    let reported = spawn_reported(cmd, kill_on_drop, policy, elevation, kernel);
+    reported.map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
 /// [`spawn_unelevated`] for the report `elevation` the command carries; the kind of process the box
 /// tracks is the report's ([`ElevationReport::tracked`](crate::elevation::ElevationReport::tracked)).
+/// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
 fn spawn_reported(
     cmd: &mut Command,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
+    #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<Child, SpawnFailure> {
     let tracked = elevation
         .as_ref()
@@ -612,21 +624,24 @@ fn spawn_reported(
     }
     #[cfg(unix)]
     let mut steps = in_child::InChild::default();
+    #[cfg(unix)]
+    let marker_present = child_env::carries_marker(&inherited);
+    #[cfg(unix)]
+    let env = child_env::child_env_of(cmd, inherited, marker_present);
     #[cfg(target_os = "linux")]
-    let (invocation, candidates, env) = {
+    let (invocation, candidates) = {
         let mut invocation = invocation(cmd).not_started()?;
         // Before anything is made (stdio, a cgroup leaf), so a program that is nowhere fails the spawn
         // with nothing to tear down.
-        let env = child_env::child_env_of(cmd);
         let candidates = invocation.find(&env).not_started()?;
         if let Some(dir) = &invocation.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
         }
-        (invocation, candidates, env)
+        (invocation, candidates)
     };
     #[cfg(target_os = "macos")]
-    let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, unique_report::register).not_started()?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
+    #[cfg(windows)]
     let mut std_cmd = build_std_command(cmd).not_started()?;
 
     let reserved = reserved_fds(&fds);
@@ -655,6 +670,7 @@ fn spawn_reported(
                 &mut std_cmd,
                 &mut steps,
                 &cmd.contain_request(),
+                marker_present,
                 cmd.flags_request(),
                 &reserved,
                 cmd.fd_marker_suppressed(),
@@ -693,6 +709,7 @@ fn spawn_reported(
         let mut prepared = crate::containment::prepare(
             &mut steps,
             &contain,
+            marker_present,
             cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
@@ -1247,26 +1264,20 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.get())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 pub(crate) fn build_std_command(cmd: &Command) -> Result<std::process::Command, Error> {
-    #[cfg(unix)]
-    {
-        let mut steps = in_child::InChild::default();
-        let (mut std_cmd, ()) = build_std_command_with(cmd, &mut steps, |_| ())?;
-        steps.register(&mut std_cmd);
-        Ok(std_cmd)
-    }
-    #[cfg(not(unix))]
     build_std_command_with(cmd, |_| ()).map(|(std_cmd, ())| std_cmd)
 }
 
 /// [`build_std_command`], running `first` on the command before anything else is set on it, so a
 /// hook `first` registers runs first in the child. Returns what `first` returned. On Unix this
-/// registers no hook: the child's own steps go into `steps`, for the caller to register last.
+/// registers no hook: the child's own steps go into `steps`, for the caller to register last; `env` is
+/// the child's environment ([`child_env::child_env_of`]).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn build_std_command_with<R>(
     cmd: &Command,
     #[cfg(unix)] steps: &mut in_child::InChild,
+    #[cfg(unix)] env: &[(std::ffi::OsString, std::ffi::OsString)],
     first: impl FnOnce(&mut std::process::Command) -> R,
 ) -> Result<(std::process::Command, R), Error> {
     #[cfg_attr(not(unix), allow(unused_mut, reason = "only a unix spawn searches for its program"))]
@@ -1274,9 +1285,18 @@ pub(crate) fn build_std_command_with<R>(
     // Found here, in the parent, over the `PATH` the child will have: std is handed a path with a `/` in
     // it, which it does not search for.
     #[cfg(unix)]
-    invocation.find(&child_env::child_env_of(cmd))?;
+    invocation.find(env)?;
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
+    // std is handed the whole environment, so it reads none of this process's at the spawn. Its map
+    // keeps the last value set for a name, so the pairs go in reversed: the first entry, which the
+    // search and `getenv` read, is the one kept.
+    #[cfg(unix)]
+    {
+        std_cmd.env_clear();
+        std_cmd.envs(env.iter().rev().map(|(key, value)| (key, value)));
+    }
+    #[cfg(windows)]
     apply_env(&mut std_cmd, cmd.env_ops());
     let first = first(&mut std_cmd);
     match cwd {
@@ -1520,7 +1540,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 pub(crate) fn apply_env(std_cmd: &mut std::process::Command, ops: &[EnvOp]) {
     for op in ops {
         match op {
