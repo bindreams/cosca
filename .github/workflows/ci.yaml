@@ -915,9 +915,11 @@ jobs:
           d="$PWD"
           while [ "$d" != / ]; do modes+=("$d"); d=$(dirname "$d"); done
           bash .github/scripts/dir-modes.sh record "$RUNNER_TEMP/dir-modes" "${modes[@]}"
-          bash .github/scripts/dir-modes.sh record-tree "$RUNNER_TEMP/dir-modes-cargo" "$HOME/.cargo/bin"
+          # The user runs `cargo-nextest` from where install-action put it.
+          nextest_bin=$(dirname "$(command -v cargo-nextest)")
+          bash .github/scripts/dir-modes.sh record-tree "$RUNNER_TEMP/dir-modes-cargo" "$nextest_bin"
           for d in "${modes[@]}"; do sudo chmod a+x "$d"; done
-          sudo chmod -R a+rX "$HOME/.cargo/bin"
+          sudo chmod -R a+rX "$nextest_bin"
 
       # No xtrace: the password is handled here. It goes to the run step as an output.
       - name: Elevation (macOS) - create the user and its sudo rules
