@@ -582,7 +582,7 @@ fn is_verbatim(path: &Path) -> bool {
 /// `GetFullPathNameW` on `path`.
 fn full_path_name(path: &Path) -> Result<PathBuf, Error> {
     // `to_wide_nul` would truncate at an interior NUL, so `GetFullPathNameW` would complete a path
-    // the caller never named. Every caller NUL-checks, naming its field, first.
+    // the caller never named.
     debug_assert_no_nul_wide("path to complete", path.as_os_str());
     let wide = to_wide_nul(path.as_os_str());
     grow_wide_buffer(|buf| unsafe {
@@ -598,14 +598,10 @@ fn full_path_name(path: &Path) -> Result<PathBuf, Error> {
     .map_err(Error::Io)
 }
 
-/// The checks on a `raw_executable()` token as written, before it is completed.
+/// The checks on a `raw_executable()` token as written, before it is completed. The token holds no
+/// NUL: the spawn's batch gate refused one first, so the shape below is judged on the whole string.
 fn check_exact(program: &Path) -> Result<(), Error> {
-    // FIRST, ahead of the shape check, so the refusal names the NUL, not a trailing separator Win32
-    // would never see (`x` + NUL + `\`). `to_wide_nul` appends a terminator, and `PCWSTR` stops at
-    // the FIRST NUL — so an interior NUL silently truncates the path Win32 sees.
-    // `raw_executable("C:\\a\\b.exe\0x")` would become `C:\a\b.exe`, a file the caller did
-    // not name, and the completed path would carry no NUL for `spawn_raw`'s own check to see.
-    ensure_no_nul_wide("program path", program.as_os_str())?;
+    debug_assert_no_nul_wide("raw_executable() path", program.as_os_str());
     // The shape is checked TWICE, on purpose, because the two checks catch different things.
     //
     // BEFORE: normalisation can also REMOVE the shape. `C:\t\.` normalises to `C:\t`, whose final
@@ -637,9 +633,9 @@ fn complete_exact(program: &Path, anchored: impl FnOnce() -> Result<PathBuf, Err
 }
 
 /// [`crate::lookup::ResolveInput::normalise`]: `GetFullPathNameW`, as [`complete_exact`] completes
-/// a `raw_executable()` token on a verbatim cwd.
+/// a `raw_executable()` token on a verbatim cwd. A candidate holds no NUL: the name, the base and the
+/// environment it is built from were each checked or cannot hold one.
 fn normalise_candidate(candidate: &Path) -> std::io::Result<PathBuf> {
-    ensure_no_nul_wide("program candidate", candidate.as_os_str()).map_err(Error::into_io)?;
     full_path_name(candidate).map_err(Error::into_io)
 }
 

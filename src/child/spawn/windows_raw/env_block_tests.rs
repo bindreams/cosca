@@ -74,8 +74,8 @@ fn embedded_nul_in_key_is_rejected_as_invalid_input() {
 }
 
 /// The NUL refusal must name WHICH field carried it. One checker serves the environment block, the
-/// program token, the working directory and every argv token, so a message fixed to "environment
-/// key or value" reports a NUL in a PROGRAM PATH as a broken environment.
+/// working directory, the command line and every argv token, so a message fixed to "environment key
+/// or value" reports a NUL in the command line as a broken environment.
 #[skuld::test]
 fn a_nul_refusal_names_the_field_that_carried_it() {
     let said = |e: &crate::error::Error| crate::error::said(e);
@@ -86,11 +86,11 @@ fn a_nul_refusal_names_the_field_that_carried_it() {
     assert!(said(&val).contains("environment value"), "{val:?}");
 
     // The `what` really is the caller's, not a constant the two legs above happen to share.
-    let other = ensure_no_nul_wide("program token", OsStr::new("a\u{0}b")).unwrap_err();
-    assert!(said(&other).contains("program token"), "{other:?}");
+    let other = ensure_no_nul_wide("command line", OsStr::new("a\u{0}b")).unwrap_err();
+    assert!(said(&other).contains("command line"), "{other:?}");
     assert!(
         !said(&other).contains("environment"),
-        "a program token is not the environment: {other:?}"
+        "a command line is not the environment: {other:?}"
     );
 }
 

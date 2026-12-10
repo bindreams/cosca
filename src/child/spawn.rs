@@ -539,8 +539,8 @@ pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std
 }
 
 /// The one authority for Windows backend routing: does `cmd` go to the raw `CreateProcessW`
-/// backend rather than std? Both routers read this — the sync one below and the async mirror in
-/// `crate::tokio::spawn` — so the rule cannot be two copies that drift.
+/// backend rather than std? Its one router is `spawn_reported`, which `cosca::tokio` reaches by
+/// running the sync spawn on the blocking pool.
 ///
 /// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.fds()`; after the take the
 /// map is empty and the fd term silently evaluates false.
