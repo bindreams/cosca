@@ -39,8 +39,9 @@ fn invalid_input_message(via: &str, r: Result<(), Error>) -> String {
 }
 
 /// Every way a caller can name a program, in one place: `reject_batch_program` reads
-/// `executable()` when set and otherwise the argv[0] / command-line first token, so each arm needs
-/// its own leg.
+/// `executable()` or `raw_executable()` when set and otherwise the argv[0] / command-line first
+/// token, so each arm needs its own leg. For `raw_executable()` the gate is the only release-build
+/// refusal of a NUL: `check_exact` only debug-asserts it.
 fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     let mut by_argv = crate::test_child::command(Console::Hidden);
     by_argv.args([token.clone()]);
@@ -50,12 +51,16 @@ fn commands_with_token(token: &OsString) -> Vec<(&'static str, Command)> {
     let mut by_executable = crate::test_child::command(Console::Hidden);
     by_executable.executable(token).args(["ordinary.exe"]);
 
+    let mut by_raw_executable = crate::test_child::command(Console::Hidden);
+    by_raw_executable.raw_executable(token).args(["ordinary.exe"]);
+
     let mut by_commandline = crate::test_child::command(Console::Hidden);
     by_commandline.commandline(token.clone());
 
     vec![
         ("argv[0]", by_argv),
         ("executable()", by_executable),
+        ("raw_executable()", by_raw_executable),
         ("commandline()", by_commandline),
     ]
 }

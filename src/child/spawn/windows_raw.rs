@@ -524,10 +524,10 @@ pub(crate) fn to_wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` if
-/// set, else the argv[0] / command-line first token. Runs before resolution. The shared gate
-/// refuses an interior NUL in the token too, first: it is the raw route's one NUL check of the
-/// program.
+/// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
+/// `raw_executable()` if set, else the argv[0] / command-line first token. Runs before resolution.
+/// The shared gate refuses an interior NUL in the token too, first: it is the raw route's one NUL
+/// check of the program.
 pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
     let token = cmd.executable_path().map(PathBuf::from).or_else(|| program_token(cmd));
     if let Some(prog) = token {
