@@ -140,13 +140,10 @@
 //!   [`Error::Io`](error::Error::Io) naming the syscall (an identity read that meets one is
 //!   unknown, and a member of a process group whose pidfd cannot be opened is not signalled).
 //!   `ProcessId::current` panics on either.
-//! - `clone3` (5.3), or `clone` with `CLONE_PIDFD` (5.2) where `clone3` is refused, makes every child
-//!   cosca spawns, and gives its pidfd as the child is made, so no child exists without one. A spawn
-//!   whose `clone3` and `clone` are both refused with `ENOSYS` or `EPERM` is
-//!   [`Error::Unsupported`](error::Error::Unsupported) naming `spawn` and the running kernel, and makes
-//!   no child. The one exception is a kernel before 5.2, whose `clone` ignores `CLONE_PIDFD`: the
-//!   spawn is the same `Unsupported`, but a child was made, and it is left (cosca never reaps by
-//!   pid). Such kernels are below the 5.6 floor.
+//! - `clone` with `CLONE_PIDFD` (5.2) makes every child cosca spawns, and gives its pidfd as the
+//!   child is made, so no child exists without one. A spawn whose `clone` is refused with `ENOSYS` or
+//!   `EPERM` is [`Error::Unsupported`](error::Error::Unsupported) naming `spawn` and the running
+//!   kernel, and makes no child.
 //! - On Linux 6.9 and newer pidfds have an inode of their own, one per process and never reused,
 //!   which is a process's identity: `pidfd_open` by pid, then `fstat`, with no `/proc`. Before 6.9
 //!   the identity is the `starttime` in `/proc/<pid>/stat`. cosca finds out which by asking the

@@ -205,7 +205,6 @@ test_group!(UID_SWITCH => uid_switch, env = "COSCA_TEST_UID_SWITCH", consent = "
 test_group!(ELEVATION => elevation, env = "COSCA_TEST_ELEVATION", consent = "runs commands with real administrator or root privileges");
 test_group!(PIDFD_GROUP_SIGNAL => pidfd_group_signal, env = "COSCA_TEST_PIDFD_GROUP_SIGNAL", precondition = kernel_signals_groups_through_pidfds);
 test_group!(PIDFD_GET_INFO => pidfd_get_info, env = "COSCA_TEST_PIDFD_GET_INFO", precondition = kernel_answers_pidfd_get_info);
-test_group!(CLONE3 => clone3, env = "COSCA_TEST_CLONE3");
 test_group!(STRAY_SIGNAL => stray_signal, env = "COSCA_TEST_STRAY_SIGNAL", consent = "may signal an unrelated process (a number no live process of the test pins, or a walk from a reaped root's pid)");
 test_group!(UNPRIVILEGED => unprivileged, env = "COSCA_TEST_UNPRIVILEGED");
 test_group!(CTRL_PROXY => ctrl_proxy, env = "COSCA_TEST_CTRL_PROXY", consent = "sends a console control event to a whole console");

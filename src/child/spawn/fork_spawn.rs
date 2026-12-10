@@ -153,8 +153,8 @@ fn not_spawned(error: SpawnError) -> Error {
             op: "spawn".into(),
             platform: "linux",
             detail: format!(
-                "cosca requires a clone that returns the child's pidfd (clone3, or clone with CLONE_PIDFD; \
-                 Linux \u{2265} 5.3), refused here: clone answered {} (kernel {})",
+                "cosca requires a clone that returns the child's pidfd (clone with CLONE_PIDFD; \
+                 Linux \u{2265} 5.2), refused here: clone answered {} (kernel {})",
                 refusal.name(),
                 kernel_release()
             ),

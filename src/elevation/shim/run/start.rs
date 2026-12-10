@@ -19,20 +19,7 @@ use crate::elevation::shim::codes;
 use crate::elevation::shim::hooks::{Gate, Inject};
 use crate::elevation::shim::protocol::{Errno, Frame, NotExecuted, ShimArgs};
 use crate::elevation::shim::step::{conclude, LoopState};
-use crate::os_process::linux::fork::{
-    clone_with_pidfd, fails_with, fallback, fork_with_pidfd, CloneKind, Fork, ForkFn,
-};
-
-/// `Inject::Clone3Enosys`: the first clone answers `ENOSYS`, as under a seccomp profile that refuses
-/// `clone3`, and the shim's fork falls back to `clone(CLONE_PIDFD)`.
-///
-/// # Safety
-///
-/// As [`fork_with_pidfd`].
-unsafe fn clone3_enosys(kind: CloneKind) -> Result<Fork, i32> {
-    // SAFETY: the caller's contract.
-    unsafe { fallback(|_| fails_with(libc::ENOSYS), clone_with_pidfd, kind) }
-}
+use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, ForkFn};
 
 /// A pipe, both ends close-on-exec.
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -153,8 +140,6 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     shim.gate(Gate::BeforeClone);
     let fork: ForkFn = if shim.injected(Inject::ForkFails) {
         |_| fails_with(libc::EAGAIN)
-    } else if shim.injected(Inject::Clone3Enosys) {
-        clone3_enosys
     } else {
         fork_with_pidfd
     };
@@ -171,8 +156,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
         }
     };
     drop(release_rx);
-    shim.log
-        .line(format_args!("forked child pid={} via {:?}", child.pid, child.path));
+    shim.log.line(format_args!("forked child pid={}", child.pid));
     // The child has its own copy of the blocked mask, and keeps it until its handlers are set up. The
     // shim's own signals are delivered from here on, those that arrived meanwhile first.
     signals::restore(&saved_mask);

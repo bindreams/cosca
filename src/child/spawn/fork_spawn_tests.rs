@@ -16,7 +16,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
 use crate::error::Error;
-use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild, Path};
+use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
 use crate::resolve::Candidate;
 use crate::test_own_process::{child_completion, own_process, run, test_filter, test_path};
 use crate::test_stdio::RestoreStdio;
@@ -275,7 +275,6 @@ fn hand_over_a_child_that_exited_with(code: i32) -> std::process::Child {
         *handed.borrow_mut() = Some(NewChild {
             pid: pid as i32,
             pidfd: crate::containment::cgroup::test_support::pidfd_of(pid),
-            path: Path::Clone3,
         });
     });
     child
@@ -803,7 +802,7 @@ fn assert_unmovable_pidfd_ends_the_child(failure: Result<Started, SpawnFailure>)
 }
 
 /// What the spawn says of a clone the kernel refused: `Unsupported` for the two errnos that are a
-/// refusal on both paths, and the clone's own `Io` for any other. No child, and the program never ran.
+/// refusal, and the clone's own `Io` for any other. No child, and the program never ran.
 ///
 /// Mutants: `Unsupported` mapped to `Io`; an errno other than `ENOSYS` and `EPERM` mapped to `Unsupported`.
 #[skuld::test]

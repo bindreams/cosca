@@ -9,9 +9,7 @@ use super::{
     StepFailure, INDEX_RECORDS,
 };
 use crate::child::spawn::spawn_lock;
-use crate::os_process::linux::fork::{
-    clone_with_pidfd, fails_with, fallback, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild,
-};
+use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};
 
 type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
@@ -580,21 +578,14 @@ fn a_child_that_was_ready_and_execed_is_started() {
     }
 }
 
-/// The `clone(2)` fallback of [`fork_with_pidfd`], on its own: the path of a kernel without `clone3`.
-unsafe fn clone_fallback(kind: CloneKind) -> Result<Fork, i32> {
-    // SAFETY: the caller's contract; the first clone is refused without making a child.
-    unsafe { fallback(|_| fails_with(libc::ENOSYS), clone_with_pidfd, kind) }
-}
-
 /// The vfork kind returns only after the child has run its steps and execed, so what the steps wrote
 /// is already there: no wait, no timing. The kernel suspends the parent until the child's exec. The
 /// plain kind does not: its parent returns while the child is held in its steps, before it wrote.
-/// Both on `clone3` and on the `clone(2)` fallback.
 ///
 /// Mutants: the vfork kind clones without `CLONE_VFORK` (the byte is missing at return in nearly every
 /// run), or with `CLONE_VM` (the child runs on the parent's stack, and the test process dies of
-/// `SIGSEGV`), on either path. The plain kind cloned with `CLONE_VFORK` never returns: the child is
-/// held for a release only the returned parent gives.
+/// `SIGSEGV`). The plain kind cloned with `CLONE_VFORK` never returns: the child is held for a release
+/// only the returned parent gives.
 #[skuld::test]
 fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     let nonblocking_pipe = || {
@@ -604,46 +595,41 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
         (read, write)
     };
     let program = tool("/bin/true");
-    for (path, fork) in [
-        ("clone3", fork_with_pidfd as ForkFn),
-        ("clone(2)", clone_fallback as ForkFn),
-    ] {
-        let (witness_read, witness_write) = nonblocking_pipe();
-        let w = witness_write.as_raw_fd();
-        let spawned = start(CloneKind::Vfork, fork, &program, &move || {
-            // SAFETY: a one-byte write of a valid buffer.
-            unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("{path}: the vfork spawn failed: {e:?}"));
-        let mut byte = [0u8; 1];
-        assert_eq!(
-            rustix::io::read(&witness_read, &mut byte),
-            Ok(1),
-            "{path}: the spawn returned before the child ran its steps"
-        );
-        exit_status(&spawned.child);
+    let (witness_read, witness_write) = nonblocking_pipe();
+    let w = witness_write.as_raw_fd();
+    let spawned = start(CloneKind::Vfork, fork_with_pidfd, &program, &move || {
+        // SAFETY: a one-byte write of a valid buffer.
+        unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("the vfork spawn failed: {e:?}"));
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        rustix::io::read(&witness_read, &mut byte),
+        Ok(1),
+        "the spawn returned before the child ran its steps"
+    );
+    exit_status(&spawned.child);
 
-        let (witness_read, witness_write) = nonblocking_pipe();
-        let w = witness_write.as_raw_fd();
-        let (release_read, release_write) = std::io::pipe().unwrap();
-        let held = held_until_released(&release_read, &release_write);
-        let spawned = start(CloneKind::Plain, fork, &program, &move || {
-            held()?;
-            // SAFETY: a one-byte write of a valid buffer.
-            unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("{path}: the plain spawn failed: {e:?}"));
-        assert_eq!(
-            rustix::io::read(&witness_read, &mut byte),
-            Err(rustix::io::Errno::AGAIN),
-            "{path}: the plain child ran its steps past the hold before the parent released it"
-        );
-        drop(release_write);
-        assert_eq!(exit_status(&spawned.child), 0, "{path}");
-        assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1), "{path}");
-    }
+    let (witness_read, witness_write) = nonblocking_pipe();
+    let w = witness_write.as_raw_fd();
+    let (release_read, release_write) = std::io::pipe().unwrap();
+    let held = held_until_released(&release_read, &release_write);
+    let spawned = start(CloneKind::Plain, fork_with_pidfd, &program, &move || {
+        held()?;
+        // SAFETY: a one-byte write of a valid buffer.
+        unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("the plain spawn failed: {e:?}"));
+    assert_eq!(
+        rustix::io::read(&witness_read, &mut byte),
+        Err(rustix::io::Errno::AGAIN),
+        "the plain child ran its steps past the hold before the parent released it"
+    );
+    drop(release_write);
+    assert_eq!(exit_status(&spawned.child), 0);
+    assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
 }
 
 thread_local! {
@@ -706,29 +692,25 @@ fn a_fork_without_exec_holding_the_channel_does_not_hold_the_return() {
     exit_status(&spawned.child);
 }
 
-unsafe fn both_refused(kind: CloneKind) -> Result<Fork, i32> {
-    // SAFETY: neither stand-in makes a child.
-    unsafe { fallback(|_| fails_with(libc::ENOSYS), |_| fails_with(libc::EPERM), kind) }
-}
-
-unsafe fn eagain(_: CloneKind) -> Result<Fork, i32> {
-    fails_with(libc::EAGAIN)
-}
-
-/// A clone refused on both paths means the kernel or its filter cannot make a child with a pidfd:
-/// `Unsupported`. Any other errno is the fork's own.
+/// A clone refused with `ENOSYS` or `EPERM` means the kernel or its filter cannot make a child with a
+/// pidfd: `Unsupported`. Any other errno is the fork's own.
 ///
-/// Mutants: a refusal on both paths is `Fork`; every errno is `Unsupported`.
+/// Mutants: a refusal is `Fork`; every errno is `Unsupported`.
 #[skuld::test]
-fn a_clone_refused_on_both_paths_is_unsupported() {
+fn a_refused_clone_is_unsupported() {
     let program = tool("/bin/true");
     for kind in [CloneKind::Vfork, CloneKind::Plain] {
-        let refused = start(kind, both_refused, &program, &|| Ok(())).err();
+        let enosys = start(kind, |_| fails_with(libc::ENOSYS), &program, &|| Ok(())).err();
         assert!(
-            matches!(refused, Some(SpawnError::Unsupported(RefusalKind::Eperm))),
-            "{kind:?}: {refused:?}"
+            matches!(enosys, Some(SpawnError::Unsupported(RefusalKind::Enosys))),
+            "{kind:?}: {enosys:?}"
         );
-        let other = start(kind, eagain, &program, &|| Ok(())).err();
+        let eperm = start(kind, |_| fails_with(libc::EPERM), &program, &|| Ok(())).err();
+        assert!(
+            matches!(eperm, Some(SpawnError::Unsupported(RefusalKind::Eperm))),
+            "{kind:?}: {eperm:?}"
+        );
+        let other = start(kind, |_| fails_with(libc::EAGAIN), &program, &|| Ok(())).err();
         assert!(
             matches!(other, Some(SpawnError::Fork(libc::EAGAIN))),
             "{kind:?}: {other:?}"

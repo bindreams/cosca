@@ -55,32 +55,60 @@ pub fn deny_openat2_on_this_thread(errno: i32) {
 /// it forks.
 fn deny_syscall_on_this_thread(nr: libc::c_long, errno: i32) {
     // `seccomp_data.nr`, the syscall number, is at offset 0.
-    let filter = [
-        libc::sock_filter {
-            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        },
-        libc::sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 1,
-            k: nr as u32,
-        },
-        libc::sock_filter {
-            code: (libc::BPF_RET | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 0,
-            k: libc::SECCOMP_RET_ERRNO | errno as u32,
-        },
-        libc::sock_filter {
-            code: (libc::BPF_RET | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 0,
-            k: libc::SECCOMP_RET_ALLOW,
-        },
-    ];
+    install_on_this_thread(&[
+        load(0),
+        jump(libc::BPF_JEQ, nr as u32, 0, 1),
+        ret(libc::SECCOMP_RET_ERRNO | errno as u32),
+        ret(libc::SECCOMP_RET_ALLOW),
+    ]);
+}
+
+/// Make every `clone` that asks for a pidfd (`CLONE_PIDFD`) fail with `errno` on the calling thread and
+/// every process it forks, as a seccomp-filtered container does. `clone3` is allowed, so libc still
+/// starts threads.
+pub fn deny_pidfd_clones_on_this_thread(errno: i32) {
+    const CLONE_PIDFD: u32 = 0x0000_1000;
+    // `seccomp_data`: `nr` at offset 0, `args[0]` (`clone`'s flags) at offset 16.
+    install_on_this_thread(&[
+        load(0),
+        jump(libc::BPF_JEQ, libc::SYS_clone as u32, 0, 3),
+        load(16),
+        jump(libc::BPF_JSET, CLONE_PIDFD, 0, 1),
+        ret(libc::SECCOMP_RET_ERRNO | errno as u32),
+        ret(libc::SECCOMP_RET_ALLOW),
+    ]);
+}
+
+/// Loads the 32-bit word of `seccomp_data` at `offset`.
+fn load(offset: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: offset,
+    }
+}
+
+/// Compares the loaded word with `k` by `op`, and skips `jt` instructions if it holds, else `jf`.
+fn jump(op: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_JMP | op | libc::BPF_K) as u16,
+        jt,
+        jf,
+        k,
+    }
+}
+
+fn ret(k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn install_on_this_thread(filter: &[libc::sock_filter]) {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_ptr().cast_mut(),
@@ -97,107 +125,6 @@ fn deny_syscall_on_this_thread(nr: libc::c_long, errno: i32) {
                 0 as libc::c_ulong,
                 0 as libc::c_ulong
             ),
-            0,
-            "seccomp: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
-/// Make `clone3` fail with `clone3_errno`, and every `clone` that asks for a pidfd (`CLONE_PIDFD`)
-/// fail with `clone_errno` (`None`: such a `clone` is allowed), on the calling thread and every
-/// process it forks. With `clone3_errno` `ENOSYS`, libc falls back to `clone` and threads still
-/// start. A spawn on this thread then finds `clone3` and `clone` answering as a seccomp-filtered
-/// container does.
-pub fn deny_pidfd_clones_on_this_thread(clone3_errno: i32, clone_errno: Option<i32>) {
-    const CLONE_PIDFD: u32 = 0x0000_1000;
-    // `seccomp_data`: `nr` at offset 0, `args[0]` at offset 16.
-    let load = |offset: u32| libc::sock_filter {
-        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
-        jt: 0,
-        jf: 0,
-        k: offset,
-    };
-    let ret = |k: u32| libc::sock_filter {
-        code: (libc::BPF_RET | libc::BPF_K) as u16,
-        jt: 0,
-        jf: 0,
-        k,
-    };
-    // Instruction indices, so each jump is the distance to its target minus one.
-    let mut filter: Vec<libc::sock_filter> = vec![load(0)];
-    let mut jumps: Vec<(usize, u32, u32, &'static str)> = Vec::new();
-    let mut targets: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
-    type Jumps = Vec<(usize, u32, u32, &'static str)>;
-    fn cond(filter: &mut Vec<libc::sock_filter>, jumps: &mut Jumps, op: u32, k: u32, on_true: &'static str) {
-        jumps.push((filter.len(), op, k, on_true));
-        filter.push(libc::sock_filter {
-            code: 0,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        });
-    }
-    cond(
-        &mut filter,
-        &mut jumps,
-        libc::BPF_JEQ,
-        libc::SYS_clone3 as u32,
-        "clone3",
-    );
-    if clone_errno.is_some() {
-        cond(&mut filter, &mut jumps, libc::BPF_JEQ, libc::SYS_clone as u32, "clone");
-    }
-    // Nothing matched: allow.
-    jumps.push((filter.len(), libc::BPF_JA, 0, "allow"));
-    filter.push(libc::sock_filter {
-        code: 0,
-        jt: 0,
-        jf: 0,
-        k: 0,
-    });
-    targets.insert("clone3", filter.len());
-    filter.push(ret(libc::SECCOMP_RET_ERRNO | clone3_errno as u32));
-    if let Some(errno) = clone_errno {
-        // `clone` is refused only when it asks for a pidfd; the allow follows, for the jumps that need it.
-        targets.insert("clone", filter.len());
-        filter.push(load(16));
-        cond(&mut filter, &mut jumps, libc::BPF_JSET, CLONE_PIDFD, "errno");
-        targets.insert("allow", filter.len());
-        filter.push(ret(libc::SECCOMP_RET_ALLOW));
-        targets.insert("errno", filter.len());
-        filter.push(ret(libc::SECCOMP_RET_ERRNO | errno as u32));
-    } else {
-        targets.insert("allow", filter.len());
-        filter.push(ret(libc::SECCOMP_RET_ALLOW));
-    }
-    for (at, op, k, on_true) in jumps {
-        let distance = targets[on_true] - at - 1;
-        filter[at] = if op == libc::BPF_JA {
-            libc::sock_filter {
-                code: (libc::BPF_JMP | op) as u16,
-                jt: 0,
-                jf: 0,
-                k: distance as u32,
-            }
-        } else {
-            libc::sock_filter {
-                code: (libc::BPF_JMP | op) as u16,
-                jt: distance as u8,
-                jf: 0,
-                k,
-            }
-        };
-    }
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr().cast_mut(),
-    };
-    // SAFETY: plain prctl calls; `program` and `filter` outlive the second, which copies them.
-    unsafe {
-        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0, "no_new_privs");
-        assert_eq!(
-            libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
             0,
             "seccomp: {}",
             std::io::Error::last_os_error()

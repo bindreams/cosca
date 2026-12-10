@@ -172,7 +172,7 @@ fn a_child_that_died_before_exec_is_reported_by_how_it_died() {
     }
 }
 
-/// Each way the core makes no child is its own report: a clone refused on both paths is the
+/// Each way the core makes no child is its own report: a refused clone is the
 /// `Unsupported` of principle 4, not a fork failure, and an exhausted descriptor table is a setup
 /// failure with the pipe's errno.
 ///

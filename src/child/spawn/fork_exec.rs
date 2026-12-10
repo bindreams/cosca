@@ -447,8 +447,7 @@ impl RefusalKind {
 /// Why no child was made.
 #[derive(Debug)]
 pub(crate) enum SpawnError {
-    /// Both clones were refused (the second's answer): the kernel or its filter cannot make a child with
-    /// a pidfd.
+    /// The clone was refused: the kernel or its filter cannot make a child with a pidfd.
     Unsupported(RefusalKind),
     /// The kernel refused the clone with this errno.
     Fork(i32),

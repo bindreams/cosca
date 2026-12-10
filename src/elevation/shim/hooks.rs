@@ -56,8 +56,6 @@ pub enum Inject {
     ForkFails,
     /// Creating the release pipe fails with `EMFILE`.
     PipeFails,
-    /// `clone3` answers `ENOSYS`, as Docker's default seccomp profile does.
-    Clone3Enosys,
     /// The shim exits right after the clone.
     DieAfterFork,
     /// The shim reaps the child by pid itself, as a foreign reaper would.
@@ -74,10 +72,9 @@ pub enum Inject {
 
 impl Inject {
     /// Every injection, for a host that must tell a known name from a misspelt one.
-    pub const ALL: [Inject; 8] = [
+    pub const ALL: [Inject; 7] = [
         Inject::ForkFails,
         Inject::PipeFails,
-        Inject::Clone3Enosys,
         Inject::DieAfterFork,
         Inject::StealReap,
         Inject::ReapingHostThread,
@@ -90,7 +87,6 @@ impl Inject {
         match self {
             Inject::ForkFails => "fork-fails",
             Inject::PipeFails => "pipe-fails",
-            Inject::Clone3Enosys => "clone3-enosys",
             Inject::DieAfterFork => "die-after-fork",
             Inject::StealReap => "steal-reap",
             Inject::ReapingHostThread => "reaping-host-thread",
