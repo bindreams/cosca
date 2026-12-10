@@ -256,9 +256,9 @@ impl Contains for FakeContains {
     }
 
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),
-    /// [`unable_to_list`](FakeContains::unable_to_list)).
+    /// [`unable_to_list`](FakeContains::unable_to_list)), whatever the root.
     #[cfg(windows)]
-    fn member_ids(&self) -> Result<Members, crate::error::Error> {
+    fn member_ids(&self, _root: u32) -> Result<Members, crate::error::Error> {
         let unassessable = |detail: &String| crate::error::Error::Unassessable {
             detail: detail.clone(),
             source: None,

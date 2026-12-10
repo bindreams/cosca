@@ -131,15 +131,16 @@ pub(crate) trait Contains: fmt::Debug {
     /// holds no listing: one with no walk, and the macOS fd marker, which walks but keeps nothing.
     fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>);
 
-    /// Windows: the members of the tree, as the mechanism names them (the root among them while it is
-    /// one), for a send that must reach each member by itself (`WM_CLOSE` to its windows), and each member
-    /// it could not name ([`Members`]). It sends nothing and logs nothing: the send answers for each
-    /// member it could not name. The error is a listing that could not be made. A Job Object lists its
-    /// job, a tree walk walks from its root's identity, which the walk holds: a root whose pid names
-    /// another process names no member, and a root that has exited is left out while its descendants are
-    /// listed.
+    /// Windows: the members of the tree other than the root `root`, as the mechanism names them, for a
+    /// send that must reach each member by itself (`WM_CLOSE` to its windows), and each member it could not
+    /// name ([`Members`]). The root is the send's own to ask, by the handle that holds it, so it is neither
+    /// named nor counted as a member that could not be named. It sends nothing and logs nothing: the send
+    /// answers for each member it could not name. The error is a listing that could not be made. A Job
+    /// Object lists its job, a tree walk walks from its root's identity, which the walk holds: a root whose
+    /// pid names another process names no member, and a root that has exited and is held still anchors
+    /// the walk.
     #[cfg(windows)]
-    fn member_ids(&self) -> Result<Members, Error>;
+    fn member_ids(&self, root: u32) -> Result<Members, Error>;
 
     /// The tree's own kernel edge for "no member runs" (a cgroup's `populated`, a job's process
     /// list, a marker pipe's EOF); `None` for a group, a session and a walk.
@@ -335,12 +336,12 @@ impl Contains for Mechanism {
     }
 
     #[cfg(windows)]
-    fn member_ids(&self) -> Result<Members, Error> {
+    fn member_ids(&self, root: u32) -> Result<Members, Error> {
         match self {
-            Mechanism::Job(m) => m.member_ids(),
-            Mechanism::Walk(m) => m.member_ids(),
+            Mechanism::Job(m) => m.member_ids(root),
+            Mechanism::Walk(m) => m.member_ids(root),
             #[cfg(test)]
-            Mechanism::Fake(m) => m.member_ids(),
+            Mechanism::Fake(m) => m.member_ids(root),
         }
     }
 

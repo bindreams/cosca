@@ -240,11 +240,11 @@ impl Tree {
         }
     }
 
-    /// Windows: the members of the tree, as its mechanism names them ([`Contains::member_ids`]). Like
-    /// [`terminate`](Self::terminate), only a contained tree has any: the tree calls refuse the others
-    /// before an action runs.
+    /// Windows: the members of the tree other than the root `root`, as its mechanism names them
+    /// ([`Contains::member_ids`]). Like [`terminate`](Self::terminate), only a contained tree has any: the
+    /// tree calls refuse the others before an action runs.
     #[cfg(windows)]
-    pub(crate) fn member_ids(&self) -> Result<crate::containment::mechanism::Members, Error> {
+    pub(crate) fn member_ids(&self, root: u32) -> Result<crate::containment::mechanism::Members, Error> {
         match &self.holder {
             Holder::None | Holder::Delegated => {
                 debug_assert!(false, "Tree::member_ids on a tree that is not contained");
@@ -252,7 +252,7 @@ impl Tree {
             }
             Holder::Contained(mechanism) => {
                 debug_assert!(!self.released, "a listing of a released tree");
-                mechanism.member_ids()
+                mechanism.member_ids(root)
             }
         }
     }

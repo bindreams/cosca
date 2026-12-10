@@ -444,7 +444,7 @@ fn a_tree_lists_the_members_its_mechanism_names() {
         fake.naming(members).unable_to_name("pid 13 could not be named"),
     ));
 
-    let listed = tree.member_ids().expect("a stated list");
+    let listed = tree.member_ids(10).expect("a stated list");
     assert_eq!(listed.named, members);
     assert_eq!(listed.unnamed.len(), 1, "{:?}", listed.unnamed);
 }
@@ -460,7 +460,7 @@ fn listing_the_members_of_a_tree_that_holds_no_mechanism_asserts() {
 
     for tree in [Tree::none(), Tree::delegated()] {
         assert!(
-            catch_unwind(AssertUnwindSafe(|| _ = tree.member_ids())).is_err(),
+            catch_unwind(AssertUnwindSafe(|| _ = tree.member_ids(10))).is_err(),
             "member_ids did not assert"
         );
     }
