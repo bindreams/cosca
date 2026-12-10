@@ -2,12 +2,14 @@
 
 use super::{Child, SuspendedChild};
 use crate::child::spawn::spawn_uncommitted;
-use crate::child::suspended::platform::{refusal, spawn_frozen};
+use crate::child::suspended::platform::resolve;
+use crate::child::suspended::spawn_frozen;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
 use crate::error::Error;
 use crate::tokio::child::async_policy;
 use crate::tokio::spawn::{on_pool, spawn_failure};
 use crate::tokio::Command;
+use crate::SuspendMode;
 
 /// Test-only accessors, `pub` so integration tests can call them.
 impl SuspendedChild {
@@ -25,22 +27,25 @@ impl SuspendedChild {
     }
 }
 
-pub(super) async fn spawn(cmd: &mut Command) -> Result<SuspendedChild, Error> {
+pub(super) async fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<SuspendedChild, Error> {
     // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
-    if let Some(refusal) = refusal(cmd.as_sync_mut()) {
-        return Err(refusal);
-    }
+    let suspension = resolve(cmd.as_sync_mut(), mode)?;
     let policy = async_policy();
     let (child, wanted_kill_on_drop) = on_pool(
         cmd.as_sync_mut(),
-        "cosca::tokio::Command::spawn_suspended",
-        move |cmd| spawn_frozen(cmd, |cmd| spawn_uncommitted(cmd, policy, crate::identity::HostKernel)),
+        "cosca::tokio::Command::spawn_suspended_with",
+        move |cmd| {
+            spawn_frozen(cmd, suspension, |cmd| {
+                spawn_uncommitted(cmd, policy, crate::identity::HostKernel)
+            })
+        },
     )
     .await
     .map_err(spawn_failure)??;
     Ok(SuspendedChild {
         child: Child::from_sync(child),
         wanted_kill_on_drop,
+        suspension,
     })
 }
 

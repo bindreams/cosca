@@ -6,29 +6,44 @@
 
 use static_assertions::assert_impl_all;
 
-use crate::test_child::Console;
-
 use crate::child::SuspendedChild;
 #[cfg(not(windows))]
 use crate::error::Error;
 
 assert_impl_all!(SuspendedChild: Send);
 
-/// What `spawn_suspended` is refused with off Windows.
+/// Off Windows no child is held yet: every mode is refused, naming the mode, before the command is
+/// touched. `spawn_suspended()` is refused as `Portable`.
 #[cfg(not(windows))]
 #[skuld::test]
-fn spawn_suspended_is_unsupported_off_windows() {
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    cmd.kill_on_drop(false);
+fn every_mode_is_unsupported_off_windows() {
+    use crate::SuspendMode;
+    for mode in [
+        None,
+        Some(SuspendMode::Portable),
+        Some(SuspendMode::StartSuspended),
+        Some(SuspendMode::HoldBeforeExec),
+    ] {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
+        cmd.kill_on_drop(false);
 
-    let err = cmd.spawn_suspended().expect_err("there is no frozen spawn here");
+        let err = match mode {
+            None => cmd.spawn_suspended(),
+            Some(mode) => cmd.spawn_suspended_with(mode),
+        }
+        .expect_err("there is no frozen spawn here");
 
-    let Error::Unsupported { op, .. } = &err else {
-        panic!("expected Unsupported, got {err:?}");
-    };
-    assert_eq!(op, "spawn_suspended");
-    assert!(!cmd.kill_on_drop_flag(), "the refusal must leave the command as it was");
+        let Error::Unsupported { op, .. } = &err else {
+            panic!("{mode:?}: expected Unsupported, got {err:?}");
+        };
+        let named = mode.unwrap_or(SuspendMode::Portable);
+        assert!(op.contains(&format!("{named:?}")), "{mode:?}: {op}");
+        assert!(
+            !cmd.kill_on_drop_flag(),
+            "{mode:?}: the refusal must leave the command as it was"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -38,9 +53,9 @@ mod on_windows {
         OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
-    use super::Console;
     use crate::containment::windows::fault::{force_next, Step};
     use crate::error::{ChildFate, Error};
+    use crate::test_child::Console;
     use crate::test_frozen::{limit_flags, InitialThread, Remote, ResumeOnDrop};
     use crate::test_groups::{ctrl_proxy, Group};
     use crate::Containment;
@@ -140,7 +155,46 @@ mod on_windows {
         assert!(op.contains("breakaway_from_job"), "{op}");
     }
 
+    #[skuld::test]
+    fn windows_hold_before_exec_is_unsupported_before_the_command_is_touched() {
+        let mut cmd = blocker(false);
+        cmd.kill_on_drop(false);
+
+        let err = cmd
+            .spawn_suspended_with(crate::SuspendMode::HoldBeforeExec)
+            .expect_err("Windows cannot hold a child before exec");
+
+        let Error::Unsupported { op, .. } = &err else {
+            panic!("expected Unsupported, got {err:?}");
+        };
+        assert!(op.contains("HoldBeforeExec"), "{op}");
+        assert!(
+            !cmd.kill_on_drop_flag(),
+            "the refusal must leave kill_on_drop as it was"
+        );
+        assert!(
+            cmd.fds().contains_key(&crate::Fd::STDIN),
+            "a refusal before anything is taken must leave the stdio configuration in place"
+        );
+    }
+
     // The window =====
+
+    /// Both modes Windows holds give a child created suspended, and say so.
+    #[skuld::test]
+    fn windows_portable_and_start_suspended_report_start_suspended() {
+        for mode in [crate::SuspendMode::Portable, crate::SuspendMode::StartSuspended] {
+            let frozen = blocker(false).spawn_suspended_with(mode).expect("spawn suspended");
+            let thread = InitialThread::of(frozen.pid());
+            assert_eq!(frozen.suspension(), crate::Suspension::StartSuspended, "{mode:?}");
+            assert_eq!(thread.suspend_count(), 1, "{mode:?}: frozen until resumed");
+
+            let child = frozen.resume().expect("resume");
+
+            assert_eq!(thread.suspend_count(), 0, "{mode:?}: running after resume");
+            end(child);
+        }
+    }
 
     /// Suspend count 1 is the kernel's statement that the initial thread has run nothing.
     #[skuld::test]
@@ -489,7 +543,7 @@ mod on_windows {
                 assert!(err.fate().is_none(), "raw={raw}: nothing started, got {err:?}");
                 assert!(matches!(err, Error::Io(_)), "raw={raw}: got {err:?}");
                 assert_eq!(cmd.kill_on_drop_flag(), kill_on_drop, "raw={raw}");
-                assert!(!cmd.flags_request().suspended, "raw={raw}");
+                assert!(cmd.flags_request().suspended.is_none(), "raw={raw}");
             }
         }
     }
@@ -756,7 +810,7 @@ mod on_windows {
             drop(frozen);
 
             assert_eq!(cmd.kill_on_drop_flag(), kill_on_drop);
-            assert!(!cmd.flags_request().suspended);
+            assert!(cmd.flags_request().suspended.is_none());
             teardown.assert_reaps_killed();
         }
     }

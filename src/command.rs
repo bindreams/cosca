@@ -959,11 +959,11 @@ impl Command {
         &self.flags
     }
 
-    /// Set the suspended request, which only `spawn_suspended` makes, for the duration of one
+    /// Set the suspension request, which only `spawn_suspended_with` makes, for the duration of one
     /// spawn. Returns the previous value.
-    #[cfg(windows)]
-    pub(crate) fn set_suspended(&mut self, yes: bool) -> bool {
-        std::mem::replace(&mut self.flags.suspended, yes)
+    #[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
+    pub(crate) fn set_suspended(&mut self, suspension: Option<crate::Suspension>) -> Option<crate::Suspension> {
+        std::mem::replace(&mut self.flags.suspended, suspension)
     }
 
     /// Run this child elevated (admin/root). Sugar for `Backend::Auto` +
