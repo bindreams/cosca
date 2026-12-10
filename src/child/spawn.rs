@@ -1796,72 +1796,53 @@ fn inherit_end(slot: Fd, parent_std: ParentStd) -> Result<ChildEnd, Error> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsHandle;
-        // A null std handle (a GUI process's or a service's) is an absent end; so is -1, which `std`
-        // reports as null. `parent_std` decides null-ness, so this end and the caller's
-        // `STARTF_USESTDHANDLES` decision come from one read.
-        let live = parent_std.is_live(slot);
-        let owned = match slot {
-            Fd::STDIN => {
-                let s = std::io::stdin();
-                dup_std_handle(s.as_handle(), live)
-            }
-            Fd::STDOUT => {
-                let s = std::io::stdout();
-                dup_std_handle(s.as_handle(), live)
-            }
-            Fd::STDERR => {
-                let s = std::io::stderr();
-                dup_std_handle(s.as_handle(), live)
-            }
-            // fd >= 3 has no defined parent std stream to dup (mirrors the Unix arm). Retained design
-            // limit: the raw backend routes fd >= 3 inherit through here and rejects it too.
-            other => {
-                return Err(Error::Unsupported {
-                    op: format!("Stdio::inherit() on {other}"),
-                    platform: "windows",
-                    detail: "inherit on fd >= 3 has no defined parent stream; \
-                             use pipe/file/null instead"
-                        .into(),
-                    source: None,
-                })
-            }
+        // fd >= 3 has no defined parent std stream to dup (mirrors the Unix arm). Retained design
+        // limit: the raw backend routes fd >= 3 inherit through here and rejects it too.
+        let Some(raw) = parent_std.handle(slot) else {
+            return Err(Error::Unsupported {
+                op: format!("Stdio::inherit() on {slot}"),
+                platform: "windows",
+                detail: "inherit on fd >= 3 has no defined parent stream; \
+                         use pipe/file/null instead"
+                    .into(),
+                source: None,
+            });
         };
-        owned.map_err(Error::Io)
+        // A null std handle (a GUI process's or a service's) is an absent end; so is -1, which `std`
+        // reports as null.
+        if raw.is_null() {
+            return Ok(ChildEnd::absent());
+        }
+        // SAFETY: this process's std handle, borrowed for the dup as `std::io::Stdin::as_handle`
+        // borrows it.
+        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(raw) }
+            .try_clone_to_owned()
+            .map(ChildEnd::from)
+            .map_err(Error::Io)
     }
 }
 
-/// A dup of this process's std handle `h`; absent when `live` is false (it was null when
-/// [`ParentStd`] was read).
-#[cfg(windows)]
-fn dup_std_handle(h: std::os::windows::io::BorrowedHandle<'_>, live: bool) -> std::io::Result<ChildEnd> {
-    use std::os::windows::io::AsRawHandle;
-    if !live || h.as_raw_handle().is_null() {
-        return Ok(ChildEnd::absent());
-    }
-    h.try_clone_to_owned().map(ChildEnd::from)
-}
-
-/// Which of this process's stdin, stdout and stderr handles were non-null when a spawn began.
+/// This process's stdin, stdout and stderr handles as read when a spawn began.
 ///
-/// Read once per spawn: the inherited ends and the Windows `STARTF_USESTDHANDLES` decision both
-/// come from it, so a concurrent `SetStdHandle` cannot make them disagree. Empty off Windows.
+/// Read once per spawn: the inherited ends are dups of these handles and the Windows
+/// `STARTF_USESTDHANDLES` decision reads their null-ness, so a concurrent `SetStdHandle` cannot make
+/// them disagree. Empty off Windows.
 #[derive(Clone, Copy)]
 pub(crate) struct ParentStd {
     #[cfg(windows)]
-    live: [bool; 3],
+    handles: [std::os::windows::io::RawHandle; 3],
 }
 
 impl ParentStd {
     pub(crate) fn read() -> ParentStd {
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsHandle, AsRawHandle};
+            use std::os::windows::io::AsRawHandle;
             ParentStd {
-                live: [
-                    !std::io::stdin().as_handle().as_raw_handle().is_null(),
-                    !std::io::stdout().as_handle().as_raw_handle().is_null(),
-                    !std::io::stderr().as_handle().as_raw_handle().is_null(),
+                handles: [
+                    std::io::stdin().as_raw_handle(),
+                    std::io::stdout().as_raw_handle(),
+                    std::io::stderr().as_raw_handle(),
                 ],
             }
         }
@@ -1871,20 +1852,19 @@ impl ParentStd {
         }
     }
 
-    /// Whether the handle for std `slot` (0, 1 or 2) was non-null; `false` for any other slot,
-    /// which has no parent stream (`inherit_end` refuses it).
+    /// The handle read for std `slot` (0, 1 or 2), null when it was null; `None` for any other
+    /// slot, which has no parent stream.
     #[cfg(windows)]
-    pub(crate) fn is_live(self, slot: Fd) -> bool {
+    fn handle(self, slot: Fd) -> Option<std::os::windows::io::RawHandle> {
         usize::try_from(slot.raw())
             .ok()
-            .and_then(|i| self.live.get(i).copied())
-            .unwrap_or(false)
+            .and_then(|i| self.handles.get(i).copied())
     }
 
     /// Whether any of the three was non-null.
     #[cfg(windows)]
     pub(crate) fn any_live(self) -> bool {
-        self.live.iter().any(|&l| l)
+        self.handles.iter().any(|h| !h.is_null())
     }
 }
 

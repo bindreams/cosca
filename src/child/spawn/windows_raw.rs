@@ -129,7 +129,6 @@ pub(crate) fn spawn_raw(
         crate::command::flags::SpawnBackend::Raw,
     )
     .not_started()?;
-    debug_assert_eq!(plan.marker_env, spawn_env.marker_env, "the marker decision drifted");
 
     // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
     // have `CreateProcessW` read this process's cwd again.
@@ -280,12 +279,11 @@ pub(crate) struct SpawnEnv {
     /// as `GetEnvironmentVariableW` reads it.
     pub(crate) child: env_snapshot::EnvSnapshot,
     pub(crate) is_root: bool,
-    pub(crate) marker_env: bool,
 }
 
 /// Read this process's environment once and derive `cmd`'s [`SpawnEnv`] from it. The containment
-/// marker decision is the pure `windows_contain_setup` that `flags::windows_spawn` also makes, taken
-/// early so the image is resolved against the final environment, marker included.
+/// marker decision is made here, early, so the image is resolved against the final environment,
+/// marker included.
 pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     let snapshot = env_snapshot::EnvSnapshot::read()?;
     let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
@@ -304,7 +302,6 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
         snapshot,
         child: env_snapshot::EnvSnapshot::from_block(child_env.into_block()?),
         is_root,
-        marker_env,
     })
 }
 

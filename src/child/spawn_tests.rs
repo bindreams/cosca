@@ -2258,3 +2258,43 @@ fn piping_one_childs_stdout_into_anothers_stdin_delivers_the_bytes() {
     assert!(second.wait().expect("reap the reader").success());
     first.wait().expect("reap the writer");
 }
+
+/// An inherited std end is a dup of the handle [`super::ParentStd`] read, not of a second read: a
+/// `SetStdHandle(NULL)` after the read leaves the end present, as `STARTF_USESTDHANDLES` was decided.
+/// The `SetStdHandle` calls stand in for another thread's, made between the two in a real spawn; they
+/// change only this test's process, and the guard puts its stdin back.
+#[cfg(windows)]
+#[skuld::test]
+fn an_inherited_std_end_is_the_handle_parent_std_read() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use windows::Win32::Foundation::{CompareObjectHandles, HANDLE};
+    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_INPUT_HANDLE};
+
+    struct RestoreStdin(HANDLE);
+    impl Drop for RestoreStdin {
+        fn drop(&mut self) {
+            // SAFETY: the handle this process had as its stdin.
+            unsafe { SetStdHandle(STD_INPUT_HANDLE, self.0) }.expect("restore stdin");
+        }
+    }
+    let set_stdin = |h: RawHandle| {
+        // SAFETY: a handle this test owns for the call's duration, or null.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, HANDLE(h)) }.expect("SetStdHandle");
+    };
+
+    // SAFETY: a call with a plain argument.
+    let _restore = RestoreStdin(unsafe { GetStdHandle(STD_INPUT_HANDLE) }.expect("GetStdHandle"));
+    let file = tempfile::tempfile().expect("tempfile");
+    set_stdin(file.as_raw_handle());
+    let parent = super::ParentStd::read();
+    set_stdin(std::ptr::null_mut());
+
+    let end = super::inherit_end(crate::stdio::Fd::STDIN, parent).expect("inherit stdin");
+    assert!(
+        !end.as_raw_handle().is_null(),
+        "the end was decided absent by a second read of the std handle"
+    );
+    // SAFETY: both handles are open; `CompareObjectHandles` only reads them.
+    let same = unsafe { CompareObjectHandles(HANDLE(end.as_raw_handle()), HANDLE(file.as_raw_handle())) };
+    assert!(same.as_bool(), "the end is not a dup of the handle `ParentStd` read");
+}
