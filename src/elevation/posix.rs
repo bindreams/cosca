@@ -761,7 +761,6 @@ fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) 
 }
 
 /// [`rewrite_with`] on this host: its OS, its `PATH`, its privilege.
-// Consumed by the sync POSIX spawn arm (`crate::child::spawn::spawn`).
 pub(crate) fn rewrite(cmd: &mut Command) -> Result<PosixRewrite, Error> {
     rewrite_with(cmd, host_os(), |request| {
         Host::detect(request, std::env::var_os("PATH").as_deref(), is_elevated())
@@ -784,7 +783,7 @@ fn reject_structural(cmd: &Command, os: Os) -> Result<(), Error> {
 
 /// Gate, detect, plan, and build a DERIVED command. A request refused for its shape on `os` is
 /// refused before `detect` runs, so it never runs pkexec's version probe. `detect` answers the
-/// host for the sanitized request; nothing else is read. The caller's `Command`
+/// host for the sanitized request. Host state comes only from `detect`. The caller's `Command`
 /// `input`/`env_ops` are left untouched (non-destructive): the caller's fd 0-2 stdio is MOVED into
 /// the derived command (`ResolvedStdio::File` is not `Clone`).
 pub(crate) fn rewrite_with(

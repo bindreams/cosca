@@ -431,12 +431,12 @@ mod rewrite_tests {
 
     /// A request refused for its shape answers that refusal without being detected or planned.
     ///
-    /// Mutant: `rewrite_with` does not refuse it before detecting (the fd 3 request is detected, and
-    /// the plan wraps it).
+    /// Mutant: `rewrite_with` does not refuse it before detecting, or sanitizes first.
     #[skuld::test]
     fn a_request_refused_for_its_shape_is_neither_detected_nor_planned() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["id"])
+            .env("my.key", "1")
             .elevation_backend(Backend::Sudo)
             .elevation_auth(Auth::NonInteractive);
         c.fd(3, Stdio::pipe_out()).unwrap();
