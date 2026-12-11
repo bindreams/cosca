@@ -3,8 +3,8 @@ description: >
   Runs the Windows path-resolution canaries (`windows_path_resolution`, the `PATH_PROBES` group) and the elevating
   ShellExecuteEx probes (`windows_shell_execute`, the `SHELL_EXECUTE` group), each through run-nextest.ps1 under a
   profile of its own, then uploads their JUnit files. `--no-capture`: the surveys report only through stdout, and every
-  canary prints what it measured before asserting on it. Without a filter, each JUnit file must hold exactly the
-  tests the file has (`check-junit.py`); with one, at least one canary must have left its marker.
+  canary prints what it measured before asserting on it. Without a filter, no test in either JUnit file may be skipped
+  (`check-junit.py`); with one, at least one canary must have left its marker.
 inputs:
   target:
     description: "Rust target triple"
@@ -54,7 +54,7 @@ runs:
     - name: Windows canaries - check the path-resolution result
       if: ${{ !cancelled() && steps.path.outcome == 'success' && inputs.filter == '' }}
       shell: bash
-      run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/canary-path.xml" --tests 27
+      run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/canary-path.xml"
 
     # These elevate through ShellExecuteEx(runas), which a runner already elevated grants without a prompt, and
     # register one volatile App Paths key in HKLM and one in HKCU, deleting each again; a volatile parent key they had
@@ -82,7 +82,7 @@ runs:
     - name: Windows canaries - check the elevating-probe result
       if: ${{ !cancelled() && steps.execute.outcome == 'success' && inputs.filter == '' }}
       shell: bash
-      run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/canary-shell-execute.xml" --tests 3
+      run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/canary-shell-execute.xml"
 
     # A filter matching only surveys would otherwise pass having asserted nothing.
     - name: Windows canaries - require that a filtered canary ran

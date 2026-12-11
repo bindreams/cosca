@@ -22,8 +22,11 @@ filter = 'test(/(^|::)m[0-9]+_/)'
 success-output = "immediate"
 
 # Every nextest step in ci.yaml uploads this file as an artifact (the `upload-junit` action).
+# `.github/scripts/check-junit.py` fails a lane with a skipped test, but nextest leaves ignored tests out of the JUnit
+# file unless asked; every `ci-*` profile inherits the ask.
 [profile.ci.junit]
 path = "junit.xml"
+report-skipped = "ignored"
 
 # One profile per Unix step in ci.yaml (`.github/scripts/run-nextest.py` selects it through
 # `NEXTEST_PROFILE`), so a straggler from one step can only ever write that step's own JUnit file.
@@ -70,11 +73,6 @@ inherits = "ci"
 
 [profile.ci-elevation]
 inherits = "ci"
-
-# `.github/scripts/check-junit.py` fails a lane with a skipped test, but nextest leaves ignored tests out of the
-# JUnit file unless asked.
-[profile.ci-elevation.junit]
-report-skipped = "ignored"
 
 # M10 is a measurement: its output, the elevated child's cwd and environment, is the record, so it is printed on
 # success too.

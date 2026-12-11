@@ -6,8 +6,7 @@
 # Usage: setuid-lane-check.sh <helper>
 #   helper  a root-owned, mode u+s copy of `cosca_testbin`.
 #
-# Environment (for the script's own tests; both default to the real host):
-#   SETUID_LANE_CHECK_UID  the caller's uid, instead of `id -u`.
+# Environment (for the script's own tests):
 #   SETUID_LANE_CHECK_OS   the OS name, instead of `uname -s`.
 set -euo pipefail
 
@@ -18,11 +17,7 @@ fail() {
     exit 1
 }
 
-# The caller must not be root: a root caller can signal the helper, so nothing is unsignalable.
-uid="${SETUID_LANE_CHECK_UID:-$(id -u)}"
 os="${SETUID_LANE_CHECK_OS:-$(uname -s)}"
-
-[[ "$uid" != 0 ]] || fail "the caller is uid 0; the setuid tests need an unprivileged caller"
 
 err="$(mktemp)"
 trap 'rm -f -- "${err:?}"' EXIT

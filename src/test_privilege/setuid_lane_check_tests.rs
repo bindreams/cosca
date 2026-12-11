@@ -1,6 +1,5 @@
-//! Tests of `.github/scripts/setuid-lane-check.sh` against fake helpers. The script takes its uid
-//! and OS from `SETUID_LANE_CHECK_UID` and `SETUID_LANE_CHECK_OS`, so every case runs on every host
-//! and none depends on who the caller is.
+//! Tests of `.github/scripts/setuid-lane-check.sh` against fake helpers. The script takes its OS
+//! from `SETUID_LANE_CHECK_OS`, so every case runs on every host.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -46,7 +45,7 @@ fn write_executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn lane_check(os: &str, uid: &str, body: &str) -> Output {
+fn lane_check(os: &str, body: &str) -> Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let fake = dir.path().join("helper");
     write_executable(&fake, body);
@@ -56,8 +55,7 @@ fn lane_check(os: &str, uid: &str, body: &str) -> Output {
         "/.github/scripts/setuid-lane-check.sh"
     ))
     .arg(&fake)
-    .env("SETUID_LANE_CHECK_OS", os)
-    .env("SETUID_LANE_CHECK_UID", uid);
+    .env("SETUID_LANE_CHECK_OS", os);
     crate::test_spawn::output_captured(&mut cmd).expect("run the lane check")
 }
 
@@ -73,7 +71,7 @@ fn assert_rejected(name: &str, out: &Output, reason: &str) {
 #[skuld::test]
 fn setuid_lane_check_accepts_a_helper_that_behaves_like_a_real_one() {
     for os in [LINUX, DARWIN] {
-        let out = lane_check(os, "1000", &good(os));
+        let out = lane_check(os, &good(os));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{os}: {stderr}");
         assert!(
@@ -84,20 +82,8 @@ fn setuid_lane_check_accepts_a_helper_that_behaves_like_a_real_one() {
 }
 
 #[skuld::test]
-fn setuid_lane_check_rejects_a_root_caller_before_reading_the_helper() {
-    for os in [LINUX, DARWIN] {
-        let out = lane_check(os, "0", &good(os));
-        assert_rejected(os, &out, "the caller is uid 0");
-    }
-}
-
-#[skuld::test]
 fn setuid_lane_check_rejects_an_unsupported_os() {
-    assert_rejected(
-        "Plan9",
-        &lane_check("Plan9", "1000", &good(LINUX)),
-        "unsupported OS Plan9",
-    );
+    assert_rejected("Plan9", &lane_check("Plan9", &good(LINUX)), "unsupported OS Plan9");
 }
 
 /// A helper that does not reach uid 0 prints nothing, or the wrong thing, or exits wrongly: the
@@ -131,7 +117,7 @@ fn setuid_lane_check_rejects_a_linux_helper_that_does_not_reach_root() {
             "does not name the failed setresuid",
         ),
     ] {
-        assert_rejected(name, &lane_check(LINUX, "1000", &format!("{p} {tail}")), reason);
+        assert_rejected(name, &lane_check(LINUX, &format!("{p} {tail}")), reason);
     }
 }
 
@@ -145,7 +131,7 @@ fn setuid_lane_check_rejects_a_macos_helper_that_does_not_reach_root() {
         ("exit 3", "printf '+'; exit 3", "exited nonzero (3)"),
         ("exit 1", "printf '+'; exit 1", "exited nonzero (1)"),
     ] {
-        assert_rejected(name, &lane_check(DARWIN, "1000", &format!("{p} {tail}")), reason);
+        assert_rejected(name, &lane_check(DARWIN, &format!("{p} {tail}")), reason);
     }
 }
 

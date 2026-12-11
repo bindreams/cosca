@@ -445,10 +445,9 @@ which sends Ctrl+C or Ctrl+Break to every process on a console), selected by `SK
 job has a step of its own for it. So does `COSCA_TEST_WM_CLOSE` (the tests of `stop::send_wm_close`, which post
 `WM_CLOSE` to top-level windows of the desktop, open windows and a console, create desktops and a window station, and
 start a process on one of them), selected by `SKULD_LABELS=wm_close`, in a step of its own beside the proxy's. The `Test (windows/...)` jobs of `ci.yaml` select them by label, as does `windows-probes.yaml` (weekly, on dispatch).
-CI's test jobs turn each off through `.github/test-group-defaults.env` (a step appends it to `$GITHUB_ENV`) and opt in
-only in the step or job that runs it; `devvm/lane-env.sh` applies the same file in a Linux guest. `windows-probes.yaml`
-does not read the file: its workflow `env` block turns the four probe groups off itself, and the job or action step
-that runs a group opts it in.
+CI's test jobs turn each off through `.github/test-group-defaults.env` (the `test-group-defaults` action appends it to
+`$GITHUB_ENV`) and opt in only in the step that runs it, or, in a job that runs no other tests, in one step right after
+the defaults; `devvm/lane-env.sh` applies the same file in a Linux guest.
 
 **Why:** a test that can end in a destructive outcome, or does a visible operation on shared
 resources, harms or disturbs whatever machine it runs on when it goes wrong, so the sandbox, not the

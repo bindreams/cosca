@@ -1,0 +1,10 @@
+name: Apply the test group defaults
+description: >
+  Appends `.github/test-group-defaults.env`, comments and blank lines stripped, to `$GITHUB_ENV`, so the job's later
+  steps see the default-off test groups off. Run it right after the checkout.
+runs:
+  using: composite
+  steps:
+    - name: Apply the test group defaults
+      shell: bash
+      run: sed -e '/^#/d' -e '/^$/d' .github/test-group-defaults.env >> "$GITHUB_ENV"

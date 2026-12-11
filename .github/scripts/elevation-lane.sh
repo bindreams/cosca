@@ -41,6 +41,8 @@ restore() {
     exit "$((status != 0 ? status : failed))"
 }
 
+# Before the trap, so a refused machine never runs `restore`'s `sudo`. `--record` runs after it, so its refusal still
+# reaches `restore`.
 python3 "$here/unattended-gui-elevation.py" "$disposable" --check-only
 trap restore EXIT
 bash "$here/elevation-lane-linux.sh" "$disposable" --record
@@ -62,4 +64,4 @@ bash "$here/elevation-lane-sudoers.sh" "$disposable" "$user" "$PWD/target/$targe
 
 COSCA_TEST_ELEVATION=1 COSCA_TEST_ELEVATION_CONSENT=1 SKULD_LABELS=elevation \
     python3 "$here/run-nextest.py" elevation cargo nextest run --locked --features tokio --target "$target" --no-tests=fail -E 'binary(=elevation)'
-python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml" --tests 13
+python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml"

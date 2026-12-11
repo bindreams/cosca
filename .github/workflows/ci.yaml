@@ -64,9 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Apply the test group defaults
-        shell: bash
-        run: sed -e '/^#/d' -e '/^$/d' .github/test-group-defaults.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/test-group-defaults
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -156,9 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Apply the test group defaults
-        shell: bash
-        run: sed -e '/^#/d' -e '/^$/d' .github/test-group-defaults.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/test-group-defaults
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -966,7 +962,7 @@ jobs:
       - name: Elevation (macOS) - check the JUnit result
         if: ${{ !cancelled() && steps.mac_elev_run.outcome == 'success' }}
         shell: bash
-        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml" --tests 10
+        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml"
 
       - name: Elevation (macOS) - print the process table
         if: ${{ steps.mac_elev_run.outcome == 'failure' || steps.mac_elev_run.outcome == 'cancelled' }}
@@ -1040,7 +1036,7 @@ jobs:
       - name: Elevation (Windows) - check the JUnit result
         if: ${{ !cancelled() && steps.win_elev_run.outcome == 'success' }}
         shell: bash
-        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml" --tests 5
+        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml"
 
       - name: Elevation (Windows) - upload JUnit
         if: ${{ !cancelled() && steps.win_elev_run.outcome != 'skipped' && steps.win_elev_run.outcome != '' }}

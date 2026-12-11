@@ -26,8 +26,8 @@ What it changes, system-wide:
 
 These weaken the machine's security until reverted. Before it changes anything, the script writes the prior state to a
 state file (`/etc/cosca-unattended-gui-elevation-state.json`; Windows: `%ProgramData%\\cosca-unattended-gui-elevation-state.json`),
-and refuses to run when that file exists (a second run would save the changed state as the prior one). `--revert`
-restores exactly the saved state and removes the file. It does
+and refuses, before any change, when that file exists (a second run would save the changed state as the prior one).
+`--revert` restores exactly the saved state and removes the file. It does
 nothing when there is no state file, and refuses a state file written for another OS or another `--user` (Linux
 needs `--user` to revert, too). Reverting:
 
@@ -417,8 +417,6 @@ def main(
         os.unlink(state_path)
         print(f"unattended GUI elevation reverted on {system}")
         return
-    if os.path.exists(state_path):
-        sys.exit(f"refusing: {state_path} exists, so an enable already ran here; run --revert first")
     action(args.user, lambda prior: write_state(state_path, system, args.user, prior))
     print(f"unattended GUI elevation enabled on {system}")
 

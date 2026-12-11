@@ -55,12 +55,6 @@ permissions:
   contents: read
 
 env:
-  # The probe groups (principle 9) are off unless a step below opts in; each runner is the sandbox
-  # that consent requires.
-  COSCA_TEST_PATH_PROBES: "0"
-  COSCA_TEST_SHELL_EXECUTE: "0"
-  COSCA_TEST_SHELL_PROBES: "0"
-  COSCA_TEST_ELEVATION_ROUTES: "0"
   # `.config/nextest.toml`, ci.yaml, the devvm provision scripts and `devvm/cosca-linux.devvm.yaml` carry the same
   # nextest version; Renovate moves them together (.github/renovate.json).
   NEXTEST_VERSION: "0.9.151"
@@ -83,6 +77,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/test-group-defaults
       - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
@@ -118,15 +113,17 @@ jobs:
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    env:
-      COSCA_TEST_SHELL_PROBES: "1"
-      COSCA_TEST_SHELL_PROBES_CONSENT: "1"
-      COSCA_TEST_ELEVATION_ROUTES: "1"
-      COSCA_TEST_ELEVATION_ROUTES_CONSENT: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/test-group-defaults
+      # The job runs only these two groups. Its later `$GITHUB_ENV` values replace the defaults' zeros.
+      - name: Opt in to the probe groups
+        shell: bash
+        run: |
+          printf '%s\n' COSCA_TEST_SHELL_PROBES=1 COSCA_TEST_SHELL_PROBES_CONSENT=1 \
+            COSCA_TEST_ELEVATION_ROUTES=1 COSCA_TEST_ELEVATION_ROUTES_CONSENT=1 >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
