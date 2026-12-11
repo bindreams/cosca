@@ -332,9 +332,11 @@ impl Child {
 
     /// Whether the child is still running, read through the child's own handle, with or without an
     /// [`id`](Self::id): a recycled pid never reads as alive. An exited child that has not been
-    /// reaped is dead. [`crate::identity::Liveness::Unknown`] when the OS refuses the query: the
-    /// handle of a UAC-elevated child may not be readable by an unelevated parent, and the honest
-    /// answer there is not "dead".
+    /// reaped is dead, and an exit this handle's wait recorded is dead without asking the OS.
+    /// [`crate::identity::Liveness::Unknown`] when the OS read fails: on macOS a refused read of the
+    /// child's unique id or state (a sandbox or MACF policy may refuse it) or a failed `poll` of its
+    /// exit watch, on Linux a failed `poll`
+    /// of its pidfd, on Windows a failed wait on its handle.
     pub fn is_alive(&self) -> crate::identity::Liveness {
         self.proc.liveness().unwrap_or_else(|e| {
             log::debug!(

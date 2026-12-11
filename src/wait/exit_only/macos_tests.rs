@@ -3,7 +3,10 @@
 //! unique-id checks of a peek. The helpers at the top are shared with the `OwnedChild` macOS tests.
 
 use crate::child::spawn::identity_macos_tests::reap_by_pid;
-use crate::identity::{short_info_held_by, FakeKernel, HostKernel, Kernel as _, ReadErr, UniqInfo, UniqRead, LAUNCHD};
+use crate::identity::{
+    short_info_held_by, FakeKernel, HostKernel, Kernel as _, ReadErr, UniqInfo, UniqRead, LAUNCHD, PROC_FLAG_INEXIT,
+    PROC_FLAG_TRACED,
+};
 use crate::os_process::child::{adopted_blocker, Foreign, OsChild, PeekOutcome};
 use crate::test_child::wait_until_zombie;
 use crate::wait::exit_only::{self, Target};
@@ -32,11 +35,22 @@ pub(crate) fn echild_yet_resolvable() -> (u32, u64) {
 
 /// A kernel that reads `pid`'s parent as `ppid` for its next `reads` parent reads, its state as the
 /// host's, and is the host's otherwise: `pid` is held by `ppid`, as a tracer holds a child (not
-/// launchd), or launchd holds a zombie whose tracer died (XNU reparented it).
+/// launchd), or launchd holds a zombie whose tracer died (XNU reparented it). The flags are
+/// [`hold_flags`]'s.
 pub(crate) fn parent_reads(pid: u32, ppid: u32, reads: usize) -> FakeKernel<'static> {
     (0..reads).fold(FakeKernel::over(&HostKernel), |kernel, _| {
-        kernel.on_short_bsd(pid, Ok(short_info_held_by(pid, ppid)))
+        kernel.on_short_bsd(pid, Ok(short_info_held_by(pid, ppid, hold_flags(ppid))))
     })
+}
+
+/// The flags a child of this process has while `holder` holds it: none for this process, exiting for
+/// launchd (its tracer died during its exit), traced for any other process.
+pub(crate) fn hold_flags(holder: u32) -> u32 {
+    match holder {
+        LAUNCHD => PROC_FLAG_INEXIT,
+        us if us == std::process::id() => 0,
+        _ => PROC_FLAG_TRACED,
+    }
 }
 
 /// The tracer's pid in the parent reads of a process [`parent_reads`] states as held by a tracer.

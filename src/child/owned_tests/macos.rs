@@ -13,14 +13,16 @@ use super::fixtures::{status, try_wait, wait_status, Blocker};
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{exit_record, short_info_held_by, FakeKernel, HostKernel, Kernel, UniqRead, LAUNCHD};
+use crate::identity::{exit_record, short_info, short_info_held_by, FakeKernel, HostKernel, Kernel, UniqRead, LAUNCHD};
 use crate::os_process::child::Foreign;
 use crate::os_process::macos::child::MacosChild;
 use crate::os_process::macos::kqueue::test_hooks;
 use crate::os_process::macos::ExitWatch;
 use crate::signal::Sig;
 use crate::test_groups::{setuid, Group};
-use crate::wait::exit_only::macos_tests::{assert_zombie_consumed, echild_yet_resolvable, found, unique_of};
+use crate::wait::exit_only::macos_tests::{
+    assert_zombie_consumed, echild_yet_resolvable, found, hold_flags, unique_of,
+};
 
 fn far() -> Instant {
     Instant::now() + Duration::from_secs(3600)
@@ -320,11 +322,14 @@ pub(super) fn watch(kernel: impl Kernel + Send + 'static, pid: u32, unique: u64)
 }
 
 /// `pid`'s parent reads as `holder` says at each read, and its state as the host's: who holds the
-/// child, as a tracer, launchd or this process does, is a value the test changes.
+/// child, as a tracer, launchd or this process does, is a value the test changes. The flags are
+/// [`hold_flags`]'s.
 fn held_by_whom(pid: u32, holder: &Arc<AtomicU32>) -> FakeKernel<'static> {
     let holder = Arc::clone(holder);
-    FakeKernel::over(&HostKernel)
-        .on_every_short_bsd(pid, move || Ok(short_info_held_by(pid, holder.load(Ordering::SeqCst))))
+    FakeKernel::over(&HostKernel).on_every_short_bsd(pid, move || {
+        let holder = holder.load(Ordering::SeqCst);
+        Ok(short_info_held_by(pid, holder, hold_flags(holder)))
+    })
 }
 
 /// A child whose tracer dies while the child is exiting: XNU sends the child's `NOTE_EXIT` and
@@ -840,46 +845,38 @@ fn a_try_wait_that_drains_note_exit_then_a_wait_still_returns() {
     assert!(kernel.all_rows_taken(), "the try_wait and the wait must each peek");
 }
 
-/// A child whose exit watch has fired and whose confirming read is refused is `Dead` when the reap
-/// peek shows its exit record: `liveness` does not fail where the record answers, as it did not
-/// before the watch was confirmed by a read.
-///
-/// The confirming read is the first unique-id read, so the row refuses it; the peek's id check
-/// after it is the host's.
-///
-/// Mutant: `OwnedChild::liveness` propagates the refusal of `exited` without asking the peek; or
-/// answers `Dead` without the confirming read, leaving the row for the `try_wait`.
-#[skuld::test]
-fn a_refused_confirmation_is_dead_when_the_peek_shows_the_exit_record() {
-    let (mut b, _) =
-        Blocker::spawn_over(|pid, _| FakeKernel::over(&HostKernel).on_unique_info(pid, UniqRead::Refused(libc::EPERM)));
-    b.end_child_and_confirm_exit();
-    assert!(
-        matches!(b.owned.liveness(), Ok(crate::identity::Liveness::Dead)),
-        "the exit record is visible whatever the confirming read says"
-    );
-    let reaped = status(try_wait(&b.owned));
-    assert!(reaped.success(), "{reaped:?}");
-}
-
 /// A child whose exit watch has fired while it runs and whose confirming read is refused is the
-/// refusal, not `Alive`, when the peek reads it running: a running peek proves nothing (a tracer can
-/// hold the zombie). The registration refusal stands in for the early edge, and the confirming read
-/// is the first unique-id read, so the row refuses it.
+/// refusal, not `Alive`. The registration refusal stands in for the early edge, and the confirming
+/// read is the first unique-id read, so the row refuses it.
 ///
-/// Mutant: `OwnedChild::liveness` answers `Alive` for a child the peek reads running.
+/// Mutant: `OwnedChild::liveness` answers `Alive` or `Dead` for an edge that failed.
 #[skuld::test]
-fn a_refused_confirmation_is_the_refusal_when_the_peek_reads_the_child_running() {
+fn a_refused_confirmation_is_the_refusal() {
     let (b, kernel) = Blocker::spawn_over(|pid, _| {
         FakeKernel::over(&HostKernel)
             .on_subscribe_refused(ExitWatch::registration(pid), libc::ESRCH)
             .on_unique_info(pid, UniqRead::Refused(libc::EPERM))
     });
-    let err = b.owned.liveness().expect_err("a running peek does not answer");
+    let err = b.owned.liveness().expect_err("a refused edge is the refusal");
     assert!(matches!(err, Error::Unassessable { .. }), "{err:?}");
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
     assert!(
         kernel.all_rows_taken(),
         "the adoption's registration was refused, and the confirming read was refused"
     );
+}
+
+/// A child this process holds that is a zombie while its exit watch has not fired is `Dead`. XNU's
+/// hand-back from a tracer leaves this window (see `ExitWatch::look`). This process's own pid stands
+/// in for the child, so its watch never fires; the row states this process as its parent, and the
+/// zombie state.
+///
+/// Mutant: an unfired watch on a child this process holds is `Running` without reading its state:
+/// `Alive`.
+#[skuld::test]
+fn a_zombie_held_by_us_before_its_watch_fires_is_dead() {
+    let (pid, unique) = echild_yet_resolvable();
+    let kernel = FakeKernel::over(&HostKernel).on_short_bsd(pid, Ok(short_info(std::process::id(), libc::SZOMB)));
+    let owned = watch(kernel, pid, unique);
+    assert_eq!(owned.liveness().expect("liveness"), crate::identity::Liveness::Dead);
 }

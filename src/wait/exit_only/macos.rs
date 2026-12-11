@@ -108,10 +108,10 @@ pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(Pe
         // child (dropped) is not reaped by pid, so a hand-back leaves the zombie.
         PeekOutcome::Foreign(Foreign::Gone) => match held_by(kernel, pid, unique) {
             Held::Other => Ok((PeekOutcome::Foreign(Foreign::Other), None)),
-            Held::Parent(ppid) if ppid == LAUNCHD => Ok((PeekOutcome::Foreign(Foreign::Orphaned), None)),
+            Held::Parent { ppid, .. } if ppid == LAUNCHD => Ok((PeekOutcome::Foreign(Foreign::Orphaned), None)),
             // A tracer detached between the two reads: our child again.
-            Held::Parent(ppid) if ppid == std::process::id() => Ok((PeekOutcome::Running, None)),
-            Held::Parent(tracer) => Ok((PeekOutcome::Running, Some(tracer))),
+            Held::Parent { ppid, .. } if ppid == std::process::id() => Ok((PeekOutcome::Running, None)),
+            Held::Parent { ppid: tracer, .. } => Ok((PeekOutcome::Running, Some(tracer))),
             // `ESRCH` with `arg = 1` is a reap: a process resolves from `P_REF_DEAD` until then.
             Held::Gone => Ok((peeked, None)),
             // A MACF denial: not ours to see. A caller that treats `Running` as "this is our

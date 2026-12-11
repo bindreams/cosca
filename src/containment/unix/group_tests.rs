@@ -593,7 +593,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     let pid = child.id();
 
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
-        .on_kinfo(pid, crate::identity::kinfo::kinfo_proc::of_host_with_exit(pid, true));
+        .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, true)));
     let refused = crate::signal::seams::refuse_kills();
     let mut killed = Vec::new();
     let state = super::converge(
@@ -621,7 +621,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
     let pid = child.id();
 
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
-        .on_kinfo(pid, crate::identity::kinfo::kinfo_proc::of_host_with_exit(pid, false));
+        .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, false)));
     let refused = crate::signal::seams::refuse_kills();
     let mut killed = Vec::new();
     let state = super::converge(

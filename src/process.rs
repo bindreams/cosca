@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::identity::{Liveness, ProcessId, RawPid};
-use crate::os_process::{Exit, OsProcess};
+use crate::os_process::OsProcess;
 
 #[path = "process/graceful.rs"]
 mod graceful;
@@ -92,12 +92,11 @@ impl Process {
 
     /// Whether the process is still running (zombie-exclusive), read through the handle.
     /// [`Liveness::Dead`] once it has exited, [`Liveness::Unknown`] when the look fails (on
-    /// Windows, a handle without `SYNCHRONIZE` on a process that has not exited).
+    /// Windows, a handle without `SYNCHRONIZE` on a process that has not exited; on macOS, a refused
+    /// read of its unique id or state, or a failed `poll` of its exit watch).
     pub fn is_alive(&self) -> Liveness {
         match self.os.exited() {
-            Ok(Exit::Exited) => Liveness::Dead,
-            // The exit edge has fired but the process is not yet a zombie.
-            Ok(Exit::Running(_) | Exit::Recheck) => Liveness::Alive,
+            Ok(exit) => exit.liveness(),
             Err(e) => {
                 log::debug!(
                     "is_alive: reading the exit state of pid {} failed: {report}",
@@ -117,7 +116,7 @@ impl Process {
     /// process runs (`ERROR_ACCESS_DENIED`). On macOS the first look at the process (a wait, a
     /// timed wait or [`is_alive`](Self::is_alive)) arms its exit watch, a kqueue, so a wait there
     /// can also fail with [`Error::Io`] when the kqueue cannot be created or armed (`EMFILE`), or
-    /// [`Error::Unassessable`] when the process's unique id cannot be read.
+    /// [`Error::Unassessable`] when the process's unique id or state cannot be read.
     pub fn wait(&self) -> Result<(), Error> {
         let exited = crate::os_process::drive::exited_held(&*self.os, None)?;
         debug_assert!(exited);

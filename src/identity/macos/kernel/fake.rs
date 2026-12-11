@@ -456,12 +456,34 @@ pub(crate) fn short_info(ppid: u32, status: u32) -> libc::proc_bsdshortinfo {
     info
 }
 
-/// The host's short BSD info of the live process `pid`, stating only that `ppid` holds it: its state
-/// stays the host's, so a read of the state is not answered by the test.
-pub(crate) fn short_info_held_by(pid: RawPid, ppid: u32) -> libc::proc_bsdshortinfo {
-    let mut info = super::HostKernel
+/// The host's short BSD info of the live process `pid`.
+fn host_short_info(pid: RawPid) -> libc::proc_bsdshortinfo {
+    super::HostKernel
         .short_bsd(pid)
-        .unwrap_or_else(|e| panic!("pid {pid} is live and has a short BSD info: {e:?}"));
+        .unwrap_or_else(|e| panic!("pid {pid} is live and has a short BSD info: {e:?}"))
+}
+
+/// The host's short BSD info of the live process `pid`, stating only that `ppid` holds it and which
+/// of `PROC_FLAG_TRACED` and `PROC_FLAG_INEXIT` are set (those in `flags`): its state stays the host's,
+/// so a read of the state is not answered by the test.
+pub(crate) fn short_info_held_by(pid: RawPid, ppid: u32, flags: u32) -> libc::proc_bsdshortinfo {
+    use crate::identity::{PROC_FLAG_INEXIT, PROC_FLAG_TRACED};
+    let mut info = host_short_info(pid);
     info.pbsi_ppid = ppid;
+    info.pbsi_flags = (info.pbsi_flags & !(PROC_FLAG_TRACED | PROC_FLAG_INEXIT)) | flags;
+    info
+}
+
+/// The host's short BSD info of the live process `pid`, stating its exit: `PROC_FLAG_INEXIT` set when
+/// `begun` and clear otherwise, and `SRUN` either way, as measured at every `EPERM` the token send
+/// answered to an exiting child (the process is not yet a zombie).
+pub(crate) fn short_info_with_exit(pid: RawPid, begun: bool) -> libc::proc_bsdshortinfo {
+    let mut info = host_short_info(pid);
+    info.pbsi_status = libc::SRUN;
+    if begun {
+        info.pbsi_flags |= crate::identity::PROC_FLAG_INEXIT;
+    } else {
+        info.pbsi_flags &= !crate::identity::PROC_FLAG_INEXIT;
+    }
     info
 }

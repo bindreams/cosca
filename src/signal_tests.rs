@@ -235,10 +235,8 @@ mod macos {
         for sig in crate::test_support::kill_and_two_graceful_signals() {
             let child = blocker();
             let identity = unique_id_of(child.id());
-            let kernel = FakeKernel::over(&HostKernel).on_kinfo(
-                child.id(),
-                crate::identity::kinfo::kinfo_proc::of_host_with_exit(child.id(), true),
-            );
+            let kernel = FakeKernel::over(&HostKernel)
+                .on_short_bsd(child.id(), Ok(crate::identity::short_info_with_exit(child.id(), true)));
             let refused = crate::signal::seams::refuse_kills();
             let sent = via_audit_token(&kernel, child.id(), identity, sig);
             drop(refused);

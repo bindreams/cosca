@@ -174,6 +174,36 @@ fn a_look_that_fails_returns_the_error_and_stays_n() {
     assert!(matches!(try_wait(&child), Ok(ChildWaitOutcome::Exited(_))));
 }
 
+// Liveness =====
+
+/// `liveness` answers from the exit edge alone. The fake states no peek, so a peek fails the test.
+///
+/// Mutant: a peek after a running edge, or one that answers in place of a failed edge.
+#[skuld::test]
+fn liveness_is_the_exit_edge_alone() {
+    use crate::identity::Liveness;
+    use crate::os_process::fake::Answer;
+    let liveness = |edge| OwnedChild::new(Box::new(FakeProcess::new([edge])), None).liveness();
+    assert_eq!(liveness(Answer::Exited).expect("an exited edge"), Liveness::Dead);
+    assert_eq!(liveness(Answer::Running).expect("a running edge"), Liveness::Alive);
+    let err = liveness(Answer::Err(KIND)).expect_err("a failed edge");
+    assert!(is_the_scripted_failure(&err), "{err:?}");
+}
+
+/// An exit this handle's wait recorded is `Dead` without asking the OS: the edge, which would fail,
+/// is not read.
+///
+/// Mutant: `liveness` reads the edge after a recorded exit, and answers its error.
+#[skuld::test]
+fn liveness_after_a_recorded_exit_is_dead_without_the_edge() {
+    use crate::identity::Liveness;
+    use crate::os_process::fake::Answer;
+    let fake = FakeProcess::new([Answer::Err(KIND)]).reaps([ReapAnswer::Exited(exit())]);
+    let child = OwnedChild::new(Box::new(fake), None);
+    status(try_wait(&child));
+    assert_eq!(child.liveness().expect("the recorded exit"), Liveness::Dead);
+}
+
 // Signal =====
 
 /// `signal` during a parked wait goes to the OS at once and never blocks on the `Condvar`;

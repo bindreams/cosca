@@ -303,43 +303,19 @@ impl OwnedChild {
         self.peek_locked(&self.lock())
     }
 
-    /// Whether the child is running, answered from its exit edge (see
-    /// [`OsProcess::exited`](crate::os_process::OsProcess::exited)), so a zombie only a tracer sees
-    /// is `Dead`. The reap peek is read only where the edge is silent: an exit record or a reap
-    /// elsewhere.
+    /// Whether the child is running: `Dead`, without asking the OS, once this handle's wait has recorded
+    /// the exit; otherwise what its exit edge shows
+    /// ([`OsProcess::exited`](crate::os_process::OsProcess::exited)), as for [`Process::is_alive`].
+    /// A failed edge is the error.
     ///
-    /// An edge that fired and could not be confirmed (`exited` failed) is answered by the peek where
-    /// the peek can: an exit record or a reap elsewhere is `Dead`; otherwise the failure stands,
-    /// also when the peek reads the child running, which proves nothing (a tracer can hold the
-    /// zombie, which the real parent's `waitid` does not see). A `Recheck` (the exit watch fired, and
-    /// the process is not yet a zombie, or another process holds the running child) answers `Alive`
-    /// until the zombie, as `ProcessId::is_alive` does, unless the peek shows the exit record.
+    /// [`Process::is_alive`]: crate::Process::is_alive
     pub(crate) fn liveness(&self) -> Result<crate::identity::Liveness, Error> {
-        use crate::identity::Liveness;
-        use crate::os_process::Exit;
-        match self.os.exited() {
-            Ok(Exit::Exited) => return Ok(Liveness::Dead),
-            Ok(Exit::Running(_) | Exit::Recheck) => {}
-            Err(refused) => {
-                return match self.peek() {
-                    Ok(PeekOutcome::Exit(_) | PeekOutcome::Foreign(_)) => Ok(Liveness::Dead),
-                    Ok(PeekOutcome::Running) => Err(refused),
-                    Err(peek) => {
-                        log::debug!(
-                            "liveness: child {:?}: the exit confirmation was refused ({}), and the peek behind it failed too ({})",
-                            self.pid(),
-                            crate::error::Report(&refused),
-                            crate::error::Report(&peek)
-                        );
-                        Err(refused)
-                    }
-                };
-            }
-        }
-        Ok(match self.peek()? {
-            PeekOutcome::Exit(_) | PeekOutcome::Foreign(_) => Liveness::Dead,
-            PeekOutcome::Running => Liveness::Alive,
-        })
+        let exit = if self.exit_seen() {
+            crate::os_process::Exit::Exited
+        } else {
+            self.os.exited()?
+        };
+        Ok(exit.liveness())
     }
 
     /// Whether the root is still this handle's child to act on, from the handle's own evidence: always

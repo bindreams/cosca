@@ -216,13 +216,14 @@ fn a_zombie_a_tracer_holds_has_exited_for_the_grace_watch_before_the_hand_back(
 /// hold is the real state, and its record reads as launchd's zombie while the watch looks, as when the
 /// tracer died while the tracee was exiting.
 ///
-/// Mutant: the look reads past the exit watch only for a parent that is a tracer, not for launchd.
+/// Mutant: the look decides from the parent and the exit flag before the zombie state, so launchd
+/// holding it exiting is `Recheck`.
 #[skuld::test]
 fn a_zombie_launchd_holds_has_exited_for_the_grace_watch_at_once(#[fixture(tracer_group)] _group: &Group) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    use crate::identity::{short_info, FakeKernel, LAUNCHD};
+    use crate::identity::{short_info, FakeKernel, LAUNCHD, PROC_FLAG_INEXIT};
 
     let kernel = Arc::new(FakeKernel::over(&HostKernel));
     let (tracee, stdin) = held_over(Arc::clone(&kernel));
@@ -232,7 +233,9 @@ fn a_zombie_launchd_holds_has_exited_for_the_grace_watch_at_once(#[fixture(trace
         let launchd_holds = Arc::clone(&launchd_holds);
         move || {
             if launchd_holds.load(Ordering::SeqCst) {
-                Ok(short_info(LAUNCHD, libc::SZOMB))
+                let mut zombie = short_info(LAUNCHD, libc::SZOMB);
+                zombie.pbsi_flags = PROC_FLAG_INEXIT;
+                Ok(zombie)
             } else {
                 HostKernel.short_bsd(pid)
             }

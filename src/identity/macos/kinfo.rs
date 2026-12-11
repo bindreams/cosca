@@ -2,7 +2,7 @@
 //! cross-user processes (libproc's `PROC_PIDTBSDINFO` does not), and reads a zombie's `p_stat`
 //! and `p_flag`. libc has no apple
 //! definition for these structs, so this is a minimal faithful local one. Only
-//! `p_un.p_starttime`, `p_stat`, `p_oppid` and `eproc.e_ppid` are read, and in tests `eproc.e_jobc`;
+//! `p_un.p_starttime`, `p_flag`, `p_stat`, `p_oppid` and `eproc.e_ppid` are read, and in tests `eproc.e_jobc`;
 //! everything else is layout.
 //! Layout is triple-checked: the compile-time size tripwires below, the kernel-size oracle,
 //! and the token-vs-libproc / ppid-vs-libproc oracles (kinfo_tests.rs).
@@ -70,22 +70,6 @@ impl kinfo_proc {
         };
         record.kp_proc.p_oppid = oppid;
         record.set_e_ppid(ppid);
-        record
-    }
-
-    /// The host's record of the live process `pid`, stating its exit: `P_WEXIT` set when `begun` and
-    /// clear otherwise, and `p_stat` `SRUN` either way, as measured at every `EPERM` the token send
-    /// answered to an exiting child (the process is not yet a zombie).
-    pub(crate) fn of_host_with_exit(pid: RawPid, begun: bool) -> kinfo_proc {
-        let (Resolved::Found(mut record), _) = super::kernel::HostKernel.kinfo(pid) else {
-            panic!("pid {pid} is live and has a kinfo_proc");
-        };
-        record.kp_proc.p_stat = libc::SRUN as libc::c_char;
-        if begun {
-            record.kp_proc.p_flag |= P_WEXIT;
-        } else {
-            record.kp_proc.p_flag &= !P_WEXIT;
-        }
         record
     }
 }
@@ -183,12 +167,12 @@ pub(crate) const P_SYSTEM: libc::c_int = 0x00000200;
 /// whose children its exit had moved.
 pub(crate) const P_WEXIT: libc::c_int = 0x0000_2000;
 
-/// How far a process's exit has gone, as `kinfo_proc` shows it.
+/// How far a process's exit has gone, as `kinfo_proc` or `PROC_PIDT_SHORTBSDINFO` shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitState {
-    /// `P_WEXIT` is clear and the process is not a zombie.
+    /// `P_LEXIT` is clear and the process is not a zombie.
     Running,
-    /// `P_WEXIT` is set and the process is not yet a zombie.
+    /// `P_LEXIT` is set (`P_WEXIT`, `PROC_FLAG_INEXIT`) and the process is not yet a zombie.
     Exiting,
     /// `p_stat` is `SZOMB`: exited and not reaped.
     Zombie,

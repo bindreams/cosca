@@ -39,9 +39,9 @@ pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
     /// Look at the process once, without blocking. A [`Exit::Running`] look carries what to wait
     /// on for the next change; the wait ends on any change, so look again after it. On macOS
     /// [`Exit::Exited`] means the process is a zombie or gone, not merely that its `NOTE_EXIT` has
-    /// fired; [`ProcessId::is_alive`] never reads `Alive` afterwards. A child another process holds
-    /// (its tracer, or launchd) gets no `NOTE_EXIT` until it is handed back, so its look reads the zombie
-    /// itself.
+    /// fired; [`ProcessId::is_alive`] never reads `Alive` afterwards. XNU withholds `NOTE_EXIT` from
+    /// this process while a tracer holds the process, or launchd after its tracer died, so the look
+    /// reads the zombie itself.
     fn exited(&self) -> Result<Exit<'_>, Error>;
 
     /// What one wait for the process's exit loops on ([`drive::exited_until`]): its own `Waitable`,
@@ -68,14 +68,25 @@ pub(crate) enum Exit<'a> {
     Exited,
     Running(WaitFor<'a>),
     /// macOS: the exit edge has fired but the process is not yet a zombie (or gone), or no edge will
-    /// come (another process holds the child), and nothing will signal the change: look again after a
-    /// backoff. A look that only asks whether it runs
-    /// reads this as running.
+    /// come (XNU withholds it while a tracer, or launchd after the tracer died, holds the process), and
+    /// nothing will signal the change:
+    /// look again after a backoff. A look that only asks whether it runs reads this as running.
     #[cfg_attr(
         not(target_os = "macos"),
         allow(dead_code, reason = "only macOS's exit edge precedes the state the exit is read in")
     )]
     Recheck,
+}
+
+impl Exit<'_> {
+    /// Whether the look found the process running; a [`Exit::Recheck`] counts as running.
+    pub(crate) fn liveness(&self) -> crate::identity::Liveness {
+        use crate::identity::Liveness;
+        match self {
+            Exit::Exited => Liveness::Dead,
+            Exit::Running(_) | Exit::Recheck => Liveness::Alive,
+        }
+    }
 }
 
 /// What to block or register on to learn that a running process may have changed. Spurious
@@ -225,3 +236,7 @@ pub(crate) fn terminate(p: &dyn OsProcess) -> Result<(), Error> {
 pub(crate) fn terminate(_p: &dyn OsProcess) -> Result<(), Error> {
     Err(Error::terminate_unsupported())
 }
+
+#[cfg(test)]
+#[path = "os_process_tests.rs"]
+mod os_process_tests;

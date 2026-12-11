@@ -59,6 +59,13 @@ const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 // `libc::PROC_PIDT_SHORTBSDINFO` is also `NO_CHECK_SAME_USER`, unlike `PROC_PIDTBSDINFO`, which is
 // refused for any process whose effective uid is not ours.
 
+/// `pbsi_flags` bit, `proc_info.h`: `P_LTRACED`, a tracer holds the process. Not in `libc`.
+pub(crate) const PROC_FLAG_TRACED: u32 = 2;
+
+/// `pbsi_flags` bit, `proc_info.h`: `P_LEXIT`, the process's exit has begun. Never cleared. Not in
+/// `libc`.
+pub(crate) const PROC_FLAG_INEXIT: u32 = 4;
+
 /// `struct proc_uniqidentifierinfo` (`proc_info_private.h`, 56 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -157,8 +164,13 @@ pub(crate) fn own_unique_id() -> Result<u64, i32> {
 /// What [`held_by`] saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Held {
-    /// The process still has the expected unique id, and this parent pid.
-    Parent(u32),
+    /// The process still has the expected unique id. `ppid` holds it now; `traced` is whether a
+    /// tracer holds it ([`PROC_FLAG_TRACED`]); `exit` is how far its exit has gone.
+    Parent {
+        ppid: u32,
+        traced: bool,
+        exit: kinfo::ExitState,
+    },
     /// The pid names another process now.
     Other,
     /// Reaped.
@@ -167,95 +179,52 @@ pub(crate) enum Held {
     Refused(i32),
 }
 
-/// The parent pid of the process whose unique id is `expected`. The parent is read through
-/// `PROC_PIDT_SHORTBSDINFO`, between two unique-id reads: the same id before and after proves the
-/// parent read was of that process, because a unique id is never reused.
+/// Who holds the process whose unique id is `expected`, and how far its exit has gone, from one
+/// `PROC_PIDT_SHORTBSDINFO` read between two unique-id reads: the same id before and after proves the
+/// read was of that process, because a unique id is never reused. The read never waits on an exec in
+/// transit (see [`pidinfo`]).
 pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
-    match short_read(kernel, pid, expected, |pid| short_ppid(kernel, pid)) {
-        Ok(ppid) => Held::Parent(ppid),
-        Err(Mismatch::Other) => Held::Other,
-        Err(Mismatch::Gone) => Held::Gone,
-        Err(Mismatch::Refused(errno)) => Held::Refused(errno),
-    }
-}
-
-/// Whether the process whose unique id is `expected` has exited, read as a zombie
-/// (`PROC_PIDT_SHORTBSDINFO`'s `SZOMB`) between two unique-id reads, as in [`held_by`]. A pid that
-/// names another process now, or none, has had its process reaped: exited. `Err` is the errno of a
-/// refused read.
-pub(crate) fn has_exited(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Result<bool, i32> {
-    match short_read(kernel, pid, expected, |pid| short_status(kernel, pid)) {
-        Ok(status) => Ok(status == libc::SZOMB),
-        Err(Mismatch::Other | Mismatch::Gone) => Ok(true),
-        Err(Mismatch::Refused(errno)) => Err(errno),
-    }
-}
-
-/// How far the exit of the process whose unique id is `expected` has gone, read from its
-/// `kinfo_proc` between two unique-id reads, as in [`held_by`]. A pid that names another process now,
-/// or none, is `Gone`; a read that was refused is `Unknown`.
-///
-/// The bracket is the unique id, not [`exit_begun`]'s start key, because the token send that asks
-/// holds only the unique id.
-pub(crate) fn exit_state_of(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Resolved<kinfo::ExitState> {
-    let read = short_read(kernel, pid, expected, |pid| {
-        Ok(match kernel.kinfo(pid).0 {
-            Resolved::Found(info) => Resolved::Found(kinfo::exit_state(info.kp_proc.p_stat, info.kp_proc.p_flag)),
-            // Both id reads matched, so the process was in the pid hash at both ends, and a miss
-            // here is `sysctl` and `proc_pidinfo` disagreeing: nothing is known of its exit.
-            Resolved::Gone => {
-                debug_assert!(false, "pid {pid}: kinfo said gone between two matching id reads");
-                Resolved::Unknown
-            }
-            Resolved::Unknown => Resolved::Unknown,
-        })
-    });
-    match read {
-        Ok(state) => state,
-        Err(Mismatch::Other | Mismatch::Gone) => Resolved::Gone,
-        Err(Mismatch::Refused(_)) => Resolved::Unknown,
-    }
-}
-
-/// Why a [`short_read`] did not read the process it was asked for.
-enum Mismatch {
-    /// The pid names another process now.
-    Other,
-    /// Reaped.
-    Gone,
-    /// A read failed with this errno.
-    Refused(i32),
-}
-
-/// `read` of `pid`, between two unique-id reads: the same id before and after proves the read was of
-/// the process whose unique id is `expected`, because a unique id is never reused.
-fn short_read<T>(
-    kernel: &dyn Kernel,
-    pid: RawPid,
-    expected: u64,
-    read: impl FnOnce(RawPid) -> Result<T, ReadErr>,
-) -> Result<T, Mismatch> {
-    let same = |read: UniqRead| match read {
-        UniqRead::Found(info) if info.unique_id == expected => Ok(()),
-        UniqRead::Found(_) => Err(Mismatch::Other),
-        UniqRead::Gone => Err(Mismatch::Gone),
-        UniqRead::Refused(errno) => Err(Mismatch::Refused(errno)),
+    let mismatch = |read: UniqRead| match read {
+        UniqRead::Found(info) if info.unique_id == expected => None,
+        UniqRead::Found(_) => Some(Held::Other),
+        UniqRead::Gone => Some(Held::Gone),
+        UniqRead::Refused(errno) => Some(Held::Refused(errno)),
     };
-    same(kernel.unique_info(pid))?;
-    let read = read(pid);
-    same(kernel.unique_info(pid))?;
+    if let Some(held) = mismatch(kernel.unique_info(pid)) {
+        return held;
+    }
+    let read = kernel.short_bsd(pid);
+    if let Some(held) = mismatch(kernel.unique_info(pid)) {
+        return held;
+    }
     match read {
-        Ok(read) => Ok(read),
+        Ok(info) => Held::Parent {
+            ppid: info.pbsi_ppid,
+            traced: info.pbsi_flags & PROC_FLAG_TRACED != 0,
+            exit: short_exit_state(&info),
+        },
         // The id matched before and after this read, so the process was in the pid hash at both
         // ends and cannot have been reaped in between. Flavors 13 and 17 share one lookup
         // (`proc_find`, then `proc_find_zombref`, `proc_info.c:2199-2215`) and one
         // `NO_CHECK_SAME_USER` policy (`:2230-2236`), so xnu cannot answer `ESRCH` here.
         Err(ReadErr::Gone) => {
             debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
-            Err(Mismatch::Gone)
+            Held::Gone
         }
-        Err(ReadErr::Refused(errno)) => Err(Mismatch::Refused(errno)),
-        Err(ReadErr::Partial { .. }) => Err(Mismatch::Refused(libc::EIO)),
+        Err(ReadErr::Refused(errno)) => Held::Refused(errno),
+        Err(ReadErr::Partial { .. }) => Held::Refused(libc::EIO),
+    }
+}
+
+/// The [`ExitState`](kinfo::ExitState) a flavor-13 record shows. `PROC_FLAG_INEXIT` is `P_LEXIT`,
+/// the bit `kinfo_proc`'s `P_WEXIT` is made from (`proc_info.c:838-840`, `kern_sysctl.c:1210-1212`).
+fn short_exit_state(info: &libc::proc_bsdshortinfo) -> kinfo::ExitState {
+    if info.pbsi_status == libc::SZOMB {
+        kinfo::ExitState::Zombie
+    } else if info.pbsi_flags & PROC_FLAG_INEXIT != 0 {
+        kinfo::ExitState::Exiting
+    } else {
+        kinfo::ExitState::Running
     }
 }
 
@@ -367,14 +336,6 @@ pub(crate) enum ReadErr {
         wrote: i32,
         expected: i32,
     },
-}
-
-fn short_ppid(kernel: &dyn Kernel, pid: RawPid) -> Result<u32, ReadErr> {
-    kernel.short_bsd(pid).map(|info| info.pbsi_ppid)
-}
-
-fn short_status(kernel: &dyn Kernel, pid: RawPid) -> Result<u32, ReadErr> {
-    kernel.short_bsd(pid).map(|info| info.pbsi_status)
 }
 
 /// What one read of a process's record says: its start key, and its parent pid as the record has

@@ -1067,8 +1067,8 @@ fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
 }
 
 /// A cooperative sweep pass over a marker holder that is exiting: the holder's identity send is refused
-/// with `EPERM` (the refused-kills seam) while the kernel states its exit begun (`P_WEXIT`, not yet a
-/// zombie), as the group signal just before it can leave a member that handled the signal by exiting.
+/// with `EPERM` (the refused-kills seam) while the kernel states its exit begun (`PROC_FLAG_INEXIT`, not
+/// yet a zombie), as the group signal just before it can leave a member that handled the signal by exiting.
 /// The holder is no gap (the pass is not `incomplete`, and `finish_sweep` answers `Ok`, not "teardown may
 /// be incomplete"), and nothing was delivered to it. The marker has no group, so the identity send is the
 /// pass's only send.
@@ -1082,9 +1082,8 @@ fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
     let _serialize = test_spawn_lock();
     let (holder, prepared) = held_child();
     let pid = holder.id();
-    let kernel = FakeKernel::over(&HostKernel).on_every_kinfo(pid, move || {
-        crate::identity::kinfo::kinfo_proc::of_host_with_exit(pid, true)
-    });
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_every_short_bsd(pid, move || Ok(crate::identity::short_info_with_exit(pid, true)));
     let marker = super::Marker::new(reading_through(prepared, kernel), inert_root(), None);
 
     let mut reached = Vec::new();

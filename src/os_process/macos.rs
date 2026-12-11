@@ -18,7 +18,7 @@ use mach2::message::audit_token_t;
 use super::{Exit, OsProcess, WaitFor, EXIT_CONSEQUENCE, OPEN_CONSEQUENCE};
 use crate::error::{io_context, Error};
 use crate::identity::kinfo::ExitState;
-use crate::identity::{exit_state_of, has_exited, resolution_of, Kernel, ProcessId, Resolved, UniqInfo, UniqRead};
+use crate::identity::{held_by, resolution_of, Held, Kernel, ProcessId, Resolved, UniqInfo, UniqRead};
 use crate::signal::{Sent, Sig};
 use kqueue::{Kqueue, Subscription};
 
@@ -242,28 +242,37 @@ pub(crate) fn signal_by_token(
         match send_with_token(pid, *idversion, sig) {
             Ok(()) => return Ok(SignalByTokenOutcome::Delivered),
             Err(libc::ESRCH) => {}
-            // `P_WEXIT` is never cleared, so an `EPERM` that came from the exit shows it at this read.
+            // `P_LEXIT` is never cleared, so an `EPERM` that came from the exit shows it at this read.
             Err(libc::EPERM) => {
-                return match exit_state_of(kernel, pid, unique) {
-                    Resolved::Found(ExitState::Exiting) => {
+                return match held_by(kernel, pid, unique) {
+                    Held::Parent {
+                        exit: ExitState::Exiting,
+                        ..
+                    } => {
                         log::debug!("{sig} to pid {pid}: refused with EPERM, its exit has begun");
                         Ok(SignalByTokenOutcome::Exiting)
                     }
-                    Resolved::Found(ExitState::Zombie) => {
+                    Held::Parent {
+                        exit: ExitState::Zombie,
+                        ..
+                    } => {
                         log::debug!("{sig} to pid {pid}: refused with EPERM, it has exited and is not reaped yet");
                         Ok(SignalByTokenOutcome::ExitedUnreaped)
                     }
-                    Resolved::Gone => {
+                    Held::Other | Held::Gone => {
                         log::debug!(
                             "{sig} to pid {pid}: refused with EPERM, and it is gone, or its pid names another process"
                         );
                         Ok(SignalByTokenOutcome::Gone)
                     }
-                    Resolved::Unknown => {
+                    Held::Refused(_) => {
                         log::debug!("{sig} to pid {pid}: refused with EPERM, and its exit state could not be read");
                         Err(io::Error::from_raw_os_error(libc::EPERM))
                     }
-                    Resolved::Found(ExitState::Running) => Err(io::Error::from_raw_os_error(libc::EPERM)),
+                    Held::Parent {
+                        exit: ExitState::Running,
+                        ..
+                    } => Err(io::Error::from_raw_os_error(libc::EPERM)),
                 };
             }
             Err(errno) => return Err(io::Error::from_raw_os_error(errno)),
@@ -320,10 +329,9 @@ impl<K: Kernel + Send> OsProcess for MacosProcess<K> {
     }
 }
 
-/// The error of a [`has_exited`] read that was refused with `errno`, for every caller that reads
-/// whether a process has exited: [`Error::Unassessable`] (a liveness read that could not be made),
-/// saying `situation`, the errno its `source`.
-pub(crate) fn exit_read_refused(pid: u32, errno: i32, situation: &str) -> Error {
+/// The error of a look's [`held_by`] read that was refused with `errno`: [`Error::Unassessable`] (a
+/// liveness read that could not be made), saying `situation`, the errno its `source`.
+fn exit_read_refused(pid: u32, errno: i32, situation: &str) -> Error {
     Error::Unassessable {
         detail: format!("pid {pid}: {situation}"),
         source: Some(Error::io_cause(io::Error::from_raw_os_error(errno))),
@@ -391,38 +399,67 @@ impl ExitWatch {
     /// One look at the process `unique` names at `pid`, which this watch is armed for: the answer
     /// both [`MacosProcess`] and [`MacosChild`](child::MacosChild) give for [`OsProcess::exited`].
     ///
-    /// The watch fires early: `NOTE_EXIT` precedes `p_stat = SZOMB`, and a pid past `P_REF_DEAD`
-    /// refuses registration before either. A fired watch is `Exited` only once the process is a
-    /// zombie or gone (`has_exited`, which keys on the unique id: a pid another process holds is
-    /// gone), the state from which [`ProcessId::is_alive`] never reads `Alive`; until then it is
-    /// `Recheck`, which the driver's uncapped backoff re-reads. A refused read is `Unassessable`
-    /// with the errno as its source, never `Exited`; an unfired watch reads nothing, and neither
-    /// does a look after the exit was confirmed.
+    /// Each look polls the watch, then reads who holds the process and its state ([`held_by`], which
+    /// keys on the unique id: a pid another process holds is gone). A zombie or gone process is
+    /// `Exited`, the state from which [`ProcessId::is_alive`] never reads `Alive`, and later looks
+    /// read nothing. A zombie's watch may not have fired: XNU's hand-back from a tracer reparents the
+    /// zombie before it re-sends `NOTE_EXIT` (xnu-12377.121.6 `kern_exit.c:2896-2902`). Otherwise:
+    ///
+    /// - a fired watch is `Recheck`, which the driver's uncapped backoff re-reads: the watch fires
+    ///   early, as `NOTE_EXIT` precedes `p_stat = SZOMB` and a pid past `P_REF_DEAD` refuses
+    ///   registration before either;
+    /// - an unfired watch is `Recheck` when the process is traced or exiting and `p_ppid` is not this
+    ///   process: no event may come;
+    /// - any other unfired watch is `Running` on the watch.
+    ///
+    /// XNU withholds `NOTE_EXIT` from this process while `p_oppid` is set and `p_ppid` is not this
+    /// process (xnu f6217f89 `kern_event.c:1199-1205`): a tracer holds it, or launchd does after its
+    /// tracer died. The read has no `p_oppid`, but at that commit `p_oppid != 0` implies `P_LTRACED` or
+    /// `P_LEXIT`, which it has (`PROC_FLAG_TRACED`, `PROC_FLAG_INEXIT`):
+    ///
+    /// - `PT_TRACE_ME` and `PT_ATTACH` set `P_LTRACED` and `p_oppid` together (`mach_process.c:208-210`,
+    ///   `:280-285`), and exec copies both (`kern_exec.c:5224-5226`);
+    /// - `PT_DETACH` and a tracer's exit clear both, `p_oppid` first (`mach_process.c:383-384`,
+    ///   `kern_exit.c:2434-2448`);
+    /// - the process's own exit clears `P_LTRACED` (`kern_exit.c:2138`) and keeps `p_oppid` until the
+    ///   reap (`:2721-2729`), after setting `P_LEXIT`, which is never cleared (`:1626`, `:2181`).
+    ///
+    /// The test's only excess is an untraced process mid-exit that another process holds: `Recheck`
+    /// until it is a zombie, which the driver's backoff re-reads.
+    ///
+    /// A refused read is `Unassessable` with the errno as its source, never `Exited`.
     pub(crate) fn look(&self, kernel: &dyn Kernel, pid: u32, unique: u64) -> Result<Exit<'_>, Error> {
         if self.confirmed.load(Ordering::Relaxed) {
             return Ok(Exit::Exited);
         }
-        if !self.exited()? {
-            return Ok(Exit::Running(WaitFor::Readable(self.as_fd())));
-        }
-        match has_exited(kernel, pid, unique) {
-            Ok(true) => {
-                self.confirm();
+        let fired = self.exited()?;
+        match held_by(kernel, pid, unique) {
+            Held::Parent {
+                exit: ExitState::Zombie,
+                ..
+            }
+            | Held::Other
+            | Held::Gone => {
+                self.confirmed.store(true, Ordering::Relaxed);
                 Ok(Exit::Exited)
             }
-            Ok(false) => Ok(Exit::Recheck),
-            Err(errno) => Err(exit_read_refused(
+            Held::Parent { .. } if fired => Ok(Exit::Recheck),
+            Held::Parent { ppid, traced, exit }
+                if (traced || exit == ExitState::Exiting) && ppid != std::process::id() =>
+            {
+                Ok(Exit::Recheck)
+            }
+            Held::Parent { .. } => Ok(Exit::Running(WaitFor::Readable(self.as_fd()))),
+            Held::Refused(errno) => Err(exit_read_refused(
                 pid,
                 errno,
-                "its exit watch fired, but whether it has exited could not be read",
+                if fired {
+                    "its exit watch fired, but whether it has exited could not be read"
+                } else {
+                    "its exit watch has not fired, and whether it has exited could not be read"
+                },
             )),
         }
-    }
-
-    /// Records that a read found the process a zombie or gone, as [`look`](Self::look) does: later
-    /// looks make no read.
-    pub(crate) fn confirm(&self) {
-        self.confirmed.store(true, Ordering::Relaxed);
     }
 
     /// The kqueue's descriptor: readable once the exit has happened.

@@ -5,7 +5,9 @@ use super::{signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
 use crate::child::spawn::identity_macos_tests::other_unique_id;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{FakeKernel, HostKernel, Kernel as _, Key, ProcessId, UniqInfo, UniqRead};
+use crate::identity::{
+    short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, Key, ProcessId, ReadErr, UniqInfo, UniqRead,
+};
 use crate::os_process::drive::exited_held;
 use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
 use crate::signal::{Sent, Sig};
@@ -39,6 +41,44 @@ fn a_look_at_an_exited_process_does_not_consume_the_exit() {
 fn a_watch_armed_past_registration_reads_exited() {
     let watch = ExitWatch::proc_exit(&HostKernel, i32::MAX as u32).unwrap();
     assert!(watch.exited().unwrap());
+}
+
+/// An unfired watch on a process that is no zombie is `Recheck` where XNU may withhold `NOTE_EXIT`
+/// from this process: traced or exiting, and held by another process. This process's own pid stands
+/// in, so its watch never fires, and each look's record states its parent and flags.
+///
+/// Mutants: `Recheck` whenever the parent is not this process (the third row); the exit flag is not
+/// read, so a process its tracer left at launchd during its exit is `Running` (the fourth).
+#[skuld::test]
+fn an_unfired_watch_is_a_recheck_only_where_xnu_may_withhold_the_exit() {
+    use crate::identity::{short_info_held_by, LAUNCHD, PROC_FLAG_INEXIT, PROC_FLAG_TRACED};
+    use crate::wait::exit_only::macos_tests::{echild_yet_resolvable, held_by_a_tracer_pid};
+
+    let (pid, unique) = echild_yet_resolvable();
+    let me = std::process::id();
+    let tracer = held_by_a_tracer_pid();
+    // (`pbsi_ppid`, `pbsi_flags`, the look).
+    let rows = [
+        (tracer, PROC_FLAG_TRACED, "Recheck"),
+        (me, PROC_FLAG_TRACED, "Running"),
+        (tracer, 0, "Running"),
+        (LAUNCHD, PROC_FLAG_INEXIT, "Recheck"),
+    ];
+    let kernel = rows
+        .iter()
+        .fold(FakeKernel::over(&HostKernel), |kernel, &(ppid, flags, _)| {
+            kernel.on_short_bsd(pid, Ok(short_info_held_by(pid, ppid, flags)))
+        });
+    let watch = ExitWatch::proc_exit(&kernel, pid).expect("watch this process");
+    for (ppid, flags, want) in rows {
+        let look = match watch.look(&kernel, pid, unique).expect("look") {
+            Exit::Recheck => "Recheck",
+            Exit::Running(_) => "Running",
+            Exit::Exited => "Exited",
+        };
+        assert_eq!(look, want, "pbsi_ppid {ppid}, pbsi_flags {flags:#x}");
+    }
+    assert!(kernel.all_rows_taken(), "each look read the record once");
 }
 
 // MacosProcess =====
@@ -383,7 +423,7 @@ fn a_refused_reread_after_esrch_keeps_the_errno() {
 }
 
 /// The token send answers `EPERM` to a process whose exit has begun and that is not yet a zombie
-/// (`P_WEXIT` set, `p_stat` `SRUN`). The send is not an error then, and not a refusal: the process is
+/// (`P_LEXIT` set, `p_stat` `SRUN`). The send is not an error then, and not a refusal: the process is
 /// on its way out. Every signal gets the same answer, not only `SIGKILL`.
 ///
 /// The `EPERM` and the record are stated here, not read from a really exiting child: the window is
@@ -396,7 +436,7 @@ fn a_token_send_refused_while_the_exit_has_begun_is_exiting() {
     for sig in kill_and_two_graceful_signals() {
         let (_child, id) = blocker();
         let known = own_unique_info(id);
-        let kernel = FakeKernel::over(&HostKernel).on_kinfo(id.pid(), kinfo_proc::of_host_with_exit(id.pid(), true));
+        let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
         let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
@@ -422,7 +462,7 @@ fn a_token_send_refused_with_no_exit_begun_keeps_the_raw_eperm() {
     for sig in kill_and_two_graceful_signals() {
         let (_child, id) = blocker();
         let known = own_unique_info(id);
-        let kernel = FakeKernel::over(&HostKernel).on_kinfo(id.pid(), kinfo_proc::of_host_with_exit(id.pid(), false));
+        let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), false)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
         let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
@@ -441,7 +481,7 @@ fn a_token_send_refused_with_an_unreadable_exit_keeps_the_raw_eperm() {
     for sig in kill_and_two_graceful_signals() {
         let (_child, id) = blocker();
         let known = own_unique_info(id);
-        let kernel = FakeKernel::over(&HostKernel).on_kinfo_refused(id.pid(), libc::EACCES);
+        let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Err(ReadErr::Refused(libc::EACCES)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
         let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
@@ -452,7 +492,7 @@ fn a_token_send_refused_with_an_unreadable_exit_keeps_the_raw_eperm() {
     }
 }
 
-/// The exit is read between two unique-id reads. The first matches and the `kinfo_proc` read between
+/// The exit is read between two unique-id reads. The first matches and the BSD-info read between
 /// them shows the exit begun; the second answers another process, none, or a refusal. The record is
 /// then of no process the send was for, or unproven: another process or none is `Gone`, a refused
 /// read keeps the raw `EPERM`.
@@ -472,7 +512,7 @@ fn a_pid_taken_or_a_read_refused_after_the_exit_was_read_settles_nothing() {
             let known = own_unique_info(id);
             let kernel = FakeKernel::over(&HostKernel)
                 .on_unique_info(id.pid(), UniqRead::Found(known))
-                .on_kinfo(id.pid(), kinfo_proc::of_host_with_exit(id.pid(), true))
+                .on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)))
                 .on_unique_info(id.pid(), second(id.pid()));
             let mut idversion = known.id_version;
             let refused = crate::signal::seams::refuse_kills();
@@ -519,7 +559,8 @@ fn a_token_send_refused_for_a_pid_that_is_gone_is_gone() {
 /// An `EPERM` whose pid names another process by the time the exit is read is a process that is gone:
 /// the other process's exit state says nothing of ours, even when it shows the exit begun.
 ///
-/// Mutant: the exit is read by bare pid, so the other process's `P_WEXIT` reads as ours (`Exiting`).
+/// Mutant: the exit is read by bare pid, so the other process's `PROC_FLAG_INEXIT` reads as ours
+/// (`Exiting`).
 #[skuld::test]
 fn a_token_send_refused_for_a_pid_that_names_another_process_is_gone() {
     for sig in kill_and_two_graceful_signals() {
@@ -527,7 +568,7 @@ fn a_token_send_refused_for_a_pid_that_names_another_process_is_gone() {
         let known = own_unique_info(id);
         let kernel = FakeKernel::over(&HostKernel)
             .on_unique_info(id.pid(), other_unique_id(id.pid()))
-            .on_kinfo(id.pid(), kinfo_proc::of_host_with_exit(id.pid(), true));
+            .on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
         let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
@@ -537,16 +578,15 @@ fn a_token_send_refused_for_a_pid_that_names_another_process_is_gone() {
             SignalByTokenOutcome::Gone,
             "{sig}"
         );
-        assert_eq!(
-            kernel.kinfo_reads(id.pid()),
-            0,
-            "{sig}: another process's record is never read"
+        assert!(
+            !kernel.all_rows_taken(),
+            "{sig}: another process's record is never read, so its row is left"
         );
     }
 }
 
 /// An `EPERM` from a zombie is a process that has exited and is not reaped, as `ESRCH` from one is:
-/// `p_stat` is `SZOMB`, which is not the `Exiting` window.
+/// its state is `SZOMB`, which is not the `Exiting` window.
 ///
 /// Mutant: a zombie's `EPERM` reads as `Exiting`, which every caller reads as [`Sent::Exited`], so a holder
 /// of no child, which reads a zombie as gone, waits for an exit that has happened.
@@ -555,9 +595,9 @@ fn a_token_send_refused_by_a_zombie_is_exited_unreaped() {
     for sig in kill_and_two_graceful_signals() {
         let (_child, id) = blocker();
         let known = own_unique_info(id);
-        let mut zombie = kinfo_proc::of_host_with_exit(id.pid(), true);
-        zombie.kp_proc.p_stat = libc::SZOMB as libc::c_char;
-        let kernel = FakeKernel::over(&HostKernel).on_kinfo(id.pid(), zombie);
+        let mut zombie = short_info_with_exit(id.pid(), true);
+        zombie.pbsi_status = libc::SZOMB;
+        let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(zombie));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
         let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
@@ -584,7 +624,7 @@ fn signal_to_a_process_whose_exit_began_is_exited() {
         let (_child, id) = blocker();
         let kernel = FakeKernel::over(&HostKernel)
             .on_unique_info(id.pid(), UniqRead::Found(own_unique_info(id)))
-            .on_kinfo(id.pid(), kinfo_proc::of_host_with_exit(id.pid(), true));
+            .on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)));
         let p = open_with(kernel, id).unwrap().expect("a live process opens");
         let refused = crate::signal::seams::refuse_kills();
         let sent = p.signal(sig);
@@ -672,49 +712,6 @@ fn a_fired_watch_on_a_child_is_exited_only_once_it_is_a_zombie() {
     drop(stdin);
     wait_until_zombie(id.pid());
     assert!(matches!(mac.exited(), Ok(Exit::Exited)));
-}
-
-/// A look at a watch that has not fired reads no state of the process: a process's first look arms
-/// the watch, which proves the process by one unique-id read, and later looks read nothing; a child's,
-/// whose parent is this process, reads only that parent (two unique-id reads), never whether it is a
-/// zombie.
-///
-/// Mutant: `ExitWatch::look` reads the process's state before it asks the watch; `MacosChild::exited`
-/// reads whether the child is a zombie while this process is its parent.
-#[skuld::test]
-fn the_first_look_at_an_unfired_watch_arms_it_by_one_read_and_reads_no_state() {
-    use crate::os_process::macos::child::MacosChild;
-
-    let (_child, id) = blocker();
-    let info = own_unique_info(id);
-    let found = || UniqRead::Found(info);
-    let refused = || UniqRead::Refused(libc::EPERM);
-    // The open's read and the arming's.
-    let process_kernel = FakeKernel::over(&HostKernel)
-        .on_unique_info(id.pid(), found())
-        .on_unique_info(id.pid(), found())
-        .on_unique_info(id.pid(), refused());
-    let p = MacosProcess::open(process_kernel, id)
-        .unwrap()
-        .expect("a live process opens");
-    // The child's parent read: the unique id before and after it.
-    let child_kernel = FakeKernel::over(&HostKernel)
-        .on_unique_info(id.pid(), found())
-        .on_unique_info(id.pid(), found())
-        .on_unique_info(id.pid(), refused());
-    let mac = MacosChild::new(child_kernel, id.pid(), info.unique_id).expect("watch the child");
-    assert!(
-        matches!(p.exited(), Ok(Exit::Running(_))),
-        "the first look arms the watch with one read of the unique id and reads no state: Running"
-    );
-    assert!(
-        matches!(p.exited(), Ok(Exit::Running(_))),
-        "a look at an armed, unfired watch reads nothing"
-    );
-    assert!(
-        matches!(mac.exited(), Ok(Exit::Running(_))),
-        "an unfired watch on a running child reads its parent and nothing else"
-    );
 }
 
 /// The driver waits through a fired watch until the process is a zombie, and what it returns is the
@@ -884,11 +881,11 @@ fn a_refused_identity_read_for_an_open_keeps_its_errno_as_the_source() {
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
 }
 
-/// A refused `has_exited` read is `Unassessable` with the errno as its source, and the message
-/// does not word it as an "errno". Both readers of it (`ExitWatch::look` and `MacosChild::exited` past
-/// an unfired watch) build it with this function, each with its own situation text.
+/// A look's refused read is `Unassessable` with the errno as its source, and the message does not
+/// word it as an "errno". `ExitWatch::look` builds it with this function, with one situation text for
+/// a fired watch and one for an unfired one.
 #[skuld::test]
-fn a_refused_has_exited_read_is_unassessable_with_its_errno_as_the_source_and_words_none() {
+fn a_refused_exit_read_is_unassessable_with_its_errno_as_the_source_and_words_none() {
     for (situation, said) in [
         (
             "its exit watch fired, but whether it has exited could not be read",
@@ -909,77 +906,31 @@ fn a_refused_has_exited_read_is_unassessable_with_its_errno_as_the_source_and_wo
     }
 }
 
-/// A refused read of a child's look whose watch has not fired, of its parent or of whether it is a
-/// zombie, is `Unassessable` with the errno as its source, and says its watch has not fired. The
-/// child's parent reads launchd, so the second read is reached. The row states only that parent; the
-/// child's state stays the host's.
+/// A refused read of a child's parent and state, for a look whose watch has not fired, is
+/// `Unassessable` with the errno as its source, and says its watch has not fired.
 ///
-/// Mutant: `MacosChild::exited` wraps the errno as `Error::Io`, words another situation, or answers
+/// Mutant: `ExitWatch::look` wraps the errno as `Error::Io`, words another situation, or answers
 /// `Running` for a read it could not make.
 #[skuld::test]
 fn a_refused_read_past_an_unfired_watch_is_unassessable_with_the_errno() {
-    use crate::identity::LAUNCHD;
     use crate::os_process::macos::child::MacosChild;
-    use crate::wait::exit_only::macos_tests::parent_reads;
 
-    for zombie_read in [false, true] {
-        let (_child, id) = blocker();
-        let read = own_unique_info(id);
-        // The parent read is two unique-id reads around the parent, which is launchd, and the zombie
-        // read two more: the third unique-id read is the zombie read's first.
-        let mut kernel = parent_reads(id.pid(), LAUNCHD, 1);
-        if zombie_read {
-            kernel = kernel
-                .on_unique_info(id.pid(), UniqRead::Found(read))
-                .on_unique_info(id.pid(), UniqRead::Found(read));
-        }
-        kernel = kernel.on_unique_info(id.pid(), UniqRead::Refused(libc::EPERM));
-        let mac = MacosChild::new(kernel, id.pid(), read.unique_id).expect("watch the child");
-        let err = mac.exited().expect_err("a refused read is an error");
-        let Error::Unassessable { detail, .. } = &err else {
-            panic!("{err:?}");
-        };
-        assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
-        assert_eq!(
-            detail,
-            &format!(
-                "pid {}: its exit watch has not fired, and whether it has exited could not be read",
-                id.pid()
-            ),
-            "zombie read: {zombie_read}"
-        );
-    }
-}
-
-/// A child whose parent is another process (its tracer, or launchd) gets no `NOTE_EXIT` from XNU, so
-/// its unfired watch cannot say it is running: while the process is no zombie, the look is
-/// `Recheck`, which the driver paces. This process's own pid stands in for the child, and its parent
-/// reads are stated.
-///
-/// Mutant: an unfired watch on a child another process holds is `Running`, so a wait on it blocks
-/// for an event that never comes.
-#[skuld::test]
-fn an_unfired_watch_on_a_running_child_another_process_holds_is_a_recheck() {
-    use crate::identity::{short_info_held_by, LAUNCHD};
-    use crate::os_process::macos::child::MacosChild;
-    use crate::wait::exit_only::macos_tests::{echild_yet_resolvable, held_by_a_tracer_pid};
-
-    let (pid, unique) = echild_yet_resolvable();
-    // Each look reads the parent, then whether the child is a zombie: two reads of the record.
-    let kernel = [LAUNCHD, held_by_a_tracer_pid()]
-        .into_iter()
-        .fold(FakeKernel::over(&HostKernel), |kernel, parent| {
-            kernel
-                .on_short_bsd(pid, Ok(short_info_held_by(pid, parent)))
-                .on_short_bsd(pid, Ok(short_info_held_by(pid, parent)))
-        });
-    let mac = MacosChild::new(kernel, pid, unique).expect("watch the stand-in");
-    for parent in [LAUNCHD, held_by_a_tracer_pid()] {
-        assert!(
-            matches!(mac.exited(), Ok(Exit::Recheck)),
-            "held by pid {parent}, the child is no zombie and its watch cannot fire"
-        );
-    }
+    let (_child, id) = blocker();
+    let read = own_unique_info(id);
+    let kernel = FakeKernel::over(&HostKernel).on_unique_info(id.pid(), UniqRead::Refused(libc::EPERM));
+    let mac = MacosChild::new(kernel, id.pid(), read.unique_id).expect("watch the child");
+    let err = mac.exited().expect_err("a refused read is an error");
+    let Error::Unassessable { detail, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
+    assert_eq!(
+        detail,
+        &format!(
+            "pid {}: its exit watch has not fired, and whether it has exited could not be read",
+            id.pid()
+        ),
+    );
 }
 
 /// A child whose pid names another process now, or none, has been reaped: exited, with its watch
@@ -1020,7 +971,7 @@ fn a_child_that_was_reaped_is_exited_with_its_watch_unfired_and_remembered() {
 /// `Recheck`; or it does not remember the confirmation, so the third look is `Recheck`.
 #[skuld::test]
 fn a_confirmed_exit_is_remembered_and_later_looks_read_nothing() {
-    use crate::identity::{short_info, LAUNCHD};
+    use crate::identity::LAUNCHD;
     use crate::os_process::open_with;
 
     let (_child, id) = blocker();
@@ -1227,7 +1178,8 @@ fn an_exit_wait_that_found_no_registration_rechecks_instead_of_waiting() {
 /// A drain that read the child's `NOTE_EXIT` while the shared watch still says `Running` (its knote
 /// is not queued yet) is a recheck, never a wait on the drained kqueue, whose `NOTE_EXIT` is gone.
 /// The shared watch is made silent (it never fires), the child exits, and the wait's own kqueue is
-/// the only one that has the event.
+/// the only one that has the event. The look's record is stated as that of the window after
+/// `NOTE_EXIT` and before the zombie: held by this process, running.
 ///
 /// Mutant: `ChildExit::look` drops the `exit_seen` branch, so the look is `Step::Wait` on the drained
 /// kqueue and the wake is lost.
@@ -1235,7 +1187,9 @@ fn an_exit_wait_that_found_no_registration_rechecks_instead_of_waiting() {
 fn an_exit_wait_whose_drain_read_the_exit_rechecks_while_the_shared_watch_says_running() {
     use crate::os_process::drive::Step;
 
-    let (_child, stdin, id, mac, kernel) = a_running_child_with_a_watch(a_kernel_with_a_silent_exit_watch);
+    let (_child, stdin, id, mac, kernel) = a_running_child_with_a_watch(|pid| {
+        a_kernel_with_a_silent_exit_watch(pid).on_short_bsd(pid, Ok(short_info(std::process::id(), libc::SRUN)))
+    });
     let mut wait = mac.exit_wait().expect("arm the wait");
     drop(stdin);
     // `NOTE_EXIT` precedes the zombie state, so the event is queued on the wait's kqueue by now.
@@ -1244,7 +1198,10 @@ fn an_exit_wait_whose_drain_read_the_exit_rechecks_while_the_shared_watch_says_r
         matches!(wait.look(), Ok(Step::Recheck)),
         "the drain read NOTE_EXIT and the shared watch says Running"
     );
-    assert!(kernel.all_rows_taken(), "the adoption armed the silent exit watch");
+    assert!(
+        kernel.all_rows_taken(),
+        "the adoption armed the silent exit watch, and the look read the stated record"
+    );
     drop(wait);
 }
 

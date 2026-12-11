@@ -766,7 +766,10 @@ pub(crate) use backend::kernel::fake::FakeKernel;
 pub(crate) use backend::kernel::fake::refusing_the_next_terminate;
 
 #[cfg(all(target_os = "macos", test))]
-pub(crate) use backend::kernel::fake::{exit_record, short_info, short_info_held_by};
+pub(crate) use backend::kernel::fake::{exit_record, short_info, short_info_held_by, short_info_with_exit};
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use backend::{PROC_FLAG_INEXIT, PROC_FLAG_TRACED};
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::UNREADABLE_STATUS_REASON;
@@ -1175,9 +1178,7 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{
-    exit_state_of, has_exited, held_by, link, origin, own_unique_id, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD,
-};
+pub(crate) use backend::{held_by, link, origin, own_unique_id, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD};
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.
