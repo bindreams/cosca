@@ -38,15 +38,11 @@
 //!
 //! # PGID-reuse caveat
 //! Once the leader is reaped its PID/PGID may be reissued, and `killpg` would then signal that
-//! process's group. On Linux 6.9+ the group's signal goes through the root's pidfd instead, which
-//! names the group exactly. Every send by the group's number (the `killpg` where the kernel refuses
-//! that, and the leader's signal) runs right after its own check of the root ([`check_number`]:
-//! on 6.9+ whether the pidfd's group still has a member). A member's `SIGKILL` resend opens the
-//! member by its identity (a pidfd on Linux, an audit token on macOS), then checks the root, then
-//! sends through that handle. A member's `SIGTERM` probe checks the root, then the member's
-//! identity right before it. Nothing is sent once a check fails; the residual window
-//! between a check and its send is documented on `Child::kill_tree`. cgroup v2 names no pid and has
-//! no such hole.
+//! process's group. Where the kernel takes `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) the group's
+//! signal goes through the root's pidfd, which names the group exactly. Every send by number runs
+//! right after its own check of the root ([`check_number`]); a member's resend or probe checks the
+//! root, then the member's identity. Nothing is sent once a check fails; the residual window is
+//! documented on `Child::kill_tree`.
 
 use std::io;
 
@@ -212,7 +208,6 @@ pub(crate) mod fault {
         #[cfg(target_os = "macos")]
         static FAIL: Cell<bool> = const { Cell::new(false) };
         static REFUSE_GROUP: Cell<bool> = const { Cell::new(false) };
-        static REFUSE_FLAG: Cell<bool> = const { Cell::new(false) };
         static GROUP_PROBE_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
         static PROBES_REFUSED: Cell<bool> = const { Cell::new(false) };
     }
@@ -238,16 +233,6 @@ pub(crate) mod fault {
         Refused(())
     }
 
-    /// While the guard lives, the group send through the root's pidfd on THIS thread fails with
-    /// `EINVAL` and is not sent, as a kernel before 6.9 refuses `PIDFD_SIGNAL_PROCESS_GROUP`. A test
-    /// of the pre-6.9 path holds it; on 6.9+ the root's pidfd decides (`group_exact_tests`,
-    /// `drop_group_exact_tests`).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn refuse_pidfd_group_flag() -> Refused {
-        REFUSE_FLAG.with(|r| r.set(true));
-        Refused(())
-    }
-
     /// While the guard lives, the signal-0 send through a root's pidfd that asks whether its group
     /// has a member fails with `errno` on THIS thread, and is not made.
     #[cfg(target_os = "linux")]
@@ -262,7 +247,6 @@ pub(crate) mod fault {
     impl Drop for Refused {
         fn drop(&mut self) {
             REFUSE_GROUP.with(|r| r.set(false));
-            REFUSE_FLAG.with(|r| r.set(false));
             GROUP_PROBE_ERRNO.with(|e| e.set(None));
             PROBES_REFUSED.with(|r| r.set(false));
         }
@@ -274,10 +258,6 @@ pub(crate) mod fault {
 
     pub(super) fn group_probe_errno() -> Option<i32> {
         GROUP_PROBE_ERRNO.with(Cell::get)
-    }
-
-    pub(super) fn pidfd_group_flag_refused() -> bool {
-        REFUSE_FLAG.with(Cell::get)
     }
 
     /// From now on `kill_group` on THIS thread records its group and sends nothing, so a test can
@@ -562,11 +542,11 @@ fn signal_group_sent(
     }
 }
 
-/// The send to the whole group, and the kernel's answer to it. On Linux it goes through the root's
-/// pidfd with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group exactly: the kernel resolves it
-/// from the pidfd's process, not from a number. Only when the kernel refuses the flag (`EINVAL`,
-/// expected below Linux 6.9), or the root has no pidfd, and always on macOS, it goes by the group's number,
-/// right after the root's check. A failed check sends nothing and is the call's error.
+/// The send to the whole group, and the kernel's answer to it. Where the root's kernel takes
+/// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) it goes through the root's pidfd with the flag. Without
+/// the flag, for a root with no pidfd, and always
+/// on macOS, it goes by the group's number, right after the root's check. A failed check sends
+/// nothing and is the call's error.
 ///
 /// The check and the `killpg` are two syscalls: a reaper elsewhere in the process can reap the root
 /// between them, and the number can then name another group. That window is a standing property of
@@ -578,13 +558,11 @@ pub(crate) fn send_to_group(
     root: Option<&dyn Root>,
 ) -> Result<Result<(), nix::errno::Errno>, Error> {
     #[cfg(target_os = "linux")]
-    if let Some(pidfd) = root.and_then(Root::pidfd) {
-        match pidfd_signal(pidfd, signal, Through::Group) {
-            Err(nix::errno::Errno::EINVAL) => log::debug!(
-                "containment::unix: the kernel refused PIDFD_SIGNAL_PROCESS_GROUP (expected below Linux 6.9), so process group {pgid} is signalled by its number"
-            ),
-            sent => return Ok(sent),
-        }
+    if let Some(sent) = root
+        .and_then(Root::pidfd)
+        .and_then(|pidfd| group_send(pidfd, signal as libc::c_int))
+    {
+        return Ok(sent);
     }
     check_number(root).map_err(|why| Error::Unassessable {
         detail: format!(
@@ -641,13 +619,12 @@ pub(crate) fn probe_signal(target: Target, sys: Sys<'_>) -> nix::Result<()> {
 /// group, its leader or a member, signal 0 included, goes through here and makes its syscall here,
 /// so a test build records it ([`GroupStep`](crate::send_log::GroupStep)) once the syscall
 /// returned, with its signal number: a send that is skipped leaves no record. In a test build a
-/// seam may answer in place of the kernel: `EINVAL` for the pidfd group flag, `EPERM` for a group's
-/// signal, the seam's errno for a group's probe, `EPERM` for a member's probe.
+/// seam may answer in place of the kernel: `EPERM` for a group's signal, the seam's errno for a
+/// group's probe, `EPERM` for a member's probe.
 fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
     use nix::errno::Errno;
     #[cfg(test)]
     let seam = match (target, sys) {
-        (Target::Group, Sys::Pidfd(..)) if fault::pidfd_group_flag_refused() => Some(Errno::EINVAL),
         (Target::Group, Sys::Pidfd(..)) if signo == 0 => fault::group_probe_errno().map(Errno::from_raw),
         (Target::Group, _) if signo != 0 && fault::group_sends_refused() => Some(Errno::EPERM),
         (Target::Member(_), _) if signo == 0 && fault::probes_refused() => Some(Errno::EPERM),
@@ -658,7 +635,7 @@ fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
     let sent = match (seam, sys) {
         (Some(errno), _) => Err(errno),
         #[cfg(target_os = "linux")]
-        (None, Sys::Pidfd(pidfd, flags)) => pidfd_send_syscall(pidfd, signo, flags),
+        (None, Sys::Pidfd(pidfd, flags)) => crate::identity::pidfd_send_signal(pidfd, signo, flags),
         #[cfg(not(target_os = "linux"))]
         (None, Sys::Pidfd(..)) => unreachable!("only Linux sends through a pidfd"),
         // SAFETY: plain syscalls on numbers; each caller checked the number right before.
@@ -686,76 +663,24 @@ fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
     sent
 }
 
-/// `signal` to the process group `pidfd`'s process leads, through `pidfd` (a pidfd, or a
-/// `/proc/<pid>` directory, which the kernel takes as one): exact, as [`send_to_group`]'s. `EINVAL`
-/// is a kernel before 6.9, which refuses the flag.
+/// `signo` to the process group `root`'s process leads, through its pidfd (a pidfd, or a `/proc/<pid>`
+/// directory, which the kernel takes as one) with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group
+/// exactly, where `root`'s kernel takes the flag (Linux 6.9+): the kernel's answer, whatever it is.
+/// `None` where it does not: nothing was sent through the pidfd, and the group goes by its number. The
+/// send is its own ask ([`Kernel::send_with_group_flag`]): a first send the kernel answers `EINVAL`
+/// shows a kernel without the flag, and is `None`.
 #[cfg(target_os = "linux")]
-pub(crate) fn pidfd_signal_group(pidfd: std::os::fd::BorrowedFd<'_>, signal: Signal) -> Result<(), nix::errno::Errno> {
-    pidfd_signal(pidfd, signal, Through::Group)
-}
-
-/// What a send through the root's pidfd reaches.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Through {
-    /// The root's whole process group (`PIDFD_SIGNAL_PROCESS_GROUP`).
-    Group,
-    /// The root alone.
-    Leader,
-}
-
-/// Whether the process group `pidfd`'s process leads still has a member, zombies included, from a
-/// signal-0 send with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group exactly. While it has one,
-/// the group's number is still its own: the kernel does not reissue a pid that is any process's
-/// group id. `Ok(None)` where the kernel refuses the flag (before Linux 6.9). Any other errno is
-/// the `Err`: it says nothing of the group (the kernel gives `EPERM` for a group whose every member
-/// is another user's, and a seccomp filter may give it for any group, one that took the number
-/// included), and a caller left to decide without it keeps it as a cause.
-#[cfg(target_os = "linux")]
-pub(crate) fn pidfd_group_has_member(pidfd: std::os::fd::BorrowedFd<'_>) -> Result<Option<bool>, nix::errno::Errno> {
-    match probe_signal(Target::Group, Sys::Pidfd(pidfd, libc::PIDFD_SIGNAL_PROCESS_GROUP)) {
-        Ok(()) => Ok(Some(true)),
-        Err(nix::errno::Errno::ESRCH) => Ok(Some(false)),
-        Err(nix::errno::Errno::EINVAL) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// `signal` through `pidfd`, to what `through` names. The kernel's errno is the answer: `EINVAL`
-/// for a flag it does not know.
-#[cfg(target_os = "linux")]
-fn pidfd_signal(pidfd: std::os::fd::BorrowedFd<'_>, signal: Signal, through: Through) -> Result<(), nix::errno::Errno> {
-    let (target, flags) = match through {
-        Through::Group => (Target::Group, libc::PIDFD_SIGNAL_PROCESS_GROUP),
-        Through::Leader => (Target::Leader, 0),
-    };
-    send_signal(target, Sys::Pidfd(pidfd, flags), signal)
-}
-
-/// `pidfd_send_signal(pidfd, signo, NULL, flags)`. The kernel's errno is the answer.
-#[cfg(target_os = "linux")]
-pub(crate) fn pidfd_send_syscall(
-    pidfd: std::os::fd::BorrowedFd<'_>,
+pub(crate) fn group_send(
+    root: crate::containment::root::RootPidfd<'_>,
     signo: libc::c_int,
-    flags: libc::c_uint,
-) -> Result<(), nix::errno::Errno> {
-    use std::os::fd::AsRawFd as _;
-    // SAFETY: `pidfd` is a live pidfd for the call's duration, and a null `siginfo_t` asks the kernel
-    // to fill in the defaults, as `kill(2)` does.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
+) -> Option<crate::identity::GroupSent> {
+    root.kernel.send_with_group_flag(&mut || {
+        send(
+            Target::Group,
+            Sys::Pidfd(root.fd, libc::PIDFD_SIGNAL_PROCESS_GROUP),
             signo,
-            std::ptr::null::<libc::siginfo_t>(),
-            flags,
         )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(nix::errno::Errno::last())
-    }
+    })
 }
 
 /// Turn the group's actual membership into a contract answer — the single source of truth
@@ -865,7 +790,7 @@ fn signal_direct(pid: i32, signal: Signal, root: Option<&dyn Root>) -> io::Resul
     #[cfg(target_os = "linux")]
     let sent = root
         .and_then(Root::pidfd)
-        .map(|pidfd| pidfd_signal(pidfd, signal, Through::Leader));
+        .map(|pidfd| send_signal(Target::Leader, Sys::Pidfd(pidfd.fd, 0), signal));
     #[cfg(not(target_os = "linux"))]
     let sent = None;
     let sent = match sent {

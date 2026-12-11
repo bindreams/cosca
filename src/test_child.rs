@@ -258,6 +258,34 @@ pub(crate) fn held_writer_stdin() -> (crate::stdio::Stdio, crate::PipeWriter) {
 /// so the same test would get a different mechanism on one host than on another. See
 /// principle 9 of `docs/principles.md`. Mirrors `tests/common`'s helper of the same name, which a
 /// separate compilation unit cannot share.
+/// Linux: the host's kernel, stated without `PIDFD_SIGNAL_PROCESS_GROUP`, as before 6.9: a process
+/// group goes by its number, or gets nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn without_group_signal() -> crate::identity::FakeKernel<'static> {
+    crate::identity::FakeKernel::over(&crate::identity::HostKernel).on_pidfd_group_signal(false)
+}
+
+/// Spawns `cmd` as on a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`: on Linux over
+/// [`without_group_signal`]. Elsewhere a plain spawn, as no other kernel has the flag.
+#[cfg(unix)]
+pub(crate) fn spawn_without_group_signal(cmd: &mut crate::Command) -> Result<crate::Child, crate::error::Error> {
+    #[cfg(target_os = "linux")]
+    return Ok(crate::child::spawn::spawn_with(cmd, without_group_signal())?);
+    #[cfg(not(target_os = "linux"))]
+    cmd.spawn()
+}
+
+/// [`spawn_without_group_signal`], for a `tokio` command.
+#[cfg(all(unix, feature = "tokio"))]
+pub(crate) async fn tokio_spawn_without_group_signal(
+    cmd: &mut crate::tokio::Command,
+) -> Result<crate::tokio::Child, crate::error::Error> {
+    #[cfg(target_os = "linux")]
+    return Ok(crate::tokio::spawn::spawn_with(cmd.as_sync_mut(), without_group_signal()).await?);
+    #[cfg(not(target_os = "linux"))]
+    cmd.spawn().await
+}
+
 #[cfg(unix)]
 pub(crate) fn contain_without_cgroup(cmd: &mut crate::Command) -> &mut crate::Command {
     #[cfg(target_os = "linux")]

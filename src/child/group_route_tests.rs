@@ -33,7 +33,7 @@ fn kill_tree_signals_the_group_through_the_root_pidfd(#[fixture(pidfd_group_sign
 /// Its `SIGTERM` kills the group's member. Mutant: "the send through the pidfd carries signal 0".
 #[skuld::test]
 fn terminate_tree_signals_the_group_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _group: &Group) {
-    let (child, member) = crate::child::group_exact_tests::root_with_a_member();
+    let (child, member) = crate::child::group_exact_tests::root_with_a_member(crate::Command::spawn);
     let capture = Capture::start();
     child.terminate_tree().expect("terminate_tree");
     assert_through_the_pidfd(&capture.group_steps(), libc::SIGTERM);
@@ -45,7 +45,7 @@ fn terminate_tree_signals_the_group_through_the_root_pidfd(#[fixture(pidfd_group
 #[skuld::test]
 fn graceful_shutdown_tree_signals_the_group_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _group: &Group) {
     use crate::child::group_exact_tests::{root_with_a_member, EndedAtTheSigterm};
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     let ended = EndedAtTheSigterm::new(member);
     let capture = Capture::start();
     child

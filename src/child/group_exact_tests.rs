@@ -12,7 +12,9 @@ use crate::test_child::reaped_elsewhere::{foreign_reaped_group_root, kill_own_ch
 use crate::test_groups::{pidfd_group_signal, stray_signal, Group};
 
 /// A [`ROOT_WITH_A_MEMBER`] spawn, once its member exists.
-pub(crate) fn root_with_a_member() -> (crate::Child, Member) {
+pub(crate) fn root_with_a_member(
+    spawn: impl FnOnce(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+) -> (crate::Child, Member) {
     let (stdio, started, member) = Member::pipes();
     let child = {
         let mut cmd = crate::test_child::command(Console::Hidden);
@@ -22,7 +24,7 @@ pub(crate) fn root_with_a_member() -> (crate::Child, Member) {
         cmd.stdout(stdio.stdout).expect("set stdout");
         cmd.stderr(stdio.stderr).expect("set stderr");
         cmd.fd(RELEASE_FD, stdio.release).expect("set the release fd");
-        cmd.spawn().expect("spawn")
+        spawn(&mut cmd).expect("spawn")
     };
     await_started(started);
     (child, member)
@@ -63,7 +65,7 @@ impl EndedAtTheSigterm {
 /// kills the members left.
 #[skuld::test]
 fn kill_tree_kills_the_group_of_a_root_reaped_elsewhere(#[fixture(pidfd_group_signal)] _group: &Group) {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     let pid = child.pid();
     kill_own_child(pid);
     reap_behind(pid);
@@ -87,7 +89,7 @@ fn kill_tree_of_a_root_reaped_elsewhere_with_no_member_left_sends_nothing(
     #[fixture(pidfd_group_signal)] _group: &Group,
     #[fixture(stray_signal)] _stray: &Group,
 ) {
-    let (child, _pgid) = foreign_reaped_group_root();
+    let (child, _pgid) = foreign_reaped_group_root(crate::Command::spawn);
     let capture = Capture::start();
     let result = child.kill_tree();
     let steps = capture.group_steps();
@@ -101,14 +103,12 @@ fn kill_tree_of_a_root_reaped_elsewhere_with_no_member_left_sends_nothing(
 /// Mutant: a wait consumes the zombie, so the number is unproven below 6.9 and nothing is sent.
 #[skuld::test]
 fn kill_tree_below_6_9_after_wait_kills_the_group_left_behind() {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::test_child::spawn_without_group_signal);
     kill_own_child(child.pid());
     child.wait().expect("this handle sees the root exit");
-    let old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let capture = Capture::start();
     let result = child.kill_tree();
     let steps = capture.group_steps();
-    drop(old_kernel);
     result.expect("the group is killed by its number: the root's zombie still holds it");
     assert!(
         steps.contains(&GroupStep::Group(Route::Number, libc::SIGKILL)),
@@ -126,7 +126,7 @@ fn kill_tree_below_6_9_after_wait_kills_the_group_left_behind() {
 fn kill_tree_after_this_handles_wait_kills_the_group_through_the_pidfd_whatever_the_number_reads(
     #[fixture(pidfd_group_signal)] _group: &Group,
 ) {
-    let (mut child, member) = root_with_a_member();
+    let (mut child, member) = root_with_a_member(crate::Command::spawn);
     kill_own_child(child.pid());
     child.wait().expect("this handle's wait sees the root exit");
     child.proc.number_reads_always(crate::identity::Resolved::Gone);
@@ -149,7 +149,7 @@ fn kill_tree_after_this_handles_wait_kills_the_group_through_the_pidfd_whatever_
 fn kill_tree_of_a_root_its_handle_cannot_read_kills_its_group_through_the_pidfd(
     #[fixture(pidfd_group_signal)] _group: &Group,
 ) {
-    let (mut child, member) = root_with_a_member();
+    let (mut child, member) = root_with_a_member(crate::Command::spawn);
     let capture = Capture::start();
     let fake = child
         .proc
@@ -342,7 +342,7 @@ pub(crate) fn assert_down_without_status(result: Result<std::process::ExitStatus
 /// 0", "it is recorded and not made".
 #[skuld::test]
 fn terminate_tree_signals_the_group_of_a_root_reaped_elsewhere(#[fixture(pidfd_group_signal)] _group: &Group) {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     let pid = child.pid();
     kill_own_child(pid);
     reap_behind(pid);
@@ -369,7 +369,7 @@ fn terminate_tree_of_a_root_reaped_elsewhere_with_no_member_left_sends_nothing(
 ) {
     use crate::stop::{StopTarget, TreeCall};
 
-    let (child, _pgid) = foreign_reaped_group_root();
+    let (child, _pgid) = foreign_reaped_group_root(crate::Command::spawn);
     let capture = Capture::start();
     let result = child.terminate_tree();
     let target = StopTarget::tree(&child, TreeCall::SignalOnly);
@@ -393,7 +393,7 @@ fn graceful_shutdown_tree_shuts_down_the_group_of_a_root_reaped_elsewhere(
     #[fixture(pidfd_group_signal)] _group: &Group,
 ) {
     crate::log_capture::install();
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     let pid = child.pid();
     kill_own_child(pid);
     reap_behind(pid);
@@ -420,7 +420,7 @@ fn graceful_shutdown_tree_of_a_root_reaped_elsewhere_with_no_member_left_sends_n
     #[fixture(stray_signal)] _stray: &Group,
 ) {
     crate::log_capture::install();
-    let (child, _pgid) = foreign_reaped_group_root();
+    let (child, _pgid) = foreign_reaped_group_root(crate::Command::spawn);
     let mark = crate::log_capture::mark();
     let capture = Capture::start();
     let result = child.graceful_shutdown_tree(std::time::Duration::from_secs(1));

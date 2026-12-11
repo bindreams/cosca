@@ -42,7 +42,9 @@ takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and 
 `terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds) and
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
 `identity/windows/peb.rs`). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
-that runs between fork and exec never does, and stays raw.
+that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
+method too (`pidfd_info`, `send_with_group_flag`), and its call is the ask (`pidfd_info` is the cgroup id's read): `HostKernel` learns it from the first call on the pidfd its caller holds and keeps the kernel's answer (an elevated spawn that finds no answer kept, `pidfd_info_kept`, asks `PIDFD_GET_INFO` on its placement probe's pidfd, before it has a child; the group flag has no ask of its own, the first group send through a pidfd is it); a refused call is that call's answer and is not kept; a test
+states it. A path takes the route the answer names, with no fallback when that route fails.
 
 The OS layer owns the kernel it asks, on every platform. `os_process::open_with(kernel, id)` checks
 `id` through `&kernel` and moves the same kernel into the process it returns (`LinuxProcess<K>`,

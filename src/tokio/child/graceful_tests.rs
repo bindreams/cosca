@@ -521,10 +521,12 @@ async fn a_timed_async_tree_shutdown_arms_its_cgroup_drain_wait_at_the_timeout_n
 }
 
 // Async twin of `members_remain_still_reaps_an_already_exited_root`; see there for the fixture's
-// rationale (`drive::exited_held`, like the sync wait, does not reap) and for `mode` and `swept`.
+// rationale (`drive::exited_held`, like the sync wait, does not reap) and for `mode`,
+// `without_group_signal` and `swept`.
 #[cfg(unix)]
 async fn members_remain_still_reaps_an_already_exited_root(
     mode: crate::ContainMode,
+    without_group_signal: bool,
     swept: impl FnOnce(&mut crate::tokio::Child),
 ) {
     crate::tokio::test_runtime::assert_current_thread();
@@ -540,7 +542,12 @@ async fn members_remain_still_reaps_an_already_exited_root(
     cmd.stdout(crate::Stdio::pipe()).expect("set stdout pipe");
     cmd.fd(4, crate::Stdio::pipe_in()).expect("set exit-gate pipe");
     cmd.contain_with(mode);
-    let mut child = cmd.spawn().await.expect("spawn");
+    let mut child = if without_group_signal {
+        crate::test_child::tokio_spawn_without_group_signal(&mut cmd).await
+    } else {
+        cmd.spawn().await
+    }
+    .expect("spawn");
     // Held for the test's whole body — see `child::graceful_tests`'s sync twin for why.
     let stdin = child.stdin().expect("piped stdin");
     let mut exit_gate = child.fd_write_end(4).expect("exit-gate write end");
@@ -599,7 +606,7 @@ async fn members_remain_still_reaps_an_already_exited_root(
 async fn async_graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_cgroup(
     #[fixture(cgroup)] _group: &Group,
 ) {
-    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Strongest, |child| {
+    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Strongest, false, |child| {
         assert_eq!(child.containment(), crate::containment::Containment::CgroupV2);
         child.send_kill_tree().expect("the leaf is swept by its own handle");
     })
@@ -612,11 +619,9 @@ async fn async_graceful_tree_members_remain_still_reaps_an_already_exited_root_i
 #[cfg(unix)]
 #[skuld::test]
 async fn async_graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_process_group() {
-    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Session, |child| {
+    // Below Linux 6.9 a group is signalled by its number alone.
+    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Session, true, |child| {
         assert_eq!(child.containment(), crate::test_child::session_gives());
-        // Below Linux 6.9 a group is signalled by its number alone.
-        #[cfg(target_os = "linux")]
-        let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
         child
             .send_kill_tree()
             .expect("the root's zombie pins the group's number: the group is killed by it");

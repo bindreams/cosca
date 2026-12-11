@@ -19,13 +19,16 @@ fn refusal() -> String {
     std::io::Error::from_raw_os_error(libc::EPERM).to_string()
 }
 
-fn contained_blocker(mode: ContainMode) -> (crate::Child, crate::PipeWriter) {
+fn contained_blocker(
+    mode: ContainMode,
+    spawn: fn(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+) -> (crate::Child, crate::PipeWriter) {
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(mode);
-    (cmd.spawn().expect("spawn"), writer)
+    (spawn(&mut cmd).expect("spawn"), writer)
 }
 
 /// A child with no containment: nothing sweeps it before the root kill under test, on any platform
@@ -114,7 +117,7 @@ fn a_roots_reap_is_said_under_the_name_of_the_caller_that_tore_it_down() {
 fn finish_elevated_with_an_unknown_root_and_a_failed_reap_warns_once() {
     crate::log_capture::install();
     let _recorder = crate::containment::unix::fault::record_kill_group();
-    let (mut child, writer) = contained_blocker(ContainMode::Session);
+    let (mut child, writer) = contained_blocker(ContainMode::Session, crate::Command::spawn);
     let pid = child.pid();
     // Released once the cleanup's root kill returned, before its reap (the forced failure comes
     // after the reap, which records nothing): the root must be a zombie that died of `SIGKILL`.
@@ -981,9 +984,8 @@ fn a_tree_kill_that_failed_when_made_early_too_names_both_failures() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_skipped_tree_kill_keeps_its_note_when_the_root_is_handed_back() {
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
-    let (mut child, writer) = contained_blocker(ContainMode::Session);
+    let (mut child, writer) = contained_blocker(ContainMode::Session, crate::test_child::spawn_without_group_signal);
     child.proc.script_over(|f| {
         f.peeks([Err(std::io::Error::other("forced peek failure"))])
             .signals([refused()])
@@ -1007,10 +1009,8 @@ fn a_skipped_tree_kill_keeps_its_note_when_the_root_is_handed_back() {
 /// Mutant: a skipped kill marks the tree killed, which disarms the handle.
 #[skuld::test]
 fn finish_elevated_leaves_the_handle_armed_after_a_skipped_tree_kill() {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
-    let (mut child, writer) = contained_blocker(ContainMode::Session);
+    let (mut child, writer) = contained_blocker(ContainMode::Session, crate::test_child::spawn_without_group_signal);
     child
         .proc
         .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
@@ -1036,10 +1036,8 @@ fn finish_elevated_leaves_the_handle_armed_after_a_skipped_tree_kill() {
 /// Mutant: `settle` marks the tree killed for a kill that was skipped.
 #[skuld::test]
 fn a_teardown_that_skipped_the_tree_kill_does_not_mark_the_tree_killed() {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
-    let (mut child, writer) = contained_blocker(ContainMode::Session);
+    let (mut child, writer) = contained_blocker(ContainMode::Session, crate::test_child::spawn_without_group_signal);
     child
         .proc
         .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure"))]));
@@ -1061,7 +1059,7 @@ fn a_teardown_that_skipped_the_tree_kill_does_not_mark_the_tree_killed() {
 #[skuld::test]
 fn a_handle_that_could_not_say_is_logged_when_the_number_shows_the_reap() {
     crate::log_capture::install();
-    let (mut child, _writer) = contained_blocker(ContainMode::Session);
+    let (mut child, _writer) = contained_blocker(ContainMode::Session, crate::Command::spawn);
     let mark = crate::log_capture::mark();
     let fake = child.proc.script_over(|f| {
         f.peeks([Err(std::io::Error::other("handle doubt 6e2"))])
@@ -1098,7 +1096,7 @@ fn a_handle_that_could_not_say_is_logged_when_the_number_shows_the_reap() {
 #[skuld::test]
 fn an_unreadable_number_is_logged_with_why() {
     crate::log_capture::install();
-    let (mut child, _writer) = contained_blocker(ContainMode::Session);
+    let (mut child, _writer) = contained_blocker(ContainMode::Session, crate::Command::spawn);
     let mark = crate::log_capture::mark();
     let unread = crate::test_support::emfile_number_read(child.pid());
     let fake = child.proc.script_over(|f| {
@@ -1128,7 +1126,7 @@ fn an_unreadable_number_is_logged_with_why() {
 /// Mutant: `DropView::look` answers the handle's own state, before the number's evidence.
 #[skuld::test]
 fn the_look_a_kill_decides_on_is_the_one_the_report_is_worded_from() {
-    let (mut child, _writer) = contained_blocker(ContainMode::Session);
+    let (mut child, _writer) = contained_blocker(ContainMode::Session, crate::Command::spawn);
     let fake = child.proc.script_over(|f| {
         f.peeks([Err(std::io::Error::other("handle doubt 7a1"))])
             .number_reads([(

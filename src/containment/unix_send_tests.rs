@@ -178,7 +178,7 @@ fn kill_group_signals_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _gro
     use std::os::fd::AsFd as _;
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let capture = crate::send_log::Capture::start();
     kill_group(child.id() as i32, Some(&root), &mut Vec::new()).expect("kill_group on an owned group");
     let steps = capture.group_steps();
@@ -206,22 +206,80 @@ fn kernel_release() -> String {
         .map_or_else(|e| format!("unreadable: {e}"), |r| r.trim().to_owned())
 }
 
-/// A kernel that refuses `PIDFD_SIGNAL_PROCESS_GROUP` (`EINVAL`, before 6.9) gets the group's send
-/// by its number, after a check. Mutant: "`EINVAL` is an error".
+/// A kernel without `PIDFD_SIGNAL_PROCESS_GROUP` (before 6.9) gets the group's send by its number,
+/// after a check, and nothing through the root's pidfd. Mutant: "the group's send goes through the
+/// pidfd whatever the kernel has".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn kill_group_falls_back_to_the_number_when_the_kernel_refuses_the_flag() {
+fn kill_group_sends_by_the_number_on_a_kernel_without_the_group_flag() {
     use std::os::fd::AsFd as _;
+    let kernel = crate::test_child::without_group_signal();
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
     let capture = crate::send_log::Capture::start();
-    let refused = super::fault::refuse_pidfd_group_flag();
     kill_group(child.id() as i32, Some(&root), &mut Vec::new()).expect("kill_group on an owned group");
-    drop(refused);
     let steps = capture.group_steps();
     drop(stdin);
 
+    assert_eq!(
+        steps.get(..2),
+        Some(&[GroupStep::Check, GroupStep::Group(Route::Number, libc::SIGKILL)][..]),
+        "{steps:?}"
+    );
+    assert_each_send_by_number_follows_its_check(&steps);
+    let status = child.wait().expect("reap the leader");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+}
+
+/// `kill_group` of a fresh group of three over the host's kernel, on a thread of its own under the
+/// seccomp filter `deny` installs: its answer, the group's steps, and the leader's status.
+#[cfg(target_os = "linux")]
+fn kill_a_group_on_a_filtered_thread(
+    deny: impl FnOnce() + Send,
+) -> (
+    Result<(), crate::error::Error>,
+    Vec<GroupStep>,
+    std::process::ExitStatus,
+) {
+    use std::os::fd::AsFd as _;
+    let (mut child, stdin, _) = group_of_three();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
+    let pgid = child.id() as i32;
+    let (killed, steps) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                deny();
+                let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+                let capture = crate::send_log::Capture::start();
+                let killed = kill_group(pgid, Some(&root), &mut Vec::new());
+                (killed, capture.group_steps())
+            })
+            .join()
+            .expect("the sending thread")
+    });
+    drop(stdin);
+    let status = child.wait().expect("reap the leader");
+    (killed, steps, status)
+}
+
+/// A first group send that the kernel answers `EINVAL` shows a kernel without
+/// `PIDFD_SIGNAL_PROCESS_GROUP` (one before 6.9 checks the flags before anything else): the same call
+/// sends by the group's number, after a check, and the answer is kept, so a later send goes by the
+/// number with nothing through the pidfd. Here a seccomp filter answers the group's `SIGKILL` so.
+///
+/// Mutants: the `EINVAL` is that send's own answer (nothing reaches the group); the answer is not kept
+/// (the later send goes through the pidfd first).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_first_group_send_answered_einval_goes_by_the_number_and_keeps_the_kernel_without_the_flag() {
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {
+        crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EINVAL);
+    });
+    assert!(
+        killed.is_ok(),
+        "the group was killed by its number: {killed:?}, {steps:?}"
+    );
     assert_eq!(
         steps.get(..3),
         Some(
@@ -234,8 +292,99 @@ fn kill_group_falls_back_to_the_number_when_the_kernel_refuses_the_flag() {
         "{steps:?}"
     );
     assert_each_send_by_number_follows_its_check(&steps);
-    let status = child.wait().expect("reap the leader");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {});
+    assert!(killed.is_ok(), "{killed:?}, {steps:?}");
+    assert_eq!(
+        steps.get(..2),
+        Some(&[GroupStep::Check, GroupStep::Group(Route::Number, libc::SIGKILL)][..]),
+        "the kept answer sends by the number: {steps:?}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+}
+
+/// A group send through the pidfd that is refused with `EPERM` (here a seccomp filter's; the kernel's
+/// own for a group whose every member is another user's) is that send's answer, handled as a refused
+/// group send always was: the leader is sent the signal through its pidfd, and the members their
+/// resends. Nothing is kept, so a later send goes through the pidfd again.
+///
+/// Mutants: the refusal reads as a kernel without the flag (the group goes by its number); the refusal
+/// is kept as a kernel without the flag (the later send goes by the number).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_send_refused_with_eperm_signals_the_leader_and_keeps_nothing() {
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {
+        crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EPERM);
+    });
+    assert!(
+        killed.is_ok(),
+        "the leader and its members were killed: {killed:?}, {steps:?}"
+    );
+    assert_eq!(
+        steps.get(..2),
+        Some(
+            &[
+                GroupStep::Group(Route::Pidfd, libc::SIGKILL),
+                GroupStep::Leader(Route::Pidfd, libc::SIGKILL)
+            ][..]
+        ),
+        "{steps:?}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {});
+    assert!(killed.is_ok(), "{killed:?}, {steps:?}");
+    assert_eq!(
+        steps.first(),
+        Some(&GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
+        "nothing was kept: {steps:?}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+}
+
+/// A `SIGCONT` to a group goes through the root's pidfd where the kernel has
+/// `PIDFD_SIGNAL_PROCESS_GROUP`, even where a signal-0 send to the group is refused: the kernel lets
+/// `SIGCONT` reach a member of the caller's session that refuses other signals (another user's), so
+/// only the send itself can answer for it. Here a seccomp filter refuses the group's signal 0 with
+/// `EPERM`.
+///
+/// Mutant: a signal-0 send asks first, and its refusal stands in for the send (the leader alone is
+/// sent `SIGCONT`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sigcont_to_a_group_goes_through_the_pidfd_where_its_signal_0_is_refused(
+    #[fixture(pidfd_group_signal)] _group: &Group,
+) {
+    use std::os::fd::AsFd as _;
+    let (mut child, stdin, _) = group_of_three();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
+    let pgid = child.id() as i32;
+    let (sent, steps) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_group_signal_on_this_thread(Some(0), libc::EPERM);
+                let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+                let capture = crate::send_log::Capture::start();
+                let sent = super::term_group_sent(pgid, Some(&root), crate::signal::Signal::Cont);
+                (sent, capture.group_steps())
+            })
+            .join()
+            .expect("the sending thread")
+    });
+    drop(stdin);
+    child.wait().expect("reap the leader");
+
+    assert_eq!(
+        steps.first(),
+        Some(&GroupStep::Group(Route::Pidfd, libc::SIGCONT)),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|s| matches!(s, GroupStep::Leader(..))),
+        "the group's own send went out: {steps:?}"
+    );
+    assert_eq!(sent.outcome(), crate::stop::SendOutcome::Sent, "{sent:?}");
 }
 
 /// After a refused group send, the leader's signal goes through the root's pidfd when it has one,
@@ -246,7 +395,7 @@ fn the_leader_signal_goes_through_the_root_pidfd() {
     use std::os::fd::AsFd as _;
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let capture = crate::send_log::Capture::start();
     let refused = super::fault::refuse_group_sends();
     kill_group(child.id() as i32, Some(&root), &mut Vec::new()).expect("kill_group on an owned group");
@@ -361,7 +510,7 @@ fn a_group_send_the_kernel_answers_with_esrch_reached_nobody(
     child
         .wait()
         .expect("the leader exits and is reaped; the pidfd names it still");
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let sent = super::term_group_sent(pgid, Some(&root), crate::signal::Signal::Term);
 
     assert_eq!(sent.outcome(), crate::stop::SendOutcome::NotSent, "{sent:?}");

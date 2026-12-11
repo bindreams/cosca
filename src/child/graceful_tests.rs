@@ -875,10 +875,15 @@ fn graceful_tree_drained_still_sweeps_without_an_authoritative_mechanism() {
 // The `exec 3<&0; cat <&3 3<&- &` idiom is explained at `test_child::BLOCKER_ARGV`. Without a
 // kernel drain edge, the fixture still exercises the root-only watch, asserted below.
 //
-// `mode` is the mechanism the root runs under, and `swept` asserts what a `kill_tree` says once the
-// call has reaped the root.
+// `mode` is the mechanism the root runs under, spawned as on a kernel without the group's signal
+// through the root's pidfd when `without_group_signal`, and `swept` asserts what a `kill_tree` says
+// once the call has reaped the root.
 #[cfg(unix)]
-fn members_remain_still_reaps_an_already_exited_root(mode: crate::ContainMode, swept: impl FnOnce(&crate::Child)) {
+fn members_remain_still_reaps_an_already_exited_root(
+    mode: crate::ContainMode,
+    without_group_signal: bool,
+    swept: impl FnOnce(&crate::Child),
+) {
     use std::io::{Read, Write};
 
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -891,7 +896,12 @@ fn members_remain_still_reaps_an_already_exited_root(mode: crate::ContainMode, s
     cmd.stdout(crate::Stdio::pipe()).expect("set stdout pipe");
     cmd.fd(4, crate::Stdio::pipe_in()).expect("set exit-gate pipe");
     cmd.contain_with(mode);
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = if without_group_signal {
+        crate::test_child::spawn_without_group_signal(&mut cmd)
+    } else {
+        cmd.spawn()
+    }
+    .expect("spawn");
     // Held for the test's whole body: dropping it delivers EOF to the backgrounded `cat`.
     let stdin = child.stdin().expect("piped stdin");
     let mut exit_gate = child.fd_write_end(4.into()).expect("exit-gate write end");
@@ -938,7 +948,7 @@ fn members_remain_still_reaps_an_already_exited_root(mode: crate::ContainMode, s
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_cgroup(#[fixture(cgroup)] _group: &Group) {
-    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Strongest, |child| {
+    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Strongest, false, |child| {
         assert_eq!(child.containment(), crate::containment::Containment::CgroupV2);
         child.kill_tree().expect("the leaf is swept by its own handle");
     });
@@ -972,11 +982,9 @@ fn graceful_tree_with_only_unprovable_members_still_sweeps_in_a_cgroup(#[fixture
 #[cfg(unix)]
 #[skuld::test]
 fn graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_process_group() {
-    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Session, |child| {
+    // Below Linux 6.9 a group is signalled by its number alone.
+    members_remain_still_reaps_an_already_exited_root(crate::ContainMode::Session, true, |child| {
         assert_eq!(child.containment(), crate::test_child::session_gives());
-        // Below Linux 6.9 a group is signalled by its number alone.
-        #[cfg(target_os = "linux")]
-        let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
         child
             .kill_tree()
             .expect("the root's zombie pins the group's number: the group is killed by it");

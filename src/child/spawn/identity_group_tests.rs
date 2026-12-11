@@ -7,7 +7,7 @@
 use crate::child::spawn::failure::expect_may_have_started_with;
 use crate::child::spawn::fault;
 use crate::error::ChildFate;
-use crate::send_log::{assert_group_signalled_first_through_the_pidfd, Capture, GroupStep, Route};
+use crate::send_log::{assert_group_signalled_first_through_the_pidfd, Capture, GroupStep};
 use crate::test_child::member::{await_started, Member, RELEASE_FD};
 use crate::test_child::reaped_elsewhere::reap_behind;
 use crate::test_child::Console;
@@ -109,9 +109,12 @@ impl Drop for PlacementForced {
     }
 }
 
-/// Spawns the root in `container`, which is reaped elsewhere before the identity read: the spawn's
-/// fate, the group steps it recorded and the root's member.
-fn failed_spawn(container: Container) -> Failed {
+/// Spawns the root in `container` by `spawn`, which is reaped elsewhere before the identity read: the
+/// spawn's fate, the group steps it recorded and the root's member.
+fn failed_spawn(
+    container: Container,
+    spawn: fn(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+) -> Failed {
     crate::log_capture::install();
     let (stdio, started, member) = Member::pipes();
     // Released between the cleanup's kill and wait: a missed kill fails `assert_killed`, not the wait.
@@ -128,7 +131,7 @@ fn failed_spawn(container: Container) -> Failed {
         cmd.stdout(stdio.stdout).expect("set stdout");
         cmd.stderr(stdio.stderr).expect("set stderr");
         cmd.fd(RELEASE_FD, stdio.release).expect("set the release fd");
-        cmd.spawn()
+        spawn(&mut cmd)
     };
     let steps = capture.group_steps();
     let pid = armed.pid();
@@ -152,7 +155,7 @@ fn failed_spawn(container: Container) -> Failed {
 /// 6.9+: the cleanup kills the root's group through its pidfd. Mutant: "the cleanup says members
 /// may be left running although it killed the group".
 fn kills_the_group(container: Container) {
-    let failed = failed_spawn(container);
+    let failed = failed_spawn(container, crate::Command::spawn);
     assert_group_signalled_first_through_the_pidfd(&failed.steps, libc::SIGKILL);
     failed.member.assert_killed();
     assert!(
@@ -164,39 +167,29 @@ fn kills_the_group(container: Container) {
     assert!(failed.cleanup.is_none(), "nothing failed: {:?}", failed.cleanup);
 }
 
-/// Below 6.9 the old behaviour holds: the kernel refuses the group's send through the pidfd,
-/// nothing goes by the group's number, and its member lives on, which the cleanup says in one
-/// `warn` naming the root. Mutants: "a refused flag falls back to the group's number"; "the refusal
-/// is only a `debug`".
+/// Below 6.9 (a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`) nothing is sent to the group, through
+/// the pidfd or by its number, and its member lives on, which the cleanup says in one `warn` naming
+/// the root. Mutants: "a kernel without the flag is sent the kill through the pidfd anyway"; "it
+/// falls back to the group's number"; "the unkilled group is only a `debug`".
 fn below_6_9_sends_nothing_to_the_group(container: Container) {
-    let old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let refused = crate::containment::unix::fault::refuse_group_sends();
     let groups = crate::containment::unix::fault::record_kill_group();
-    let failed = failed_spawn(container);
-    drop((old_kernel, refused));
+    let failed = failed_spawn(container, crate::test_child::spawn_without_group_signal);
+    drop(refused);
     assert_eq!(groups.killed(), Vec::<i32>::new(), "no kill of the group by its number");
-    assert!(
-        failed
-            .steps
-            .iter()
-            .all(|s| *s == GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
-        "nothing but the refused send through the pidfd: {:?}",
-        failed.steps
-    );
+    assert_eq!(failed.steps, [], "nothing was sent to the group");
     failed.member.assert_survived();
     assert_eq!(
         failed.left_running,
         [log::Level::Warn],
         "one warn says members of the root's group may be left running"
     );
-    // The refused kill of the group is a failure of the teardown: the error's `cleanup` holds it.
-    let cleanup = failed
-        .cleanup
-        .expect("the refused group kill is the teardown's failure");
+    // The group nothing killed is a failure of the teardown: the error's `cleanup` holds it.
+    let cleanup = failed.cleanup.expect("the unkilled group is the teardown's failure");
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    let said = crate::error::said(&**cleanup.first());
     assert!(
-        crate::error::said(&**cleanup.first()).contains("killing the process group of pid")
-            && crate::error::first_os_code(&**cleanup.first()) == Some(libc::EINVAL),
+        said.contains("killing the process group of pid") && said.contains("PIDFD_SIGNAL_PROCESS_GROUP"),
         "{cleanup:?}"
     );
 }
@@ -211,6 +204,37 @@ fn a_spawn_whose_root_was_reaped_before_its_identity_read_kills_the_group_left_b
 #[skuld::test]
 fn a_spawn_whose_root_was_reaped_before_its_identity_read_below_6_9_sends_nothing_to_the_group() {
     below_6_9_sends_nothing_to_the_group(Container::Session);
+}
+
+/// A cleanup kill of the group through the root's pidfd that is refused (`EACCES`, as a seccomp
+/// profile or an LSM would) is that kill's answer: its member lives on, and the teardown's failure
+/// carries the refusing errno.
+///
+/// Mutant: the refusal reads as a kernel without the flag (the failure carries no errno).
+#[skuld::test]
+fn a_spawn_whose_root_was_reaped_before_its_identity_read_whose_group_kill_is_refused_fails_with_the_errno() {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EACCES);
+                let failed = failed_spawn(Container::Session, crate::Command::spawn);
+                assert_eq!(
+                    failed.steps,
+                    [GroupStep::Group(crate::send_log::Route::Pidfd, libc::SIGKILL)],
+                    "the group's kill was sent, and refused"
+                );
+                failed.member.assert_survived();
+                let cleanup = failed.cleanup.expect("the unkilled group is the teardown's failure");
+                assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+                assert_eq!(
+                    crate::error::first_os_code(&**cleanup.first()),
+                    Some(libc::EACCES),
+                    "{cleanup:?}"
+                );
+            })
+            .join()
+            .expect("the filtered thread");
+    });
 }
 
 #[skuld::test]

@@ -143,7 +143,10 @@ mod pidfd {
     use std::os::fd::AsFd as _;
     use std::os::unix::process::ExitStatusExt as _;
 
-    use crate::containment::{check_number, NotItsGroup};
+    use crate::containment::root::{through_the_pidfd, NumberLook};
+    use crate::containment::{check_number, NotItsGroup, Refusal};
+    use crate::identity::{FakeKernel, HostKernel, Kernel};
+    use crate::send_log::{Capture, GroupStep, Route};
     use crate::signal::RootState;
     use crate::test_child::{await_member_ready, member_command, StdChild};
     use crate::test_groups::{pidfd_group_signal, Group};
@@ -164,13 +167,34 @@ mod pidfd {
         assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
     }
 
-    /// A root of `pid` whose own handle says it was reaped elsewhere, with `pidfd`.
-    fn reaped_elsewhere(pid: u32, pidfd: std::os::fd::BorrowedFd<'_>) -> StatedRoot<'_> {
-        StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd)
+    /// A root of `pid` whose own handle says it was reaped elsewhere, with `pidfd` on `kernel`.
+    fn reaped_elsewhere<'a>(pid: u32, pidfd: std::os::fd::BorrowedFd<'a>, kernel: &'a dyn Kernel) -> StatedRoot<'a> {
+        StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd, kernel)
     }
 
     fn reaped_elsewhere_text(pid: u32) -> String {
         format!("the root (pid {pid}) was reaped elsewhere")
+    }
+
+    /// The host's kernel, stated with `PIDFD_SIGNAL_PROCESS_GROUP`, for a group probe the fault seam
+    /// answers: no probe reaches the kernel.
+    fn with_group_signal() -> FakeKernel<'static> {
+        FakeKernel::over(&HostKernel).on_pidfd_group_signal(true)
+    }
+
+    /// A pidfd of this test's own process: a root for a check whose group probe is answered by the
+    /// fault seam, or never made, so no process of its own is needed.
+    fn own_pidfd() -> std::os::fd::OwnedFd {
+        crate::containment::cgroup::test_support::pidfd_of(std::process::id())
+    }
+
+    /// A look whose root was reaped elsewhere, before its pidfd is asked.
+    fn reaped_look(pid: u32) -> NumberLook {
+        NumberLook::MayNameAnother {
+            refusal: Refusal::ReapedElsewhere(pid),
+            exact_root: false,
+            probe: None,
+        }
     }
 
     /// A reaped root's group with no member left has no tree to signal, but a root its handle cannot
@@ -179,12 +203,10 @@ mod pidfd {
     fn through_the_pidfd_keeps_a_root_its_handle_cannot_answer_for(#[fixture(pidfd_group_signal)] _group: &Group) {
         use std::os::unix::process::CommandExt as _;
 
-        use crate::containment::root::{through_the_pidfd, NumberLook};
-        use crate::containment::Refusal;
         let mut lone = crate::test_spawn::spawn(std::process::Command::new("true").process_group(0)).expect("spawn");
         let pidfd = crate::containment::cgroup::test_support::pidfd_of(lone.id());
         lone.wait().expect("reap it");
-        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &HostKernel);
         let decide = |exact_root| {
             through_the_pidfd(
                 NumberLook::MayNameAnother {
@@ -202,13 +224,42 @@ mod pidfd {
         ));
     }
 
+    /// On a kernel without `PIDFD_SIGNAL_PROCESS_GROUP` the look keeps its refusal and probes
+    /// nothing, though the root's group has a member.
+    ///
+    /// Mutant: the look probes the group whatever the kernel has.
+    #[skuld::test]
+    fn a_look_on_a_kernel_without_the_group_flag_keeps_its_refusal() {
+        let kernel = crate::test_child::without_group_signal();
+        let (leader, pidfd) = leader();
+        let pid = leader.id();
+        let root = reaped_elsewhere(pid, pidfd.as_fd(), &kernel);
+        let capture = Capture::start();
+        let decided = through_the_pidfd(reaped_look(pid), &root);
+        let steps = capture.group_steps_with_probes();
+        kill_and_reap(leader);
+
+        assert_eq!(steps, [], "nothing was probed");
+        assert!(
+            matches!(
+                decided,
+                NumberLook::MayNameAnother {
+                    refusal: Refusal::ReapedElsewhere(_),
+                    probe: None,
+                    ..
+                }
+            ),
+            "the look keeps its refusal"
+        );
+    }
+
     /// A reaped root whose group has no member left fails the check, though its state would pass
     /// it: its number may name another group.
     #[skuld::test]
     fn check_fails_once_the_group_has_no_member(#[fixture(pidfd_group_signal)] _group: &Group) {
         let (leader, pidfd) = leader();
         kill_and_reap(leader);
-        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &HostKernel);
         assert!(matches!(check_number(Some(&root)), Err(NotItsGroup::Empty)));
     }
 
@@ -219,155 +270,157 @@ mod pidfd {
         let (leader, pidfd) = leader();
         let mut member = StdChild::spawn(&mut member_command(leader.id() as i32));
         await_member_ready(&mut member);
-        let root = reaped_elsewhere(leader.id(), pidfd.as_fd());
+        let root = reaped_elsewhere(leader.id(), pidfd.as_fd(), &HostKernel);
         kill_and_reap(leader);
         check_number(Some(&root)).expect("a group with a member left");
     }
 
-    /// A kernel that refuses `PIDFD_SIGNAL_PROCESS_GROUP` leaves the answer to the root's state,
-    /// even for a group with a member.
+    /// On a kernel without `PIDFD_SIGNAL_PROCESS_GROUP` the root's state answers the check, even for
+    /// a group with a member, and nothing is probed.
+    ///
+    /// Mutant: the check probes the group whatever the kernel has (the group's member then passes the
+    /// reaped root).
     #[skuld::test]
-    fn check_asks_the_roots_state_when_the_kernel_refuses_the_flag() {
+    fn check_asks_the_roots_state_on_a_kernel_without_the_group_flag() {
+        let kernel = crate::test_child::without_group_signal();
         let (leader, pidfd) = leader();
         let pid = leader.id();
-        let reaped = reaped_elsewhere(pid, pidfd.as_fd());
-        let refused = crate::containment::unix::fault::refuse_pidfd_group_flag();
+        let reaped = reaped_elsewhere(pid, pidfd.as_fd(), &kernel);
+        let capture = Capture::start();
         let failed = check_number(Some(&reaped));
-        let unreaped = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
+        let unreaped = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
         let passed = check_number(Some(&unreaped));
-        drop(refused);
+        let steps = capture.group_steps_with_probes();
+        kill_and_reap(leader);
+
         assert_eq!(
             failed.expect_err("reaped elsewhere").to_string(),
             reaped_elsewhere_text(pid)
         );
         passed.expect("an unreaped root");
+        assert_eq!(steps, [GroupStep::Check, GroupStep::Check], "nothing was probed");
     }
 
-    /// A signal-0 group send answered `EPERM` (as a seccomp filter may answer for a group whose
-    /// number another group took) says nothing about the group: the root's state answers.
-    #[skuld::test]
-    fn check_asks_the_roots_state_when_the_group_probe_answers_eperm() {
-        let (leader, pidfd) = leader();
-        let pid = leader.id();
-        let reaped = reaped_elsewhere(pid, pidfd.as_fd());
-        let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
-        let checked = check_number(Some(&reaped));
-        drop(answered);
-        assert_eq!(
-            checked.expect_err("reaped elsewhere").to_string(),
-            reaped_elsewhere_text(pid)
-        );
-    }
-
-    /// A pidfd of this test's own process: a root for a check whose group probe is answered by the
-    /// fault seam, so no process of its own is needed.
-    fn own_pidfd() -> std::os::fd::OwnedFd {
-        crate::containment::cgroup::test_support::pidfd_of(std::process::id())
-    }
-
-    /// A refusal that follows a failed group probe has the probe's errno as a cause: the only one
-    /// when the root's state says nothing of its own, else after the state's.
+    /// On a kernel with `PIDFD_SIGNAL_PROCESS_GROUP` a group probe that fails with any errno but
+    /// `ESRCH` says nothing of the group (the kernel answers `EPERM` for a group whose every member
+    /// is another user's; a seccomp filter may answer anything), so the root's state answers the
+    /// check: an unreaped root passes it. A refusal has the probe's errno as a cause, after the
+    /// state's own. Each failed probe is logged once at debug, with its errno.
     ///
-    /// Mutant: the check drops the probe's errno, or puts it before the state's cause.
+    /// Mutants: a failed probe is the check's answer (the unreaped root then fails); the refusal
+    /// drops the probe's errno, or puts it before the state's cause.
     #[skuld::test]
-    fn a_refusal_after_a_failed_group_probe_keeps_the_probes_errno() {
+    fn a_failed_group_probe_leaves_the_check_to_the_roots_state() {
         use crate::error::first_os_code;
 
+        crate::log_capture::install();
+        let kernel = with_group_signal();
         let pidfd = own_pidfd();
         let pid = std::process::id();
-        let elsewhere = reaped_elsewhere(pid, pidfd.as_fd());
+        let unreaped = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
+        let elsewhere = reaped_elsewhere(pid, pidfd.as_fd(), &kernel);
         let unsure = StatedRoot::with_state(pid, || {
-            RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)))
+            RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::ENOENT)))
         })
-        .with_pidfd(pidfd.as_fd());
-        let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
-        let alone = check_number(Some(&elsewhere));
-        let beside = check_number(Some(&unsure));
-        drop(answered);
+        .with_pidfd(pidfd.as_fd(), &kernel);
+        for errno in [libc::EPERM, libc::EACCES, libc::EINVAL, libc::EIO] {
+            let mark = crate::log_capture::mark();
+            let answered = crate::containment::unix::fault::answer_group_probes_with(errno);
+            let passed = check_number(Some(&unreaped));
+            let alone = check_number(Some(&elsewhere));
+            let beside = check_number(Some(&unsure));
+            drop(answered);
 
-        let alone = alone.expect_err("reaped elsewhere");
-        assert_eq!(first_os_code(&alone), Some(libc::EPERM), "{alone:?}");
-        assert_eq!(alone.to_string(), reaped_elsewhere_text(pid));
-        let beside = beside.expect_err("the handle could not say");
-        let cause = beside.cause().expect("two causes");
-        let codes: Vec<_> = cause
+            if let Err(why) = passed {
+                panic!("errno {errno}: an unreaped root holds its number, but the check failed: {why:?}");
+            }
+            let alone = alone.expect_err("reaped elsewhere");
+            assert_eq!(alone.to_string(), reaped_elsewhere_text(pid), "errno {errno}");
+            assert_eq!(first_os_code(&alone), Some(errno), "{alone:?}");
+            let beside = beside.expect_err("the handle could not say");
+            let cause = beside.cause().expect("two causes");
+            let codes: Vec<_> = cause
+                .failures()
+                .expect("the state's cause and the probe's")
+                .iter()
+                .map(|member| first_os_code(&**member))
+                .collect();
+            assert_eq!(codes, [Some(libc::ENOENT), Some(errno)], "{beside:?}");
+            let report = std::io::Error::from_raw_os_error(errno).to_string();
+            let logged = crate::log_capture::records_since(mark, "so the root's state decides");
+            assert_eq!(logged.len(), 3, "errno {errno}: one line per check: {logged:?}");
+            assert!(
+                logged.iter().all(|line| line.contains(&report)),
+                "{logged:?} lacks {report}"
+            );
+        }
+    }
+
+    /// A look whose group probe failed keeps its refusal, and a skip built from it has the probe's
+    /// errno as a cause: the only one when the root's state says nothing of its own, else after the
+    /// state's.
+    ///
+    /// The failure is also logged once at debug, with its errno, naming that the look keeps its
+    /// refusal.
+    ///
+    /// Mutant: the look drops the probe's errno, puts it before the state's cause, or drops its
+    /// failure without a word.
+    #[skuld::test]
+    fn a_look_after_a_failed_group_probe_keeps_the_probes_errno() {
+        use crate::containment::skip::Why;
+        use crate::error::first_os_code;
+
+        crate::log_capture::install();
+        let kernel = with_group_signal();
+        let pidfd = own_pidfd();
+        let pid = std::process::id();
+        let root = reaped_elsewhere(pid, pidfd.as_fd(), &kernel);
+        let unsure_root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
+        let unsure = NumberLook::MayNameAnother {
+            refusal: Refusal::Unsure(
+                pid,
+                std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)),
+            ),
+            exact_root: true,
+            probe: None,
+        };
+        let mark = crate::log_capture::mark();
+        let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
+        let alone = through_the_pidfd(reaped_look(pid), &root);
+        let beside = through_the_pidfd(unsure, &unsure_root);
+        drop(answered);
+        let cause_of = |look: NumberLook| {
+            let NumberLook::MayNameAnother { refusal, probe, .. } = look else {
+                panic!("a failed probe leaves the look as it was");
+            };
+            Why::MayNameAnother(refusal, probe).cause().expect("the probe's errno")
+        };
+
+        let alone = cause_of(alone);
+        assert_eq!(first_os_code(&*alone), Some(libc::EPERM), "{alone:?}");
+        let beside = cause_of(beside);
+        let codes: Vec<_> = beside
             .failures()
             .expect("the state's cause and the probe's")
             .iter()
             .map(|member| first_os_code(&**member))
             .collect();
         assert_eq!(codes, [Some(libc::EACCES), Some(libc::EPERM)], "{beside:?}");
-        assert_eq!(first_os_code(&beside), Some(libc::EACCES), "{beside:?}");
-    }
-
-    /// A look whose group probe failed keeps its refusal, and a skip built from it has the probe's
-    /// errno as a cause, as the check's refusal does.
-    ///
-    /// The failure is also logged once at debug, with its errno, naming that the look keeps its
-    /// refusal.
-    ///
-    /// Mutant: the look drops the probe's errno, or its failure without a word.
-    #[skuld::test]
-    fn a_look_after_a_failed_group_probe_keeps_the_probes_errno() {
-        use crate::containment::root::{through_the_pidfd, NumberLook};
-        use crate::containment::skip::Why;
-        use crate::containment::Refusal;
-        use crate::error::first_os_code;
-
-        crate::log_capture::install();
-        let pidfd = own_pidfd();
-        let pid = std::process::id();
-        let root = reaped_elsewhere(pid, pidfd.as_fd());
-        let mark = crate::log_capture::mark();
-        let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
-        let decided = through_the_pidfd(
-            NumberLook::MayNameAnother {
-                refusal: Refusal::ReapedElsewhere(pid),
-                exact_root: false,
-                probe: None,
-            },
-            &root,
-        );
-        drop(answered);
-        let NumberLook::MayNameAnother { refusal, probe, .. } = decided else {
-            panic!("a failed probe leaves the look as it was");
-        };
-        let cause = Why::MayNameAnother(refusal, probe).cause().expect("the probe's errno");
-        assert_eq!(first_os_code(&*cause), Some(libc::EPERM), "{cause:?}");
-        let errno = crate::error::Report(&nix::errno::Errno::EPERM).to_string();
+        let errno = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
         let logged = crate::log_capture::records_since(mark, "the look keeps its refusal");
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains(&errno), "{logged:?} lacks {errno}");
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(
+            logged.iter().all(|line| line.contains(&errno)),
+            "{logged:?} lacks {errno}"
+        );
     }
 
-    /// A failed group probe that the root's state outvotes (an unreaped root) is still logged, once,
-    /// at debug, with its errno.
-    ///
-    /// Mutant: the check drops a probe's failure without a word.
+    /// The check's signal-0 group send is a send like any other: recorded, through the root's pidfd.
     #[skuld::test]
-    fn a_failed_group_probe_of_an_unreaped_root_is_logged_once() {
-        crate::log_capture::install();
-        let pidfd = own_pidfd();
-        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
-        let mark = crate::log_capture::mark();
-        let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
-        let checked = check_number(Some(&root));
-        drop(answered);
-        checked.expect("an unreaped root holds its number");
-        let errno = crate::error::Report(&nix::errno::Errno::EPERM).to_string();
-        let logged = crate::log_capture::records_since(mark, "a signal-0 send to a process group");
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains(&errno), "{logged:?} lacks {errno}");
-    }
-
-    /// The check's signal-0 group send is a send like any other: recorded, through the root's
-    /// pidfd, on any kernel.
-    #[skuld::test]
-    fn the_group_probe_is_a_recorded_send() {
-        use crate::send_log::{GroupStep, Route};
+    fn the_group_probe_is_a_recorded_send(#[fixture(pidfd_group_signal)] _group: &Group) {
         let (leader, pidfd) = leader();
-        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd());
-        let capture = crate::send_log::Capture::start();
+        let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &HostKernel);
+        let capture = Capture::start();
         let checked = check_number(Some(&root));
         let steps = capture.group_steps_with_probes();
         kill_and_reap(leader);

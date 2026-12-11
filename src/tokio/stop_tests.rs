@@ -554,14 +554,15 @@ async fn async_graceful_shutdown_tree_sends_the_actions_signal_once_to_a_root_re
     use std::os::unix::process::ExitStatusExt as _;
 
     assert_current_thread();
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let mut cmd = test_child::tokio_command(Console::Hidden);
     cmd.args(["cat"]);
     cmd.contain_with(crate::ContainMode::Session);
     cmd.stdin(crate::Stdio::pipe_in()).expect("stdin pipe");
     cmd.graceful_stop(|target| Box::pin(stop::send_signal(target, crate::Signal::Usr1)));
-    let mut child = cmd.spawn().await.expect("spawn");
+    let mut child = test_child::tokio_spawn_without_group_signal(&mut cmd)
+        .await
+        .expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
 

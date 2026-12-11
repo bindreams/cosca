@@ -946,7 +946,6 @@ fn a_composed_action_stops_at_a_send_that_found_nothing_to_name(#[fixture(stray_
     use crate::containment::unix::fault::{record_kill_group, record_term_group};
     use crate::test_child::reaped_elsewhere::{kill_own_child, reap_behind, session_cat};
 
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let killed = record_kill_group();
     let termed = record_term_group();
@@ -964,7 +963,7 @@ fn a_composed_action_stops_at_a_send_that_found_nothing_to_name(#[fixture(stray_
             Ok(())
         }
     });
-    let child = cmd.spawn().expect("spawn");
+    let child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
     let pid = child.pid();
     kill_own_child(pid);
     reap_behind(pid);
@@ -1004,11 +1003,10 @@ fn graceful_shutdown_tree_sends_the_actions_signal_once_to_a_root_reachable_only
     use crate::test_child::reaped_elsewhere::session_cat;
     use std::os::unix::process::ExitStatusExt as _;
 
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let mut cmd = session_cat();
     cmd.graceful_stop(|target| stop::send_signal(target, crate::Signal::Usr1));
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
 

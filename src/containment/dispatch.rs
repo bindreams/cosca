@@ -45,23 +45,37 @@ pub(crate) struct ChildHandle<'a> {
     pub(crate) pidfd: std::os::fd::BorrowedFd<'a>,
 }
 
-/// Linux 6.9+: `SIGKILL`, through a root's pidfd, the root's process group while the group has a
-/// member. `pid` only labels the log. `Err` is the kernel's refusal of the kill, with the group's
-/// members possibly left running: `EINVAL` when it refuses the flag (expected below 6.9), in which
-/// case nothing is sent, as the group's number may name another group.
+/// Linux: `SIGKILL`, through a root's pidfd, the root's process group while the group has a member,
+/// where `kernel` takes `PIDFD_SIGNAL_PROCESS_GROUP` (6.9+;
+/// [`group_send`](crate::containment::unix::group_send)). `pid` only labels the log. `Err` is why
+/// nothing killed the group, whose members may be left running: a kernel without the flag is sent
+/// nothing, as the group's number may name another group, and a kill the kernel refused is its errno.
 #[cfg(target_os = "linux")]
 pub(crate) fn kill_group_through_pidfd(
+    kernel: &dyn crate::identity::Kernel,
     pidfd: std::os::fd::BorrowedFd<'_>,
     pid: Option<u32>,
-) -> Result<(), nix::errno::Errno> {
+) -> Result<(), GroupUnkilled> {
     use nix::errno::Errno;
+    let root = crate::containment::root::RootPidfd { fd: pidfd, kernel };
     let named = crate::child::spawn::named(pid);
-    match crate::containment::unix::pidfd_signal_group(pidfd, nix::sys::signal::Signal::SIGKILL) {
-        Ok(()) => log::debug!("spawn teardown: sent SIGKILL to the process group of {named} through its pidfd"),
-        Err(Errno::ESRCH) => log::debug!("spawn teardown: the process group of {named} has no member left"),
-        Err(e) => return Err(e),
+    match crate::containment::unix::group_send(root, libc::SIGKILL) {
+        None => return Err(GroupUnkilled::NoFlag),
+        Some(Ok(())) => log::debug!("spawn teardown: sent SIGKILL to the process group of {named} through its pidfd"),
+        Some(Err(Errno::ESRCH)) => log::debug!("spawn teardown: the process group of {named} has no member left"),
+        Some(Err(e)) => return Err(GroupUnkilled::Refused(e)),
     }
     Ok(())
+}
+
+/// Why [`kill_group_through_pidfd`] killed no process group.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GroupUnkilled {
+    /// The kernel has no `PIDFD_SIGNAL_PROCESS_GROUP` (before 6.9): nothing was sent.
+    NoFlag,
+    /// The kernel refused the kill with this errno.
+    Refused(nix::errno::Errno),
 }
 
 impl Prepared {
@@ -126,20 +140,20 @@ impl Prepared {
         self.is_root && !taken_by_a_leaf && matches!(self.mode, Some(mode) if !matches!(mode, ContainMode::TreeWalk))
     }
 
-    /// Linux 6.9+: `SIGKILL`, through `child`'s pidfd, the process group of a spawn that failed
-    /// before its attach, while the group has a member. The pidfd names the group exactly, whoever
-    /// reaped the root. Only a root whose group is its containment is sent it: a Session root, or a
-    /// process-group root with no cgroup leaf or one its leaf did not take, as `attach` would decide.
-    /// The leaf's verdict is settled first ([`settle_verdict`](Self::settle_verdict)); a leaf that
-    /// took the child kills it with the leaf. `Err` is the kernel's refusal of the kill, with the
-    /// group's members possibly left running: `EINVAL` when it refuses the flag (expected below
-    /// 6.9), in which case nothing is sent, as the group's number may name another group.
+    /// Linux: `SIGKILL`, through `child`'s pidfd, the process group of a spawn that failed before its
+    /// attach, while the group has a member, where the spawn's kernel has
+    /// `PIDFD_SIGNAL_PROCESS_GROUP` ([`kill_group_through_pidfd`]). The pidfd names the group exactly,
+    /// whoever reaped the root. Only a root whose group is its containment is sent it: a Session
+    /// root, or a process-group root with no cgroup leaf or one its leaf did not take, as `attach`
+    /// would decide. The leaf's verdict is settled first ([`settle_verdict`](Self::settle_verdict)); a
+    /// leaf that took the child kills it with the leaf. `Err` is why nothing killed the group, whose
+    /// members may be left running.
     #[cfg(target_os = "linux")]
-    pub(crate) fn kill_group_before_attach(&self, child: ChildHandle<'_>) -> Result<(), nix::errno::Errno> {
+    pub(crate) fn kill_group_before_attach(&self, child: ChildHandle<'_>) -> Result<(), GroupUnkilled> {
         if !self.group_is_containment() {
             return Ok(());
         }
-        kill_group_through_pidfd(child.pidfd, Some(child.pid))
+        kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
     }
 
     /// Watch the elevation front `pid` this spawn forked: its cgroup leaf, if it has one, records
@@ -1782,9 +1796,9 @@ pub(crate) fn not_started_failure(
 /// (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on it, in
 /// any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is dropped here, which
 /// kills through it (nothing proves it holds nothing of the child's). A child that exec'd outside the leaf
-/// may have forked into its process group, so that is killed through the `child`'s pidfd too, and a kill the
-/// kernel refuses is the failure's `cleanup`. The read's errno is the error's source, and a failed read of
-/// `cgroup.procs` for the diagnosis a second cause beside it.
+/// may have forked into its process group, so that is killed through the `child`'s pidfd too where `kernel`
+/// has the flag, and a group nothing killed is the failure's `cleanup`. The read's errno is the error's
+/// source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
 #[cfg(target_os = "linux")]
 fn unproven_failure(
     leaf: crate::containment::cgroup::CgroupLeaf,
@@ -1792,13 +1806,14 @@ fn unproven_failure(
     path: &str,
     errno: i32,
     child: ChildHandle<'_>,
+    kernel: &dyn crate::identity::Kernel,
 ) -> AttachFailure {
     log::debug!(
         "cgroup v2: the child's placement is unknown: {report}",
         report = crate::error::Report(&reason)
     );
     drop(leaf);
-    let cleanup = kill_group_through_pidfd(child.pidfd, Some(child.pid))
+    let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
         .err()
         .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
     let cause = Error::Containment {
@@ -1920,7 +1935,7 @@ fn attach_tree(
                             // A report the spawn could not read proves nothing: no containment is built
                             // on it, and the leaf, which may hold the child, is killed through.
                             if let crate::containment::cgroup::NotEntered::Unknown(errno) = reason.report() {
-                                return Err(unproven_failure(leaf, reason, &path, errno, child));
+                                return Err(unproven_failure(leaf, reason, &path, errno, child, &*prepared.kernel));
                             }
                             leaf.remove_unentered();
                             let strict = prepared.mode.is_some_and(ContainMode::is_strict);

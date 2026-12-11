@@ -11,7 +11,7 @@
 //! [`Command::contain`](crate::Command::contain).
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use super::parse::{is_at_or_under, parse_v2_relative_path};
@@ -24,19 +24,12 @@ use crate::os_process::linux::fd_walk::{close_listed, Closing};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::signal::{Sent, Sig};
 
-/// `PIDFD_GET_INFO` for the first version of `struct pidfd_info` (`PIDFD_INFO_SIZE_VER0` bytes): `_IOWR(PIDFS_IOCTL_MAGIC
-/// = 0xFF, 11, ...)` of `linux/pidfd.h`. libc's own `PIDFD_GET_INFO` encodes `size_of::<libc::pidfd_info>()`, which a
-/// libc that adds the struct's later fields would change.
-const PIDFD_GET_INFO_VER0: libc::Ioctl = libc::_IOWR::<[u8; libc::PIDFD_INFO_SIZE_VER0 as usize]>(0xFF, 11);
-const _: () = assert!(size_of::<libc::pidfd_info>() >= libc::PIDFD_INFO_SIZE_VER0 as usize);
-
 /// The cgroup id of the task `pidfd` names, or `None` on a kernel with no `PIDFD_GET_INFO` (before
-/// 6.13). An error is a refusal of a kernel that has it, such as `ESRCH` for a task already reaped.
-pub(crate) fn pidfd_cgroup_id(pidfd: BorrowedFd<'_>) -> io::Result<Option<u64>> {
-    #[cfg(test)]
-    if super::fault::pidfd_info_missing() {
-        return Ok(None);
-    }
+/// 6.13): `kernel`'s answer on `pidfd` ([`Kernel::pidfd_info`](crate::identity::Kernel::pidfd_info)).
+/// An error is the ioctl's, such as `ESRCH` for a task already reaped, or the errno that refused the ask.
+pub(crate) fn pidfd_cgroup_id(kernel: &dyn crate::identity::Kernel, pidfd: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    use crate::identity::Support;
+
     #[cfg(test)]
     if let Some(errno) = super::fault::pidfd_info_fails() {
         return Err(io::Error::from_raw_os_error(errno));
@@ -45,29 +38,10 @@ pub(crate) fn pidfd_cgroup_id(pidfd: BorrowedFd<'_>) -> io::Result<Option<u64>> 
     if let Some(id) = super::fault::forced_pidfd_cgroup_id() {
         return Ok(Some(id));
     }
-    // SAFETY: all-zero is a valid `pidfd_info` (plain integers).
-    let mut info: libc::pidfd_info = unsafe { std::mem::zeroed() };
-    info.mask = u64::from(libc::PIDFD_INFO_CGROUPID);
-    // SAFETY: `info` is a valid, writable `struct pidfd_info`, at least as large as the first version the request
-    // encodes.
-    let rc = unsafe {
-        libc::ioctl(
-            pidfd.as_raw_fd(),
-            PIDFD_GET_INFO_VER0,
-            &mut info as *mut libc::pidfd_info,
-        )
-    };
-    if rc == 0 {
-        if info.mask & u64::from(libc::PIDFD_INFO_CGROUPID) == 0 {
-            return Ok(None);
-        }
-        return Ok(Some(info.cgroupid));
-    }
-    let e = io::Error::last_os_error();
-    match e.raw_os_error() {
-        // Not a pidfs ioctl this kernel knows.
-        Some(libc::ENOTTY) | Some(libc::EINVAL) => Ok(None),
-        _ => Err(e),
+    match kernel.pidfd_info(pidfd) {
+        Support::Present(read) => read.map(Some).map_err(io::Error::from),
+        Support::Absent => Ok(None),
+        Support::Refused(errno) => Err(errno.into()),
     }
 }
 
@@ -251,7 +225,7 @@ impl Subtree {
         let mut elsewhere = false;
         let id = match pidfd {
             Some(pidfd) if self.leaf_id.is_some() || seen.is_some() || !self.swept.is_empty() => {
-                match pidfd_cgroup_id(pidfd) {
+                match pidfd_cgroup_id(kernel, pidfd) {
                     Ok(id) => id,
                     // With no leaf id the pidfd's only shortcuts to `seen` or a known id: a refusal
                     // places by `/proc`, as a task with neither is. `ESRCH` is the task's exit, which
@@ -404,22 +378,27 @@ fn dying_in(text: &str) -> Option<u64> {
 }
 
 /// Whether this host can place an elevation front after a cgroup kill, decided before any front is
-/// spawned. Placement is by a pidfd's cgroup id on Linux 6.13 and later, else by `/proc/<pid>/cgroup`
-/// of a non-dumpable child, since `hidepid` hides such a process as it hides a root `sudo` front.
-/// The leaf's id must be readable: `ENOSYS`, `EOPNOTSUPP` or `EPERM` is `Unsupported` naming the
-/// errno, and any other error is `Io`. Where `PIDFD_GET_INFO` is missing, an `openat2` of the probe
-/// that is a [`Refusal`](crate::identity::Refusal) (the child's open of its `/proc/self/fd`, or its
-/// cgroup read) is `Unsupported` naming it, with the refusing errno as its source. The probe's fork
-/// also needs a free descriptor number for the child's pidfd, beyond the `/proc` handle and the
-/// socket's two ends: with none, the spawn is refused with `Io` (`EMFILE`), before anything runs.
+/// spawned. Placement is by a pidfd's cgroup id where `kernel` has `PIDFD_GET_INFO` (Linux 6.13 and
+/// later), else by `/proc/<pid>/cgroup` of a non-dumpable child, since `hidepid` hides such a process
+/// as it hides a root `sudo` front. The answer `kernel` keeps for the host decides alone
+/// ([`Kernel::pidfd_info_kept`](crate::identity::Kernel::pidfd_info_kept)). With none kept, the kernel
+/// is asked on the pidfd of that child, the probe ([`probe_placement`]): a refused ask (a seccomp
+/// profile or an LSM) is `Unsupported` naming `PIDFD_GET_INFO`, with the refusing errno as its source,
+/// so a refusal refuses only while no answer is kept. That probe needs no `/proc`: a `/proc` that
+/// does not open refuses the spawn only where the kernel has no `PIDFD_GET_INFO`. The leaf's id must
+/// be readable: `ENOSYS`, `EOPNOTSUPP` or `EPERM` is `Unsupported` naming the errno, and any other
+/// error is `Io`. Where
+/// `PIDFD_GET_INFO` is missing, an `openat2` of the probe that is a
+/// [`Refusal`](crate::identity::Refusal) (the child's open of its `/proc/self/fd`, or its cgroup read)
+/// is `Unsupported` naming it, with the refusing errno as its source. The probe's fork also needs a
+/// free descriptor number for the child's pidfd, beyond the `/proc` handle and the socket's two ends:
+/// with none, the spawn is refused with `Io` (`EMFILE`), before anything runs.
 ///
 /// `Err` is the spawn's refusal.
 pub(crate) fn front_placement(
     kernel: &crate::identity::SpawnKernel,
     leaf_id: impl FnOnce() -> io::Result<u64>,
 ) -> Result<(), crate::error::Error> {
-    use std::os::fd::AsFd;
-
     if let Err(e) = leaf_id() {
         return Err(match e.raw_os_error() {
             Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM) => unplaceable(
@@ -434,31 +413,25 @@ pub(crate) fn front_placement(
             )),
         });
     }
-    let own = rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty())
-        .map_err(|e| crate::error::Error::Io(crate::error::io_context("pidfd_open of this process", e.into())))?;
-    // Closed before the probe forks, which needs descriptors of its own.
-    let own_id = pidfd_cgroup_id(own.as_fd());
-    drop(own);
-    match own_id {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => {}
-        Err(e) => {
-            return Err(unplaceable(
-                "PIDFD_GET_INFO failed on this process's own pidfd".to_owned(),
-                Some(e),
-            ))
-        }
+    match kernel.pidfd_info_kept() {
+        Some(true) => Ok(()),
+        Some(false) => probe_placement(kernel, false).map_err(refusal),
+        None => probe_placement(kernel, true).map_err(refusal),
     }
-    untraceable_cgroup_readable(kernel).map_err(refusal)
 }
 
 /// What the spawn's error says of a probe that failed.
 const PROBING: &str = "probing whether /proc shows the cgroup of a process this one may not trace";
 
-/// The spawn's refusal for `why` the cgroup of a process this one may not trace is unreadable,
-/// on a kernel with no `PIDFD_GET_INFO`.
+/// The spawn's refusal for `why` the probe could not place: a refused ask for `PIDFD_GET_INFO`, or,
+/// on a kernel with no `PIDFD_GET_INFO`, a cgroup of a process this one may not trace that is
+/// unreadable.
 fn refusal(why: Unreadable) -> crate::error::Error {
     match why {
+        Unreadable::InfoRefused(errno) => unplaceable(
+            "PIDFD_GET_INFO failed on the pidfd of a child of this process".to_owned(),
+            Some(errno.into()),
+        ),
         Unreadable::Hidden(e) => unplaceable(
             "this kernel has no PIDFD_GET_INFO (Linux 6.13 or later), and /proc hides the cgroup of a process \
              this one may not trace, as a hidepid /proc does: it would hide the elevated front's too"
@@ -501,9 +474,12 @@ fn unplaceable_by(why: String, cause: Option<Arc<crate::error::Error>>) -> crate
     }
 }
 
-/// Why [`untraceable_cgroup_readable`] could not read.
+/// Why [`probe_placement`] could not place.
 #[derive(Debug)]
 enum Unreadable {
+    /// The ask whether the kernel has `PIDFD_GET_INFO`, on the probe's pidfd, was refused with this
+    /// errno: whether it has is not known.
+    InfoRefused(rustix::io::Errno),
     /// `/proc` hid it.
     Hidden(io::Error),
     /// A read or an open of the probe, or of this process's `/proc` view, was refused
@@ -593,13 +569,17 @@ impl Drop for Probe {
             return;
         };
         if let Err(e) = kill_and_reap(self.pid, &self.child, channel) {
-            log::warn!(
-                "containment::cgroup: the placement probe's child {} could not be reaped ({report})",
-                self.pid,
-                report = crate::error::Report(&e)
-            );
+            warn_unreaped(self.pid, &e);
         }
     }
+}
+
+/// Warns that the probe's child `pid` was left unreaped, as `e`, its end's error, says.
+fn warn_unreaped(pid: libc::pid_t, e: &io::Error) {
+    log::warn!(
+        "containment::cgroup: the placement probe's child {pid} could not be reaped ({report})",
+        report = crate::error::Report(e)
+    );
 }
 
 /// Forks the probe child of `parent`, this process's pid as recorded before the fork. The child
@@ -608,10 +588,11 @@ impl Drop for Probe {
 /// released. It dies with its parent: `PR_SET_PDEATHSIG` is set before it reports, and a parent
 /// that died before that took effect is no longer `parent`, so the child exits instead. `proc` is
 /// this process's `/proc`, through which the child lists its descriptors where `close_range` is
-/// refused. The child's pidfd comes from the fork ([`fork_with_pidfd`]), so it names the probe for
-/// good; a fork that cannot make one is the fork's errno. The child's box owns `kernel`.
+/// refused; with none, the child closes them by `close_range` alone ([`keep_only_own`]). The child's
+/// pidfd comes from the fork ([`fork_with_pidfd`]), so it names the probe for good; a fork that cannot
+/// make one is the fork's errno. The child's box owns `kernel`.
 fn fork_probe(
-    proc: &crate::identity::ProcDir,
+    proc: Option<&crate::identity::ProcDir>,
     parent: libc::pid_t,
     dumpable: bool,
     kernel: crate::identity::SpawnKernel,
@@ -663,7 +644,7 @@ struct Ends {
 /// # Safety
 ///
 /// Called only in the child of [`fork_with_pidfd`], and bound by its contract: raw system calls only.
-unsafe fn probe_child(proc: &crate::identity::ProcDir, parent: libc::pid_t, dumpable: bool, ends: Ends) -> ! {
+unsafe fn probe_child(proc: Option<&crate::identity::ProcDir>, parent: libc::pid_t, dumpable: bool, ends: Ends) -> ! {
     // SAFETY: async-signal-safe calls in the forked child.
     unsafe {
         if !keep_only_own(proc, ends) {
@@ -702,17 +683,29 @@ unsafe fn probe_child(proc: &crate::identity::ProcDir, parent: libc::pid_t, dump
 /// range is closed, which may close the `/proc` handle it opens through, and no range closes it: a
 /// range that fails after another succeeded leaves the walk its directory. `false` if the directory
 /// cannot be opened or the walk fails; the failed [`SetupStep`] and its errno are first reported on
-/// `ends.child` ([`report_setup_failed`]).
+/// `ends.child` ([`report_setup_failed`]). With no `proc` there is no walk: `false` if `close_range`
+/// fails, with no report.
 ///
 /// # Safety
 ///
 /// As [`probe_child`]'s.
-unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
+unsafe fn keep_only_own(proc: Option<&crate::identity::ProcDir>, ends: Ends) -> bool {
     use std::os::fd::IntoRawFd;
 
     // SAFETY: async-signal-safe calls in the forked child, on descriptors it holds.
     unsafe {
         libc::close(ends.parent);
+        let close_range = |first: libc::c_uint, last: libc::c_uint| {
+            #[cfg(test)]
+            if super::fault::probe_close_range_refused() {
+                return false;
+            }
+            libc::syscall(libc::SYS_close_range, first, last, 0 as libc::c_uint) == 0
+        };
+        let Some(proc) = proc else {
+            let ranges = ranges_around(ends.child as libc::c_uint, None);
+            return ranges.iter().flatten().all(|&(first, last)| close_range(first, last));
+        };
         #[cfg(test)]
         let opened = match super::fault::probe_setup_fails(SetupStep::OpenFdDir) {
             Some(errno) => Err(rustix::io::Errno::from_raw_os_error(errno)),
@@ -728,14 +721,7 @@ unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
                 return false;
             }
         };
-        let close_range = |first: libc::c_uint, last: libc::c_uint| {
-            #[cfg(test)]
-            if super::fault::probe_close_range_refused() {
-                return false;
-            }
-            libc::syscall(libc::SYS_close_range, first, last, 0 as libc::c_uint) == 0
-        };
-        let ranges = ranges_around(ends.child as libc::c_uint, dir as libc::c_uint);
+        let ranges = ranges_around(ends.child as libc::c_uint, Some(dir as libc::c_uint));
         if ranges.iter().flatten().all(|&(first, last)| close_range(first, last)) {
             libc::close(dir);
             return true;
@@ -778,11 +764,12 @@ unsafe fn report_setup_failed(fd: libc::c_int, step: SetupStep, errno: i32) {
     }
 }
 
-/// The non-empty ranges of descriptors, in order, that cover every number but `kept` and `dir`:
-/// below the lower, between, above the higher. `close_range` refuses an empty range.
-fn ranges_around(kept: libc::c_uint, dir: libc::c_uint) -> [Option<(libc::c_uint, libc::c_uint)>; 3] {
-    debug_assert_ne!(kept, dir, "the walk's directory is not the kept descriptor");
-    let (low, high) = (kept.min(dir), kept.max(dir));
+/// The non-empty ranges of descriptors, in order, that cover every number but `kept` and `dir`, if
+/// there is a `dir`: below the lower, between, above the higher. `close_range` refuses an empty range.
+fn ranges_around(kept: libc::c_uint, dir: Option<libc::c_uint>) -> [Option<(libc::c_uint, libc::c_uint)>; 3] {
+    debug_assert_ne!(Some(kept), dir, "the walk's directory is not the kept descriptor");
+    let other = dir.unwrap_or(kept);
+    let (low, high) = (kept.min(other), kept.max(other));
     [
         low.checked_sub(1).map(|last| (0, last)),
         (high - low > 1).then(|| (low + 1, high - 1)),
@@ -956,41 +943,83 @@ fn confirmed(read: Result<(), Unreadable>, peeked: Result<PeekOutcome, Error>) -
     }
 }
 
-/// Reads the cgroup of a non-dumpable child of this process (see [`front_placement`]).
-fn untraceable_cgroup_readable(kernel: &crate::identity::SpawnKernel) -> Result<(), Unreadable> {
-    let proc_dir = match crate::identity::proc_view_with(&**kernel) {
-        crate::identity::ProcView::Same(dir) => dir,
-        crate::identity::ProcView::Diverged => {
-            return Err(Unreadable::View(
-                format!(
-                    "{}, so no process's cgroup can be read by its pid",
-                    crate::identity::DIVERGED_REASON
-                ),
-                None,
-            ))
-        }
+/// Ends `probe` without reading its child's report, which the kernel's answer made moot.
+fn end_unread(probe: Probe) -> io::Result<()> {
+    let pid = probe.pid;
+    let end = probe.end()?;
+    log::debug!("containment::cgroup: the placement probe's child {pid} was ended unread: {end:?}");
+    Ok(())
+}
+
+/// The `/proc` of a [`Same`](crate::identity::ProcView::Same) `view`; any other view is why no
+/// process's cgroup can be read by its pid.
+fn own_view(view: crate::identity::ProcView) -> Result<crate::identity::ProcDir, Unreadable> {
+    match view {
+        crate::identity::ProcView::Same(dir) => Ok(dir),
+        crate::identity::ProcView::Diverged => Err(Unreadable::View(
+            format!(
+                "{}, so no process's cgroup can be read by its pid",
+                crate::identity::DIVERGED_REASON
+            ),
+            None,
+        )),
         crate::identity::ProcView::Unassessable(why) => {
             if let Some(refusal) = why.refusal() {
                 return Err(Unreadable::Refused(refusal));
             }
-            return Err(Unreadable::View(
+            Err(Unreadable::View(
                 format!("this process's /proc view could not be established ({})", why.reason),
                 why.source,
-            ));
+            ))
         }
+    }
+}
+
+/// Forks the probe, a non-dumpable child of this process, and reads its cgroup (see
+/// [`front_placement`]). With `ask`, the kernel is first asked on the probe's pidfd whether it has
+/// `PIDFD_GET_INFO`: present, the probe is ended before any `/proc` read, and places; refused, it is
+/// ended and the refusal is the answer. A `/proc` that does not open answers only where the kernel has
+/// no `PIDFD_GET_INFO`: the probe asked on does without it.
+fn probe_placement(kernel: &crate::identity::SpawnKernel, ask: bool) -> Result<(), Unreadable> {
+    let opened = match (kernel.open_proc(), ask) {
+        // What `proc_view_with` makes of a `/proc` that does not open.
+        (Err(why), false) => return own_view(crate::identity::ProcView::Unassessable(why.into())).map(drop),
+        (opened, _) => opened,
     };
     #[cfg(test)]
     let dumpable = super::fault::probe_kept_dumpable();
     #[cfg(not(test))]
     let dumpable = false;
     let probe = fork_probe(
-        &proc_dir,
+        opened.as_ref().ok(),
         rustix::process::getpid().as_raw_nonzero().get(),
         dumpable,
         std::sync::Arc::clone(kernel),
     )
     .map_err(Unreadable::Probe)?;
     let pid = probe.pid;
+    if ask {
+        let pidfd = probe
+            .child
+            .pidfd()
+            .expect("a probe's child holds the pidfd its fork made");
+        match kernel.pidfd_info(pidfd) {
+            crate::identity::Support::Present(_) => return end_unread(probe).map_err(Unreadable::Probe),
+            crate::identity::Support::Absent => {}
+            crate::identity::Support::Refused(errno) => {
+                // The refusal is the answer; a probe that cannot be ended adds nothing to it.
+                if let Err(e) = end_unread(probe) {
+                    warn_unreaped(pid, &e);
+                }
+                return Err(Unreadable::InfoRefused(errno));
+            }
+        }
+    }
+    let view = match opened {
+        Ok(dir) => crate::identity::proc_view_in(&**kernel, dir),
+        Err(why) => crate::identity::ProcView::Unassessable(why.into()),
+    };
+    let proc_dir = own_view(view)?;
     let mut ready = [0u8; SETUP_FAILED_LEN];
     let readied = loop {
         match std::io::Read::read(&mut probe.channel(), &mut ready) {

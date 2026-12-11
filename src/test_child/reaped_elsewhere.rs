@@ -142,9 +142,12 @@ pub(crate) fn reap_behind_status(pid: u32) -> std::process::ExitStatus {
     std::process::ExitStatus::from_raw(status)
 }
 
-/// A [`session_cat`] child, killed and reaped behind its back, and its group's id.
-pub(crate) fn foreign_reaped_group_root() -> (crate::Child, u32) {
-    let child = session_cat().spawn().expect("spawn");
+/// A [`session_cat`] child spawned by `spawn`, killed and reaped behind its back, and its group's
+/// id.
+pub(crate) fn foreign_reaped_group_root(
+    spawn: fn(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+) -> (crate::Child, u32) {
+    let child = spawn(&mut session_cat()).expect("spawn");
     let pid = child.pid();
     kill_own_child(pid);
     reap_behind(pid);

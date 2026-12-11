@@ -166,9 +166,10 @@ impl crate::containment::Root for Process {
         crate::signal::RootState::unheld()
     }
 
+    /// A walk's root: no group is signalled through it, so it lends no pidfd.
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        Some(self.os.os_handle())
+    fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
+        None
     }
 }
 

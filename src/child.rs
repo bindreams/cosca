@@ -584,15 +584,18 @@ impl Child {
     ///
     /// **A reap after the look.** All of this is decided on one look at the root. A
     /// [`wait`](Child::wait) on another thread consumes nothing, so it cannot free the root's number.
-    /// Only a reaper outside the handle can. On Linux 6.9+ a process group's signal goes through the
-    /// root's pidfd, which names the group exactly, whoever reaps the root. Each send by the group's
-    /// number (the `killpg` below 6.9 and on macOS, and the leader's signal) checks the root again
-    /// right before it. Each member's resend opens the member by its identity, then checks the
-    /// root, which shows the listing named the root's group, then sends through the member's handle.
-    /// Nothing goes out once a check fails: on 6.9+ the root's check asks the pidfd whether the
-    /// group still has a member, and elsewhere it asks the root's handle whether the root was reaped
-    /// elsewhere. A reap by another reaper between such a check and its send is not seen, and the
-    /// send then goes to a number another process may hold; a program with such a reaper should use
+    /// Only a reaper outside the handle can. Whether the kernel has `PIDFD_SIGNAL_PROCESS_GROUP`
+    /// (Linux 6.9+) is kept from the first group send that shows it, and chooses the route: with it a
+    /// process group's signal goes through the root's pidfd, which names the group exactly, whoever
+    /// reaps the root, and a send through it that fails is the call's answer, never retried by the
+    /// group's number (a first send answered `EINVAL` shows a kernel without the flag). Each send by
+    /// the group's number (the `killpg` below 6.9 and on macOS, and the leader's signal) checks the
+    /// root again right before it. Each member's resend opens the member by its identity, then
+    /// checks the root, which shows the listing named the root's group, then sends through the
+    /// member's handle. Nothing goes out once a check fails: on 6.9+ the root's check asks the pidfd
+    /// whether the group still has a member, and a probe that fails fails the check; elsewhere it
+    /// asks the root's handle whether the root was reaped elsewhere. A reap by another reaper between
+    /// such a check and its send is not seen, and the send then goes to a number another process may hold; a program with such a reaper should use
     /// [`CgroupV2`](crate::Containment::CgroupV2), whose kill names no pid. An fd marker's walk from
     /// the root's pid checks each process it signals by its identity.
     ///

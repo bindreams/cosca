@@ -14,11 +14,9 @@ use crate::test_groups::{stray_signal, Group};
 /// Mutants: `killpg` sent; the decision taken on the number alone (it shows no recycle).
 #[skuld::test]
 fn kill_tree_after_a_foreign_reap_sends_no_killpg(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let recorder = record_kill_group();
-    let (child, pgid) = foreign_reaped_group_root();
+    let (child, pgid) = foreign_reaped_group_root(crate::test_child::spawn_without_group_signal);
 
     let mark = crate::log_capture::mark();
     let err = child
@@ -37,11 +35,9 @@ fn kill_tree_after_a_foreign_reap_sends_no_killpg(#[fixture(stray_signal)] _stra
 /// The twin of [`kill_tree_after_a_foreign_reap_sends_no_killpg`]. Same mutants.
 #[skuld::test]
 fn terminate_tree_after_a_foreign_reap_sends_no_signal(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let recorder = record_term_group();
-    let (child, pgid) = foreign_reaped_group_root();
+    let (child, pgid) = foreign_reaped_group_root(crate::test_child::spawn_without_group_signal);
 
     let mark = crate::log_capture::mark();
     let err = child
@@ -74,11 +70,10 @@ fn terminate_tree_after_a_foreign_reap_sends_no_signal(#[fixture(stray_signal)] 
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone() {
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     use std::os::unix::process::ExitStatusExt as _;
     crate::log_capture::install();
     let recorder = record_kill_group();
-    let mut child = session_cat().spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut session_cat()).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
 
@@ -119,12 +114,11 @@ fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone()
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn terminate_tree_of_a_root_its_handle_cannot_read_terms_it_through_its_pidfd_alone() {
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     use crate::test_child::reaped_elsewhere::ROOT_TERMED_BY_PIDFD;
     use std::os::unix::process::ExitStatusExt as _;
     crate::log_capture::install();
     let termed = record_term_group();
-    let mut child = session_cat().spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut session_cat()).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
 
@@ -178,7 +172,6 @@ fn terminate_tree_of_a_root_its_handle_cannot_read_terms_it_through_its_pidfd_al
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_escalates_through_its_pidfd_alone() {
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     use crate::signal::Sig::{Graceful, Kill};
     use crate::signal::Signal::Term;
     use crate::test_child::reaped_elsewhere::{term_ignoring_session_cat, ROOT_TERMED_BY_PIDFD};
@@ -186,7 +179,7 @@ fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_escalates_through_its
     crate::log_capture::install();
     let killed = record_kill_group();
     let termed = record_term_group();
-    let mut child = term_ignoring_session_cat().spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut term_ignoring_session_cat()).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
     let mut ready = String::new();
@@ -236,14 +229,13 @@ fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_escalates_through_its
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_sends_no_kill_to_one_that_exited() {
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     use crate::graceful_hooks::{at, HookPoint};
     use crate::signal::Sig::Graceful;
     use crate::signal::Signal::Term;
     use crate::test_child::reaped_elsewhere::ROOT_TERMED_BY_PIDFD;
     use std::os::unix::process::ExitStatusExt as _;
     crate::log_capture::install();
-    let mut child = session_cat().spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut session_cat()).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     let pid = child.pid();
 
@@ -291,12 +283,10 @@ fn graceful_shutdown_tree_of_a_root_its_handle_cannot_read_sends_no_kill_to_one_
 /// Mutant: the `Unassessable` falls through to the grace and the sweep.
 #[skuld::test]
 fn graceful_shutdown_tree_after_a_foreign_reap_warns_once_and_ends(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let killed = record_kill_group();
     let termed = record_term_group();
-    let (child, pgid) = foreign_reaped_group_root();
+    let (child, pgid) = foreign_reaped_group_root(crate::test_child::spawn_without_group_signal);
 
     let mark = crate::log_capture::mark();
     let err = child

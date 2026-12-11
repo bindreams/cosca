@@ -747,7 +747,7 @@ fn a_reason_with_two_causes_joins_the_failed_holders_sweep_flat() {
                 PID,
                 std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)),
             ),
-            Some(libc::EMFILE),
+            Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EMFILE))),
         )
     };
     let holders = || Error::Containment {

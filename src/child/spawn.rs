@@ -891,7 +891,8 @@ fn spawn_reported(
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
             let _ = never_ran;
-            // Linux 6.9+: the group the root may have left members in, whoever reaped the root.
+            // Linux, where the kernel has `PIDFD_SIGNAL_PROCESS_GROUP`: the group the root may have left
+            // members in, whoever reaped the root.
             #[cfg(target_os = "linux")]
             let group_kill_failure = if front.is_none() {
                 kill_group_before_teardown(&prepared, handle, &mut why)
@@ -2226,10 +2227,11 @@ pub(crate) fn settle_before_teardown(
     )
 }
 
-/// Linux 6.9+: kill the process group of a failed spawn's root before its teardown, as
+/// Linux: kill the process group of a failed spawn's root before its teardown, as
 /// [`Prepared::kill_group_before_attach`](crate::containment::Prepared::kill_group_before_attach)
-/// decides. A refused kill is owed to `why`, the teardown's one warn, which says the group's
-/// members may be left running, and which is a failure of the teardown, returned for the error's
+/// decides. A group nothing killed (a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`, one that could not
+/// be asked, a refused kill) is owed to `why`, the teardown's one warn, which says the group's
+/// members may be left running, and is a failure of the teardown, returned for the error's
 /// `cleanup`. Not for an elevation front, which is sent nothing.
 #[cfg(target_os = "linux")]
 pub(crate) fn kill_group_before_teardown(
@@ -2237,39 +2239,61 @@ pub(crate) fn kill_group_before_teardown(
     child: crate::containment::ChildHandle<'_>,
     why: &mut Diagnosis,
 ) -> Option<Failures> {
-    let refusal = prepared.kill_group_before_attach(child).err()?;
-    note_refused_group_kill(Some(child.pid), refusal, false, why);
-    refused_group_kill_failure(child.pid, refusal)
+    let unkilled = prepared.kill_group_before_attach(child).err()?;
+    note_refused_group_kill(Some(child.pid), unkilled, false, why);
+    refused_group_kill_failure(child.pid, unkilled)
 }
 
-/// The failure of a kernel's refusal (`refusal`) of the kill of the process group of the root `pid`.
+/// The failure of the process group of the root `pid` that nothing killed, for `unkilled`'s reason.
 #[cfg(target_os = "linux")]
-pub(crate) fn refused_group_kill_failure(pid: u32, refusal: nix::errno::Errno) -> Option<Failures> {
-    Failures::collect([Error::io_cause(crate::error::io_context(
-        format!("killing the process group of {}", named(Some(pid))),
-        std::io::Error::from(refusal),
-    ))])
+pub(crate) fn refused_group_kill_failure(
+    pid: u32,
+    unkilled: crate::containment::dispatch::GroupUnkilled,
+) -> Option<Failures> {
+    use crate::containment::dispatch::GroupUnkilled;
+    let killing = format!("killing the process group of {}", named(Some(pid)));
+    let failure = match unkilled {
+        GroupUnkilled::NoFlag => std::sync::Arc::new(Error::Unsupported {
+            op: killing,
+            platform: "linux",
+            detail: NO_GROUP_FLAG.to_owned(),
+            source: None,
+        }),
+        GroupUnkilled::Refused(errno) => {
+            Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
+        }
+    };
+    Failures::collect([failure])
 }
 
-/// Owes `why` a refused kill of the process group of `pid`'s root through its pidfd, which says the
-/// group's members may be left running. `reaped`: the root was already reaped, so it may never have
-/// run the program. A std-collected failed exec cannot be told from a foreign reap (tokio does not
-/// report std's failure), so both warn.
+/// Why a kernel before Linux 6.9 kills no process group of a failed spawn.
 #[cfg(target_os = "linux")]
-pub(crate) fn note_refused_group_kill(pid: Option<u32>, refusal: nix::errno::Errno, reaped: bool, why: &mut Diagnosis) {
+const NO_GROUP_FLAG: &str = "the kernel has no PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9), so nothing was sent to \
+                             the group, whose number may name another group";
+
+/// Owes `why` the process group of `pid`'s root that nothing killed through its pidfd, for
+/// `unkilled`'s reason, which says the group's members may be left running. `reaped`: the root was
+/// already reaped, so it may never have run the program. A std-collected failed exec cannot be told
+/// from a foreign reap (tokio does not report std's failure), so both warn.
+#[cfg(target_os = "linux")]
+pub(crate) fn note_refused_group_kill(
+    pid: Option<u32>,
+    unkilled: crate::containment::dispatch::GroupUnkilled,
+    reaped: bool,
+    why: &mut Diagnosis,
+) {
+    use crate::containment::dispatch::GroupUnkilled;
     let named = named(pid);
     let reaped = if reaped {
         "; the child was already reaped, so it may never have run the program"
     } else {
         ""
     };
-    match refusal {
-        nix::errno::Errno::EINVAL => why.add(format!(
-            "members of the process group of {named} may be left running: the kernel refused \
-             PIDFD_SIGNAL_PROCESS_GROUP (EINVAL, expected below Linux 6.9), so nothing was sent to the \
-             group, whose number may name another group{reaped}"
+    match unkilled {
+        GroupUnkilled::NoFlag => why.add(format!(
+            "members of the process group of {named} may be left running: {NO_GROUP_FLAG}{reaped}"
         )),
-        e => why.add(format!(
+        GroupUnkilled::Refused(e) => why.add(format!(
             "spawn teardown could not kill the process group of {named} through its pidfd ({}); its \
              members may be left running{reaped}",
             crate::error::Report(&e)

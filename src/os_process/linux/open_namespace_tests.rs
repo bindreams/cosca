@@ -227,6 +227,21 @@ impl Kernel for PauseKernel<'_> {
     fn consume(&self, pidfd: std::os::fd::BorrowedFd<'_>) -> Result<Option<crate::identity::Record>, Errno> {
         self.inner.consume(pidfd)
     }
+
+    fn pidfd_info(&self, pidfd: std::os::fd::BorrowedFd<'_>) -> crate::identity::Support {
+        self.inner.pidfd_info(pidfd)
+    }
+
+    fn pidfd_info_kept(&self) -> Option<bool> {
+        self.inner.pidfd_info_kept()
+    }
+
+    fn send_with_group_flag(
+        &self,
+        flagged: &mut dyn FnMut() -> crate::identity::GroupSent,
+    ) -> Option<crate::identity::GroupSent> {
+        self.inner.send_with_group_flag(flagged)
+    }
 }
 
 fn assert_by_path_stat_is_fake(pid: u32) {

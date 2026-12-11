@@ -11,7 +11,7 @@ mod process;
 #[path = "tokio/pump.rs"]
 mod pump;
 #[path = "tokio/spawn.rs"]
-mod spawn;
+pub(crate) mod spawn;
 #[path = "tokio/stdio.rs"]
 mod stdio;
 #[path = "tokio/stop.rs"]

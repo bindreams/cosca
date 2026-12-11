@@ -15,9 +15,17 @@ use super::wait::{Hop, Unjoined};
 ///
 /// Every failure says whether the program could have started; see [`SpawnFailure`].
 pub(crate) async fn spawn(cmd: &mut Command) -> Result<Child, SpawnFailure> {
+    spawn_with(cmd, crate::identity::HostKernel).await
+}
+
+/// [`spawn`] asking `kernel`, as [`spawn_with`](crate::child::spawn::spawn_with) does.
+pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    kernel: K,
+) -> Result<Child, SpawnFailure> {
     let policy = async_policy();
     on_pool(cmd, "cosca::tokio::Command::spawn", move |cmd| {
-        crate::child::spawn::spawn_uncommitted(cmd, policy, crate::identity::HostKernel)?.commit_kill_on_drop()
+        crate::child::spawn::spawn_uncommitted(cmd, policy, kernel)?.commit_kill_on_drop()
     })
     .await
     .map_err(spawn_failure)?

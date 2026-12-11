@@ -33,10 +33,21 @@ pub(crate) trait Root {
         self.state()
     }
 
-    /// Linux: the root's pidfd, if it has one. A send through it with `PIDFD_SIGNAL_PROCESS_GROUP`
-    /// names the group exactly: the kernel resolves it from the pidfd's process, never from a number.
+    /// Linux: the root's pidfd, if it has one, with the kernel its handle asks. A send through it
+    /// with `PIDFD_SIGNAL_PROCESS_GROUP` names the group exactly: the kernel resolves it from the
+    /// pidfd's process, never from a number.
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>>;
+    fn pidfd(&self) -> Option<RootPidfd<'_>>;
+}
+
+/// Linux: a root's pidfd, and the kernel its handle asks, which makes a send through the pidfd to the
+/// root's group where it takes the flag
+/// ([`group_send`](crate::containment::unix::group_send)).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct RootPidfd<'a> {
+    pub(crate) fd: std::os::fd::BorrowedFd<'a>,
+    pub(crate) kernel: &'a dyn crate::identity::Kernel,
 }
 
 /// A root whose [`look_state`](Root::look_state) is a look its caller already took (a drop's, which
@@ -74,20 +85,8 @@ impl Root for Seen<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+    fn pidfd(&self) -> Option<RootPidfd<'_>> {
         self.root.pidfd()
-    }
-}
-
-/// Linux 6.9+: whether the root's group still has a member, zombies included, asked through the
-/// root's pidfd, which names the group exactly whoever reaped the root. `Ok(None)` without a root or
-/// a pidfd, or where the kernel cannot say; `Err` is the errno of a probe that failed
-/// ([`pidfd_group_has_member`](crate::containment::unix::pidfd_group_has_member)).
-#[cfg(target_os = "linux")]
-pub(crate) fn group_has_member(root: Option<&dyn Root>) -> Result<Option<bool>, nix::errno::Errno> {
-    match root.and_then(Root::pidfd) {
-        Some(pidfd) => crate::containment::unix::pidfd_group_has_member(pidfd),
-        None => Ok(None),
     }
 }
 
@@ -95,53 +94,61 @@ pub(crate) fn group_has_member(root: Option<&dyn Root>) -> Result<Option<bool>, 
 /// that number, and its answer serves that send alone: where a pid check cannot be made atomic with
 /// its send, the two are back to back.
 ///
-/// On Linux 6.9+ the root's pidfd answers ([`group_has_member`]): while the group has a member its
-/// number is its own, whoever reaped the root, and once it has none it is [`NotItsGroup::Empty`].
-/// Elsewhere the root's [`state`](Root::state) answers ([`number_holds`]), as it does when the pidfd's
-/// probe failed; a refusal then carries the probe's errno ([`NotItsGroup::Unproven`]).
+/// The root's pidfd decides where it can ([`through_the_pidfd`]); a group it shows empty is
+/// [`NotItsGroup::Empty`]. Elsewhere the root's [`state`](Root::state) answers ([`number_holds`]), as
+/// it does when the probe failed; a refusal then carries the probe's error beside its own cause, and
+/// the failure is logged at debug.
 #[cfg(unix)]
 pub(crate) fn check_number(root: Option<&dyn Root>) -> Result<(), NotItsGroup> {
     #[cfg(test)]
     crate::send_log::record_group(crate::send_log::GroupStep::Check);
-    let (has_member, probe) = probe_group(root, "the root's state decides");
-    match has_member {
-        Some(true) => return Ok(()),
-        Some(false) => return Err(NotItsGroup::Empty),
-        None => {}
-    }
-    match root {
-        Some(root) => number_holds(root, root.state()).map_err(|refusal| NotItsGroup::unproven(refusal, probe)),
-        None => {
-            debug_assert!(false, "a send by the root's number was given no root to check");
-            Err(NotItsGroup::NoRoot)
+    let Some(root) = root else {
+        debug_assert!(false, "a send by the root's number was given no root to check");
+        return Err(NotItsGroup::NoRoot);
+    };
+    let probe = match probe_group(root) {
+        Ok(Some(true)) => return Ok(()),
+        Ok(Some(false)) => return Err(NotItsGroup::Empty),
+        Ok(None) => None,
+        Err(cause) => {
+            log::debug!(
+                "a signal-0 send to a process group through its root's pidfd could not say whether it has a member, so the root's state decides: {report}",
+                report = crate::error::Report(&*cause)
+            );
+            Some(cause)
         }
-    }
+    };
+    number_holds(root, root.state()).map_err(|refusal| NotItsGroup::unproven(refusal, probe))
 }
 
-/// Linux 6.9+: whether the root's group has a member, by [`group_has_member`], and the errno of a
-/// probe that failed, which leaves the answer to the root's state. A failed probe is logged once at
-/// debug; `then` names what decided it instead. Both are `None` elsewhere.
+/// Linux: whether the root's group still has a member, zombies included, from a signal-0 send through
+/// the root's pidfd with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group exactly whoever reaped
+/// the root. While it has one, its number is still its own: the kernel does not reissue a pid that is
+/// any process's group id. `Ok(None)` where the root's kernel does not take the flag
+/// ([`group_send`](crate::containment::unix::group_send)), or the root has no pidfd, and everywhere
+/// but Linux: the root's state answers. `Err`: the probe failed with an errno that says nothing of the
+/// group (the kernel gives `EPERM` for a group whose every member is another user's, and a seccomp
+/// filter may give it for any group).
 #[cfg(target_os = "linux")]
-fn probe_group(root: Option<&dyn Root>, then: &str) -> (Option<bool>, Option<i32>) {
-    match group_has_member(root) {
-        Ok(has_member) => (has_member, None),
-        Err(errno) => {
-            log::debug!(
-                "a signal-0 send to a process group through its root's pidfd answered {report}, so {then}",
-                report = crate::error::Report(&errno)
-            );
-            (None, Some(errno as i32))
-        }
+fn probe_group(root: &dyn Root) -> Result<Option<bool>, std::sync::Arc<Error>> {
+    let Some(pidfd) = root.pidfd() else {
+        return Ok(None);
+    };
+    match crate::containment::unix::group_send(pidfd, 0) {
+        None => Ok(None),
+        Some(Ok(())) => Ok(Some(true)),
+        Some(Err(nix::errno::Errno::ESRCH)) => Ok(Some(false)),
+        Some(Err(errno)) => Err(std::sync::Arc::new(probe_error(errno as i32))),
     }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn probe_group(_root: Option<&dyn Root>, _then: &str) -> (Option<bool>, Option<i32>) {
-    (None, None)
+fn probe_group(_root: &dyn Root) -> Result<Option<bool>, std::sync::Arc<Error>> {
+    Ok(None)
 }
 
 /// The error of a group probe through the root's pidfd that failed with the raw errno `errno`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn probe_error(errno: i32) -> Error {
     Error::Unassessable {
         detail: "a signal-0 send to the root's process group through its pidfd failed".to_owned(),
@@ -196,18 +203,15 @@ impl Refusal {
         }
     }
 
-    /// The causes of a refusal that follows a group probe that failed with `probe` (Linux 6.9+): its
-    /// own, if it has any, then the probe's error, as an [`Error::Several`] when that is two or more.
-    /// `probe` is the raw errno. The carriers of a failed probe ([`NumberLook::MayNameAnother`],
+    /// The causes of a refusal that a group probe failed with `probe` after (Linux 6.9+): its own, if
+    /// it has any, then the probe's error, as an [`Error::Several`] when that is two or more. The
+    /// carriers of a failed probe ([`NumberLook::MayNameAnother`],
     /// [`Why::MayNameAnother`](crate::containment::skip::Why::MayNameAnother),
-    /// [`NotItsGroup::Unproven`]) hold only the refusal and that errno, and their `cause` is this.
-    pub(crate) fn cause_after(&self, probe: Option<i32>) -> Option<std::sync::Arc<Error>> {
+    /// [`NotItsGroup::Unproven`]) hold the refusal and that error, and their `cause` is this.
+    pub(crate) fn cause_after(&self, probe: Option<&std::sync::Arc<Error>>) -> Option<std::sync::Arc<Error>> {
         match probe {
             None => self.cause(),
-            Some(errno) => Some(Error::joined_cause(
-                self.cause(),
-                [std::sync::Arc::new(probe_error(errno))],
-            )),
+            Some(probe) => Some(Error::joined_cause(self.cause(), [std::sync::Arc::clone(probe)])),
         }
     }
 }
@@ -235,13 +239,13 @@ pub(crate) enum NumberLook {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS reports it"))]
     Untrusted(RootState),
     /// The pid may name another process, for `refusal`'s reason. `exact_root` (Linux): the root's
-    /// handle still reaches the root exactly, if it reaches it at all. `probe` (Linux 6.9+): the errno
+    /// handle still reaches the root exactly, if it reaches it at all. `probe` (Linux 6.9+): the error
     /// of the group probe that failed and left the look to the refusal, a cause beside the refusal's
     /// own ([`Refusal::cause_after`]).
     MayNameAnother {
         refusal: Refusal,
         exact_root: bool,
-        probe: Option<i32>,
+        probe: Option<std::sync::Arc<Error>>,
     },
     /// Linux 6.9+: the root is reaped, and its pidfd shows its group has no member left, so there is
     /// no tree to signal and nothing is sent.
@@ -249,8 +253,7 @@ pub(crate) enum NumberLook {
     GroupGone,
 }
 
-/// [`NumberLook`] from one read of `root`'s state. A group whose root's pid may name another
-/// process is decided again by the root's pidfd on Linux 6.9+ ([`through_the_pidfd`]).
+/// [`NumberLook`] from one read of `root`'s state; see [`through_the_pidfd`].
 #[cfg(unix)]
 pub(crate) fn look(root: &dyn Root) -> NumberLook {
     let state = root.look_state();
@@ -275,12 +278,14 @@ pub(crate) fn look(root: &dyn Root) -> NumberLook {
     }
 }
 
-/// Linux 6.9+: `look` for a process group whose root's pid may name another process, decided again
-/// by the root's pidfd, which names the group exactly whoever reaped the root. While the group has a
-/// member it is signalled as usual: the group's own signal goes through the pidfd, and each send by
-/// its number is checked the same way ([`check_number`]). A reaped root's group with no member left
-/// is [`NumberLook::GroupGone`]. A root its handle cannot answer for keeps its look, as does a
-/// kernel that cannot say.
+/// Linux: `look` for a process group whose root's pid may name another process, decided again by
+/// the root's pidfd where its kernel has `PIDFD_SIGNAL_PROCESS_GROUP` ([`probe_group`]). The pidfd
+/// decides: it names the group exactly whoever reaped the root, and while the group has a member its
+/// number is still its own. While the group has a member it is signalled as usual:
+/// the group's own signal goes through the pidfd, and each send by its number is checked the same
+/// way ([`check_number`]). A reaped root's group with no member left is [`NumberLook::GroupGone`]. A
+/// root its handle cannot answer for keeps its look, as does a kernel without the flag; a probe that
+/// failed is kept beside the refusal.
 #[cfg(target_os = "linux")]
 pub(crate) fn through_the_pidfd(look: NumberLook, root: &dyn Root) -> NumberLook {
     let NumberLook::MayNameAnother {
@@ -291,22 +296,30 @@ pub(crate) fn through_the_pidfd(look: NumberLook, root: &dyn Root) -> NumberLook
     else {
         return look;
     };
-    let (has_member, failed) = probe_group(Some(root), "the look keeps its refusal");
-    match has_member {
-        Some(true) => {
+    debug_assert!(probe.is_none(), "a look at the root's state probes nothing");
+    let probe = match probe_group(root) {
+        Ok(Some(true)) => {
             log::debug!(
                 "{refusal}, but its pidfd names its process group exactly, which still has a member: it is signalled",
                 refusal = crate::error::Report(&refusal)
             );
             return NumberLook::Trusted;
         }
-        Some(false) if !exact_root => return NumberLook::GroupGone,
-        _ => {}
-    }
+        Ok(Some(false)) if !exact_root => return NumberLook::GroupGone,
+        Ok(_) => None,
+        Err(cause) => {
+            log::debug!(
+                "{refusal}, and its pidfd could not say whether its process group has a member, so the look keeps its refusal: {report}",
+                refusal = crate::error::Report(&refusal),
+                report = crate::error::Report(&*cause)
+            );
+            Some(cause)
+        }
+    };
     NumberLook::MayNameAnother {
         refusal,
         exact_root,
-        probe: failed.or(probe),
+        probe,
     }
 }
 
@@ -318,10 +331,9 @@ pub(crate) enum NotItsGroup {
     /// process listed by its number is in another group that took the number.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux has a pidfd"))]
     Empty,
-    /// Nothing shows the number is still the group's, for this reason. The second is the errno of
-    /// the group probe that failed before it, if one did ([`Refusal::cause_after`]). The third holds
-    /// the causes joined from the two, once, for [`source`](std::error::Error::source) to lend.
-    Unproven(Refusal, Option<i32>, std::sync::OnceLock<Option<std::sync::Arc<Error>>>),
+    /// Nothing shows the number is still the group's, for the refusal's reason; the optional error is
+    /// the failed group probe (Linux 6.9+), joined to the causes ([`Refusal::cause_after`]).
+    Unproven(Refusal, Option<std::sync::Arc<Error>>),
     /// The send was given no root to check.
     NoRoot,
 }
@@ -331,7 +343,7 @@ impl std::fmt::Display for NotItsGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotItsGroup::Empty => f.write_str("the root's process group has no member left"),
-            NotItsGroup::Unproven(why, ..) => std::fmt::Display::fmt(why, f),
+            NotItsGroup::Unproven(why, _) => std::fmt::Display::fmt(why, f),
             NotItsGroup::NoRoot => f.write_str("no root was given to check"),
         }
     }
@@ -343,10 +355,8 @@ impl std::error::Error for NotItsGroup {
     /// probe's error when there is one. This layer adds no words.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            NotItsGroup::Unproven(why, None, _) => std::error::Error::source(why),
-            NotItsGroup::Unproven(..) => self
-                .joined()
-                .map(|cause| &**cause as &(dyn std::error::Error + 'static)),
+            NotItsGroup::Unproven(why, None) => std::error::Error::source(why),
+            NotItsGroup::Unproven(_, Some(joined)) => Some(&**joined),
             NotItsGroup::Empty | NotItsGroup::NoRoot => None,
         }
     }
@@ -356,20 +366,16 @@ impl std::error::Error for NotItsGroup {
 impl NotItsGroup {
     /// [`Unproven`](NotItsGroup::Unproven) for `refusal`, after the group probe that failed with
     /// `probe`, if one did.
-    pub(crate) fn unproven(refusal: Refusal, probe: Option<i32>) -> NotItsGroup {
-        NotItsGroup::Unproven(refusal, probe, std::sync::OnceLock::new())
+    pub(crate) fn unproven(refusal: Refusal, probe: Option<std::sync::Arc<Error>>) -> NotItsGroup {
+        let joined = probe.and_then(|probe| refusal.cause_after(Some(&probe)));
+        NotItsGroup::Unproven(refusal, joined)
     }
 
-    /// The error behind this refusal, as the `source` of an error that says it
-    /// ([`Refusal::cause_after`] states what it holds).
+    /// The error behind this refusal, as the `source` of an error that says it.
     pub(crate) fn cause(&self) -> Option<std::sync::Arc<Error>> {
-        self.joined().cloned()
-    }
-
-    /// The refusal's causes joined with the failed probe's, computed on first use.
-    fn joined(&self) -> Option<&std::sync::Arc<Error>> {
         match self {
-            NotItsGroup::Unproven(why, probe, joined) => joined.get_or_init(|| why.cause_after(*probe)).as_ref(),
+            NotItsGroup::Unproven(why, None) => why.cause(),
+            NotItsGroup::Unproven(_, Some(joined)) => Some(std::sync::Arc::clone(joined)),
             NotItsGroup::Empty | NotItsGroup::NoRoot => None,
         }
     }

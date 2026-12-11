@@ -98,7 +98,7 @@ fn bit(signal: libc::c_int) -> u64 {
 
 /// Sends `signal` to `child` through its pidfd, by number: rustix's `Signal` names none of libc's own.
 fn send(child: &NewChild, signal: libc::c_int) {
-    crate::containment::unix::pidfd_send_syscall(child.pidfd.as_fd(), signal, 0)
+    crate::identity::pidfd_send_signal(child.pidfd.as_fd(), signal, 0)
         .unwrap_or_else(|e| panic!("pidfd_send_signal({signal}): {e}"));
 }
 

@@ -12,11 +12,9 @@ use crate::test_groups::{stray_signal, Group};
 /// Mutant: a skip is moot whatever reaped the root.
 #[skuld::test]
 fn kill_tree_after_a_kill_tree_and_a_foreign_reap_still_skips_and_warns(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let _killed = record_kill_group();
-    let mut child = session_cat().spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut session_cat()).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     // The recorder takes the group's kill; the handle backstop ends the root.
     child.kill_tree().expect("kill the tree");

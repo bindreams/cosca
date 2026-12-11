@@ -266,7 +266,7 @@ fn kernel_signals_groups_through_pidfds(enabled_var: &str) -> Result<(), String>
     Err(lacks("this host is not Linux".to_owned()))
 }
 
-/// The library's `PIDFD_GET_INFO_VER0` request (`containment::cgroup::reach`), repeated because integration roots
+/// The library's `PIDFD_GET_INFO_VER0` request (`identity::linux::kernel`), repeated because integration roots
 /// cannot name it.
 #[cfg(target_os = "linux")]
 const PIDFD_GET_INFO_VER0: libc::Ioctl = libc::_IOWR::<[u8; libc::PIDFD_INFO_SIZE_VER0 as usize]>(0xFF, 11);

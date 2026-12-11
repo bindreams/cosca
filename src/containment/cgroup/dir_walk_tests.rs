@@ -154,7 +154,7 @@ fn cgroup_a_leaf_id_is_the_cgroup_id_its_members_read(
         .expect("a unified line");
     let pidfd = rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty())
         .expect("pidfd_open");
-    let read = crate::containment::cgroup::pidfd_cgroup_id(pidfd.as_fd())
+    let read = crate::containment::cgroup::pidfd_cgroup_id(&crate::identity::HostKernel, pidfd.as_fd())
         .expect("PIDFD_GET_INFO")
         .expect("the pidfd_get_info group promised a kernel that answers PIDFD_GET_INFO");
     assert_eq!(id_at(&Path::new("/sys/fs/cgroup").join(own)), read);

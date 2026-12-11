@@ -3623,14 +3623,19 @@ fn terminate_reports_a_member_it_could_not_signal(how: Unsignalled) {
         .into_owned();
     take_member_terms();
     let mark = crate::log_capture::mark();
-    let guard: Box<dyn std::any::Any> = match how {
-        Unsignalled::Unpinned => Box::new(fail_terminate(TerminateStep::Pin, libc::EMFILE)),
-        Unsignalled::Unplaced => Box::new(crate::containment::cgroup::fault::miss_pidfd_info()),
-        Unsignalled::SendFailed => Box::new(fail_terminate(TerminateStep::Send, libc::EIO)),
+    let guard = match how {
+        Unsignalled::Unpinned => Some(fail_terminate(TerminateStep::Pin, libc::EMFILE)),
+        Unsignalled::Unplaced => None,
+        Unsignalled::SendFailed => Some(fail_terminate(TerminateStep::Send, libc::EIO)),
     };
-    // Neither route can place the member: `/proc` hides it, and no pidfd gives its cgroup. The row
-    // covers the `terminate` call alone, not the leaf's drop.
-    let hidden = matches!(how, Unsignalled::Unplaced).then(|| kernel.hide_every_pid_cgroup());
+    // Neither route can place the member: `/proc` hides it, and no pidfd gives its cgroup. The rows
+    // cover the `terminate` call alone, not the leaf's drop.
+    let hidden = matches!(how, Unsignalled::Unplaced).then(|| {
+        (
+            kernel.state_pidfd_info(crate::identity::Support::Absent),
+            kernel.hide_every_pid_cgroup(),
+        )
+    });
     let result = sent(leaf.terminate(crate::signal::Signal::Term));
     drop(hidden);
     drop(guard);
@@ -4026,7 +4031,7 @@ fn cgroup_terminate_reports_a_member_whose_place_and_exit_cannot_be_read(#[fixtu
     let leaf = leaf.asking_for_test(crate::identity::spawn_kernel(std::sync::Arc::clone(&kernel)));
     take_member_terms();
     let guard = (
-        crate::containment::cgroup::fault::miss_pidfd_info(),
+        kernel.state_pidfd_info(crate::identity::Support::Absent),
         fail_terminate(TerminateStep::Exited, libc::EIO),
     );
     let hidden = kernel.hide_every_pid_cgroup();
@@ -4298,6 +4303,8 @@ fn cgroup_terminate_counts_a_member_gone_at_its_send_as_gone(#[fixture(cgroup)] 
 fn cgroup_terminate_counts_a_member_reaped_after_its_pin_as_gone_through_proc(#[fixture(cgroup)] _group: &Group) {
     crate::log_capture::install();
     let (leaf, member) = entered_real_leaf();
+    let kernel = std::sync::Arc::new(crate::identity::FakeKernel::over(&crate::identity::HostKernel));
+    let leaf = leaf.asking_for_test(crate::identity::spawn_kernel(std::sync::Arc::clone(&kernel)));
     #[allow(clippy::zombie_processes, reason = "reaped behind std, by pid, in the pin's seam")]
     let member = member.into_inner();
     let pid = member.id();
@@ -4312,13 +4319,13 @@ fn cgroup_terminate_counts_a_member_reaped_after_its_pin_as_gone_through_proc(#[
         crate::test_child::reaped_elsewhere::reap_behind(pid);
     });
     crate::containment::cgroup::fault::take_member_terms();
-    let _no_info = crate::containment::cgroup::fault::miss_pidfd_info();
+    let no_info = kernel.state_pidfd_info(crate::identity::Support::Absent);
     let mark = crate::log_capture::mark();
     let result = sent(leaf.terminate(crate::signal::Signal::Term));
     let warns = crate::log_capture::warns_since(mark, &leaf_name);
     let gone =
         crate::log_capture::records_since_on_current_thread(mark, &format!("pid {pid} exited before it was placed"));
-    drop(_no_info);
+    drop(no_info);
     assert_eq!(crate::containment::cgroup::fault::take_member_terms(), []);
     result.expect("a member reaped after its pin is gone");
     assert_eq!(warns, Vec::<String>::new());

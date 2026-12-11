@@ -1,4 +1,4 @@
-//! A [`Root`] answering from stated facts (pid, [`RootState`], Linux pidfd).
+//! A [`Root`] answering from stated facts (pid, [`RootState`], Linux pidfd and its kernel).
 
 use crate::containment::Root;
 use crate::signal::RootState;
@@ -10,7 +10,7 @@ pub(crate) struct StatedRoot<'a> {
     /// What a signal through the handle answers.
     answer: crate::signal::Sent,
     #[cfg(target_os = "linux")]
-    pidfd: Option<std::os::fd::BorrowedFd<'a>>,
+    pidfd: Option<crate::containment::RootPidfd<'a>>,
 }
 
 impl<'a> StatedRoot<'a> {
@@ -35,9 +35,14 @@ impl<'a> StatedRoot<'a> {
         self
     }
 
+    /// A root with the pidfd `fd`, whose handle asks `kernel`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_pidfd(mut self, pidfd: std::os::fd::BorrowedFd<'a>) -> StatedRoot<'a> {
-        self.pidfd = Some(pidfd);
+    pub(crate) fn with_pidfd(
+        mut self,
+        fd: std::os::fd::BorrowedFd<'a>,
+        kernel: &'a dyn crate::identity::Kernel,
+    ) -> StatedRoot<'a> {
+        self.pidfd = Some(crate::containment::RootPidfd { fd, kernel });
         self
     }
 }
@@ -58,7 +63,7 @@ impl Root for StatedRoot<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+    fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
         self.pidfd
     }
 }

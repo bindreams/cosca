@@ -655,11 +655,16 @@ fn cat_pid(line: &str) -> u32 {
 }
 
 /// Runs one sync cell and returns what it sent.
-fn run_sync(mechanism: Mechanism, reap: Reap, op: Op) -> Sent {
+fn run_sync(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool) -> Sent {
     use std::io::{BufRead as _, Read as _};
     let mut cmd = crate::test_child::command(Console::Hidden);
     mechanism.configure(&mut cmd);
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = if without_group_signal {
+        crate::test_child::spawn_without_group_signal(&mut cmd)
+    } else {
+        cmd.spawn()
+    }
+    .expect("spawn");
     assert_eq!(child.containment(), mechanism.containment(), "{mechanism:?}");
     let mut line = String::new();
     std::io::BufReader::new(child.stdout().expect("stdout pipe"))
@@ -783,11 +788,16 @@ fn finish_teardown(
 /// the stop action and the async driver's waits), and returns what it sent. The other entry points are
 /// the sync `Child`'s, which the async one calls through.
 #[cfg(feature = "tokio")]
-async fn run_tokio(mechanism: Mechanism, reap: Reap, op: Op) -> Sent {
+async fn run_tokio(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool) -> Sent {
     use ::tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
     let mut cmd = crate::test_child::tokio_command(Console::Hidden);
     mechanism.configure(cmd.as_sync_mut());
-    let mut child = cmd.spawn().await.expect("spawn");
+    let mut child = if without_group_signal {
+        crate::test_child::tokio_spawn_without_group_signal(&mut cmd).await
+    } else {
+        cmd.spawn().await
+    }
+    .expect("spawn");
     assert_eq!(child.containment(), mechanism.containment(), "{mechanism:?}");
     let mut line = String::new();
     ::tokio::io::BufReader::new(child.stdout().expect("stdout pipe"))
@@ -850,7 +860,9 @@ async fn run_tokio(mechanism: Mechanism, reap: Reap, op: Op) -> Sent {
 }
 
 /// Runs every cell of `mechanisms` and fails, printing the whole matrix, if any cell is wrong.
-fn check_matrix(mechanisms: &[Mechanism]) {
+/// Every cell of `mechanisms`, each spawned as on a kernel without the group's signal through the
+/// root's pidfd when `without_group_signal`.
+fn check_matrix(mechanisms: &[Mechanism], without_group_signal: bool) {
     #[cfg(feature = "tokio")]
     let runtime = ::tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -863,9 +875,9 @@ fn check_matrix(mechanisms: &[Mechanism]) {
             for op in Op::ALL {
                 for &api in Api::ALL.iter().filter(|api| api.runs(op)) {
                     let sent = match api {
-                        Api::Sync => run_sync(mechanism, reap, op),
+                        Api::Sync => run_sync(mechanism, reap, op, without_group_signal),
                         #[cfg(feature = "tokio")]
-                        Api::Tokio => runtime.block_on(run_tokio(mechanism, reap, op)),
+                        Api::Tokio => runtime.block_on(run_tokio(mechanism, reap, op, without_group_signal)),
                     };
                     let want = expected(mechanism, reap, op);
                     let wrong = mismatches(&want, &sent);
@@ -902,16 +914,17 @@ fn check_matrix(mechanisms: &[Mechanism]) {
 /// mutant that walks may signal an unrelated process's children.
 #[skuld::test]
 fn tree_paths_send_nothing_by_the_root_number_after_a_reap(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
-    check_matrix(&[
-        Mechanism::Group,
-        Mechanism::TreeWalk,
-        #[cfg(target_os = "macos")]
-        Mechanism::MarkerWithGroup,
-        #[cfg(target_os = "macos")]
-        Mechanism::MarkerWalk,
-    ]);
+    check_matrix(
+        &[
+            Mechanism::Group,
+            Mechanism::TreeWalk,
+            #[cfg(target_os = "macos")]
+            Mechanism::MarkerWithGroup,
+            #[cfg(target_os = "macos")]
+            Mechanism::MarkerWalk,
+        ],
+        true,
+    );
 }
 
 /// A cgroup names no pid, so its kill still runs after any reap, and ends the forked `cat` before stdin
@@ -919,5 +932,5 @@ fn tree_paths_send_nothing_by_the_root_number_after_a_reap(#[fixture(stray_signa
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_tree_paths_still_kill_through_the_cgroup_after_a_reap(#[fixture(cgroup)] _group: &Group) {
-    check_matrix(&[Mechanism::Cgroup]);
+    check_matrix(&[Mechanism::Cgroup], false);
 }

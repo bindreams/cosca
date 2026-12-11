@@ -1,7 +1,8 @@
 //! `Child::drop` once the root is reaped: a kill that names the tree by the root's number
 //! (`killpg`, a ppid walk from the root's pid) could hit an unrelated process that reused the
 //! number, so the drop skips it and warns instead. On Linux 6.9+ the root's pidfd decides a
-//! process group instead (`drop_group_exact_tests`), so the tests here refuse that flag.
+//! process group instead (`drop_group_exact_tests`), so the tests here spawn over a kernel stated
+//! without that flag.
 //!
 //! The recorder tests replace `killpg` with a recorder (`unix::fault::record_kill_group`) and
 //! record the ppid walks (`treewalk::fault::record_walks`). The behavioural tests use real groups
@@ -29,6 +30,10 @@ const ROOT_LEAVING_A_CAT_THAT_SAYS_EOF: &str = "exec 3<&0; { cat <&3 3<&- && ech
 /// Every record of the drop's warn starts with this.
 const WARN: &str = "Child::drop: the root is already reaped";
 
+/// How a test spawns its root: `Command::spawn`, or
+/// [`spawn_without_group_signal`](crate::test_child::spawn_without_group_signal).
+type Spawn = fn(&mut Command) -> Result<crate::Child, crate::error::Error>;
+
 /// A command in its own session: a process group off macOS, an fd marker on it.
 fn session(argv: &[&str]) -> Command {
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -42,10 +47,10 @@ fn session(argv: &[&str]) -> Command {
 /// must see a kill end it drops the writer only after the kill: a `kill` that sent nothing then
 /// fails the assertion on how the root ended, instead of leaving a wait unbounded. A drop that
 /// blocks until the root is reaped gets its writer through [`release_at_drop_kill`].
-fn session_blocker() -> (crate::Child, crate::PipeWriter) {
+fn session_blocker(spawn: Spawn) -> (crate::Child, crate::PipeWriter) {
     let mut cmd = session(&crate::test_child::BLOCKER_ARGV);
     cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = spawn(&mut cmd).expect("spawn");
     let stdin = child.stdin().expect("stdin pipe");
     (child, stdin)
 }
@@ -79,8 +84,8 @@ struct CatPipes {
 /// Spawn [`root_that_leaves_a_cat`] and read its `started`: the `cat` is forked, and the root is
 /// exiting, a zombie, or already reaped by the spawn (a mutant `OwnedChild::new` reaps a root that has
 /// exited by then).
-fn spawn_cat_tree() -> (crate::Child, CatPipes) {
-    let mut child = root_that_leaves_a_cat().spawn().expect("spawn");
+fn spawn_cat_tree(spawn: Spawn) -> (crate::Child, CatPipes) {
+    let mut child = spawn(&mut root_that_leaves_a_cat()).expect("spawn");
     assert_eq!(child.containment(), crate::test_child::session_gives());
     let mut stdout = child.stdout().expect("stdout pipe");
     let mut started = [0u8; 8];
@@ -108,12 +113,10 @@ fn drop_walk_warns_since(mark: usize) -> Vec<(log::Level, String)> {
 /// Mutants: `killpg` still sent after the reap; no warn; the warn without the pgid.
 #[skuld::test]
 fn dropping_a_foreign_reaped_process_group_child_warns_with_the_pgid(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
-    let child = session(&["true"]).spawn().expect("spawn");
+    let child = crate::test_child::spawn_without_group_signal(&mut session(&["true"])).expect("spawn");
     let pid = child.pid();
     crate::test_child::reaped_elsewhere::reap_behind(pid);
 
@@ -149,11 +152,9 @@ fn dropping_a_foreign_reaped_process_group_child_warns_with_the_pgid(#[fixture(s
 fn tearing_down_a_foreign_reaped_process_group_child_after_a_failed_run_does_not_call_itself_a_drop(
     #[fixture(stray_signal)] _stray: &Group,
 ) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let _recorder = record_kill_group();
-    let child = session(&["true"]).spawn().expect("spawn");
+    let child = crate::test_child::spawn_without_group_signal(&mut session(&["true"])).expect("spawn");
     crate::test_child::reaped_elsewhere::reap_behind(child.pid());
 
     let mark = crate::log_capture::mark();
@@ -182,7 +183,7 @@ fn dropping_a_running_process_group_child_still_kills_the_group_and_does_not_war
     crate::log_capture::install();
     let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
-    let (child, stdin) = session_blocker();
+    let (child, stdin) = session_blocker(Command::spawn);
     let blocker = release_at_drop_kill(stdin);
     let pid = child.pid();
 
@@ -202,7 +203,7 @@ fn dropping_a_running_process_group_child_still_kills_the_group_and_does_not_war
 fn dropping_an_exited_but_unreaped_process_group_child_still_kills_the_group() {
     crate::log_capture::install();
     let recorder = record_kill_group();
-    let (child, stdin) = session_blocker();
+    let (child, stdin) = session_blocker(Command::spawn);
     let pid = child.pid();
     child.kill().expect("kill the root");
     drop(stdin);
@@ -218,7 +219,7 @@ fn dropping_an_exited_but_unreaped_process_group_child_still_kills_the_group() {
 /// Real `killpg`: `kill_tree()` before `wait()` ends a descendant that outlives the root.
 #[skuld::test]
 fn kill_tree_before_wait_ends_a_descendant_of_an_exited_root() {
-    let (child, mut pipes) = spawn_cat_tree();
+    let (child, mut pipes) = spawn_cat_tree(Command::spawn);
 
     child.kill_tree().expect("kill_tree");
     crate::test_child::write_to_possibly_dead_stdin(&mut pipes.stdin, b"x");
@@ -235,9 +236,7 @@ fn kill_tree_before_wait_ends_a_descendant_of_an_exited_root() {
 /// Mutant: a wait consumes the zombie, so the number is unproven and the drop sends nothing.
 #[skuld::test]
 fn drop_after_wait_ends_a_descendant_of_a_waited_root() {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
-    let (child, mut pipes) = spawn_cat_tree();
+    let (child, mut pipes) = spawn_cat_tree(crate::test_child::spawn_without_group_signal);
     child.wait().expect("the root's exit is seen");
     drop(child);
 
@@ -347,7 +346,7 @@ fn dropping_an_unreaped_child_whose_number_reads_unknown_kills_and_logs_the_fail
     crate::log_capture::install();
     let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
-    let (mut child, stdin) = session_blocker();
+    let (mut child, stdin) = session_blocker(Command::spawn);
     let blocker = release_at_drop_kill(stdin);
     let pid = child.pid();
     let fake = child.proc.script_over(|f| {
@@ -374,12 +373,10 @@ fn dropping_an_unreaped_child_whose_number_reads_unknown_kills_and_logs_the_fail
 /// A root reaped by someone else is seen through its number. Mutant: the identity read dropped.
 #[skuld::test]
 fn dropping_a_foreign_reaped_process_group_child_sends_no_killpg(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
-    let (child, stdin) = session_blocker();
+    let (child, stdin) = session_blocker(crate::test_child::spawn_without_group_signal);
     let pid = child.pid();
     child.kill().expect("kill the root");
     drop(stdin);
@@ -407,11 +404,9 @@ fn dropping_a_foreign_reaped_process_group_child_sends_no_killpg(#[fixture(stray
 /// Mutant: the fate is `Reaped` for any root whose exit the handle's wait recorded.
 #[skuld::test]
 fn tearing_down_a_waited_root_a_foreign_reaper_then_took_is_gone_not_reaped(#[fixture(stray_signal)] _stray: &Group) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     crate::log_capture::install();
     let _recorder = record_kill_group();
-    let child = session(&["true"]).spawn().expect("spawn");
+    let child = crate::test_child::spawn_without_group_signal(&mut session(&["true"])).expect("spawn");
     child.wait().expect("wait");
     crate::test_child::reaped_elsewhere::reap_behind(child.pid());
 
@@ -431,7 +426,7 @@ fn tearing_down_a_waited_root_a_foreign_reaper_then_took_is_gone_not_reaped(#[fi
 fn a_failed_elevated_spawns_cleanup_drops_its_handle_silently() {
     crate::log_capture::install();
     let recorder = record_kill_group();
-    let (child, stdin) = session_blocker();
+    let (child, stdin) = session_blocker(Command::spawn);
     let blocker = release_between_kill_and_wait(stdin);
     let pid = child.pid();
 

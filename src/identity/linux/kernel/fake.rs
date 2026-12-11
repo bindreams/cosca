@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags};
 
-use super::Kernel;
+use super::{GroupSent, Kernel, Support};
 use crate::identity::{pidfd_pid_in, HostKernel, PidfdTarget, ProcDir, ProcOpenFailure, ReadFailure, Record};
 
 pub(crate) struct FakeKernel<'a> {
@@ -41,7 +41,41 @@ pub(crate) struct FakeKernel<'a> {
     /// How many times `pidfs_ino` has been asked, whoever answered.
     pidfs_ino_calls: AtomicUsize,
     peeks: Mutex<WaitRows>,
+    /// What every peek answers when no row of `peeks` does.
+    every_peek: Option<Result<Option<Record>, Errno>>,
     consumes: Mutex<WaitRows>,
+    pidfd_info: Capability<Support>,
+    pidfd_info_kept: Capability<Option<bool>>,
+    pidfd_group_signal: Capability<bool>,
+}
+
+/// A capability's stated answer, for every ask. `None`: not stated.
+type Capability<T> = Mutex<Option<T>>;
+
+/// A capability stated through `&self` once the kernel is shared. Dropping it restores the answer
+/// stated before it.
+#[must_use = "the capability is stated as before as soon as this is dropped"]
+pub(crate) struct StatedCapability<'k, T> {
+    slot: &'k Capability<T>,
+    before: Option<T>,
+}
+
+impl<T> Drop for StatedCapability<'_, T> {
+    fn drop(&mut self) {
+        *self.slot.lock().expect("no panic holds the capability") = self.before.take();
+    }
+}
+
+/// States `answer` in `slot`.
+fn state_capability<T>(slot: &Capability<T>, answer: T) -> StatedCapability<'_, T> {
+    let before = slot.lock().expect("no panic holds the capability").replace(answer);
+    StatedCapability { slot, before }
+}
+
+/// `slot`'s stated answer, else `real`'s.
+fn ask_capability<T: Copy>(slot: &Capability<T>, real: impl FnOnce() -> T) -> T {
+    let stated = *slot.lock().expect("no panic holds the capability");
+    stated.unwrap_or_else(real)
 }
 
 /// `waitid` rows, in the order they were stated: a pid, and what one call through a pidfd that names
@@ -191,8 +225,37 @@ impl<'a> FakeKernel<'a> {
             opened: Mutex::new(Vec::new()),
             pidfs_ino_calls: AtomicUsize::new(0),
             peeks: Mutex::new(Vec::new()),
+            every_peek: None,
             consumes: Mutex::new(Vec::new()),
+            pidfd_info: Mutex::new(None),
+            pidfd_info_kept: Mutex::new(None),
+            pidfd_group_signal: Mutex::new(None),
         }
+    }
+
+    /// Every [`pidfd_info`](Kernel::pidfd_info) answers `answer`.
+    pub(crate) fn on_pidfd_info(self, answer: Support) -> Self {
+        *self.pidfd_info.lock().expect("no panic holds the capability") = Some(answer);
+        self
+    }
+
+    /// [`on_pidfd_info`](Self::on_pidfd_info) after the kernel is shared.
+    pub(crate) fn state_pidfd_info(&self, answer: Support) -> StatedCapability<'_, Support> {
+        state_capability(&self.pidfd_info, answer)
+    }
+
+    /// [`pidfd_info_kept`](Kernel::pidfd_info_kept) answers `kept`: `None` is a kernel that has
+    /// kept no answer yet.
+    pub(crate) fn on_pidfd_info_kept(self, kept: Option<bool>) -> Self {
+        *self.pidfd_info_kept.lock().expect("no panic holds the capability") = Some(kept);
+        self
+    }
+
+    /// The kernel keeps `present` as whether it takes `PIDFD_SIGNAL_PROCESS_GROUP`: every send with the
+    /// flag is made, and its answer is its own, or none is, and the group goes by its number.
+    pub(crate) fn on_pidfd_group_signal(self, present: bool) -> Self {
+        *self.pidfd_group_signal.lock().expect("no panic holds the capability") = Some(present);
+        self
     }
 
     /// The next peek through a pidfd that names `pid` answers `answer`: `Ok(None)` is a child that
@@ -215,6 +278,13 @@ impl<'a> FakeKernel<'a> {
             .lock()
             .expect("no panic holds the rows")
             .push((pid, answer));
+        self
+    }
+
+    /// Every peek, through any pidfd, that no [`on_peek`](Self::on_peek) row answers answers `answer`:
+    /// for a child whose pid the test cannot learn before the call under test waits on it.
+    pub(crate) fn on_every_peek(mut self, answer: Result<Option<Record>, Errno>) -> Self {
+        self.every_peek = Some(answer);
         self
     }
 
@@ -706,7 +776,7 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno> {
-        match take_wait_row(&self.peeks, pidfd) {
+        match take_wait_row(&self.peeks, pidfd).or(self.every_peek) {
             Some(answer) => answer,
             None => self.real("a peek").peek(pidfd),
         }
@@ -716,6 +786,22 @@ impl Kernel for FakeKernel<'_> {
         match take_wait_row(&self.consumes, pidfd) {
             Some(answer) => answer,
             None => self.real("a consume").consume(pidfd),
+        }
+    }
+
+    fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support {
+        ask_capability(&self.pidfd_info, || self.real("pidfd_info").pidfd_info(pidfd))
+    }
+
+    fn pidfd_info_kept(&self) -> Option<bool> {
+        ask_capability(&self.pidfd_info_kept, || self.real("pidfd_info_kept").pidfd_info_kept())
+    }
+
+    fn send_with_group_flag(&self, flagged: &mut dyn FnMut() -> GroupSent) -> Option<GroupSent> {
+        let stated = *self.pidfd_group_signal.lock().expect("no panic holds the capability");
+        match stated {
+            Some(present) => present.then(flagged),
+            None => self.real("send_with_group_flag").send_with_group_flag(flagged),
         }
     }
 }

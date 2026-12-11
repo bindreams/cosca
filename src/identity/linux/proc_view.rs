@@ -166,10 +166,14 @@ impl std::error::Error for ViewUnreadable {
 /// This process's [`ProcView`], from `self/status`'s `NSpid` read through one `/proc` dirfd that
 /// `kernel` opens.
 pub(crate) fn proc_view_with(kernel: &dyn Kernel) -> ProcView {
-    let dir = match kernel.open_proc() {
-        Ok(dir) => dir,
-        Err(why) => return ProcView::Unassessable(why.into()),
-    };
+    match kernel.open_proc() {
+        Ok(dir) => proc_view_in(kernel, dir),
+        Err(why) => ProcView::Unassessable(why.into()),
+    }
+}
+
+/// [`proc_view_with`], for a `/proc` dirfd `kernel` already opened.
+pub(crate) fn proc_view_in(kernel: &dyn Kernel, dir: ProcDir) -> ProcView {
     let status = match read_own(kernel, &dir, "self/status") {
         Ok(bytes) => match utf8(bytes) {
             Ok(text) => text,

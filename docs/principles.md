@@ -236,9 +236,17 @@ reissued. So a tree call, a drop and a failed spawn's cleanup (a spawn that fail
 read, an elevated spawn that cannot finish, an abandoned spawn whose cgroup leaf did not take its
 root) still kill the group of a reaped root while it has a member, whoever reaped the root, and
 send nothing once it has none; that signal-0 send is also the check before each send by the
-group's number. cosca detects the flag by acting, and an older kernel's `EINVAL` is handled per
-path. A tree call, a drop and the cleanup of an elevated spawn that cannot finish fall back to the
-group's number, checked against the root's state, and send nothing once that check fails. The
+group's number. Whether the kernel has the flag is one fact, kept from the first group send through
+a pidfd that shows it: that send is its own ask, and a kernel answering it `EINVAL` has no flag, so
+the same call takes the route below 6.9; a refused send shows nothing and is only that send's
+answer. Each path takes the route that fact names, and that route's error is its answer: a
+failed group send or signal-0 probe through the pidfd is never retried by the number. A signal-0
+probe that fails (the kernel answers `EPERM` for a group whose every member is another user's) says
+nothing of the group, so the root's state answers that check, as below 6.9. Below 6.9 each
+path keeps its own rule, chosen by that fact; once the fact is kept, an `EINVAL` is only the answer
+of the send that met it. A tree call, a drop
+and the cleanup of an elevated spawn that cannot finish send by the group's number, checked against
+the root's state, and send nothing once that check fails. The
 cleanup of an abandoned spawn does the same while its child is unreaped, and sends the group of a
 reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
 nothing, whatever the root's state. These last two `warn` once that members of the root's process

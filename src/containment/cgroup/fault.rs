@@ -24,7 +24,6 @@ thread_local! {
     static FAIL_KILL_WRITES: Cell<bool> = const { Cell::new(false) };
     static REFUSED_KILL_WRITES: Cell<u32> = const { Cell::new(0) };
     static FAIL_NEXT_KILL_WRITE: Cell<bool> = const { Cell::new(false) };
-    static PIDFD_INFO_MISSING: Cell<bool> = const { Cell::new(false) };
     static BEFORE_KILL_WRITE: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
     static AFTER_KILL_WRITE: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
     static FORCED_PIDFD_CGROUP_ID: Cell<Option<u64>> = const { Cell::new(None) };
@@ -158,26 +157,6 @@ impl Drop for FailNextKillWrite {
 
 pub(crate) fn take_next_kill_write_failure() -> bool {
     FAIL_NEXT_KILL_WRITE.with(|f| f.replace(false))
-}
-
-/// While the guard lives, this thread reads `PIDFD_GET_INFO` as missing, as on a kernel before
-/// 6.13: a task's cgroup is read through `/proc` instead.
-pub(crate) fn miss_pidfd_info() -> MissPidfdInfo {
-    PIDFD_INFO_MISSING.with(|f| f.set(true));
-    MissPidfdInfo(())
-}
-
-#[must_use = "PIDFD_GET_INFO is back as soon as the guard is dropped"]
-pub(crate) struct MissPidfdInfo(());
-
-impl Drop for MissPidfdInfo {
-    fn drop(&mut self) {
-        PIDFD_INFO_MISSING.with(|f| f.set(false));
-    }
-}
-
-pub(crate) fn pidfd_info_missing() -> bool {
-    PIDFD_INFO_MISSING.with(Cell::get)
 }
 
 /// While the guard lives, `PIDFD_GET_INFO` fails on this thread with `EIO`, as a kernel that has

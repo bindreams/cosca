@@ -547,8 +547,11 @@ impl crate::containment::Root for RootHandle<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.child.pidfd()
+    fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
+        Some(crate::containment::RootPidfd {
+            fd: self.child.pidfd()?,
+            kernel: self.child.kernel(),
+        })
     }
 }
 

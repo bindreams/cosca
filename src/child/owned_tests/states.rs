@@ -922,9 +922,10 @@ fn the_state_stays_the_oss_answer_once_a_look_returns_the_record() {
     assert!(child.exit_seen());
 }
 
-/// A hold's group check reads the hold's own state: an unreaped root's pid names its group, a root
-/// reaped by someone else does not, whatever the pid reads. A root whose exit this handle saw is an
-/// unreaped zombie of ours, whatever the number reads: it pins the number.
+/// A hold's group check reads the hold's own state (on a kernel whose group goes by its number):
+/// an unreaped root's pid names its group, a root reaped by someone else does not, whatever the pid
+/// reads. A root whose exit this handle saw is an unreaped zombie of ours, whatever the number reads:
+/// it pins the number.
 ///
 /// Mutant: the check passes whatever the state, reads the OS instead of the hold, or refuses a
 /// zombie this handle saw exit.
@@ -934,6 +935,8 @@ fn a_hold_checks_the_roots_group_by_its_own_state() {
     use crate::containment::check_number;
     use crate::identity::Resolved;
     let fake = FakeProcess::new([]).peeks([Ok(PeekOutcome::Running), Ok(PeekOutcome::Foreign(Foreign::Gone))]);
+    #[cfg(target_os = "linux")]
+    let fake = fake.with_kernel(crate::identity::spawn_kernel(crate::test_child::without_group_signal()));
     let child = OwnedChild::new(Box::new(fake), None);
     let check = || check_number(Some(&child.hold(UNREAD_PID))).map_err(|why| why.to_string());
     assert_eq!(check(), Ok(()));
@@ -944,6 +947,8 @@ fn a_hold_checks_the_roots_group_by_its_own_state() {
         .reaps([ReapAnswer::Exited(exit())])
         .peeks([Ok(PeekOutcome::Exit(exit()))])
         .number_reads_always(Resolved::Gone);
+    #[cfg(target_os = "linux")]
+    let fake = fake.with_kernel(crate::identity::spawn_kernel(crate::test_child::without_group_signal()));
     let child = OwnedChild::new(Box::new(fake), None);
     status(child.wait(None));
     let check = || check_number(Some(&child.hold(UNREAD_PID))).map_err(|why| why.to_string());

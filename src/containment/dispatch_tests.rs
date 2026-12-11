@@ -3794,7 +3794,8 @@ fn an_unreported_child_fails_the_attach_in_every_mode() {
 /// A child whose report the spawn could not read may or may not be in its leaf (and, under `BestEffort`,
 /// in the process group instead), so the attach builds no containment on it, in any mode: it fails as a
 /// spawn that may have started, naming the leaf and keeping the read's errno as its source, and the leaf is
-/// killed through, since nothing proves it holds nothing of the child's.
+/// killed through, since nothing proves it holds nothing of the child's. The kernel is stated to have
+/// `PIDFD_SIGNAL_PROCESS_GROUP`, so the group's kill goes through the pidfd on any host.
 ///
 /// Mutants: the attach builds the cgroup tree on it (`Ok`); a `BestEffort` attach degrades to the process
 /// group and removes the leaf unkilled; the failure is a not-started one; the leaf is not written
@@ -3815,8 +3816,15 @@ fn an_unreadable_report_fails_the_attach_and_kills_through_the_leaf() {
         // refusal is answered in its place.
         let refused = crate::containment::unix::fault::refuse_group_sends();
         let capture = crate::send_log::Capture::start();
-        let failure = decide_for(mode, &leaf_path, ChildReport::Unknown(libc::EISDIR))
-            .expect_err("a child whose placement is unknown has no containment built on it");
+        let with_group_signal =
+            crate::identity::FakeKernel::over(&crate::identity::HostKernel).on_pidfd_group_signal(true);
+        let failure = decide_holding(
+            crate::identity::spawn_kernel(with_group_signal),
+            mode,
+            &leaf_path,
+            ChildReport::Unknown(libc::EISDIR),
+        )
+        .expect_err("a child whose placement is unknown has no containment built on it");
         let steps = capture.group_steps();
         drop((refused, capture));
 

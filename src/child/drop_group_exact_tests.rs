@@ -61,7 +61,7 @@ fn tear_down(child: crate::Child, teardown: Teardown) -> Option<String> {
 /// 6.9+: a reaped root whose group still has a member: the teardown kills the group through the
 /// root's pidfd.
 fn kills_the_group_left_behind(reap: Reap, teardown: Teardown) {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::Command::spawn);
     reap_root(&child, reap);
     let capture = Capture::start();
     tear_down(child, teardown);
@@ -73,15 +73,14 @@ fn kills_the_group_left_behind(reap: Reap, teardown: Teardown) {
 /// Below 6.9 a root reaped by someone else names no group: nothing goes out by its number, and its
 /// member lives on.
 fn below_6_9_sends_nothing_to_the_group(reap: Reap, teardown: Teardown) {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::test_child::spawn_without_group_signal);
     reap_root(&child, reap);
-    let old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let refused = crate::containment::unix::fault::refuse_group_sends();
     let groups = crate::containment::unix::fault::record_kill_group();
     let capture = Capture::start();
     tear_down(child, teardown);
     let steps = capture.group_steps();
-    drop((old_kernel, refused));
+    drop(refused);
     assert_eq!(groups.killed(), Vec::<i32>::new(), "no kill of the group by its number");
     assert_eq!(steps, [], "nothing was sent to the group");
     member.assert_survived();
@@ -92,13 +91,11 @@ fn below_6_9_sends_nothing_to_the_group(reap: Reap, teardown: Teardown) {
 ///
 /// Mutant: a wait consumes the zombie, so the number is unproven and nothing is sent.
 fn below_6_9_kills_the_group_of_a_waited_root_by_its_number(teardown: Teardown) {
-    let (child, member) = root_with_a_member();
+    let (child, member) = root_with_a_member(crate::test_child::spawn_without_group_signal);
     reap_root(&child, Reap::Own);
-    let old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let capture = Capture::start();
     tear_down(child, teardown);
     let steps = capture.group_steps();
-    drop(old_kernel);
     assert!(
         steps.contains(&crate::send_log::GroupStep::Group(
             crate::send_log::Route::Number,
@@ -194,7 +191,7 @@ fn a_failed_elevated_spawns_cleanup_after_a_foreign_reap_reports_no_skip_for_an_
 fn a_drop_of_a_root_its_handle_cannot_read_kills_its_group_through_the_pidfd(
     #[fixture(pidfd_group_signal)] _group: &Group,
 ) {
-    let (mut child, member) = root_with_a_member();
+    let (mut child, member) = root_with_a_member(crate::Command::spawn);
     let _released = member.release_root_when_a_teardown_waits();
     let capture = Capture::start();
     let fake = child

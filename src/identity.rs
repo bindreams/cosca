@@ -747,7 +747,10 @@ pub(crate) use backend::OfOpenedOutcome;
 pub(crate) use backend::refusal::{warn_refused, FailedCall, Refusal};
 
 #[cfg(all(target_os = "linux", test))]
-pub(crate) use backend::kernel::PIDFD_THREAD;
+pub(crate) use backend::kernel::{PIDFD_GET_INFO_VER0, PIDFD_THREAD};
+
+#[cfg(target_os = "linux")]
+pub(crate) use backend::kernel::{pidfd_send_signal, GroupSent, Support};
 
 /// The one kernel a spawn starts with, erased, so the spawn is written once whatever kernel it is
 /// given. Its boxes (the child's, the cgroup leaf's, the placement probe's) each own a clone of the
@@ -782,7 +785,7 @@ pub(crate) use backend::proc_read::ReadFailure;
 pub(crate) use backend::proc_read::{utf8, OwnUnreadable, ProcDir};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_view::{
-    pidfd_numbers, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
+    pidfd_numbers, proc_view_in, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
 };
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::{pidfd_pid_in, PidfdTarget};

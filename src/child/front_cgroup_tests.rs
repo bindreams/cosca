@@ -1189,14 +1189,15 @@ pub(crate) fn failed_held_front_spawns(kill: LeafKill) -> [HeldFailure; 2] {
                 }
             }
         });
-        let _missing = matches!(kill, LeafKill::LandsReadThroughProc | LeafKill::MissesIntoNamesake)
-            .then(crate::containment::cgroup::fault::miss_pidfd_info);
         let _failing = (kill == LeafKill::Fails)
             .then(|| crate::containment::cgroup::fault::fail_kill_writes_releasing_at_wait(release_front()));
         force_arm(true);
         let result = match kill {
             LeafKill::LandsNestedHidden => spawn_under_hidepid(&mut cmd),
-            _ => cmd.spawn().map(drop),
+            LeafKill::LandsReadThroughProc | LeafKill::MissesIntoNamesake => {
+                spawn_without_pidfd_info(&mut cmd).map(drop)
+            }
+            LeafKill::Lands | LeafKill::Fails | LeafKill::MissesMovedFront => cmd.spawn().map(drop),
         };
         force_arm(false);
         if let Some(released) = &released_by_the_leaf {
@@ -1593,8 +1594,12 @@ fn cgroup_a_killed_front_is_placed_in_its_leaf_by_its_pidfd(
 /// Without `PIDFD_GET_INFO` (before 6.13) the place is read through `/proc`, with the same answers.
 #[skuld::test]
 fn cgroup_without_pidfd_info_a_front_is_placed_through_proc(#[fixture(cgroup)] _group: &Group) {
-    let _missing = crate::containment::cgroup::fault::miss_pidfd_info();
-    let (killed, stdin) = spawn_as(in_cgroup(cat()), SUDO);
+    let without_pidfd_info = || {
+        FakeKernel::over(&HostKernel)
+            .on_pidfd_info(crate::identity::Support::Absent)
+            .on_pidfd_info_kept(None)
+    };
+    let (killed, stdin) = spawn_as_over(in_cgroup(cat()), SUDO, without_pidfd_info());
     let pid = killed.pid();
     let release = release_after_cgroup_kill(stdin);
     release.observe(pid);
@@ -1605,7 +1610,7 @@ fn cgroup_without_pidfd_info_a_front_is_placed_through_proc(#[fixture(cgroup)] _
         .tree
         .would_reach(pid, killed.proc.pidfd())
         .expect("/proc is readable here"));
-    let (moved, _stdin) = spawn_as(in_cgroup(cat()), SUDO);
+    let (moved, _stdin) = spawn_as_over(in_cgroup(cat()), SUDO, without_pidfd_info());
     move_out_of_its_leaf(moved.pid());
     assert!(!moved
         .tree
@@ -1666,9 +1671,12 @@ fn cgroup_a_moved_front_is_placed_outside_its_leaf_by_its_pidfd(
 fn cgroup_a_front_under_its_leaf_is_placed_by_its_path_and_unplaced_when_proc_hides_it(
     #[fixture(cgroup)] _group: &Group,
 ) {
-    // Held first, so that on a kernel with `PIDFD_GET_INFO` too the place is read through `/proc`.
-    let _missing = crate::containment::cgroup::fault::miss_pidfd_info();
-    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    // So that on a kernel with `PIDFD_GET_INFO` too the place is read through `/proc`.
+    let kernel = Arc::new(
+        FakeKernel::over(&HostKernel)
+            .on_pidfd_info(crate::identity::Support::Absent)
+            .on_pidfd_info_kept(None),
+    );
     let (child, _stdin) = spawn_as_over(in_cgroup(cat()), SUDO, Arc::clone(&kernel));
     let pid = child.pid();
     move_under_its_leaf(pid);
@@ -1900,9 +1908,25 @@ pub(crate) fn spawn_front_noting_fork<T>(
     (result, pid.get())
 }
 
-/// Spawns `cmd` over a kernel whose `/proc` hides every task's cgroup (`FakeKernel::hidepid`).
 fn spawn_under_hidepid(cmd: &mut Command) -> Result<(), crate::error::Error> {
     Ok(crate::child::spawn::spawn_with(cmd, FakeKernel::hidepid(&HostKernel)).map(drop)?)
+}
+
+/// [`spawn_under_hidepid`] on a kernel with no `PIDFD_GET_INFO`.
+fn spawn_under_hidepid_without_pidfd_info(cmd: &mut Command) -> Result<(), crate::error::Error> {
+    let kernel = FakeKernel::hidepid(&HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .on_pidfd_info_kept(None);
+    Ok(crate::child::spawn::spawn_with(cmd, kernel).map(drop)?)
+}
+
+/// Spawns `cmd` over a kernel with no `PIDFD_GET_INFO`, as before 6.13: a front is placed through
+/// `/proc`.
+fn spawn_without_pidfd_info(cmd: &mut Command) -> Result<crate::Child, crate::error::Error> {
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .on_pidfd_info_kept(None);
+    Ok(crate::child::spawn::spawn_with(cmd, kernel)?)
 }
 
 /// `result` is the refusal of a host that cannot place a front, naming `hidepid`, and nothing was
@@ -1935,12 +1959,11 @@ pub(crate) fn assert_refused_unforked_naming<T: std::fmt::Debug>(
 /// front, there is none.
 #[skuld::test]
 fn cgroup_an_unplaceable_front_is_refused_before_its_fork(#[fixture(cgroup)] _group: &Group) {
-    let _missing = crate::containment::cgroup::fault::miss_pidfd_info();
     let _failing = crate::containment::cgroup::fault::fail_kill_writes();
     let mut cmd = in_cgroup(cat());
     cmd.kill_on_drop(true);
     cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
-    let (result, forked) = spawn_front_noting_fork(cmd, spawn_under_hidepid);
+    let (result, forked) = spawn_front_noting_fork(cmd, spawn_under_hidepid_without_pidfd_info);
     assert_refused_unforked(result, forked);
 }
 
@@ -1970,11 +1993,10 @@ fn cgroup_an_unplaceable_front_is_refused_before_its_fork_with_fds_0_and_1_close
     ) else {
         return;
     };
-    let _missing = crate::containment::cgroup::fault::miss_pidfd_info();
     let mut cmd = in_cgroup(cat());
     cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
     let restore = RestoreStdio::close(&done, &[0, 1]);
-    let (result, forked) = spawn_front_noting_fork(cmd, spawn_under_hidepid);
+    let (result, forked) = spawn_front_noting_fork(cmd, spawn_under_hidepid_without_pidfd_info);
     drop(restore);
     assert_refused_unforked(result, forked);
 }
@@ -1985,10 +2007,9 @@ fn cgroup_an_unplaceable_front_is_refused_before_its_fork_with_fds_0_and_1_close
 /// `hidepid` one.
 #[skuld::test]
 fn cgroup_a_front_placeable_through_proc_is_not_refused(#[fixture(cgroup)] _group: &Group) {
-    let _missing = crate::containment::cgroup::fault::miss_pidfd_info();
     let mut cmd = in_cgroup(cat());
     cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
-    let (result, forked) = spawn_front_noting_fork(cmd, |cmd| cmd.spawn());
+    let (result, forked) = spawn_front_noting_fork(cmd, spawn_without_pidfd_info);
     let mut child = result.expect("a front /proc shows is placeable");
     assert!(forked.is_some());
     // Released as the kill returns; see [`KillRelease`].

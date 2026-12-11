@@ -37,12 +37,14 @@ mod linux {
     use crate::ContainMode;
 
     fn session_blocker() -> (crate::Child, crate::PipeWriter) {
-        session_blocker_reporting(None)
+        session_blocker_over(None, crate::identity::HostKernel)
     }
 
-    /// [`session_blocker`] whose spawn reports `elevation`: a child launched behind that backend.
-    fn session_blocker_reporting(
+    /// [`session_blocker`] whose spawn reports `elevation` (a child launched behind that backend),
+    /// over `kernel`.
+    fn session_blocker_over(
         elevation: Option<crate::elevation::ElevationReport>,
+        kernel: impl crate::identity::Kernel + Send + 'static,
     ) -> (crate::Child, crate::PipeWriter) {
         let (stdin, writer) = crate::test_child::held_writer_stdin();
         let mut cmd = crate::test_child::command(Console::Hidden);
@@ -50,7 +52,10 @@ mod linux {
         cmd.stdin(stdin).expect("set stdin");
         cmd.contain_with(ContainMode::Session);
         cmd.set_elevation_report(elevation);
-        (cmd.spawn().expect("spawn"), writer)
+        let child = crate::child::spawn::spawn_with(&mut cmd, kernel)
+            .map_err(crate::error::Error::from)
+            .expect("spawn");
+        (child, writer)
     }
 
     /// A process-group child reaped behind its back, its pid reused, and the number read as the
@@ -98,11 +103,9 @@ mod linux {
     /// Mutant: `Unknown` is taken as `Reaped` (no root kill, and the log names no `Unknown`).
     #[skuld::test]
     fn a_failed_root_peek_skips_number_named_channels_and_still_kills_the_root() {
-        #[cfg(target_os = "linux")]
-        let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
         crate::log_capture::install();
         let recorder = record_kill_group();
-        let (mut child, writer) = session_blocker();
+        let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
         // Released once the drop's root kill returned, so a drop that sent none ends it with 0.
         let blocker = crate::child::spawn::fault::release_at_drop_kill(writer);
         let pid = child.pid();
@@ -186,7 +189,10 @@ mod linux {
     fn an_unknown_root_behind_a_closed_front_gate_warns_once() {
         crate::log_capture::install();
         let recorder = record_kill_group();
-        let (mut child, writer) = session_blocker_reporting(crate::child::front_kill_tests::sudo_report());
+        let (mut child, writer) = session_blocker_over(
+            crate::child::front_kill_tests::sudo_report(),
+            crate::identity::HostKernel,
+        );
         let sends = Capture::start();
         let mark = crate::log_capture::mark();
         // The gate's two looks at the front see it run; the read after them sees the failed peek.
@@ -287,9 +293,8 @@ mod linux {
     /// Mutant: the failure says the root was not killed.
     #[skuld::test]
     fn kill_tree_after_a_failed_root_peek_says_it_killed_the_root_through_its_pidfd() {
-        let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
         let recorder = record_kill_group();
-        let (mut child, writer) = session_blocker();
+        let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
         let pid = child.pid();
         let sends = Capture::start();
         let fake = child

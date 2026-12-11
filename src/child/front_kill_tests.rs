@@ -144,7 +144,11 @@ fn kill_tree_of_an_exited_front_whose_group_is_skipped_counts_its_refused_kill_a
 
     let mut cmd = cat();
     cmd.contain_with(ContainMode::Session);
-    let (mut child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+    let (mut child, stdin) = spawn_as_over(
+        cmd,
+        ElevatedVia::Wrapped(Backend::Sudo),
+        crate::test_child::without_group_signal(),
+    );
     drop(stdin);
     crate::test_child::wait_until_zombie(child.pid());
     // The rule reads the front as exited; the sweep's look at the root's handle then fails.
@@ -155,9 +159,7 @@ fn kill_tree_of_an_exited_front_whose_group_is_skipped_counts_its_refused_kill_a
         ])
         .signals([failed_signal(libc::EPERM)])
     });
-    let old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let result = child.kill_tree();
-    drop(old_kernel);
     assert_eq!(fake.signal_calls(), [Sig::Kill], "the sweep left the root its own kill");
     match result {
         Err(Error::Unassessable { detail, .. }) => assert!(

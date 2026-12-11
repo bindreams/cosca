@@ -364,14 +364,13 @@ fn a_child_reaped_elsewhere_is_not_handed_back() {
 fn a_handed_back_process_group_child_has_its_group_killed_first() {
     use crate::{ContainMode, Containment};
 
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let recorder = crate::containment::unix::fault::record_kill_group();
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(ContainMode::Session);
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
     assert_eq!(child.containment(), Containment::Session);
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     refuse_the_kill(&mut child);

@@ -1191,7 +1191,7 @@ impl Root for ByIdentity<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+    fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
         None
     }
 }

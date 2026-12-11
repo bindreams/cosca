@@ -1,5 +1,5 @@
-//! A root reaped by another reaper after a tree call's look, where the kernel refuses the group's
-//! signal through the root's pidfd (before Linux 6.9, and always on macOS): the check each caller
+//! A root reaped by another reaper after a tree call's look, where the kernel has no group's signal
+//! through the root's pidfd (before Linux 6.9, and always on macOS): the check each caller
 //! builds for a send by the group's number sees the reap, and nothing goes out by that number.
 //! Mutant for each: "the caller's check always passes".
 
@@ -8,7 +8,8 @@ use crate::send_log::{Capture, GroupStep, Route};
 use crate::test_child::Console;
 use crate::test_groups::{stray_signal, Group};
 
-/// A zombie root leading its own group (its fd marker suppressed on macOS): unreaped at the look.
+/// A zombie root leading its own group (its fd marker suppressed on macOS): unreaped at the look. It
+/// is spawned as on a kernel without the group's signal through its pidfd.
 pub(crate) fn zombie_group_root() -> crate::Child {
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -17,18 +18,15 @@ pub(crate) fn zombie_group_root() -> crate::Child {
     cmd.contain_with(crate::ContainMode::Session);
     #[cfg(target_os = "macos")]
     cmd.suppress_fd_marker();
-    let child = cmd.spawn().expect("spawn");
+    let child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
     drop(writer);
     crate::test_child::wait_until_zombie(child.pid());
     child
 }
 
-/// Runs `op` with the root reaped behind its handle's back right after the call's look, and the
-/// group's signal through the pidfd refused as by a kernel before 6.9. Returns the group steps
-/// and `op`'s answer.
+/// Runs `op` with the root reaped behind its handle's back right after the call's look. Returns the
+/// group steps and `op`'s answer.
 pub(crate) fn reaped_after_the_look<T>(pid: u32, op: impl FnOnce() -> T) -> (Vec<GroupStep>, T) {
-    #[cfg(target_os = "linux")]
-    let _old_kernel = crate::containment::unix::fault::refuse_pidfd_group_flag();
     let _hook = at(HookPoint::AfterRootLook, move || {
         crate::test_child::reaped_elsewhere::reap_behind(pid);
     });
