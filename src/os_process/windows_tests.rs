@@ -308,23 +308,42 @@ fn holds_process_of_an_unreadable_handle_carries_the_win32_code() {
     );
 }
 
-/// `open_verified` on a live process we may not open is `Unassessable` with the plain Win32 code.
-/// Needs the DACL fixture, which creates a Job Object: CI only.
+/// `open_verified` on a live process we may not open is `Unassessable` with the plain Win32 code of
+/// its own open, which asks for each set of rights once. Needs the DACL fixture, which creates a Job
+/// Object: CI only.
 ///
-/// Mutant: the `Opened::Denied` arm of `open_verified` converts with `.into()`, so the code is
-/// `0x80070005`.
+/// Mutants: the `Opened::Denied` arm of `open_verified` converts with `.into()`, so the code is
+/// `0x80070005`; it opens the process again (a liveness look) before answering, so a set of rights
+/// the process just refused is asked for a second time.
 #[skuld::test]
-fn open_verified_of_an_access_denied_live_process_carries_the_win32_code() {
+fn open_verified_of_an_access_denied_live_process_answers_its_own_refusal() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(open_verified_of_an_access_denied_live_process_carries_the_win32_code),
+        crate::test_own_process::test_path!(open_verified_of_an_access_denied_live_process_answers_its_own_refusal),
         crate::test_spawn::spawn,
     ) else {
         return;
     };
+    crate::log_capture::install();
+    let mut opens = Vec::new();
     let io = denied_open_source(&done, |id| {
-        super::open_verified(&crate::identity::HostKernel, id).map(|_| ())
+        let mark = crate::log_capture::mark();
+        let result = super::open_verified(&crate::identity::HostKernel, id).map(|_| ());
+        opens = crate::log_capture::records_since_on_current_thread(mark, &format!("OpenProcess({}, ", id.pid()));
+        result
     });
     assert_eq!(io.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32), "{io:?}");
+    // `open_classified` logs each refused open with its mask.
+    let masks: Vec<&str> = opens
+        .iter()
+        .map(|(_, text)| text.split(") failed").next().expect("split yields a first part"))
+        .collect();
+    assert!(!masks.is_empty(), "the refused opens are logged");
+    let distinct: std::collections::HashSet<&str> = masks.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        masks.len(),
+        "a refused mask is asked for again: {masks:#?}"
+    );
 }
 
 /// The `Unassessable` source of a refused open of the unkillable fixture, which `call` runs `id`

@@ -212,9 +212,8 @@ fn waiting_on_an_access_denied_live_process_is_an_error() {
     );
 }
 
-/// The other side of the same branch: `Denied` plus a provably-Dead target must still report
-/// success, or every already-exited kill or wait on such a process would start failing. The
-/// two entry points need DIFFERENT fixtures, because their masks differ.
+/// A process that refuses an optional right and has exited still reports success: the open drops the
+/// right. The two entry points need different fixtures, because their masks differ.
 #[skuld::test]
 fn wait_of_a_synchronize_denied_but_exited_process_reports_exited() {
     let Some(done) = crate::test_own_process::own_process(
@@ -246,8 +245,7 @@ fn kill_of_a_terminate_denied_but_exited_process_reports_success() {
     let id =
         crate::identity::windows_identity_from_handle_result(&crate::identity::HostKernel, child.handle(), child.pid())
             .expect("the owned handle always yields an identity");
-    // Precondition: the terminate right must actually be refused, or this exercises the
-    // Opened::Found path and never reaches the arm under test.
+    // Precondition: the terminate right must actually be refused, or the open never drops it.
     assert!(
         matches!(
             super::open_classified(child.pid(), PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION),
