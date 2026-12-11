@@ -16,6 +16,7 @@ use crate::child::spawn::launch::Launch;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
+use crate::containment::MarkerOp;
 use crate::error::Error;
 use crate::lookup::Candidate;
 use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
@@ -887,7 +888,7 @@ fn a_nul_in_an_argument_or_the_environment_is_invalid_input() {
 // The environment is `std`'s ---------------------------------------------------------------------
 
 /// This process's environment, as [`child_env_over`] builds it.
-fn child_env(ops: &[crate::command::EnvOp], marker: bool) -> Vec<(OsString, OsString)> {
+fn child_env(ops: &[crate::command::EnvOp], marker: MarkerOp) -> Vec<(OsString, OsString)> {
     child_env_over(std::env::vars_os(), ops, marker)
 }
 
@@ -908,15 +909,21 @@ fn the_childs_environment_is_the_ops_applied_in_order_and_then_the_marker() {
         EnvOp::Remove("Z".into()),
     ];
     assert_eq!(
-        child_env(&ops, true),
+        child_env(&ops, MarkerOp::Set),
         [
             (OsString::from("A"), OsString::from("3")),
             (marker.clone(), OsString::from("1"))
         ]
     );
-    assert_eq!(child_env(&ops, false), [(OsString::from("A"), OsString::from("3"))]);
+    assert_eq!(
+        child_env(&ops, MarkerOp::Keep),
+        [(OsString::from("A"), OsString::from("3"))]
+    );
     // No `Clear`: this process's own variables are in it, the marker after them.
-    let inherited = child_env(&[EnvOp::Set("COSCA_FORK_SPAWN_TESTS".into(), "x".into())], false);
+    let inherited = child_env(
+        &[EnvOp::Set("COSCA_FORK_SPAWN_TESTS".into(), "x".into())],
+        MarkerOp::Keep,
+    );
     assert!(inherited.contains(&(OsString::from("COSCA_FORK_SPAWN_TESTS"), OsString::from("x"))));
     assert!(inherited.len() > 1, "this process's own environment is inherited");
 }
@@ -934,11 +941,11 @@ fn an_environment_no_op_changes_is_passed_through_as_it_is() {
     let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
     let inherited = || [pair("Z", "1"), pair("A", "2"), pair("Z", "3"), pair("M", "4")].into_iter();
     assert_eq!(
-        child_env_over(inherited(), &[], false),
+        child_env_over(inherited(), &[], MarkerOp::Keep),
         [pair("Z", "1"), pair("A", "2"), pair("Z", "3"), pair("M", "4")]
     );
     assert_eq!(
-        child_env_over(inherited(), &[EnvOp::Remove("M".into())], false),
+        child_env_over(inherited(), &[EnvOp::Remove("M".into())], MarkerOp::Keep),
         [pair("A", "2"), pair("Z", "3")]
     );
     let sorted = std::collections::BTreeMap::from([
@@ -948,8 +955,35 @@ fn an_environment_no_op_changes_is_passed_through_as_it_is() {
         pair("Z", "3"),
     ]);
     assert_eq!(
-        child_env_over(inherited(), &[], true),
+        child_env_over(inherited(), &[], MarkerOp::Set),
         sorted.into_iter().collect::<Vec<_>>()
+    );
+}
+
+/// A spawn that removes the nesting marker gives its child the inherited environment without it, whatever
+/// the ops.
+///
+/// Mutant: `MarkerOp::Remove` keeps the marker.
+#[skuld::test]
+fn a_removed_marker_is_not_in_the_childs_environment() {
+    use crate::command::EnvOp;
+
+    let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
+    let inherited = || {
+        [
+            pair("Z", "1"),
+            pair(crate::containment::NESTED_ENV, "1"),
+            pair("A", "2"),
+        ]
+        .into_iter()
+    };
+    assert_eq!(
+        child_env_over(inherited(), &[], MarkerOp::Remove),
+        [pair("A", "2"), pair("Z", "1")]
+    );
+    assert_eq!(
+        child_env_over(inherited(), &[EnvOp::Set("B".into(), "3".into())], MarkerOp::Remove),
+        [pair("A", "2"), pair("B", "3"), pair("Z", "1")]
     );
 }
 

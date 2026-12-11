@@ -96,8 +96,8 @@ pub enum Containment {
     /// tree by the root's identity, so a spawn whose root's identity the OS refuses to report
     /// (see [`Child::id`](crate::Child::id)) fails with that error rather than returning one.
     TreeWalk,
-    /// A nested member of an ancestor's containment: the environment carries the mark of a root that
-    /// marks its descendants ([`Nesting::Mark`]), so this child owns no tree, drives no teardown
+    /// A nested member of an ancestor's containment, spawned below a root that marks its descendants
+    /// ([`Nesting::Mark`]; see [`ContainMode`] for the exception). It owns no tree, drives no teardown
     /// itself (`can_teardown()` is `false`) and its `_tree` ops return `Unsupported`.
     ///
     /// It is still independently signallable through its own handle, by its child's stop action
@@ -199,7 +199,8 @@ impl fmt::Display for Containment {
 /// The teardown strategy a caller *requests* via `Command::contain_with`.
 ///
 /// What a spawn gets is the request's mechanism, except under a contained root that marks its
-/// descendants (see [`Nesting`]): that spawn is [`Containment::Delegated`] whatever the mode. It gets
+/// descendants (see [`Nesting`]): that spawn is [`Containment::Delegated`], except a
+/// [`Session`](ContainMode::Session) spawn on Unix, which is a root of its own. A `Delegated` spawn gets
 /// no container of its own and owns no tree, and [`Child::containment`](crate::Child::containment)
 /// reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +281,10 @@ pub enum ContainMode {
     ///
     /// On macOS this request installs the fd marker as well, and still degrades to the session
     /// when that fails. On Windows this request is treated as `Strongest`, failures included.
+    ///
+    /// On Unix a `Session` spawn below a root that marks its descendants (see [`Nesting`]) is not
+    /// [`Containment::Delegated`]: it is a root of its own. Where the enclosing root is a process group
+    /// or a session, that root's teardown does not reach it.
     Session,
 }
 
@@ -299,7 +304,10 @@ impl ContainMode {
 /// Whether a kill-group root marks its descendants as already-contained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Nesting {
-    /// Mark descendants (default): nested contained spawns join THIS group.
+    /// Mark descendants (default): a contained spawn below this root is
+    /// [`Containment::Delegated`], except a [`ContainMode::Session`] spawn on Unix, which is a root
+    /// of its own. Where this root is a process group or a session, its teardown does not reach that
+    /// spawn.
     #[default]
     Mark,
     /// Leave descendants unmarked: a contained child's own contained spawns
@@ -325,9 +333,9 @@ impl Default for ContainRequest {
     }
 }
 
-/// The reserved, inherited env marker for kill-group root detection. Windows
-/// jobs nest but Unix process groups do not, so only the OUTERMOST `.contain()`
-/// creates a group; descendants inherit this marker and join it. **Reserved and
+/// The reserved, inherited env marker for kill-group root detection. Windows jobs nest but Unix process
+/// groups do not, so descendants of a marking root inherit this marker and join its group instead of
+/// creating one, except a `Session` spawn on Unix, which is a root of its own. **Reserved and
 /// load-bearing: nothing outside this crate may set it.**
 pub(crate) const NESTED_ENV: &str = "__COSCA_GROUP_ROOT";
 
@@ -387,8 +395,6 @@ mod root;
 
 #[path = "containment/skip.rs"]
 mod skip;
-#[cfg(unix)]
-pub(crate) use dispatch::marks_child_environment;
 #[cfg(target_os = "linux")]
 pub(crate) use dispatch::ChildHandle;
 #[cfg(unix)]
@@ -398,6 +404,8 @@ pub(crate) use dispatch::DropView;
     reason = "not every re-exported name here is consumed on every target/feature combination; re-exporting uniformly beats per-item cfg_attr gating"
 )]
 pub(crate) use dispatch::{attach, prepare, Attachment, Prepared, TreeKilled};
+#[cfg(unix)]
+pub(crate) use dispatch::{child_marker_op, MarkerOp};
 #[allow(
     unused_imports,
     reason = "a mechanism is named outside containment/ only by tests and the macOS late spawn"

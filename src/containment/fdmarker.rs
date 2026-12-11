@@ -473,7 +473,7 @@ use crate::containment::ContainMode;
 /// Whether this spawn installs a marker. Pure, so the policy is directly unit-testable —
 /// the same shape as `unix_setup_for` and `windows_contain_setup`.
 ///
-/// Only the outermost root installs one: a nested member inherits the root's marker across
+/// Only a root installs one: a nested member inherits the root's marker across
 /// `fork`, so a second pipe would add an fd per nesting level and buy nothing. `suppressed`
 /// is set for an elevation-derived spawn, whose `sudo`/`doas`/`pkexec` wrapper closes every
 /// descriptor >= 3 before exec — installing there would report a guarantee that cannot hold.

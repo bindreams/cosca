@@ -290,7 +290,7 @@ pub(crate) struct SpawnEnv {
 pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     let snapshot = env_snapshot::EnvSnapshot::read()?;
     let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
-    let is_root = !crate::containment::dispatch::is_nested(marker_present);
+    let is_root = crate::containment::dispatch::is_root_spawn(marker_present, cmd.contain_request().mode);
     let marker_env = crate::containment::dispatch::windows_contain_setup(&cmd.contain_request(), is_root).marker_env;
     let ops = child_ops(cmd.env_ops(), marker_env);
     // Verbatim only when nothing reads the environment for a decision: a contained spawn's
