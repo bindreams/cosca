@@ -51,7 +51,7 @@ fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (
 /// read, not from this process's at a later point. The reading handed in differs from this process's
 /// environment, as if another thread had changed it after the read.
 ///
-/// Mutants: `prepare` decides the root from this process's environment (the child is a `Session` root, not
+/// Mutants: `prepare` decides the root from this process's environment (the child is a root, not
 /// `Delegated`); macOS lets std build the child's environment from this process's (the child prints this
 /// process's `PATH` and no marker); macOS layers the reading over this process's environment, without
 /// `env_clear` (the child prints this process's `HOME`).
@@ -81,7 +81,7 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
         (OsString::from(NESTED_ENV), OsString::from("1")),
     ];
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args([TOOL]).contain_with(crate::ContainMode::Session);
+    cmd.args([TOOL]).contain_with(crate::ContainMode::BestEffort);
     let (containment, out) = run_tool(&mut cmd, inherited);
 
     assert_eq!(

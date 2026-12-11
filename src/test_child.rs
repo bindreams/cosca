@@ -606,7 +606,8 @@ impl crate::child::spawn::SpawnFailure {
     }
 }
 
-fn held_blocker(
+/// A [`BLOCKER_ARGV`] child spawned after `contain` has set up its command, and the write end of its stdin.
+pub(crate) fn held_blocker(
     stdout: crate::Stdio,
     console: Console,
     contain: impl FnOnce(&mut crate::Command),
