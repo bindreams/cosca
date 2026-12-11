@@ -81,16 +81,17 @@ fn unsupported_displays_op_platform_and_detail() {
 fn elevation_error_displays_kind_and_detail() {
     use crate::error::ElevationErrorKind;
     let e = Error::Elevation {
-        kind: ElevationErrorKind::NoTty,
-        detail: "interactive auth requested with no controlling terminal".into(),
+        kind: ElevationErrorKind::BackendUnavailable,
+        detail: "no sudo/doas on PATH".into(),
         source: None,
     };
     let s = e.to_string();
-    assert!(s.contains("no controlling terminal"), "{s}");
+    assert!(s.contains("no usable elevation backend"), "{s}");
+    assert!(s.contains("no sudo/doas on PATH"), "{s}");
     assert!(matches!(
         e,
         Error::Elevation {
-            kind: ElevationErrorKind::NoTty,
+            kind: ElevationErrorKind::BackendUnavailable,
             ..
         }
     ));
@@ -111,7 +112,6 @@ fn elevation_error_kinds_have_distinct_messages() {
         BackendUnavailable,
         AuthFailed,
         AuthDeclined,
-        NoTty,
         Unkillable,
         Untracked,
         CommandTooLong,

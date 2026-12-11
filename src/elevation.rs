@@ -7,10 +7,7 @@ use std::path::PathBuf;
 
 use zeroize::Zeroize;
 
-// Effect-layer submodules are crate-internal (matching the `containment` convention); only the
-// public types below are exported. The one exception is `controlling_terminal_present`, a
-// `#[doc(hidden)]` probe the separate `testbin` binary (an external consumer) needs — re-exported
-// at this module's root so `posix` itself stays `pub(crate)`.
+// Effect-layer submodules are crate-internal, matching the `containment` convention.
 // Pure and cross-tested, so it is compiled everywhere — but its only in-crate
 // caller is `posix.rs`, which is `cfg(unix)`. Off-unix every item is therefore
 // test-only, exactly like the `command.rs` accessors it calls.
@@ -68,10 +65,6 @@ pub(crate) mod shim;
 #[cfg(windows)]
 #[path = "elevation/windows.rs"]
 pub(crate) mod windows;
-
-#[cfg(unix)]
-#[doc(hidden)]
-pub use posix::controlling_terminal_present;
 
 /// One backend's words for the argv refusals every elevation path shares ([`elevation_argv`]).
 pub(crate) struct ArgvRefusals {
@@ -252,13 +245,19 @@ pub enum Backend {
     Pkexec,
 }
 
-/// How the backend authenticates. `Interactive` (default) prompts on the
-/// controlling TTY; with no controlling terminal it is a loud
-/// [`crate::error::ElevationErrorKind::NoTty`].
+/// How the backend authenticates. Under `Interactive` (default), `sudo` or `doas` runs with no
+/// authentication flag and its policy decides (a `NOPASSWD` rule, a cached ticket, or a terminal
+/// prompt), failing itself if it has nowhere to ask; on Windows it is the UAC consent gate.
 ///
-/// `Gui` is the system graphical authentication dialog — the one form of elevation
-/// that works in a windowed application, which has no controlling terminal to
-/// prompt on:
+/// A contained elevated spawn cannot prompt on the terminal: under
+/// [`ContainMode::Strongest`](crate::ContainMode::Strongest) and
+/// [`BestEffort`](crate::ContainMode::BestEffort) the tool runs in a process group of its own,
+/// which is not the terminal's foreground group. Measured on Linux (sudo 1.9.16p2, sudo-rs
+/// 0.2.13), a tool that needs a password stops on its read of the terminal, and the child's
+/// `wait` does not return. Under [`ContainMode::Session`](crate::ContainMode::Session) the tool
+/// has no terminal and fails.
+///
+/// `Gui` is the system graphical authentication dialog, which needs no controlling terminal:
 ///
 /// | Platform | `Auth::Gui` | Backend |
 /// |---|---|---|

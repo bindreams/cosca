@@ -966,7 +966,7 @@ jobs:
       - name: Elevation (macOS) - check the JUnit result
         if: ${{ !cancelled() && steps.mac_elev_run.outcome == 'success' }}
         shell: bash
-        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml" --tests 8
+        run: python3 .github/scripts/check-junit.py "$RUNNER_TEMP/junit/elevation.xml" --tests 10
 
       - name: Elevation (macOS) - print the process table
         if: ${{ steps.mac_elev_run.outcome == 'failure' || steps.mac_elev_run.outcome == 'cancelled' }}

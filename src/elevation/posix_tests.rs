@@ -192,7 +192,6 @@ mod rewrite_tests {
     pub(super) fn sudo_host() -> Host {
         Host {
             elevated: false,
-            has_tty: true,
             available: BackendSet {
                 sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
                 doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
@@ -697,7 +696,6 @@ mod rewrite_tests {
     pub(super) fn macos_gui_host(elevated: bool) -> Host {
         Host {
             elevated,
-            has_tty: false,
             available: BackendSet {
                 sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
                 doas: FrontState::Absent,

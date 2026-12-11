@@ -1217,6 +1217,41 @@ fn main() {
             let status = child.wait().expect("wait for `true`");
             assert!(status.success(), "the elevated `true` failed: {status:?}");
         }
+        // `tests/elevation.rs`: `elevate-without-terminal <sudo|doas> <program…>` starts a session of its own, which
+        // has no controlling terminal, and runs the program elevated through that tool with `Auth::Interactive` and
+        // this process's stdio. Prints `exit=<the tool's exit code>`, then `stdin=<the rest of its stdin, {:?}>`.
+        // The new session leaves nextest's process group: if the tool blocks, the test fails at its timeout and this
+        // process outlives it, until the lane's container or VM goes.
+        #[cfg(unix)]
+        "elevate-without-terminal" => {
+            // SAFETY: setsid has no preconditions; it fails only in a process group leader.
+            assert!(
+                unsafe { libc::setsid() } != -1,
+                "setsid: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(
+                std::fs::File::open("/dev/tty").is_err(),
+                "precondition: /dev/tty opens after setsid, so this session has a terminal"
+            );
+            let backend = match args[2].as_str() {
+                "sudo" => cosca::elevation::Backend::Sudo,
+                "doas" => cosca::elevation::Backend::Doas,
+                other => panic!("elevate-without-terminal: expected sudo or doas, got {other:?}"),
+            };
+            let mut c = cosca::Command::new();
+            c.args(&args[3..])
+                .elevation_backend(backend)
+                .elevation_auth(cosca::elevation::Auth::Interactive);
+            let status = c.status().expect("the elevated spawn");
+            outln!(
+                "exit={}",
+                status.code().expect("the tool exited, not killed by a signal")
+            );
+            let mut rest = Vec::new();
+            std::io::stdin().read_to_end(&mut rest).expect("read stdin");
+            outln!("stdin={:?}", String::from_utf8_lossy(&rest));
+        }
         // `tests/elevation_pkexec_version.rs`: a `Backend::Pkexec` + `Auth::Gui` spawn of
         // `/bin/true`, from a non-root uid, reported as `OK stripped_env=[…]` or
         // `UNSUPPORTED <detail>`. The test gives this process a `PATH` holding only a fake pkexec.
@@ -1253,26 +1288,6 @@ fn main() {
                 Err(cosca::error::Error::Unsupported { detail, .. }) => outln!("UNSUPPORTED {detail}"),
                 Err(e) => outln!("ERROR {}", cosca::error::Report::new(&e)),
             }
-        }
-        #[cfg(unix)]
-        "controlling-terminal" => {
-            let present = cosca::elevation::controlling_terminal_present();
-            outln!("{}", if present { "1" } else { "0" });
-        }
-        // Linux PTY harness: become a session leader with no ctty (setsid), acquire the
-        // inherited pty slave (fd 3) as controlling terminal (TIOCSCTTY), then probe. stdin
-        // is /dev/null, so a `1` here proves the probe reads /dev/tty, not isatty(STDIN).
-        #[cfg(target_os = "linux")]
-        "acquire-ctty-and-probe" => {
-            // SAFETY: setsid has no preconditions here; TIOCSCTTY on the inherited slave fd 3
-            // makes it this new session's controlling terminal. Both are one-shot syscalls.
-            unsafe {
-                assert!(libc::setsid() != -1, "setsid failed");
-                let slave = rustix::fd::BorrowedFd::borrow_raw(3);
-                rustix::process::ioctl_tiocsctty(slave).unwrap_or_else(|e| panic!("TIOCSCTTY failed: {e}"));
-            }
-            let present = cosca::elevation::controlling_terminal_present();
-            outln!("{}", if present { "1" } else { "0" });
         }
         "write-marker" => {
             let path = &args[2];

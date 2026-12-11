@@ -95,7 +95,6 @@ impl BackendSet {
 #[derive(Debug, Clone)]
 pub struct Host {
     pub elevated: bool,
-    pub has_tty: bool,
     pub available: BackendSet,
     pub os: Os,
     /// `sysctl kern.argmax` — the exec argument budget, read at detect time
@@ -185,7 +184,6 @@ impl Host {
             let _ = (request, path_var);
             Host {
                 elevated,
-                has_tty: false,
                 available: BackendSet::default(),
                 os: Os::Unix,
                 arg_max: None,
@@ -255,20 +253,6 @@ impl Host {
                 return reject_backend_unavailable(&format!("forced backend {resolved:?} is not on PATH"), None)
             }
         };
-        // Environmental, not structural: whether a TTY is attached is a fact about
-        // this run, not the (backend, auth) config, so it stays here rather than in
-        // `structural_posix` — it legitimately differs by invocation.
-        if matches!(auth, Auth::Interactive) && !self.has_tty {
-            return Transition::Reject {
-                error: Error::Elevation {
-                    kind: ElevationErrorKind::NoTty,
-                    detail: "Auth::Interactive requires a controlling terminal; use \
-                             Auth::NonInteractive / Askpass / Stdin, or run from a TTY"
-                        .into(),
-                    source: None,
-                },
-            };
-        }
         Transition::ElevatePosix {
             backend: resolved,
             path,
@@ -285,7 +269,6 @@ impl Host {
 pub(crate) fn launches_pkexec(os: Os, request: &RequestFacts, elevated: bool) -> bool {
     let host = Host {
         elevated,
-        has_tty: true,
         available: BackendSet {
             pkexec: FrontState::Found(PathBuf::from("pkexec")),
             ..BackendSet::default()
