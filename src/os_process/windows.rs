@@ -171,8 +171,7 @@ pub(crate) fn open_verified(
     let handle = match opened {
         Opened::Found(h) => h,
         Opened::Gone => return Ok(None), // no such pid => exited
-        // Only `Gone` means absence. `Denied` is an access-denied answer to every mask, or the
-        // first other failure, which ends the search with the narrower masks untried.
+        // `Denied` is not absence. It can also be a non-access failure that ended the mask search early.
         Opened::Denied(e) => {
             return Err(Error::Unassessable {
                 detail: format!("pid {} could not be opened", id.pid()),
