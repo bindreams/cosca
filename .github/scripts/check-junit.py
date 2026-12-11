@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Fails a run whose nextest JUnit file shows a skipped, failed or errored test.
+"""Fails a run whose nextest JUnit file holds no test, or shows a skipped, failed or errored one.
 
     check-junit.py <junit.xml>
 
-The lane's `--no-tests=fail` owns a selection that matched nothing. The `ci` profile's
-`junit.report-skipped = "ignored"` makes an ignored test a skipped one here. Failed tests are read here too because
-the Windows elevation lane relays nextest's exit status through `Start-Process -Credential`, which is not measured to
-relay it.
+The `ci` profile's `junit.report-skipped = "ignored"` makes an ignored test a skipped one here. An empty file and
+failed tests are read here, not left to nextest's exit status (`--no-tests=fail`, a failed test), because the Windows
+elevation lane relays that status through `Start-Process -Credential`, which is not measured to relay it.
 """
 
 import argparse
@@ -19,6 +18,8 @@ def check(path):
     skipped = [case for case in cases if case.find("skipped") is not None]
     failed = [case for case in cases if case.find("failure") is not None or case.find("error") is not None]
     problems = []
+    if not cases:
+        problems.append("0 tests ran")
     if skipped:
         problems.append(f"{len(skipped)} skipped: {[case.get('name') for case in skipped]}")
     if failed:
