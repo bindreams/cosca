@@ -180,9 +180,15 @@ impl SuspendedChild {
             Err(e) => Err(ResumeFailure::Release(e)),
         };
         if let Err(failure) = resumed {
+            let pid = child.inner.pid();
             let torn_down =
                 on_blocking_pool(RESUME, move || child.inner.tear_down_or_hand_back(Disposition::Leave)).await;
-            return Err(resume_failed(failure, behind_front, torn_down.map_err(dropped_instead)));
+            return Err(resume_failed(
+                failure,
+                pid,
+                behind_front,
+                torn_down.map_err(dropped_instead),
+            ));
         }
         child.inner.kill_on_drop = wanted_kill_on_drop;
         let Err(refusal) = child.inner.try_commit_kill_on_drop() else {

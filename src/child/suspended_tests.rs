@@ -35,6 +35,7 @@ fn a_resume_failure_is_the_error_its_kind_says() {
     for fate in [ChildFate::Killed, ChildFate::Unknown] {
         let err = resume_failed(
             ResumeFailure::Release(io::Error::from_raw_os_error(libc::EACCES)),
+            4_000_001,
             false,
             torn_down(fate),
         );
@@ -47,6 +48,7 @@ fn a_resume_failure_is_the_error_its_kind_says() {
 
         let err = resume_failed(
             ResumeFailure::Wait(Error::Io(io::Error::from_raw_os_error(libc::EIO))),
+            4_000_001,
             false,
             torn_down(fate),
         );
@@ -61,6 +63,7 @@ fn a_resume_failure_is_the_error_its_kind_says() {
 
         let err = resume_failed(
             ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT))),
+            4_000_001,
             false,
             torn_down(fate),
         );
@@ -69,6 +72,69 @@ fn a_resume_failure_is_the_error_its_kind_says() {
             "{fate:?}: a program that did not start is the bare cause, got {err:?}"
         );
     }
+}
+
+/// A not-started resume's error has no place for its teardown's report, so each part of it that is
+/// not "the child ended" is warned, naming the child: a teardown failure, a teardown that did not
+/// run, and a fate that leaves the child possibly running. A child that ended cleanly warns nothing.
+///
+/// Mutant: the `NotStarted` arm drops `cleanup` (or the teardown that did not run, or the fate).
+#[skuld::test]
+fn a_not_started_resume_warns_what_its_teardown_reported() {
+    use std::io;
+    use std::sync::Arc;
+
+    use crate::child::drop_teardown::Torn;
+    use crate::child::suspended::{resume_failed, ResumeFailure};
+    use crate::error::{ChildFate, Error, Failures};
+    use crate::log_capture::{install, mark, warns_since};
+
+    const PID: u32 = 4_000_001;
+    let not_started = || ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT)));
+    let bare_cause = |err: &Error| matches!(err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT));
+    install();
+    let child = format!("child {PID}");
+
+    let at = mark();
+    let failed = Torn {
+        fate: ChildFate::Running { id: None },
+        unreaped: None,
+        cleanup: Failures::collect([Arc::new(Error::Io(io::Error::other("the kill was refused (marker)")))]),
+    };
+    let err = resume_failed(not_started(), PID, false, Ok(failed));
+    assert!(bare_cause(&err), "{err:?}");
+    let warns = warns_since(at, &child);
+    assert!(
+        warns.iter().any(|w| w.contains("the kill was refused (marker)")),
+        "the teardown's failure is warned: {warns:#?}"
+    );
+    assert!(
+        warns.iter().any(|w| w.contains("may still be running")),
+        "a child that may still run is warned: {warns:#?}"
+    );
+
+    let at = mark();
+    let not_run = Err(Error::Io(io::Error::other("the teardown did not run (marker)")));
+    let err = resume_failed(not_started(), PID, false, not_run);
+    assert!(bare_cause(&err), "{err:?}");
+    let warns = warns_since(at, &child);
+    assert!(
+        warns.iter().any(|w| w.contains("the teardown did not run (marker)")),
+        "a teardown that did not run is warned: {warns:#?}"
+    );
+    assert!(
+        warns.iter().any(|w| w.contains("what became of its child is unknown")),
+        "an unknown fate is warned: {warns:#?}"
+    );
+
+    let at = mark();
+    let err = resume_failed(not_started(), PID, false, Ok(Torn::left(ChildFate::Reaped)));
+    assert!(bare_cause(&err), "{err:?}");
+    assert_eq!(
+        warns_since(at, ""),
+        Vec::<String>::new(),
+        "a child that ended warns nothing"
+    );
 }
 
 /// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): every mode on

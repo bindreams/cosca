@@ -5,11 +5,12 @@ use std::io;
 
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
+use crate::child::spawn::failure::torn_or_cancelled;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_teardown, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
-use crate::error::{ChildFate, Error};
+use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::os_process::drive::{self, RunOutcome};
 
@@ -234,9 +235,10 @@ impl SuspendedChild {
             .map_err(ResumeFailure::Release)
             .and_then(|mut wait| exec_outcome(drive::run(&mut wait, None)));
         if let Err(failure) = resumed {
+            let pid = child.pid();
             let behind_front = child.proc.tracked_kind().front().is_some();
             let torn_down = child.tear_down_or_hand_back(Disposition::Leave);
-            return Err(resume_failed(failure, behind_front, Ok(torn_down)));
+            return Err(resume_failed(failure, pid, behind_front, Ok(torn_down)));
         }
         child.kill_on_drop = wanted_kill_on_drop;
         child.commit_kill_on_drop().map_err(Error::from)
@@ -269,21 +271,44 @@ pub(crate) fn exec_outcome(waited: Result<RunOutcome<Result<(), ResumeFailure>>,
     }
 }
 
-/// The error of a resume that failed as `failure` says, after the child was torn down as
-/// `torn_down` says (see [`failed_after_teardown`]). A program that did not start is the error a
-/// spawn's not-started failure with a child converts to: its bare cause.
-pub(crate) fn resume_failed(failure: ResumeFailure, behind_front: bool, torn_down: Result<Torn, Error>) -> Error {
+/// The error of a resume of the child `pid` that failed as `failure` says, after the child was torn
+/// down as `torn_down` says (see [`failed_after_teardown`]). A program that did not start is the error
+/// a spawn's not-started failure with a child converts to: its bare cause. That error has no place for
+/// the teardown's report, so its failures (a teardown that did not run among them) and a fate other
+/// than the child's end are warned.
+pub(crate) fn resume_failed(
+    failure: ResumeFailure,
+    pid: u32,
+    behind_front: bool,
+    torn_down: Result<Torn, Error>,
+) -> Error {
     let cause = match failure {
         ResumeFailure::Release(e) => could_not_resume(e),
         ResumeFailure::Wait(e) => e,
         ResumeFailure::NotStarted(cause) => {
-            let fate = torn_down.map_or(ChildFate::Unknown, |torn| {
-                debug_assert!(
-                    torn.unreaped.is_none(),
-                    "a resume tears its child down with Disposition::Leave, which hands nothing back"
+            let Torn {
+                fate,
+                unreaped,
+                cleanup,
+            } = torn_or_cancelled(torn_down);
+            debug_assert!(
+                unreaped.is_none(),
+                "a resume tears its child down with Disposition::Leave, which hands nothing back"
+            );
+            let lead = format!(
+                "the resume of {} failed: the program did not start ({})",
+                crate::os_process::child_named(Some(pid)),
+                crate::error::Report(&cause)
+            );
+            for failure in cleanup.iter().flat_map(|failures| failures.iter()) {
+                log::warn!(
+                    "{lead}, and the teardown of its child failed: {}",
+                    crate::error::Report(failure.as_ref())
                 );
-                torn.fate
-            });
+            }
+            if !fate.not_running() {
+                log::warn!("{lead}, and {fate}");
+            }
             return Error::from(SpawnFailure::NotStartedWithChild { cause, fate });
         }
     };

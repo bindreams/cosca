@@ -219,12 +219,17 @@ pub(crate) fn failed_after_the_spawn(cause: Error, torn: Torn, behind_front: boo
 /// teardown's failure, and nothing reports what the drop did, so the fate is [`ChildFate::Unknown`].
 /// (`Running { id: None }` would say cosca left the child alone before its identity was read.)
 pub(crate) fn failed_after_teardown(cause: Error, behind_front: bool, torn_down: Result<Torn, Error>) -> SpawnFailure {
-    let torn = torn_down.unwrap_or_else(|cancelled| Torn {
+    failed_after_the_spawn(cause, torn_or_cancelled(torn_down), behind_front)
+}
+
+/// What a teardown whose result is `torn_down` left of its child: its [`Torn`], or for `Err(cancelled)`
+/// (see [`failed_after_teardown`]) the fate [`ChildFate::Unknown`], with `cancelled` as its failure.
+pub(crate) fn torn_or_cancelled(torn_down: Result<Torn, Error>) -> Torn {
+    torn_down.unwrap_or_else(|cancelled| Torn {
         fate: ChildFate::Unknown,
         unreaped: None,
         cleanup: Failures::collect([Arc::new(cancelled)]),
-    });
-    failed_after_the_spawn(cause, torn, behind_front)
+    })
 }
 
 /// The failure of a spawn whose attach failed with `cause` after its child was torn down as `torn`
