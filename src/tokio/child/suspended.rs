@@ -5,24 +5,22 @@ use super::Child;
 use crate::child::owned::teardown::Disposition;
 use crate::child::refused_commit;
 use crate::child::spawn::failed_after_teardown;
-use crate::child::suspended::could_not_resume;
+use crate::child::suspended::platform::{release, resolve, spawn_held};
+use crate::child::suspended::{could_not_resume, spawn_frozen};
 use crate::error::Error;
 use crate::identity::ProcessId;
+use crate::tokio::child::async_policy;
+use crate::tokio::spawn::{on_pool, spawn_failure};
 use crate::tokio::wait::{on_blocking_pool, Hop, Unjoined};
+use crate::tokio::Command;
 use crate::{SuspendMode, Suspension};
 
 /// What `resume`'s hops are called in their errors.
 const RESUME: &str = "cosca::tokio::SuspendedChild::resume";
-use crate::tokio::Command;
 
+// Windows: the test-only accessors.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
-mod platform;
-#[cfg(target_os = "macos")]
-#[path = "suspended/macos.rs"]
-mod platform;
-#[cfg(not(any(windows, target_os = "macos")))]
-#[path = "suspended/unsupported.rs"]
 mod platform;
 
 /// A child that exists but has not run: [`id`](Self::id) names it, and [`resume`](Self::resume)
@@ -76,8 +74,31 @@ impl Command {
     /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
     /// not be read, before it was seen stopped.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-        platform::spawn(self, mode).await
+        spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel).await
     }
+}
+
+/// [`Command::spawn_suspended_with`], asking `kernel`.
+pub(crate) async fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    mode: SuspendMode,
+    kernel: K,
+) -> Result<SuspendedChild, Error> {
+    // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
+    let suspension = resolve(cmd.as_sync_mut(), mode)?;
+    let policy = async_policy();
+    let (child, wanted_kill_on_drop) = on_pool(
+        cmd.as_sync_mut(),
+        "cosca::tokio::Command::spawn_suspended_with",
+        move |cmd| spawn_frozen(cmd, suspension, |cmd| spawn_held(cmd, policy, kernel)),
+    )
+    .await
+    .map_err(spawn_failure)??;
+    Ok(SuspendedChild {
+        child: Child::from_sync(child),
+        wanted_kill_on_drop,
+        suspension,
+    })
 }
 
 impl SuspendedChild {
@@ -149,7 +170,7 @@ impl SuspendedChild {
             suspension: _,
         } = self;
         let behind_front = child.inner.proc.tracked_kind().front().is_some();
-        if let Err(e) = platform::release(&child) {
+        if let Err(e) = release(&child.inner) {
             let torn_down =
                 on_blocking_pool(RESUME, move || child.inner.tear_down_or_hand_back(Disposition::Leave)).await;
             return Err(Error::from(failed_after_teardown(

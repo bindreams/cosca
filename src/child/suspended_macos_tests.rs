@@ -6,13 +6,13 @@
 //! finds instead.
 
 use std::cell::Cell;
+use std::os::unix::process::ExitStatusExt as _;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use std::os::unix::process::ExitStatusExt as _;
-
-use super::platform::{await_frozen, spawn_suspended_with_kernel, ExitBeforeStop, CONTINUED, ENDED, PROC_FLAG_EXEC};
+use super::platform::{await_frozen, ExitBeforeStop, CONTINUED, ENDED, PROC_FLAG_EXEC};
+use super::spawn_suspended_with_kernel;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::child::spawn::identity_macos_tests::{is_reaped, other_unique_id};
@@ -45,10 +45,10 @@ fn boxed(os: FakeProcess) -> OwnedChild {
 }
 
 /// The flags of a child that has not exec'd.
-const NOT_EXECED: u32 = 0;
+pub(crate) const NOT_EXECED: u32 = 0;
 
 /// A state read of a process whose state is `status` and whose flags are `flags`.
-fn read(status: u32, flags: u32) -> Result<libc::proc_bsdshortinfo, ReadErr> {
+pub(crate) fn read(status: u32, flags: u32) -> Result<libc::proc_bsdshortinfo, ReadErr> {
     let mut info = short_info(1, status);
     info.pbsi_flags = flags;
     Ok(info)

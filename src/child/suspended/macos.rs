@@ -4,12 +4,12 @@
 
 use std::io;
 
-use super::{spawn_frozen, SuspendMode, Suspension};
+use super::{SuspendMode, Suspension};
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_the_spawn, spawn_uncommitted, SpawnFailure};
-use crate::child::{Child, SuspendedChild};
+use crate::child::Child;
 use crate::command::Command;
 use crate::error::Error;
 use crate::identity::{Kernel, RawPid, ReadErr};
@@ -44,31 +44,11 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-pub(super) fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-    spawn_suspended_with_kernel(cmd, mode, crate::identity::HostKernel)
-}
-
-/// [`spawn`], asking `kernel`.
-pub(crate) fn spawn_suspended_with_kernel<K: Kernel + Send + 'static>(
-    cmd: &mut Command,
-    mode: SuspendMode,
-    kernel: K,
-) -> Result<SuspendedChild, Error> {
-    let suspension = resolve(cmd, mode)?;
-    let (child, wanted_kill_on_drop) =
-        spawn_frozen(cmd, suspension, |cmd| spawn_stopped(cmd, SpawnPolicy::SYNC, kernel))?;
-    Ok(SuspendedChild {
-        child,
-        wanted_kill_on_drop,
-        suspension,
-    })
-}
-
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
 /// down, and the spawn fails as one that may have started. The async frozen spawn runs it on the
 /// blocking pool.
-pub(crate) fn spawn_stopped<K: Kernel + Send + 'static>(
+pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,

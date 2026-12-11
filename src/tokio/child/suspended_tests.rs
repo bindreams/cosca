@@ -1206,8 +1206,17 @@ mod on_macos {
     //! `/usr/bin/touch <marker>`: the marker exists once it has run, and never before.
 
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
+    use super::super::spawn_suspended_with_kernel;
     use super::Console;
+    use crate::child::spawn::fault::{self, SpawnPoint};
+    use crate::child::spawn::identity_macos_tests::is_reaped;
+    use crate::child::suspended::platform::{CONTINUED, PROC_FLAG_EXEC};
+    use crate::child::suspended::suspended_macos_tests::{read, NOT_EXECED};
+    use crate::error::ChildFate;
+    use crate::identity::{FakeKernel, HostKernel};
     use crate::tokio::Command;
     use crate::{ContainMode, SuspendMode};
 
@@ -1258,6 +1267,108 @@ mod on_macos {
         assert_eq!(child.id(), Some(id), "the resumed child is the frozen one");
         assert!(child.wait().await.expect("wait").success());
     }
+
+    // The wait for the stop, over stated reads =====
+
+    /// A runtime whose blocking threads each arm `hook` at the spawn's `BeforeAttach` as they start:
+    /// the async spawn runs on the pool, where a hook armed on the test's thread never fires.
+    fn runtime_arming_before_attach(hook: impl Fn() + Send + Sync + 'static) -> ::tokio::runtime::Runtime {
+        let hook = Arc::new(hook);
+        ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                let hook = Arc::clone(&hook);
+                // The thread keeps the hook armed for its life; the guard would clear it here.
+                std::mem::forget(fault::set_at(SpawnPoint::BeforeAttach, move || hook()));
+            })
+            .build()
+            .expect("build the runtime")
+    }
+
+    /// A frozen spawn of a program that would exit at once if it ran.
+    fn exits_at_once() -> Command {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args(["/usr/bin/true"]);
+        cmd
+    }
+
+    /// Async twin of the sync `spawn_returns_only_after_the_child_is_seen_stopped`: the async
+    /// spawn reads the child's state until a read shows it stopped, and only then returns.
+    ///
+    /// Mutant: the async spawn makes the child without the wait (the uncommitted spawn alone),
+    /// leaving both rows.
+    #[skuld::test]
+    fn spawn_returns_only_after_the_child_is_seen_stopped() {
+        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        let stated = Arc::new(AtomicBool::new(false));
+        let rt = runtime_arming_before_attach({
+            let (kernel, stated) = (Arc::clone(&kernel), Arc::clone(&stated));
+            move || {
+                let pid = fault::spawn_pid();
+                kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
+                kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
+                stated.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let frozen = rt
+            .block_on(spawn_suspended_with_kernel(
+                &mut exits_at_once(),
+                SuspendMode::StartSuspended,
+                Arc::clone(&kernel),
+            ))
+            .expect("spawn start-suspended");
+
+        assert!(stated.load(Ordering::SeqCst), "the spawn's thread stated the rows");
+        assert!(
+            kernel.all_rows_taken(),
+            "the spawn read the child's state until it saw the stop, before it returned"
+        );
+        drop(frozen);
+    }
+
+    /// Async twin of the sync `spawn_of_a_child_continued_before_resume_fails_as_may_have_started`:
+    /// a child seen running after its exec, twice, fails the async spawn as one that may have
+    /// started, and the spawn tears it down: killed and reaped.
+    ///
+    /// Mutant: the async spawn makes the child without the wait, and returns it.
+    #[skuld::test]
+    fn spawn_of_a_child_continued_before_resume_fails_as_may_have_started() {
+        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        let pid = Arc::new(Mutex::new(None));
+        let rt = runtime_arming_before_attach({
+            let (kernel, pid) = (Arc::clone(&kernel), Arc::clone(&pid));
+            move || {
+                let spawned = fault::spawn_pid();
+                *pid.lock().expect("no panic holds the pid") = Some(spawned);
+                kernel.state_short_bsd(spawned, read(libc::SRUN, PROC_FLAG_EXEC));
+                kernel.state_short_bsd(spawned, read(libc::SRUN, PROC_FLAG_EXEC));
+            }
+        });
+
+        let error = rt
+            .block_on(spawn_suspended_with_kernel(
+                &mut exits_at_once(),
+                SuspendMode::StartSuspended,
+                Arc::clone(&kernel),
+            ))
+            .expect_err("a child continued before resume fails the spawn");
+
+        assert!(kernel.all_rows_taken(), "the spawn read the child's state");
+        let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        let crate::error::Error::Io(cause) = cause else {
+            panic!("expected the wait's own error, got {cause:?}");
+        };
+        assert_eq!(cause.to_string(), CONTINUED, "the error says the program was continued");
+        assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
+        let pid = pid
+            .lock()
+            .expect("no panic holds the pid")
+            .expect("the hook saw the child");
+        assert!(is_reaped(pid), "the child {pid} was reaped");
+    }
+
+    // Drop =====
 
     /// A frozen child dropped before `resume` is killed and reaped, under every containment, and its
     /// program never runs.

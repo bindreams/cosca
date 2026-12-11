@@ -2,13 +2,15 @@
 //! one instruction. See [`Command::spawn_suspended_with`](crate::Command::spawn_suspended_with).
 
 use crate::child::owned::teardown::Disposition;
+use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_teardown, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
 use crate::error::Error;
 use crate::identity::ProcessId;
 
-// `platform::resolve` and `spawn_frozen` are also the async frozen spawn's core.
+// What differs by OS: `resolve`, `spawn_held` and `release`. They and `spawn_frozen` are also the
+// async frozen spawn's core.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 pub(crate) mod platform;
@@ -151,8 +153,25 @@ impl Command {
     /// [`Session`]: crate::ContainMode::Session
     /// [`TreeWalk`]: crate::ContainMode::TreeWalk
     pub fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-        platform::spawn(self, mode)
+        spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel)
     }
+}
+
+/// [`Command::spawn_suspended_with`], asking `kernel`.
+pub(crate) fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    mode: SuspendMode,
+    kernel: K,
+) -> Result<SuspendedChild, Error> {
+    let suspension = platform::resolve(cmd, mode)?;
+    let (child, wanted_kill_on_drop) = spawn_frozen(cmd, suspension, |cmd| {
+        platform::spawn_held(cmd, SpawnPolicy::SYNC, kernel)
+    })?;
+    Ok(SuspendedChild {
+        child,
+        wanted_kill_on_drop,
+        suspension,
+    })
 }
 
 impl SuspendedChild {
@@ -219,20 +238,12 @@ impl SuspendedChild {
 
 /// A command borrowed for one frozen spawn: its `kill_on_drop` forced on and the suspension request
 /// set, both put back when this drops, so a panic cannot leave the builder frozen.
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    expect(dead_code, reason = "no spawn here holds a child yet")
-)]
 struct Borrowed<'a> {
     cmd: &'a mut Command,
     kill_on_drop: bool,
     suspended: Option<Suspension>,
 }
 
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    expect(dead_code, reason = "no spawn here holds a child yet")
-)]
 impl<'a> Borrowed<'a> {
     fn new(cmd: &'a mut Command, suspension: Suspension) -> Borrowed<'a> {
         let kill_on_drop = cmd.kill_on_drop_flag();
@@ -254,13 +265,9 @@ impl Drop for Borrowed<'_> {
 }
 
 /// Spawn `cmd` held as `suspension`, which [`platform::resolve`] gave for it, through `spawn`: the
-/// uncommitted spawn with the policy and kernel its caller chose. Returns what it made and the
-/// command's own `kill_on_drop`, which the caller applies on resume: the child itself is made with
-/// `true`.
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    expect(dead_code, reason = "no spawn here holds a child yet")
-)]
+/// platform's [`spawn_held`](platform::spawn_held) with the policy and kernel its caller chose.
+/// Returns what it made and the command's own `kill_on_drop`, which the caller applies on resume:
+/// the child itself is made with `true`.
 pub(crate) fn spawn_frozen<T>(
     cmd: &mut Command,
     suspension: Suspension,
@@ -292,4 +299,4 @@ pub(crate) mod suspended_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "suspended_macos_tests.rs"]
-mod suspended_macos_tests;
+pub(crate) mod suspended_macos_tests;
