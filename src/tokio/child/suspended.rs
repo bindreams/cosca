@@ -5,21 +5,22 @@ use super::Child;
 use crate::child::owned::teardown::Disposition;
 use crate::child::refused_commit;
 use crate::child::spawn::failed_after_teardown;
-use crate::child::suspended::could_not_resume;
+use crate::child::suspended::platform::{release, resolve, spawn_held};
+use crate::child::suspended::{could_not_resume, spawn_frozen};
 use crate::error::Error;
 use crate::identity::ProcessId;
+use crate::tokio::child::async_policy;
+use crate::tokio::spawn::{on_pool, spawn_failure};
 use crate::tokio::wait::{on_blocking_pool, Hop, Unjoined};
+use crate::tokio::Command;
 use crate::{SuspendMode, Suspension};
 
 /// What `resume`'s hops are called in their errors.
 const RESUME: &str = "cosca::tokio::SuspendedChild::resume";
-use crate::tokio::Command;
 
+// Windows: the test-only accessors.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
-mod platform;
-#[cfg(not(windows))]
-#[path = "suspended/unsupported.rs"]
 mod platform;
 
 /// A child that exists but has not run: [`id`](Self::id) names it, and [`resume`](Self::resume)
@@ -30,7 +31,7 @@ mod platform;
 /// opt-out applies to the [`Child`] `resume` returns. The drop is the async [`Child`]'s.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -54,7 +55,7 @@ impl Command {
     /// [`resume`](SuspendedChild::resume) it. Mirrors
     /// [`cosca::Command::spawn_suspended_with`](crate::Command::spawn_suspended_with); see there
     /// for the modes each platform offers, and for what a frozen child's lifetime guarantees are in
-    /// each containment.
+    /// each containment and, on macOS, each process group.
     ///
     /// Like [`spawn`](Self::spawn), an `async fn` that must run inside a Tokio runtime with I/O
     /// enabled, runs on the blocking pool until the process exists, and has the same contract for
@@ -69,10 +70,35 @@ impl Command {
     /// [`elevate`](Self::elevate), before the command is touched and inside or outside a runtime,
     /// and [`Error::Containment`] (inside [`Error::MayHaveStarted`]) for a
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
-    /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails.
+    /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
+    /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
+    /// not be read, before it was seen stopped.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-        platform::spawn(self, mode).await
+        spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel).await
     }
+}
+
+/// [`Command::spawn_suspended_with`], asking `kernel`.
+pub(crate) async fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    mode: SuspendMode,
+    kernel: K,
+) -> Result<SuspendedChild, Error> {
+    // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
+    let suspension = resolve(cmd.as_sync_mut(), mode)?;
+    let policy = async_policy();
+    let (child, wanted_kill_on_drop) = on_pool(
+        cmd.as_sync_mut(),
+        "cosca::tokio::Command::spawn_suspended_with",
+        move |cmd| spawn_frozen(cmd, suspension, |cmd| spawn_held(cmd, policy, kernel)),
+    )
+    .await
+    .map_err(spawn_failure)??;
+    Ok(SuspendedChild {
+        child: Child::from_sync(child),
+        wanted_kill_on_drop,
+        suspension,
+    })
 }
 
 impl SuspendedChild {
@@ -100,9 +126,9 @@ impl SuspendedChild {
 
     /// Let the child run, returning the ordinary async [`Child`].
     ///
-    /// The resume itself walks one snapshot of the system's threads on the calling thread, which is
-    /// bounded work that waits for no process exit; so does the commit of `kill_on_drop`, which asks
-    /// the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
+    /// The resume itself is bounded work on the calling thread that waits for no process exit (on
+    /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send); so is
+    /// the commit of `kill_on_drop`, which on Windows asks the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
     /// work does: the teardown of a child whose resume failed or whose disarm was refused (a kill and
     /// the wait for the child to be reaped). A future dropped during that work leaves it running to
     /// its end on the pool.
@@ -127,8 +153,9 @@ impl SuspendedChild {
     ///
     /// [`Error::MayHaveStarted`] when the resume failed or only partly happened (a thread that
     /// something else also suspended stays suspended). The child is then torn down and the error's
-    /// `fate` says how. A child killed by something else *before* the call is this error too. On
-    /// Windows the same error, with cause [`Error::Io`], is returned when the command had
+    /// `fate` says how. A child killed by something else *before* the call is this error too, on
+    /// macOS only one that had already exited when the `SIGCONT` was sent: a kill still in flight
+    /// may give `Ok`, and shows in [`Child::wait`]. On Windows the same error, with cause [`Error::Io`], is returned when the command had
     /// `kill_on_drop(false)` and the job refused the disarm. A child whose kill is refused is left
     /// and warned, with `unreaped` `None` after a failed release, and handed back after the disarm's
     /// refusal, as for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume). The same
@@ -144,7 +171,7 @@ impl SuspendedChild {
             suspension: _,
         } = self;
         let behind_front = child.inner.proc.tracked_kind().front().is_some();
-        if let Err(e) = platform::release(&child) {
+        if let Err(e) = release(&child.inner) {
             let torn_down =
                 on_blocking_pool(RESUME, move || child.inner.tear_down_or_hand_back(Disposition::Leave)).await;
             return Err(Error::from(failed_after_teardown(

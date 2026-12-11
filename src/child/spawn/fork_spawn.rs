@@ -28,7 +28,7 @@
 //! (`crate::lookup::posix`): the child only `execve`s the path. A program that is not found is an error
 //! with no child made.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
 
@@ -84,11 +84,7 @@ pub(super) fn launch(
     candidates: Vec<Candidate>,
     env: Vec<(OsString, OsString)>,
 ) -> Result<Launch, Error> {
-    let argv0 = invocation.arg0.as_deref().unwrap_or(invocation.program.as_os_str());
-    let argv: Vec<&OsStr> = std::iter::once(argv0)
-        .chain(invocation.args.iter().map(OsString::as_os_str))
-        .collect();
-    Launch::new(candidates, &argv, env.into_iter()).map_err(|_| {
+    Launch::new(candidates, &invocation.argv(), env.into_iter()).map_err(|_| {
         Error::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "nul byte found in provided data",

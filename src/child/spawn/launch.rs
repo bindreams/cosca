@@ -4,7 +4,7 @@
 
 use std::ffi::{NulError, OsStr, OsString};
 
-use super::fork_exec::Program;
+use super::program::Program;
 use crate::lookup::Candidate;
 
 /// What a launch runs: the candidates a search returned ([`crate::lookup::posix::Found::into_candidates`])

@@ -99,7 +99,7 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
 /// A macOS child given a reading that carries `PATH` twice, with nothing changing it, gets the first entry:
 /// the one searched, and `getenv`'s answer.
 ///
-/// Mutant: the pairs go to std in their order, so its map keeps the last.
+/// Mutant: `one_per_name` keeps the last entry of a name.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_macos_child_gets_the_first_entry_of_a_name_the_reading_carries_twice() {

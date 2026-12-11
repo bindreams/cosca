@@ -1293,15 +1293,19 @@ pub(crate) fn build_std_command_with<R>(
     // it, which it does not search for.
     #[cfg(unix)]
     invocation.find(env)?;
+    #[cfg(unix)]
+    let env = child_env::one_per_name(env);
+    #[cfg(target_os = "macos")]
+    if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
+        steps.exec_suspended(in_child::SuspendedExec::of(&invocation, &env)?);
+    }
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
-    // std is handed the whole environment, so it reads none of this process's at the spawn. Its map
-    // keeps the last value set for a name, so the pairs go in reversed: where `env` still carries a name
-    // twice (nothing changed it), the first entry, which the search and `getenv` read, is the one kept.
+    // std is handed the whole environment, so it reads none of this process's at the spawn.
     #[cfg(unix)]
     {
         std_cmd.env_clear();
-        std_cmd.envs(env.iter().rev().map(|(key, value)| (key, value)));
+        std_cmd.envs(env);
     }
     #[cfg(windows)]
     apply_env(&mut std_cmd, cmd.env_ops());
@@ -1427,23 +1431,35 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
+    /// POSIX: the child's argv: `arg0`, else the program, then the arguments.
+    #[cfg(unix)]
+    pub(crate) fn argv(&self) -> Vec<&std::ffi::OsStr> {
+        let arg0 = self.arg0.as_deref().unwrap_or(self.program.as_os_str());
+        std::iter::once(arg0)
+            .chain(self.args.iter().map(std::ffi::OsString::as_os_str))
+            .collect()
+    }
+
     /// The `std::process::Command` of this invocation, with no environment, directory or stdio set.
     #[cfg(not(target_os = "linux"))]
     fn std_command(&self) -> std::process::Command {
         let mut c = std::process::Command::new(&self.program);
-        // POSIX: when executable() overrides the loaded file, preserve the user's argv[0] via arg0() —
-        // the executable as written when argv is empty. Without this, std would set argv[0] to the
-        // (possibly completed) program path, silently dropping the user's intended name.
+        // POSIX: std's argv[0] would be the (possibly completed) program path, which drops the name
+        // `executable()` keeps in `arg0`.
         #[cfg(unix)]
-        if let Some(arg0) = &self.arg0 {
+        {
             use std::os::unix::process::CommandExt;
-            c.arg0(arg0);
+            let argv = self.argv();
+            c.arg0(argv[0]);
+            c.args(&argv[1..]);
         }
-        c.args(&self.args);
         #[cfg(windows)]
-        if let Some(raw) = &self.raw_args {
-            use std::os::windows::process::CommandExt;
-            c.raw_arg(raw); // args only — program is prepended by std
+        {
+            c.args(&self.args);
+            if let Some(raw) = &self.raw_args {
+                use std::os::windows::process::CommandExt;
+                c.raw_arg(raw); // args only — program is prepended by std
+            }
         }
         c
     }
@@ -2787,13 +2803,13 @@ pub(crate) use batch_gate::reject_batch_path;
 #[path = "spawn/fd_map.rs"]
 pub(crate) mod fd_map;
 
-// The environment a unix child gets, and the one search that reads its `PATH`.
+// The child's environment, program search and exec arguments, all made in the parent.
 #[cfg(unix)]
 #[path = "spawn/child_env.rs"]
 pub(crate) mod child_env;
 #[cfg(unix)]
 #[path = "spawn/program.rs"]
-mod program;
+pub(crate) mod program;
 
 // Every in-child step of a spawn: one `pre_exec` hook on macOS, the steps of the fork-exec core on Linux.
 #[cfg(unix)]
