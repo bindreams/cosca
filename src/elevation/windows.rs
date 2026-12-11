@@ -367,8 +367,8 @@ impl Drop for ComInit {
     }
 }
 
-/// The argv runas can work from at all. Split from [`elevated_params`] so the program's NUL check
-/// can sit between them — see [`plan_runas`].
+/// The argv runas can work from at all. Split from [`elevated_params`] so the batch gate, which
+/// owns the program's NUL, can judge the program between them — see [`plan_runas`].
 fn elevated_argv(cmd: &Command) -> Result<&[OsString], Error> {
     super::elevation_argv(cmd, &ARGV_REFUSALS)
 }
@@ -464,11 +464,18 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // EVERY field but the program's, and only then the batch gate: a truncating argument or working
-    // directory is a defect the caller can fix, and "batch escaping is not implemented" would hide
-    // it — a clean `.bat` next to a poisoned `current_dir()` would never mention that `lpDirectory`
-    // truncates too. `params` is checked per element, by index, inside `elevated_params`. The
-    // program's NUL is the batch gate's.
+    // The batch gate judges the program first, its NUL included, and only then are the other
+    // fields checked: the raw backend's order, so a request poisoned in several fields names the
+    // same one on either.
+    //
+    // It refuses a `.bat`/`.cmd` spelled in the program, argv[0]. `ShellExecuteEx`'s `runas`
+    // resolves the `batfile` association, which routes through `cmd.exe` and substitutes
+    // `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for whitespace, never for cmd
+    // metacharacters, so `args(["setup.bat", "a&calc"])` is command injection into an ELEVATED
+    // cmd.exe. That is CVE-2024-24576, which the raw and std backends both refuse outright.
+    let program_path = std::path::Path::new(program);
+    crate::child::spawn::reject_batch_path(program_path)?;
+    // `params` is checked per element, by index, inside `elevated_params`.
     let params_w = elevated_params(argv)?;
     let dir = cmd
         .cwd()
@@ -476,16 +483,10 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         .transpose()?;
     let verb_w = wide_nul("verb", OsStr::new("runas"))?;
 
-    // Refuse a `.bat`/`.cmd` spelled in the program, argv[0]. `ShellExecuteEx`'s `runas` resolves
-    // the `batfile` association, which routes through `cmd.exe` and substitutes `lpParameters`
-    // into `%*` UNESCAPED — and `join_wide` quotes only for
-    // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
-    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
-    // both refuse outright.
-    //
-    // The two gates answer different questions, and neither covers the other. The batch gate asks
-    // which name Win32 resolves the token to — trailing dots and spaces, `..` collapse, drive and
-    // UNC and device roots, every data-stream piece — and refuses a NUL or a batch name there.
+    // The batch gate and `shell_file` answer different questions, and neither covers the other. The
+    // batch gate asks which name Win32 resolves the token to — trailing dots and spaces, `..`
+    // collapse, drive and UNC and device roots, every data-stream piece — and refuses a NUL or a
+    // batch name there.
     // `shell_file` asks whether `ShellExecuteEx` is left anything to resolve, reading the whole
     // string's suffix: `C:\x.bat:y.exe` ends `.exe` and is fully qualified, so it passes
     // `shell_file`, and only the batch gate refuses its `x.bat` piece.
@@ -498,8 +499,6 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already ending in `.exe` is unmeasured on every route), with no `"` or `%`, and a
     // `current_dir()` with no `%`. A relative or bare token is refused until the image is resolved
     // before the launch.
-    let program_path = std::path::Path::new(program);
-    crate::child::spawn::reject_batch_path(program_path)?;
     shell_file::reject_elevated_program(program_path)?;
     if let Some(dir) = cmd.cwd() {
         shell_file::reject_percent_in_directory(dir)?;

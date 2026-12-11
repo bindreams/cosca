@@ -971,10 +971,10 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
 }
 
 /// WHICH field a MULTI-poisoned request names. Every leg above poisons exactly one, so none of
-/// them pins the order. The program's NUL is the batch gate's, which runs after the argument and
-/// directory checks, so either of those is named ahead of a poisoned program path.
+/// them pins the order. The program is judged first, as on the raw backend, so a poisoned program
+/// path is named ahead of a poisoned argument or directory.
 #[skuld::test]
-fn a_poisoned_argument_or_directory_is_named_before_a_poisoned_program_path() {
+fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     for elevated in [false, true] {
         let mut by_argument = crate::test_child::command(Console::Hidden);
         by_argument
@@ -986,7 +986,7 @@ fn a_poisoned_argument_or_directory_is_named_before_a_poisoned_program_path() {
             .args([nul_between(r"C:\tools\setup.bat", "junk")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        for (needle, c) in [("argument 1", &by_argument), ("working directory", &by_cwd)] {
+        for (other_field, c) in [("argument 1", &by_argument), ("working directory", &by_cwd)] {
             match super::plan_runas(c, &win_host(elevated)) {
                 Err(Error::Io(e)) => {
                     assert_eq!(
@@ -995,8 +995,8 @@ fn a_poisoned_argument_or_directory_is_named_before_a_poisoned_program_path() {
                         "elevated={elevated}: expected the NUL refusal, got {e:?}"
                     );
                     assert!(
-                        e.to_string().contains(needle),
-                        "elevated={elevated}: the {needle} outranks the program path, got {e}"
+                        e.to_string().contains("program path"),
+                        "elevated={elevated}: the program path outranks the {other_field}, got {e}"
                     );
                 }
                 other => panic!(
@@ -1008,55 +1008,76 @@ fn a_poisoned_argument_or_directory_is_named_before_a_poisoned_program_path() {
     }
 }
 
-/// The batch gate must not jump ahead of a poisoned `current_dir()`. A clean `.bat` with a
-/// truncating `current_dir()` is a NUL the caller can fix, and "batch escaping is not implemented"
-/// would never mention that `lpDirectory` truncates as well.
+/// A clean `.bat` with a truncating `current_dir()` is refused as the batch file: the program is
+/// judged first, as on the raw backend.
 #[skuld::test]
-fn a_poisoned_working_directory_is_named_before_the_batch_gate() {
+fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => {
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput,
-                    "elevated={elevated}: expected the NUL refusal, got {e:?}"
-                );
-                assert!(
-                    e.to_string().contains("working directory"),
-                    "elevated={elevated}: the refusal must name the working directory, got {e}"
-                );
-            }
-            other => panic!(
-                "elevated={elevated}: the cwd's NUL must be refused before the batch gate, got {:?}",
-                other.map(|_| "Ok")
-            ),
-        }
+        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
     }
 }
 
-/// The other side of that ordering: the batch gate must not jump ahead of a poisoned ARGUMENT
-/// either. A clean `.bat` with a truncating argument is a NUL the caller can fix, and
-/// "batch escaping is not implemented" would hide it.
+/// A clean `.bat` with a truncating argument is refused as the batch file: the program is judged
+/// first, as on the raw backend.
 #[skuld::test]
-fn a_poisoned_argument_is_named_before_the_batch_gate() {
+fn the_batch_gate_is_named_before_a_poisoned_argument() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat"), nul_between("x", "y")])
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => assert!(
-                e.to_string().contains("argument 1"),
-                "elevated={elevated}: the refusal must name the poisoned argument, got {e}"
-            ),
+        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
+    }
+}
+
+/// One doubly poisoned request, one verdict on either backend: the elevated launch and the raw
+/// `CreateProcessW` backend name the same field. The raw request routes by `executable()`, which
+/// the elevated launch refuses, so it names the same program there; every field carries a NUL, so
+/// the raw spawn is refused before `CreateProcessW` whatever it checks first.
+#[skuld::test]
+fn a_doubly_poisoned_request_names_the_same_field_on_the_elevated_and_raw_backends() {
+    let program = nul_between(r"C:\tools\x.exe", "junk");
+    let poison = nul_between("x", "y");
+    let dir = nul_between(r"C:\work", "junk");
+    for (row, argument, cwd) in [
+        ("program and argument", Some(&poison), None),
+        ("program and directory", None, Some(&dir)),
+    ] {
+        let argv: Vec<std::ffi::OsString> = [Some(program.clone()), argument.cloned()]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut elevated = crate::test_child::command(Console::Hidden);
+        elevated.args(argv.iter().cloned()).elevate();
+        let mut raw = crate::test_child::command(Console::Hidden);
+        raw.executable(&program).args(argv.iter().cloned());
+        if let Some(cwd) = cwd {
+            elevated.current_dir(cwd);
+            raw.current_dir(cwd);
+        }
+
+        let elevated = match super::plan_runas(&elevated, &win_host(false)) {
+            Err(Error::Io(e)) => e.to_string(),
             other => panic!(
-                "elevated={elevated}: the argument's NUL must be refused before the batch gate, got {:?}",
+                "{row}: elevated: expected the NUL refusal, got {:?}",
                 other.map(|_| "Ok")
             ),
-        }
+        };
+        let raw = match crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(row)) {
+            Error::Io(e) => e.to_string(),
+            other => panic!("{row}: raw: expected the NUL refusal, got {other:?}"),
+        };
+        assert!(
+            raw.contains("program path"),
+            "{row}: premise: raw names the program, got {raw}"
+        );
+        assert_eq!(elevated, raw, "{row}: the backends name different fields");
     }
 }
 
