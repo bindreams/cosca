@@ -12,6 +12,65 @@ use crate::error::Error;
 
 assert_impl_all!(SuspendedChild: Send);
 
+/// Each kind of resume failure is the error its kind says, whatever the teardown gave: a failed
+/// release or wait may have started the program, and a not-started failure is its bare cause, as
+/// `spawn`'s conversion makes it.
+///
+/// Mutant: `NotStarted` is wrapped as `MayHaveStarted`.
+#[skuld::test]
+fn a_resume_failure_is_the_error_its_kind_says() {
+    use std::io;
+
+    use crate::child::drop_teardown::Torn;
+    use crate::child::suspended::{resume_failed, ResumeFailure};
+    use crate::error::{first_os_code, ChildFate, Error};
+
+    // A stated teardown that killed the child, and a cancelled one, whose fate is `Unknown`.
+    fn torn_down(fate: ChildFate) -> Result<Torn, Error> {
+        match fate {
+            ChildFate::Unknown => Err(Error::Io(io::Error::other("the teardown was cancelled"))),
+            fate => Ok(Torn::left(fate)),
+        }
+    }
+    for fate in [ChildFate::Killed, ChildFate::Unknown] {
+        let err = resume_failed(
+            ResumeFailure::Release(io::Error::from_raw_os_error(libc::EACCES)),
+            false,
+            torn_down(fate),
+        );
+        let Error::MayHaveStarted { source, .. } = &err else {
+            panic!("{fate:?}: a failed release may have started the program, got {err:?}");
+        };
+        assert!(matches!(**source, Error::Containment { .. }), "{fate:?}: {err:?}");
+        assert_eq!(first_os_code(&err), Some(libc::EACCES), "{fate:?}: {err:?}");
+        assert_eq!(err.fate(), Some(fate), "{err:?}");
+
+        let err = resume_failed(
+            ResumeFailure::Wait(Error::Io(io::Error::from_raw_os_error(libc::EIO))),
+            false,
+            torn_down(fate),
+        );
+        let Error::MayHaveStarted { source, .. } = &err else {
+            panic!("{fate:?}: a failed wait may have started the program, got {err:?}");
+        };
+        assert!(
+            matches!(&**source, Error::Io(e) if e.raw_os_error() == Some(libc::EIO)),
+            "{fate:?}: {err:?}"
+        );
+        assert_eq!(err.fate(), Some(fate), "{err:?}");
+
+        let err = resume_failed(
+            ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT))),
+            false,
+            torn_down(fate),
+        );
+        assert!(
+            matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT)),
+            "{fate:?}: a program that did not start is the bare cause, got {err:?}"
+        );
+    }
+}
+
 /// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): every mode on
 /// Linux, all but `StartSuspended` on macOS.
 #[cfg(not(windows))]

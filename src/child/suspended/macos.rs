@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -44,6 +44,23 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
+/// A frozen child carries nothing beyond its box, which [`release`] signals through.
+#[derive(Debug)]
+pub(crate) struct Hold;
+
+/// The wait for the program's start after [`release`]: the program is loaded already, so the
+/// `SIGCONT` runs it, and the first look is done.
+#[derive(Debug)]
+pub(crate) struct ExecWait;
+
+impl Waitable for ExecWait {
+    type Output = Result<(), ResumeFailure>;
+
+    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
+        Ok(Step::Done(Ok(())))
+    }
+}
+
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
 /// down, and the spawn fails as one that may have started.
@@ -51,10 +68,10 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,
-) -> Result<Child, SpawnFailure> {
+) -> Result<(Child, Hold), SpawnFailure> {
     let child = spawn_uncommitted(cmd, policy, kernel)?;
     let Err(cause) = await_frozen(&child.proc) else {
-        return Ok(child);
+        return Ok((child, Hold));
     };
     debug_assert!(
         child.proc.tracked_kind().front().is_none(),
@@ -203,9 +220,9 @@ fn read_refused(errno: i32) -> Error {
 
 /// Continue the child with `SIGCONT`, through its box's exact send. A send that reached no process
 /// (the child had exited or is gone) or failed is the error.
-pub(crate) fn release(child: &Child) -> io::Result<()> {
+pub(crate) fn release(child: &Child, _hold: Hold) -> io::Result<ExecWait> {
     match child.proc.signal(Sig::Graceful(Signal::Cont)) {
-        Ok(Sent::Delivered) => Ok(()),
+        Ok(Sent::Delivered) => Ok(ExecWait),
         Ok(Sent::Exited | Sent::Gone) => Err(crate::error::io_context(
             "SIGCONT reached no process: the child had exited",
             io::Error::from_raw_os_error(libc::ESRCH),

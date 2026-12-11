@@ -1,12 +1,13 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
 use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
 use crate::error::Error;
+use crate::os_process::drive::{Step, Waitable};
 
 /// Test-only accessors, `pub` so integration tests can call them.
 impl SuspendedChild {
@@ -54,16 +55,34 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
+/// A suspended child carries nothing beyond its process handle, which [`release`] resumes through.
+#[derive(Debug)]
+pub(crate) struct Hold;
+
+/// The wait for the program's start after [`release`]: the program is loaded already, so a resumed
+/// thread runs it, and the first look is done.
+#[derive(Debug)]
+pub(crate) struct ExecWait;
+
+impl Waitable for ExecWait {
+    type Output = Result<(), ResumeFailure>;
+
+    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
+        Ok(Step::Done(Ok(())))
+    }
+}
+
 /// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
 pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,
-) -> Result<Child, SpawnFailure> {
-    spawn_uncommitted(cmd, policy, kernel)
+) -> Result<(Child, Hold), SpawnFailure> {
+    Ok((spawn_uncommitted(cmd, policy, kernel)?, Hold))
 }
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
-pub(crate) fn release(child: &Child) -> std::io::Result<()> {
-    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)
+pub(crate) fn release(child: &Child, _hold: Hold) -> std::io::Result<ExecWait> {
+    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)?;
+    Ok(ExecWait)
 }
