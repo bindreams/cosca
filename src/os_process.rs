@@ -196,18 +196,15 @@ pub(crate) fn open_pid_with<'k, K: crate::identity::Kernel + Send + 'k>(
             )
         }))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        use crate::identity::Resolved;
-
-        match ProcessId::of_with(&kernel, pid) {
-            (Resolved::Found(id), _) => Ok(open_with(kernel, id)?.map(|os| (id, os))),
-            (Resolved::Gone, _) => Ok(None),
-            (Resolved::Unknown, cause) => Err(OpenFailure::Finished(crate::identity::unqueryable(
-                &format!("pid {pid}"),
-                cause,
-            ))),
-        }
+        Ok(windows::WindowsProcess::open_pid(kernel, pid)?
+            .map(|(id, process)| (id, Box::new(process) as Box<dyn OsProcess + 'k>)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(macos::MacosProcess::open_pid(kernel, pid)?
+            .map(|(id, process)| (id, Box::new(process) as Box<dyn OsProcess + 'k>)))
     }
 }
 

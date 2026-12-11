@@ -18,6 +18,8 @@ use crate::identity::Key;
 pub(crate) struct FakeKernel {
     /// The answers of the `creation_token` calls, in call order; `Err` is the failure's `HRESULT`.
     creation_tokens: Mutex<VecDeque<Result<Key, HRESULT>>>,
+    /// The raw handles the `creation_token` calls were asked of, in call order.
+    creation_token_handles: Mutex<Vec<isize>>,
     /// The answers of the `terminate` calls, in call order; `Err` is the failure's `HRESULT`.
     terminates: Mutex<VecDeque<Result<(), HRESULT>>>,
     /// The answers of the `start_state` calls, in call order.
@@ -39,6 +41,7 @@ impl FakeKernel {
     pub(crate) fn new() -> Self {
         FakeKernel {
             creation_tokens: Mutex::new(VecDeque::new()),
+            creation_token_handles: Mutex::new(Vec::new()),
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
         }
@@ -71,6 +74,14 @@ impl FakeKernel {
         self
     }
 
+    /// The raw handles the `creation_token` calls were asked of, in call order.
+    pub(crate) fn creation_token_handles(&self) -> Vec<isize> {
+        self.creation_token_handles
+            .lock()
+            .expect("no thread panics holding the handles")
+            .clone()
+    }
+
     /// Whether every stated row has answered a call. A row left over is a call the test expected and
     /// the code never made, or made in another order.
     pub(crate) fn all_rows_taken(&self) -> bool {
@@ -92,7 +103,11 @@ impl FakeKernel {
 }
 
 impl Kernel for FakeKernel {
-    fn creation_token(&self, _handle: HANDLE) -> windows::core::Result<Key> {
+    fn creation_token(&self, handle: HANDLE) -> windows::core::Result<Key> {
+        self.creation_token_handles
+            .lock()
+            .expect("no thread panics holding the handles")
+            .push(handle.0 as isize);
         let row = self
             .creation_tokens
             .lock()

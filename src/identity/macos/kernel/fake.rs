@@ -252,6 +252,14 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
+    /// The next record read of `pid` finds no process: its `proc_pidinfo` says gone, and so does the
+    /// sysctl it falls back to.
+    pub(crate) fn on_record_gone(self, pid: RawPid) -> Self {
+        let kernel = self.on_bsd_info(pid, Err(ReadErr::Gone));
+        kernel.kinfos.push(pid, (Resolved::Gone, None));
+        kernel
+    }
+
     /// Every unique-id read of `pid` that no row answers answers what `answer` says at that read, so
     /// a test that reads from two threads states what each sees, not an order of reads.
     pub(crate) fn on_every_unique_info(

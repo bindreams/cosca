@@ -5,9 +5,9 @@ use super::{signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
 use crate::child::spawn::identity_macos_tests::other_unique_id;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{FakeKernel, HostKernel, Kernel as _, ProcessId, UniqInfo, UniqRead};
+use crate::identity::{FakeKernel, HostKernel, Kernel as _, Key, ProcessId, UniqInfo, UniqRead};
 use crate::os_process::drive::exited_held;
-use crate::os_process::{kill, open, terminate, Exit, OsProcess};
+use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
 use crate::test_support::kill_and_two_graceful_signals;
@@ -137,6 +137,137 @@ fn open_after_reap_is_none() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(open(id).unwrap().is_none());
+}
+
+fn bsd_started_at(sec: u64) -> libc::proc_bsdinfo {
+    // SAFETY: all-zero is a valid `proc_bsdinfo`.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    info.pbi_start_tvsec = sec;
+    info
+}
+
+fn unique_read(unique_id: u64) -> UniqRead {
+    UniqRead::Found(UniqInfo {
+        unique_id,
+        id_version: 1,
+    })
+}
+
+/// The pid the open-by-pid rows below are stated for. No process is asked: the kernel is all rows.
+const OPEN_PID: u32 = 4242;
+
+/// An open of a pid takes the unique id read between two start-key reads that agree: a pid whose
+/// holder changes between them (the holder was reaped and the number reused) is read again, and
+/// opens as the new holder, with the new holder's unique id.
+///
+/// Mutants: "a second key read that names another process is `Ok(None)`": the open is `Ok(None)`
+/// while a process holds the pid. "The new holder's key is paired with the unique id read before
+/// it": the process holds unique id 100.
+#[skuld::test]
+fn open_pid_reads_again_when_the_pid_changes_holder_mid_read() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, unique_read(100))
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(20)))
+        .on_unique_info(OPEN_PID, unique_read(200))
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(20)));
+    let (id, process) = MacosProcess::open_pid(&kernel, OPEN_PID)
+        .expect("the open is not an error")
+        .expect("a process holds the pid");
+    assert_eq!(id.key(), Key::from_raw(20 * 1_000_000), "the pid's holder now");
+    assert_eq!(
+        process.unique, 200,
+        "the unique id read between the new holder's key reads"
+    );
+    assert!(kernel.all_rows_taken());
+}
+
+/// The read again has no cap: a pid that changes holder twice opens as the third holder.
+///
+/// Mutant: the open reads again once, then answers `Ok(None)`.
+#[skuld::test]
+fn open_pid_reads_again_for_each_holder_change() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, unique_read(100))
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(20)))
+        .on_unique_info(OPEN_PID, unique_read(200))
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(30)))
+        .on_unique_info(OPEN_PID, unique_read(300))
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(30)));
+    let (id, process) = MacosProcess::open_pid(&kernel, OPEN_PID)
+        .expect("the open is not an error")
+        .expect("a process holds the pid");
+    assert_eq!(id.key(), Key::from_raw(30 * 1_000_000), "the pid's holder now");
+    assert_eq!(process.unique, 300);
+    assert!(kernel.all_rows_taken());
+}
+
+/// A start-key read after the unique-id read that cannot say who holds the pid is an error naming
+/// what was left undone, not `Ok(None)`: a process may hold the pid.
+///
+/// Mutants: the refused read is `Ok(None)`; it is an error that does not say the process was not
+/// opened.
+#[skuld::test]
+fn open_pid_whose_confirming_key_read_is_refused_is_unassessable() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, unique_read(100))
+        .on_record_refused(OPEN_PID);
+    let result = MacosProcess::open_pid(&kernel, OPEN_PID).map(|opened| opened.map(|(id, _)| id));
+    let Err(Error::Unassessable { detail, .. }) = result else {
+        panic!("a refused confirming read is Unassessable, got {result:?}");
+    };
+    assert_eq!(
+        detail,
+        format!("pid {OPEN_PID} identity could not be confirmed; {OPEN_CONSEQUENCE}")
+    );
+    assert!(kernel.all_rows_taken());
+}
+
+/// A pid that no process holds at the start-key read after the unique-id read is `Ok(None)`.
+///
+/// Mutant: the gone read is an error, or opens the process the first key read named.
+#[skuld::test]
+fn open_pid_whose_confirming_key_read_finds_no_process_is_none() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, unique_read(100))
+        .on_record_gone(OPEN_PID);
+    let result = MacosProcess::open_pid(&kernel, OPEN_PID).map(|opened| opened.map(|(id, _)| id));
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(kernel.all_rows_taken());
+}
+
+/// A refused unique-id read is `Unassessable` with the errno as its source, naming what was left
+/// undone.
+///
+/// Mutant: the refused read is `Ok(None)`, or loses the errno.
+#[skuld::test]
+fn open_pid_whose_unique_id_read_is_refused_is_unassessable_with_the_errno() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, UniqRead::Refused(libc::EPERM));
+    let result = MacosProcess::open_pid(&kernel, OPEN_PID).map(|opened| opened.map(|(id, _)| id));
+    let Err(error @ Error::Unassessable { .. }) = result else {
+        panic!("a refused unique-id read is Unassessable, got {result:?}");
+    };
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::EPERM), "{error:?}");
+    assert!(error.to_string().contains(OPEN_CONSEQUENCE), "{error}");
+    assert!(kernel.all_rows_taken());
+}
+
+/// A unique-id read that finds no process is `Ok(None)`, with no further read.
+///
+/// Mutant: the gone read is an error.
+#[skuld::test]
+fn open_pid_whose_unique_id_read_finds_no_process_is_none() {
+    let kernel = FakeKernel::new()
+        .on_bsd_info(OPEN_PID, Ok(bsd_started_at(10)))
+        .on_unique_info(OPEN_PID, UniqRead::Gone);
+    let result = MacosProcess::open_pid(&kernel, OPEN_PID).map(|opened| opened.map(|(id, _)| id));
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(kernel.all_rows_taken());
 }
 
 /// Mutant: the first look blocks, or misses an exit the watch already holds.

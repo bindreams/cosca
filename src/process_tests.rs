@@ -207,6 +207,38 @@ fn a_query_only_handle_is_unknown_while_running_and_dead_after_termination() {
     assert_eq!(p.is_alive(), Liveness::Dead);
 }
 
+/// An open by pid keeps the rights the process granted: a process that grants the query right alone
+/// opens, its look is `Unknown` (no `SYNCHRONIZE`), and its kill is the OS's denial (no
+/// `PROCESS_TERMINATE`) and kills nothing.
+///
+/// Mutant: `open_pid` takes the handle to hold rights it was not granted (`CREATE_PROCESS_ACCESS`):
+/// the refused kill reads as an exit.
+#[cfg(windows)]
+#[skuld::test]
+fn open_pid_of_a_query_only_process_keeps_its_granted_rights() {
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(open_pid_of_a_query_only_process_keeps_its_granted_rights),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let child = crate::identity::windows_fixture::spawn_query_only(&done);
+    let p = Process::open_pid(child.pid())
+        .expect("QUERY alone opens")
+        .expect("a live process opens");
+
+    assert_eq!(p.is_alive(), Liveness::Unknown);
+    let Err(Error::Io(io)) = p.kill() else {
+        panic!("a kill without PROCESS_TERMINATE must be Io");
+    };
+    assert_eq!(
+        io.raw_os_error(),
+        Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32),
+        "{io:?}"
+    );
+    assert!(child.is_running(), "nothing killed it");
+}
+
 /// `kill_tree` kills the root through the handle the `Process` holds, not through a second open of
 /// its identity: the held fake is sent the one `SIGKILL`. On Unix the sends log shows none by
 /// identity, and the live process the fake stands in front of still runs, which a kill by its number

@@ -18,7 +18,7 @@ use mach2::message::audit_token_t;
 use super::{Exit, OsProcess, WaitFor, EXIT_CONSEQUENCE, OPEN_CONSEQUENCE};
 use crate::error::{io_context, Error};
 use crate::identity::kinfo::ExitState;
-use crate::identity::{exit_state_of, has_exited, Existence, Kernel, ProcessId, Resolved, UniqInfo, UniqRead};
+use crate::identity::{exit_state_of, has_exited, resolution_of, Kernel, ProcessId, Resolved, UniqInfo, UniqRead};
 use crate::signal::{Sent, Sig};
 use kqueue::{Kqueue, Subscription};
 
@@ -63,27 +63,37 @@ impl<K: Kernel + Send> MacosProcess<K> {
     /// Open the process `id` names, checking it through `kernel`, which the process then owns.
     /// `Ok(None)`: it is gone, or its pid now names another process.
     pub(crate) fn open(kernel: K, id: ProcessId) -> Result<Option<Self>, Error> {
-        let pid = id.pid();
-        let Some(read) = read_for_open(&kernel, pid, OPEN_CONSEQUENCE)? else {
+        Ok(match confirm(&kernel, id)? {
+            ConfirmOutcome::Held(read) => Some(Self::of_read(kernel, id, read)),
+            ConfirmOutcome::Overtaken(_) | ConfirmOutcome::Gone => None,
+        })
+    }
+
+    /// Open the process holding `pid` now, with its id. `Ok(None)`: no process has the pid. A holder
+    /// that changes while the open reads ([`ConfirmOutcome::Overtaken`]) is read again, with no cap:
+    /// each repeat needs the pid reused inside the read.
+    pub(crate) fn open_pid(kernel: K, pid: u32) -> Result<Option<(ProcessId, Self)>, Error> {
+        let Some(mut id) = resolution_of("pid", pid, ProcessId::of_with(&kernel, pid))? else {
             return Ok(None);
         };
-        match id.exists_with(&kernel).0 {
-            Existence::Present => {}
-            Existence::Gone => return Ok(None),
-            Existence::Unknown => {
-                return Err(Error::Unassessable {
-                    detail: format!("pid {pid} identity could not be confirmed; {OPEN_CONSEQUENCE}"),
-                    source: None,
-                });
+        loop {
+            match confirm(&kernel, id)? {
+                ConfirmOutcome::Held(read) => return Ok(Some((id, Self::of_read(kernel, id, read)))),
+                ConfirmOutcome::Overtaken(now) => id = now,
+                ConfirmOutcome::Gone => return Ok(None),
             }
         }
-        Ok(Some(Self {
+    }
+
+    /// The process `id`, from `read`, which [`confirm`] proved is `id`'s unique-id read.
+    fn of_read(kernel: K, id: ProcessId, read: UniqInfo) -> Self {
+        Self {
             kernel,
             id,
             unique: read.unique_id,
             idversion: AtomicI32::new(read.id_version),
             watch: OnceLock::new(),
-        }))
+        }
     }
 
     /// The watch on this process, armed on whatever holds the pid now; the same unique id read after
@@ -95,6 +105,36 @@ impl<K: Kernel + Send> MacosProcess<K> {
             Some(now) if now.unique_id == self.unique => watch,
             Some(_) | None => watch.exited_now(),
         })
+    }
+}
+
+/// How [`confirm`] ended.
+enum ConfirmOutcome {
+    /// `id`'s process held the pid across the read: its unique-id read.
+    Held(UniqInfo),
+    /// Another process holds the pid now: its id.
+    Overtaken(ProcessId),
+    /// No process holds the pid.
+    Gone,
+}
+
+/// The unique-id read of `id`'s process, whose start key the caller has read. The unique id is read
+/// between that read and a second start-key read here: equal keys mean one process held the pid, so
+/// the unique id is its. Different keys mean the holder changed. A refused read is `Unassessable`,
+/// naming what the refusal leaves undone.
+fn confirm(kernel: &dyn Kernel, id: ProcessId) -> Result<ConfirmOutcome, Error> {
+    let pid = id.pid();
+    let Some(read) = read_for_open(kernel, pid, OPEN_CONSEQUENCE)? else {
+        return Ok(ConfirmOutcome::Gone);
+    };
+    match ProcessId::of_with(kernel, pid) {
+        (Resolved::Found(now), _) if now == id => Ok(ConfirmOutcome::Held(read)),
+        (Resolved::Found(now), _) => Ok(ConfirmOutcome::Overtaken(now)),
+        (Resolved::Gone, _) => Ok(ConfirmOutcome::Gone),
+        (Resolved::Unknown, cause) => Err(Error::Unassessable {
+            detail: format!("pid {pid} identity could not be confirmed; {OPEN_CONSEQUENCE}"),
+            source: cause.into_error(&format!("pid {pid}")).map(std::sync::Arc::new),
+        }),
     }
 }
 

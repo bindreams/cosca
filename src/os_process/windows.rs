@@ -8,7 +8,7 @@
 
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
     PROCESS_ACCESS_RIGHTS, PROCESS_ALL_ACCESS, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
@@ -17,8 +17,8 @@ use super::child::{KillRefusal, OsChild, OsHandle, PeekOutcome, TryObserveOutcom
 use super::{Exit, OsProcess, WaitFor};
 use crate::error::{win32_io_error, Error};
 use crate::identity::{
-    windows_exit_look, windows_granted_access, windows_open_dropping_refused, windows_terminate_held, HandleIdentity,
-    Kernel, Look, Opened, ProcessId, Termination,
+    resolution_of, windows_exit_look, windows_granted_access, windows_open_dropping_refused, windows_terminate_held,
+    HandleIdentity, Kernel, Look, Opened, ProcessId, Termination,
 };
 use crate::signal::{Sent, Sig};
 use crate::wait::exit_only::{self, Target};
@@ -66,9 +66,28 @@ impl<K: Kernel + Send> WindowsProcess<K> {
         Ok(Some(Self {
             kernel,
             pid: Some(id.pid()),
-            // SAFETY: `open_verified` hands over a freshly opened handle that nothing else owns.
-            handle: unsafe { OwnedHandle::from_raw_handle(handle.0 as _) },
+            handle,
             granted,
+        }))
+    }
+
+    /// Open the process holding `pid` now, with the id read through `kernel` from the one handle the
+    /// process is built on. `Ok(None)`: no process has the pid.
+    pub(crate) fn open_pid(kernel: K, pid: u32) -> Result<Option<(ProcessId, Self)>, Error> {
+        let Some((handle, granted)) = open_granted(pid)? else {
+            return Ok(None);
+        };
+        let id = resolution_of("pid", pid, ProcessId::of_held_with(&kernel, pid, handle.as_handle()))?;
+        Ok(id.map(|id| {
+            (
+                id,
+                Self {
+                    kernel,
+                    pid: Some(pid),
+                    handle,
+                    granted,
+                },
+            )
         }))
     }
 
@@ -133,55 +152,47 @@ pub(crate) fn access_of_uac_read(read: Result<u32, impl std::error::Error + 'sta
     granted
 }
 
-fn close(handle: HANDLE) {
-    // Match identity/windows.rs: a failed CloseHandle of an owned handle is a contract
-    // violation, asserted in debug.
-    let closed = unsafe { CloseHandle(handle) };
-    debug_assert!(closed.is_ok(), "CloseHandle of an owned process handle should not fail");
-}
-
 /// Whether `handle` still names `id`'s process. `Ok(false)`: the pid was recycled before the
-/// open, so the original is gone. The handle is closed on `Ok(false)` and on `Err`; on `Ok(true)`
-/// the caller still holds it.
+/// open, so the original is gone.
 fn holds_process(kernel: &dyn Kernel, handle: HANDLE, id: ProcessId) -> Result<bool, Error> {
     match crate::identity::windows_handle_identity(kernel, handle, id) {
         HandleIdentity::Same => Ok(true),
-        HandleIdentity::Different => {
-            close(handle);
-            Ok(false)
-        }
-        HandleIdentity::Unreadable(e) => {
-            close(handle);
-            Err(Error::Unassessable {
-                detail: format!("pid {} opened but its identity could not be verified", id.pid()),
-                source: Some(Error::io_cause(win32_io_error(e))),
-            })
-        }
+        HandleIdentity::Different => Ok(false),
+        HandleIdentity::Unreadable(e) => Err(Error::Unassessable {
+            detail: format!("pid {} opened but its identity could not be verified", id.pid()),
+            source: Some(Error::io_cause(win32_io_error(e))),
+        }),
+    }
+}
+
+/// Opens `pid` with the rights it grants (see the module doc). `None`: no process has the pid.
+fn open_granted(pid: u32) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, Error> {
+    let (opened, granted) = windows_open_dropping_refused(pid, &[PROCESS_SYNCHRONIZE, PROCESS_TERMINATE]);
+    match opened {
+        // SAFETY: the open hands over a fresh handle that nothing else owns.
+        Opened::Found(h) => Ok(Some((unsafe { OwnedHandle::from_raw_handle(h.0 as _) }, granted))),
+        Opened::Gone => Ok(None),
+        // `Denied` is not absence. It can also be a non-access failure that ended the mask search early.
+        Opened::Denied(e) => Err(Error::Unassessable {
+            detail: format!("pid {pid} could not be opened"),
+            source: Some(Error::io_cause(win32_io_error(e))),
+        }),
     }
 }
 
 /// Opens `id` with the rights it grants (see the module doc), verifies the handle names that
 /// process, and returns it with the rights granted. `None`: it is gone, or its pid was recycled
-/// before the open. The caller closes the handle.
+/// before the open.
 pub(crate) fn open_verified(
     kernel: &dyn Kernel,
     id: ProcessId,
-) -> Result<Option<(HANDLE, PROCESS_ACCESS_RIGHTS)>, Error> {
-    let (opened, granted) = windows_open_dropping_refused(id.pid(), &[PROCESS_SYNCHRONIZE, PROCESS_TERMINATE]);
-    let handle = match opened {
-        Opened::Found(h) => h,
-        Opened::Gone => return Ok(None), // no such pid => exited
-        // `Denied` is not absence. It can also be a non-access failure that ended the mask search early.
-        Opened::Denied(e) => {
-            return Err(Error::Unassessable {
-                detail: format!("pid {} could not be opened", id.pid()),
-                source: Some(Error::io_cause(win32_io_error(e))),
-            })
-        }
+) -> Result<Option<(OwnedHandle, PROCESS_ACCESS_RIGHTS)>, Error> {
+    let Some((handle, granted)) = open_granted(id.pid())? else {
+        return Ok(None); // no such pid => exited
     };
     // The handle already in hand answers the recycle question with no race; a second by-pid
     // lookup would not. An UNREADABLE token is not proof the target is gone, so it is an error.
-    if !holds_process(kernel, handle, id)? {
+    if !holds_process(kernel, HANDLE(handle.as_raw_handle()), id)? {
         return Ok(None); // recycled before open - the original is gone
     }
     Ok(Some((handle, granted)))

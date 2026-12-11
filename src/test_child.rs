@@ -1254,7 +1254,7 @@ fn watch_macos(listener: &std::net::TcpListener, target: crate::identity::Proces
 /// `WaitForMultipleObjects`.
 #[cfg(windows)]
 fn watch_windows(listener: &std::net::TcpListener, target: crate::identity::ProcessId) -> WatchEvent {
-    use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, AsRawSocket};
 
     use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
     use windows::Win32::Networking::WinSock::{WSAEventSelect, FD_ACCEPT, SOCKET, WSAEVENT};
@@ -1265,8 +1265,6 @@ fn watch_windows(listener: &std::net::TcpListener, target: crate::identity::Proc
     else {
         return WatchEvent::Died;
     };
-    // SAFETY: `open_verified` returns a handle the caller owns; this wraps it so it is closed.
-    let process = unsafe { OwnedHandle::from_raw_handle(process.0 as _) };
     let accept_event = crate::os_process::windows::test_event::new_test_event()
         .expect("create an event for the listener's accept-readiness watch");
     let sock = SOCKET(listener.as_raw_socket() as usize);

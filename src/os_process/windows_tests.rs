@@ -1,3 +1,4 @@
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, HANDLE};
@@ -6,7 +7,7 @@ use windows::Win32::System::Threading::CreateEventW;
 use crate::error::Error;
 use crate::identity::{refusing_the_next_terminate, FakeKernel, ProcessId};
 use crate::os_process::drive::exited_held;
-use crate::os_process::{kill, open, open_with, terminate, Exit, OpenFailure, OsProcess as _, WaitFor};
+use crate::os_process::{kill, open, open_pid_with, open_with, terminate, Exit, OpenFailure, OsProcess as _, WaitFor};
 use crate::signal::{Sent, Sig};
 use crate::test_child::live_blocker as blocker;
 
@@ -30,6 +31,61 @@ fn open_with_wrong_start_token_is_none_and_sends_nothing() {
     // Still running: the right identity opens and sees no exit.
     let p = open(id).unwrap().expect("the blocker is alive");
     assert!(!exited_held(&*p, Some(Duration::ZERO)).unwrap());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// The open reads the creation time once, from the handle it keeps, so a pid reused before that read
+/// opens as the new holder.
+///
+/// Mutants: "`open_pid` reads the id through one handle and opens another": the open is `Ok(None)`
+/// while a process holds the pid, or the process holds a handle the id was not read from.
+#[skuld::test]
+fn open_pid_opens_the_holder_its_one_handle_names() {
+    let (child, _stdin, id) = blocker();
+    let holder = id.with_other_value();
+    let kernel = FakeKernel::new().on_creation_token(Ok(holder.key()));
+    let (opened, process) = open_pid_with(&kernel, id.pid())
+        .map_err(OpenFailure::into_open_error)
+        .expect("the open is not an error")
+        .expect("a process holds the pid");
+    assert_eq!(opened, holder);
+    assert_eq!(
+        kernel.creation_token_handles(),
+        [process.os_handle().as_raw_handle() as isize],
+        "the id is read once, from the handle the process holds"
+    );
+    assert!(kernel.all_rows_taken());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// A pid whose creation time cannot be read from the handle the open holds is `Unassessable`,
+/// naming the pid, with the OS error as its source: a process holds the pid, so it is not gone.
+///
+/// Mutant: the failed read is `Ok(None)`.
+#[skuld::test]
+fn open_pid_of_a_pid_whose_creation_time_is_refused_is_unassessable() {
+    use windows::core::HRESULT;
+
+    let (child, _stdin, id) = blocker();
+    let kernel = FakeKernel::new().on_creation_token(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+    let result = open_pid_with(&kernel, id.pid())
+        .map_err(OpenFailure::into_open_error)
+        .map(|opened| opened.map(|(id, _)| id));
+    let Err(error @ Error::Unassessable { .. }) = result else {
+        panic!("a refused read of a held pid is Unassessable, got {result:?}");
+    };
+    assert!(
+        error.to_string().contains(&format!("pid {}", id.pid())),
+        "the error names the pid: {error}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(&error),
+        Some(ERROR_ACCESS_DENIED.0 as i32),
+        "{error:?}"
+    );
+    assert!(kernel.all_rows_taken());
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -283,20 +339,27 @@ fn kill_of_a_live_process_without_terminate_is_io_access_denied() {
 // and asserts the code.
 
 /// An event handle: a real handle that is not a process, so `GetProcessTimes` and
-/// `TerminateProcess` on it fail with `ERROR_INVALID_HANDLE`. The callee under test closes it.
-fn event_handle() -> HANDLE {
+/// `TerminateProcess` on it fail with `ERROR_INVALID_HANDLE`.
+fn event_handle() -> OwnedHandle {
     // SAFETY: creating an unnamed event has no preconditions.
-    unsafe { CreateEventW(None, true, false, None) }.expect("create an event handle")
+    let event = unsafe { CreateEventW(None, true, false, None) }.expect("create an event handle");
+    // SAFETY: the event was just created and nothing else owns it.
+    unsafe { OwnedHandle::from_raw_handle(event.0 as _) }
 }
 
 /// An identity that cannot be read from the held handle is `Unassessable` with the plain Win32
-/// code, for `open_verified` and `open_verified_for_kill`, which share `holds_process`.
+/// code, through `open_verified`'s `holds_process`.
 ///
 /// Mutant: `holds_process` converts with `.into()`, so the source's code is `0x80070006`.
 #[skuld::test]
 fn holds_process_of_an_unreadable_handle_carries_the_win32_code() {
-    let err = super::holds_process(&crate::identity::HostKernel, event_handle(), ProcessId::current())
-        .expect_err("an event has no creation time");
+    let event = event_handle();
+    let err = super::holds_process(
+        &crate::identity::HostKernel,
+        HANDLE(event.as_raw_handle()),
+        ProcessId::current(),
+    )
+    .expect_err("an event has no creation time");
     let crate::error::Error::Unassessable { source, .. } = err else {
         panic!("expected Unassessable, got {err:?}");
     };

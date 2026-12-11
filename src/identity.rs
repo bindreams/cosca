@@ -397,8 +397,10 @@ impl ProcessId {
         Self::of_with(&HostKernel, pid)
     }
 
-    /// [`of_explained`](Self::of_explained) through `kernel`: the one entry to a by-pid identity
-    /// read, on every platform.
+    /// [`of_explained`](Self::of_explained) through `kernel`: the by-pid identity read that keeps no
+    /// handle. An open by pid reads through the handle it keeps instead: `of_opened_with` on Linux, and
+    /// `of_held_with` from `WindowsProcess::open_pid` on Windows. macOS has no handle to keep, and its
+    /// `MacosProcess::open_pid` reads here.
     pub(crate) fn of_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
         #[cfg(target_os = "linux")]
         {
@@ -1001,13 +1003,13 @@ fn start_token_explained(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, Un
 
 #[cfg(windows)]
 impl ProcessId {
-    /// [`of_with`](Self::of_with) for the child `pid` that the caller holds the process handle `held`
+    /// [`of_with`](Self::of_with) for the process `pid` that the caller holds the process handle `held`
     /// of: the start token is read from `held` and the pid is not opened again, so a refused open
-    /// (an elevated child's, say) cannot answer. The handle pins the pid, so the read names the child
-    /// and needs no check, and it answers [`Resolved::Found`] or [`Resolved::Unknown`], never `Gone`:
-    /// the handle shows the process exists, so a failed read is not evidence of absence (the process
-    /// may exit mid-query). `held` must
-    /// be a handle of `pid`, with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    /// (an elevated child's, say) cannot answer. The handle pins the pid, so the read names that
+    /// process and needs no check, and it answers [`Resolved::Found`] or [`Resolved::Unknown`], never
+    /// `Gone`: the handle shows the process exists, so a failed read is not evidence of absence (the
+    /// process may exit mid-query). `held` must be a handle of `pid`, with
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`.
     pub(crate) fn of_held_with(
         kernel: &dyn Kernel,
         pid: RawPid,
