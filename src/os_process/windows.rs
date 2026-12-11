@@ -18,7 +18,7 @@ use super::{Exit, OsProcess, WaitFor};
 use crate::error::{win32_io_error, Error};
 use crate::identity::{
     windows_exit_look, windows_granted_access, windows_open_dropping_refused, windows_terminate_held, HandleIdentity,
-    Kernel, Liveness, Look, Opened, ProcessId, Termination,
+    Kernel, Look, Opened, ProcessId, Termination,
 };
 use crate::signal::{Sent, Sig};
 use crate::wait::exit_only::{self, Target};
@@ -171,18 +171,12 @@ pub(crate) fn open_verified(
     let handle = match opened {
         Opened::Found(h) => h,
         Opened::Gone => return Ok(None), // no such pid => exited
-        // Denied on a LIVE process => a real failure: reporting "exited" would let a
-        // supervisor conclude a healthy service had died, and an Unknown liveness must NOT be
-        // reported as a successful kill. The error comes from the classifier: `is_alive_with()`
-        // below overwrites the thread's last-error.
+        // A process holds the pid and refused us: only `Gone` means absence.
         Opened::Denied(e) => {
-            return match id.is_alive_with(kernel) {
-                Liveness::Dead => Ok(None),
-                Liveness::Alive | Liveness::Unknown => Err(Error::Unassessable {
-                    detail: format!("pid {} could not be opened", id.pid()),
-                    source: Some(Error::io_cause(win32_io_error(e))),
-                }),
-            }
+            return Err(Error::Unassessable {
+                detail: format!("pid {} could not be opened", id.pid()),
+                source: Some(Error::io_cause(win32_io_error(e))),
+            })
         }
     };
     // The handle already in hand answers the recycle question with no race; a second by-pid
