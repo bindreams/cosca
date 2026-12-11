@@ -9,9 +9,9 @@
 //! on Windows an unelevated administrator, with `COSCA_TESTCFG_ELEVATION_MARKER_DIR` a directory only an
 //! administrator can write. The pure tiers cover all logic unconditionally; only the privilege gain runs here.
 //!
-//! Outside the group: the controlling-terminal probes below, which need no elevation, and the `group` module,
-//! whose tests carry no label, so the elevation lanes deselect them. They run in the main Test lanes, where
-//! they re-exec this binary on one live test under chosen variables and never run its body.
+//! Outside the group: the `group` module, whose tests carry no label, so the elevation lanes deselect them.
+//! They run in the main Test lanes, where they re-exec this binary on one live test under chosen variables and
+//! never run its body.
 
 use std::path::PathBuf;
 
@@ -81,76 +81,6 @@ fn posix_child_self_detects_elevation(#[fixture(elevation)] _group: &Group) {
         .elevation_auth(cosca::elevation::Auth::NonInteractive);
     let s = c.read().expect("read");
     assert_eq!(s.trim(), "1", "elevated testbin did not self-detect elevation");
-}
-
-// Outside the group, `#[cfg(feature = "pty")]`: NON-VACUOUS proof that the probe consults the
-// session's controlling terminal (/dev/tty), not isatty(STDIN). Under the test runner
-// there is no controlling terminal, so we ALLOCATE a real pty and have the child acquire it
-// as its controlling terminal (setsid + TIOCSCTTY on the inherited slave fd 3) WHILE its
-// stdin is /dev/null. The probe must then report `1` — impossible for an isatty(STDIN) impl,
-// since stdin is not a tty. Gated to the `pty` CI leg so it never ships a CI-vacuous assert.
-#[cfg(all(target_os = "linux", feature = "pty"))]
-#[skuld::test]
-fn controlling_terminal_probe_consults_ctty_not_stdin() {
-    use std::os::fd::{AsFd, OwnedFd};
-
-    fn is_cloexec(fd: &impl AsFd) -> bool {
-        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).expect("F_GETFD failed");
-        flags & libc::FD_CLOEXEC != 0
-    }
-
-    // A real pty pair, close-on-exec: tests run on parallel threads, and a child spawned by another
-    // test must not inherit either end. Keep the master alive for the child's session lifetime.
-    let master =
-        nix::pty::posix_openpt(nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NOCTTY | nix::fcntl::OFlag::O_CLOEXEC)
-            .expect("posix_openpt");
-    nix::pty::grantpt(&master).expect("grantpt");
-    nix::pty::unlockpt(&master).expect("unlockpt");
-    let master: OwnedFd = master.into();
-    // TIOCGPTPEER takes the slave from the master fd, not a devpts path lookup (ptsname + open):
-    // a path can resolve to the wrong devpts instance in a mount namespace (Linux 4.13+).
-    let slave: OwnedFd = rustix::pty::ioctl_tiocgptpeer(
-        &master,
-        rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap_or_else(|e| panic!("TIOCGPTPEER: {e}"));
-    assert!(is_cloexec(&master));
-    assert!(is_cloexec(&slave));
-    let slave_file = std::fs::File::from(slave);
-
-    let exe = testbin();
-    let mut c = common::command(common::Console::Hidden);
-    c.args([exe.into_os_string(), "acquire-ctty-and-probe".into()]);
-    // stdin = /dev/null: a buggy isatty(STDIN) probe would answer 0 here.
-    c.stdin(cosca::Stdio::null()).unwrap();
-    c.stdout(cosca::Stdio::pipe()).unwrap();
-    // Pass the pty slave as fd 3; the child acquires it as its controlling terminal.
-    c.fd(3, cosca::Stdio::from_file(slave_file)).unwrap();
-    let mut ch = c.spawn().expect("spawn");
-    let out = ch.communicate(None).expect("communicate");
-    let _ = &master;
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "1",
-        "probe must see the controlling terminal even with stdin=/dev/null",
-    );
-}
-
-// Outside the group: setsid detaches the controlling terminal, so the probe must report 0.
-// Linux-only (macOS ships no `setsid` binary; the probe itself is tested cross-platform
-// in the unit suite).
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn controlling_terminal_probe_is_false_after_setsid() {
-    let exe = testbin();
-    let mut c = common::command(common::Console::Hidden);
-    c.args(["setsid".into(), exe.into_os_string(), "controlling-terminal".into()]);
-    let s = c.read().expect("read setsid child output");
-    assert_eq!(
-        s.trim(),
-        "0",
-        "controlling_terminal_present() must be false after setsid"
-    );
 }
 
 // Auth::Stdin feeds the real password to `sudo -S`; the elevated child is root. It runs `whoami`, the one
@@ -232,6 +162,75 @@ fn posix_askpass_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
         "root",
         "Auth::Askpass child was not root"
     );
+}
+
+/// Runs `cosca_testbin elevate-without-terminal <backend> <program…>` with `stdin` on its stdin and returns its
+/// stdout and stderr. Its stdout is the program's, then `exit=<the tool's exit code>` and `stdin=<what the tool
+/// left unread>`. The testbin starts a session of its own, has no controlling terminal (it fails if `/dev/tty`
+/// opens), and runs the program elevated with `Auth::Interactive` and its stdio inherited.
+#[cfg(unix)]
+fn elevate_without_terminal(backend: &str, program: &[&str], stdin: &[u8]) -> (String, String) {
+    let mut argv = vec![
+        testbin().into_os_string(),
+        "elevate-without-terminal".into(),
+        backend.into(),
+    ];
+    argv.extend(program.iter().map(std::ffi::OsString::from));
+    let mut c = common::command(common::Console::Hidden);
+    c.args(argv);
+    c.stdin(cosca::Stdio::pipe()).unwrap();
+    c.stdout(cosca::Stdio::pipe()).unwrap();
+    c.stderr(cosca::Stdio::pipe()).unwrap();
+    let mut child = c.spawn().expect("spawn cosca_testbin elevate-without-terminal");
+    let out = child.communicate(Some(stdin)).expect("communicate");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "elevate-without-terminal failed ({:?}):\nstdout:\n{stdout}stderr:\n{stderr}",
+        out.status
+    );
+    (stdout, stderr)
+}
+
+/// With no terminal, `Auth::Interactive` leaves the decision to `sudo`: a `NOPASSWD` rule (the lane's, for `id`)
+/// runs the program.
+#[cfg(unix)]
+#[skuld::test]
+fn posix_interactive_without_a_terminal_runs_a_nopasswd_rule(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let (stdout, stderr) = elevate_without_terminal("sudo", &["id", "-u"], b"");
+    assert_eq!(stdout, "0\nexit=0\nstdin=\"\"\n", "stderr:\n{stderr}");
+}
+
+/// With no terminal, `sudo` under `Auth::Interactive` cannot ask for the password the lane's rule for `whoami`
+/// needs: it exits non-zero with its own message, does not run the program, and leaves the caller's stdin unread.
+#[cfg(unix)]
+#[skuld::test]
+fn posix_interactive_without_a_terminal_fails_as_the_tool_and_leaves_stdin(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let input = "data for the elevated program\n";
+    let (stdout, stderr) = elevate_without_terminal("sudo", &["whoami"], input.as_bytes());
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [exit, left] = lines[..] else {
+        panic!("expected only the exit and stdin lines (no program output):\n{stdout}stderr:\n{stderr}");
+    };
+    assert_ne!(exit, "exit=0", "sudo ran `whoami` with no password:\n{stderr}");
+    assert_eq!(left, format!("stdin={input:?}"), "sudo read the caller's stdin");
+    // Classic sudo: "a terminal is required to read the password"; sudo-rs: "A terminal is required to authenticate".
+    assert!(
+        stderr.to_lowercase().contains("terminal is required"),
+        "not sudo's own no-terminal refusal:\n{stderr}"
+    );
+}
+
+/// With no terminal, `Auth::Interactive` leaves the decision to `doas`: the lane's `nopass` rule runs the program.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn doas_interactive_without_a_terminal_runs_a_nopass_rule(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let (stdout, stderr) = elevate_without_terminal("doas", &["id", "-u"], b"");
+    assert_eq!(stdout, "0\nexit=0\nstdin=\"\"\n", "stderr:\n{stderr}");
 }
 
 // (POSIX) kill() on a non-contained elevated long-lived child is the typed Unkillable, with

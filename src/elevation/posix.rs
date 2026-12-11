@@ -1,5 +1,5 @@
 //! POSIX elevation effect layer (`cfg(unix)`): backend detection, pure argv
-//! construction, non-destructive command rewrite, and the controlling-terminal probe.
+//! construction and non-destructive command rewrite.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -237,24 +237,6 @@ pub(super) fn is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Does this session have a controlling terminal? Probes `/dev/tty` directly —
-/// which resolves to the controlling terminal regardless of stdin redirection and
-/// fails once a process has none (e.g. after `setsid`). `O_NONBLOCK` avoids
-/// blocking on a carrier-less serial console; the probe only needs the open to
-/// succeed. `isatty(stdin)` answers a different question and is wrong for both cases.
-#[doc(hidden)]
-pub fn controlling_terminal_present() -> bool {
-    // SAFETY: open/close of a fixed path; the fd is closed on the success path.
-    unsafe {
-        let fd = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK);
-        if fd < 0 {
-            return false;
-        }
-        libc::close(fd);
-        true
-    }
-}
-
 /// Reads `sysctl kern.argmax` for [`Host::arg_max`]; `None` if the query fails.
 #[cfg(target_os = "macos")]
 fn kern_argmax() -> Option<usize> {
@@ -446,7 +428,6 @@ pub(crate) fn detect_with(
     };
     Host {
         elevated,
-        has_tty: controlling_terminal_present(),
         available: BackendSet {
             sudo,
             doas,
@@ -713,8 +694,7 @@ fn program_and_args(cmd: &Command) -> Result<Launch, Error> {
 
 /// Structural request-validation, evaluated against the REQUESTED backend so the verdict
 /// is privilege-independent. Run BEFORE the already-elevated short-circuit, so an
-/// already-elevated caller gets the same rejection. (NoTty is environmental and stays in the
-/// planner, after the short-circuit.)
+/// already-elevated caller gets the same rejection.
 ///
 /// Reads nothing: an already-root caller runs no backend, and needs no path to its cwd.
 fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) -> Result<(), Error> {

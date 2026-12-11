@@ -176,7 +176,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(unix)'.dependencies]
 # 0.2.187 added `proc_bsdshortinfo` and `PROC_PIDT_SHORTBSDINFO`; 0.2.191 added `F_SETNOSIGPIPE`.
 libc = "0.2.191"
-nix = { version = "0.31", features = ["signal", "process", "event", "term", "fs", "user"] }
+nix = { version = "0.31", features = ["signal", "process", "event", "fs", "user"] }
 # Typed `fcntl` wrappers: the raw call is variadic, and the right argument width differs per libc.
 rustix = { version = "1", features = ["fs", "net", "event", "stdio"] }
 # The random part of a cgroup leaf's name and of the elevation shim's private directory's.
@@ -201,8 +201,7 @@ exacl = "0.13"
 signal-hook = { version = "0.4", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# `pty`: `ioctl_tiocgptpeer`.
-rustix = { version = "1", default-features = false, features = ["mount", "pty"] }
+rustix = { version = "1", default-features = false, features = ["mount"] }
 
 [lib]
 # The lib's unit tests run on skuld (`src/lib.rs` has the `main`).

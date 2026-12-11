@@ -57,4 +57,4 @@ bash "$here/elevation-lane-sudoers.sh" "$disposable" "$user" "$PWD/target/$targe
 
 COSCA_TEST_ELEVATION=1 COSCA_TEST_ELEVATION_CONSENT=1 SKULD_LABELS=elevation \
     python3 "$here/run-nextest.py" elevation cargo nextest run --locked --features tokio --target "$target" --no-tests=fail -E 'binary(=elevation)'
-python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml" --tests 9
+python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml" --tests 12
