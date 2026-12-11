@@ -144,7 +144,9 @@ fn not_spawned(error: SpawnError) -> Error {
                 refusal.errno(),
             )))),
         },
-        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+        SpawnError::Fork(errno) | SpawnError::Pipe(errno) | SpawnError::Mask(errno) => {
+            Error::Io(io::Error::from_raw_os_error(errno))
+        }
     }
 }
 

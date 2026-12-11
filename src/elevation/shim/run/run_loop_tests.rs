@@ -115,10 +115,10 @@ fn a_child_that_died_before_exec_is_reported_by_how_it_died() {
 }
 
 /// Each way the core makes no child is its own report: a refused clone is the
-/// `Unsupported` of principle 4, not a fork failure, and an exhausted descriptor table is a setup
-/// failure with the pipe's errno.
+/// `Unsupported` of principle 4, not a fork failure, and an exhausted descriptor table or a refused
+/// mask block is a setup failure with its errno.
 ///
-/// Mutants: `Unsupported` is reported as `ForkFailed`; `Pipe` as `ForkFailed`.
+/// Mutants: `Unsupported` is reported as `ForkFailed`; `Pipe` or `Mask` as `ForkFailed`.
 #[skuld::test]
 fn a_spawn_that_made_no_child_reports_its_own_cause() {
     let (unsupported, what, errno) = not_spawned(SpawnError::Unsupported(RefusalKind::Eperm));
@@ -134,6 +134,10 @@ fn a_spawn_that_made_no_child_reports_its_own_cause() {
     assert_eq!(
         not_spawned(SpawnError::Pipe(libc::EMFILE)).0,
         NotExecuted::SetupFailed(Errno(libc::EMFILE))
+    );
+    assert_eq!(
+        not_spawned(SpawnError::Mask(libc::EPERM)).0,
+        NotExecuted::SetupFailed(Errno(libc::EPERM))
     );
 }
 

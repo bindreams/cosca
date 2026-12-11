@@ -162,17 +162,31 @@ unsafe fn fork_refusing(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract.
     let fork = unsafe { fork_with_pidfd(kind) }?;
     if matches!(fork, Fork::Child) {
-        // SAFETY: raw `prctl`s on a filter the parent keeps alive; the child's own state.
-        unsafe {
-            let filter = REFUSAL.load(Ordering::Relaxed);
-            if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::syscall(libc::SYS_prctl, libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, filter) != 0
-            {
-                libc::_exit(FILTER_FAILED);
-            }
+        // SAFETY: a filter the parent keeps alive; raw system calls only.
+        if unsafe { install(REFUSAL.load(Ordering::Relaxed)) }.is_err() {
+            // SAFETY: the child ends here.
+            unsafe { libc::_exit(FILTER_FAILED) };
         }
     }
     Ok(fork)
+}
+
+/// Installs the seccomp `filter` on the calling thread, and on what it clones from then on, by raw
+/// `prctl`s. `Err` is the errno.
+///
+/// # Safety
+///
+/// `filter` points to a valid program.
+unsafe fn install(filter: *const libc::sock_fprog) -> Result<(), i32> {
+    // SAFETY: raw `prctl`s on the caller's valid program; the calling thread's errno.
+    unsafe {
+        if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::syscall(libc::SYS_prctl, libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, filter) != 0
+        {
+            return Err(*libc::__errno_location());
+        }
+    }
+    Ok(())
 }
 
 /// A seccomp filter that fails with `EPERM` the system call `nr` made with every `(index, value)` of
@@ -493,6 +507,33 @@ fn a_refused_reset_is_the_childs_failure_and_the_program_never_runs() {
             Progress::Failed(Failure::Reset(libc::EPERM)),
             "{refused}"
         );
+    }
+}
+
+/// A reset spawn in a thread that cannot block its signal mask makes no child: it fails before the
+/// clone with the refusal's errno, and leaves the thread's mask as it found it.
+///
+/// Mutant: the parent clones with an empty spawning mask when the block is refused.
+#[skuld::test]
+fn a_reset_spawn_that_cannot_block_the_mask_fails_before_the_clone() {
+    // The filter is the thread's own: nothing else in this process is refused.
+    let spawning = std::thread::spawn(|| {
+        block(libc::SIGUSR1);
+        let before = thread_mask();
+        let mut filter = refusing(libc::SYS_rt_sigprocmask, &[]);
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: `program` and its `filter` outlive the call.
+        let installed = unsafe { install(&program) };
+        assert_eq!(installed, Ok(()), "the filter");
+        let refused = start_with(reset(), |_| panic!("the spawn forked"), &tool("/bin/true"), &|_| Ok(())).err();
+        assert!(matches!(refused, Some(SpawnError::Mask(libc::EPERM))), "{refused:?}");
+        assert_eq!(thread_mask(), before);
+    });
+    if let Err(panic) = spawning.join() {
+        std::panic::resume_unwind(panic);
     }
 }
 

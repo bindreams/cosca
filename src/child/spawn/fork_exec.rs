@@ -38,14 +38,15 @@
 //!
 //! With [`Handlers::Reset`] no handler of this process runs in the child, and the program inherits the
 //! dispositions, mask and pending signals that a spawn with its handlers kept gives it. The parent blocks
-//! every signal on the calling thread across the clone and then restores its mask; the child, with every
-//! signal still blocked, leaves each signal's action as `execve` would (`SIG_DFL` for a caught one,
-//! ignored ones and `SIG_DFL` kept), and then restores the spawning thread's mask. A caught signal of
-//! [`NOT_TERMINATING`] gets a handler of the child's own that does nothing instead of `SIG_DFL`: the
-//! kernel discards a pending one of these, `SIGCONT` included, when its action is set to `SIG_DFL`, and
-//! `execve` keeps it. `execve` resets that handler too. A signal sent to the child from then on acts as
-//! it would on the program at its first instruction. A call of the reset that fails (one a seccomp filter
-//! refuses) is a [`Failure::Reset`] record, and the child exits with the step code before its steps.
+//! every signal on the calling thread across the clone, or fails with [`SpawnError::Mask`] before it, and
+//! then restores its mask; the child, with every signal still blocked, leaves each signal's action as
+//! `execve` would (`SIG_DFL` for a caught one, ignored ones and `SIG_DFL` kept), and then restores the
+//! spawning thread's mask. A caught signal of [`NOT_TERMINATING`] gets a handler of the child's own that
+//! does nothing instead of `SIG_DFL`: the kernel discards a pending one of these, `SIGCONT` included, when
+//! its action is set to `SIG_DFL`, and `execve` keeps it. `execve` resets that handler too. A signal sent
+//! to the child from then on acts as it would on the program at its first instruction. A call of the
+//! reset that fails (one a seccomp filter refuses) is a [`Failure::Reset`] record, and the child exits
+//! with the step code before its steps.
 //!
 //! # The child's contract
 //!
@@ -331,6 +332,8 @@ pub(crate) enum SpawnError {
     Fork(i32),
     /// The status channel could not be made, with this errno.
     Pipe(i32),
+    /// The calling thread's signal mask could not be blocked across the clone, with this errno.
+    Mask(i32),
 }
 
 /// How [`spawn`] clones the child, and what the child does before its steps.
@@ -410,17 +413,16 @@ pub(crate) unsafe fn spawn(
     } = options;
     let (status, write) =
         channel(kind, keep_off).map_err(|e| SpawnError::Pipe(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    // Every signal is blocked across the clone, so none is delivered to the child before its reset.
+    // Every signal is blocked across the clone, so none is delivered to the child before its reset. By
+    // `SIG_SETMASK`, the call the restore makes.
     let spawning_mask = match handlers {
         Handlers::Kept => None,
-        Handlers::Reset => {
-            let blocked = set_thread_mask(libc::SIG_BLOCK, KernelSigSet::MAX);
-            debug_assert_eq!(blocked.err(), None, "rt_sigprocmask(SIG_BLOCK)");
-            Some(blocked.unwrap_or_default())
-        }
+        Handlers::Reset => Some(set_thread_mask(libc::SIG_SETMASK, KernelSigSet::MAX).map_err(SpawnError::Mask)?),
     };
     let restore = || {
         if let Some(mask) = spawning_mask {
+            // Cannot fail: the block's call succeeded, and a seccomp filter cannot read the set behind the
+            // pointer.
             let restored = set_thread_mask(libc::SIG_SETMASK, mask);
             debug_assert_eq!(restored.err(), None, "rt_sigprocmask(SIG_SETMASK)");
         }

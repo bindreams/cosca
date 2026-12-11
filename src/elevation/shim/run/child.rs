@@ -126,6 +126,11 @@ pub(in crate::elevation::shim) fn spawn(
 pub(in crate::elevation::shim) fn not_spawned(error: SpawnError) -> (NotExecuted, &'static str, i32) {
     match error {
         SpawnError::Pipe(errno) => (NotExecuted::SetupFailed(Errno(errno)), "cannot create a pipe", errno),
+        SpawnError::Mask(errno) => (
+            NotExecuted::SetupFailed(Errno(errno)),
+            "cannot block the signal mask",
+            errno,
+        ),
         SpawnError::Unsupported(refusal) => (
             NotExecuted::Unsupported(Errno(refusal.errno())),
             "the kernel cannot make a child with a pidfd",
