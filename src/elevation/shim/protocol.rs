@@ -7,6 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::lookup::ErrorPolicy;
 use crate::role::decimal;
 
 /// `argv[1]` of a plain invocation: the protocol's version.
@@ -15,8 +16,8 @@ const FLAG: &[u8] = b"--cosca-elevation-shim=1";
 /// the text survives `osascript`, which is not byte-transparent.
 const FLAG_HEX: &[u8] = b"--cosca-elevation-shim=1x";
 const SEPARATOR: &str = "--";
-/// Index of [`SEPARATOR`]: `[exe, flag, dir, pid, identity, euid, search, "--", program, args…]`.
-const SEPARATOR_AT: usize = 7;
+/// Index of [`SEPARATOR`]: `[exe, flag, dir, pid, identity, euid, search, policy, "--", program, args…]`.
+const SEPARATOR_AT: usize = 8;
 /// The identity field is `uniq:ver` on macOS and `-` on Linux; the other form is an error there.
 pub(crate) const IDENTITY_PRESENT: bool = cfg!(target_os = "macos");
 
@@ -44,6 +45,9 @@ pub(crate) struct ShimArgs {
     pub(crate) cosca_euid: u32,
     /// `None`: search the shim's own `PATH`. `Some`: search this one; empty is a real, empty `PATH`.
     pub(crate) search_path: Option<OsString>,
+    /// What the search does at an entry it cannot examine: the command's
+    /// [`on_lookup_error`](crate::Command::on_lookup_error), as [`ErrorPolicy::to_wire`] spells it.
+    pub(crate) lookup_policy: ErrorPolicy,
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
 }
@@ -70,6 +74,8 @@ pub(crate) enum ShimArgsError {
     BadDir,
     #[error("malformed search path")]
     BadSearch,
+    #[error("malformed lookup policy")]
+    BadPolicy,
 }
 
 impl ShimArgs {
@@ -94,12 +100,13 @@ impl ShimArgs {
                 token
             }
         };
-        let before: [OsString; 5] = [
+        let before: [OsString; 6] = [
             self.dir.clone().into_os_string(),
             self.cosca_pid.to_string().into(),
             identity,
             self.cosca_euid.to_string().into(),
             search,
+            self.lookup_policy.to_wire(),
         ];
         debug_assert!(
             before
@@ -171,7 +178,7 @@ impl ShimArgs {
             return Err(ShimArgsError::EmbeddedNul);
         }
         // `fields[i]` is `argv[i + 2]`.
-        let [dir, pid, identity, euid, search, _separator, program, args @ ..] = fields else {
+        let [dir, pid, identity, euid, search, policy, _separator, program, args @ ..] = fields else {
             unreachable!("length checked above")
         };
         if !Path::new(dir).is_absolute() {
@@ -183,6 +190,7 @@ impl ShimArgs {
             cosca_identity: parse_identity(identity, identity_present)?,
             cosca_euid: decimal_u32(euid)?,
             search_path: parse_search(search)?,
+            lookup_policy: ErrorPolicy::from_wire(policy).ok_or(ShimArgsError::BadPolicy)?,
             program: program.clone(),
             args: args.to_vec(),
         })

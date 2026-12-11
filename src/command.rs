@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::command::flags::FlagsRequest;
 use crate::containment::{ContainMode, ContainRequest, Nesting};
 use crate::error::Error;
+use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio, Stdio};
 
 pub(crate) mod flags;
@@ -40,6 +41,9 @@ pub struct Command {
     /// before a `Child` exists; the `Child` then keeps it.
     elevation_report: Option<crate::elevation::ElevationReport>,
     flags: FlagsRequest,
+    /// What cosca's own program search does at a directory it cannot examine
+    /// ([`Command::on_lookup_error`]).
+    lookup_policy: ErrorPolicy,
     /// What the child's cooperative stop does ([`Command::graceful_stop`]).
     stop: crate::stop::StopAction,
     /// Which program the child's stop starts as the console-event proxy ([`Command::ctrl_proxy`]).
@@ -99,6 +103,7 @@ impl Default for Command {
             elevation_report: None,
             held: Vec::new(),
             flags: FlagsRequest::default(),
+            lookup_policy: ErrorPolicy::default(),
             stop: crate::stop::StopAction::default(),
             #[cfg(windows)]
             ctrl_proxy: Default::default(),
@@ -283,10 +288,10 @@ impl Command {
     /// judgement that scripts are unsafe — this crate's existing, separate batch-path
     /// rejection (CVE-2024-24576) is unaffected either way.
     ///
-    /// On Windows, a system or `PATH` directory whose candidate cannot be examined (access denied,
-    /// an unreachable share) ends a bare name's search with an error that names the candidate and
-    /// the directory, even if a later directory holds the program. A pathed name whose probe
-    /// fails ends with an error naming the candidate, and `name.exe` is not tried in its place.
+    /// On Windows, under the default [`on_lookup_error`](Self::on_lookup_error), a system or `PATH`
+    /// directory whose candidate cannot be examined (access denied, an unreachable share) ends a bare
+    /// name's search with an error that names the candidate and the directory. A pathed name whose
+    /// probe fails ends with an error naming the candidate, and `name.exe` is not tried in its place.
     /// Either error takes its [`kind`](std::io::Error::kind) from the OS error down its
     /// [`source()`](std::error::Error::source) chain.
     ///
@@ -313,9 +318,9 @@ impl Command {
     ///   no executable format and has no `#!` line fails with `ENOEXEC` on Linux, and is not handed to
     ///   `/bin/sh`. (On macOS std's own launch still hands it to `/bin/sh`.) A file removed after the
     ///   search fails the spawn with `ENOENT`, after the child exists.
-    /// - A candidate that cannot be examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends
-    ///   the search with an error that names the entry and the candidate, even if a later directory holds
-    ///   the program. The top [`std::io::Error`] has no OS code of its own
+    /// - Under the default [`on_lookup_error`](Self::on_lookup_error), a candidate that cannot be
+    ///   examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends the search with an error
+    ///   that names the entry and the candidate. The top [`std::io::Error`] has no OS code of its own
     ///   ([`first_os_code`](crate::error::first_os_code) finds the cause's) and takes its
     ///   [`kind`](std::io::Error::kind) from the cause. Only a definite absence, `ENOENT` or `ENOTDIR`,
     ///   goes on. A name given with a path has no `PATH` entry to name, so its error is the OS's own,
@@ -424,6 +429,29 @@ impl Command {
         self
     }
 
+    /// What cosca's own search for the program does at a directory it cannot examine, and how a
+    /// search that passed over one and found nothing ends. Default [`ErrorPolicy::STOP`]: the search
+    /// ends with that directory's error, even if a later directory holds the program.
+    ///
+    /// It governs the search of a bare name's `PATH` (on Windows also the system directories) that
+    /// cosca makes, in the spawn and in [elevation](Self::elevate)'s detection of its front (`sudo`,
+    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. These searches are
+    /// not cosca's, and ignore it too:
+    ///
+    /// - on Windows, the program of an unelevated spawn that sets neither
+    ///   [`executable`](Self::executable) nor [`raw_executable`](Self::raw_executable) and maps no
+    ///   descriptor from 3 up: std spawns it, and searches by its own rules;
+    /// - the elevated program, which the front (`sudo`, `doas`, `pkexec`, `osascript`, and on Windows
+    ///   the consent launch) looks up itself.
+    pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
+        self.lookup_policy = policy;
+        self
+    }
+
+    pub(crate) fn lookup_policy(&self) -> &ErrorPolicy {
+        &self.lookup_policy
+    }
+
     pub(crate) fn input(&self) -> &CommandInput {
         &self.input
     }
@@ -516,11 +544,18 @@ impl Command {
         self.fd(Fd::STDERR, target)
     }
 
+    /// Set the child's variable `k` to `v`.
+    ///
+    /// A spawn refuses a pair no child can read back with
+    /// [`std::io::ErrorKind::InvalidInput`], before any child exists: a NUL in `k` or `v`, an empty
+    /// `k`, or a `k` with `=` after its first character (a child's name ends at that `=`). A leading
+    /// `=` is allowed, because Windows keeps each drive's directory under a name such as `=C:`.
     pub fn env(&mut self, k: impl Into<OsString>, v: impl Into<OsString>) -> &mut Command {
         self.env_ops.push(EnvOp::Set(k.into(), v.into()));
         self
     }
 
+    /// [`env`](Self::env) for each pair, in order.
     pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Command
     where
         I: IntoIterator<Item = (K, V)>,
@@ -1084,7 +1119,7 @@ impl Command {
     /// arm sets its own, and the POSIX arms sanitize theirs), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
-    /// cwd, containment, kill-on-drop and the creation flags. It leaves the elevation request off,
+    /// cwd, containment, kill-on-drop, the creation flags and the lookup policy. It leaves the elevation request off,
     /// so spawning it cannot elevate again, and the executable, the held files and the fd-marker
     /// suppression at their defaults: an elevation refuses a caller's `executable`, and only a
     /// wrapper's command is given the others.
@@ -1106,6 +1141,7 @@ impl Command {
             fd_marker_suppressed: false,
             elevation_report: Some(report),
             flags: self.flags,
+            lookup_policy: self.lookup_policy.clone(),
             stop: self.stop.clone(),
             #[cfg(windows)]
             ctrl_proxy: std::sync::Arc::clone(&self.ctrl_proxy),

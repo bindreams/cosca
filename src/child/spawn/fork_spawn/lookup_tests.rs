@@ -363,7 +363,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     let (env, _) = child_env::child_env_of(&cmd, std::env::vars_os().collect());
     let exec = super::super::invocation(&cmd)
         .expect("an invocation")
-        .find(child_env::path_of(&env))
+        .find(&env, cmd.lookup_policy())
         .expect("the search finds the file");
     assert_eq!(
         Path::new(&exec.program),

@@ -17,7 +17,7 @@
 //!
 //! # Answers
 //!
-//! - `Ok(Some(target))`: the file, and the directory a spawn runs it in ([`Target`]).
+//! - `Ok(Some(target))`: the file, the directory a spawn runs it in, and the name's kind ([`Target`]).
 //! - `Ok(None)`: a miss. The name was searched and no candidate exists. A spawn reports a miss as
 //!   [`std::io::ErrorKind::NotFound`].
 //! - [`std::io::ErrorKind::InvalidInput`]: the name was refused on its shape and nothing was looked
@@ -61,22 +61,28 @@
 //!
 //! # Spawns that use this lookup
 //!
-//! On Windows, the raw `CreateProcessW` backend looks up a command's program with `find`'s rules
-//! under [`ErrorPolicy::STOP`], and runs it in the directory `find` returns, when the program is
-//! set by [`executable`](crate::Command::executable), or is `argv[0]` of a command that maps a
-//! descriptor from 3 up. An unelevated command with neither, and no
+//! Each search below runs under the command's policy,
+//! [`on_lookup_error`](crate::Command::on_lookup_error) (default [`ErrorPolicy::STOP`]).
+//!
+//! On Windows, the raw `CreateProcessW` backend looks up a command's program with `find`, and runs it
+//! in the directory `find` returns, when the program is set by
+//! [`executable`](crate::Command::executable), or is `argv[0]` of a command that maps a descriptor
+//! from 3 up. An unelevated command with neither, and no
 //! [`raw_executable`](crate::Command::raw_executable), is spawned by std, which searches by its own
-//! rules, the app directory included. On Linux and macOS an unelevated spawn finds its program by
-//! the same search under `STOP`, and elevation detects `sudo`, `doas` and `pkexec` with `find` on
-//! this process's `PATH`.
+//! rules, the app directory included. On Linux and macOS an unelevated spawn finds its program with
+//! `find` over the child's environment, and elevation detects `sudo`, `doas` and `pkexec` with `find`
+//! on this process's `PATH`.
 
 // Maintainer notes.
 //
-// The one search is the private `search`, which the host's `find` and the unix spawn's
-// `posix::lookup` drive. Each of those fronts first makes the name's `refusal`, before it reads or
-// completes the base, then `check_base`, which makes the refusals that depend on the base before
-// it probes the base; `search` asserts the refusals were made and reads no base. `classify` makes
-// the name's refusal. `search` is byte-level and takes its grammar as `ResolveInput::windows`
+// The one search is the private `search`, which the host's `find` drives; every spawn that searches
+// calls `find`, except that the Windows raw spawn calls its body, `windows::find_in`, with the
+// spawn's own reading of this process's environment, so its child's block and its base's `=X:` come
+// from one read. A spawn checks its command's pairs once, at its entry, and `find` checks the pairs it
+// is handed. Each host's `find` first makes the name's `refusal`, before
+// it reads or completes the base, then `check_base`, which makes the refusals that depend on the base
+// before it probes the base; `search` asserts the refusals were made and reads no base. `classify`
+// makes the name's refusal. `search` is byte-level and takes its grammar as `ResolveInput::windows`
 // rather than using `std::path`, whose parsing is host-specific (`Path::new("C:tool").prefix()` is
 // `None` off Windows), and the OS state it needs (system directories, normalisation, a drive's
 // directory) as `ResolveInput`'s closures, so both grammars' rules run from any host.
@@ -99,6 +105,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod drive_relative;
+pub(crate) mod env;
 pub(crate) mod exact;
 pub(crate) mod join;
 mod policy;
@@ -138,14 +145,19 @@ pub fn classify(program: &OsStr) -> Result<NameKind, Error> {
     if let Some(refused) = refusal(program, windows) {
         return Err(refused);
     }
-    Ok(match shape(program, windows) {
+    Ok(name_kind(program, windows))
+}
+
+/// How `program`, which [`refusal`] accepts, names its file.
+fn name_kind(program: &OsStr, windows: bool) -> NameKind {
+    match shape(program, windows) {
         Shape::BareName => NameKind::Bare,
         Shape::Located if needs_base(program, windows) => NameKind::Relative,
         Shape::Located => NameKind::Absolute,
-    })
+    }
 }
 
-/// The file a lookup resolved, and the directory a spawn runs it in.
+/// The file a lookup resolved, the directory a spawn runs it in, and how the name named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     /// The candidate that matched. For a bare name, the file found. For a located name on POSIX, the
@@ -158,6 +170,8 @@ pub struct Target {
     /// process's directory, read once, for `None`). POSIX: the base as given, nothing read; `None` is
     /// the directory the OS reads itself.
     pub dir: Option<PathBuf>,
+    /// How the program named the file, as [`classify`] says: a bare name's file was searched for.
+    pub kind: NameKind,
 }
 
 /// The file `program` resolves to, as a spawn of a [`Command`](crate::Command) with
@@ -179,9 +193,8 @@ pub struct Target {
 ///
 /// `env` is the child's whole environment, as name and value pairs: `PATH` is the first pair named
 /// exactly `PATH` on POSIX, and the first that Windows' own comparison matches there, as are the
-/// `=X:` entries a Windows drive-relative name is completed from. A NUL in a pair is `InvalidInput`,
-/// before the search. A spawn refuses such an environment too, on Windows before its lookup; on Linux
-/// and macOS it refuses it after the lookup, so a lookup error or miss is what that spawn reports.
+/// `=X:` entries a Windows drive-relative name is completed from. A pair no child can be given (see
+/// [`Command::env`](crate::Command::env)) is `InvalidInput`, before the search.
 ///
 /// # Errors
 ///
@@ -200,10 +213,13 @@ pub struct Target {
 /// # fn main() -> Result<(), cosca::error::Error> {
 /// let program = OsStr::new("tool");
 /// let base = Path::new("/srv/app");
-/// let found = lookup::find(program, Some(base), std::env::vars_os(), &ErrorPolicy::default())?;
-/// match lookup::classify(program)? {
-///     NameKind::Bare => println!("searched: {:?}", found.map(|t| t.file)),
-///     NameKind::Relative | NameKind::Absolute => println!("named: {:?}", found.map(|t| t.file)),
+/// match lookup::find(program, Some(base), std::env::vars_os(), &ErrorPolicy::default())? {
+///     Some(target) if target.kind == NameKind::Bare => println!("found on PATH: {:?}", target.file),
+///     Some(target) => println!("named: {:?}", target.file),
+///     None => match lookup::classify(program)? {
+///         NameKind::Bare => println!("not on PATH"),
+///         NameKind::Relative | NameKind::Absolute => println!("no such file"),
+///     },
 /// }
 /// # Ok(())
 /// # }
@@ -258,7 +274,7 @@ pub(crate) struct ResolveInput<'a> {
     /// On the Windows grammar it must be fully qualified: the caller completes it as Win32 does
     /// (`windows::complete_on`), since that needs this process's cwd, which this module
     /// does not read. On the POSIX grammar a relative base is probed as given and `None` is the
-    /// inherited directory: see `posix::lookup`.
+    /// inherited directory: see `posix::find`.
     ///
     /// On the Windows grammar `None` is allowed only for a name [`needs_base`] says needs none,
     /// which then reads nothing; for any other name it is a contract violation and panics.
@@ -1158,7 +1174,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
             // POSIX: probed as given. The OS reads a relative base against the directory this
             // process inherited, with no path of it, which is the directory the child reads the
             // name against (it `chdir`s into `cwd` itself, so the name is not joined to `cwd`
-            // again: the caller keeps the name, see `posix::lookup`).
+            // again: the spawn keeps the name, see `Invocation::find`).
             Some(cwd) if !input.windows => cwd.to_path_buf(),
             Some(cwd) => unreachable!("a Windows base must be fully qualified: {cwd:?}"),
             None if !input.windows => PathBuf::new(),
@@ -1271,7 +1287,7 @@ pub(crate) mod lookup_tests;
 
 #[cfg(test)]
 #[path = "lookup_base_tests.rs"]
-mod lookup_base_tests;
+pub(crate) mod lookup_base_tests;
 
 #[cfg(test)]
 #[path = "lookup_classify_tests.rs"]
@@ -1279,4 +1295,4 @@ mod lookup_classify_tests;
 
 #[cfg(all(test, windows))]
 #[path = "lookup_windows_tests.rs"]
-mod lookup_windows_tests;
+pub(crate) mod lookup_windows_tests;

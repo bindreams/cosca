@@ -120,6 +120,13 @@ fn a_program_that_names_no_file_is_einval() {
     }
 }
 
+/// A `PATH` entry no search can examine, whoever runs it (`ELOOP`): a symlink to itself.
+fn looping_entry(root: &Path) -> PathBuf {
+    let entry = root.join("loop");
+    std::os::unix::fs::symlink("loop", &entry).unwrap();
+    entry
+}
+
 /// A `PATH` entry the lookup cannot examine ends the search with the OS code on the wire and the
 /// entry and the candidate in what the shim writes: its stderr line and its log.
 ///
@@ -127,8 +134,7 @@ fn a_program_that_names_no_file_is_einval() {
 #[skuld::test]
 fn an_unexaminable_entry_is_named_in_what_the_shim_writes() {
     let root = tempfile::tempdir().unwrap();
-    let looping = root.path().join("loop");
-    std::os::unix::fs::symlink("loop", &looping).unwrap();
+    let looping = looping_entry(root.path());
     let open = root.path().join("open");
     std::fs::create_dir(&open).unwrap();
     script(&open, "tool", &root.path().join("ran"), 0o755);
@@ -150,6 +156,29 @@ fn an_unexaminable_entry_is_named_in_what_the_shim_writes() {
             );
         }
     }
+}
+
+/// The shim searches under the lookup policy it is told: under `PASS_OVER_ANY` it passes over an entry
+/// it cannot examine and runs the program in the entry after it.
+///
+/// Mutant: the shim searches under `STOP`, whatever it is told.
+#[skuld::test]
+fn the_shim_searches_under_the_lookup_policy_it_is_told() {
+    let root = tempfile::tempdir().unwrap();
+    let looping = looping_entry(root.path());
+    let open = root.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    let marker = root.path().join("ran");
+    script(&open, "tool", &marker, 0o755);
+    let path = std::env::join_paths([&looping, &open]).unwrap();
+
+    let (outcome, _) = outcome_of(
+        Spec::new("tool", &[])
+            .search_path(path)
+            .lookup_policy(crate::lookup::ErrorPolicy::PASS_OVER_ANY),
+    );
+    assert_eq!(outcome, LinkOutcome::Exited(0));
+    assert!(marker.exists(), "the program after the entry did not run");
 }
 
 /// The signal masks of a program that prints `/proc/self/status`.

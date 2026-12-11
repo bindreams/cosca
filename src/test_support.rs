@@ -64,10 +64,10 @@ pub(crate) fn program(
     cmd: &crate::Command,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> crate::child::spawn::program::Program {
-    use crate::child::spawn::{child_env, invocation, program::Program};
+    use crate::child::spawn::{invocation, program::Program};
 
     let exec = invocation(cmd)
-        .and_then(|invocation| invocation.find(child_env::path_of(&env)))
+        .and_then(|invocation| invocation.find(&env, cmd.lookup_policy()))
         .expect("the program is found");
     Program::of(&exec, env).expect("no NUL")
 }

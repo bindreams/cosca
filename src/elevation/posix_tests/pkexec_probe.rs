@@ -164,6 +164,7 @@ fn detect_stores_the_pkexec_it_probed() {
     let probed = std::cell::RefCell::new(None);
     let host = detect_with(
         Some(bin.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(Backend::Pkexec, Auth::Gui),
@@ -221,6 +222,7 @@ fn detect_opens_and_probes_only_for_a_request_that_launches_pkexec() {
         let case = format!("{os:?} {request:?} elevated {elevated}");
         let host = detect_with(
             Some(bin.as_os_str()),
+            &crate::lookup::ErrorPolicy::STOP,
             os,
             elevated,
             &request,
@@ -254,6 +256,7 @@ fn a_pkexec_that_cannot_be_canonicalised_is_unexamined_and_not_probed() {
     let (_root, bin, _real) = linked_pkexec();
     let host = detect_with(
         Some(bin.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(Backend::Pkexec, Auth::Gui),
@@ -287,6 +290,7 @@ fn a_canonical_path_that_is_a_symlink_is_not_pinned() {
     let (_root, bin, _real) = linked_pkexec();
     let host = detect_with(
         Some(bin.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(Backend::Pkexec, Auth::Gui),
@@ -322,6 +326,7 @@ fn a_fifo_at_the_canonical_path_is_not_pinned() {
     );
     let host = detect_with(
         Some(bin.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(Backend::Pkexec, Auth::Gui),

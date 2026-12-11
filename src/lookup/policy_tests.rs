@@ -48,3 +48,11 @@ fn passes_over_by_raw_code() {
         assert_eq!(policy.passes_over(&error), want, "{policy:?}, {error}");
     }
 }
+
+/// Mutant: `with_miss` ignores its argument.
+#[skuld::test]
+fn with_miss_sets_the_miss_of_a_pass_over_policy() {
+    let policy = ErrorPolicy::pass_over([13]).with_miss(MissKind::FirstError);
+    assert_eq!(policy.miss(), MissKind::FirstError);
+    assert_ne!(policy, ErrorPolicy::pass_over([13]));
+}

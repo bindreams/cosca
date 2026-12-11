@@ -79,6 +79,7 @@ impl Command {
         self.inner.fd(slot, t)?;
         Ok(self)
     }
+    /// Mirrors [`cosca::Command::env`](crate::Command::env), whose pairs a spawn refuses.
     pub fn env(&mut self, k: impl Into<std::ffi::OsString>, v: impl Into<std::ffi::OsString>) -> &mut Command {
         self.inner.env(k, v);
         self
@@ -111,6 +112,13 @@ impl Command {
         self.inner.kill_on_drop(yes);
         self
     }
+    /// Async mirror of [`Command::on_lookup_error`](crate::Command::on_lookup_error): what cosca's own
+    /// search for the program does at a directory it cannot examine.
+    pub fn on_lookup_error(&mut self, policy: crate::lookup::ErrorPolicy) -> &mut Command {
+        self.inner.on_lookup_error(policy);
+        self
+    }
+
     /// Contain the child's tree with the strongest mechanism the host offers, or fail the spawn
     /// with [`Error::Containment`](crate::error::Error::Containment): this is
     /// [`ContainMode::Strongest`](crate::ContainMode::Strongest), as for

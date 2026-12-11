@@ -33,6 +33,7 @@ pub(crate) fn shim_args(program: &[u8], rest: &[&[u8]]) -> ShimArgs {
         }),
         cosca_euid: 1000,
         search_path: None,
+        lookup_policy: crate::lookup::ErrorPolicy::STOP,
         program: OsString::from_vec(program.to_vec()),
         args: rest.iter().map(|a| OsString::from_vec(a.to_vec())).collect(),
     }

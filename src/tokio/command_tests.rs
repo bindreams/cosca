@@ -32,6 +32,16 @@ fn get_contain_mode_mirrors_the_sync_command() {
     assert_eq!(cmd.get_contain_mode(), Some(ContainMode::BestEffort));
 }
 
+/// Mutant: the async setter does not reach the sync command.
+#[skuld::test]
+fn on_lookup_error_mirrors_the_sync_command() {
+    use crate::lookup::ErrorPolicy;
+    let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+    assert_eq!(cmd.inner.lookup_policy(), &ErrorPolicy::STOP);
+    cmd.on_lookup_error(ErrorPolicy::PASS_OVER_DENIED);
+    assert_eq!(cmd.inner.lookup_policy(), &ErrorPolicy::PASS_OVER_DENIED);
+}
+
 /// The run-to-completion helpers' futures are `Send`, so a caller can `tokio::spawn` them: the
 /// teardown they await on a failure holds the child's resources across its waits.
 ///

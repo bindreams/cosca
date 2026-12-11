@@ -23,9 +23,7 @@ pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-#[cfg(windows)]
-use crate::command::EnvOp;
-use crate::command::{Command, CommandInput};
+use crate::command::{Command, CommandInput, EnvOp};
 use crate::elevation::front::TrackedKind;
 #[cfg(unix)]
 use crate::error::ChildFate;
@@ -76,6 +74,13 @@ fn spawn_over(
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
+    // Once, before the routes split (elevated or not, then the backends): routes whose search reads
+    // no pair would otherwise skip the check.
+    for op in cmd.env_ops() {
+        if let EnvOp::Set(key, value) = op {
+            crate::lookup::env::ensure_child_pair(key, value).not_started()?;
+        }
+    }
     let kill_on_drop = cmd.kill_on_drop_flag();
     // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
@@ -98,7 +103,7 @@ fn spawn_over(
                 mut derived,
                 password_write,
                 backend_path,
-            } = crate::elevation::posix::rewrite(cmd, child_env::path_of(&inherited)).not_started()?;
+            } = crate::elevation::posix::rewrite(cmd, crate::lookup::env::path_of(&inherited)).not_started()?;
             // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
             // derived command carries, and by `finish_elevated`, from the report the child carries.
             // The derived program IS the backend; remap an exec failure to
@@ -641,7 +646,7 @@ fn spawn_reported(
         // with nothing to tear down.
         let exec = invocation(cmd)
             .not_started()?
-            .find(child_env::path_of(&env))
+            .find(&env, cmd.lookup_policy())
             .not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
@@ -1298,7 +1303,7 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation(cmd)?;
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
-    let invocation = invocation.find(child_env::path_of(env))?;
+    let invocation = invocation.find(env, cmd.lookup_policy())?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
     #[cfg(target_os = "macos")]

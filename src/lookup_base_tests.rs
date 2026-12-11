@@ -360,8 +360,8 @@ fn loop_then_open() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 /// A `chmod 0o000` directory, and the guard that unlocks it on drop.
 #[cfg(unix)]
-struct Locked(
-    PathBuf,
+pub(crate) struct Locked(
+    pub(crate) PathBuf,
     #[allow(dead_code, reason = "held for its drop, which restores the directory's mode")]
     crate::test_child::RestoreMode,
 );
@@ -383,7 +383,7 @@ impl Locked {
 /// empty directory. Callers therefore run in a fixture [`crate::test_child::run_fixture`] started
 /// without it, and the precondition is asserted.
 #[cfg(unix)]
-fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf) {
+pub(crate) fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf) {
     let root = crate::test_child::fixture_scratch_tempdir();
     let locked = root.path().join("locked");
     let open = root.path().join("open");
@@ -630,7 +630,7 @@ fn fixture_a_denied_entry_stops_a_posix_search_with_permission_denied() {
     }
     let (_root, locked, open) = locked_then_open();
     let path = std::env::join_paths([&locked.0, &open]).unwrap();
-    match super::posix::lookup(Path::new("tool.exe"), None, Some(&path)) {
+    match find(OsStr::new("tool.exe"), None, [("PATH", &path)], &ErrorPolicy::STOP) {
         Err(e @ Error::Io(_)) => {
             assert_eq!(crate::error::first_os_code(&e), Some(libc::EACCES), "{e}");
             let Error::Io(io) = &e else { unreachable!() };
@@ -660,7 +660,12 @@ fn fixture_a_directory_that_cannot_be_searched_is_permission_denied_for_a_locate
         return; // picked up by an ordinary suite run — deliberately inert
     }
     let (_root, locked, _open) = locked_then_open();
-    match super::posix::lookup(Path::new("./tool.exe"), Some(&locked.0), None) {
+    match find(
+        OsStr::new("./tool.exe"),
+        Some(&locked.0),
+        std::iter::empty::<(&str, &str)>(),
+        &ErrorPolicy::STOP,
+    ) {
         Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e:?}"),
         other => panic!("a directory that cannot be searched must be the error: {other:?}"),
     }

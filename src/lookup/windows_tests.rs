@@ -1,11 +1,8 @@
 use super::windows_completion_tests::empty_env;
 use super::*;
-use crate::child::spawn::windows_raw::env_block::ChildEnv;
-use crate::command::EnvOp;
 use crate::lookup::lookup_tests::assert_refused_on_shape;
-use crate::lookup::{no_system_dirs, ErrorPolicy, Target};
+use crate::lookup::{no_system_dirs, ErrorPolicy, NameKind, Target};
 use std::cell::Cell;
-use std::ffi::OsString;
 
 /// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
 fn no_query() -> Result<Vec<PathBuf>, Error> {
@@ -17,6 +14,24 @@ fn other_drive(path: &Path) -> char {
     match path.to_str().unwrap().chars().next().unwrap().to_ascii_uppercase() {
         'Q' => 'R',
         _ => 'Q',
+    }
+}
+
+/// A found target says how its name named the file, as [`classify`](crate::lookup::classify) does.
+///
+/// Mutant: `find` fills the wrong kind.
+#[skuld::test]
+fn a_found_target_carries_the_kind_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("cosca_kind_tool.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    for (program, kind) in [
+        (OsStr::new("cosca_kind_tool"), NameKind::Bare),
+        (OsStr::new(r".\cosca_kind_tool"), NameKind::Relative),
+        (tool.as_os_str(), NameKind::Absolute),
+    ] {
+        let found = find(program, Some(dir.path()), [("PATH", dir.path())], &ErrorPolicy::STOP).unwrap();
+        assert_eq!(found.map(|target| target.kind), Some(kind), "{program:?}");
     }
 }
 
@@ -58,6 +73,7 @@ fn drive_dir_probed_once_for_base_and_program() {
         Some(Target {
             file: dir.path().join("tool.exe"),
             dir: Some(dir.path().join("sub")),
+            kind: NameKind::Relative,
         })
     );
     assert_eq!(PROBES.with(Cell::get), 1);
@@ -93,8 +109,96 @@ fn process_cwd_read_once() {
         Some(Target {
             file: dir.path().join(r"bin\tool"),
             dir: Some(dir.path().to_path_buf()),
+            kind: NameKind::Relative,
         })
     );
+}
+
+/// [`find_with`] of `program` from `base`, in a child environment of `pairs`, with this process's cwd
+/// `cwd`: the target, and how many times the cwd was read.
+fn find_from(program: &str, base: Option<&Path>, pairs: &[(&str, &Path)], cwd: &Path) -> (Option<Target>, u32) {
+    let reads = Cell::new(0);
+    let got = find_with(
+        OsStr::new(program),
+        base,
+        &EnvSnapshot::from_pairs(pairs.iter().copied()).unwrap(),
+        &ErrorPolicy::STOP,
+        Host::live(
+            &mut || {
+                reads.set(reads.get() + 1);
+                Ok(cwd.to_path_buf())
+            },
+            &empty_env(),
+        ),
+    )
+    .unwrap();
+    (got, reads.get())
+}
+
+/// The child's directory is the base completed against one read of this process's cwd, or that read
+/// with no base, whatever the program; the program is found from the same read.
+///
+/// Mutant: the cwd is read again for the program, or a bare name's directory is left unread.
+#[skuld::test]
+fn one_read_of_the_cwd_is_the_directory_and_the_base_of_the_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("tool.exe"), b"x").unwrap();
+    for (program, base, want_dir) in [
+        (r".\tool.exe", Some(Path::new("sub")), &sub),
+        (r"sub\tool.exe", None, &dir.path().to_path_buf()),
+        ("cmd", None, &dir.path().to_path_buf()),
+    ] {
+        let (got, reads) = find_from(program, base, &[], dir.path());
+        let got = got.unwrap_or_else(|| panic!("{program}: found"));
+        assert_eq!(reads, 1, "{program}");
+        assert_eq!(got.dir.as_ref(), Some(want_dir), "{program}");
+        if program != "cmd" {
+            assert_eq!(got.file, sub.join("tool.exe"), "{program}");
+        }
+    }
+}
+
+/// A drive-relative name on the drive of the child's directory is appended to that directory: the
+/// base's, else this process's cwd.
+///
+/// Mutant: the name is completed against this process's cwd whatever the base.
+#[skuld::test]
+fn a_drive_relative_name_on_the_childs_drive_is_completed_against_its_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let t = &dir.path().to_str().unwrap()[..2];
+    let program = format!("{t}tool");
+    let want = dir.path().join("tool.exe");
+    let (based, _) = find_from(&program, Some(dir.path()), &[], elsewhere.path());
+    assert_eq!(based.map(|t| t.file), Some(want.clone()), "with a base");
+    let (unbased, _) = find_from(&program, None, &[], dir.path());
+    assert_eq!(unbased.map(|t| t.file), Some(want), "without one");
+}
+
+/// This process's cwd is no source for another drive: with the base on no drive (verbatim) and no
+/// `=X:` in the child's environment, `X:tool` is not appended to this process's directory on `X:`,
+/// though it holds the file. With the variable set it is found: the control.
+///
+/// Mutant: the name is appended to this process's cwd.
+#[skuld::test]
+fn a_drive_relative_name_does_not_read_this_processs_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
+    let t = &dir.path().to_str().unwrap()[..2];
+    assert!(
+        !Path::new(&format!(r"{t}\tool.exe")).exists(),
+        "precondition: the root of {t} holds no tool.exe"
+    );
+    let on_no_drive = PathBuf::from(format!(r"\\?\{}", dir.path().display()));
+    let program = format!("{t}tool");
+    let (got, _) = find_from(&program, Some(&on_no_drive), &[], dir.path());
+    assert_eq!(got, None, "with no ={t}");
+    let var = format!("={t}");
+    let (got, _) = find_from(&program, Some(&on_no_drive), &[(&var, dir.path())], dir.path());
+    assert_eq!(got.map(|t| t.file), Some(dir.path().join("tool.exe")), "with ={t}");
 }
 
 /// A relative base is completed against this process's cwd, and is not where a bare name is looked
@@ -124,6 +228,7 @@ fn relative_base_is_completed() {
         Some(Target {
             file: on_path.path().join("tool.exe"),
             dir: Some(cwd.path().join("sub")),
+            kind: NameKind::Bare,
         })
     );
 }
@@ -288,6 +393,34 @@ fn find_refuses_a_nul_in_the_environment() {
     }
 }
 
+/// The public `find` refuses a pair whose name is empty or holds `=` after its first character,
+/// though the program is on `PATH`, and accepts `=C:`, the name Windows keeps drive C's directory
+/// under.
+///
+/// Mutant: `find` does not refuse such a pair, so the program is found.
+#[skuld::test]
+fn find_refuses_a_pair_a_child_cannot_be_given() {
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(bin.path().join("tool.exe"), b"x").unwrap();
+    let bin = bin.path().as_os_str();
+    let find_among = |key: &str, value: &str| {
+        find(
+            OsStr::new("tool"),
+            None,
+            [(OsStr::new("PATH"), bin), (OsStr::new(key), OsStr::new(value))],
+            &ErrorPolicy::STOP,
+        )
+    };
+    for (key, value) in [("PATH=/x", "y"), ("", "y")] {
+        match find_among(key, value) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{key:?}: {e}"),
+            other => panic!("{key:?}: expected Io(InvalidInput), got {other:?}"),
+        }
+    }
+    let found = find_among("=C:", r"C:\").unwrap().expect("tool.exe is on PATH");
+    assert_eq!(found.file, Path::new(bin).join("tool.exe"));
+}
+
 // Lookup rules, through `find_with` =====
 
 /// [`find_with`] over this process's real state, for a child with the environment `env`: the file.
@@ -297,20 +430,17 @@ fn find_real(program: &Path, base: Option<&Path>, env: &EnvSnapshot) -> Result<O
         base,
         env,
         &ErrorPolicy::STOP,
-        Host {
-            process_cwd: &mut || std::env::current_dir().map_err(Error::Io),
-            process_env: &EnvSnapshot::read()?,
-            system_dirs: &windows_system_dirs,
-            is_dir: Path::is_dir,
-        },
+        Host::live(
+            &mut || std::env::current_dir().map_err(Error::Io),
+            &EnvSnapshot::read()?,
+        ),
     )
     .map(|found| found.map(|t| t.file))
 }
 
-/// [`find_real`] for a child given `ops` over this process's environment, as a spawn builds it.
-fn find_with_ops(program: &Path, base: Option<&Path>, ops: &[EnvOp]) -> Result<Option<PathBuf>, Error> {
-    let child = ChildEnv::capture(&EnvSnapshot::read()?, ops).into_block()?;
-    find_real(program, base, &EnvSnapshot::from_block(child))
+/// [`find_real`] for a child given this process's environment.
+fn find_inherited(program: &Path, base: Option<&Path>) -> Result<Option<PathBuf>, Error> {
+    find_real(program, base, &EnvSnapshot::read()?)
 }
 
 /// [`find_with`] from the fully qualified `base`, which reads nothing of this process's, searching
@@ -348,7 +478,7 @@ fn find_in(
 #[skuld::test]
 fn resolve_an_absolute_path_to_an_existing_image_yields_that_path() {
     let me = std::env::current_exe().unwrap();
-    assert_eq!(find_with_ops(&me, None, &[]).unwrap(), Some(me));
+    assert_eq!(find_inherited(&me, None).unwrap(), Some(me));
 }
 
 /// `shape("")` is a bare name, and the `.exe` rule turned it into the single candidate `.exe`, so
@@ -395,123 +525,13 @@ fn resolve_bare_extensionless_name_appends_exe() {
     // Pins the `.exe`-append rule only, not which directory supplies the match: `cmd` lives in
     // `System32`, so system-directory search (`crate::lookup::ResolveInput::system_dirs`) may
     // satisfy it before the ambient `PATH` is ever consulted.
-    let p = find_with_ops(std::path::Path::new("cmd"), None, &[])
+    let p = find_inherited(std::path::Path::new("cmd"), None)
         .unwrap()
         .expect("found");
     assert!(
         p.is_absolute() && p.exists() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
         "{p:?}"
     );
-}
-// ── The lookup honors the CHILD's PATH, not the ambient one ──────────────────
-//
-// `path_var`'s own doc (`crate::lookup::ResolveInput::path_var`) promises "the PATH the CHILD
-// will see, after env()/env_clear()", so the lookup must search the environment `Command::env_ops()`
-// give the child rather than reading `std::env::var_os("PATH")`. cosca's std backend already threads `env_ops`
-// onto the child correctly (`apply_env` in `child::spawn.rs`); the raw backend must match it, not
-// silently search the PARENT's PATH while the child would see a different one.
-#[skuld::test]
-fn find_honors_an_env_set_path_override() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_path.exe")).unwrap();
-    let want = dir.path().join("sp_env_path.exe");
-    // Positive control: with no env ops, the fabricated name is not on the ambient PATH at all, so
-    // a pass below cannot be an accident of the ambient PATH already containing it.
-    assert_eq!(
-        find_with_ops(std::path::Path::new("sp_env_path"), None, &[]).unwrap(),
-        None
-    );
-
-    let ops = [EnvOp::Set(
-        OsString::from("PATH"),
-        dir.path().as_os_str().to_os_string(),
-    )];
-    let got = find_with_ops(std::path::Path::new("sp_env_path"), None, &ops);
-    assert_eq!(
-        got.unwrap().expect("found").canonicalize().unwrap(),
-        want.canonicalize().unwrap()
-    );
-}
-#[skuld::test]
-fn find_path_key_match_is_case_insensitive() {
-    // Windows env var names are case-insensitive; `Command::env("Path", ...)` must override the
-    // same `PATH` the resolver consults, not silently coexist as a distinct key.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_path_ci.exe")).unwrap();
-    let want = dir.path().join("sp_env_path_ci.exe");
-    let ops = [EnvOp::Set(
-        OsString::from("Path"),
-        dir.path().as_os_str().to_os_string(),
-    )];
-    let got = find_with_ops(std::path::Path::new("sp_env_path_ci"), None, &ops);
-    assert_eq!(
-        got.unwrap().expect("found").canonicalize().unwrap(),
-        want.canonicalize().unwrap()
-    );
-}
-// A fabricated name, never "cmd" or another well-known system binary, is required by both tests
-// below, because the lookup searches Windows system directories ahead of PATH (see
-// `crate::lookup::ResolveInput::system_dirs`'s doc). `cmd` genuinely lives in `System32`, so it
-// keeps resolving there even with PATH fully cleared or removed, silently masking exactly the
-// PATH-defeat regression these two tests exist to catch — measured on real Windows CI, where a
-// `cmd`-based version of both tests returned `Ok("C:\\Windows\\system32\\cmd.exe")`. A name that
-// lives ONLY in a tempdir set as `PATH` removes that ambiguity.
-#[skuld::test]
-fn find_env_clear_defeats_ambient_path() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_clear.exe")).unwrap();
-    let set = [EnvOp::Set(
-        OsString::from("PATH"),
-        dir.path().as_os_str().to_os_string(),
-    )];
-    // Positive control: with PATH pointed at the fabricated name's directory, it resolves — so a
-    // failure below is really about env_clear, not merely that this name can never resolve.
-    assert!(find_with_ops(std::path::Path::new("sp_env_clear"), None, &set)
-        .unwrap()
-        .is_some());
-    // `Command::env_clear()` means the child sees NO environment at all, PATH included — the
-    // resolver must not silently fall back to searching the PARENT's PATH once the child's own is
-    // cleared.
-    //
-    // `[Set(PATH, dir), Clear]`, not bare `[Clear]`: if `Clear` stopped dropping the base, a bare
-    // `[Clear]` would leave the AMBIENT `PATH` in force, which never happens to contain this
-    // fabricated tempdir — so the miss would hold for the wrong reason. Setting PATH to a
-    // directory that WOULD resolve, then clearing it, means Clear must actually discard a PATH that
-    // works, mirroring the sibling `..._env_remove_path_defeats_ambient_path` test's shape below.
-    let got = find_with_ops(
-        std::path::Path::new("sp_env_clear"),
-        None,
-        &[
-            EnvOp::Set(OsString::from("PATH"), dir.path().as_os_str().to_os_string()),
-            EnvOp::Clear,
-        ],
-    );
-    assert_eq!(got.unwrap(), None);
-}
-#[skuld::test]
-fn find_env_remove_path_defeats_ambient_path() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_env_remove.exe")).unwrap();
-    let set = [EnvOp::Set(
-        OsString::from("PATH"),
-        dir.path().as_os_str().to_os_string(),
-    )];
-    // Positive control, same reasoning as the env_clear test above.
-    assert!(find_with_ops(std::path::Path::new("sp_env_remove"), None, &set)
-        .unwrap()
-        .is_some());
-    // `EnvOp::Remove` on the just-`Set` key (case-folded, per `Command::env_remove`'s contract)
-    // must take the child's PATH away again — the resolver must not keep searching a directory the
-    // env ops explicitly removed.
-    let got = find_with_ops(
-        std::path::Path::new("sp_env_remove"),
-        None,
-        &[
-            EnvOp::Set(OsString::from("PATH"), dir.path().as_os_str().to_os_string()),
-            EnvOp::Remove(OsString::from("path")),
-        ],
-    );
-    assert_eq!(got.unwrap(), None);
 }
 // ── The lookup's base ────────────────────────────────────────
 //
@@ -534,7 +554,7 @@ fn find_uses_the_given_base_not_the_process_cwd() {
     .unwrap();
 
     // Located name (contains a separator) — resolves against the given cwd with no PATH search.
-    let got = find_with_ops(std::path::Path::new("./sp_b1_helper.exe"), Some(cmd_dir.path()), &[]);
+    let got = find_inherited(std::path::Path::new("./sp_b1_helper.exe"), Some(cmd_dir.path()));
 
     assert_eq!(
         got.unwrap().expect("found").canonicalize().unwrap(),
@@ -573,7 +593,7 @@ fn fixture_find_falls_back_to_process_cwd() {
         want.is_file(),
         "the parent must have planted `sp_b1_fallback.exe` here: {want:?}"
     );
-    let got = find_with_ops(std::path::Path::new("./sp_b1_fallback.exe"), None, &[]);
+    let got = find_inherited(std::path::Path::new("./sp_b1_fallback.exe"), None);
 
     assert_eq!(
         got.unwrap().expect("found").canonicalize().unwrap(),

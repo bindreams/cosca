@@ -2448,3 +2448,98 @@ fn a_posix_argv_starts_with_the_name_executable_keeps_else_the_program() {
         );
     }
 }
+
+/// A pair no child can be given is the spawn's `InvalidInput`, before any child exists, on the
+/// routes whose program search reads no pair: `raw_executable` on Unix, and both Windows backends
+/// (the raw one searches the block it built, the std one leaves the search to std).
+///
+/// Mutant: the spawn does not check its command's pairs before its backends split.
+#[skuld::test]
+fn a_spawn_refuses_a_pair_no_child_can_be_given() {
+    let routes = || -> Vec<(&str, Command)> {
+        #[cfg(unix)]
+        {
+            let mut exact = crate::test_child::command(Console::Hidden);
+            exact.raw_executable("/bin/sh").args(["sh", "-c", "exit 0"]);
+            vec![("raw_executable", exact)]
+        }
+        #[cfg(windows)]
+        {
+            let mut raw = crate::test_child::command(Console::Hidden);
+            raw.executable("cmd").args(["cmd", "/C", "exit 0"]);
+            assert!(super::routes_to_raw_backend(&raw));
+            let mut std = crate::test_child::command(Console::Hidden);
+            std.args(["cmd", "/C", "exit 0"]);
+            assert!(!super::routes_to_raw_backend(&std));
+            vec![("raw backend", raw), ("std backend", std)]
+        }
+    };
+    for (key, value) in [("PATH=/x", "y"), ("", "y")] {
+        for (route, mut cmd) in routes() {
+            cmd.env(key, value);
+            match cmd.spawn() {
+                Err(e) => {
+                    let e = expect_not_started(e);
+                    assert!(
+                        matches!(e, Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+                        "{route}, {key:?}: got {e:?}"
+                    );
+                }
+                Ok(child) => {
+                    child.wait().expect("reap");
+                    panic!("{route}, {key:?}: the pair was given to a child");
+                }
+            }
+        }
+    }
+}
+
+/// An elevated spawn refuses such a pair as `InvalidInput` too, before its backend reads the
+/// command: on Unix whatever the sanitizer keeps (the default one refuses the name as `Unsupported`,
+/// an allowlist drops it unasked), on Windows before the elevation's own refusal of every `.env()`.
+/// The program is harmless wherever a mutant lets it run.
+///
+/// Mutant: the pair check runs only on the unelevated spawn.
+#[skuld::test]
+fn an_elevated_spawn_refuses_a_pair_no_child_can_be_given() {
+    let routes = || -> Vec<(&str, Command)> {
+        #[cfg(unix)]
+        {
+            use crate::elevation::{Auth, Backend, EnvSanitizer};
+            let elevated = || {
+                let mut cmd = crate::test_child::command(Console::Hidden);
+                cmd.args(["true"])
+                    .elevation_backend(Backend::Doas)
+                    .elevation_auth(Auth::NonInteractive);
+                cmd
+            };
+            let mut allowlist = elevated();
+            allowlist.sanitize_env(EnvSanitizer::allowlist(["LANG"]));
+            vec![
+                ("default sanitizer", elevated()),
+                ("allowlist without the name", allowlist),
+            ]
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = crate::test_child::command(Console::Hidden);
+            cmd.args([r"C:\Windows\System32\whoami.exe"]).elevate();
+            vec![("runas", cmd)]
+        }
+    };
+    let mut wrong = Vec::new();
+    for (key, value) in [("PATH=/x", "y"), ("", "y")] {
+        for (route, mut cmd) in routes() {
+            cmd.env(key, value);
+            match cmd.spawn() {
+                Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(e) => wrong.push(format!("{route}, {key:?}: got {e:?}")),
+                Ok(child) => {
+                    child.wait().expect("reap");
+                    wrong.push(format!("{route}, {key:?}: the pair was given to a child"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -181,10 +181,10 @@ fn the_containment_marker_is_named_as_std_names_it() {
     let std_name: Vec<_> = std_cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
     assert_eq!(std_name, [OsString::from(removed)], "std control");
 
-    let snapshot = env_snapshot::EnvSnapshot::from_block("A=1\0\0".encode_utf16().collect());
+    let snapshot = EnvSnapshot::from_block("A=1\0\0".encode_utf16().collect());
     let user_ops = [EnvOp::Remove(removed.into())];
     let ops = child_ops(&user_ops, true);
-    let block = env_block::ChildEnv::capture(&snapshot, &ops).into_block().unwrap();
+    let block = env_block::ChildEnv::capture(&snapshot, &ops).into_block();
     assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
 }
 
@@ -194,8 +194,7 @@ fn the_containment_marker_is_named_as_std_names_it() {
 /// `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
 #[skuld::test]
 fn a_contained_std_command_carries_the_readings_environment() {
-    let snapshot =
-        env_snapshot::EnvSnapshot::from_block("COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect());
+    let snapshot = EnvSnapshot::from_block("COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect());
     let reading = EnvReading {
         snapshot,
         marker_present: false,
@@ -511,37 +510,6 @@ fn a_high_fd_spawn_without_an_executable_is_gated_on_its_program_token() {
     }
 }
 
-/// The raw backend runs the child in the directory its image was resolved against: one read of the
-/// process cwd serves both, so a `set_current_dir` in between cannot split them.
-#[skuld::test]
-fn target_pins_the_resolved_directory_as_the_childs() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("sub")).unwrap();
-    std::fs::write(dir.path().join("sub").join("tool.exe"), b"x").unwrap();
-    for (cmd_cwd, want_dir) in [(Some("sub"), dir.path().join("sub")), (None, dir.path().to_path_buf())] {
-        let token = if cmd_cwd.is_some() {
-            r".\tool.exe"
-        } else {
-            r"sub\tool.exe"
-        };
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.executable(token).args([token]);
-        if let Some(c) = cmd_cwd {
-            cmd.current_dir(c);
-        }
-        let reads = std::cell::Cell::new(0);
-        let got = target_with(&cmd, &spawn_env(&cmd).unwrap(), || {
-            reads.set(reads.get() + 1);
-            Ok(dir.path().to_path_buf())
-        })
-        .unwrap();
-        assert_eq!(reads.get(), 1, "{cmd_cwd:?}");
-        assert_eq!(got.dir, Some(want_dir.clone()), "{cmd_cwd:?}");
-        let image = got.file;
-        assert!(image.starts_with(&want_dir), "{cmd_cwd:?}: {image:?}");
-    }
-}
-
 /// A share-less UNC `current_dir` is refused with `InvalidInput`, never a panic in the resolver.
 #[skuld::test]
 fn target_refuses_a_share_less_unc_current_dir() {
@@ -573,6 +541,42 @@ fn target_completes_an_exact_program_and_its_current_dir_from_one_read() {
     assert_eq!(got.file, Path::new(EXACT_CWD).join("tool.exe"));
 }
 
+/// A searched program's `current_dir` on another drive is completed from the spawn's own reading of
+/// this process's `=X:`, the reading its child's block came from, never from a second one.
+///
+/// Mutant: the search reads this process's environment again for the base's `=X:`.
+#[skuld::test]
+fn a_searched_programs_drive_relative_current_dir_is_completed_from_the_spawns_reading() {
+    let (dir, _, drive) = tool_in_a_directory();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let var = format!("={drive}");
+    assert_eq!(
+        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
+        None,
+        "precondition: this process has no {var}"
+    );
+    let cwd = std::env::current_dir().unwrap();
+    assert!(
+        !cwd.to_str().unwrap()[..2].eq_ignore_ascii_case(drive),
+        "precondition: this process's cwd {cwd:?} is not on {drive}"
+    );
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.executable(dir.path().join("tool.exe"))
+        .args(["tool"])
+        .current_dir(format!("{drive}sub"));
+    let env = SpawnEnv {
+        snapshot: EnvSnapshot::from_pairs([(var.as_str(), dir.path())]).unwrap(),
+        child: EnvSnapshot::from_pairs([] as [(&str, &str); 0]).unwrap(),
+        is_root: false,
+    };
+    let got = target_with(&cmd, &env, || panic!("a base on another drive reads no cwd")).map(|t| t.dir);
+    assert_eq!(
+        got.map_err(|e| e.to_string()),
+        Ok(Some(dir.path().join("sub"))),
+        "{drive}sub against the spawn's {var}"
+    );
+}
+
 /// `current_dir("")` gets one verdict on both arms: it names no directory.
 #[skuld::test]
 fn an_empty_current_dir_is_refused_on_both_arms() {
@@ -591,20 +595,62 @@ fn an_empty_current_dir_is_refused_on_both_arms() {
     }
 }
 
-/// With no `current_dir`, the child runs in the one read of this process's cwd, whatever the
-/// program: `lpCurrentDirectory` is never left for `CreateProcessW` to read again.
-#[skuld::test]
-fn target_pins_the_process_cwd_for_every_program() {
+// The search reads the child's `PATH`, after the command's env ops ----------
+//
+// Each name is fabricated and lives only in a temp directory: the search tries the system directories
+// before `PATH`, so a name such as `cmd` would still be found there with `PATH` cleared or removed.
+
+/// [`image`] of `executable(name)` with `env` applied, `None` for a miss.
+fn image_with(name: &str, env: impl FnOnce(&mut Command)) -> Option<PathBuf> {
     let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.executable("cmd").args(["cmd"]);
-    let reads = std::cell::Cell::new(0);
-    let got = target_with(&cmd, &spawn_env(&cmd).unwrap(), || {
-        reads.set(reads.get() + 1);
-        Ok(PathBuf::from(EXACT_CWD))
-    })
-    .unwrap();
-    assert_eq!(reads.get(), 1);
-    assert_eq!(got.dir, Some(PathBuf::from(EXACT_CWD)));
+    cmd.executable(name).args([name]);
+    env(&mut cmd);
+    match image(&cmd) {
+        Ok(file) => Some(file),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(other) => panic!("{name}: {other:?}"),
+    }
+}
+
+/// A directory holding a copy of this test binary as `<name>.exe`, and that file.
+fn planted(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(format!("{name}.exe"));
+    std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+    (dir, file)
+}
+
+/// `env("PATH", ..)` is the `PATH` searched, under any spelling Windows takes as that name.
+///
+/// Mutant: the search reads this process's `PATH`.
+#[skuld::test]
+fn an_env_set_path_is_the_one_searched() {
+    for (name, key) in [("sp_env_path", "PATH"), ("sp_env_path_ci", "Path")] {
+        let (dir, want) = planted(name);
+        assert_eq!(image_with(name, |_| {}), None, "{name}: not on this process's PATH");
+        assert_eq!(
+            image_with(name, |cmd| _ = cmd.env(key, dir.path())),
+            Some(want),
+            "{key}"
+        );
+    }
+}
+
+/// `env_clear()` and `env_remove("path")` take away a `PATH` an earlier op set, and the search does not
+/// fall back to this process's.
+///
+/// Mutant: a cleared or removed `PATH` leaves the earlier op's, or this process's, in force.
+#[skuld::test]
+fn a_cleared_or_removed_path_is_not_searched() {
+    let (dir, want) = planted("sp_env_gone");
+    assert_eq!(
+        image_with("sp_env_gone", |cmd| _ = cmd.env("PATH", dir.path())),
+        Some(want)
+    );
+    let cleared = image_with("sp_env_gone", |cmd| _ = cmd.env("PATH", dir.path()).env_clear());
+    assert_eq!(cleared, None, "env_clear");
+    let removed = image_with("sp_env_gone", |cmd| _ = cmd.env("PATH", dir.path()).env_remove("path"));
+    assert_eq!(removed, None, "env_remove");
 }
 
 // `executable("X:tool")`: a drive-relative name, completed against the child's own state ----------
@@ -629,20 +675,15 @@ fn a_directory_on_no_drive() -> (tempfile::TempDir, String) {
     (dir, verbatim)
 }
 
-/// On the drive of the child's directory the name is appended to that directory: `current_dir`'s,
-/// else this process's.
+/// On the drive of the child's directory the name is appended to `current_dir`.
 #[skuld::test]
 fn a_drive_relative_executable_on_the_childs_drive_is_completed_against_its_directory() {
     let (dir, t, _) = tool_in_a_directory();
-    let elsewhere = tempfile::tempdir().unwrap();
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable(format!("{t}tool"))
         .args(["tool"])
         .current_dir(dir.path());
-    assert_eq!(image_on(&cmd, elsewhere.path()).unwrap(), dir.path().join("tool.exe"));
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.executable(format!("{t}tool")).args(["tool"]);
-    assert_eq!(image_on(&cmd, dir.path()).unwrap(), dir.path().join("tool.exe"));
+    assert_eq!(image(&cmd).unwrap(), dir.path().join("tool.exe"));
 }
 
 /// On another drive the name is appended to the child's `=X:` directory, which is the child's
@@ -666,15 +707,15 @@ fn a_drive_relative_executable_on_another_drive_follows_the_childs_environment()
         let found = command(&|c| {
             c.env(&var, dir.path());
         });
-        assert_eq!(image_on(&found, cwd.path()).unwrap(), want, "{drive}");
+        assert_eq!(image(&found).unwrap(), want, "{drive}");
         let removed = command(&|c| {
             c.env(&var, dir.path()).env_remove(&var);
         });
-        assert_not_found(&format!("{drive}tool after env_remove"), image_on(&removed, cwd.path()));
+        assert_not_found(&format!("{drive}tool after env_remove"), image(&removed));
         let cleared = command(&|c| {
             c.env(&var, dir.path()).env_clear();
         });
-        assert_not_found(&format!("{drive}tool after env_clear"), image_on(&cleared, cwd.path()));
+        assert_not_found(&format!("{drive}tool after env_clear"), image(&cleared));
     }
 }
 
@@ -698,35 +739,10 @@ fn a_drive_relative_executable_ignores_a_drive_variable_win32_ignores() {
             .args(["tool"])
             .current_dir(&on_no_drive)
             .env(&var, &value);
-        assert_not_found(&format!("{t}tool with =T:={value}"), image_on(&cmd, dir.path()));
+        assert_not_found(&format!("{t}tool with =T:={value}"), image(&cmd));
         cmd.env(&var, dir.path());
-        assert_eq!(image_on(&cmd, dir.path()).unwrap(), dir.path().join("tool.exe"));
+        assert_eq!(image(&cmd).unwrap(), dir.path().join("tool.exe"));
     }
-}
-
-/// This process's cwd is no source: with `current_dir` on another drive and no `=X:` in the child's
-/// environment, `X:tool` is not appended to this process's directory on `X:`, though it holds the
-/// file. With the variable set it is found: the control.
-///
-/// Mutant: the name is appended to this process's cwd.
-#[skuld::test]
-fn a_drive_relative_executable_does_not_read_this_processs_cwd() {
-    let (dir, t, _) = tool_in_a_directory();
-    let (_base, on_no_drive) = a_directory_on_no_drive();
-    assert!(
-        !Path::new(&format!(r"{t}\tool.exe")).exists(),
-        "precondition: the root of {t} holds no tool.exe"
-    );
-    let want = dir.path().join("tool.exe");
-    let var = format!("={t}");
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.executable(format!("{t}tool"))
-        .args(["tool"])
-        .current_dir(&on_no_drive)
-        .env_remove(&var);
-    assert_not_found(&format!("{t}tool"), image_on(&cmd, dir.path()));
-    cmd.env(&var, dir.path());
-    assert_eq!(image_on(&cmd, dir.path()).unwrap(), want);
 }
 
 /// A drive-relative name is never resolved through the real cwd of the process: with a `tool.exe`
@@ -780,7 +796,7 @@ fn a_completed_drive_relative_executable_is_read_as_the_located_name_written_out
     let outcome = |name: &str| {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.executable(name).args(["tool"]).current_dir(cwd);
-        match image_on(&cmd, cwd) {
+        match image(&cmd) {
             Ok(image) => Ok(image.canonicalize().unwrap()),
             Err(Error::Io(e)) => Err(e.kind()),
             Err(other) => panic!("{name}: {other:?}"),
@@ -949,4 +965,44 @@ fn add_handle_list_failure_carries_the_win32_code() {
     let list = initialize_attribute_list(&mut buf).expect("a right-sized buffer initializes");
     let code = io_code(add_handle_list_or_delete(list, &[]));
     assert_eq!(code, Some(24), "ERROR_BAD_LENGTH (24) expected");
+}
+
+/// A raw spawn searches under the command's lookup policy: a `PATH` entry a real ACL denies stops the
+/// default search, naming the entry, and `PASS_OVER_DENIED` passes over it to the `tool.exe` after it,
+/// which runs.
+///
+/// Mutant: the raw spawn searches under `STOP`, whatever the command says.
+#[skuld::test]
+fn a_raw_spawn_searches_under_the_commands_lookup_policy() {
+    use crate::lookup::ErrorPolicy;
+    const CODE: i32 = 42;
+    let fixture = crate::lookup::lookup_windows_tests::locked_then_open();
+    std::fs::copy(
+        crate::test_child::testbin("cosca_testbin"),
+        fixture.open.join("tool.exe"),
+    )
+    .expect("copy the testbin");
+    let path = std::env::join_paths([&fixture.locked, &fixture.open]).expect("join");
+    let spawn = |policy: ErrorPolicy| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.executable("tool.exe")
+            .args(["tool", "exit", &CODE.to_string()])
+            .env("PATH", &path)
+            .on_lookup_error(policy);
+        cmd.spawn()
+    };
+
+    let stopped = match spawn(ErrorPolicy::STOP) {
+        Ok(child) => panic!("the default search ran a program (child {:?})", child.pid()),
+        Err(error) => error,
+    };
+    assert_eq!(crate::error::first_os_code(&stopped), Some(5), "{stopped:?}");
+    let report = crate::error::Report(&stopped).to_string();
+    assert!(
+        report.contains(&format!("{:?}", fixture.locked)),
+        "the entry is not named: {report}"
+    );
+
+    let passed = spawn(ErrorPolicy::PASS_OVER_DENIED).expect("the entry after the denied one runs");
+    assert_eq!(passed.wait().expect("wait").code(), Some(CODE));
 }

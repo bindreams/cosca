@@ -7,7 +7,12 @@ use crate::elevation::{Auth, Backend};
 
 #[skuld::test]
 fn detect_reports_windows_os() {
-    let h = crate::elevation::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
+    let h = crate::elevation::plan::Host::detect(
+        &facts(Backend::Auto, Auth::Interactive),
+        None,
+        &crate::lookup::ErrorPolicy::STOP,
+        false,
+    );
     assert_eq!(h.os, crate::elevation::plan::Os::Windows);
 }
 
@@ -15,7 +20,12 @@ fn detect_reports_windows_os() {
 #[skuld::test]
 fn detect_reports_the_elevation_it_is_given() {
     for elevated in [true, false] {
-        let h = crate::elevation::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, elevated);
+        let h = crate::elevation::plan::Host::detect(
+            &facts(Backend::Auto, Auth::Interactive),
+            None,
+            &crate::lookup::ErrorPolicy::STOP,
+            elevated,
+        );
         assert_eq!(h.elevated, elevated);
     }
 }
@@ -26,6 +36,7 @@ fn detect_ignores_the_path_it_is_given() {
     let h = crate::elevation::plan::Host::detect(
         &facts(Backend::Auto, Auth::Interactive),
         Some(std::ffi::OsStr::new(r"C:\Windows\System32")),
+        &crate::lookup::ErrorPolicy::STOP,
         false,
     );
     let a = &h.available;

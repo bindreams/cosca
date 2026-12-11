@@ -93,6 +93,51 @@ impl ErrorPolicy {
         self.miss
     }
 
+    /// The one argv word that spells this policy: `s` for `STOP`; `a` for any error, or `c` and the codes
+    /// in ascending decimal joined by `,` (`c-1,13`); then `/f` for [`MissKind::FirstError`].
+    #[cfg(unix)]
+    pub(crate) fn to_wire(&self) -> std::ffi::OsString {
+        let mut word = match &self.pass_over {
+            PassOver::Codes(codes) if codes.is_empty() => return "s".into(),
+            PassOver::Codes(codes) => {
+                let codes: Vec<String> = codes.iter().map(i32::to_string).collect();
+                format!("c{}", codes.join(","))
+            }
+            PassOver::Any => "a".to_owned(),
+        };
+        if self.miss == MissKind::FirstError {
+            word.push_str("/f");
+        }
+        word.into()
+    }
+
+    /// The policy [`to_wire`](Self::to_wire) spells as `word`. `None` for any other word, a second
+    /// spelling of a policy included.
+    #[cfg(unix)]
+    pub(crate) fn from_wire(word: &std::ffi::OsStr) -> Option<ErrorPolicy> {
+        let word = word.to_str()?;
+        let (pass_over, miss) = match word.strip_suffix("/f") {
+            Some(pass_over) => (pass_over, MissKind::FirstError),
+            None => (word, MissKind::Absent),
+        };
+        let pass_over = match pass_over {
+            "s" if miss == MissKind::Absent => return Some(Self::STOP),
+            "a" => PassOver::Any,
+            _ => {
+                let codes = pass_over
+                    .strip_prefix('c')?
+                    .split(',')
+                    .map(|code| code.parse::<i32>().ok().filter(|c| c.to_string() == code))
+                    .collect::<Option<Vec<i32>>>()?;
+                if !codes.is_sorted_by(|a, b| a < b) {
+                    return None;
+                }
+                PassOver::Codes(Cow::Owned(codes))
+            }
+        };
+        Some(Self { pass_over, miss })
+    }
+
     /// [`STOP`](Self::STOP) for a policy that passes over no code.
     fn normalised(self) -> Self {
         match &self.pass_over {

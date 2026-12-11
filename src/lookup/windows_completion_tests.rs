@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::{absolutise_exact_on, complete_on, exact_with, find_with, Completed, DriveDirs, Host};
-use crate::child::spawn::windows_raw::env_snapshot::EnvSnapshot;
 use crate::error::Error;
+use crate::lookup::env::EnvSnapshot;
 
 fn no_drive(_: &std::ffi::OsStr) -> Result<Option<OsString>, Error> {
     Ok(None)

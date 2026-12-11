@@ -1,10 +1,11 @@
-//! [`lookup`]: the rules of the module doc, one test each.
+//! [`find`]: the rules of the module doc, one test each.
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::lookup::NameKind;
 
 fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
     let path = dir.join(name);
@@ -13,18 +14,18 @@ fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
     path
 }
 
-fn path_of(dirs: &[&Path]) -> OsString {
+pub(crate) fn path_of(dirs: &[&Path]) -> OsString {
     std::env::join_paths(dirs).unwrap()
 }
 
 /// A directory entry that cannot be examined, `ELOOP` for every uid: a symlink to itself.
-fn looping_entry(root: &Path) -> PathBuf {
+pub(crate) fn looping_entry(root: &Path) -> PathBuf {
     let entry = root.join("loop");
     std::os::unix::fs::symlink("loop", &entry).unwrap();
     entry
 }
 
-fn kind_of(result: Result<PathBuf, Error>) -> std::io::ErrorKind {
+fn kind_of(result: Result<Option<Target>, Error>) -> std::io::ErrorKind {
     match result {
         Err(Error::Io(e)) => e.kind(),
         other => panic!("expected an I/O error, got {other:?}"),
@@ -42,7 +43,27 @@ fn a_file_without_the_execute_bit_is_the_match() {
     let dud = plant(first.path(), "tool", 0o644);
     plant(second.path(), "tool", 0o755);
     let path = path_of(&[first.path(), second.path()]);
-    assert_eq!(lookup(Path::new("tool"), Some(cwd.path()), Some(&path)).unwrap(), dud);
+    assert_eq!(
+        find_on("tool", Some(cwd.path()), &path).unwrap(),
+        target(NameKind::Bare, dud, Some(cwd.path()))
+    );
+}
+
+/// A found target says how its name named the file, as [`classify`](crate::lookup::classify) does.
+///
+/// Mutant: `find` fills the wrong kind.
+#[skuld::test]
+fn a_found_target_carries_the_kind_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = plant(dir.path(), "tool", 0o755);
+    for (program, kind) in [
+        (OsStr::new("tool"), NameKind::Bare),
+        (OsStr::new("./tool"), NameKind::Relative),
+        (tool.as_os_str(), NameKind::Absolute),
+    ] {
+        let found = find_on(program, Some(dir.path()), dir.path().as_os_str()).unwrap();
+        assert_eq!(found.map(|target| target.kind), Some(kind), "{program:?}");
+    }
 }
 
 /// A located name is the one file it names, whatever its mode.
@@ -52,10 +73,13 @@ fn a_file_without_the_execute_bit_is_the_match() {
 fn a_located_file_without_the_execute_bit_is_the_match() {
     let dir = tempfile::tempdir().unwrap();
     let dud = plant(dir.path(), "tool", 0o600);
-    assert_eq!(lookup(&dud, None, None).unwrap(), dud);
     assert_eq!(
-        lookup(Path::new("./tool"), Some(dir.path()), None).unwrap(),
-        Path::new("./tool")
+        find_in(&dud, None, &[]).unwrap(),
+        target(NameKind::Absolute, &dud, None)
+    );
+    assert_eq!(
+        find_in("./tool", Some(dir.path()), &[]).unwrap(),
+        target(NameKind::Relative, dir.path().join("./tool"), Some(dir.path()))
     );
 }
 
@@ -66,10 +90,7 @@ fn a_located_file_without_the_execute_bit_is_the_match() {
 #[skuld::test]
 fn an_unset_path_searches_nothing() {
     let cwd = tempfile::tempdir().unwrap();
-    assert_eq!(
-        kind_of(lookup(Path::new("sh"), Some(cwd.path()), None)),
-        std::io::ErrorKind::NotFound
-    );
+    assert_eq!(find_in("sh", Some(cwd.path()), &[]).unwrap(), None);
 }
 
 /// An empty element is not the working directory, and a relative one is skipped: `Cargo.toml` is in
@@ -87,12 +108,8 @@ fn empty_and_relative_path_elements_are_skipped() {
     plant(cwd.path(), "Cargo.toml", 0o644);
     for path in ["", ":", ".", "./", ":.:", "../lookup-no-such-dir:."] {
         assert_eq!(
-            kind_of(lookup(
-                Path::new("Cargo.toml"),
-                Some(cwd.path()),
-                Some(OsStr::new(path))
-            )),
-            std::io::ErrorKind::NotFound,
+            find_on("Cargo.toml", Some(cwd.path()), OsStr::new(path)).unwrap(),
+            None,
             "PATH {path:?}"
         );
     }
@@ -123,7 +140,7 @@ fn an_unexaminable_entry_stops_the_search_with_an_error_naming_it() {
         element.push(suffix);
         let element = PathBuf::from(element);
         let path = path_of(&[&element, &open]);
-        match lookup(Path::new("tool"), Some(root.path()), Some(&path)) {
+        match find_on("tool", Some(root.path()), &path) {
             Err(error @ Error::Io(_)) => {
                 let Error::Io(e) = &error else { unreachable!() };
                 assert_eq!(e.kind(), cause.kind(), "{error:?}");
@@ -149,53 +166,12 @@ fn an_unexaminable_entry_stops_the_search_with_an_error_naming_it() {
 fn an_unexaminable_located_name_keeps_the_os_error_bare() {
     let root = tempfile::tempdir().unwrap();
     looping_entry(root.path());
-    match lookup(Path::new("loop/tool"), Some(root.path()), None) {
+    match find_in("loop/tool", Some(root.path()), &[]) {
         Err(Error::Io(e)) => {
             assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e:?}");
             assert!(std::error::Error::source(&e).is_none(), "{e:?}");
         }
         other => panic!("the located name must stop with the OS's error: {other:?}"),
-    }
-}
-
-/// The errno of each kind of [`lookup`] error, as the elevation shim puts it on its wire: a stop's
-/// down its `source()` chain, a located name's own, a miss's `ENOENT`, `EINVAL` for a name that names
-/// no file.
-///
-/// Mutants: the code is read from the top error only (a stop has none); a miss or a refused name is
-/// given another code.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
-    let root = tempfile::tempdir().unwrap();
-    let looping = looping_entry(root.path());
-    let open = root.path().join("open");
-    std::fs::create_dir(&open).unwrap();
-    let cwd = Some(root.path());
-    let stop = super::lookup(Path::new("tool"), cwd, Some(&path_of(&[&looping, &open]))).unwrap_err();
-    let located = super::lookup(Path::new("loop/tool"), cwd, None).unwrap_err();
-    let miss = super::lookup(Path::new("tool"), cwd, Some(&path_of(&[&open]))).unwrap_err();
-    let refused = super::lookup(Path::new("bin/"), cwd, None).unwrap_err();
-    for (what, error, errno) in [
-        ("a stop", &stop, libc::ELOOP),
-        ("a located name's own error", &located, libc::ELOOP),
-        ("a miss", &miss, libc::ENOENT),
-        ("a name that names no file", &refused, libc::EINVAL),
-    ] {
-        assert_eq!(errno_of(error), errno, "{what}: {error:?}");
-    }
-}
-
-/// A miss carries `ENOENT` itself: a spawn's caller branches on the raw errno.
-///
-/// Mutant: a miss is a code-less `NotFound`.
-#[skuld::test]
-fn a_miss_is_enoent() {
-    let bin = tempfile::tempdir().unwrap();
-    let path = path_of(&[bin.path()]);
-    match lookup(Path::new("tool"), Some(bin.path()), Some(&path)) {
-        Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
-        other => panic!("expected a miss, got {other:?}"),
     }
 }
 
@@ -211,7 +187,10 @@ fn an_absent_or_non_directory_entry_is_skipped() {
     std::fs::create_dir(&open).unwrap();
     let tool = plant(&open, "tool", 0o755);
     let path = path_of(&[&missing, &file, &open]);
-    assert_eq!(lookup(Path::new("tool"), Some(root.path()), Some(&path)).unwrap(), tool);
+    assert_eq!(
+        find_on("tool", Some(root.path()), &path).unwrap(),
+        target(NameKind::Bare, tool, Some(root.path()))
+    );
 }
 
 /// A directory is not a match, and the search goes on past it.
@@ -225,7 +204,10 @@ fn a_directory_is_not_a_match() {
     std::fs::create_dir(first.path().join("tool")).unwrap();
     let tool = plant(second.path(), "tool", 0o755);
     let path = path_of(&[first.path(), second.path()]);
-    assert_eq!(lookup(Path::new("tool"), Some(cwd.path()), Some(&path)).unwrap(), tool);
+    assert_eq!(
+        find_on("tool", Some(cwd.path()), &path).unwrap(),
+        target(NameKind::Bare, tool, Some(cwd.path()))
+    );
 }
 
 /// A symlink is read through: one to nothing (dangling) and one to a directory name no file, and the
@@ -255,14 +237,14 @@ fn a_symlink_is_read_through_and_the_first_existing_file_is_the_match() {
 
     // The symlink to a file is the match, not the real file after it.
     assert_eq!(
-        lookup(Path::new("tool"), Some(cwd.path()), Some(&all)).unwrap(),
-        dirs[2].join("tool")
+        find_on("tool", Some(cwd.path()), &all).unwrap(),
+        target(NameKind::Bare, dirs[2].join("tool"), Some(cwd.path()))
     );
     // Without it, the dangling symlink and the symlink to a directory are passed over.
     let without = path_of(&[&dirs[0], &dirs[1], &dirs[3]]);
     assert_eq!(
-        lookup(Path::new("tool"), Some(cwd.path()), Some(&without)).unwrap(),
-        real
+        find_on("tool", Some(cwd.path()), &without).unwrap(),
+        target(NameKind::Bare, real, Some(cwd.path()))
     );
 }
 
@@ -274,23 +256,24 @@ fn a_symlink_is_read_through_and_the_first_existing_file_is_the_match() {
 fn a_located_name_that_names_a_non_file_is_the_match() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
-    assert_eq!(lookup(dir.path(), None, None).unwrap(), dir.path());
     assert_eq!(
-        lookup(Path::new("/dev/null"), None, None).unwrap(),
-        Path::new("/dev/null")
+        find_in(dir.path(), None, &[]).unwrap(),
+        target(NameKind::Absolute, dir.path(), None)
     );
     assert_eq!(
-        lookup(Path::new("./sub"), Some(dir.path()), None).unwrap(),
-        Path::new("./sub")
+        find_in("/dev/null", None, &[]).unwrap(),
+        target(NameKind::Absolute, "/dev/null", None)
+    );
+    assert_eq!(
+        find_in("./sub", Some(dir.path()), &[]).unwrap(),
+        target(NameKind::Relative, dir.path().join("./sub"), Some(dir.path()))
     );
 }
 
-/// A located name is read against the child's directory and answered as written, for the child to
-/// read against that directory itself; a missing one is `NotFound`, and is not searched for in
-/// `PATH`.
+/// A located name is read against the child's directory; a missing one is a miss, and is not searched
+/// for in `PATH`.
 ///
-/// Mutants: a located name is searched; it is answered joined to the directory (wrong once the child
-/// enters a relative one).
+/// Mutant: a located name is searched.
 #[skuld::test]
 fn a_located_name_is_read_against_the_childs_directory_and_never_searched() {
     let cwd = tempfile::tempdir().unwrap();
@@ -301,29 +284,26 @@ fn a_located_name_is_read_against_the_childs_directory_and_never_searched() {
     let path = path_of(&[bin.path()]);
 
     assert_eq!(
-        lookup(Path::new("sub/tool"), Some(cwd.path()), Some(&path)).unwrap(),
-        Path::new("sub/tool")
+        find_on("sub/tool", Some(cwd.path()), &path).unwrap(),
+        target(NameKind::Relative, cwd.path().join("sub/tool"), Some(cwd.path()))
     );
-    assert_eq!(
-        kind_of(lookup(Path::new("other/tool"), Some(cwd.path()), Some(&path))),
-        std::io::ErrorKind::NotFound
-    );
+    assert_eq!(find_on("other/tool", Some(cwd.path()), &path).unwrap(), None);
 }
 
 /// A relative directory is read against the directory this process was started in, not joined to a
-/// path of it: the answer is the name, whatever the directory.
+/// path of it: the answer is the directory as given joined to the name.
 ///
-/// Mutant: the relative directory is joined to the name.
+/// Mutant: the relative directory is completed onto this process's directory.
 #[skuld::test]
-fn a_located_name_under_a_relative_directory_is_answered_as_written() {
+fn a_located_name_under_a_relative_directory_stays_relative() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("sub");
     std::fs::create_dir(&dir).unwrap();
     plant(&dir, "tool", 0o755);
     let relative = pathdiff_from_current(&dir);
     assert_eq!(
-        lookup(Path::new("./tool"), Some(&relative), None).unwrap(),
-        Path::new("./tool")
+        find_in("./tool", Some(&relative), &[]).unwrap(),
+        target(NameKind::Relative, relative.join("./tool"), Some(&relative))
     );
 }
 
@@ -349,17 +329,23 @@ fn a_directory_that_cannot_be_entered_is_its_own_error_for_a_located_name() {
     let tool = plant(bin.path(), "tool", 0o755);
     let path = path_of(&[bin.path()]);
 
-    match lookup(Path::new("./tool"), Some(&file), Some(&path)) {
+    match find_on("./tool", Some(&file), &path) {
         Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR), "{e:?}"),
         other => panic!("a file as the directory: {other:?}"),
     }
-    match lookup(Path::new("./tool"), Some(&missing), Some(&path)) {
+    match find_on("./tool", Some(&missing), &path) {
         Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
         other => panic!("a missing directory: {other:?}"),
     }
     // The program is found whatever the directory: the child's `chdir` reports it.
-    assert_eq!(lookup(Path::new("tool"), Some(&missing), Some(&path)).unwrap(), tool);
-    assert_eq!(lookup(&tool, Some(&missing), Some(&path)).unwrap(), tool);
+    assert_eq!(
+        find_on("tool", Some(&missing), &path).unwrap(),
+        target(NameKind::Bare, &tool, Some(&missing))
+    );
+    assert_eq!(
+        find_on(&tool, Some(&missing), &path).unwrap(),
+        target(NameKind::Absolute, &tool, Some(&missing))
+    );
 }
 
 /// A name with a NUL, and a name that names no file, are refused before any search.
@@ -371,14 +357,14 @@ fn a_name_that_cannot_name_a_file_is_invalid_input() {
     let path = path_of(&[bin.path()]);
     for name in ["to\0ol", "", ".", "..", "bin/"] {
         assert_eq!(
-            kind_of(lookup(Path::new(name), None, Some(&path))),
+            kind_of(find_on(name, None, &path)),
             std::io::ErrorKind::InvalidInput,
             "{name:?}"
         );
     }
     // With nothing to probe, only the check itself can refuse the NUL.
     assert_eq!(
-        kind_of(lookup(Path::new("to\0ol"), None, Some(OsStr::new("")))),
+        kind_of(find_on("to\0ol", None, OsStr::new(""))),
         std::io::ErrorKind::InvalidInput
     );
 }
@@ -395,7 +381,7 @@ fn a_name_that_names_no_file_is_refused_before_the_directory_is_looked_at() {
     for dir in [&missing, &file] {
         for name in ["sub/", "./", "sub/.", "sub/.."] {
             assert_eq!(
-                kind_of(lookup(Path::new(name), Some(dir), None)),
+                kind_of(find_in(name, Some(dir), &[])),
                 std::io::ErrorKind::InvalidInput,
                 "{name:?} under {dir:?}"
             );
@@ -406,14 +392,20 @@ fn a_name_that_names_no_file_is_refused_before_the_directory_is_looked_at() {
 // find =====
 
 /// [`find`] for `program` over the environment `pairs`, under [`ErrorPolicy::STOP`].
-fn find_in(program: &str, base: Option<&Path>, pairs: &[(&str, &OsStr)]) -> Result<Option<Target>, Error> {
-    super::find(OsStr::new(program), base, pairs.iter().copied(), &ErrorPolicy::STOP)
+fn find_in(program: impl AsRef<OsStr>, base: Option<&Path>, pairs: &[(&str, &OsStr)]) -> Result<Option<Target>, Error> {
+    super::find(program.as_ref(), base, pairs.iter().copied(), &ErrorPolicy::STOP)
 }
 
-fn target(file: impl Into<PathBuf>, dir: Option<&Path>) -> Option<Target> {
+/// [`find_in`] with one pair, `PATH` = `path`.
+fn find_on(program: impl AsRef<OsStr>, base: Option<&Path>, path: &OsStr) -> Result<Option<Target>, Error> {
+    find_in(program, base, &[("PATH", path)])
+}
+
+fn target(kind: NameKind, file: impl Into<PathBuf>, dir: Option<&Path>) -> Option<Target> {
     Some(Target {
         file: file.into(),
         dir: dir.map(Path::to_path_buf),
+        kind,
     })
 }
 
@@ -435,7 +427,7 @@ fn path_is_first_exact_pair() {
     assert_eq!(find_in("tool", base, &[("path", bin)]).unwrap(), None);
     assert_eq!(
         find_in("tool", base, &[("OTHER", empty), ("PATH", bin), ("PATH", empty)]).unwrap(),
-        target(tool, base)
+        target(NameKind::Bare, tool, base)
     );
 }
 
@@ -462,6 +454,28 @@ fn find_refuses_a_nul_in_the_environment() {
     }
 }
 
+/// A pair whose name is empty or holds `=` after its first character is `InvalidInput` before the
+/// search, though the program is on `PATH`: no child reads it as the variable named. A leading `=`
+/// (`=C:`) is accepted.
+///
+/// Mutant: `find` does not refuse such a pair, so the program is found.
+#[skuld::test]
+fn find_refuses_a_pair_a_child_cannot_be_given() {
+    let bin = tempfile::tempdir().unwrap();
+    let tool = plant(bin.path(), "tool", 0o755);
+    let bin = bin.path().as_os_str();
+    for (key, value) in [("PATH=/x", "y"), ("", "y")] {
+        match find_in("tool", None, &[("PATH", bin), (key, OsStr::new(value))]) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{key:?}: {e}"),
+            other => panic!("{key:?}: expected Io(InvalidInput), got {other:?}"),
+        }
+    }
+    assert_eq!(
+        find_in("tool", None, &[("PATH", bin), ("=C:", OsStr::new("/c"))]).unwrap(),
+        target(NameKind::Bare, tool, None)
+    );
+}
+
 /// A bare name that no entry holds, and one searched with no `PATH`, are `None`.
 ///
 /// Mutants: a miss is an error; no `PATH` searches a default path (`sh` is in every one).
@@ -486,7 +500,10 @@ fn relative_name_without_base_is_as_written() {
         Path::new("src/lib.rs").is_file(),
         "precondition: the test runs in the package root"
     );
-    assert_eq!(find_in("src/lib.rs", None, &[]).unwrap(), target("src/lib.rs", None));
+    assert_eq!(
+        find_in("src/lib.rs", None, &[]).unwrap(),
+        target(NameKind::Relative, "src/lib.rs", None)
+    );
 }
 
 /// An absolute name is itself: the base is not read, even when it is missing, and is the directory.
@@ -499,7 +516,7 @@ fn absolute_name_does_not_read_the_base() {
     let missing = dir.path().join("missing");
     assert_eq!(
         find_in(tool.to_str().unwrap(), Some(&missing), &[]).unwrap(),
-        target(&tool, Some(&missing))
+        target(NameKind::Absolute, &tool, Some(&missing))
     );
 }
 
@@ -538,7 +555,10 @@ fn find_searches_under_the_policy_given() {
         Err(error) => assert_eq!(crate::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}"),
         other => panic!("STOP must stop at the entry: {other:?}"),
     }
-    assert_eq!(find(&ErrorPolicy::PASS_OVER_ANY).unwrap(), target(tool, None));
+    assert_eq!(
+        find(&ErrorPolicy::PASS_OVER_ANY).unwrap(),
+        target(NameKind::Bare, tool, None)
+    );
 }
 
 // A relative name in a process whose own directory has no path -----
@@ -580,6 +600,6 @@ fn fixture_relative_name_on_relative_base_reads_no_cwd() {
     let base = Path::new("../other");
     assert_eq!(
         find_in("bin/tool", Some(base), &[]).unwrap(),
-        target("../other/bin/tool", Some(base))
+        target(NameKind::Relative, "../other/bin/tool", Some(base))
     );
 }

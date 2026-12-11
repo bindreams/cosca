@@ -183,14 +183,21 @@ pub enum Transition {
 impl Host {
     /// The facts for `request`, which decides whether `pkexec` is looked for, opened and probed; the
     /// returned `Host` is planned with that same request. `elevated` is the caller's privilege. Unix
-    /// looks for `sudo` and `doas` on `path_var` (`None` finds none), and for `pkexec` only when the
-    /// request launches it ([`launches_pkexec`]); otherwise `pkexec` is `Absent`. macOS also finds
-    /// the fixed `/usr/bin/osascript`. Windows ignores `path_var`.
-    pub fn detect(request: &RequestFacts, path_var: Option<&std::ffi::OsStr>, elevated: bool) -> Host {
+    /// looks for `sudo` and `doas` on `path_var` (`None` finds none) under `policy`, the command's
+    /// [`on_lookup_error`](crate::Command::on_lookup_error), and for `pkexec` the same way only when
+    /// the request launches it ([`launches_pkexec`]); otherwise `pkexec` is `Absent`. macOS also finds
+    /// the fixed `/usr/bin/osascript`. Windows ignores `path_var` and `policy`.
+    pub fn detect(
+        request: &RequestFacts,
+        path_var: Option<&std::ffi::OsStr>,
+        policy: &crate::lookup::ErrorPolicy,
+        elevated: bool,
+    ) -> Host {
         #[cfg(unix)]
         {
             super::posix::detect_with(
                 path_var,
+                policy,
                 super::posix::host_os(),
                 elevated,
                 request,
@@ -200,12 +207,12 @@ impl Host {
         }
         #[cfg(windows)]
         {
-            let _ = (request, path_var);
+            let _ = (request, path_var, policy);
             super::windows::detect(elevated)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (request, path_var);
+            let _ = (request, path_var, policy);
             Host {
                 elevated,
                 available: BackendSet::default(),

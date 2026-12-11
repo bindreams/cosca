@@ -64,7 +64,7 @@ pub(super) fn child_env_over(
     env.into_iter().collect()
 }
 
-/// `env` with one entry per name, the first (`getenv`'s answer, the one [`path_of`] reads), in name order:
+/// `env` with one entry per name, the first (`getenv`'s answer, the one [`path_of`](crate::lookup::env::path_of) reads), in name order:
 /// the environment of every macOS child. std keeps a command's environment as a map in name order and
 /// builds its envp from that, so the child std execs and the start-suspended one, both handed this, get
 /// the same envp.
@@ -75,13 +75,6 @@ pub(super) fn one_per_name(env: &[(OsString, OsString)]) -> BTreeMap<&OsStr, &Os
         kept.entry(key.as_os_str()).or_insert(value.as_os_str());
     }
     kept
-}
-
-/// The `PATH` of `env`: the first entry, as `getenv` reads it. `None` when it has none.
-pub(crate) fn path_of(env: &[(OsString, OsString)]) -> Option<&OsStr> {
-    env.iter()
-        .find(|(key, _)| key == "PATH")
-        .map(|(_, value)| value.as_os_str())
 }
 
 #[cfg(test)]

@@ -66,6 +66,16 @@ fn executable_overrides_load_path_independently_of_argv() {
     assert_eq!(argv(&cmd), ["sh", "-c", "echo hi"]);
 }
 
+/// Mutants: a new command passes over an error; the setter records nothing.
+#[skuld::test]
+fn on_lookup_error_sets_the_policy_its_searches_use() {
+    use crate::lookup::ErrorPolicy;
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    assert_eq!(cmd.lookup_policy(), &ErrorPolicy::STOP);
+    cmd.on_lookup_error(ErrorPolicy::PASS_OVER_ANY);
+    assert_eq!(cmd.lookup_policy(), &ErrorPolicy::PASS_OVER_ANY);
+}
+
 #[skuld::test]
 fn stdout_shorthand_records_resolved_pipe_out() {
     let mut cmd = crate::test_child::command(Console::Hidden);
@@ -734,7 +744,7 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// cwd, containment, kill-on-drop and creation flags and the report it is given, and starts with no
+/// cwd, containment, kill-on-drop, creation flags and lookup policy and the report it is given, and starts with no
 /// elevation request, executable or fd-marker suppression. Its argument source and environment are
 /// the ones passed in, not the caller's.
 ///
@@ -751,6 +761,7 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     cmd.contain_with(ContainMode::Strongest).nesting(Nesting::Opaque);
     cmd.kill_on_drop(false);
     cmd.no_window();
+    cmd.on_lookup_error(crate::lookup::ErrorPolicy::PASS_OVER_ANY);
     #[cfg(windows)]
     cmd.detached().creation_flags(0x1);
     cmd.elevate();
@@ -779,6 +790,7 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     assert!(!derived.kill_on_drop_flag());
     assert_eq!(derived.flags_request(), cmd.flags_request());
     assert!(derived.flags_request().no_window);
+    assert_eq!(derived.lookup_policy(), &crate::lookup::ErrorPolicy::PASS_OVER_ANY);
     assert!(matches!(
         derived.elevation_report().map(|r| &r.via),
         Some(ElevatedVia::Wrapped(Backend::Pkexec))

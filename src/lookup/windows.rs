@@ -1,7 +1,9 @@
 //! The Windows program lookup: [`search`] on the Windows grammar, with the base completed and the
-//! system directories queried as `CreateProcessW` would, from this process's state. [`find`] reads
-//! that state itself; the raw `CreateProcessW` backend hands [`find_with`] its spawn's reading of it,
-//! and completes a `raw_executable()` program by [`exact_with`], which searches nothing.
+//! system directories queried as `CreateProcessW` would, from this process's state. [`find`] is
+//! [`find_in`] over a fresh reading of this process's environment, and [`find_in`] hands that reading
+//! to [`find_with`], which tests hand a stated one. The raw `CreateProcessW` backend calls [`find_in`]
+//! with its spawn's own reading, and completes a `raw_executable()` program by [`exact_with`] over the
+//! same reading, which searches nothing.
 //!
 //! A bare name is looked up in the system directories (System32, then the Windows directory) and then
 //! `PATH`, through `name.exe` alone; neither the app directory (the directory this process's own image
@@ -20,12 +22,9 @@ use windows::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 
 use super::drive_relative::DriveBase;
-use super::{check_base, refusal, search, ErrorPolicy, ResolveInput, Target};
-use crate::child::spawn::windows_raw::env_block::{debug_assert_no_nul_wide, ensure_no_nul_wide};
-use crate::child::spawn::windows_raw::env_key::EnvKey;
-use crate::child::spawn::windows_raw::env_snapshot::EnvSnapshot;
-use crate::child::spawn::windows_raw::to_wide_nul;
+use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
 use crate::error::Error;
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, EnvKey, EnvSnapshot};
 
 // The lookup =====
 
@@ -43,27 +42,50 @@ pub(crate) struct Host<'a> {
     pub is_dir: fn(&Path) -> bool,
 }
 
-/// [`crate::lookup::find`] on Windows: [`find_with`] over this process's own state, read for this
-/// call. `InvalidInput` for a NUL in an `env` pair, which a spawn refuses too.
+impl<'a> Host<'a> {
+    /// The real host: its system directories and directory probe, with `process_env` as the reading
+    /// of this process's environment and `process_cwd` as the read of its cwd.
+    pub(crate) fn live(
+        process_cwd: &'a mut dyn FnMut() -> Result<PathBuf, Error>,
+        process_env: &'a EnvSnapshot,
+    ) -> Self {
+        Self {
+            process_cwd,
+            process_env,
+            system_dirs: &windows_system_dirs,
+            is_dir: Path::is_dir,
+        }
+    }
+}
+
+/// [`crate::lookup::find`] on Windows: [`find_in`] over a reading of this process's environment made
+/// for this call.
 pub(crate) fn find(
     program: &OsStr,
     base: Option<&Path>,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     policy: &ErrorPolicy,
 ) -> Result<Option<Target>, Error> {
+    find_in(program, base, env, policy, &EnvSnapshot::read()?)
+}
+
+/// [`find_with`] on the real host, with `process` as this process's environment: the `=X:` a base is
+/// completed from. `InvalidInput` for an `env` pair no child can be given, which a spawn refuses too
+/// ([`EnvSnapshot::from_pairs`]).
+pub(crate) fn find_in(
+    program: &OsStr,
+    base: Option<&Path>,
+    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    policy: &ErrorPolicy,
+    process: &EnvSnapshot,
+) -> Result<Option<Target>, Error> {
     let env = EnvSnapshot::from_pairs(env)?;
-    let process_env = EnvSnapshot::read()?;
     find_with(
         program,
         base,
         &env,
         policy,
-        Host {
-            process_cwd: &mut || std::env::current_dir().map_err(Error::Io),
-            process_env: &process_env,
-            system_dirs: &windows_system_dirs,
-            is_dir: Path::is_dir,
-        },
+        Host::live(&mut || std::env::current_dir().map_err(Error::Io), process),
     )
 }
 
@@ -107,7 +129,11 @@ pub(crate) fn find_with(
     };
     check_base(&input)?;
     let found = search(input)?;
-    Ok(found.map(|file| Target { file, dir: Some(dir) }))
+    Ok(found.map(|file| Target {
+        file,
+        dir: Some(dir),
+        kind: name_kind(program, true),
+    }))
 }
 
 /// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the
@@ -126,7 +152,11 @@ pub(crate) fn exact_with(program: &Path, base: Option<&Path>, host: Host<'_>) ->
     let drive_dirs = DriveDirs::with_probe(host.process_env, host.is_dir);
     let dir = complete_base(base, &mut process_cwd, &drive_dirs)?;
     let file = absolutise_exact_on(program, &mut process_cwd, |drive| Ok(drive_dirs.get(drive)))?.path;
-    Ok(Target { file, dir: Some(dir) })
+    Ok(Target {
+        file,
+        dir: Some(dir),
+        kind: name_kind(program.as_os_str(), true),
+    })
 }
 
 /// The directory a child runs in, fully qualified, from the base it is given.

@@ -278,8 +278,8 @@ pub(crate) fn describe(out: &mut String, label: &str, token: HANDLE) {
 // ── the measurement ══════════════════════════════════════════════════════════════════
 
 /// An environment-variable key ordered the same case-insensitive, `CompareStringOrdinal`-based way
-/// `CreateProcess*`'s own environment block is looked up (and the way `src/child/spawn/windows_raw/
-/// env_key.rs`'s crate-private `EnvKey` orders it — that type is `pub(crate)` to the library and
+/// `CreateProcess*`'s own environment block is looked up (and the way `src/lookup/env/key.rs`'s
+/// crate-private `EnvKey` orders it — that type is `pub(crate)` to the library and
 /// unreachable from an integration test, so the same comparison is reproduced here rather than
 /// trusted to differ by accident). Without this, [`env_block`]'s allowlist and `extra` entries could
 /// collide on case alone (e.g. the allowlisted `PATH` and a caller-supplied `Path`) and silently

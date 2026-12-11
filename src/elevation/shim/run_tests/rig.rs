@@ -35,6 +35,7 @@ pub(super) struct Spec {
     cosca_pid: Option<u32>,
     cosca_euid: Option<u32>,
     search_path: Option<OsString>,
+    lookup_policy: crate::lookup::ErrorPolicy,
     ignore: Vec<libc::c_int>,
     cwd: Option<PathBuf>,
     flag: Option<OsString>,
@@ -60,6 +61,7 @@ impl Spec {
             cosca_pid: None,
             cosca_euid: None,
             search_path: None,
+            lookup_policy: crate::lookup::ErrorPolicy::STOP,
             ignore: vec![],
             cwd: None,
             flag: None,
@@ -120,6 +122,11 @@ impl Spec {
 
     pub(super) fn search_path(mut self, path: impl Into<OsString>) -> Spec {
         self.search_path = Some(path.into());
+        self
+    }
+
+    pub(super) fn lookup_policy(mut self, policy: crate::lookup::ErrorPolicy) -> Spec {
+        self.lookup_policy = policy;
         self
     }
 
@@ -217,6 +224,7 @@ impl ShimRig {
             cosca_identity: None,
             cosca_euid: spec.cosca_euid.unwrap_or_else(my_euid),
             search_path: spec.search_path.clone(),
+            lookup_policy: spec.lookup_policy.clone(),
             program: spec.program.clone(),
             args: spec.args.clone(),
         };

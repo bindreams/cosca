@@ -32,7 +32,7 @@ impl EnvKey {
         }
     }
 
-    pub(super) fn name(&self) -> &OsStr {
+    pub(crate) fn name(&self) -> &OsStr {
         &self.name
     }
 }
@@ -83,5 +83,5 @@ fn cmp_ignore_case(a: &[u16], b: &[u16], chunk: usize) -> Ordering {
 }
 
 #[cfg(test)]
-#[path = "env_key_tests.rs"]
-mod env_key_tests;
+#[path = "key_tests.rs"]
+mod key_tests;

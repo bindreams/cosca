@@ -5,6 +5,7 @@
 //! Cosca's exit or a signal after `A` is seen only by that check, after the clone: a step before the
 //! clone that fails meanwhile answers its own failure (117), not 123 or 124.
 
+use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use rustix::fs::OFlags;
@@ -102,9 +103,10 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
 
     // Found before the clone, by the one search a spawn makes, so that the child's only call is `execve`.
     let search = args.search_path.clone().or_else(|| std::env::var_os("PATH"));
+    let search: Vec<(OsString, OsString)> = search.map(|path| (OsString::from("PATH"), path)).into_iter().collect();
     let mut cmd = Command::new();
     cmd.arg(&args.program).args(&args.args);
-    let exec = match invocation(&cmd).and_then(|invocation| invocation.find(search.as_deref())) {
+    let exec = match invocation(&cmd).and_then(|invocation| invocation.find(&search, &args.lookup_policy)) {
         Ok(exec) => exec,
         Err(error) => {
             // The wire carries only the errno; the written line keeps the entry.

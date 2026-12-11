@@ -255,6 +255,7 @@ fn detect_finds_backends_on_the_path_it_is_given() {
     let h = super::plan::Host::detect(
         &facts(Backend::Auto, Auth::Interactive),
         Some(dir.path().as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         false,
     );
     assert!(matches!(&h.available.sudo, super::plan::FrontState::Found(p) if *p == sudo));
@@ -265,7 +266,12 @@ fn detect_finds_backends_on_the_path_it_is_given() {
 #[skuld::test]
 fn detect_reports_the_elevation_it_is_given() {
     for elevated in [true, false] {
-        let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, elevated);
+        let h = super::plan::Host::detect(
+            &facts(Backend::Auto, Auth::Interactive),
+            None,
+            &crate::lookup::ErrorPolicy::STOP,
+            elevated,
+        );
         assert_eq!(h.elevated, elevated);
     }
 }
@@ -314,14 +320,20 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
 
     let process_path = std::env::var_os("PATH").expect("the outer test sets PATH");
     for program in ["sudo", "doas", "pkexec"] {
+        let found = crate::lookup::find(
+            program.as_ref(),
+            None,
+            [("PATH", &process_path)],
+            &crate::lookup::ErrorPolicy::STOP,
+        );
         assert!(
-            crate::lookup::posix::lookup(std::path::Path::new(program), None, Some(&process_path)).is_ok(),
-            "the process PATH must hold a {program}, or this test proves nothing"
+            matches!(found, Ok(Some(_))),
+            "the process PATH must hold a {program}, or this test proves nothing: {found:?}"
         );
     }
     // `Pkexec` + `Gui`, so that pkexec is looked for.
     for (backend, auth) in [(Backend::Auto, Auth::Interactive), (Backend::Pkexec, Auth::Gui)] {
-        let h = super::plan::Host::detect(&facts(backend, auth), None, false);
+        let h = super::plan::Host::detect(&facts(backend, auth), None, &crate::lookup::ErrorPolicy::STOP, false);
         for front in [&h.available.sudo, &h.available.doas] {
             assert!(
                 matches!(front, super::plan::FrontState::Absent),
@@ -339,14 +351,24 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn detect_reports_linux() {
-    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
+    let h = super::plan::Host::detect(
+        &facts(Backend::Auto, Auth::Interactive),
+        None,
+        &crate::lookup::ErrorPolicy::STOP,
+        false,
+    );
     assert_eq!(h.os, super::plan::Os::Linux);
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[skuld::test]
 fn detect_reports_unix_os() {
-    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
+    let h = super::plan::Host::detect(
+        &facts(Backend::Auto, Auth::Interactive),
+        None,
+        &crate::lookup::ErrorPolicy::STOP,
+        false,
+    );
     assert_eq!(h.os, super::plan::Os::Unix);
 }
 
@@ -355,7 +377,12 @@ fn detect_reports_unix_os() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn detect_reports_macos() {
-    let h = super::plan::Host::detect(&facts(Backend::Auto, Auth::Interactive), None, false);
+    let h = super::plan::Host::detect(
+        &facts(Backend::Auto, Auth::Interactive),
+        None,
+        &crate::lookup::ErrorPolicy::STOP,
+        false,
+    );
     assert_eq!(h.os, super::plan::Os::MacOs);
     assert!(
         matches!(h.available.osascript, super::plan::FrontState::Found(_)),

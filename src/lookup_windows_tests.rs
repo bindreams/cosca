@@ -512,12 +512,12 @@ impl Drop for DenyAclGuard {
 /// fact still work, but reverting first removes the dependency on that staying true. Restoring
 /// the ACL before the tree is removed IS unconditionally load-bearing — see [`DenyAclGuard`]'s
 /// own doc — since deleting `locked` while it is still denied would fail.
-struct LockedThenOpen {
+pub(crate) struct LockedThenOpen {
     impersonation: Option<ImpersonationGuard>,
     guard: Option<DenyAclGuard>,
     root: Option<tempfile::TempDir>,
-    locked: PathBuf,
-    open: PathBuf,
+    pub(crate) locked: PathBuf,
+    pub(crate) open: PathBuf,
 }
 
 impl Drop for LockedThenOpen {
@@ -538,7 +538,7 @@ impl Drop for LockedThenOpen {
 
 /// A `PATH` entry whose directory is denied at the Win32 ACL level, followed by one that holds
 /// the name.
-fn locked_then_open() -> LockedThenOpen {
+pub(crate) fn locked_then_open() -> LockedThenOpen {
     let root = tempfile::tempdir().unwrap();
     let locked = root.path().join("locked");
     let open = root.path().join("open");

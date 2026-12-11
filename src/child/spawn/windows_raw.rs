@@ -3,9 +3,12 @@
 //! [`spawn_raw`] is the entry point: it loads an `executable()` file
 //! independently of argv[0] (the case std cannot express on Windows), wiring the
 //! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-//! The process-handle + FFI primitives live in [`proc`]; the child's environment block and
-//! the NUL checks in [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
-//! The program and the directory it runs in come from [`crate::lookup::windows`].
+//! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
+//! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
+//! The program and the directory it runs in come from [`crate::lookup::windows::find_in`], the body of
+//! [`crate::lookup::find`], over the spawn's own reading of this process's environment (a
+//! `raw_executable()` one from [`crate::lookup::windows::exact_with`]), and the NUL checks
+//! of every wide string the backend builds from [`crate::lookup::env`].
 //!
 //! # Why a handle list
 //!
@@ -48,12 +51,6 @@
 #[path = "windows_raw/crt_fds.rs"]
 mod crt_fds;
 
-#[path = "windows_raw/env_key.rs"]
-pub(crate) mod env_key;
-
-#[path = "windows_raw/env_snapshot.rs"]
-pub(crate) mod env_snapshot;
-
 #[path = "windows_raw/env_block.rs"]
 pub(crate) mod env_block;
 
@@ -86,8 +83,9 @@ use crate::child::spawn::{
 use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
-use crate::lookup::windows::{exact_with, find_with, windows_system_dirs, Host};
-use crate::lookup::{ErrorPolicy, Target};
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, EnvSnapshot};
+use crate::lookup::windows::{exact_with, find_in, Host};
+use crate::lookup::Target;
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
 
@@ -109,7 +107,7 @@ pub(crate) fn spawn_raw(
 
     let spawn_env = spawn_env(cmd).not_started()?;
     let target = target(cmd, &spawn_env).not_started()?;
-    env_block::debug_assert_no_nul_wide("program image", target.file.as_os_str());
+    debug_assert_no_nul_wide("program image", target.file.as_os_str());
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
     let app_name = to_wide_nul(target.file.as_os_str());
@@ -267,15 +265,15 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
     Ok(crt_fds::encode(&entries))
 }
 
-/// The environment-derived inputs of a raw spawn, all from ONE read of this process's environment,
-/// so resolution, the containment decision and the child's block cannot see different ones.
+/// The environment-derived inputs of a raw spawn, all from ONE read of this process's environment, so
+/// the child's block, the `PATH` and `=X:` entries its program is found by, the `=X:` entry that
+/// completes a drive-relative `current_dir`, and the containment decision cannot see different ones.
 pub(crate) struct SpawnEnv {
     /// This process's environment as read for this spawn.
-    pub(crate) snapshot: env_snapshot::EnvSnapshot,
-    /// The child's own environment, built here so a refused one (an embedded NUL) is refused before
-    /// the spawn mutates anything. A snapshot, so a read is the child's: the first entry of a name,
+    pub(crate) snapshot: EnvSnapshot,
+    /// The child's own environment. A snapshot, so a read is the child's: the first entry of a name,
     /// as `GetEnvironmentVariableW` reads it.
-    pub(crate) child: env_snapshot::EnvSnapshot,
+    pub(crate) child: EnvSnapshot,
     pub(crate) is_root: bool,
 }
 
@@ -295,7 +293,7 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     };
     Ok(SpawnEnv {
         snapshot: reading.snapshot,
-        child: env_snapshot::EnvSnapshot::from_block(child_env.into_block()?),
+        child: EnvSnapshot::from_block(child_env.into_block()),
         is_root,
     })
 }
@@ -304,7 +302,7 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
 /// made from it. Both backends build the child's environment from it: the raw one in [`spawn_env`],
 /// the std one in [`EnvReading::apply_to_std`].
 pub(crate) struct EnvReading<'a> {
-    snapshot: env_snapshot::EnvSnapshot,
+    snapshot: EnvSnapshot,
     /// Whether the snapshot carries the nesting marker: this process is inside a contained root's tree.
     pub(crate) marker_present: bool,
     /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
@@ -317,7 +315,7 @@ pub(crate) struct EnvReading<'a> {
 impl<'a> EnvReading<'a> {
     /// Read this process's environment for a spawn of `cmd`.
     pub(crate) fn read(cmd: &'a Command) -> Result<Self, Error> {
-        let snapshot = env_snapshot::EnvSnapshot::read()?;
+        let snapshot = EnvSnapshot::read()?;
         let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
         let req = cmd.contain_request();
         let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
@@ -406,14 +404,15 @@ fn spawn_step(
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
-/// [`target_with`] on this process's cwd.
+/// [`target_with`] on this process's cwd, read for an `Exact` program.
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
     target_with(cmd, env, || std::env::current_dir().map_err(Error::Io))
 }
 
 /// Which file this backend will load and where the child runs, from at most one read of this
 /// process's cwd: [`Target::file`] is `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`,
-/// `current_dir` completed, else that read.
+/// `current_dir` completed, else that read. `process_cwd` is that read for an `Exact` program;
+/// [`find_in`] makes its own.
 ///
 /// A command with no program (neither setter, and no argv[0] or command-line first token) is
 /// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
@@ -422,9 +421,9 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 ///
 /// The three arms:
 ///
-/// - `Search` — from `executable()`. Looked up by [`find_with`] in the child's environment, from
-///   `current_dir`: the child's `PATH`, the `.exe` rules. Always absolute when found, and a miss is
-///   `NotFound`.
+/// - `Search` — from `executable()`. Looked up by [`find_in`], the body of [`crate::lookup::find`],
+///   in the child's environment, from `current_dir`, under the command's policy: the child's `PATH`,
+///   the `.exe` rules. Always absolute when found, and a miss is `NotFound`.
 /// - `Exact` — from `raw_executable()`. Completed, never searched, by [`exact_with`] against this
 ///   process's cwd, from the same read, as `CreateProcessW` would complete it: no `PATH`, no `.exe`,
 ///   no existence check.
@@ -440,18 +439,12 @@ pub(crate) fn target_with(
     env: &SpawnEnv,
     mut process_cwd: impl FnMut() -> Result<PathBuf, Error>,
 ) -> Result<Target, Error> {
-    let host = Host {
-        process_cwd: &mut process_cwd,
-        process_env: &env.snapshot,
-        system_dirs: &windows_system_dirs,
-        is_dir: Path::is_dir,
-    };
     match cmd.executable_spec() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, host),
+        Some(ExecutableSpec::Search(p)) => search(p, cmd, env),
         // Against this process's cwd, not `current_dir`: that is what `CreateProcessW` completes a
         // relative `lpApplicationName` against (see `Command::raw_executable`), from the same read.
-        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), host),
-        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env, host),
+        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), Host::live(&mut process_cwd, &env.snapshot)),
+        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env),
     }
 }
 
@@ -465,9 +458,17 @@ fn no_program(cmd: &Command) -> Error {
     }))
 }
 
-/// [`find_with`] for a `Search` program of `cmd`: a miss is the spawn's `NotFound`.
-fn search(program: &Path, cmd: &Command, env: &SpawnEnv, host: Host<'_>) -> Result<Target, Error> {
-    find_with(program.as_os_str(), cmd.cwd(), &env.child, &ErrorPolicy::STOP, host)?.ok_or_else(|| {
+/// [`find_in`] of a `Search` program of `cmd`, in the child's environment and over the spawn's reading
+/// of this process's: a miss is the spawn's `NotFound`.
+fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
+    find_in(
+        program.as_os_str(),
+        cmd.cwd(),
+        env.child.vars(),
+        cmd.lookup_policy(),
+        &env.snapshot,
+    )?
+    .ok_or_else(|| {
         Error::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("could not resolve executable: {}", program.display()),
@@ -566,10 +567,6 @@ fn set_inherit(h: HANDLE) -> Result<(), Error> {
         .map_err(|e| Error::Io(win32_io_error(e)))
 }
 
-pub(crate) fn to_wide_nul(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
 /// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
 /// `raw_executable()` if set, else the argv[0] / command-line first token. Runs before resolution.
 /// The shared gate refuses an interior NUL in the token too, first.
@@ -614,14 +611,14 @@ fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
             // would leave the caller to find which of `args([..])` carried the NUL. Index 0 is
             // argv[0] even when `executable()` names the loaded image.
             for (i, a) in argv.iter().enumerate() {
-                env_block::ensure_no_nul_wide(&format!("argument {i}"), a)?;
+                ensure_no_nul_wide(&format!("argument {i}"), a)?;
                 wides.push(a.encode_wide().collect());
             }
             let refs: Vec<&[u16]> = wides.iter().map(Vec::as_slice).collect();
             Ok(crate::quote::windows::join_wide(&refs))
         }
         CommandInput::CommandLine(line) => {
-            env_block::ensure_no_nul_wide("command line", line)?;
+            ensure_no_nul_wide("command line", line)?;
             Ok(line.encode_wide().collect())
         }
     }

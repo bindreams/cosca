@@ -1,4 +1,4 @@
-//! This process's environment block, read once per raw spawn.
+//! An environment block as `GetEnvironmentStringsW` lays one out: this process's, or one built for a child.
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -6,8 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows::core::PCWSTR;
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 
-use super::env_block::ensure_no_nul_wide;
-use super::env_key::EnvKey;
+use super::{ensure_child_pair, EnvKey};
 use crate::error::{win32_io_error, Error};
 
 /// The result of `FreeEnvironmentStringsW`, its failure with the plain Win32 code.
@@ -15,10 +14,10 @@ fn freed(result: windows::core::Result<()>) -> Result<(), Error> {
     result.map_err(|e| Error::Io(win32_io_error(e)))
 }
 
-/// A copy of this process's environment block, exactly as `GetEnvironmentStringsW` returned it:
-/// `KEY=VAL\0` entries in the OS's order, closed by an empty entry. Every environment-dependent
-/// step of a raw spawn reads this one copy, so none can see a different environment than the
-/// child gets.
+/// An environment block: `KEY=VAL\0` entries closed by an empty entry. [`read`](Self::read) copies this
+/// process's exactly as `GetEnvironmentStringsW` returned it, in the OS's order. A raw spawn reads it
+/// once, and every environment-dependent step reads that one copy, the `=X:` that completes its
+/// `current_dir` included, so none can see a different environment than the child gets.
 pub(crate) struct EnvSnapshot(Vec<u16>);
 
 impl EnvSnapshot {
@@ -60,16 +59,15 @@ impl EnvSnapshot {
     }
 
     /// The block holding `pairs` in order, as a child given them reads them: the first entry of a
-    /// name is the one [`var`](Self::var) reads. `InvalidInput` for a NUL in a name or a value,
-    /// which Win32 would truncate the entry at.
+    /// name is the one [`var`](Self::var) reads. `InvalidInput` for a pair no child can be given
+    /// ([`ensure_child_pair`]).
     pub(crate) fn from_pairs(
         pairs: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     ) -> Result<Self, Error> {
         let mut block = Vec::new();
         for (key, val) in pairs {
             let (key, val) = (key.as_ref(), val.as_ref());
-            ensure_no_nul_wide("environment key", key)?;
-            ensure_no_nul_wide("environment value", val)?;
+            ensure_child_pair(key, val)?;
             block.extend(key.encode_wide());
             block.push(u16::from(b'='));
             block.extend(val.encode_wide());
@@ -109,5 +107,5 @@ impl EnvSnapshot {
 }
 
 #[cfg(test)]
-#[path = "env_snapshot_tests.rs"]
-mod env_snapshot_tests;
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;

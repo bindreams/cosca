@@ -2,6 +2,8 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use crate::lookup::{ErrorPolicy, MissKind};
+
 use super::{
     decode_frame, to_hex, Command, Errno, Frame, FrameError, NotExecuted, Refusal, ShimArgs, ShimArgsError,
     ShimIdentity, Signal, UnknownCommand,
@@ -32,6 +34,7 @@ fn args(program: &[u8], rest: &[&[u8]]) -> ShimArgs {
         cosca_identity: platform_identity(),
         cosca_euid: 1000,
         search_path: None,
+        lookup_policy: ErrorPolicy::STOP,
         program: os(program),
         args: rest.iter().map(|a| os(a)).collect(),
     }
@@ -89,6 +92,7 @@ fn plain_argv_has_the_documented_layout() {
         id,
         "1000",
         "-",
+        "s",
         "--",
         "prog",
         "-a",
@@ -164,7 +168,7 @@ fn hex_form_round_trips_every_byte() {
     let a = args(&every, &[&every, b"--"]);
     let v = argv(&a, true);
     assert_eq!(v[1], "--cosca-elevation-shim=1x");
-    assert_eq!(v[7], "--", "the separator stays literal");
+    assert_eq!(v[8], "--", "the separator stays literal");
     assert!(
         v[2..]
             .iter()
@@ -172,7 +176,7 @@ fn hex_form_round_trips_every_byte() {
             .all(|x| x.as_encoded_bytes().iter().all(|b| b"0123456789abcdef".contains(b))),
         "every other argument is lowercase hex: {v:?}"
     );
-    assert_eq!(v[10], "2d2d", "a program argument `--` is hex, not the separator");
+    assert_eq!(v[11], "2d2d", "a program argument `--` is hex, not the separator");
     assert_eq!(parsed(&a, true), a);
 }
 
@@ -192,26 +196,26 @@ fn an_empty_program_is_accepted() {
 #[skuld::test]
 fn the_hex_decoder_accepts_lowercase_only() {
     let v = argv(&args(b"p", &[]), true);
-    assert_eq!(v[8], "70");
+    assert_eq!(v[9], "70");
     for bad in ["7A", "A0", "zz", "abc", "7", " 7", "+7"] {
         assert_eq!(
-            ShimArgs::parse(&with(v.clone(), 8, bad)),
+            ShimArgs::parse(&with(v.clone(), 9, bad)),
             Err(ShimArgsError::BadHex),
             "{bad:?}"
         );
     }
-    assert_eq!(ShimArgs::parse(&with(v, 8, "7a")).unwrap().program, "z");
+    assert_eq!(ShimArgs::parse(&with(v, 9, "7a")).unwrap().program, "z");
 }
 
 #[skuld::test]
 fn hex_form_structural_errors() {
     let v = argv(&args(b"p", &[b"a"]), true);
     assert_eq!(
-        ShimArgs::parse(&with(v.clone(), 7, "2d2d")),
+        ShimArgs::parse(&with(v.clone(), 8, "2d2d")),
         Err(ShimArgsError::MissingSeparator)
     );
     assert_eq!(
-        ShimArgs::parse(&with(v.clone(), 7, "")),
+        ShimArgs::parse(&with(v.clone(), 8, "")),
         Err(ShimArgsError::MissingSeparator)
     );
     assert_eq!(
@@ -222,7 +226,7 @@ fn hex_form_structural_errors() {
         ShimArgs::parse(&with(v.clone(), 3, to_hex(OsStr::new("04242")))),
         Err(ShimArgsError::BadNumber)
     );
-    assert_eq!(ShimArgs::parse(&v[..8]), Err(ShimArgsError::TooFewArguments));
+    assert_eq!(ShimArgs::parse(&v[..9]), Err(ShimArgsError::TooFewArguments));
     assert_eq!(ShimArgs::parse(&v[..3]), Err(ShimArgsError::TooFewArguments));
 }
 
@@ -262,10 +266,10 @@ fn arguments_without_the_flag_are_an_error() {
 #[skuld::test]
 fn structural_errors_name_what_is_wrong() {
     let good = argv(&args(b"p", &[b"a"]), false);
-    assert_eq!(ShimArgs::parse(&good[..8]), Err(ShimArgsError::TooFewArguments));
+    assert_eq!(ShimArgs::parse(&good[..9]), Err(ShimArgsError::TooFewArguments));
     assert_eq!(ShimArgs::parse(&good[..3]), Err(ShimArgsError::TooFewArguments));
     assert_eq!(
-        ShimArgs::parse(&with(good.clone(), 7, "x")),
+        ShimArgs::parse(&with(good.clone(), 8, "x")),
         Err(ShimArgsError::MissingSeparator)
     );
     for (i, bad) in [(3, "-1"), (3, "+1"), (3, ""), (3, "4294967296"), (5, "x"), (5, "")] {
@@ -349,12 +353,72 @@ fn search_path_round_trips_absent_empty_and_present() {
     }
 }
 
+/// Each policy has one word, which reads back as the same policy, in both forms.
+///
+/// Mutants: the word drops the miss; the policy is not carried.
+#[skuld::test]
+fn lookup_policy_round_trips() {
+    for (policy, word) in [
+        (ErrorPolicy::STOP, "s".to_owned()),
+        (ErrorPolicy::PASS_OVER_ANY, "a".to_owned()),
+        (
+            ErrorPolicy::PASS_OVER_ANY.with_miss(MissKind::FirstError),
+            "a/f".to_owned(),
+        ),
+        (ErrorPolicy::PASS_OVER_DENIED, format!("c{}/f", libc::EACCES)),
+        (
+            ErrorPolicy::pass_over([40, -1, 13]).with_miss(MissKind::FirstError),
+            "c-1,13,40/f".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            ErrorPolicy::from_wire(OsStr::new(&word)),
+            Some(policy.clone()),
+            "{word}"
+        );
+        let a = ShimArgs {
+            lookup_policy: policy.clone(),
+            ..args(b"p", &[])
+        };
+        assert_eq!(argv(&a, false)[7], OsString::from(&word));
+        for hex in [false, true] {
+            assert_eq!(parsed(&a, hex).lookup_policy, policy, "{word}, hex = {hex}");
+        }
+    }
+}
+
+/// A word that is not the one spelling of a policy is refused: codes out of order or repeated, a
+/// code with a leading zero or sign, an empty code, no codes, a miss on `STOP` or twice, a miss
+/// alone, an unknown letter, nothing.
+///
+/// Mutants: codes are accepted in any order, repeated, or in any decimal form; an empty code is
+/// skipped; `c` alone reads as `STOP`; `s/f` reads as `STOP`; every trailing `/f` is stripped; a
+/// lone `/f` reads as a policy.
+#[skuld::test]
+fn a_lookup_policy_with_another_spelling_is_refused() {
+    let v = argv(&args(b"p", &[]), false);
+    let words = [
+        "c40,13", "c13,13", "c013", "c+13", "c-0", "c1,", "c,1", "c", "s/f", "a/f/f", "/f", "x", "",
+    ];
+    let accepted: Vec<(&str, Result<ShimArgs, ShimArgsError>)> = words
+        .into_iter()
+        .map(|bad| (bad, ShimArgs::parse(&with(v.clone(), 7, bad))))
+        .filter(|(bad, parsed)| {
+            ErrorPolicy::from_wire(OsStr::new(bad)).is_some() || *parsed != Err(ShimArgsError::BadPolicy)
+        })
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "words that are no spelling were not refused: {accepted:?}"
+    );
+}
+
 #[skuld::test]
 fn a_nul_is_rejected_in_both_forms() {
-    // dir, pid, identity, euid, search, program, argument.
+    // dir, pid, identity, euid, search, policy, program, argument.
     for hex in [false, true] {
         let nul: &[u8] = if hex { b"610062" } else { b"a\0b" };
-        for i in [2, 3, 4, 5, 6, 8, 9] {
+        for i in [2, 3, 4, 5, 6, 7, 9, 10] {
             let v = with(argv(&args(b"p", &[b"a"]), hex), i, os(nul));
             assert_eq!(
                 ShimArgs::parse(&v),

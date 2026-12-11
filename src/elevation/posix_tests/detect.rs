@@ -43,6 +43,7 @@ fn path_of(dirs: &[&Path]) -> OsString {
 fn detect(path_var: &OsString, backend: Backend, auth: &Auth) -> Host {
     detect_with(
         Some(path_var.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(backend, auth.clone()),
@@ -115,10 +116,17 @@ fn a_front_is_the_lookups_found_miss_or_error() {
     let good = root.path().join("good");
     std::fs::create_dir(&good).unwrap();
     let sudo = plant(&good, "sudo", 0o755);
-    assert!(is_found(&find_front(Some(&path_of(&[&good])), "sudo"), &sudo));
-    let state = find_front(Some(&path_of(&[&good])), "doas");
+    assert!(is_found(
+        &find_front(Some(&path_of(&[&good])), "sudo", &crate::lookup::ErrorPolicy::STOP),
+        &sudo
+    ));
+    let state = find_front(Some(&path_of(&[&good])), "doas", &crate::lookup::ErrorPolicy::STOP);
     assert!(matches!(state, FrontState::Absent), "{state:?}");
-    let state = find_front(Some(&path_of(&[&looping, &good])), "sudo");
+    let state = find_front(
+        Some(&path_of(&[&looping, &good])),
+        "sudo",
+        &crate::lookup::ErrorPolicy::STOP,
+    );
     assert!(is_unexamined_by(&state, libc::ELOOP), "{state:?}");
 }
 
@@ -218,6 +226,7 @@ fn a_pkexec_without_the_execute_bit_is_backend_unavailable_with_the_launch_error
     let path = path_of(&[dir.path()]);
     let host = detect_with(
         Some(path.as_os_str()),
+        &crate::lookup::ErrorPolicy::STOP,
         Os::Linux,
         false,
         &facts(Backend::Pkexec, Auth::Gui),
@@ -324,4 +333,104 @@ fn a_fixed_front_is_found_absent_or_unexamined() {
         report.contains(&format!("{unreadable:?}")),
         "{unreadable:?} is not named: {report}"
     );
+}
+
+/// Detection searches for the front under the command's lookup policy: with
+/// `on_lookup_error(PASS_OVER_ANY)` it passes over a `PATH` entry it cannot examine and finds the
+/// `sudo` after it, where the default stops at the entry and the request is refused.
+///
+/// Mutants: `rewrite` detects under `STOP`; `detect_with` searches for `sudo` under `STOP`.
+#[skuld::test]
+fn rewrite_detects_the_front_under_the_commands_lookup_policy(#[fixture(unprivileged)] _group: &Group) {
+    use crate::lookup::ErrorPolicy;
+    assert!(
+        !crate::elevation::is_elevated(),
+        "an elevated caller runs the program as is, with no backend: run as an unprivileged user, or set \
+         COSCA_TEST_UNPRIVILEGED=0 to opt out"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let looping = looping_entry(root.path());
+    let good = root.path().join("good");
+    std::fs::create_dir(&good).unwrap();
+    let sudo = plant(&good, "sudo", 0o755);
+    let path = path_of(&[&looping, &good]);
+    let rewrite = |policy: ErrorPolicy| {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.arg("id")
+            .elevation_auth(Auth::NonInteractive)
+            .on_lookup_error(policy);
+        super::super::rewrite(&mut cmd, Some(&path)).map(|rewritten| rewritten.backend_path)
+    };
+
+    match rewrite(ErrorPolicy::STOP) {
+        Err(Error::Elevation { kind, source, .. }) => {
+            assert_eq!(kind, ElevationErrorKind::BackendUnavailable);
+            let cause = source.expect("the entry's error is the cause");
+            assert_eq!(crate::error::first_os_code(&cause), Some(libc::ELOOP));
+        }
+        other => panic!("the default must stop at the entry: {other:?}"),
+    }
+    let front = rewrite(ErrorPolicy::PASS_OVER_ANY);
+    assert!(
+        matches!(&front, Ok(Some(front)) if *front == sudo),
+        "expected the sudo after the entry, {sudo:?}, got {front:?}"
+    );
+}
+
+/// The same for `pkexec`, whose detection goes on to open and probe the file it finds.
+///
+/// Mutant: `find_pkexec` searches under `STOP`.
+#[skuld::test]
+fn detect_finds_pkexec_past_an_unexaminable_entry_under_a_pass_over_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let looping = looping_entry(root.path());
+    let good = root.path().join("good");
+    std::fs::create_dir(&good).unwrap();
+    let pkexec = std::fs::canonicalize(plant(&good, "pkexec", 0o755)).unwrap();
+    let path = path_of(&[&looping, &good]);
+    let host = detect_with(
+        Some(path.as_os_str()),
+        &crate::lookup::ErrorPolicy::PASS_OVER_ANY,
+        Os::Linux,
+        false,
+        &facts(Backend::Pkexec, Auth::Gui),
+        |p| std::fs::canonicalize(p),
+        |_| crate::elevation::pkexec::PkexecVersion::Parsed {
+            version: "121".into(),
+            release: Some(121),
+        },
+    );
+    assert!(
+        matches!(&host.available.pkexec, FrontState::Found(found) if found.real == pkexec),
+        "expected {pkexec:?}, got {:?}",
+        host.available.pkexec
+    );
+}
+
+/// An already-elevated caller's command runs as is, and keeps its lookup policy.
+///
+/// Mutant: the command `RunAsIs` derives takes the default policy.
+#[skuld::test]
+fn an_already_elevated_command_keeps_its_lookup_policy() {
+    use crate::lookup::ErrorPolicy;
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.arg("id").elevate().on_lookup_error(ErrorPolicy::PASS_OVER_DENIED);
+    let host = detect_with(
+        None,
+        &ErrorPolicy::STOP,
+        Os::Linux,
+        true,
+        &facts(Backend::Auto, Auth::Interactive),
+        |_| panic!("canonicalised a pkexec"),
+        |_| panic!("probed a pkexec"),
+    );
+    let rewritten = super::super::rewrite_with(&mut cmd, Os::Linux, |_| host.clone()).expect("runs as is");
+    assert!(
+        matches!(
+            rewritten.derived.elevation_report().map(|report| &report.via),
+            Some(crate::elevation::ElevatedVia::AlreadyElevated)
+        ),
+        "precondition: the command runs as is"
+    );
+    assert_eq!(rewritten.derived.lookup_policy(), &ErrorPolicy::PASS_OVER_DENIED);
 }

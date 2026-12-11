@@ -268,10 +268,14 @@ In order:
    without blocking. The elevation shim uses it, and so does the ordinary spawn
    (`child::spawn::fork_spawn`, the vfork kind): its outcome is the core's records alone. Program
    lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every
-   unix spawn finds its program in the parent through `lookup::posix::lookup`, over that search on
-   the POSIX grammar (the child's `PATH` only, the first file that exists, an entry that cannot be
-   examined ends the search). Elevation's detection of its front (`sudo`, `doas`, `pkexec`) on this
-   process's `PATH` calls the public `lookup::find`: a miss is an absent front, and an entry that
+   unix spawn finds its program in the parent with the public `lookup::find` (`Invocation::find`),
+   over that search on the POSIX grammar (the child's `PATH` only, the first file that exists, an
+   entry that cannot be examined handled by the command's `Command::on_lookup_error`), and hands the
+   child the file found for a bare name and a located name as written, by the found target's kind. A
+   spawn checks its command's environment pairs once, at its entry, and `find` checks the pairs it is
+   handed. Elevation's detection
+   of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss
+   is an absent front, and an entry that
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
    Linux child and the elevation shim only `execve` the one path they are given (a file removed after
@@ -280,5 +284,6 @@ In order:
    start-suspended macOS spawn execs in its last in-child step instead (`posix_spawn` with
    `POSIX_SPAWN_SETEXEC`): it execs only the file the parent's search found, with the same
    `/bin/sh` retry on `ENOEXEC`. The Windows
-   raw backend takes its program and working directory from `lookup::windows::find_with`, the
-   Windows half of `lookup::find`, handed the spawn's own reading of this process's state.
+   raw backend takes its program and working directory from `lookup::windows::find_in`, the body of
+   `lookup::find`, handed the child's environment and the spawn's own reading of this process's, and
+   completes a `raw_executable()` program by `lookup::windows::exact_with`, handed the same reading.

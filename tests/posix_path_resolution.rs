@@ -181,8 +181,7 @@ fn a_spawn_stops_at_an_unexaminable_path_entry_with_an_error_naming_it() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().expect("tempdir");
-    let looping = root.path().join("loop");
-    std::os::unix::fs::symlink("loop", &looping).expect("symlink");
+    let looping = looping_entry(root.path());
     let open = root.path().join("open");
     std::fs::create_dir(&open).expect("mkdir");
     let tool = open.join("m18-tool");
@@ -190,7 +189,6 @@ fn a_spawn_stops_at_an_unexaminable_path_entry_with_an_error_naming_it() {
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let candidate = looping.join("m18-tool");
     let cause = std::fs::metadata(&candidate).expect_err("precondition: the entry cannot be examined");
-    assert_eq!(cause.raw_os_error(), Some(libc::ELOOP), "precondition: {cause:?}");
 
     let mut cmd = common::command(common::Console::Hidden);
     cmd.args(["m18-tool"])
@@ -209,6 +207,80 @@ fn a_spawn_stops_at_an_unexaminable_path_entry_with_an_error_naming_it() {
             "{named:?} is not named: {report}"
         );
     }
+}
+
+/// Under `on_lookup_error(PASS_OVER_ANY)` a bare name's search passes over a `PATH` entry it cannot
+/// examine, and the program in a later entry runs; the default stops at the entry.
+///
+/// Mutant: the spawn searches under `STOP`, whatever the command says.
+#[cfg(unix)]
+#[skuld::test]
+fn a_spawn_passes_over_an_unexaminable_entry_when_its_command_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let looping = looping_entry(root.path());
+    let open = root.path().join("open");
+    std::fs::create_dir(&open).expect("mkdir");
+    let tool = open.join("m18-tool");
+    std::fs::write(&tool, "#!/bin/sh\necho ran\n").expect("write");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths([&looping, &open]).expect("join");
+
+    let mut stopped = common::command(common::Console::Hidden);
+    stopped.args(["m18-tool"]).env("PATH", &path);
+    let error = stopped.spawn().expect_err("the default stops at the entry");
+    assert_eq!(cosca::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}");
+
+    let mut passing = common::command(common::Console::Hidden);
+    passing
+        .args(["m18-tool"])
+        .env("PATH", &path)
+        .on_lookup_error(cosca::lookup::ErrorPolicy::PASS_OVER_ANY);
+    let output = passing.output().expect("the program in the later entry runs");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"ran\n", "{output:?}");
+}
+
+/// A search that passed over every entry and found nothing ends by the policy's miss: under
+/// `FirstError` with the passed-over entry's error, which names it; under `Absent` as a program that is
+/// not found, the bare `ENOENT`.
+///
+/// Mutant: the spawn searches under `STOP`, whatever the command says.
+#[cfg(unix)]
+#[skuld::test]
+fn a_first_error_miss_names_the_entry_that_could_not_be_examined() {
+    use cosca::lookup::{ErrorPolicy, MissKind};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let looping = looping_entry(root.path());
+    let spawn = |policy: ErrorPolicy| {
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.args(["m18-tool"]).env("PATH", &looping).on_lookup_error(policy);
+        cmd.spawn().expect_err("no entry holds the program")
+    };
+
+    let first = spawn(ErrorPolicy::pass_over([libc::ELOOP]).with_miss(MissKind::FirstError));
+    assert_eq!(cosca::error::first_os_code(&first), Some(libc::ELOOP), "{first:?}");
+    let report = cosca::error::Report::new(&first).to_string();
+    assert!(report.contains("no later entry holds the program"), "{report}");
+    assert!(
+        report.contains(&format!("{looping:?}")),
+        "the entry is not named: {report}"
+    );
+
+    let absent = spawn(ErrorPolicy::pass_over([libc::ELOOP]));
+    assert_eq!(raw_errno(&absent), Some(libc::ENOENT), "{absent:?}");
+}
+
+/// A `PATH` entry no search can examine, whoever runs it (`ELOOP`): a symlink to itself.
+#[cfg(unix)]
+fn looping_entry(root: &std::path::Path) -> std::path::PathBuf {
+    let entry = root.join("loop");
+    std::os::unix::fs::symlink("loop", &entry).expect("symlink");
+    let cause = std::fs::metadata(entry.join("m18-tool")).expect_err("precondition: the entry cannot be examined");
+    assert_eq!(cause.raw_os_error(), Some(libc::ELOOP), "precondition: {cause:?}");
+    entry
 }
 
 #[cfg(unix)]

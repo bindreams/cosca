@@ -15,6 +15,7 @@ use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege, Secret};
 use crate::command::{Command, CommandInput, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
+use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio};
 
 /// A valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`, ASCII only. A name
@@ -335,13 +336,13 @@ pub(crate) fn run_version_probe(mut probe: std::process::Command) -> PkexecVersi
     }
 }
 
-/// The front `program` on `path_var`, by the public lookup ([`crate::lookup::find`];
+/// The front `program` on `path_var`, by the public lookup ([`crate::lookup::find`] under `policy`;
 /// `None` has no `PATH` and finds nothing): the file it finds, whatever its mode. A miss is
-/// [`FrontState::Absent`]; an entry that could not be examined is the lookup's own error, which is no
-/// answer to whether the front is there.
-fn find_front(path_var: Option<&OsStr>, program: &str) -> FrontState {
+/// [`FrontState::Absent`]; an entry that could not be examined and `policy` does not pass over is the
+/// lookup's own error, which is no answer to whether the front is there.
+fn find_front(path_var: Option<&OsStr>, program: &str, policy: &ErrorPolicy) -> FrontState {
     let env = path_var.map(|path| (OsStr::new("PATH"), path));
-    match crate::lookup::find(OsStr::new(program), None, env, &crate::lookup::ErrorPolicy::STOP) {
+    match crate::lookup::find(OsStr::new(program), None, env, policy) {
         Ok(Some(target)) => FrontState::Found(target.file),
         Ok(None) => FrontState::Absent,
         Err(error) => FrontState::Unexamined(std::sync::Arc::new(error)),
@@ -380,19 +381,23 @@ pub(super) fn host_os() -> Os {
     }
 }
 
-/// [`Host::detect`]'s unix arm over an explicit `PATH`, OS and privilege. pkexec is looked for
-/// only when the request launches it.
+/// [`Host::detect`]'s unix arm over an explicit `PATH`, lookup policy, OS and privilege. pkexec is
+/// looked for only when the request launches it.
 pub(crate) fn detect_with(
     path_var: Option<&OsStr>,
+    policy: &ErrorPolicy,
     os: Os,
     elevated: bool,
     request: &RequestFacts,
     canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> Host {
-    let (sudo, doas) = (find_front(path_var, "sudo"), find_front(path_var, "doas"));
+    let (sudo, doas) = (
+        find_front(path_var, "sudo", policy),
+        find_front(path_var, "doas", policy),
+    );
     let pkexec = if launches_pkexec(os, request, elevated) {
-        find_pkexec(path_var, canonicalize, run)
+        find_pkexec(path_var, policy, canonicalize, run)
     } else {
         FrontState::Absent
     };
@@ -429,14 +434,15 @@ pub(crate) fn detect_with(
     }
 }
 
-/// pkexec on `path_var`, resolved to its real file, pinned ([`pin`]) and probed. A file that cannot
-/// be resolved or pinned is a front that could not be examined.
+/// pkexec on `path_var` under `policy`, resolved to its real file, pinned ([`pin`]) and probed. A
+/// file that cannot be resolved or pinned is a front that could not be examined.
 fn find_pkexec(
     path_var: Option<&OsStr>,
+    policy: &ErrorPolicy,
     canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> FrontState<Pkexec> {
-    let found = match find_front(path_var, "pkexec") {
+    let found = match find_front(path_var, "pkexec", policy) {
         FrontState::Found(found) => found,
         FrontState::Absent => return FrontState::Absent,
         FrontState::Unexamined(error) => return FrontState::Unexamined(error),
@@ -735,9 +741,12 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
 }
 
 /// [`rewrite_with`] on this host: its OS and privilege, and the backends on `path_var`, the `PATH` of
-/// the spawn's one reading of this process's environment.
+/// the spawn's one reading of this process's environment, under `cmd`'s lookup policy.
 pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<PosixRewrite, Error> {
-    rewrite_with(cmd, host_os(), |request| Host::detect(request, path_var, is_elevated()))
+    let policy = cmd.lookup_policy().clone();
+    rewrite_with(cmd, host_os(), |request| {
+        Host::detect(request, path_var, &policy, is_elevated())
+    })
 }
 
 /// Structural config gates — privilege-independent, so run before the already-elevated

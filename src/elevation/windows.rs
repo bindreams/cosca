@@ -245,8 +245,6 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::windows_raw::env_block::{debug_assert_no_nul_wide, ensure_no_nul_wide};
-use crate::child::spawn::windows_raw::to_wide_nul;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;
@@ -255,6 +253,7 @@ use crate::elevation::{ElevatedStdio, ElevatedVia, ElevationReport, Privilege};
 use crate::error::ChildFate;
 use crate::error::ElevationErrorKind;
 use crate::identity::ProcessId;
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul};
 use crate::os_process::windows::WindowsProcess;
 
 /// So `raw_os_error` finds the Win32 code; an HRESULT that is not one carries its hex in the chain.
@@ -392,7 +391,7 @@ pub(crate) fn launch_runas(
 ) -> Result<RunasOutcome, SpawnFailure> {
     launch_runas_with_host(
         cmd,
-        &Host::detect(&request_facts(cmd), None, is_elevated()),
+        &Host::detect(&request_facts(cmd), None, cmd.lookup_policy(), is_elevated()),
         policy,
         kernel,
     )
