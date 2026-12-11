@@ -1220,6 +1220,8 @@ fn main() {
         // `tests/elevation.rs`: `elevate-without-terminal <sudo|doas> <program…>` starts a session of its own, which
         // has no controlling terminal, and runs the program elevated through that tool with `Auth::Interactive` and
         // this process's stdio. Prints `exit=<the tool's exit code>`, then `stdin=<the rest of its stdin, {:?}>`.
+        // The new session leaves nextest's process group: if the tool blocks, the test fails at its timeout and this
+        // process outlives it, until the lane's container or VM goes.
         #[cfg(unix)]
         "elevate-without-terminal" => {
             // SAFETY: setsid has no preconditions; it fails only in a process group leader.
