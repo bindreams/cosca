@@ -11,7 +11,7 @@ use super::{
 };
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, NewChild};
 use crate::test_own_process::{own_process, test_path};
-use crate::test_support::{exit_status, settled};
+use crate::test_support::{blocked_in, exit_status, settled};
 
 /// The write end [`write_own_pid`] writes to.
 static CAUGHT: AtomicI32 = AtomicI32::new(-1);
@@ -100,6 +100,37 @@ fn bit(signal: libc::c_int) -> u64 {
 fn send(child: &NewChild, signal: libc::c_int) {
     crate::containment::unix::pidfd_send_syscall(child.pidfd.as_fd(), signal, 0)
         .unwrap_or_else(|e| panic!("pidfd_send_signal({signal}): {e}"));
+}
+
+/// Whether `child`, held at a `read`, is blocked in it.
+fn blocked_in_read(child: &NewChild) -> std::io::Result<bool> {
+    blocked_in(&format!("/proc/{}", child.pid), &[libc::SYS_read])
+}
+
+/// Waits until `child`, held at a `read`, has taken the `signal` sent to it: the signal has left its
+/// pending sets, and the child is blocked in a `read` again or has ended. A pipe's `read` that wakes to
+/// a signal returns the end, not `EINTR`, if the write end is gone by then, so the release waits for this.
+fn taken(child: &NewChild, signal: libc::c_int) {
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
+        if status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.contains('Z'))
+        {
+            return;
+        }
+        let pending = signal_mask(&status, "SigPnd:") | signal_mask(&status, "ShdPnd:");
+        // `EACCES` is a child that began to exit after its status was read: the next status shows it.
+        let blocked = match blocked_in_read(child) {
+            Ok(blocked) => blocked,
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => false,
+            Err(e) => panic!("read the child's syscall: {e}"),
+        };
+        if pending & bit(signal) == 0 && blocked {
+            return;
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// A fork whose child raises `SIGNAL` on its own thread as it enters the core: a signal that arrives
@@ -243,7 +274,12 @@ fn a_caught_default_ignored_signal_sent_to_a_reset_child_runs_no_handler_of_this
     let (release_read, release_write) = std::io::pipe().unwrap();
     let held = held_until_released(&release_read, &release_write);
     let mut spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    // The signal must find the hold's `read` under way, or there is nothing for it to interrupt.
+    while !blocked_in_read(&spawned.child).expect("read the child's syscall") {
+        std::thread::yield_now();
+    }
     send(&spawned.child, libc::SIGWINCH);
+    taken(&spawned.child, libc::SIGWINCH);
     drop(release_write);
     assert_eq!(
         settled(&mut spawned.status),

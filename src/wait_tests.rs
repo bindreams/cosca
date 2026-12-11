@@ -728,18 +728,14 @@ mod poll {
             HANDLED.fetch_add(1, Ordering::SeqCst);
         }
 
-        // Whether thread `tid` is blocked in `poll(2)` or `ppoll(2)`, as the kernel reports it.
+        // Whether thread `tid` is blocked in `poll(2)` or `ppoll(2)`.
         fn blocked_in_poll(tid: u32) -> bool {
-            let path = format!("/proc/self/task/{tid}/syscall");
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let Some(Ok(number)) = text.split_whitespace().next().map(str::parse::<libc::c_long>) else {
-                return false; // `running`
-            };
             #[cfg(target_arch = "x86_64")]
             let polls = [libc::SYS_poll, libc::SYS_ppoll];
             #[cfg(not(target_arch = "x86_64"))]
             let polls = [libc::SYS_ppoll];
-            polls.contains(&number)
+            crate::test_support::blocked_in(&format!("/proc/self/task/{tid}"), &polls)
+                .expect("read the thread's syscall")
         }
 
         let Some(_done) = own_process(
