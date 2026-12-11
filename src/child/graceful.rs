@@ -802,7 +802,7 @@ pub(crate) mod fault {
     }
 
     /// The stop a child with no action set sends.
-    fn default_stop() -> crate::containment::TreeStop {
+    pub(crate) fn default_stop() -> crate::containment::TreeStop {
         #[cfg(unix)]
         return crate::containment::TreeStop::default();
         #[cfg(windows)]

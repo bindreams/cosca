@@ -8,7 +8,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::treewalk::{Listing, WalkToken};
-use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop, UnsentKind};
+use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::error::Error;
 
 /// Owns the OS containment resource for a spawned child. `killed` is where the tree stands after the
@@ -43,17 +43,6 @@ enum Holder {
     Delegated,
     /// Contained by this mechanism.
     Contained(Mechanism),
-}
-
-/// The error of an operation on a tree that holds no actionable mechanism, which the tree calls rule out
-/// before it: an internal invariant.
-fn non_actionable(op: &str) -> Error {
-    Error::Unsupported {
-        op: format!("{op} on a non-actionable mechanism"),
-        platform: std::env::consts::OS,
-        detail: format!("internal invariant: a non-actionable mechanism reached {op}"),
-        source: None,
-    }
 }
 
 impl Tree {
@@ -171,26 +160,21 @@ impl Tree {
     }
 
     /// Hard-kill the contained tree (best-effort; a member that is already gone is success), as the
-    /// mechanism's [`kill`](Contains::kill) decides it from `root`. Like [`terminate`](Self::terminate),
-    /// only a contained tree is killed (callers rule the others out): for any other, a debug build
-    /// asserts and a release build answers an empty, successful kill. The [`TreeKill`] has what the
-    /// kill reached, for a caller that waits; one that does not calls [`send_kill`](Self::send_kill).
+    /// mechanism's [`kill`](Contains::kill) decides it from `root`. The caller has checked
+    /// [`require_contained`](Self::require_contained): a tree with no mechanism panics in every build,
+    /// and a released tree is the caller's contract, asserted in debug. The [`TreeKill`] has what
+    /// the kill reached, for a caller that waits; one that does not calls [`send_kill`](Self::send_kill).
     pub(crate) fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
-        match &self.holder {
-            Holder::None | Holder::Delegated => {
-                debug_assert!(false, "Tree::kill on a tree that is not contained");
-                // Its wait names no member, so no kernel is read through this one.
-                TreeKill::of(TreeKillOutcome::Ran(Ok(())), &crate::identity::HostKernel)
-            }
-            Holder::Contained(mechanism) => {
-                debug_assert!(!self.released, "a send on a released tree");
-                mechanism.kill(root)
-            }
-        }
+        let Holder::Contained(mechanism) = &self.holder else {
+            unreachable!("Tree::kill on a tree that is not contained: the tree calls check require_contained at their public entry");
+        };
+        debug_assert!(!self.released, "a send on a released tree");
+        mechanism.kill(root)
     }
 
     /// [`kill`](Self::kill) for a caller that waits for nothing: it names no member first, which a
-    /// cgroup leaf and a Job Object otherwise do ([`Contains::send_kill`]).
+    /// cgroup leaf and a Job Object otherwise do ([`Contains::send_kill`]). A tree that is none or
+    /// delegated has nothing to kill and answers `Ok`: a dropped child with no tree of its own sends here.
     pub(crate) fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
         match &self.holder {
             Holder::None | Holder::Delegated => {
@@ -215,7 +199,9 @@ impl Tree {
 
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
-    /// it. Returns the walk's token for `call` ([`hold_walked`](Self::hold_walked)).
+    /// it. Returns the walk's token for `call` ([`hold_walked`](Self::hold_walked)). As for
+    /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
+    /// with no mechanism panics in every build, and a released tree is asserted in debug.
     pub(crate) fn terminate(
         &self,
         pid: u32,
@@ -223,38 +209,26 @@ impl Tree {
         call: Option<&WalkToken>,
         how: TreeStop,
     ) -> (TerminateOutcome, Option<WalkToken>) {
-        match &self.holder {
-            Holder::None | Holder::Delegated => {
-                debug_assert!(false, "Tree::terminate on a tree that is not contained");
-                (
-                    TerminateOutcome::NotSent(non_actionable("terminate"), UnsentKind::NotSent),
-                    None,
-                )
-            }
-            Holder::Contained(mechanism) => {
-                debug_assert!(!self.released, "a send on a released tree");
-                let (outcome, listing) = mechanism.send_terminate(pid, root, how);
-                let walk = listing.and_then(|listing| self.hold_walked(listing, call));
-                (outcome, walk)
-            }
-        }
+        let Holder::Contained(mechanism) = &self.holder else {
+            unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
+        };
+        debug_assert!(!self.released, "a send on a released tree");
+        let (outcome, listing) = mechanism.send_terminate(pid, root, how);
+        let walk = listing.and_then(|listing| self.hold_walked(listing, call));
+        (outcome, walk)
     }
 
     /// Windows: the members of the tree other than the root `root`, as its mechanism names them
-    /// ([`Contains::member_ids`]). Like [`terminate`](Self::terminate), only a contained tree has any: the
-    /// tree calls refuse the others before an action runs.
+    /// ([`Contains::member_ids`]). As for [`kill`](Self::kill), the caller has checked
+    /// [`require_contained`](Self::require_contained): a tree with no mechanism panics in every build,
+    /// and a released tree is asserted in debug.
     #[cfg(windows)]
     pub(crate) fn member_ids(&self, root: u32) -> Result<crate::containment::mechanism::Members, Error> {
-        match &self.holder {
-            Holder::None | Holder::Delegated => {
-                debug_assert!(false, "Tree::member_ids on a tree that is not contained");
-                Err(non_actionable("list the members"))
-            }
-            Holder::Contained(mechanism) => {
-                debug_assert!(!self.released, "a listing of a released tree");
-                mechanism.member_ids(root)
-            }
-        }
+        let Holder::Contained(mechanism) = &self.holder else {
+            unreachable!("Tree::member_ids on a tree that is not contained: the tree calls check require_contained at their public entry");
+        };
+        debug_assert!(!self.released, "a listing of a released tree");
+        mechanism.member_ids(root)
     }
 
     /// Whether the tree holds members ([`TreeKilled::holds_members`]).

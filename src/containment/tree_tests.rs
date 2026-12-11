@@ -299,19 +299,24 @@ fn a_send_on_a_released_tree_that_kept_its_mechanism_asserts() {
     assert!(asserts(&|| _ = tree.disarm()), "disarm did not assert");
 }
 
-/// The tree calls rule out a tree with no mechanism before a kill, so `Tree::kill` on one asserts in
-/// debug.
+/// `Tree::kill` and `Tree::terminate` on a tree with no mechanism panic.
 ///
-/// Mutant: `Tree::kill` of a none or delegated tree drops its assertion.
-#[cfg(debug_assertions)]
+/// Mutant: `Tree::kill` or `Tree::terminate` of a none or delegated tree returns.
 #[skuld::test]
-fn killing_a_tree_that_holds_no_mechanism_asserts() {
+fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     for tree in [Tree::none(), Tree::delegated()] {
         assert!(
             catch_unwind(AssertUnwindSafe(|| _ = tree.kill(None))).is_err(),
-            "kill did not assert"
+            "kill did not panic"
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                _ = tree.terminate(1, None, None, crate::child::graceful::fault::default_stop());
+            }))
+            .is_err(),
+            "terminate did not panic"
         );
     }
 }
@@ -450,18 +455,18 @@ fn a_tree_lists_the_members_its_mechanism_names() {
 }
 
 /// Windows: a tree that holds no mechanism has no members to list, which the tree calls rule out before an
-/// action runs: asked anyway, it asserts in debug.
+/// action runs: asked anyway, it panics.
 ///
 /// Mutant: an uncontained tree answers an empty list.
-#[cfg(all(windows, debug_assertions))]
+#[cfg(windows)]
 #[skuld::test]
-fn listing_the_members_of_a_tree_that_holds_no_mechanism_asserts() {
+fn listing_the_members_of_a_tree_that_holds_no_mechanism_panics() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     for tree in [Tree::none(), Tree::delegated()] {
         assert!(
             catch_unwind(AssertUnwindSafe(|| _ = tree.member_ids(10))).is_err(),
-            "member_ids did not assert"
+            "member_ids did not panic"
         );
     }
 }
