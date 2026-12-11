@@ -34,20 +34,7 @@ fn spawn_lock_is_held() -> bool {
     false
 }
 
-/// macOS: sets and checks `SO_NOSIGPIPE` (std sets it already). Linux uses `MSG_NOSIGNAL` per send
-/// instead.
-#[cfg(target_os = "macos")]
-pub(super) fn set_nosigpipe(fd: BorrowedFd<'_>) -> io::Result<()> {
-    rustix::net::sockopt::set_socket_nosigpipe(fd, true)?;
-    debug_assert!(rustix::net::sockopt::socket_nosigpipe(fd)?, "SO_NOSIGPIPE is set");
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn set_nosigpipe(_: BorrowedFd<'_>) -> io::Result<()> {
-    Ok(())
-}
-
+// macOS: the connection carries `SO_NOSIGPIPE` (see `bind_listener`). Linux: suppressed per send.
 #[cfg(target_os = "macos")]
 const SEND_FLAGS: SendFlags = SendFlags::empty();
 #[cfg(not(target_os = "macos"))]
@@ -168,7 +155,14 @@ pub(super) fn unlink_socket(dir: BorrowedFd<'_>, name: &str) -> Result<(), Errno
 pub(super) fn bind_listener(probe: &Probe, path: &Path) -> io::Result<UnixListener> {
     let listener = create_fds(probe, || {
         let listener = UnixListener::bind(path)?;
-        set_nosigpipe(listener.as_fd())?;
+        // macOS: std sets `SO_NOSIGPIPE` when it makes the socket, before `listen`
+        // (`library/std/src/sys/net/connection/socket/unix.rs`), and XNU copies it into every
+        // connection `accept` returns (`sonewconn_internal`, `bsd/kern/uipc_socket2.c`).
+        #[cfg(target_os = "macos")]
+        debug_assert!(
+            matches!(rustix::net::sockopt::socket_nosigpipe(listener.as_fd()), Ok(true)),
+            "std sets SO_NOSIGPIPE on the listener"
+        );
         probe.listener_made(listener.as_fd());
         Ok::<_, io::Error>(listener)
     })?;
@@ -176,11 +170,11 @@ pub(super) fn bind_listener(probe: &Probe, path: &Path) -> io::Result<UnixListen
     Ok(listener)
 }
 
-/// Accepts one connection; the caller prepares it ([`prepare_conn`]), because a peer that already
-/// left makes that fail. `Ok(None)` when none is queued.
+/// Accepts one connection, which the caller prepares ([`prepare_conn`]). `Ok(None)` when none is
+/// queued.
 ///
 /// On macOS the accepted socket inherits `O_NONBLOCK` and `SO_NOSIGPIPE` from the listener; on Linux
-/// it inherits neither. `prepare_conn` therefore sets both.
+/// it does not inherit `O_NONBLOCK`.
 pub(super) fn accept(probe: &Probe, listener: &UnixListener) -> io::Result<Option<UnixStream>> {
     match create_fds(probe, || listener.accept().map(|(conn, _)| conn)) {
         Ok(conn) => Ok(Some(conn)),
@@ -189,10 +183,14 @@ pub(super) fn accept(probe: &Probe, listener: &UnixListener) -> io::Result<Optio
     }
 }
 
-/// Makes an accepted connection nonblocking and `SIGPIPE`-free.
+/// Makes an accepted connection nonblocking.
 pub(super) fn prepare_conn(conn: &UnixStream) -> io::Result<()> {
-    conn.set_nonblocking(true)?;
-    set_nosigpipe(conn.as_fd())
+    #[cfg(target_os = "macos")]
+    debug_assert!(
+        matches!(rustix::net::sockopt::socket_nosigpipe(conn.as_fd()), Ok(true)),
+        "an accepted connection inherits SO_NOSIGPIPE from the listener"
+    );
+    conn.set_nonblocking(true)
 }
 
 /// A pipe with a nonblocking write end, for the wake pipe and the settled pipe. A write to a full

@@ -208,6 +208,9 @@ fn leaving_pending_for_live_unlinks_the_path_and_answers_the_backlog_n() {
     assert_eq!(queued.read_byte(), Some(b'N'));
 }
 
+/// The connection's option is the listener's, inherited on `accept`.
+///
+/// Mutant: `bind_listener` clears `SO_NOSIGPIPE` after `bind`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn so_nosigpipe_is_set_on_accepted_connections() {
@@ -234,7 +237,7 @@ fn macos_fds_are_created_under_spawn_lock() {
 fn a_peer_that_closes_before_hello_is_dropped_and_the_next_is_served() {
     let rig = Rig::new();
     let shim = rig.connect();
-    // Closed only once accepted: a peer that is gone already has no credentials to read on macOS.
+    // Closed once admitted, so the hello read is what sees the close.
     rig.expect_event(LinkEvent::Accepted);
     shim.close();
     rig.expect_event(LinkEvent::Dropped(DropReason::ClosedBeforeHello));
@@ -252,9 +255,9 @@ fn a_first_byte_that_is_not_hello_is_dropped() {
     assert_eq!(rig.link.observe().unwrap().start, StartState::Pending);
 }
 
-/// Linux keeps a connection's credentials after the peer is gone, so the hello is read and the answer
-/// to it fails; macOS cannot read them, and drops the peer before hello.
-#[cfg(target_os = "linux")]
+/// A connection keeps its peer's credentials after the peer is gone, so a peer that sent hello and
+/// closed is admitted, its hello is read and the answer to it fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[skuld::test]
 fn a_failed_answer_refuses_the_start() {
     let rig = Rig::new();

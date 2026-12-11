@@ -323,20 +323,10 @@ mod hooks {
             }
         }
 
-        /// macOS: a test clears `SO_NOSIGPIPE` on the listener, so that a connection's option can
-        /// only have come from `prepare_conn`.
-        #[cfg_attr(
-            not(target_os = "macos"),
-            allow(unused_variables, reason = "only macOS has the option")
-        )]
         pub(in crate::elevation::shim::link) fn listener_made(&self, listener: std::os::fd::BorrowedFd<'_>) {
             if let Some(h) = &self.0 {
                 let cloexec = rustix::io::fcntl_getfd(listener).map(|f| f.contains(rustix::io::FdFlags::CLOEXEC));
                 *h.listener_cloexec.lock().unwrap_or_else(PoisonError::into_inner) = cloexec.ok();
-            }
-            #[cfg(target_os = "macos")]
-            if self.0.is_some() {
-                rustix::net::sockopt::set_socket_nosigpipe(listener, false).expect("the listener's option clears");
             }
         }
 
