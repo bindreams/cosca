@@ -1293,26 +1293,26 @@ pub(crate) fn build_std_command_with<R>(
     // it, which it does not search for.
     #[cfg(unix)]
     invocation.find(env)?;
-    // A start-suspended child execs in its last step: the file the find put in the program, with `env`
-    // as the list it is, as a Linux child gets it.
+    // std and the start-suspended exec are both handed this, so a child gets the same envp either way.
+    #[cfg(unix)]
+    let env = child_env::one_per_name(env);
+    // A start-suspended child execs in its last step: the file the find put in the program.
     #[cfg(target_os = "macos")]
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
         let arg0 = invocation.arg0.as_ref().unwrap_or(&invocation.program);
         let argv: Vec<&std::ffi::OsStr> = std::iter::once(arg0.as_os_str())
             .chain(invocation.args.iter().map(std::ffi::OsString::as_os_str))
             .collect();
-        let exec = in_child::SuspendedExec::new(&invocation.program, &argv, env).map_err(Error::Io)?;
+        let exec = in_child::SuspendedExec::new(&invocation.program, &argv, &env).map_err(Error::Io)?;
         steps.exec_suspended(exec);
     }
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
-    // std is handed the whole environment, so it reads none of this process's at the spawn. Its map
-    // keeps the last value set for a name, so the pairs go in reversed: where `env` still carries a name
-    // twice (nothing changed it), the first entry, which the search and `getenv` read, is the one kept.
+    // std is handed the whole environment, so it reads none of this process's at the spawn.
     #[cfg(unix)]
     {
         std_cmd.env_clear();
-        std_cmd.envs(env.iter().rev().map(|(key, value)| (key, value)));
+        std_cmd.envs(env);
     }
     #[cfg(windows)]
     apply_env(&mut std_cmd, cmd.env_ops());

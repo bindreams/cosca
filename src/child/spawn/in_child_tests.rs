@@ -233,3 +233,50 @@ fn is_empty_counts_every_step() {
     fd_map::install(&mut steps, BTreeMap::from([(9, OwnedFd::from(write))])).expect("install the mapping");
     assert!(!steps.is_empty(), "is_empty ignores the fd map step");
 }
+
+/// The `KEY=value` strings of a null-terminated `envp`.
+#[cfg(target_os = "macos")]
+fn envp_strings(envp: &[*const libc::c_char]) -> Vec<Vec<u8>> {
+    envp.iter()
+        .take_while(|entry| !entry.is_null())
+        // SAFETY: each entry before the null is a NUL-terminated string the `Program` owns.
+        .map(|&entry| unsafe { std::ffi::CStr::from_ptr(entry) }.to_bytes().to_vec())
+        .collect()
+}
+
+/// A start-suspended macOS child, through its exec and through the `/bin/sh` retry, gets the environment
+/// std gives an ordinary child of the same command, for a reading that carries a name twice with nothing
+/// changing it.
+///
+/// Mutant: the exec is given the reading as the list it is (it gets both entries of `B`, in the reading's
+/// order).
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = [("B", "first"), ("A", "a"), ("B", "second")]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args(["/bin/sh"]);
+    cmd.set_suspended(Some(crate::Suspension::StartSuspended));
+    let mut steps = InChild::default();
+    let (std_cmd, ()) = crate::child::spawn::build_std_command_with(&cmd, &mut steps, &env, |_| ()).expect("build");
+
+    // After `env_clear`, the envp std builds is these, in this order.
+    let ordinary: Vec<Vec<u8>> = std_cmd
+        .get_envs()
+        .map(|(key, value)| [key.as_bytes(), b"=", value.expect("set, not removed").as_bytes()].concat())
+        .collect();
+    assert_eq!(
+        ordinary,
+        [b"A=a".to_vec(), b"B=first".to_vec()],
+        "precondition: std keeps one entry per name"
+    );
+    let exec = steps
+        .exec
+        .as_ref()
+        .expect("a start-suspended spawn ends in its own exec");
+    assert_eq!(envp_strings(&exec.program.envp), ordinary, "the program's exec");
+    assert_eq!(envp_strings(&exec.shell.envp), ordinary, "the /bin/sh retry");
+}

@@ -22,9 +22,11 @@
 //!
 //! On macOS a command with no step gets no hook, so std is free to take its `posix_spawn` route.
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeMap;
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::os::fd::OwnedFd;
@@ -275,20 +277,21 @@ pub(crate) struct SuspendedExec {
 #[cfg(target_os = "macos")]
 impl SuspendedExec {
     /// The exec of the file `path` with `argv` (its first element is `argv[0]`) and exactly the
-    /// environment `env` names. `InvalidInput` if any of them holds a NUL.
-    pub(crate) fn new(path: &OsStr, argv: &[&OsStr], env: &[(OsString, OsString)]) -> io::Result<SuspendedExec> {
+    /// environment `env` names, in its order. `InvalidInput` if any of them holds a NUL.
+    pub(crate) fn new(path: &OsStr, argv: &[&OsStr], env: &BTreeMap<&OsStr, &OsStr>) -> io::Result<SuspendedExec> {
         let nul = |_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the program, an argument or the environment holds a NUL",
             )
         };
-        let program = Program::new(&[path], argv, env.iter().cloned()).map_err(nul)?;
+        let pairs = || env.iter().map(|(&key, &value)| (key.to_owned(), value.to_owned()));
+        let program = Program::new(&[path], argv, pairs()).map_err(nul)?;
         let shell_argv: Vec<&OsStr> = [OsStr::new("sh"), path]
             .into_iter()
             .chain(argv.iter().skip(1).copied())
             .collect();
-        let shell = Program::new(&[OsStr::new(SHELL)], &shell_argv, env.iter().cloned()).map_err(nul)?;
+        let shell = Program::new(&[OsStr::new(SHELL)], &shell_argv, pairs()).map_err(nul)?;
         Ok(SuspendedExec {
             program,
             shell,
@@ -359,7 +362,16 @@ impl SpawnAttributes {
     }
 
     /// `posix_spawn` of `path` with `program`'s argv and environment and these attributes: returns
-    /// only if it failed, with its errno. It allocates nothing given attributes made before the fork.
+    /// only if it failed, with its errno.
+    ///
+    /// It is safe between fork and exec. In xnu f6217f891ac0bb64f3d375211650a4c1ff8ca1ea,
+    /// `libsyscall/wrappers/spawn/posix_spawn.c`, `posix_spawn` (lines 3013-3113), given attributes and
+    /// no file actions, fills a descriptor on its stack from the attributes' fields and calls
+    /// `__posix_spawn`: it takes no lock and allocates nothing. Its one indirection,
+    /// `posix_spawn_with_filter` (lines 53-67), is "Always NULL on customer installs", and `execve`, which
+    /// std's own spawn calls at this point, goes through the same kind of hook (`execve_with_filter`,
+    /// lines 69-71 and 3115-3125). The allocation is `posix_spawnattr_init`'s (lines 227-239), which
+    /// [`start_suspended`](Self::start_suspended) calls before the fork.
     ///
     /// # Safety
     ///

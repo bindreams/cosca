@@ -2,10 +2,10 @@
 //! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
-//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A macOS child that std
-//! execs gets one entry per name, in name order, even when nothing changes the environment: std takes it
-//! as a map. A start-suspended macOS child, whose exec cosca makes, gets the list, as a Linux child does.
-//! [`child_env_over`] says which entry of a duplicated name a child gets.
+//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A Linux child gets the
+//! list. A macOS child, start-suspended or not, gets one entry per name, in name order, even when nothing
+//! changes the environment ([`one_per_name`]). [`child_env_over`] says which entry of a duplicated name a
+//! child gets.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -29,10 +29,10 @@ pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) 
 
 /// `inherited` with `ops` applied in order, then `marker`.
 ///
-/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux or
-/// start-suspended macOS child gets every entry, and another macOS child the first entry of a duplicated
-/// name (`getenv`'s answer, the one [`path_of`] reads), in name order. When anything changes it (an op, or
-/// a `marker` other than `Keep`), it is in name order with one entry per name, the last, on every child.
+/// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
+/// gets every entry, and a macOS child the first entry of a duplicated name ([`one_per_name`]). When
+/// anything changes it (an op, or a `marker` other than `Keep`), it is in name order with one entry per
+/// name, the last, on both.
 pub(super) fn child_env_over(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     ops: &[EnvOp],
@@ -63,6 +63,19 @@ pub(super) fn child_env_over(
         }
     }
     env.into_iter().collect()
+}
+
+/// `env` with one entry per name, the first (`getenv`'s answer, the one [`path_of`] reads), in name order:
+/// the environment of every macOS child. std keeps a command's environment as a map in name order and
+/// builds its envp from that, so the child std execs and the start-suspended one, both handed this, get
+/// the same envp.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn one_per_name(env: &[(OsString, OsString)]) -> BTreeMap<&OsStr, &OsStr> {
+    let mut kept = BTreeMap::new();
+    for (key, value) in env {
+        kept.entry(key.as_os_str()).or_insert(value.as_os_str());
+    }
+    kept
 }
 
 /// The `PATH` of `env`: the first entry, as `getenv` reads it. `None` when it has none.
