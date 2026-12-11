@@ -7,12 +7,11 @@
 //! On Unix the shim tests require that no ancestor of the root is group- or other-writable unless it is
 //! sticky.
 //!
-//! A process that resolves the root publishes its decision in [`RESOLVED_ENV`] for the processes it starts:
-//! the absolute path, or the empty string for the system's temp directory. They take it as is: they never
-//! read `.env`, and they do not check that they can write to the root (the process that resolved it did,
-//! under its own identity, which a re-exec may have dropped). The exception is a child started with
-//! `env_clear()` (the shim rig's owner helper): it does not see [`RESOLVED_ENV`] and resolves from its own
-//! working directory and environment.
+//! A process that resolves the root publishes its decision in [`RESOLVED_ENV`] for the processes it starts
+//! (one started with `env_clear()` is handed it explicitly): the absolute path, or the empty string for the
+//! system's temp directory. They take it as is: they never read `.env`, and they do not check that they can
+//! write to the root (the process that resolved it did, under its own identity, which a re-exec may have
+//! dropped).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -24,7 +23,7 @@ pub const TEMP_ROOT_ENV: &str = "COSCA_TESTING_TEMP_ROOT";
 
 /// What the process that resolved [`TEMP_ROOT_ENV`] decided, for the ones it starts: the absolute root, or
 /// empty for the system's temp directory.
-const RESOLVED_ENV: &str = "COSCA_TESTCFG_TEMP_ROOT_RESOLVED";
+pub const RESOLVED_ENV: &str = "COSCA_TESTCFG_TEMP_ROOT_RESOLVED";
 
 /// The file in the starting directory whose [`TEMP_ROOT_ENV`] line, when it has one, replaces the
 /// environment's value. Other lines are not read.

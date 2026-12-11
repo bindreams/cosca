@@ -2668,7 +2668,7 @@ pub(crate) use not_started::ProvenRoot;
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
-mod windows_tests;
+pub(crate) mod windows_tests;
 
 #[cfg(test)]
 #[path = "windows_confirm_tests.rs"]

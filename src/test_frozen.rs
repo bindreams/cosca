@@ -8,17 +8,13 @@ use std::os::windows::io::AsRawHandle;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-};
 use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::Memory::{VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetThreadId, GetThreadTimes, OpenProcess, OpenThread, ResumeThread, SuspendThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, INFINITE, LPTHREAD_START_ROUTINE,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    CreateRemoteThread, GetThreadId, OpenProcess, ResumeThread, SuspendThread, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, INFINITE, LPTHREAD_START_ROUTINE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
 };
 
 use crate::test_child::{blocker_with_flags, StdChild};
@@ -71,51 +67,16 @@ pub(crate) fn assert_not_released(who: &str, status: std::process::ExitStatus) {
     );
 }
 
-/// The initial thread of a process that is still alive, held by handle: its earliest-created
-/// thread, the product's rule. Opened while the caller's own handle on the process pins the pid.
-/// The handle is live, owned and closed once, with suspend rights, for as long as the value exists.
+/// The initial thread of a process that is still alive, held by handle: the thread the product's
+/// `initial_thread_among` picks (via `windows_tests::initial_thread_id_of`). Opened while the
+/// caller's own handle on the process pins the pid, and checked through the held handle to belong
+/// to it. The handle is live, owned and closed once, with suspend rights, for as long as the value
+/// exists.
 pub(crate) struct InitialThread(HANDLE);
 
 impl InitialThread {
     pub(crate) fn of(pid: u32) -> InitialThread {
-        let mut earliest: Option<(u64, HANDLE)> = None;
-        // SAFETY: standard Win32 snapshot walk; the snapshot handle is closed before return, and
-        // every thread handle is either kept in `earliest` or closed.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).expect("thread snapshot");
-            let mut entry = THREADENTRY32 {
-                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-                ..Default::default()
-            };
-            let mut step = Thread32First(snap, &mut entry);
-            while step.is_ok() {
-                if entry.th32OwnerProcessID == pid {
-                    // A thread that has exited since the snapshot cannot be the initial one of a live child.
-                    if let Ok(thread) = OpenThread(
-                        THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
-                        false,
-                        entry.th32ThreadID,
-                    ) {
-                        let (mut created, mut exited, mut kernel, mut user) = Default::default();
-                        GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user)
-                            .expect("read the thread's creation time");
-                        let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-                        match earliest {
-                            Some((best, _)) if best <= created => _ = CloseHandle(thread),
-                            _ => {
-                                if let Some((_, older)) = earliest.replace((created, thread)) {
-                                    _ = CloseHandle(older);
-                                }
-                            }
-                        }
-                    }
-                }
-                step = Thread32Next(snap, &mut entry);
-            }
-            _ = CloseHandle(snap);
-        }
-        let (_, thread) = earliest.unwrap_or_else(|| panic!("pid {pid} has no openable thread in the snapshot"));
-        InitialThread(thread)
+        InitialThread(crate::containment::windows::windows_tests::open_initial_thread(pid))
     }
 
     /// The thread id.

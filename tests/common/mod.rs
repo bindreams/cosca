@@ -133,13 +133,15 @@ pub mod test_own_process_gate;
 #[path = "../../src/test_privilege/setuid.rs"]
 pub mod setuid;
 
-/// The `cosca_testbin` path. Prefers nextest's run-time `NEXTEST_BIN_EXE_cosca_testbin`: the
-/// build-time path is absent when an archive runs elsewhere.
+/// The `cosca_testbin` path, from nextest's run-time `NEXTEST_BIN_EXE_cosca_testbin` (the build-time
+/// path is absent when an archive runs elsewhere).
 pub fn testbin() -> &'static str {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| match std::env::var_os("NEXTEST_BIN_EXE_cosca_testbin") {
-        Some(path) => path.into_string().expect("NEXTEST_BIN_EXE_cosca_testbin is not UTF-8"),
-        None => env!("CARGO_BIN_EXE_cosca_testbin").to_owned(),
+    PATH.get_or_init(|| {
+        std::env::var_os("NEXTEST_BIN_EXE_cosca_testbin")
+            .expect("NEXTEST_BIN_EXE_cosca_testbin is not set: the tests run under cargo nextest only")
+            .into_string()
+            .expect("NEXTEST_BIN_EXE_cosca_testbin is not UTF-8")
     })
 }
 

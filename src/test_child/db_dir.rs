@@ -28,8 +28,7 @@ impl FixtureDirs {
 pub(super) fn fixture_db_dir() -> tempfile::TempDir {
     let dir = tmp_dir();
     #[cfg(not(target_os = "linux"))]
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if crate::test_privilege::holds_dac_bypass() {
         let uid = crate::test_privilege::UNPRIVILEGED;
         std::os::unix::fs::chown(dir.path(), Some(uid), Some(uid))
             .expect("chown the fixture's skuld DB directory to its post-drop identity");

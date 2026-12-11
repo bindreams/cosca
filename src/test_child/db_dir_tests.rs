@@ -16,7 +16,7 @@ fn fixture_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions.
     let euid = unsafe { libc::geteuid() };
     #[cfg(not(target_os = "linux"))]
-    if euid == 0 {
+    if crate::test_privilege::holds_dac_bypass() {
         return crate::test_privilege::UNPRIVILEGED;
     }
     euid

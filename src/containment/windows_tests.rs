@@ -3,6 +3,39 @@
 
 use crate::test_child::{let_member_exit, spawn_job_member, spawn_job_with_two_members, Console};
 
+/// The id of the initial thread of the live process `pid`, by the product's rule
+/// (`initial_thread_among`). Panics with the walk's error when the product cannot pick one.
+pub(crate) fn initial_thread_id_of(pid: u32) -> u32 {
+    let entries = super::thread_entries().expect("the thread snapshot");
+    let mut walk = super::Walk::default();
+    match super::initial_thread_among(&entries, pid, &mut walk) {
+        Some(tid) => tid,
+        None => {
+            let err = super::walk_verdict(pid, walk).expect_err("a walk that found no initial thread is a failure");
+            panic!("the product cannot tell pid {pid}'s initial thread: {err}")
+        }
+    }
+}
+
+/// A handle with suspend and query rights on the initial thread of the live process `pid`, owned
+/// by the caller (close it once). The product's rule picks the id; the handle is held while the
+/// product's owner read (`owner_of`) and the pick are checked again, so an id the OS reissued
+/// between the pick and the open is a panic naming both pids, not another process's thread.
+pub(crate) fn open_initial_thread(pid: u32) -> windows::Win32::Foundation::HANDLE {
+    let tid = initial_thread_id_of(pid);
+    let thread = super::open_for_resume(tid)
+        .unwrap_or_else(|e| panic!("open thread {tid}, the initial thread of pid {pid}: {e}"));
+    let owner = super::owner_of(&thread).unwrap_or_else(|e| panic!("the owner of thread {tid}: {e}"));
+    assert_eq!(
+        owner, pid,
+        "thread {tid} belongs to pid {owner}, not to pid {pid} it was picked for"
+    );
+    let again = initial_thread_id_of(pid);
+    assert_eq!(again, tid, "the initial thread of pid {pid} was {tid}, now {again}");
+    // The guard would close the handle; the caller owns it from here.
+    std::mem::ManuallyDrop::new(thread).0
+}
+
 #[skuld::test]
 fn job_handle_debug_does_not_panic() {
     use super::JobHandle;

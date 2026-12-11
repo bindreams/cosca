@@ -125,7 +125,10 @@ pub(crate) fn assert_holds_dac_bypass() {
 
 /// Whether this thread can bypass DAC: an effective DAC capability on Linux, so a non-root caller
 /// holding one (ambient, say) qualifies and a root caller without one does not; uid 0 elsewhere.
-fn holds_dac_bypass() -> bool {
+///
+/// Where there is no capability system this is also the rule for the fixture's drop: a fixture
+/// runs as [`UNPRIVILEGED`] exactly when its driver holds the bypass (`drop_dac_bypass`).
+pub(crate) fn holds_dac_bypass() -> bool {
     #[cfg(target_os = "linux")]
     {
         rustix::thread::capabilities(None).is_ok_and(|sets| bypasses_dac(sets.effective))
@@ -196,13 +199,15 @@ fn drop_dac_bypass() -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) const UNPRIVILEGED: libc::uid_t = 65534;
 
+/// Becomes [`UNPRIVILEGED`] when the caller holds the bypass, and does nothing otherwise.
+/// Async-signal-safe: it makes only syscalls, so a forked child may call it before `exec` or `_exit`.
 #[cfg(not(target_os = "linux"))]
-fn drop_dac_bypass() -> std::io::Result<()> {
+pub(crate) fn drop_dac_bypass() -> std::io::Result<()> {
+    if !holds_dac_bypass() {
+        return Ok(());
+    }
     // SAFETY: plain credential syscalls with valid arguments, in a single-threaded child.
     unsafe {
-        if libc::geteuid() != 0 {
-            return Ok(());
-        }
         if libc::setgroups(0, std::ptr::null()) != 0
             || libc::setgid(UNPRIVILEGED) != 0
             || libc::setuid(UNPRIVILEGED) != 0

@@ -1414,7 +1414,7 @@ pub(crate) fn run_fixture(fixture: &str) {
     #[cfg(not(target_os = "linux"))]
     {
         // The fixture runs as a different uid when this driver is root: hand it the scratch root.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::test_privilege::holds_dac_bypass() {
             use std::os::unix::ffi::OsStrExt as _;
             let path = std::ffi::CString::new(scratch.path().as_os_str().as_bytes())
                 .expect("scratch root path has no interior NUL");
@@ -1452,7 +1452,7 @@ pub(crate) fn fixture_command_without_dac_bypass(fixture: &str) -> (std::process
     #[cfg(target_os = "linux")]
     let (mut cmd, exe_copy) = (fixture_command(fixture), None);
     #[cfg(not(target_os = "linux"))]
-    let (mut cmd, exe_copy) = if unsafe { libc::geteuid() } == 0 {
+    let (mut cmd, exe_copy) = if crate::test_privilege::holds_dac_bypass() {
         scratch::assert_dropped_identity_can_traverse_tmpdir();
         let (dir, exe) = scratch::copy_exe_to_traversable_scratch();
         let mut cmd = crate::test_reexec::command(exe);

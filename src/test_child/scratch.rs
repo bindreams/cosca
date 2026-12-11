@@ -139,11 +139,8 @@ pub(super) fn check_path_traversable_by(path: &std::path::Path) -> Result<(), Tr
     if pid == 0 {
         // SAFETY: async-signal-safe syscalls only, then `_exit`.
         unsafe {
-            if libc::geteuid() == 0 {
-                let uid = crate::test_privilege::UNPRIVILEGED;
-                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(uid) != 0 || libc::setuid(uid) != 0 {
-                    libc::_exit(CHILD_DROP_FAILED);
-                }
+            if crate::test_privilege::drop_dac_bypass().is_err() {
+                libc::_exit(CHILD_DROP_FAILED);
             }
             if libc::access(c_path.as_ptr(), libc::X_OK) == 0 {
                 libc::_exit(0);

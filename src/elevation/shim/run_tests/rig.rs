@@ -780,6 +780,11 @@ impl Owner {
         command
             .args(crate::elevation::shim::owner_helper::argv(mode, work.path()))
             .env_clear()
+            // The helper takes the temp root this process decided (`main` applied it).
+            .env(
+                crate::test_temp_root::RESOLVED_ENV,
+                std::env::var_os(crate::test_temp_root::RESOLVED_ENV).expect("main applied the temp root"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

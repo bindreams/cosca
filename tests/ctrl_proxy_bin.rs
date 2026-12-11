@@ -20,7 +20,7 @@ const NO_SUCH_PID: u32 = 0x7FFF_FFF0;
 
 fn proxy_exe() -> std::path::PathBuf {
     std::env::var_os("NEXTEST_BIN_EXE_cosca-ctrl-proxy")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_cosca-ctrl-proxy").into())
+        .expect("NEXTEST_BIN_EXE_cosca-ctrl-proxy is not set: the tests run under cargo nextest only")
         .into()
 }
 
