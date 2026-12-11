@@ -48,13 +48,18 @@ sudo apt-get -o DPkg::Lock::Timeout=-1 update
 sudo apt-get -o DPkg::Lock::Timeout=-1 install --no-install-recommends -y polkitd pkexec opendoas
 policy
 
-printf 'permit nopass %s as root\n' "$user" | sudo tee /etc/doas.conf >/dev/null
+# As under sudo, `whoami` needs a password (the last matching rule wins), so a test can see doas fail to ask for one.
+printf 'permit nopass %s as root\npermit %s as root cmd whoami\n' "$user" "$user" | sudo tee /etc/doas.conf >/dev/null
 doas -C /etc/doas.conf
 test "$(doas -n id -u)" = 0
+if doas -n whoami >/dev/null 2>&1; then
+    echo "doas -n whoami needs no password: the doas no-terminal test would prove nothing" >&2
+    exit 1
+fi
 
 cargo nextest run --locked --no-run --features tokio --target "$target" --profile ci
 bash "$here/elevation-lane-sudoers.sh" "$disposable" "$user" "$PWD/target/$target/debug/cosca_testbin"
 
 COSCA_TEST_ELEVATION=1 COSCA_TEST_ELEVATION_CONSENT=1 SKULD_LABELS=elevation \
     python3 "$here/run-nextest.py" elevation cargo nextest run --locked --features tokio --target "$target" --no-tests=fail -E 'binary(=elevation)'
-python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml" --tests 12
+python3 "$here/check-junit.py" "$RUNNER_TEMP/junit/elevation.xml" --tests 13
