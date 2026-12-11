@@ -1199,7 +1199,7 @@ mod identity_tests;
 
 #[cfg(all(test, unix))]
 #[path = "identity/exit_begun_tests.rs"]
-mod exit_begun_tests;
+pub(crate) mod exit_begun_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "identity/leader_exit_tests.rs"]

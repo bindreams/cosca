@@ -143,8 +143,10 @@ impl Command {
     /// without a Job Object is not worth having, so there is no [`TreeWalk`] fallback (which `spawn`
     /// makes under `BestEffort`). Unlike `spawn`'s, which answers not started under `Strongest` and
     /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate. On macOS, a
-    /// child that something else killed, or that was seen running, or whose state
-    /// could not be read, is torn down, and the spawn fails with [`Error::MayHaveStarted`].
+    /// child that had already exited when the spawn read its state (something else killed it), or
+    /// that was seen running, or whose state could not be read, is torn down, and the spawn fails
+    /// with [`Error::MayHaveStarted`]. A kill still in flight at that read may let the spawn return
+    /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
     /// A suspended spawn with [`elevate`](Self::elevate) is [`Error::Unsupported`] on every platform,
     /// even for an already-elevated caller.
     ///
@@ -205,8 +207,9 @@ impl SuspendedChild {
     /// something else also suspended stays suspended), or, on Windows, when the command had
     /// `kill_on_drop(false)` and the job refused the disarm (the cause is then [`Error::Io`]). The
     /// child is then torn down and the error's `fate` says how. A child killed by something else
-    /// *before* the call is this error too. On macOS the resume fails when its `SIGCONT` reached no
-    /// process (the child had exited) or the send failed.
+    /// *before* the call is this error too, on macOS only one that had already exited when the
+    /// `SIGCONT` was sent: a kill still in flight may give `Ok`, and shows in [`Child::wait`]. On
+    /// macOS the resume also fails when the send failed.
     ///
     /// If the kill is refused and the child still runs, `unreaped` depends on the arm. After a failed
     /// release it is `None`: the child is left and warned, with `fate` `Running`, since its initial

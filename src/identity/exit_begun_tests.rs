@@ -23,7 +23,7 @@ pub(super) fn begun(id: &ProcessId) -> Resolved<bool> {
 
 /// Waits until `pid` has exited, reaping nothing: it stays a zombie for the reads.
 #[track_caller]
-fn await_exit_without_reaping(pid: u32) {
+pub(crate) fn await_exit_without_reaping(pid: u32) {
     // SAFETY: an all-zero `siginfo_t` is a valid value, and `waitid` writes only into it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `pid` is this test's own unreaped child; `WNOWAIT` leaves it a zombie.

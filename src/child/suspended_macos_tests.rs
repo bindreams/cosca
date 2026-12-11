@@ -17,7 +17,9 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::child::spawn::identity_macos_tests::{is_reaped, other_unique_id};
 use crate::elevation::front::TrackedKind;
+use crate::error::first_os_code;
 use crate::error::{ChildFate, Error};
+use crate::identity::exit_begun_tests::await_exit_without_reaping;
 use crate::identity::{short_info, spawn_kernel, FakeKernel, HostKernel, Kernel, ReadErr, UniqRead};
 use crate::os_process::child::{ExitRecord, Foreign, PeekOutcome};
 use crate::os_process::fake::FakeProcess;
@@ -446,4 +448,27 @@ fn spawn_whose_child_is_still_its_pid_after_the_stop_read_returns_it_frozen() {
         "the spawn read the child's identity after its state"
     );
     drop(frozen);
+}
+
+/// A frozen child that something else killed, and that had exited when the resume sent its
+/// `SIGCONT`, fails the resume as one that may have started; the resume's teardown reaps it.
+///
+/// Mutant: `release` answers `Ok` for a `SIGCONT` that reached no process.
+#[skuld::test]
+fn resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started() {
+    let frozen = command()
+        .spawn_suspended_with(SuspendMode::StartSuspended)
+        .expect("spawn start-suspended");
+    let pid = frozen.pid();
+    // SAFETY: `pid` is this test's own unreaped child.
+    let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+    assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+    await_exit_without_reaping(pid);
+
+    let error = frozen.resume().expect_err("the SIGCONT reached no process");
+
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(first_os_code(&cause), Some(libc::ESRCH), "{cause:?}");
+    assert_eq!(fate, ChildFate::Reaped, "the teardown reaped the child");
+    assert!(is_reaped(pid), "the child {pid} was reaped");
 }

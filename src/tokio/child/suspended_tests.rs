@@ -1216,6 +1216,7 @@ mod on_macos {
     use crate::child::suspended::platform::{CONTINUED, PROC_FLAG_EXEC};
     use crate::child::suspended::suspended_macos_tests::{read, NOT_EXECED};
     use crate::error::ChildFate;
+    use crate::identity::exit_begun_tests::await_exit_without_reaping;
     use crate::identity::{FakeKernel, HostKernel};
     use crate::tokio::Command;
     use crate::{ContainMode, SuspendMode};
@@ -1365,6 +1366,31 @@ mod on_macos {
             .lock()
             .expect("no panic holds the pid")
             .expect("the hook saw the child");
+        assert!(is_reaped(pid), "the child {pid} was reaped");
+    }
+
+    // Resume =====
+
+    /// Async twin of the sync `resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started`.
+    ///
+    /// Mutant: `release` answers `Ok` for a `SIGCONT` that reached no process.
+    #[skuld::test]
+    async fn resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started() {
+        let frozen = exits_at_once()
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+        let pid = frozen.pid();
+        // SAFETY: `pid` is this test's own unreaped child.
+        let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+        await_exit_without_reaping(pid);
+
+        let error = frozen.resume().await.expect_err("the SIGCONT reached no process");
+
+        let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        assert_eq!(crate::error::first_os_code(&cause), Some(libc::ESRCH), "{cause:?}");
+        assert_eq!(fate, ChildFate::Reaped, "the teardown reaped the child");
         assert!(is_reaped(pid), "the child {pid} was reaped");
     }
 

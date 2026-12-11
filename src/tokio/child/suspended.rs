@@ -153,8 +153,9 @@ impl SuspendedChild {
     ///
     /// [`Error::MayHaveStarted`] when the resume failed or only partly happened (a thread that
     /// something else also suspended stays suspended). The child is then torn down and the error's
-    /// `fate` says how. A child killed by something else *before* the call is this error too. On
-    /// Windows the same error, with cause [`Error::Io`], is returned when the command had
+    /// `fate` says how. A child killed by something else *before* the call is this error too, on
+    /// macOS only one that had already exited when the `SIGCONT` was sent: a kill still in flight
+    /// may give `Ok`, and shows in [`Child::wait`]. On Windows the same error, with cause [`Error::Io`], is returned when the command had
     /// `kill_on_drop(false)` and the job refused the disarm. A child whose kill is refused is left
     /// and warned, with `unreaped` `None` after a failed release, and handed back after the disarm's
     /// refusal, as for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume). The same
