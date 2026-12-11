@@ -2396,3 +2396,27 @@ fn an_inherited_std_end_is_a_copy_of_this_processs_handle() {
         "the inherited stdin is not this process's stdin"
     );
 }
+
+/// A POSIX child's argv starts with the name `executable()` keeps, else with the program, and the
+/// arguments follow as given.
+///
+/// Mutant: `Invocation::argv` always starts with the program.
+#[cfg(unix)]
+#[skuld::test]
+fn a_posix_argv_starts_with_the_name_executable_keeps_else_the_program() {
+    use std::ffi::OsStr;
+
+    let mut plain = Command::new();
+    plain.args(["name", "a", "b c"]);
+    let mut named = Command::new();
+    named.args(["name", "a", "b c"]).executable("/bin/sh");
+    for (cmd, program) in [(&plain, "name"), (&named, "/bin/sh")] {
+        let invocation = super::invocation(cmd).expect("an invocation");
+
+        assert_eq!(invocation.program, OsStr::new(program));
+        assert_eq!(
+            invocation.argv(),
+            [OsStr::new("name"), OsStr::new("a"), OsStr::new("b c")]
+        );
+    }
+}

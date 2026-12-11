@@ -2,17 +2,22 @@
 //! one instruction. See [`Command::spawn_suspended_with`](crate::Command::spawn_suspended_with).
 
 use crate::child::owned::teardown::Disposition;
+use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_teardown, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
 use crate::error::Error;
 use crate::identity::ProcessId;
 
-// `platform::resolve` and `spawn_frozen` are also the async frozen spawn's core.
+// What differs by OS: `resolve`, `spawn_held` and `release`. They and `spawn_frozen` are also the
+// async frozen spawn's core.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 pub(crate) mod platform;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "suspended/macos.rs"]
+pub(crate) mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "suspended/unsupported.rs"]
 pub(crate) mod platform;
 
@@ -25,7 +30,7 @@ pub enum SuspendMode {
     /// Windows: `StartSuspended`. Other platforms: [`Error::Unsupported`].
     #[default]
     Portable,
-    /// The program is loaded and stopped before its first instruction. Windows.
+    /// The program is loaded and stopped before its first instruction. Windows, macOS.
     StartSuspended,
     /// The child stops before `exec`, on a pipe only this process holds. No platform offers it yet.
     HoldBeforeExec,
@@ -49,7 +54,7 @@ pub enum Suspension {
 /// opt-out applies to the [`Child`] `resume` returns.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -73,11 +78,11 @@ impl Command {
     /// [`resume`](SuspendedChild::resume) it. [`suspension`](SuspendedChild::suspension) says how
     /// the child is held.
     ///
-    /// | `mode` | Windows | Other platforms |
-    /// | --- | --- | --- |
-    /// | [`Portable`](SuspendMode::Portable) | [`Suspension::StartSuspended`] | [`Error::Unsupported`] |
-    /// | [`StartSuspended`](SuspendMode::StartSuspended) | [`Suspension::StartSuspended`] | [`Error::Unsupported`] |
-    /// | [`HoldBeforeExec`](SuspendMode::HoldBeforeExec) | [`Error::Unsupported`] | [`Error::Unsupported`] |
+    /// | `mode` | Windows | macOS | Other platforms |
+    /// | --- | --- | --- | --- |
+    /// | [`Portable`](SuspendMode::Portable) | [`Suspension::StartSuspended`] | [`Error::Unsupported`] | [`Error::Unsupported`] |
+    /// | [`StartSuspended`](SuspendMode::StartSuspended) | [`Suspension::StartSuspended`] | [`Suspension::StartSuspended`] | [`Error::Unsupported`] |
+    /// | [`HoldBeforeExec`](SuspendMode::HoldBeforeExec) | [`Error::Unsupported`] | [`Error::Unsupported`] | [`Error::Unsupported`] |
     ///
     /// A mode this OS does not offer is refused before the command is touched, with an `op` that
     /// names the mode.
@@ -100,6 +105,36 @@ impl Command {
     /// After `resume`, the child is the one an ordinary [`spawn`](Self::spawn) makes: the same jobs
     /// and the same `CREATE_BREAKAWAY_FROM_JOB` verdict.
     ///
+    /// # macOS
+    ///
+    /// The child execs with `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)` in
+    /// place of `execve`: the program is loaded and stopped before its first instruction, and
+    /// `spawn_suspended_with` returns once the child is seen stopped. It gets the argv, environment,
+    /// directory, descriptors and signal dispositions [`spawn`](Self::spawn) gives it. A file the
+    /// exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) runs through
+    /// `/bin/sh`, as `spawn` runs it. `resume` sends the child `SIGCONT`, so any process allowed to
+    /// signal it can start the program early the same way, before `spawn_suspended_with` returns or
+    /// after; a child in this process's process group also gets a shell's `fg`. A child that
+    /// another process stops before its exec holds `spawn_suspended_with` until it is continued and
+    /// reaches the exec. The spawn fails when it sees the program running; a program continued and
+    /// stopped again before that read looks frozen and is returned as one.
+    ///
+    /// If this process dies while the child is frozen, the child's process group decides:
+    ///
+    /// - **A group this death orphans** (no member is left whose parent is in another group of the
+    ///   same session) is sent `SIGHUP` and `SIGCONT` by the kernel, and the child dies of the
+    ///   `SIGHUP` before its program runs. That is the child's own group (a [`Strongest`] or
+    ///   [`BestEffort`] root), or the group it shares with this process (a [`TreeWalk`] root, no
+    ///   containment, a member of an enclosing cosca tree) when this process was what tied that
+    ///   group to its session, as the lone process of a job an interactive shell started is.
+    ///   **A child that inherited `SIGHUP` ignored is only continued: its program runs.** The
+    ///   program's `SIGHUP` disposition is this process's, as for `spawn`.
+    /// - **A session of its own** (a [`Session`] root) is sent nothing.
+    /// - **A shared group that another member still ties to its session** is sent nothing.
+    ///
+    /// A child sent nothing **stays frozen until someone kills or continues it**;
+    /// its recorded [`id`](SuspendedChild::id) names it.
+    ///
     /// # Errors
     ///
     /// As [`spawn`](Self::spawn), the refusal of a mode this OS does not offer, and one more that
@@ -107,7 +142,11 @@ impl Command {
     /// assignment fails is an [`Error::Containment`] under every one of those modes: a frozen root
     /// without a Job Object is not worth having, so there is no [`TreeWalk`] fallback (which `spawn`
     /// makes under `BestEffort`). Unlike `spawn`'s, which answers not started under `Strongest` and
-    /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate.
+    /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate. On macOS, a
+    /// child that had already exited when the spawn read its state (something else killed it), or
+    /// that was seen running, or whose state could not be read, is torn down, and the spawn fails
+    /// with [`Error::MayHaveStarted`]. A kill still in flight at that read may let the spawn return
+    /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
     /// A suspended spawn with [`elevate`](Self::elevate) is [`Error::Unsupported`] on every platform,
     /// even for an already-elevated caller.
     ///
@@ -116,8 +155,25 @@ impl Command {
     /// [`Session`]: crate::ContainMode::Session
     /// [`TreeWalk`]: crate::ContainMode::TreeWalk
     pub fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-        platform::spawn(self, mode)
+        spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel)
     }
+}
+
+/// [`Command::spawn_suspended_with`], asking `kernel`.
+pub(crate) fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    mode: SuspendMode,
+    kernel: K,
+) -> Result<SuspendedChild, Error> {
+    let suspension = platform::resolve(cmd, mode)?;
+    let (child, wanted_kill_on_drop) = spawn_frozen(cmd, suspension, |cmd| {
+        platform::spawn_held(cmd, SpawnPolicy::SYNC, kernel)
+    })?;
+    Ok(SuspendedChild {
+        child,
+        wanted_kill_on_drop,
+        suspension,
+    })
 }
 
 impl SuspendedChild {
@@ -151,7 +207,9 @@ impl SuspendedChild {
     /// something else also suspended stays suspended), or, on Windows, when the command had
     /// `kill_on_drop(false)` and the job refused the disarm (the cause is then [`Error::Io`]). The
     /// child is then torn down and the error's `fate` says how. A child killed by something else
-    /// *before* the call is this error too.
+    /// *before* the call is this error too, on macOS only one that had already exited when the
+    /// `SIGCONT` was sent: a kill still in flight may give `Ok`, and shows in [`Child::wait`]. On
+    /// macOS the resume also fails when the send failed.
     ///
     /// If the kill is refused and the child still runs, `unreaped` depends on the arm. After a failed
     /// release it is `None`: the child is left and warned, with `fate` `Running`, since its initial
@@ -183,14 +241,12 @@ impl SuspendedChild {
 
 /// A command borrowed for one frozen spawn: its `kill_on_drop` forced on and the suspension request
 /// set, both put back when this drops, so a panic cannot leave the builder frozen.
-#[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
 struct Borrowed<'a> {
     cmd: &'a mut Command,
     kill_on_drop: bool,
     suspended: Option<Suspension>,
 }
 
-#[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
 impl<'a> Borrowed<'a> {
     fn new(cmd: &'a mut Command, suspension: Suspension) -> Borrowed<'a> {
         let kill_on_drop = cmd.kill_on_drop_flag();
@@ -212,15 +268,18 @@ impl Drop for Borrowed<'_> {
 }
 
 /// Spawn `cmd` held as `suspension`, which [`platform::resolve`] gave for it, through `spawn`: the
-/// uncommitted spawn with the policy and kernel its caller chose. Returns what it made and the
-/// command's own `kill_on_drop`, which the caller applies on resume: the child itself is made with
-/// `true`.
-#[cfg_attr(not(windows), expect(dead_code, reason = "no spawn off Windows holds a child yet"))]
+/// platform's [`spawn_held`](platform::spawn_held) with the policy and kernel its caller chose.
+/// Returns what it made and the command's own `kill_on_drop`, which the caller applies on resume:
+/// the child itself is made with `true`.
 pub(crate) fn spawn_frozen<T>(
     cmd: &mut Command,
     suspension: Suspension,
     spawn: impl FnOnce(&mut Command) -> Result<T, SpawnFailure>,
 ) -> Result<(T, bool), SpawnFailure> {
+    debug_assert!(
+        suspension == Suspension::StartSuspended && !cmd.elevation_request().enabled,
+        "spawn_frozen takes only a suspension platform::resolve gave for this command"
+    );
     let wanted_kill_on_drop = cmd.kill_on_drop_flag();
     let borrowed = Borrowed::new(cmd, suspension);
     let spawned = spawn(&mut *borrowed.cmd);
@@ -238,4 +297,8 @@ pub(crate) fn could_not_resume(release_error: std::io::Error) -> Error {
 
 #[cfg(test)]
 #[path = "suspended_tests.rs"]
-mod suspended_tests;
+pub(crate) mod suspended_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "suspended_macos_tests.rs"]
+pub(crate) mod suspended_macos_tests;

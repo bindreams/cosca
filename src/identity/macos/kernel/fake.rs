@@ -259,8 +259,14 @@ impl<'a> FakeKernel<'a> {
         pid: RawPid,
         answer: impl Fn() -> UniqRead + Send + Sync + 'static,
     ) -> Self {
-        self.unique_infos.push_every(pid, answer);
+        self.state_every_unique_info(pid, answer);
         self
+    }
+
+    /// [`on_every_unique_info`](Self::on_every_unique_info) after the kernel is shared; see
+    /// [`state_unique_info`](Self::state_unique_info).
+    pub(crate) fn state_every_unique_info(&self, pid: RawPid, answer: impl Fn() -> UniqRead + Send + Sync + 'static) {
+        self.unique_infos.push_every(pid, answer);
     }
 
     /// Every BSD-info read of `pid` that no row answers fails with `error`.

@@ -1,8 +1,8 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
-use super::{spawn_frozen, SuspendMode, Suspension};
+use super::{SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::spawn_uncommitted;
+use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
 use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
@@ -54,27 +54,16 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-pub(super) fn spawn(cmd: &mut Command, mode: SuspendMode) -> Result<SuspendedChild, Error> {
-    spawn_suspended_with_kernel(cmd, mode, crate::identity::HostKernel)
-}
-
-/// [`spawn`], asking `kernel`.
-pub(crate) fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 'static>(
+/// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
+pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
-    mode: SuspendMode,
+    policy: SpawnPolicy,
     kernel: K,
-) -> Result<SuspendedChild, Error> {
-    let suspension = resolve(cmd, mode)?;
-    let (child, wanted_kill_on_drop) =
-        spawn_frozen(cmd, suspension, |cmd| spawn_uncommitted(cmd, SpawnPolicy::SYNC, kernel))?;
-    Ok(SuspendedChild {
-        child,
-        wanted_kill_on_drop,
-        suspension,
-    })
+) -> Result<Child, SpawnFailure> {
+    spawn_uncommitted(cmd, policy, kernel)
 }
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
-pub(super) fn release(child: &Child) -> std::io::Result<()> {
+pub(crate) fn release(child: &Child) -> std::io::Result<()> {
     resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)
 }

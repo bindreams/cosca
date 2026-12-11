@@ -93,10 +93,11 @@ frees nothing the OS can still reach. A dropped wait unregisters, blocking until
 running has returned.
 
 [`SuspendedChild::resume`](../src/tokio/child/suspended.rs) is an `async fn` on the same terms. On
-the calling thread it walks one snapshot of the system's threads to resume the child's initial
-thread, which is bounded work that waits for no process exit, and asks the job to disarm for
-`kill_on_drop` the same way, so a resume that needs no teardown needs no runtime. Only a teardown of
-the child (after a failed resume or a refused disarm) runs on the pool, as the spawn's does. With no
+the calling thread it does bounded work that waits for no process exit: on Windows it walks one
+snapshot of the system's threads to resume the child's initial thread, and asks the job to disarm
+for `kill_on_drop` the same way; on macOS it sends one `SIGCONT`. So a resume that needs no teardown
+needs no runtime. Only a teardown of the child (after a failed resume or a refused disarm) runs on
+the pool, as the spawn's does. With no
 runtime a refused disarm is torn down on the calling thread, as the child's drop would be, and
 reports the teardown's real fate. Otherwise, with no runtime or when the runtime is shutting down and
 cancels the hop, the teardown does not run: its closure is dropped, and the child it held is dropped

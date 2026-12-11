@@ -1142,7 +1142,7 @@ pub(crate) use backend::{
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) use backend::ReadErr;
 
 /// `containment::enumerate::macos`'s parent-pid resolver, reused whole (primary
@@ -1199,7 +1199,7 @@ mod identity_tests;
 
 #[cfg(all(test, unix))]
 #[path = "identity/exit_begun_tests.rs"]
-mod exit_begun_tests;
+pub(crate) mod exit_begun_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "identity/leader_exit_tests.rs"]

@@ -28,18 +28,13 @@ fn answered_at_once<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-/// What `spawn_suspended_with` is refused with off Windows, for every mode, before the runtime
+/// What `spawn_suspended_with` is refused with for each mode this platform lacks, before the runtime
 /// check: the same verdict inside and outside a runtime, naming the mode. `spawn_suspended()` is
 /// refused as `Portable`.
 #[cfg(not(windows))]
 fn assert_spawn_suspended_is_refused() {
     use crate::SuspendMode;
-    for mode in [
-        None,
-        Some(SuspendMode::Portable),
-        Some(SuspendMode::StartSuspended),
-        Some(SuspendMode::HoldBeforeExec),
-    ] {
+    for &mode in crate::child::suspended::suspended_tests::REFUSED_MODES {
         let mut cmd = crate::test_child::tokio_command(Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
         cmd.kill_on_drop(false);
@@ -64,13 +59,13 @@ fn assert_spawn_suspended_is_refused() {
 
 #[cfg(not(windows))]
 #[skuld::test]
-fn spawn_suspended_is_unsupported_off_windows() {
+fn modes_this_platform_lacks_are_unsupported() {
     assert_spawn_suspended_is_refused();
 }
 
 #[cfg(not(windows))]
 #[skuld::test]
-async fn spawn_suspended_is_unsupported_off_windows_inside_a_runtime() {
+async fn modes_this_platform_lacks_are_unsupported_inside_a_runtime() {
     assert_spawn_suspended_is_refused();
 }
 
@@ -1202,5 +1197,280 @@ mod on_windows {
             .await
             .expect("the resuming task");
         end(child).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod on_macos {
+    //! Async twins of the sync resume, identity and drop tests. The program of most is
+    //! `/usr/bin/touch <marker>`: the marker exists once it has run, and never before.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::super::spawn_suspended_with_kernel;
+    use super::Console;
+    use crate::child::spawn::fault::{self, SpawnPoint};
+    use crate::child::spawn::identity_macos_tests::is_reaped;
+    use crate::child::suspended::platform::{CONTINUED, PROC_FLAG_EXEC};
+    use crate::child::suspended::suspended_macos_tests::{read, NOT_EXECED};
+    use crate::error::ChildFate;
+    use crate::identity::exit_begun_tests::await_exit_without_reaping;
+    use crate::identity::{FakeKernel, HostKernel};
+    use crate::tokio::Command;
+    use crate::{ContainMode, SuspendMode};
+
+    /// A frozen spawn of `/usr/bin/touch marker`.
+    fn touch(marker: &Path) -> Command {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args([Path::new("/usr/bin/touch"), marker]);
+        cmd
+    }
+
+    /// A temporary directory, and the path of the marker [`touch`] makes in it.
+    fn marker() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        (dir, marker)
+    }
+
+    #[skuld::test]
+    async fn start_suspended_program_runs_only_after_resume() {
+        let (_dir, marker) = marker();
+        let frozen = touch(&marker)
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+
+        assert!(!marker.exists(), "the program has not run before resume");
+
+        let status = frozen.resume().await.expect("resume").wait().await.expect("wait");
+        assert!(status.success(), "{status:?}");
+        assert!(marker.exists(), "the program ran after resume");
+    }
+
+    #[skuld::test]
+    async fn start_suspended_reports_id_and_containment_before_resume() {
+        let (_dir, marker) = marker();
+        let mut cmd = touch(&marker);
+        cmd.contain();
+        let frozen = cmd
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+
+        let id = frozen.id().expect("the frozen child's identity");
+        assert_eq!(frozen.containment(), crate::test_child::contain_without_cgroup_gives());
+        assert!(!marker.exists(), "the program has not run before resume");
+
+        let mut child = frozen.resume().await.expect("resume");
+        assert_eq!(child.id(), Some(id), "the resumed child is the frozen one");
+        assert!(child.wait().await.expect("wait").success());
+    }
+
+    // The wait for the stop, over stated reads =====
+
+    /// A runtime whose blocking threads each arm `hook` at the spawn's `BeforeAttach` as they start:
+    /// the async spawn runs on the pool, where a hook armed on the test's thread never fires.
+    fn runtime_arming_before_attach(hook: impl Fn() + Send + Sync + 'static) -> ::tokio::runtime::Runtime {
+        let hook = Arc::new(hook);
+        ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                let hook = Arc::clone(&hook);
+                // The thread keeps the hook armed for its life; the guard would clear it here.
+                std::mem::forget(fault::set_at(SpawnPoint::BeforeAttach, move || hook()));
+            })
+            .build()
+            .expect("build the runtime")
+    }
+
+    /// A frozen spawn of a program that would exit at once if it ran.
+    fn exits_at_once() -> Command {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args(["/usr/bin/true"]);
+        cmd
+    }
+
+    /// Async twin of the sync `spawn_returns_only_after_the_child_is_seen_stopped`: the async
+    /// spawn reads the child's state until a read shows it stopped, and only then returns.
+    ///
+    /// Mutant: the async spawn makes the child without the wait (the uncommitted spawn alone),
+    /// leaving both rows.
+    #[skuld::test]
+    fn spawn_returns_only_after_the_child_is_seen_stopped() {
+        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        let stated = Arc::new(AtomicBool::new(false));
+        let rt = runtime_arming_before_attach({
+            let (kernel, stated) = (Arc::clone(&kernel), Arc::clone(&stated));
+            move || {
+                let pid = fault::spawn_pid();
+                kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
+                kernel.state_short_bsd(pid, read(libc::SRUN, NOT_EXECED));
+                stated.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let frozen = rt
+            .block_on(spawn_suspended_with_kernel(
+                &mut exits_at_once(),
+                SuspendMode::StartSuspended,
+                Arc::clone(&kernel),
+            ))
+            .expect("spawn start-suspended");
+
+        assert!(stated.load(Ordering::SeqCst), "the spawn's thread stated the rows");
+        assert!(
+            kernel.all_rows_taken(),
+            "the spawn read the child's state until it saw the stop, before it returned"
+        );
+        drop(frozen);
+    }
+
+    /// Async twin of the sync `spawn_of_a_child_continued_before_resume_fails_as_may_have_started`:
+    /// a child seen running after its exec, twice, fails the async spawn as one that may have
+    /// started, and the spawn tears it down: killed and reaped.
+    ///
+    /// Mutant: the async spawn makes the child without the wait, and returns it.
+    #[skuld::test]
+    fn spawn_of_a_child_continued_before_resume_fails_as_may_have_started() {
+        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        let pid = Arc::new(Mutex::new(None));
+        let rt = runtime_arming_before_attach({
+            let (kernel, pid) = (Arc::clone(&kernel), Arc::clone(&pid));
+            move || {
+                let spawned = fault::spawn_pid();
+                *pid.lock().expect("no panic holds the pid") = Some(spawned);
+                kernel.state_short_bsd(spawned, read(libc::SRUN, PROC_FLAG_EXEC));
+                kernel.state_short_bsd(spawned, read(libc::SRUN, PROC_FLAG_EXEC));
+            }
+        });
+
+        let error = rt
+            .block_on(spawn_suspended_with_kernel(
+                &mut exits_at_once(),
+                SuspendMode::StartSuspended,
+                Arc::clone(&kernel),
+            ))
+            .expect_err("a child continued before resume fails the spawn");
+
+        assert!(kernel.all_rows_taken(), "the spawn read the child's state");
+        let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        let crate::error::Error::Io(cause) = cause else {
+            panic!("expected the wait's own error, got {cause:?}");
+        };
+        assert_eq!(cause.to_string(), CONTINUED, "the error says the program was continued");
+        assert_eq!(fate, ChildFate::Reaped, "the teardown killed and reaped the child");
+        let pid = pid
+            .lock()
+            .expect("no panic holds the pid")
+            .expect("the hook saw the child");
+        assert!(is_reaped(pid), "the child {pid} was reaped");
+    }
+
+    // Resume =====
+
+    /// Async twin of the sync `resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started`.
+    ///
+    /// Mutant: `release` answers `Ok` for a `SIGCONT` that reached no process.
+    #[skuld::test]
+    async fn resume_of_a_frozen_child_that_had_exited_fails_as_may_have_started() {
+        let frozen = exits_at_once()
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended");
+        let pid = frozen.pid();
+        // SAFETY: `pid` is this test's own unreaped child.
+        let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+        await_exit_without_reaping(pid);
+
+        let error = frozen.resume().await.expect_err("the SIGCONT reached no process");
+
+        let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+        assert_eq!(crate::error::first_os_code(&cause), Some(libc::ESRCH), "{cause:?}");
+        assert_eq!(fate, ChildFate::Reaped, "the teardown reaped the child");
+        assert!(is_reaped(pid), "the child {pid} was reaped");
+    }
+
+    // Drop =====
+
+    /// A frozen child dropped before `resume` is killed and reaped, under every containment, and its
+    /// program never runs.
+    #[skuld::test]
+    async fn unresumed_drop_kills_and_reaps() {
+        for mode in [
+            Some(ContainMode::Strongest),
+            Some(ContainMode::Session),
+            Some(ContainMode::TreeWalk),
+            None,
+        ] {
+            let (_dir, marker) = marker();
+            let mut cmd = touch(&marker);
+            if let Some(mode) = mode {
+                cmd.contain_with(mode);
+            }
+            let frozen = cmd
+                .spawn_suspended_with(SuspendMode::StartSuspended)
+                .await
+                .expect("spawn start-suspended");
+            let id = frozen.id().expect("the frozen child's identity");
+
+            drop(frozen);
+
+            assert_eq!(
+                id.exists(),
+                crate::identity::Existence::Gone,
+                "{mode:?}: the drop killed and reaped the child"
+            );
+            assert!(!marker.exists(), "{mode:?}: the program never ran");
+        }
+    }
+
+    /// Async twin of the sync `resumed_drop_with_kill_on_drop_off_leaves_the_child_running`, under
+    /// `Strongest`.
+    ///
+    /// Mutant: the async `resume` leaves the frozen spawn's forced `kill_on_drop` on.
+    #[skuld::test]
+    async fn resumed_drop_with_kill_on_drop_off_leaves_the_child_running() {
+        use ::tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args(["/bin/cat"])
+            .kill_on_drop(false)
+            .contain_with(ContainMode::Strongest);
+        cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
+        cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
+        let mut child = cmd
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended")
+            .resume()
+            .await
+            .expect("resume");
+        let pid = child.pid();
+        let mut stdin = child.stdin().expect("piped stdin");
+        let mut stdout = ::tokio::io::BufReader::new(child.stdout().expect("piped stdout"));
+
+        drop(child);
+
+        stdin.write_all(b"alive\n").await.expect("write to the child");
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.expect("read from the child");
+        assert_eq!(line, "alive\n", "the child runs after the drop");
+
+        // SAFETY: `pid` is this test's own unreaped child.
+        let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: as above; this blocks until the killed child exits.
+        let reaped = unsafe { libc::waitpid(libc::pid_t::try_from(pid).expect("a pid fits"), &mut status, 0) };
+        assert_eq!(
+            u32::try_from(reaped).ok(),
+            Some(pid),
+            "waitpid: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }

@@ -19,7 +19,8 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::signals::{Inherited, FAULTS, TERMINATIONS};
-use crate::child::spawn::fork_exec::{self, Failure, Program, SpawnError, Spawned, StepFailure};
+use crate::child::spawn::fork_exec::{self, Failure, SpawnError, Spawned, StepFailure};
+use crate::child::spawn::program::Program;
 use crate::elevation::shim::protocol::{Errno, NotExecuted, Signal};
 use crate::elevation::shim::step::ToChild;
 use crate::os_process::linux::fork::{CloneKind, ForkFn, NewChild};
