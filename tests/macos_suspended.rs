@@ -215,6 +215,48 @@ fn start_suspended_runs_a_file_without_shebang_through_sh() {
     assert!(marker.exists(), "the file ran through /bin/sh");
 }
 
+/// A file with no `#!` given arguments, one with a space, gets through `/bin/sh` the `$0` and `$@`
+/// that `spawn` gives it.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn start_suspended_gives_a_file_without_shebang_the_argv_spawn_gives() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("plain");
+    std::fs::write(&script, "printf '%s\\n' \"$0\" \"$@\"\n").expect("write the file");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let command = || {
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.args([script.as_os_str(), OsStr::new("a"), OsStr::new("b c")]);
+        cmd.stdout(cosca::Stdio::pipe()).expect("stdout pipe");
+        cmd
+    };
+
+    let spawned = command().output().expect("spawn");
+    assert!(spawned.status.success(), "{spawned:?}");
+    let mut child = command()
+        .spawn_suspended_with(SuspendMode::StartSuspended)
+        .expect("spawn start-suspended")
+        .resume()
+        .expect("resume");
+    let mut held = String::new();
+    child
+        .stdout()
+        .expect("piped stdout")
+        .read_to_string(&mut held)
+        .expect("read the program's output");
+    assert!(child.wait().expect("wait").success(), "{held}");
+
+    assert_eq!(held.lines().skip(1).collect::<Vec<_>>(), ["a", "b c"], "{held}");
+    assert_eq!(
+        held,
+        String::from_utf8_lossy(&spawned.stdout),
+        "start-suspended against spawn"
+    );
+}
+
 /// A bare name runs the file the parent finds on the child's `PATH`, with `argv[0]` as written.
 #[cfg(target_os = "macos")]
 #[skuld::test]

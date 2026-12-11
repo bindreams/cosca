@@ -276,9 +276,19 @@ pub(crate) struct SuspendedExec {
 
 #[cfg(target_os = "macos")]
 impl SuspendedExec {
+    /// A start-suspended child execs the found file itself, as its last in-child step: the program
+    /// `invocation`'s find left, with its argv and exactly the environment `env` names.
+    /// `InvalidInput` if any of them holds a NUL.
+    pub(crate) fn of(
+        invocation: &super::Invocation,
+        env: &BTreeMap<&OsStr, &OsStr>,
+    ) -> Result<SuspendedExec, crate::error::Error> {
+        Self::new(&invocation.program, &invocation.argv(), env).map_err(crate::error::Error::Io)
+    }
+
     /// The exec of the file `path` with `argv` (its first element is `argv[0]`) and exactly the
     /// environment `env` names, in its order. `InvalidInput` if any of them holds a NUL.
-    pub(crate) fn new(path: &OsStr, argv: &[&OsStr], env: &BTreeMap<&OsStr, &OsStr>) -> io::Result<SuspendedExec> {
+    fn new(path: &OsStr, argv: &[&OsStr], env: &BTreeMap<&OsStr, &OsStr>) -> io::Result<SuspendedExec> {
         let nul = |_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

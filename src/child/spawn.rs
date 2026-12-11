@@ -1293,18 +1293,11 @@ pub(crate) fn build_std_command_with<R>(
     // it, which it does not search for.
     #[cfg(unix)]
     invocation.find(env)?;
-    // std and the start-suspended exec are both handed this, so a child gets the same envp either way.
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
-    // A start-suspended child execs in its last step: the file the find put in the program.
     #[cfg(target_os = "macos")]
     if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
-        let arg0 = invocation.arg0.as_ref().unwrap_or(&invocation.program);
-        let argv: Vec<&std::ffi::OsStr> = std::iter::once(arg0.as_os_str())
-            .chain(invocation.args.iter().map(std::ffi::OsString::as_os_str))
-            .collect();
-        let exec = in_child::SuspendedExec::new(&invocation.program, &argv, &env).map_err(Error::Io)?;
-        steps.exec_suspended(exec);
+        steps.exec_suspended(in_child::SuspendedExec::of(&invocation, &env)?);
     }
     let mut std_cmd = invocation.std_command();
     let Invocation { cwd, enter, .. } = invocation;
@@ -1438,23 +1431,35 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
+    /// POSIX: the child's argv: `arg0`, else the program, then the arguments.
+    #[cfg(unix)]
+    pub(crate) fn argv(&self) -> Vec<&std::ffi::OsStr> {
+        let arg0 = self.arg0.as_deref().unwrap_or(self.program.as_os_str());
+        std::iter::once(arg0)
+            .chain(self.args.iter().map(std::ffi::OsString::as_os_str))
+            .collect()
+    }
+
     /// The `std::process::Command` of this invocation, with no environment, directory or stdio set.
     #[cfg(not(target_os = "linux"))]
     fn std_command(&self) -> std::process::Command {
         let mut c = std::process::Command::new(&self.program);
-        // POSIX: when executable() overrides the loaded file, preserve the user's argv[0] via arg0() —
-        // the executable as written when argv is empty. Without this, std would set argv[0] to the
-        // (possibly completed) program path, silently dropping the user's intended name.
+        // POSIX: std's argv[0] would be the (possibly completed) program path, which drops the name
+        // `executable()` keeps in `arg0`.
         #[cfg(unix)]
-        if let Some(arg0) = &self.arg0 {
+        {
             use std::os::unix::process::CommandExt;
-            c.arg0(arg0);
+            let argv = self.argv();
+            c.arg0(argv[0]);
+            c.args(&argv[1..]);
         }
-        c.args(&self.args);
         #[cfg(windows)]
-        if let Some(raw) = &self.raw_args {
-            use std::os::windows::process::CommandExt;
-            c.raw_arg(raw); // args only — program is prepended by std
+        {
+            c.args(&self.args);
+            if let Some(raw) = &self.raw_args {
+                use std::os::windows::process::CommandExt;
+                c.raw_arg(raw); // args only — program is prepended by std
+            }
         }
         c
     }
