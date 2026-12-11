@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use rustix::io::Errno;
 
+use crate::signal::NOT_TERMINATING;
+
 /// The synchronous fault signals. A no-op handler on one returns to the faulting instruction for
 /// ever, so they stay at `SIG_DFL`.
 pub(super) const FAULTS: [libc::c_int; 7] = [
@@ -36,8 +38,6 @@ pub(super) const FAULTS: [libc::c_int; 7] = [
 pub(super) const TERMINATIONS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 
 const STOPS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
-/// Default action is to ignore (SIGCHLD, SIGURG, SIGWINCH) or to continue (SIGCONT).
-const NOT_TERMINATING: [libc::c_int; 4] = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH, libc::SIGCONT];
 
 /// Which signals the shim started with ignored, which of them `sigaction` accepts, and the highest
 /// signal number.

@@ -1,15 +1,18 @@
 use std::cell::RefCell;
-use std::ffi::OsString;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::ffi::{CStr, CString, OsString};
+use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use rustix::process::{pidfd_send_signal, waitid, Signal, WaitId, WaitIdOptions};
 
 use super::{
-    channel, spawn, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure,
+    channel, spawn, CloneOptions, Failure, Handlers, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned,
+    Status, StepFailure,
 };
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
+use crate::test_own_process::{own_process, test_path};
 use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};
 use crate::Command;
 
@@ -44,10 +47,38 @@ fn start_reporting(
     program: &Program,
     steps: ReportingSteps<'_>,
 ) -> Result<Spawned, SpawnError> {
+    start_with(kept(kind), fork, program, steps)
+}
+
+/// [`start_reporting`] with the clone's `options`.
+fn start_with(
+    options: CloneOptions,
+    fork: ForkFn,
+    program: &Program,
+    steps: ReportingSteps<'_>,
+) -> Result<Spawned, SpawnError> {
     let _lock = spawn_lock();
     // SAFETY: this thread holds `spawn_lock`, and every `steps` of these tests makes raw system calls
     // only.
-    unsafe { spawn(kind, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
+    unsafe { spawn(options, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
+}
+
+/// The clone that keeps this process's handlers and closes nothing of the parent's.
+fn kept(kind: CloneKind) -> CloneOptions {
+    CloneOptions {
+        kind,
+        handlers: Handlers::Kept,
+        parent_end: None,
+    }
+}
+
+/// The held spawn's clone: plain, with the handlers reset.
+fn reset() -> CloneOptions {
+    CloneOptions {
+        kind: CloneKind::Plain,
+        handlers: Handlers::Reset,
+        parent_end: None,
+    }
 }
 
 fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
@@ -58,6 +89,11 @@ fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
 fn started_reporting(kind: CloneKind, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
     start_reporting(kind, fork_with_pidfd, program, steps)
         .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"))
+}
+
+fn started_with(options: CloneOptions, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
+    start_with(options, fork_with_pidfd, program, steps)
+        .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"))
 }
 
 /// The signal the child died of, reaped through its pidfd.
@@ -297,12 +333,6 @@ fn a_child_that_was_ready_and_execed_is_started() {
 /// only the returned parent gives.
 #[skuld::test]
 fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
-    let nonblocking_pipe = || {
-        let (read, write) = std::io::pipe().unwrap();
-        let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
-        rustix::fs::fcntl_setfl(&read, flags).unwrap();
-        (read, write)
-    };
     let program = tool("/bin/true");
     let (witness_read, witness_write) = nonblocking_pipe();
     let w = witness_write.as_raw_fd();
@@ -339,6 +369,14 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     drop(release_write);
     assert_eq!(exit_status(&spawned.child), 0);
     assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
+}
+
+/// A pipe whose read end does not block.
+fn nonblocking_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (read, write) = std::io::pipe().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
+    rustix::fs::fcntl_setfl(&read, flags).unwrap();
+    (read, write)
 }
 
 thread_local! {
@@ -534,7 +572,7 @@ fn status_dump() -> Program {
     )
 }
 
-/// The mask `field` (`SigPnd:` or `SigBlk:`) of a `/proc/<pid>/status` dump.
+/// The mask `field` (`SigPnd:`, `SigBlk:` or `SigIgn:`) of a `/proc/<pid>/status` dump.
 fn signal_mask(dump: &str, field: &str) -> u64 {
     let hex = dump
         .lines()
@@ -549,17 +587,12 @@ fn signal_mask(dump: &str, field: &str) -> u64 {
 fn status_of_a_program_whose_parent_stopped_reading(steps: impl Fn(Reporter) + 'static) -> String {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("status");
-    let out_c = std::ffi::CString::new(out.to_str().unwrap()).unwrap();
+    let out_c = CString::new(out.to_str().unwrap()).unwrap();
     let dump = status_dump();
     let (release_read, release_write) = std::io::pipe().unwrap();
     let hold = held_until_released(&release_read, &release_write);
     let Spawned { child, status } = started_reporting(CloneKind::Plain, &dump, &move |reporter| {
-        // SAFETY: `open`, `dup2` and `close` on a prebuilt path and a descriptor it returned.
-        unsafe {
-            let file = libc::open(out_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644);
-            libc::dup2(file, 1);
-            libc::close(file);
-        }
+        redirect_stdout(&out_c);
         steps(reporter);
         hold()
     });
@@ -567,6 +600,30 @@ fn status_of_a_program_whose_parent_stopped_reading(steps: impl Fn(Reporter) + '
     drop(status);
     drop(release_write);
     assert_eq!(exit_status(&child), 0);
+    std::fs::read_to_string(out).unwrap()
+}
+
+/// A child step that opens `path` as its stdout.
+fn redirect_stdout(path: &CStr) {
+    // SAFETY: `open`, `dup2` and `close` on a prebuilt path and a descriptor it returned.
+    unsafe {
+        let file = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644);
+        libc::dup2(file, 1);
+        libc::close(file);
+    }
+}
+
+/// The `/proc/<pid>/status` of [`status_dump`]'s program, spawned with `options` by `fork`.
+fn status_of_program(options: CloneOptions, fork: ForkFn) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("status");
+    let out_c = CString::new(out.to_str().unwrap()).unwrap();
+    let spawned = start_with(options, fork, &status_dump(), &|_| {
+        redirect_stdout(&out_c);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"));
+    assert_eq!(exit_status(&spawned.child), 0);
     std::fs::read_to_string(out).unwrap()
 }
 
@@ -798,4 +855,326 @@ fn a_report_to_a_parent_that_stopped_reading_is_no_error_and_leaves_no_sigpipe()
         0,
         "the mask the child inherited is back: {dump}"
     );
+}
+
+// Signals ---------------------------------------------------------------------------------------
+// Handlers and dispositions are the process's, so each test that sets one runs in its own process.
+
+/// The write end [`write_a_byte`] writes to.
+static CAUGHT: AtomicI32 = AtomicI32::new(-1);
+
+/// This process's handler: one byte to [`CAUGHT`], so that a run of it shows in the pipe.
+extern "C" fn write_a_byte(_: libc::c_int) {
+    // SAFETY: a one-byte `write` of a static buffer, which is async-signal-safe.
+    unsafe { libc::write(CAUGHT.load(Ordering::Relaxed), b"x".as_ptr().cast(), 1) };
+}
+
+/// Catches `signal` in this process with [`write_a_byte`], set by libc, and returns the read end, not
+/// blocking, of the pipe it writes to. The write end stays open for the rest of the process.
+fn catch(signal: libc::c_int) -> std::io::PipeReader {
+    let (read, write) = nonblocking_pipe();
+    CAUGHT.store(OwnedFd::from(write).into_raw_fd(), Ordering::Relaxed);
+    set_action(signal, write_a_byte as *const () as libc::sighandler_t);
+    read
+}
+
+/// Sets `signal`'s action in this process to `handler` (a function, `SIG_DFL` or `SIG_IGN`), by libc.
+fn set_action(signal: libc::c_int, handler: libc::sighandler_t) {
+    // SAFETY: an all-zero `sigaction` is valid.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: `action` is valid for the call.
+    let set = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "sigaction({signal}): {}", std::io::Error::last_os_error());
+}
+
+/// One `rt_sigaction` of `signal`, on the kernel's record, which is at most 32 bytes on every
+/// architecture the raw clone supports.
+fn raw_sigaction(signal: libc::c_int, set: Option<&[u64; 4]>, old: Option<&mut [u64; 4]>) {
+    let set = set.map_or(std::ptr::null(), |s| s as *const [u64; 4]);
+    let old = old.map_or(std::ptr::null_mut(), |o| o as *mut [u64; 4]);
+    // SAFETY: both records are valid for the kernel's size, or null.
+    let done = unsafe { libc::syscall(libc::SYS_rt_sigaction, signal, set, old, 8usize) };
+    assert_eq!(done, 0, "rt_sigaction({signal}): {}", std::io::Error::last_os_error());
+}
+
+/// [`catch`] for a signal libc's `sigaction` refuses: the action libc sets for `SIGUSR2` (with the
+/// restorer it adds) is copied to `signal` by a raw `rt_sigaction`.
+fn catch_past_libc(signal: libc::c_int) -> std::io::PipeReader {
+    let caught = catch(libc::SIGUSR2);
+    let mut record = [0u64; 4];
+    raw_sigaction(libc::SIGUSR2, None, Some(&mut record));
+    raw_sigaction(signal, Some(&record), None);
+    caught
+}
+
+/// Whether this process's handler ran, in this process or in a child, by the byte it writes.
+fn ran(caught: &std::io::PipeReader) -> bool {
+    let mut byte = [0u8; 1];
+    match rustix::io::read(caught, &mut byte) {
+        Ok(1) => true,
+        Err(rustix::io::Errno::AGAIN) => false,
+        other => panic!("the handler's pipe: {other:?}"),
+    }
+}
+
+/// Blocks `signal` on this thread.
+fn block(signal: libc::c_int) {
+    // SAFETY: an all-zero set is valid, and `sigaddset` adds to it.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigaddset(&mut set, signal);
+        assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()), 0);
+    }
+}
+
+/// The signal mask of this thread, as `/proc` shows it.
+fn thread_mask() -> u64 {
+    signal_mask(&std::fs::read_to_string("/proc/thread-self/status").unwrap(), "SigBlk:")
+}
+
+/// `signal`'s bit in the masks of `/proc/<pid>/status`.
+fn bit(signal: libc::c_int) -> u64 {
+    1 << (signal - 1)
+}
+
+/// Sends `signal` to `child` through its pidfd, by number: rustix's `Signal` names none of libc's own.
+fn send(child: &NewChild, signal: libc::c_int) {
+    // SAFETY: `pidfd_send_signal` on an open pidfd, with no `siginfo`.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            child.pidfd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(
+        sent,
+        0,
+        "pidfd_send_signal({signal}): {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// A fork whose child has a `SIGWINCH` pending for its thread as it enters the core: a signal that
+/// arrives between the clone and the reset.
+unsafe fn fork_raising_sigwinch(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let fork = unsafe { fork_with_pidfd(kind) }?;
+    if matches!(fork, Fork::Child) {
+        // SAFETY: raw system calls: this thread's own `tgkill`.
+        unsafe {
+            let pid = libc::syscall(libc::SYS_getpid);
+            let tid = libc::syscall(libc::SYS_gettid);
+            libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGWINCH);
+        }
+    }
+    Ok(fork)
+}
+
+/// A terminating signal this process catches, sent to a held child whose handlers were reset, kills it
+/// as it would kill the program, and runs no handler of this process.
+///
+/// Mutant: the reset leaves the handlers (the child runs the handler, then `/bin/true` once released,
+/// and exits 0).
+#[skuld::test]
+fn a_reset_child_dies_of_a_terminating_signal_this_process_catches() {
+    let Some(_done) = own_process(
+        test_path!(a_reset_child_dies_of_a_terminating_signal_this_process_catches),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let caught = catch(libc::SIGTERM);
+    let (release_read, release_write) = std::io::pipe().unwrap();
+    let held = held_until_released(&release_read, &release_write);
+    let spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    send(&spawned.child, libc::SIGTERM);
+    drop(release_write);
+    assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGTERM));
+    assert!(!ran(&caught), "the child ran this process's handler");
+}
+
+/// A signal whose default is to ignore it, caught by this process and pending for the child at the
+/// reset (blocked, as the spawning thread blocks it), is still pending for the program: `execve` keeps a
+/// pending signal, and so does the reset.
+///
+/// Mutant: the reset sets a caught default-ignored signal to `SIG_DFL`, which discards the pending one.
+#[skuld::test]
+fn a_reset_child_keeps_a_caught_default_ignored_signal_pending_for_the_program() {
+    let Some(_done) = own_process(
+        test_path!(a_reset_child_keeps_a_caught_default_ignored_signal_pending_for_the_program),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let _caught = catch(libc::SIGWINCH);
+    block(libc::SIGWINCH);
+    let dump = status_of_program(reset(), fork_raising_sigwinch);
+    assert_ne!(signal_mask(&dump, "SigPnd:") & bit(libc::SIGWINCH), 0, "{dump}");
+    assert_ne!(signal_mask(&dump, "SigBlk:") & bit(libc::SIGWINCH), 0, "{dump}");
+}
+
+/// A signal whose default is to ignore it, caught by this process and sent to a held child whose
+/// handlers were reset, neither runs this process's handler nor ends the child: the program runs once
+/// released.
+///
+/// Mutants: the reset's own handler is set without libc's restorer (the child dies of `SIGSEGV` on
+/// x86_64); the reset keeps this process's handler.
+#[skuld::test]
+fn a_caught_default_ignored_signal_sent_to_a_reset_child_runs_no_handler_of_this_process() {
+    let Some(_done) = own_process(
+        test_path!(a_caught_default_ignored_signal_sent_to_a_reset_child_runs_no_handler_of_this_process),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let caught = catch(libc::SIGWINCH);
+    let (release_read, release_write) = std::io::pipe().unwrap();
+    let held = held_until_released(&release_read, &release_write);
+    let spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    send(&spawned.child, libc::SIGWINCH);
+    drop(release_write);
+    assert_eq!(exit_status(&spawned.child), 0);
+    assert!(!ran(&caught), "the child ran this process's handler");
+}
+
+/// A signal libc keeps for itself (glibc's 32), caught in this process, kills a held child it is sent
+/// to, as it would kill the program: libc's `sigaction` refuses the signal, and the reset still leaves
+/// it at `SIG_DFL`.
+///
+/// Mutant: the reset reads and sets each action through libc's `sigaction`, which refuses signal 32 and
+/// leaves this process's handler (the child runs it and goes on to `/bin/true`).
+#[skuld::test]
+fn a_signal_libc_refuses_kills_a_reset_child() {
+    const LIBCS_OWN: libc::c_int = 32;
+    let Some(_done) = own_process(
+        test_path!(a_signal_libc_refuses_kills_a_reset_child),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // SAFETY: an all-zero `sigaction` is valid, and a null `act` only reads.
+    let refused = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(LIBCS_OWN, std::ptr::null(), &mut action) == -1
+    };
+    assert!(
+        refused && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL),
+        "this libc's sigaction accepts signal {LIBCS_OWN}: the test needs one it refuses"
+    );
+    let caught = catch_past_libc(LIBCS_OWN);
+    let (release_read, release_write) = std::io::pipe().unwrap();
+    let held = held_until_released(&release_read, &release_write);
+    let spawned = started_with(reset(), &tool("/bin/true"), &|_| held());
+    send(&spawned.child, LIBCS_OWN);
+    drop(release_write);
+    assert_eq!(terminating_signal(&spawned.child), Some(LIBCS_OWN));
+    assert!(!ran(&caught), "the child ran this process's handler");
+}
+
+/// A signal this process ignores stays ignored in the program, as `execve` leaves it.
+///
+/// Mutant: the reset sets ignored signals to `SIG_DFL`.
+#[skuld::test]
+fn an_ignored_signal_stays_ignored_in_the_program_of_a_reset_child() {
+    let Some(_done) = own_process(
+        test_path!(an_ignored_signal_stays_ignored_in_the_program_of_a_reset_child),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    set_action(libc::SIGHUP, libc::SIG_IGN);
+    let dump = status_of_program(reset(), fork_with_pidfd);
+    assert_ne!(signal_mask(&dump, "SigIgn:") & bit(libc::SIGHUP), 0, "{dump}");
+}
+
+/// The program of a child whose handlers were reset runs with the spawning thread's mask, not the
+/// every-signal mask the parent held across the clone.
+///
+/// Mutant: the child does not restore the mask (every signal but `SIGKILL` and `SIGSTOP` is blocked).
+#[skuld::test]
+fn a_reset_childs_program_gets_the_spawning_threads_mask() {
+    let Some(_done) = own_process(
+        test_path!(a_reset_childs_program_gets_the_spawning_threads_mask),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    block(libc::SIGUSR1);
+    let mask = thread_mask();
+    let dump = status_of_program(reset(), fork_with_pidfd);
+    assert_eq!(signal_mask(&dump, "SigBlk:"), mask, "{dump}");
+}
+
+/// A spawn whose child resets its handlers leaves the calling thread's mask as it found it.
+///
+/// Mutant: the parent does not restore the mask after the clone.
+#[skuld::test]
+fn a_reset_spawn_leaves_the_calling_threads_mask_as_it_was() {
+    let before = thread_mask();
+    let spawned = started_with(reset(), &tool("/bin/true"), &|_| Ok(()));
+    assert_eq!(thread_mask(), before);
+    assert_eq!(exit_status(&spawned.child), 0);
+}
+
+/// A child cloned with its handlers kept runs with this process's: the ordinary spawn is unchanged by
+/// the held spawn's reset.
+///
+/// Mutant: the reset runs whatever the option.
+#[skuld::test]
+fn a_kept_vfork_child_runs_with_this_processs_handlers() {
+    let Some(_done) = own_process(
+        test_path!(a_kept_vfork_child_runs_with_this_processs_handlers),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let _caught = catch(libc::SIGTERM);
+    let mut spawned = started_with(kept(CloneKind::Vfork), &tool("/bin/true"), &|reporter| {
+        // SAFETY: an all-zero `sigaction` is valid, and a null `act` only reads.
+        let ours = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut action);
+            action.sa_sigaction == write_a_byte as *const () as libc::sighandler_t
+        };
+        // SAFETY: in the child, which is where steps run.
+        unsafe { reporter.report(u16::from(ours)) }.map_err(report_failed)
+    });
+    assert_eq!(settled(&mut spawned.status), Progress::Ended { ready: true });
+    assert_eq!(
+        spawned.status.reported(),
+        Some(1),
+        "the child's SIGTERM action is not this process's"
+    );
+    assert_eq!(exit_status(&spawned.child), 0);
+}
+
+/// The parent's descriptor the options name is closed in the child before its steps run.
+///
+/// Mutant: `parent_end` is not closed.
+#[skuld::test]
+fn the_parent_end_is_closed_in_the_child_before_its_steps() {
+    let (_read, write) = std::io::pipe().unwrap();
+    let fd = write.as_raw_fd();
+    let options = CloneOptions {
+        parent_end: Some(fd),
+        ..kept(CloneKind::Plain)
+    };
+    let mut spawned = started_with(options, &tool("/bin/true"), &|reporter| {
+        // SAFETY: `fcntl` of a descriptor number, and the calling thread's errno.
+        let closed = unsafe { libc::fcntl(fd, libc::F_GETFD) == -1 && *libc::__errno_location() == libc::EBADF };
+        // SAFETY: in the child, which is where steps run.
+        unsafe { reporter.report(u16::from(closed)) }.map_err(report_failed)
+    });
+    assert_eq!(settled(&mut spawned.status), Progress::Ended { ready: true });
+    assert_eq!(
+        spawned.status.reported(),
+        Some(1),
+        "the child's steps found the parent's end open"
+    );
+    assert_eq!(exit_status(&spawned.child), 0);
 }
