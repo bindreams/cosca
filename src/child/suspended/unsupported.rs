@@ -1,6 +1,6 @@
 //! This platform has no frozen spawn yet: every mode is refused.
 
-use super::{ResumeFailure, SuspendMode, Suspension};
+use super::{SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::child::Child;
@@ -17,7 +17,7 @@ pub(crate) enum Hold {}
 pub(crate) enum ExecWait {}
 
 impl Waitable for ExecWait {
-    type Output = Result<(), ResumeFailure>;
+    type Output = Result<(), Error>;
 
     fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
         match *self {}

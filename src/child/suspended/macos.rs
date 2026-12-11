@@ -4,17 +4,18 @@
 
 use std::io;
 
-use super::{ResumeFailure, SuspendMode, Suspension};
+use super::{SuspendMode, Suspension};
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_the_spawn, spawn_uncommitted, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
+use crate::containment::dispatch::TeardownCaller;
 use crate::error::Error;
 use crate::identity::{Kernel, RawPid, ReadErr};
 use crate::os_process::child::{ExitRecord, PeekOutcome};
-use crate::os_process::drive::{self, RunOutcome, Step, Waitable};
+use crate::os_process::drive::{self, Step, Waitable};
 use crate::signal::{Sent, Sig, Signal};
 
 /// How `cmd` is held as `mode` asks, or why it cannot be, before anything of it is touched or any
@@ -44,22 +45,7 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-/// A frozen child carries nothing beyond its box, which [`release`] signals through.
-#[derive(Debug)]
-pub(crate) struct Hold;
-
-/// The wait for the program's start after [`release`]: the program is loaded already, so the
-/// `SIGCONT` runs it, and the first look is done.
-#[derive(Debug)]
-pub(crate) struct ExecWait;
-
-impl Waitable for ExecWait {
-    type Output = Result<(), ResumeFailure>;
-
-    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
-        Ok(Step::Done(Ok(())))
-    }
-}
+pub(crate) use super::loaded::{ExecWait, Hold};
 
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
@@ -78,7 +64,7 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
         "a frozen spawn is never elevated"
     );
     // As after a failed release: a child whose kill is refused may stay stopped, so it is left.
-    let torn = child.tear_down_or_hand_back(Disposition::Leave);
+    let torn = child.tear_down_or_hand_back(TeardownCaller::FailedRun, Disposition::Leave);
     Err(failed_after_the_spawn(cause, torn, false))
 }
 
@@ -112,10 +98,7 @@ pub(crate) fn await_frozen(child: &OwnedChild) -> Result<(), Error> {
         pid,
         unconfirmed: false,
     };
-    match drive::run(&mut frozen, None)? {
-        RunOutcome::Done(()) => Ok(()),
-        RunOutcome::DeadlinePassed => unreachable!("a wait with no deadline runs until it is done"),
-    }
+    drive::run_until_done(&mut frozen)
 }
 
 /// The child's stop at the start of its program, as a [`Waitable`]: each look is one state read,

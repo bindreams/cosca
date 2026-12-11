@@ -13,10 +13,10 @@ use crate::error::Error;
 assert_impl_all!(SuspendedChild: Send);
 
 /// Each kind of resume failure is the error its kind says, whatever the teardown gave: a failed
-/// release or wait may have started the program, and a not-started failure is its bare cause, as
-/// `spawn`'s conversion makes it.
+/// release or wait may have started the program, and says whether the child was behind an elevation
+/// front; a not-started failure is its bare cause, as `spawn`'s conversion makes it.
 ///
-/// Mutant: `NotStarted` is wrapped as `MayHaveStarted`.
+/// Mutants: `NotStarted` is wrapped as `MayHaveStarted`; `behind_front` is dropped.
 #[skuld::test]
 fn a_resume_failure_is_the_error_its_kind_says() {
     use std::io;
@@ -33,54 +33,93 @@ fn a_resume_failure_is_the_error_its_kind_says() {
         }
     }
     for fate in [ChildFate::Killed, ChildFate::Unknown] {
-        let err = resume_failed(
-            ResumeFailure::Release(io::Error::from_raw_os_error(libc::EACCES)),
-            4_000_001,
-            false,
-            torn_down(fate),
-        );
-        let Error::MayHaveStarted { source, .. } = &err else {
-            panic!("{fate:?}: a failed release may have started the program, got {err:?}");
-        };
-        assert!(matches!(**source, Error::Containment { .. }), "{fate:?}: {err:?}");
-        assert_eq!(first_os_code(&err), Some(libc::EACCES), "{fate:?}: {err:?}");
-        assert_eq!(err.fate(), Some(fate), "{err:?}");
+        for behind_front in [false, true] {
+            let row = format!("{fate:?}, behind_front={behind_front}");
+            let err = resume_failed(
+                ResumeFailure::Release(io::Error::from_raw_os_error(libc::EACCES)),
+                4_000_001,
+                behind_front,
+                torn_down(fate),
+            );
+            let Error::MayHaveStarted {
+                source,
+                wrapper_elevated,
+                ..
+            } = &err
+            else {
+                panic!("{row}: a failed release may have started the program, got {err:?}");
+            };
+            assert!(matches!(**source, Error::Containment { .. }), "{row}: {err:?}");
+            assert_eq!(*wrapper_elevated, behind_front, "{row}: {err:?}");
+            assert_eq!(first_os_code(&err), Some(libc::EACCES), "{row}: {err:?}");
+            assert_eq!(err.fate(), Some(fate), "{row}: {err:?}");
 
-        let err = resume_failed(
-            ResumeFailure::Wait(Error::Io(io::Error::from_raw_os_error(libc::EIO))),
-            4_000_001,
-            false,
-            torn_down(fate),
-        );
-        let Error::MayHaveStarted { source, .. } = &err else {
-            panic!("{fate:?}: a failed wait may have started the program, got {err:?}");
-        };
-        assert!(
-            matches!(&**source, Error::Io(e) if e.raw_os_error() == Some(libc::EIO)),
-            "{fate:?}: {err:?}"
-        );
-        assert_eq!(err.fate(), Some(fate), "{err:?}");
+            let err = resume_failed(
+                ResumeFailure::Wait(Error::Io(io::Error::from_raw_os_error(libc::EIO))),
+                4_000_001,
+                behind_front,
+                torn_down(fate),
+            );
+            let Error::MayHaveStarted {
+                source,
+                wrapper_elevated,
+                ..
+            } = &err
+            else {
+                panic!("{row}: a failed wait may have started the program, got {err:?}");
+            };
+            assert!(
+                matches!(&**source, Error::Io(e) if e.raw_os_error() == Some(libc::EIO)),
+                "{row}: {err:?}"
+            );
+            assert_eq!(*wrapper_elevated, behind_front, "{row}: {err:?}");
+            assert_eq!(err.fate(), Some(fate), "{row}: {err:?}");
 
-        let err = resume_failed(
-            ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT))),
-            4_000_001,
-            false,
-            torn_down(fate),
-        );
-        assert!(
-            matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT)),
-            "{fate:?}: a program that did not start is the bare cause, got {err:?}"
-        );
+            let err = resume_failed(
+                ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT))),
+                4_000_001,
+                behind_front,
+                torn_down(fate),
+            );
+            assert!(
+                matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT)),
+                "{row}: a program that did not start is the bare cause, got {err:?}"
+            );
+        }
     }
 }
 
-/// A not-started resume's error has no place for its teardown's report, so each part of it that is
-/// not "the child ended" is warned, naming the child: a teardown failure, a teardown that did not
-/// run, and a fate that leaves the child possibly running. A child that ended cleanly warns nothing.
+/// The wait for the program's start is the failure its answer says: an `ExecWait` that answers a
+/// cause did not start the program, and a wait that failed may have.
 ///
-/// Mutant: the `NotStarted` arm drops `cleanup` (or the teardown that did not run, or the fate).
+/// Mutants: a done `Err` is read as a failed wait; a failed wait as a program that did not start.
 #[skuld::test]
-fn a_not_started_resume_warns_what_its_teardown_reported() {
+fn the_wait_for_the_programs_start_is_the_failure_its_answer_says() {
+    use std::io;
+
+    use crate::child::suspended::{exec_outcome, ResumeFailure};
+    use crate::error::{first_os_code, Error};
+
+    assert!(matches!(exec_outcome(Ok(Ok(()))), Ok(())));
+    match exec_outcome(Ok(Err(Error::Io(io::Error::from_raw_os_error(libc::ENOENT))))) {
+        Err(ResumeFailure::NotStarted(cause)) => assert_eq!(first_os_code(&cause), Some(libc::ENOENT), "{cause:?}"),
+        other => panic!("an answered cause is a program that did not start, got {other:?}"),
+    }
+    match exec_outcome(Err(Error::Io(io::Error::from_raw_os_error(libc::EIO)))) {
+        Err(ResumeFailure::Wait(e)) => assert_eq!(first_os_code(&e), Some(libc::EIO), "{e:?}"),
+        other => panic!("a failed wait may have started the program, got {other:?}"),
+    }
+}
+
+/// A not-started resume's teardown said what it did in its own warn, so `resume_failed` adds
+/// nothing to it, whatever the child's fate and however many failures the teardown had. A teardown
+/// that did not run warns nothing of its own: that one warn is `resume_failed`'s, naming the child,
+/// the cause, why the teardown did not run, and the unknown fate.
+///
+/// Mutants: the `NotStarted` arm warns the teardown's failures, or a fate other than an end, again;
+/// it drops the warn of a teardown that did not run.
+#[skuld::test]
+fn a_not_started_resume_warns_only_a_teardown_that_did_not_run() {
     use std::io;
     use std::sync::Arc;
 
@@ -93,48 +132,110 @@ fn a_not_started_resume_warns_what_its_teardown_reported() {
     let not_started = || ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT)));
     let bare_cause = |err: &Error| matches!(err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT));
     install();
-    let child = format!("child {PID}");
 
-    let at = mark();
-    let failed = Torn {
-        fate: ChildFate::Running { id: None },
-        unreaped: None,
-        cleanup: Failures::collect([Arc::new(Error::Io(io::Error::other("the kill was refused (marker)")))]),
-    };
-    let err = resume_failed(not_started(), PID, false, Ok(failed));
-    assert!(bare_cause(&err), "{err:?}");
-    let warns = warns_since(at, &child);
-    assert!(
-        warns.iter().any(|w| w.contains("the kill was refused (marker)")),
-        "the teardown's failure is warned: {warns:#?}"
-    );
-    assert!(
-        warns.iter().any(|w| w.contains("may still be running")),
-        "a child that may still run is warned: {warns:#?}"
-    );
+    for fate in [
+        ChildFate::Reaped,
+        ChildFate::Killed,
+        ChildFate::Gone,
+        ChildFate::Running { id: None },
+        ChildFate::Unknown,
+    ] {
+        let at = mark();
+        let torn = Torn {
+            fate,
+            unreaped: None,
+            cleanup: Failures::collect([
+                Arc::new(Error::Io(io::Error::other("the kill was refused (marker)"))),
+                Arc::new(Error::Io(io::Error::other("the wait failed (marker)"))),
+            ]),
+        };
+        let err = resume_failed(not_started(), PID, false, Ok(torn));
+        assert!(bare_cause(&err), "{fate:?}: {err:?}");
+        assert_eq!(
+            warns_since(at, ""),
+            Vec::<String>::new(),
+            "{fate:?}: the teardown's own warn said it"
+        );
+    }
 
     let at = mark();
     let not_run = Err(Error::Io(io::Error::other("the teardown did not run (marker)")));
     let err = resume_failed(not_started(), PID, false, not_run);
     assert!(bare_cause(&err), "{err:?}");
-    let warns = warns_since(at, &child);
-    assert!(
-        warns.iter().any(|w| w.contains("the teardown did not run (marker)")),
-        "a teardown that did not run is warned: {warns:#?}"
-    );
-    assert!(
-        warns.iter().any(|w| w.contains("what became of its child is unknown")),
-        "an unknown fate is warned: {warns:#?}"
-    );
+    let warns = warns_since(at, "");
+    assert_eq!(warns.len(), 1, "{warns:#?}");
+    let enoent = io::Error::from_raw_os_error(libc::ENOENT).to_string();
+    for part in [
+        format!("child {PID}"),
+        enoent,
+        "the teardown did not run (marker)".to_owned(),
+        "what became of its child is unknown".to_owned(),
+    ] {
+        assert!(warns[0].contains(&part), "the warn names {part:?}: {warns:#?}");
+    }
+}
 
-    let at = mark();
-    let err = resume_failed(not_started(), PID, false, Ok(Torn::left(ChildFate::Reaped)));
-    assert!(bare_cause(&err), "{err:?}");
-    assert_eq!(
-        warns_since(at, ""),
-        Vec::<String>::new(),
-        "a child that ended warns nothing"
-    );
+/// The teardown of a not-started resume's child says every failure it had in its one warn, under
+/// its own name: a refused kill and the failed look after it, and a refused kill whose look found
+/// the child reaped elsewhere, which another caller says at `debug` only. Nothing else warns.
+///
+/// Mutants: `teardown_caller` answers `FailedRun` for `NotStarted`; `take_warn` logs a clause with a
+/// failure at the clause's own level for every caller.
+#[skuld::test]
+fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
+    use std::io;
+
+    use crate::child::owned::teardown::Disposition;
+    use crate::child::suspended::{resume_failed, ResumeFailure};
+    use crate::error::{ChildFate, Error};
+    use crate::os_process::child::Foreign;
+    use crate::os_process::fake::ReapAnswer;
+
+    const REFUSED: &str = "cosca-refused-31c7";
+    const LABEL: &str = "teardown after a resume whose program did not start: ";
+    crate::log_capture::install();
+    for (look, fate, said) in [
+        (
+            ReapAnswer::Err(io::ErrorKind::Other),
+            ChildFate::Unknown,
+            "the wait failed",
+        ),
+        (
+            ReapAnswer::Foreign(Foreign::Gone),
+            ChildFate::Gone,
+            "reaped by someone else",
+        ),
+    ] {
+        let (stdin, writer) = crate::test_child::held_writer_stdin();
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
+        cmd.stdin(stdin).expect("stdin");
+        let mut child = cmd.spawn().expect("spawn");
+        let pid = child.pid();
+        child.proc.script_over(|f| {
+            f.signals([Err(io::Error::new(io::ErrorKind::PermissionDenied, REFUSED))])
+                .reaps([look])
+        });
+        let failure = ResumeFailure::NotStarted(Error::Io(io::Error::from_raw_os_error(libc::ENOENT)));
+        let at = crate::log_capture::mark();
+
+        let torn = child.tear_down_or_hand_back(failure.teardown_caller(), Disposition::Leave);
+        assert_eq!(torn.fate, fate, "{said}");
+        let err = resume_failed(failure, pid, false, Ok(torn));
+
+        assert!(
+            matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT)),
+            "{said}: {err:?}"
+        );
+        let warns = crate::log_capture::warns_since(at, "");
+        assert_eq!(warns.len(), 1, "{said}: one warn: {warns:#?}");
+        assert!(warns[0].starts_with(LABEL), "{said}: {warns:#?}");
+        for part in [format!("child {pid}"), REFUSED.to_owned(), said.to_owned()] {
+            assert!(warns[0].contains(&part), "{said}: the warn names {part:?}: {warns:#?}");
+        }
+        // The blocker exits on EOF.
+        drop(writer);
+    }
 }
 
 /// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): every mode on

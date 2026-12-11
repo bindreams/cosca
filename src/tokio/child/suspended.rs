@@ -38,7 +38,7 @@ pub struct SuspendedChild {
     /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
     wanted_kill_on_drop: bool,
     suspension: Suspension,
-    /// What `resume` releases the child through.
+    /// The platform's `Hold`, which `release` takes.
     hold: Hold,
 }
 
@@ -181,8 +181,11 @@ impl SuspendedChild {
         };
         if let Err(failure) = resumed {
             let pid = child.inner.pid();
-            let torn_down =
-                on_blocking_pool(RESUME, move || child.inner.tear_down_or_hand_back(Disposition::Leave)).await;
+            let caller = failure.teardown_caller();
+            let torn_down = on_blocking_pool(RESUME, move || {
+                child.inner.tear_down_or_hand_back(caller, Disposition::Leave)
+            })
+            .await;
             return Err(resume_failed(
                 failure,
                 pid,
@@ -217,9 +220,9 @@ impl SuspendedChild {
 /// on the calling thread, which is then no runtime thread.
 async fn program_started(mut wait: ExecWait) -> Result<(), ResumeFailure> {
     if ::tokio::runtime::Handle::try_current().is_ok() {
-        exec_outcome(crate::tokio::drive::run(&mut wait, None).await)
+        exec_outcome(crate::tokio::drive::run_until_done(&mut wait).await)
     } else {
-        exec_outcome(drive::run(&mut wait, None))
+        exec_outcome(drive::run_until_done(&mut wait))
     }
 }
 

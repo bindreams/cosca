@@ -5,18 +5,20 @@ use std::io;
 
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
-use crate::child::spawn::failure::torn_or_cancelled;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_teardown, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
-use crate::error::Error;
+use crate::containment::dispatch::TeardownCaller;
+use crate::error::{ChildFate, Error};
 use crate::identity::ProcessId;
-use crate::os_process::drive::{self, RunOutcome};
+use crate::os_process::drive;
 
-// What differs by OS: `resolve`, `spawn_held`, `release`, the `Hold` a held child carries until
-// `release` takes it, and the `ExecWait` for the program's start that `release` gives. They and
+// What differs by OS: `resolve`, `spawn_held`, `release`, `Hold` and `ExecWait`. They and
 // `spawn_frozen` are also the async frozen spawn's core.
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "suspended/loaded.rs"]
+mod loaded;
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 pub(crate) mod platform;
@@ -67,7 +69,7 @@ pub struct SuspendedChild {
     /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
     wanted_kill_on_drop: bool,
     suspension: Suspension,
-    /// What `resume` releases the child through.
+    /// The platform's [`Hold`](platform::Hold), which `release` takes.
     hold: platform::Hold,
 }
 
@@ -233,11 +235,11 @@ impl SuspendedChild {
         } = self;
         let resumed = platform::release(&child, hold)
             .map_err(ResumeFailure::Release)
-            .and_then(|mut wait| exec_outcome(drive::run(&mut wait, None)));
+            .and_then(|mut wait| exec_outcome(drive::run_until_done(&mut wait)));
         if let Err(failure) = resumed {
             let pid = child.pid();
             let behind_front = child.proc.tracked_kind().front().is_some();
-            let torn_down = child.tear_down_or_hand_back(Disposition::Leave);
+            let torn_down = child.tear_down_or_hand_back(failure.teardown_caller(), Disposition::Leave);
             return Err(resume_failed(failure, pid, behind_front, Ok(torn_down)));
         }
         child.kill_on_drop = wanted_kill_on_drop;
@@ -245,37 +247,43 @@ impl SuspendedChild {
     }
 }
 
-/// Why a resume failed, sync and async alike: what [`resume_failed`] makes the error of.
+/// Why a resume failed, sync and async alike.
 #[derive(Debug)]
 pub(crate) enum ResumeFailure {
     /// The release failed: the program may have started.
     Release(io::Error),
     /// The release was sent, and the program did not start: the error `spawn` gives for the same
     /// end.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#1095 Task 3 consumes it: the Linux exec wait")
-    )]
     NotStarted(Error),
     /// The wait for the program's start failed: it may have started.
     Wait(Error),
 }
 
-/// What the wait for the program's start, through [`drive::run`] or its async twin with no
-/// deadline, gives `resume`.
-pub(crate) fn exec_outcome(waited: Result<RunOutcome<Result<(), ResumeFailure>>, Error>) -> Result<(), ResumeFailure> {
+impl ResumeFailure {
+    /// Who tears the child down after this failure, leading the teardown's one warn.
+    pub(crate) fn teardown_caller(&self) -> TeardownCaller {
+        match self {
+            ResumeFailure::NotStarted(_) => TeardownCaller::NotStartedResume,
+            ResumeFailure::Release(_) | ResumeFailure::Wait(_) => TeardownCaller::FailedRun,
+        }
+    }
+}
+
+/// What the wait for the program's start, through [`drive::run_until_done`] or its async twin,
+/// gives `resume`: the platform's `ExecWait` answers `Err` with the cause of a program that did not
+/// start.
+pub(crate) fn exec_outcome(waited: Result<Result<(), Error>, Error>) -> Result<(), ResumeFailure> {
     match waited {
-        Ok(RunOutcome::Done(started)) => started,
-        Ok(RunOutcome::DeadlinePassed) => unreachable!("a wait with no deadline runs until it is done"),
+        Ok(started) => started.map_err(ResumeFailure::NotStarted),
         Err(e) => Err(ResumeFailure::Wait(e)),
     }
 }
 
 /// The error of a resume of the child `pid` that failed as `failure` says, after the child was torn
-/// down as `torn_down` says (see [`failed_after_teardown`]). A program that did not start is the error
-/// a spawn's not-started failure with a child converts to: its bare cause. That error has no place for
-/// the teardown's report, so its failures (a teardown that did not run among them) and a fate other
-/// than the child's end are warned.
+/// down by [`teardown_caller`](ResumeFailure::teardown_caller) as `torn_down` says (`Err`: the
+/// teardown did not run). A failed release or wait is [`failed_after_teardown`]'s error. A program
+/// that did not start is its bare cause, as a spawn's not-started failure is. The teardown's own
+/// warn said what it did; a teardown that did not run is warned here, with the cause.
 pub(crate) fn resume_failed(
     failure: ResumeFailure,
     pid: u32,
@@ -286,29 +294,25 @@ pub(crate) fn resume_failed(
         ResumeFailure::Release(e) => could_not_resume(e),
         ResumeFailure::Wait(e) => e,
         ResumeFailure::NotStarted(cause) => {
-            let Torn {
-                fate,
-                unreaped,
-                cleanup,
-            } = torn_or_cancelled(torn_down);
-            debug_assert!(
-                unreaped.is_none(),
-                "a resume tears its child down with Disposition::Leave, which hands nothing back"
-            );
-            let lead = format!(
-                "the resume of {} failed: the program did not start ({})",
-                crate::os_process::child_named(Some(pid)),
-                crate::error::Report(&cause)
-            );
-            for failure in cleanup.iter().flat_map(|failures| failures.iter()) {
-                log::warn!(
-                    "{lead}, and the teardown of its child failed: {}",
-                    crate::error::Report(failure.as_ref())
-                );
-            }
-            if !fate.not_running() {
-                log::warn!("{lead}, and {fate}");
-            }
+            let fate = match torn_down {
+                Ok(Torn { fate, unreaped, .. }) => {
+                    debug_assert!(
+                        unreaped.is_none(),
+                        "a resume tears its child down with Disposition::Leave, which hands nothing back"
+                    );
+                    fate
+                }
+                Err(not_run) => {
+                    let fate = ChildFate::Unknown;
+                    log::warn!(
+                        "the resume of {} failed: the program did not start ({}), and {}; {fate}",
+                        crate::os_process::child_named(Some(pid)),
+                        crate::error::Report(&cause),
+                        crate::error::Report(&not_run)
+                    );
+                    fate
+                }
+            };
             return Error::from(SpawnFailure::NotStartedWithChild { cause, fate });
         }
     };

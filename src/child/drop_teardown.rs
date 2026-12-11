@@ -37,19 +37,19 @@ impl Torn {
 
 impl Child {
     /// What [`Drop`] does, now, for a caller that owns the child and fails after its spawn: it says
-    /// what became of the child. With [`Disposition::HandBack`], a child whose teardown could not
-    /// end it, a refused kill or an elevation front (which is sent none), is given back too if it
-    /// still runs.
+    /// what became of the child, in a warn `caller` leads. With [`Disposition::HandBack`], a child
+    /// whose teardown could not end it, a refused kill or an elevation front (which is sent none), is
+    /// given back too if it still runs.
     ///
     /// Only a `kill_on_drop(false)` child is left whatever `disposition` says. The containment is
     /// torn down as `self` drops, before this returns. On Windows a refused root kill gets the
     /// single look.
-    pub(crate) fn tear_down_or_hand_back(mut self, disposition: Disposition) -> Torn {
+    pub(crate) fn tear_down_or_hand_back(mut self, caller: TeardownCaller, disposition: Disposition) -> Torn {
         if !self.kill_on_drop {
             return Torn::left(self.fate_of_a_disarmed_child());
         }
         self.kill_on_drop = false;
-        let torn = self.tear_down(TeardownCaller::FailedRun, disposition);
+        let torn = self.tear_down(caller, disposition);
         let unreaped = disposition.hands_back(&torn).then(|| self.into_unreaped());
         Torn {
             fate: torn.fate,
@@ -451,7 +451,7 @@ impl DropParts {
     /// The teardown's one report, once the root's `torn` is known: what became of the child.
     #[cfg(not(unix))]
     fn finish(self, child: &mut Child, torn: TeardownOutcome) -> Remains {
-        let (warn, mut remains) = torn.take_warn(self.caller.label());
+        let (warn, mut remains) = torn.take_warn(self.caller);
         let mut left = Vec::new();
         if let Some(tree) = self.tree {
             if let Some(tree_left) = child.tree.settle_for_drop(tree, remains.fate.not_running()) {

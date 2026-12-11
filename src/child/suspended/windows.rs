@@ -1,13 +1,12 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
-use super::{ResumeFailure, SuspendMode, Suspension};
+use super::{SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
 use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
 use crate::error::Error;
-use crate::os_process::drive::{Step, Waitable};
 
 /// Test-only accessors, `pub` so integration tests can call them.
 impl SuspendedChild {
@@ -55,22 +54,7 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
-/// A suspended child carries nothing beyond its process handle, which [`release`] resumes through.
-#[derive(Debug)]
-pub(crate) struct Hold;
-
-/// The wait for the program's start after [`release`]: the program is loaded already, so a resumed
-/// thread runs it, and the first look is done.
-#[derive(Debug)]
-pub(crate) struct ExecWait;
-
-impl Waitable for ExecWait {
-    type Output = Result<(), ResumeFailure>;
-
-    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
-        Ok(Step::Done(Ok(())))
-    }
-}
+pub(crate) use super::loaded::{ExecWait, Hold};
 
 /// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
 pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(

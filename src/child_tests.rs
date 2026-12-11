@@ -78,7 +78,10 @@ fn a_failed_runs_teardown_returns_its_tree_kills_failure() {
     let stdin = child.stdin().expect("piped stdin");
     let blocker = crate::child::spawn::fault::release_between_kill_and_wait(stdin);
 
-    let torn = child.tear_down_or_hand_back(crate::child::owned::teardown::Disposition::HandBack);
+    let torn = child.tear_down_or_hand_back(
+        crate::containment::dispatch::TeardownCaller::FailedRun,
+        crate::child::owned::teardown::Disposition::HandBack,
+    );
 
     blocker.assert_killed();
     assert_eq!(torn.fate, crate::error::ChildFate::Reaped);

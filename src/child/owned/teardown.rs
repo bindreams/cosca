@@ -318,16 +318,20 @@ impl TeardownOutcome {
         self.refused_look.as_deref()
     }
 
-    /// Takes the clause for a caller with one warn: a clause at warn comes back to fold into that
-    /// warn, and one below it is logged here at its level, led by the caller's `label` (the same
-    /// one that leads the caller's warn, so every line names its caller). `label` is a name, so
-    /// nothing is built when the level is off.
-    pub(crate) fn take_warn(self, label: &str) -> (Option<String>, Remains) {
+    /// Takes the clause for `caller`'s one warn: a clause at warn comes back to fold into that warn,
+    /// and so does one that carries a failure, for a caller that
+    /// [warns every failure](crate::containment::dispatch::TeardownCaller::warns_every_failure). Any
+    /// other is logged here at its level, led by the caller's label (the same one that leads the
+    /// caller's warn, so every line names its caller).
+    pub(crate) fn take_warn(self, caller: crate::containment::dispatch::TeardownCaller) -> (Option<String>, Remains) {
         let remains = self.remains();
         let warn = match self.said {
             Some(Wording::Uncollected(text) | Wording::Collected(log::Level::Warn, text)) => Some(text),
+            Some(Wording::Collected(_, text)) if caller.warns_every_failure() && !self.failures.is_empty() => {
+                Some(text)
+            }
             Some(Wording::Collected(level, text)) => {
-                log::log!(level, "{label}: {text}");
+                log::log!(level, "{}: {text}", caller.label());
                 None
             }
             None => None,

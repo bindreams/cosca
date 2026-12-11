@@ -517,7 +517,7 @@ pub(crate) fn tear_down_holding_failures<R>(
         fate,
         unreaped,
         cleanup,
-    } = child.tear_down_or_hand_back(disposition);
+    } = child.tear_down_or_hand_back(crate::containment::dispatch::TeardownCaller::FailedRun, disposition);
     (fate, cleanup, HandedBack::new(release, unreaped))
 }
 

@@ -190,8 +190,11 @@ pub(crate) enum TeardownCaller {
     /// A `Child`'s own drop.
     Drop,
     /// A helper that owns the child and failed after its spawn (`Command::status`, `output`, `read`,
-    /// `SuspendedChild::resume`).
+    /// a `SuspendedChild::resume` whose program may have started).
     FailedRun,
+    /// A `SuspendedChild::resume` whose program did not start. Its error is the bare cause, with no
+    /// place for the teardown's failures.
+    NotStartedResume,
     /// A spawn's teardown of the child it holds, when its identity read or its attach fails, and the
     /// cleanup of a child the status channel shows never ran.
     #[cfg_attr(
@@ -210,6 +213,7 @@ impl TeardownCaller {
         match self {
             TeardownCaller::Drop => "Child::drop",
             TeardownCaller::FailedRun => "teardown after a failed run",
+            TeardownCaller::NotStartedResume => "teardown after a resume whose program did not start",
             TeardownCaller::FailedSpawn => "teardown after a failed spawn",
             #[cfg(unix)]
             TeardownCaller::FinishElevated => "finish_elevated",
@@ -222,7 +226,21 @@ impl TeardownCaller {
     pub(crate) fn this_event(self) -> &'static str {
         match self {
             TeardownCaller::Drop => "this drop",
-            TeardownCaller::FailedSpawn | TeardownCaller::FailedRun | TeardownCaller::FinishElevated => "this teardown",
+            TeardownCaller::FailedSpawn
+            | TeardownCaller::FailedRun
+            | TeardownCaller::NotStartedResume
+            | TeardownCaller::FinishElevated => "this teardown",
+        }
+    }
+
+    /// Whether the caller's error has no place for the teardown's failures, so its one warn says
+    /// them: a clause that carries a failure is said at warn, whatever its own level.
+    pub(crate) fn warns_every_failure(self) -> bool {
+        match self {
+            TeardownCaller::NotStartedResume => true,
+            TeardownCaller::Drop | TeardownCaller::FailedRun | TeardownCaller::FailedSpawn => false,
+            #[cfg(unix)]
+            TeardownCaller::FinishElevated => false,
         }
     }
 }

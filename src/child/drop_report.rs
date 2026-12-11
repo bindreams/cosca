@@ -50,11 +50,11 @@ impl<'a> DropReport<'a> {
         }
     }
 
-    /// Takes `torn`'s clause into the report, led by the report's caller: a clause at warn becomes
-    /// a part of the one warn, and a lower one is logged at its level, led by the same caller
+    /// Takes `torn`'s clause into the report, led by the report's caller: a clause the caller warns
+    /// becomes a part of the one warn, and any other is logged at its level, led by the same caller
     /// ([`TeardownOutcome::take_warn`]). What is left of `torn` is returned.
     pub(crate) fn fold_clause(&mut self, torn: TeardownOutcome) -> Remains {
-        let (warn, remains) = torn.take_warn(self.view.caller.label());
+        let (warn, remains) = torn.take_warn(self.view.caller);
         self.left.extend(warn);
         remains
     }
