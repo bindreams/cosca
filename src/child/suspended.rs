@@ -243,6 +243,7 @@ impl SuspendedChild {
 /// set, both put back when this drops, so a panic cannot leave the builder frozen.
 struct Borrowed<'a> {
     cmd: &'a mut Command,
+    /// The command's own `kill_on_drop`.
     kill_on_drop: bool,
     suspended: Option<Suspension>,
 }
@@ -280,11 +281,9 @@ pub(crate) fn spawn_frozen<T>(
         suspension == Suspension::StartSuspended && !cmd.elevation_request().enabled,
         "spawn_frozen takes only a suspension platform::resolve gave for this command"
     );
-    let wanted_kill_on_drop = cmd.kill_on_drop_flag();
     let borrowed = Borrowed::new(cmd, suspension);
-    let spawned = spawn(&mut *borrowed.cmd);
-    drop(borrowed);
-    Ok((spawned?, wanted_kill_on_drop))
+    let spawned = spawn(&mut *borrowed.cmd)?;
+    Ok((spawned, borrowed.kill_on_drop))
 }
 
 /// The cause of a resume that failed to release the child's initial thread, sync and async alike.
