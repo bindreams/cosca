@@ -694,32 +694,6 @@ fn launch_runas_refuses_a_truncating_nul_regardless_of_privilege() {
     }
 }
 
-/// One predicate, one sentence. The elevated path and the raw `CreateProcessW` backend refuse an
-/// interior NUL for the same reason on the same field, and restating it per path is what let
-/// "elevated program path" drift away from "program path" — a wording difference a caller reads as
-/// two different defects.
-#[skuld::test]
-fn the_elevated_and_raw_paths_word_the_nul_refusal_identically() {
-    let token = nul_between(r"C:\tools\x.exe", "junk");
-
-    let mut c = crate::test_child::command(Console::Hidden);
-    c.args([token.clone()]).elevate();
-    let elevated = match super::plan_runas(&c, &win_host(false)) {
-        Err(Error::Io(e)) => e.to_string(),
-        other => panic!(
-            "a truncating program path must be refused, got {:?}",
-            other.map(|_| "Ok")
-        ),
-    };
-
-    let raw = match crate::child::spawn::windows_raw::env_block::ensure_no_nul_wide("program path", &token) {
-        Err(Error::Io(e)) => e.to_string(),
-        other => panic!("the raw backend refuses the same token as an Io error, got {other:?}"),
-    };
-
-    assert_eq!(elevated, raw, "one defect, described two ways");
-}
-
 /// A `.bat`/`.cmd` SPELLED IN THE TOKEN must be refused here as on every other backend.
 /// `ShellExecuteEx`'s `runas` resolves the `batfile` association through `cmd.exe` and substitutes
 /// `lpParameters` into `%*` unescaped, while `join_wide` quotes only for whitespace — so an
@@ -1031,11 +1005,13 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
 
 /// Every non-empty subset of the fields both backends check for a NUL (program, working directory,
 /// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
-/// same refusal, so they check the fields in one order.
+/// same refusal, so they check the fields in one order and word each refusal alike: a wording
+/// difference reads to a caller as two different defects.
 ///
 /// The raw request names the program a second time, in `executable()`, to take the raw route; the
-/// elevated launch refuses that setter, so its request omits it. A clean program is this test binary: the raw lookup refuses a missing one before the
-/// arguments. Every row carries a NUL, so the raw spawn is refused before `CreateProcessW`.
+/// elevated launch refuses that setter, so its request omits it. A clean program is this test
+/// binary: the raw lookup refuses a missing one before the arguments. Every row carries a NUL, so
+/// the raw spawn is refused before `CreateProcessW`.
 #[skuld::test]
 fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
     let exe = std::env::current_exe().expect("current_exe");
