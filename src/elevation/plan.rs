@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use super::pkexec::Pkexec;
 use super::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
 
@@ -41,16 +42,17 @@ pub(crate) fn is_macos_gui_auto(os: Os, backend: Backend, auth: &Auth) -> bool {
     os == Os::MacOs && matches!(auth, Auth::Gui) && backend == Backend::Auto
 }
 
-/// What the search for one elevation front found: its absolute path, nothing, or an entry it could
-/// not examine.
+/// What the search for one elevation front found: its absolute path (for pkexec, a [`Pkexec`]),
+/// nothing, or an entry it could not examine.
 #[derive(Debug, Clone, Default)]
-pub enum FrontState {
+pub enum FrontState<F = PathBuf> {
     /// Not there: the search ended without a candidate.
     #[default]
     Absent,
     /// The file the search found. Carrying the ABSOLUTE path is what closes the CWD-hijack hole:
     /// the validated path is exactly the one argv[0] emits.
-    Found(PathBuf),
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the POSIX detection finds a front"))]
+    Found(F),
     /// The search stopped on an entry it could not examine (`error`), so whether the front is there
     /// is unknown. `error` is the cause of the `BackendUnavailable` the planner reports when the plan
     /// picks this front for a caller that is not elevated, or leaves the request
@@ -62,13 +64,25 @@ pub enum FrontState {
     Unexamined(std::sync::Arc<Error>),
 }
 
+impl<F: Clone> FrontState<F> {
+    /// This state, a found value made into `G` by `found`.
+    pub(crate) fn map<G>(&self, found: impl FnOnce(F) -> G) -> FrontState<G> {
+        match self {
+            FrontState::Absent => FrontState::Absent,
+            FrontState::Found(f) => FrontState::Found(found(f.clone())),
+            FrontState::Unexamined(error) => FrontState::Unexamined(std::sync::Arc::clone(error)),
+        }
+    }
+}
+
 /// What the search for each elevation front found, filled by `detect` (through
 /// [`crate::lookup::find`]) and faked in tests.
 #[derive(Debug, Clone, Default)]
 pub struct BackendSet {
     pub sudo: FrontState,
     pub doas: FrontState,
-    pub pkexec: FrontState,
+    /// The pkexec this request launches: `Absent` when it launches none, or none is on `PATH`.
+    pub pkexec: FrontState<Pkexec>,
     /// macOS only: `/usr/bin/osascript`, the graphical elevation front-end. Not a [`Backend`]: it
     /// does not wrap the child, it asks Authorization Services to run the command as root.
     pub osascript: FrontState,
@@ -78,15 +92,35 @@ impl BackendSet {
     /// The front `backend` runs: the backend itself, its program name and its state. `Backend::Auto`
     /// runs the first of `sudo`, `doas` not absent (an unexamined `sudo` is taken, so `doas` never
     /// replaces it), and `None` when neither is on `PATH`.
-    pub(crate) fn resolve(&self, backend: Backend) -> Option<(Backend, &'static str, &FrontState)> {
+    pub(crate) fn resolve(&self, backend: Backend) -> Option<(Backend, &'static str, FrontState<PosixFront>)> {
         match backend {
-            Backend::Sudo => Some((Backend::Sudo, "sudo", &self.sudo)),
-            Backend::Doas => Some((Backend::Doas, "doas", &self.doas)),
-            Backend::Pkexec => Some((Backend::Pkexec, "pkexec", &self.pkexec)),
+            Backend::Sudo => Some((Backend::Sudo, "sudo", self.sudo.map(PosixFront::Sudo))),
+            Backend::Doas => Some((Backend::Doas, "doas", self.doas.map(PosixFront::Doas))),
+            Backend::Pkexec => Some((Backend::Pkexec, "pkexec", self.pkexec.map(PosixFront::Pkexec))),
             Backend::Auto => [Backend::Sudo, Backend::Doas]
                 .into_iter()
                 .filter_map(|front| self.resolve(front))
                 .find(|(_, _, state)| !matches!(state, FrontState::Absent)),
+        }
+    }
+}
+
+/// The POSIX front a plan elevates through, with what its launch execs.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "read only by the POSIX rewrite"))]
+pub enum PosixFront {
+    Sudo(PathBuf),
+    Doas(PathBuf),
+    Pkexec(Pkexec),
+}
+
+impl PosixFront {
+    #[cfg_attr(not(unix), allow(dead_code, reason = "read only by the POSIX rewrite"))]
+    pub fn backend(&self) -> Backend {
+        match self {
+            PosixFront::Sudo(_) => Backend::Sudo,
+            PosixFront::Doas(_) => Backend::Doas,
+            PosixFront::Pkexec(_) => Backend::Pkexec,
         }
     }
 }
@@ -104,17 +138,6 @@ pub struct Host {
     /// Only the macOS graphical path reads it; it lives here because the planner
     /// is plain data.
     pub arg_max: Option<usize>,
-    /// What [`BackendSet::pkexec`]'s `--version` said; asked only for a request that launches pkexec
-    /// — `Backend::Pkexec` with `Auth::Gui`, from a non-root caller, on Linux.
-    // Read only by the POSIX rewrite.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "read only by the POSIX rewrite"))]
-    pub pkexec_version: super::pkexec::PkexecVersion,
-    /// [`BackendSet::pkexec`], opened by detection: the version probe and the launch both exec this
-    /// descriptor's file (`/proc/self/fd/N`), so a file renamed over the path between them is
-    /// never run. `Some` exactly for a request that launches pkexec, when its file was opened.
-    // Read only by the POSIX rewrite.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "read only by the POSIX rewrite"))]
-    pub pkexec_pin: Option<std::sync::Arc<std::fs::File>>,
 }
 
 /// What the planner reads of one elevation request.
@@ -138,8 +161,7 @@ pub struct RequestFacts {
 pub enum Transition {
     RunAsIs,
     ElevatePosix {
-        backend: Backend,
-        path: PathBuf,
+        front: PosixFront,
         auth: Auth,
     },
     ElevateWindows {
@@ -159,9 +181,11 @@ pub enum Transition {
 }
 
 impl Host {
-    /// The facts for `request`, which decides whether `pkexec` is asked its version. `elevated` is
-    /// the caller's privilege. Unix looks for `sudo`, `doas` and `pkexec` on `path_var` (`None`
-    /// finds none); macOS also finds the fixed `/usr/bin/osascript`. Windows ignores `path_var`.
+    /// The facts for `request`, which decides whether `pkexec` is looked for, opened and probed; the
+    /// returned `Host` is planned with that same request. `elevated` is the caller's privilege. Unix
+    /// looks for `sudo` and `doas` on `path_var` (`None` finds none), and for `pkexec` only when the
+    /// request launches it ([`launches_pkexec`]); otherwise `pkexec` is `Absent`. macOS also finds
+    /// the fixed `/usr/bin/osascript`. Windows ignores `path_var`.
     pub fn detect(request: &RequestFacts, path_var: Option<&std::ffi::OsStr>, elevated: bool) -> Host {
         #[cfg(unix)]
         {
@@ -187,15 +211,21 @@ impl Host {
                 available: BackendSet::default(),
                 os: Os::Unix,
                 arg_max: None,
-                pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-                pkexec_pin: None,
             }
         }
     }
 
     pub fn plan(&self, target: Privilege, request: RequestFacts) -> Transition {
+        match self.route(target, request) {
+            Route::Decided(transition) => transition,
+            Route::Posix { backend, auth } => self.resolve_posix(backend, auth),
+        }
+    }
+
+    /// Everything [`Host::plan`] decides before it reads a POSIX front.
+    fn route(&self, target: Privilege, request: RequestFacts) -> Route {
         if target != Privilege::Elevated {
-            return Transition::RunAsIs;
+            return Route::Decided(Transition::RunAsIs);
         }
         // Runs BEFORE the already-elevated short-circuit, so an impossible request never passes under
         // root and an undecided one is not run as is.
@@ -204,19 +234,18 @@ impl Host {
             os => structural_posix(os, &request, self),
         };
         let RequestFacts { backend, auth, .. } = request;
-        match structural {
-            StructuralOutcome::Valid => {}
-            StructuralOutcome::Invalid(error) => return Transition::Reject { error },
-            StructuralOutcome::Undecided { open, error } => {
-                return Transition::Reject {
-                    error: undecided_by_front(open, error),
-                }
-            }
+        let error = match structural {
+            StructuralOutcome::Valid => None,
+            StructuralOutcome::Invalid(error) => Some(error),
+            StructuralOutcome::Undecided { open, error } => Some(undecided_by_front(open, error)),
+        };
+        if let Some(error) = error {
+            return Route::Decided(Transition::Reject { error });
         }
         if self.elevated {
-            return Transition::RunAsIs;
+            return Route::Decided(Transition::RunAsIs);
         }
-        match self.os {
+        Route::Decided(match self.os {
             Os::Windows => Transition::ElevateWindows { auth },
             Os::MacOs if is_macos_gui_auto(self.os, backend, &auth) => {
                 match &self.available.osascript {
@@ -234,53 +263,50 @@ impl Host {
                     ),
                 }
             }
-            Os::MacOs | Os::Unix | Os::Linux => self.resolve_posix(backend, auth),
-        }
+            Os::MacOs | Os::Unix | Os::Linux => return Route::Posix { backend, auth },
+        })
     }
 
     fn resolve_posix(&self, backend: Backend, auth: Auth) -> Transition {
         let Some((resolved, program, state)) = self.available.resolve(backend) else {
             return reject_backend_unavailable("no sudo/doas on PATH for Backend::Auto", None);
         };
-        let path = match state {
-            FrontState::Found(p) => p.to_path_buf(),
-            FrontState::Unexamined(error) => {
-                return Transition::Reject {
-                    error: unexamined(program, error),
-                }
-            }
+        match state {
+            FrontState::Found(front) => Transition::ElevatePosix { front, auth },
+            FrontState::Unexamined(error) => Transition::Reject {
+                error: unexamined(program, &error),
+            },
             FrontState::Absent => {
-                return reject_backend_unavailable(&format!("forced backend {resolved:?} is not on PATH"), None)
+                reject_backend_unavailable(&format!("forced backend {resolved:?} is not on PATH"), None)
             }
-        };
-        Transition::ElevatePosix {
-            backend: resolved,
-            path,
-            auth,
         }
     }
 }
 
-/// Whether a request launches pkexec: whether [`Host::plan`], on `os` with a pkexec on `PATH`,
-/// yields `ElevatePosix` for it. Detection opens and probes pkexec only then, and asks the planner
-/// itself rather than restating its rules.
+enum Route {
+    Decided(Transition),
+    /// Elevate through the POSIX front `backend` names (`Backend::Auto` resolves to `sudo` or `doas`).
+    Posix {
+        backend: Backend,
+        auth: Auth,
+    },
+}
+
+/// Whether a request launches pkexec: whether [`Host::plan`], on `os` with a pkexec on `PATH`, would
+/// elevate it through pkexec. It asks the planner's routing step, which reads no front for a pkexec
+/// request, so the fronts are left empty.
 // Only the POSIX detection calls it.
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the POSIX detection calls it"))]
 pub(crate) fn launches_pkexec(os: Os, request: &RequestFacts, elevated: bool) -> bool {
     let host = Host {
         elevated,
-        available: BackendSet {
-            pkexec: FrontState::Found(PathBuf::from("pkexec")),
-            ..BackendSet::default()
-        },
+        available: BackendSet::default(),
         os,
         arg_max: None,
-        pkexec_version: super::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     };
     matches!(
-        host.plan(Privilege::Elevated, request.clone()),
-        Transition::ElevatePosix {
+        host.route(Privilege::Elevated, request.clone()),
+        Route::Posix {
             backend: Backend::Pkexec,
             ..
         }

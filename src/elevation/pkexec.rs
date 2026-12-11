@@ -16,14 +16,20 @@ use std::sync::Arc;
 /// (--keep-cwd) for pkexec" under polkit 121. Measured: 121 (Fedora 37) honours it.
 pub(crate) const KEEP_CWD_SINCE: u32 = 121;
 
+/// The pkexec a request launches. The probe and the launch both exec `pin` (`/proc/self/fd/N`), so
+/// a file renamed over `real` between them is never run.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "read only by the POSIX rewrite"))]
+pub struct Pkexec {
+    /// The canonical path: `argv[0]` of the probe and the launch.
+    pub real: std::path::PathBuf,
+    pub pin: Arc<std::fs::File>,
+    pub version: PkexecVersion,
+}
+
 /// What `pkexec --version` said.
 #[derive(Debug, Clone)]
 pub enum PkexecVersion {
-    /// Not asked, because the request cannot launch pkexec: it names another backend, pairs
-    /// `Backend::Pkexec` with an auth other than `Auth::Gui`, comes from a caller already root, or
-    /// runs off Linux; or because no pkexec was found.
-    /// See [`crate::elevation::plan::Host::pkexec_version`].
-    NotProbed,
     /// The pkexec could not be started to run `--version`.
     SpawnFailed(Arc<std::io::Error>),
     /// It started, but waiting for it or reading its output failed.
@@ -78,7 +84,6 @@ impl PkexecVersion {
         let why = match self {
             PkexecVersion::Parsed { release: Some(n), .. } if *n >= KEEP_CWD_SINCE => return None,
             PkexecVersion::Parsed { version, .. } => format!("pkexec reports version {version}"),
-            PkexecVersion::NotProbed => "the pkexec version was not checked".into(),
             PkexecVersion::SpawnFailed(error) => {
                 return Some(super::remap_derived_spawn_error(
                     Error::Io(crate::error::shared_io(error)),

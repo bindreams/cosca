@@ -200,8 +200,6 @@ mod rewrite_tests {
             },
             os: Os::Unix,
             arg_max: None,
-            pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-            pkexec_pin: None,
         }
     }
 
@@ -283,41 +281,6 @@ mod rewrite_tests {
             rewrite_on(&mut c2, &sudo_host()),
             Err(Error::Unsupported { .. })
         ));
-    }
-
-    #[skuld::test]
-    fn doas_or_pkexec_with_env_is_unsupported() {
-        let doas_host = Host {
-            available: BackendSet {
-                sudo: FrontState::Absent,
-                doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-                pkexec: FrontState::Absent,
-                osascript: FrontState::Absent,
-            },
-            ..sudo_host()
-        };
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.args(["id"])
-            .env("A", "1")
-            .elevation_backend(Backend::Doas)
-            .elevation_auth(Auth::NonInteractive);
-        assert!(matches!(rewrite_on(&mut c, &doas_host), Err(Error::Unsupported { .. })));
-
-        let pk_host = Host {
-            available: BackendSet {
-                sudo: FrontState::Absent,
-                doas: FrontState::Absent,
-                pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
-                osascript: FrontState::Absent,
-            },
-            ..sudo_host()
-        };
-        let mut c2 = crate::test_child::command(Console::Hidden);
-        c2.args(["id"])
-            .env("A", "1")
-            .elevation_backend(Backend::Pkexec)
-            .elevation_auth(Auth::Gui);
-        assert!(matches!(rewrite_on(&mut c2, &pk_host), Err(Error::Unsupported { .. })));
     }
 
     #[skuld::test]
@@ -505,26 +468,21 @@ mod rewrite_tests {
     /// stripped.
     ///
     /// Mutants: `Auto`'s table leaves out a forwarded variable (a root caller runs it); the refusal reads
-    /// the `.env()` as given, not as sanitized (the stripped-only request is refused).
+    /// the `.env()` as given, not as sanitized (the stripped-only request is refused); the refusal of
+    /// a named `Pkexec` waits for a found pkexec (the kept variable is not on `PATH`, or runs as root).
     #[skuld::test]
     fn a_kept_variable_needs_sudo_and_a_stripped_one_does_not_for_every_caller() {
         for elevated in [false, true] {
-            // Linux, for pkexec: found, pinned on `/dev/null` and probed, as detection leaves it.
-            let host = Host {
+            // Linux, for pkexec, with the pkexec detection leaves for each request: found only for the
+            // one that launches it, a stripped-only `Pkexec` request from a caller that is not root.
+            let host = |pkexec| Host {
                 elevated,
                 available: BackendSet {
                     sudo: FrontState::Absent,
-                    pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
+                    pkexec,
                     ..sudo_host().available
                 },
                 os: Os::Linux,
-                pkexec_version: crate::elevation::pkexec::PkexecVersion::Parsed {
-                    version: "121".into(),
-                    release: Some(121),
-                },
-                pkexec_pin: Some(std::sync::Arc::new(
-                    std::fs::File::open("/dev/null").expect("open /dev/null"),
-                )),
                 ..sudo_host()
             };
             for (backend, auth) in [
@@ -538,7 +496,7 @@ mod rewrite_tests {
                     .env("FOO", "bar")
                     .elevation_backend(backend)
                     .elevation_auth(auth.clone());
-                match rewrite_on(&mut kept, &host) {
+                match rewrite_on(&mut kept, &host(FrontState::Absent)) {
                     Err(Error::Unsupported { op, detail, .. }) => {
                         assert!(op.contains(".env()"), "{case}: {op}");
                         assert!(detail.contains("only through sudo"), "{case}: {detail}");
@@ -553,7 +511,12 @@ mod rewrite_tests {
                     .env("LD_PRELOAD", "/evil.so")
                     .elevation_backend(backend)
                     .elevation_auth(auth);
-                let rw = rewrite_on(&mut stripped, &host).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let pkexec = if !elevated && backend == Backend::Pkexec {
+                    crate::elevation::elevation_tests::found_pkexec(crate::elevation::elevation_tests::polkit_121())
+                } else {
+                    FrontState::Absent
+                };
+                let rw = rewrite_on(&mut stripped, &host(pkexec)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
                 let report = rw.derived.elevation_report().expect("report");
                 let via = match (elevated, backend) {
                     (true, _) => ElevatedVia::AlreadyElevated,
@@ -704,8 +667,6 @@ mod rewrite_tests {
             },
             os: Os::MacOs,
             arg_max: Some(1_048_576),
-            pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-            pkexec_pin: None,
         }
     }
 

@@ -2,6 +2,7 @@
 
 use super::rewrite_tests::{derived_argv, elevated_sudo_host, rewrite_on, sudo_host};
 use crate::command::Command;
+use crate::elevation::elevation_tests::{found_pkexec, polkit_121};
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
 use crate::elevation::{Auth, Backend, ElevatedVia};
@@ -34,22 +35,20 @@ fn under(mut c: Command, backend: Backend) -> Command {
 }
 
 /// A Linux host offering every CLI backend, for a request that names one; its `pkexec` is polkit
-/// 121, pinned by a descriptor detection would have opened (here, on `/dev/null`).
+/// 121.
 pub(super) fn every_backend_host() -> Host {
+    with_pkexec(polkit_121())
+}
+
+/// [`every_backend_host`] with a `pkexec` whose `--version` said `version`.
+fn with_pkexec(version: PkexecVersion) -> Host {
     Host {
         available: BackendSet {
             sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
             doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-            pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
+            pkexec: found_pkexec(version),
             osascript: FrontState::Absent,
         },
-        pkexec_version: PkexecVersion::Parsed {
-            version: "121".into(),
-            release: Some(121),
-        },
-        pkexec_pin: Some(std::sync::Arc::new(
-            std::fs::File::open("/dev/null").expect("open /dev/null"),
-        )),
         os: Os::Linux,
         ..sudo_host()
     }
@@ -123,7 +122,10 @@ fn pkexec_gets_every_other_program_as_written() {
 fn pkexec_is_launched_through_the_pinned_descriptor() {
     use std::os::fd::AsRawFd;
     let host = every_backend_host();
-    let pin = host.pkexec_pin.clone().expect("pinned");
+    let FrontState::Found(pkexec) = &host.available.pkexec else {
+        panic!("found: {:?}", host.available.pkexec)
+    };
+    let pin = pkexec.pin.clone();
     let mut c = under(argv0("/opt/tool"), Backend::Pkexec);
     let rw = rewrite_on(&mut c, &host).expect("rewrite");
     let derived = &rw.derived;
@@ -174,10 +176,7 @@ fn a_pkexec_older_than_121_is_refused() {
         },
         PkexecVersion::Unparsed("polkit 122\n".into()),
     ] {
-        let host = Host {
-            pkexec_version: version.clone(),
-            ..every_backend_host()
-        };
+        let host = with_pkexec(version.clone());
         let mut in_dir = argv0("/opt/tool");
         in_dir.current_dir("/work");
         for mut c in [
@@ -193,14 +192,17 @@ fn a_pkexec_older_than_121_is_refused() {
     }
 }
 
-/// The refusal is about the pkexec that would run; an already-root caller runs none.
+/// An already-root caller launches no pkexec, so detection leaves it `Absent`, and the request
+/// runs as is.
+///
+/// Mutant: an elevated caller's `Pkexec` request resolves its front before it runs as is.
 #[skuld::test]
-fn an_already_root_pkexec_request_runs_whatever_the_version() {
-    let host = Host {
+fn an_already_root_pkexec_request_runs_as_is_with_an_absent_pkexec() {
+    let mut host = Host {
         elevated: true,
-        pkexec_version: PkexecVersion::NotProbed,
         ..every_backend_host()
     };
+    host.available.pkexec = FrontState::Absent;
     let mut c = under(argv0("/opt/tool"), Backend::Pkexec);
     let rw = rewrite_on(&mut c, &host).expect("rewrite");
     assert_eq!(

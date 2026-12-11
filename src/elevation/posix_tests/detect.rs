@@ -7,7 +7,7 @@ use super::super::{detect_with, find_fixed_front, find_front};
 #[cfg(target_os = "linux")]
 use super::rewrite_tests::rewrite_on;
 use crate::elevation::elevation_tests::{facts, unavailable};
-use crate::elevation::plan::{FrontState, Host, Os, Transition};
+use crate::elevation::plan::{FrontState, Host, Os, PosixFront, Transition};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
 use crate::test_groups::{unprivileged, Group};
@@ -55,7 +55,7 @@ fn is_found(state: &FrontState, path: &Path) -> bool {
     matches!(state, FrontState::Found(found) if found == path)
 }
 
-fn is_unexamined_by(state: &FrontState, code: i32) -> bool {
+fn is_unexamined_by<F>(state: &FrontState<F>, code: i32) -> bool {
     matches!(state, FrontState::Unexamined(error) if crate::error::first_os_code(error) == Some(code))
 }
 
@@ -67,31 +67,40 @@ fn the_file_the_lookup_finds_is_the_front() {
     let dir = tempfile::tempdir().unwrap();
     let sudo = plant(dir.path(), "sudo", 0o644);
     let doas = plant(dir.path(), "doas", 0o755);
-    let pkexec = plant(dir.path(), "pkexec", 0o644);
     let path = path_of(&[dir.path()]);
     let host = detect(&path, Backend::Auto, &Auth::NonInteractive);
     assert!(is_found(&host.available.sudo, &sudo), "{:?}", host.available.sudo);
     assert!(is_found(&host.available.doas, &doas), "{:?}", host.available.doas);
-    assert!(is_found(&host.available.pkexec, &pkexec), "{:?}", host.available.pkexec);
     match host.plan(Privilege::Elevated, facts(Backend::Auto, Auth::NonInteractive)) {
-        Transition::ElevatePosix { backend, path, .. } => assert_eq!((backend, path), (Backend::Sudo, sudo)),
+        Transition::ElevatePosix {
+            front: PosixFront::Sudo(path),
+            ..
+        } => assert_eq!(path, sudo),
         other => panic!("expected the sudo found, got {other:?}"),
     }
 }
 
 /// A miss is an absent front with no error kept: the planner says it is not on `PATH`, with no
-/// cause. (The macOS build fills `osascript` whatever `PATH` is, so the
-/// three `PATH` fronts are what is asserted.)
+/// cause. (Only the `PATH` fronts are asserted: macOS fills `osascript` whatever `PATH` is.)
 #[skuld::test]
 fn a_miss_is_an_absent_front_without_an_error() {
     let empty = tempfile::tempdir().unwrap();
     let path = path_of(&[empty.path()]);
     let host = detect(&path, Backend::Auto, &Auth::NonInteractive);
-    for front in [&host.available.sudo, &host.available.doas, &host.available.pkexec] {
+    for front in [&host.available.sudo, &host.available.doas] {
         assert!(matches!(front, FrontState::Absent), "{front:?}");
     }
     let (detail, cause, _) = unavailable(host.plan(Privilege::Elevated, facts(Backend::Auto, Auth::NonInteractive)));
     assert!(detail.contains("no sudo/doas on PATH"), "{detail}");
+    assert_eq!(cause, None);
+    let host = detect(&path, Backend::Pkexec, &Auth::Gui);
+    assert!(
+        matches!(host.available.pkexec, FrontState::Absent),
+        "{:?}",
+        host.available.pkexec
+    );
+    let (detail, cause, _) = unavailable(host.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)));
+    assert!(detail.contains("not on PATH"), "{detail}");
     assert_eq!(cause, None);
 }
 
@@ -157,13 +166,12 @@ fn an_error_that_is_not_a_miss_is_the_cause_when_the_plan_picks_pkexec() {
         "{:?}",
         host.available.pkexec
     );
-    assert!(host.pkexec_pin.is_none());
     let (_, cause, _) = unavailable(host.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)));
     assert_eq!(cause, Some(libc::ELOOP));
 }
 
 /// The same error for a front the plan does not pick fails nothing: `sudo` is found before the
-/// entry, so the `doas` and `pkexec` searches that stop on it change no verdict.
+/// entry, so the `doas` search that stops on it changes no verdict.
 ///
 /// Mutant: any recorded error rejects the plan.
 #[skuld::test]
@@ -181,18 +189,16 @@ fn an_error_for_a_front_the_plan_does_not_pick_fails_nothing() {
             "{backend:?}: {:?}",
             host.available.sudo
         );
-        for front in [&host.available.doas, &host.available.pkexec] {
-            assert!(
-                is_unexamined_by(front, libc::ELOOP),
-                "{backend:?}: the searches that went past the match stop on the entry: {front:?}"
-            );
-        }
+        assert!(
+            is_unexamined_by(&host.available.doas, libc::ELOOP),
+            "{backend:?}: the search that went past the match stops on the entry: {:?}",
+            host.available.doas
+        );
         match host.plan(Privilege::Elevated, facts(backend, Auth::NonInteractive)) {
             Transition::ElevatePosix {
-                backend: picked, path, ..
-            } => {
-                assert_eq!((picked, path), (Backend::Sudo, sudo.clone()), "{backend:?}")
-            }
+                front: PosixFront::Sudo(path),
+                ..
+            } => assert_eq!(path, sudo, "{backend:?}"),
             other => panic!("{backend:?}: expected the sudo found, got {other:?}"),
         }
     }
@@ -243,8 +249,10 @@ fn a_sudo_without_the_execute_bit_is_found_and_its_failed_launch_is_backend_unav
     let sudo = plant(dir.path(), "sudo", 0o644);
     let path = path_of(&[dir.path()]);
     let host = detect(&path, Backend::Sudo, &Auth::NonInteractive);
-    let Transition::ElevatePosix { path: front, .. } =
-        host.plan(Privilege::Elevated, facts(Backend::Sudo, Auth::NonInteractive))
+    let Transition::ElevatePosix {
+        front: PosixFront::Sudo(front),
+        ..
+    } = host.plan(Privilege::Elevated, facts(Backend::Sudo, Auth::NonInteractive))
     else {
         panic!("expected the sudo found to be planned");
     };

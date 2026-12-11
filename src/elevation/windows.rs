@@ -115,8 +115,6 @@ pub(super) fn detect(elevated: bool) -> Host {
         available: BackendSet::default(),
         os: Os::Windows,
         arg_max: None,
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     }
 }
 

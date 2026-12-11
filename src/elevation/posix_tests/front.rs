@@ -1,33 +1,11 @@
 //! The front the rewrite names on its derived command: the one source a spawn's kill gates read.
 
-use super::rewrite_tests::{elevated_sudo_host, rewrite_on, sudo_host};
+use super::cwd::every_backend_host;
+use super::rewrite_tests::{elevated_sudo_host, rewrite_on};
 use crate::elevation::front::TrackedKind;
-use crate::elevation::pkexec::PkexecVersion;
-use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
+use crate::elevation::plan::Host;
 use crate::elevation::{Auth, Backend};
 use crate::test_child::Console;
-use std::path::PathBuf;
-
-/// A Linux host offering every CLI backend, its `pkexec` pinned on `/dev/null`.
-fn every_backend_host() -> Host {
-    Host {
-        available: BackendSet {
-            sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
-            doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-            pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
-            osascript: FrontState::Absent,
-        },
-        pkexec_version: PkexecVersion::Parsed {
-            version: "121".into(),
-            release: Some(121),
-        },
-        pkexec_pin: Some(std::sync::Arc::new(
-            std::fs::File::open("/dev/null").expect("open /dev/null"),
-        )),
-        os: Os::Linux,
-        ..sudo_host()
-    }
-}
 
 /// The name of the front the rewrite of an `id` under `backend` on `host` names, if any.
 fn front_named(backend: Backend, host: &Host) -> Option<&'static str> {

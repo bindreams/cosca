@@ -176,8 +176,11 @@ fn detect_stores_the_pkexec_it_probed() {
             }
         },
     );
-    assert!(matches!(&host.available.pkexec, FrontState::Found(p) if *p == real));
-    let pin = host.pkexec_pin.as_ref().expect("pinned");
+    let FrontState::Found(pkexec) = &host.available.pkexec else {
+        panic!("found: {:?}", host.available.pkexec)
+    };
+    assert_eq!(pkexec.real, real);
+    let pin = &pkexec.pin;
     assert!(
         pin.as_raw_fd() >= 3,
         "a pin below 3 would be replaced by the child's stdio"
@@ -193,14 +196,14 @@ fn detect_stores_the_pkexec_it_probed() {
         Some(PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())))
     );
     assert!(
-        matches!(&host.pkexec_version, PkexecVersion::Parsed { version, release: Some(121) } if version == "121"),
+        matches!(&pkexec.version, PkexecVersion::Parsed { version, release: Some(121) } if version == "121"),
         "{:?}",
-        host.pkexec_version
+        pkexec.version
     );
 }
 
-/// A request that does not launch pkexec neither opens nor runs it: the PATH match is stored as
-/// found, for the planner's verdict.
+/// A request that does not launch pkexec neither opens nor runs it, and its pkexec is `Absent`:
+/// nothing would read it, so it is not looked for.
 #[skuld::test]
 fn detect_opens_and_probes_only_for_a_request_that_launches_pkexec() {
     let (_root, bin, _real) = linked_pkexec();
@@ -211,6 +214,9 @@ fn detect_opens_and_probes_only_for_a_request_that_launches_pkexec() {
         (Os::Linux, forwarding(Backend::Pkexec, Auth::Gui), false),
         (Os::Linux, facts(Backend::Pkexec, Auth::Interactive), false),
         (Os::Linux, facts(Backend::Sudo, Auth::Gui), false),
+        (Os::Linux, facts(Backend::Auto, Auth::Interactive), false),
+        (Os::Linux, facts(Backend::Sudo, Auth::NonInteractive), false),
+        (Os::Linux, facts(Backend::Doas, Auth::Interactive), false),
     ] {
         let case = format!("{os:?} {request:?} elevated {elevated}");
         let host = detect_with(
@@ -222,18 +228,16 @@ fn detect_opens_and_probes_only_for_a_request_that_launches_pkexec() {
             |_| panic!("{case}: probed pkexec"),
         );
         assert!(
-            matches!(host.pkexec_version, PkexecVersion::NotProbed),
-            "{:?}",
-            host.pkexec_version
+            matches!(&host.available.pkexec, FrontState::Absent),
+            "{case}: {:?}",
+            host.available.pkexec
         );
-        assert!(host.pkexec_pin.is_none());
-        assert!(matches!(&host.available.pkexec, FrontState::Found(p) if *p == bin.join("pkexec")));
         assert_eq!(host.os, os);
     }
 }
 
 /// The error of a front that could not be examined, as the whole chain prints it.
-fn unexamined_chain(state: &FrontState) -> (Option<i32>, String) {
+fn unexamined_chain<F: std::fmt::Debug>(state: &FrontState<F>) -> (Option<i32>, String) {
     match state {
         FrontState::Unexamined(error) => (
             crate::error::first_os_code(&**error),
@@ -256,8 +260,6 @@ fn a_pkexec_that_cannot_be_canonicalised_is_unexamined_and_not_probed() {
         |_| Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
         |_| panic!("probed a pkexec that was never resolved"),
     );
-    assert!(host.pkexec_pin.is_none());
-    assert!(matches!(host.pkexec_version, PkexecVersion::NotProbed));
     let (code, chain) = unexamined_chain(&host.available.pkexec);
     assert_eq!(code, Some(libc::ELOOP), "{chain}");
     assert!(chain.contains(&bin.join("pkexec").display().to_string()), "{chain}");
@@ -291,8 +293,6 @@ fn a_canonical_path_that_is_a_symlink_is_not_pinned() {
         |p| Ok(p.to_path_buf()),
         |_| panic!("probed a pkexec that was never pinned"),
     );
-    assert!(host.pkexec_pin.is_none());
-    assert!(matches!(host.pkexec_version, PkexecVersion::NotProbed));
     let (code, chain) = unexamined_chain(&host.available.pkexec);
     assert!(chain.contains(&bin.join("pkexec").display().to_string()), "{chain}");
     // Linux's `O_PATH | O_NOFOLLOW` opens the link itself, which is not a regular file; elsewhere
@@ -328,7 +328,6 @@ fn a_fifo_at_the_canonical_path_is_not_pinned() {
         |_| Ok(fifo.clone()),
         |_| panic!("probed a FIFO"),
     );
-    assert!(host.pkexec_pin.is_none());
     let (_, chain) = unexamined_chain(&host.available.pkexec);
     assert!(chain.contains("not a regular file"), "{chain}");
 }

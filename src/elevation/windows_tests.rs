@@ -29,9 +29,14 @@ fn detect_ignores_the_path_it_is_given() {
         false,
     );
     let a = &h.available;
-    for front in [&a.sudo, &a.doas, &a.pkexec, &a.osascript] {
+    for front in [&a.sudo, &a.doas, &a.osascript] {
         assert!(matches!(front, crate::elevation::plan::FrontState::Absent), "{front:?}");
     }
+    assert!(
+        matches!(a.pkexec, crate::elevation::plan::FrontState::Absent),
+        "{:?}",
+        a.pkexec
+    );
 }
 
 #[skuld::test]
@@ -140,8 +145,6 @@ fn win_host(elevated: bool) -> crate::elevation::plan::Host {
         available: crate::elevation::plan::BackendSet::default(),
         os: crate::elevation::plan::Os::Windows,
         arg_max: None,
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     }
 }
 

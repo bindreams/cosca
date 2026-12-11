@@ -121,7 +121,6 @@ fn each_refusal_names_its_case_and_the_raw_text() {
             },
             "exited with exit status: 3",
         ),
-        (PkexecVersion::NotProbed, "was not checked"),
     ];
     for (v, needle) in cases {
         let detail = refusal_detail(v.clone());

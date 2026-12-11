@@ -5,7 +5,7 @@ use super::cwd::every_backend_host;
 use super::rewrite_tests::{derived_argv, macos_gui_host, rewrite_on};
 use crate::command::Command;
 use crate::elevation::pkexec::PkexecVersion;
-use crate::elevation::plan::Host;
+use crate::elevation::plan::{FrontState, Host};
 use crate::elevation::{ArgvRefusals, Auth, Backend, Secret};
 use crate::error::Error;
 use crate::test_child::Console;
@@ -13,9 +13,16 @@ use crate::Stdio;
 
 /// Each backend a host can plan, as `(name, backend, auth, host, the words it refuses in)`.
 fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static ArgvRefusals)> {
-    let cli = || Host {
-        elevated,
-        ..every_backend_host()
+    // A root caller launches no pkexec, so detection leaves it absent.
+    let cli = || {
+        let mut host = Host {
+            elevated,
+            ..every_backend_host()
+        };
+        if elevated {
+            host.available.pkexec = FrontState::Absent;
+        }
+        host
     };
     let posix = &super::super::ARGV_REFUSALS;
     vec![
@@ -58,10 +65,12 @@ const FAULTS: &[(&str, Fault)] = &[
     }),
     // Refused by the planner, after the gate.
     ("a pkexec too old for --keep-cwd", |_, host, _| {
-        host.pkexec_version = PkexecVersion::Parsed {
-            version: "0.105".into(),
-            release: None,
-        };
+        if let FrontState::Found(pkexec) = &mut host.available.pkexec {
+            pkexec.version = PkexecVersion::Parsed {
+                version: "0.105".into(),
+                release: None,
+            };
+        }
     }),
 ];
 

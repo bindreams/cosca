@@ -33,6 +33,23 @@ pub(crate) fn forwarding(backend: Backend, auth: Auth) -> super::plan::RequestFa
     }
 }
 
+/// What polkit 121's `pkexec --version` says.
+pub(crate) fn polkit_121() -> super::pkexec::PkexecVersion {
+    super::pkexec::PkexecVersion::Parsed {
+        version: "121".into(),
+        release: Some(121),
+    }
+}
+
+/// A pkexec found at `/usr/bin/pkexec` whose `--version` said `version`, pinned on a temporary file.
+pub(crate) fn found_pkexec(version: super::pkexec::PkexecVersion) -> super::plan::FrontState<super::pkexec::Pkexec> {
+    super::plan::FrontState::Found(super::pkexec::Pkexec {
+        real: "/usr/bin/pkexec".into(),
+        pin: std::sync::Arc::new(tempfile::tempfile().expect("a temporary file to pin")),
+        version,
+    })
+}
+
 /// The report of a child launched as `via`: nothing stripped, stdio passed through.
 pub(crate) fn report(via: ElevatedVia) -> ElevationReport {
     ElevationReport {
@@ -302,14 +319,20 @@ fn detect_without_a_path_finds_no_backend_on_the_process_path() {
             "the process PATH must hold a {program}, or this test proves nothing"
         );
     }
-    for backend in [super::Backend::Auto, super::Backend::Pkexec] {
-        let h = super::plan::Host::detect(&facts(backend, Auth::Interactive), None, false);
-        for front in [&h.available.sudo, &h.available.doas, &h.available.pkexec] {
+    // `Pkexec` + `Gui`, so that pkexec is looked for.
+    for (backend, auth) in [(Backend::Auto, Auth::Interactive), (Backend::Pkexec, Auth::Gui)] {
+        let h = super::plan::Host::detect(&facts(backend, auth), None, false);
+        for front in [&h.available.sudo, &h.available.doas] {
             assert!(
                 matches!(front, super::plan::FrontState::Absent),
                 "{backend:?}: {front:?}"
             );
         }
+        let pkexec = &h.available.pkexec;
+        assert!(
+            matches!(pkexec, super::plan::FrontState::Absent),
+            "{backend:?}: {pkexec:?}"
+        );
     }
 }
 

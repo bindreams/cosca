@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroize;
 
-use super::pkexec::PkexecVersion;
-use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, RequestFacts, Transition};
+use super::pkexec::{Pkexec, PkexecVersion};
+use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege, Secret};
 use crate::command::{Command, CommandInput, EnvOp};
@@ -262,7 +262,7 @@ fn kern_argmax() -> Option<usize> {
     Some(value as usize)
 }
 
-/// [`Host::pkexec_version`]: `run` `pkexec --version` on the `pinned` file, with `path` (its
+/// [`Pkexec::version`]: `run` `pkexec --version` on the `pinned` file, with `path` (its
 /// canonical path) as `argv[0]`.
 pub(crate) fn probe_pkexec(
     path: &Path,
@@ -283,7 +283,7 @@ fn pinned_exec_path(pinned: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
 }
 
-/// Open `real` for [`Host::pkexec_pin`]: `O_PATH` on Linux (exec needs no read permission),
+/// Open `real` for [`Pkexec::pin`]: `O_PATH` on Linux (exec needs no read permission),
 /// read-only elsewhere, close-on-exec, non-blocking (a FIFO renamed in cannot stall the open), not
 /// through a symlink, and only a regular file. Moved to 3 or above when it
 /// lands lower, so no child's stdio setup can replace it before the exec.
@@ -365,7 +365,7 @@ pub(crate) fn find_fixed_front(path: &Path) -> FrontState {
 
 /// A front that could not be examined, because `e` failed it: `context` says where, `e` is the
 /// source.
-fn unexamined_io(context: String, e: std::io::Error) -> FrontState {
+fn unexamined_io<F>(context: String, e: std::io::Error) -> FrontState<F> {
     FrontState::Unexamined(Error::io_cause(crate::error::io_context(context, e)))
 }
 
@@ -380,8 +380,8 @@ pub(super) fn host_os() -> Os {
     }
 }
 
-/// [`Host::detect`]'s unix arm over an explicit `PATH`, OS and privilege. The pkexec it stores is
-/// the one it probed.
+/// [`Host::detect`]'s unix arm over an explicit `PATH`, OS and privilege. pkexec is looked for
+/// only when the request launches it.
 pub(crate) fn detect_with(
     path_var: Option<&OsStr>,
     os: Os,
@@ -391,40 +391,10 @@ pub(crate) fn detect_with(
     run: impl FnOnce(std::process::Command) -> PkexecVersion,
 ) -> Host {
     let (sudo, doas) = (find_front(path_var, "sudo"), find_front(path_var, "doas"));
-    let found_pkexec = find_front(path_var, "pkexec");
-    let (pkexec, pkexec_pin, pkexec_version) = if !launches_pkexec(os, request, elevated) {
-        (found_pkexec, None, PkexecVersion::NotProbed)
+    let pkexec = if launches_pkexec(os, request, elevated) {
+        find_pkexec(path_var, canonicalize, run)
     } else {
-        // Every symlink followed to the real file, which is pinned ([`pin`]) so that the probe and the
-        // launch exec that file. A file that cannot be resolved or pinned is a front that could not be
-        // examined.
-        match found_pkexec {
-            FrontState::Found(found) => match canonicalize(&found) {
-                Err(e) => (
-                    unexamined_io(
-                        format!("pkexec at {} could not be resolved to its real file", found.display()),
-                        e,
-                    ),
-                    None,
-                    PkexecVersion::NotProbed,
-                ),
-                Ok(real) => match pin(&real) {
-                    Ok(pinned) => {
-                        let version = probe_pkexec(&real, &pinned, run);
-                        (FrontState::Found(real), Some(std::sync::Arc::new(pinned)), version)
-                    }
-                    Err(e) => (
-                        unexamined_io(
-                            format!("pkexec at {} could not be opened as its real file", real.display()),
-                            e,
-                        ),
-                        None,
-                        PkexecVersion::NotProbed,
-                    ),
-                },
-            },
-            absent_or_unexamined => (absent_or_unexamined, None, PkexecVersion::NotProbed),
-        }
+        FrontState::Absent
     };
     Host {
         elevated,
@@ -456,8 +426,43 @@ pub(crate) fn detect_with(
                 None
             }
         },
-        pkexec_version,
-        pkexec_pin,
+    }
+}
+
+/// pkexec on `path_var`, resolved to its real file, pinned ([`pin`]) and probed. A file that cannot
+/// be resolved or pinned is a front that could not be examined.
+fn find_pkexec(
+    path_var: Option<&OsStr>,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    run: impl FnOnce(std::process::Command) -> PkexecVersion,
+) -> FrontState<Pkexec> {
+    let found = match find_front(path_var, "pkexec") {
+        FrontState::Found(found) => found,
+        FrontState::Absent => return FrontState::Absent,
+        FrontState::Unexamined(error) => return FrontState::Unexamined(error),
+    };
+    let real = match canonicalize(&found) {
+        Ok(real) => real,
+        Err(e) => {
+            return unexamined_io(
+                format!("pkexec at {} could not be resolved to its real file", found.display()),
+                e,
+            )
+        }
+    };
+    match pin(&real) {
+        Ok(pinned) => {
+            let version = probe_pkexec(&real, &pinned, run);
+            FrontState::Found(Pkexec {
+                real,
+                pin: std::sync::Arc::new(pinned),
+                version,
+            })
+        }
+        Err(e) => unexamined_io(
+            format!("pkexec at {} could not be opened as its real file", real.display()),
+            e,
+        ),
     }
 }
 
@@ -814,28 +819,17 @@ pub(crate) fn rewrite_with(
                 backend_path: None,
             })
         }
-        Transition::ElevatePosix { backend, path, auth } => {
-            if backend == Backend::Pkexec {
-                debug_assert!(
-                    !matches!(host.pkexec_version, PkexecVersion::NotProbed),
-                    "detect asks a pkexec request's pkexec its version"
-                );
-                if let Some(refusal) = host.pkexec_version.refusal(&path) {
-                    return Err(refusal);
-                }
-            }
+        Transition::ElevatePosix { front, auth } => {
+            let backend = front.backend();
             // The launch execs the file detection pinned and probed, not whatever the path names now.
-            let pinned = match (backend, &host.pkexec_pin) {
-                (Backend::Pkexec, Some(pin)) => Some(pin.clone()),
-                (Backend::Pkexec, None) => {
-                    debug_assert!(false, "detect pins every pkexec it stores");
-                    return Err(Error::Elevation {
-                        kind: ElevationErrorKind::BackendUnavailable,
-                        detail: "pkexec was not opened at detection".into(),
-                        source: None,
-                    });
+            let (path, pinned) = match front {
+                PosixFront::Sudo(path) | PosixFront::Doas(path) => (path, None),
+                PosixFront::Pkexec(Pkexec { real, pin, version }) => {
+                    if let Some(refusal) = version.refusal(&real) {
+                        return Err(refusal);
+                    }
+                    (real, Some(pin))
                 }
-                _ => None,
             };
             let Launch { program, args, .. } = program_and_args(cmd)?;
             let argv = build_argv(backend, path.as_os_str(), &auth, &program, &args, &kept);

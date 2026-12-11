@@ -1,5 +1,5 @@
-use super::{BackendSet, FrontState, Host, Os, RequestFacts, Transition};
-use crate::elevation::elevation_tests::{facts, forwarding, unavailable};
+use super::{BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
+use crate::elevation::elevation_tests::{facts, forwarding, found_pkexec, polkit_121, unavailable};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::Error;
 use std::path::PathBuf;
@@ -26,8 +26,6 @@ fn win_host(elevated: bool) -> Host {
         available: BackendSet::default(),
         os: Os::Windows,
         arg_max: None,
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     }
 }
 
@@ -35,18 +33,18 @@ fn all_backends() -> BackendSet {
     BackendSet {
         sudo: FrontState::Found(PathBuf::from("/usr/bin/sudo")),
         doas: FrontState::Found(PathBuf::from("/usr/bin/doas")),
-        pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
+        pkexec: found_pkexec(polkit_121()),
         osascript: FrontState::Absent,
     }
 }
 
 /// A front whose search stopped on an entry that could not be examined, `ELOOP` (40).
-fn unexamined() -> FrontState {
+fn unexamined<F>() -> FrontState<F> {
     unexamined_by(40)
 }
 
 /// An unexamined front whose cause carries OS error `code`, to tell two such fronts' errors apart.
-fn unexamined_by(code: i32) -> FrontState {
+fn unexamined_by<F>(code: i32) -> FrontState<F> {
     FrontState::Unexamined(std::sync::Arc::new(Error::Io(std::io::Error::from_raw_os_error(code))))
 }
 
@@ -56,8 +54,6 @@ fn unix_host(available: BackendSet, elevated: bool) -> Host {
         available,
         os: Os::Linux,
         arg_max: None,
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     }
 }
 
@@ -85,7 +81,7 @@ fn auto_prefers_sudo_then_doas() {
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
-            backend: Backend::Sudo,
+            front: PosixFront::Sudo(_),
             ..
         }
     ));
@@ -102,7 +98,7 @@ fn auto_prefers_sudo_then_doas() {
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
-            backend: Backend::Doas,
+            front: PosixFront::Doas(_),
             ..
         }
     ));
@@ -115,7 +111,7 @@ fn auto_never_selects_pkexec() {
         BackendSet {
             sudo: FrontState::Absent,
             doas: FrontState::Absent,
-            pkexec: FrontState::Found(PathBuf::from("/usr/bin/pkexec")),
+            pkexec: found_pkexec(polkit_121()),
             osascript: FrontState::Absent,
         },
         false,
@@ -131,8 +127,7 @@ fn resolved_transition_carries_the_absolute_backend_path() {
     let h = unix_host(all_backends(), false);
     match h.plan(Privilege::Elevated, facts(Backend::Doas, Auth::Interactive)) {
         Transition::ElevatePosix {
-            backend: Backend::Doas,
-            path,
+            front: PosixFront::Doas(path),
             ..
         } => {
             assert_eq!(path, PathBuf::from("/usr/bin/doas"));
@@ -148,8 +143,6 @@ fn windows_unprivileged_elevates_via_uac() {
         available: BackendSet::default(),
         os: Os::Windows,
         arg_max: None,
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     };
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
@@ -265,7 +258,7 @@ fn pkexec_with_gui_is_accepted() {
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)),
         Transition::ElevatePosix {
-            backend: Backend::Pkexec,
+            front: PosixFront::Pkexec(_),
             ..
         }
     ));
@@ -286,7 +279,7 @@ fn a_forwarded_variable_runs_through_a_named_sudo_and_not_pkexec() {
                 matches!(
                     sudo,
                     Transition::ElevatePosix {
-                        backend: Backend::Sudo,
+                        front: PosixFront::Sudo(_),
                         ..
                     }
                 ),
@@ -381,21 +374,41 @@ fn an_elevated_caller_runs_as_is_where_the_front_is_unusable_and_one_that_is_not
 /// reported as absent.
 #[skuld::test]
 fn an_elevated_caller_runs_as_is_where_a_non_sudo_front_or_a_graphical_one_is_unusable() {
-    /// Picks the front a row's request needs.
-    type Front = fn(&mut BackendSet) -> &mut FrontState;
+    /// Sets the front a row's request needs to a state that is not `Found`.
+    type Front = fn(&mut BackendSet, &FrontState);
     let mut rows: Vec<(Os, Backend, Front, Auth)> = vec![
-        (Os::Linux, Backend::Pkexec, |set| &mut set.pkexec, Auth::Gui),
-        (Os::MacOs, Backend::Auto, |set| &mut set.osascript, Auth::Gui),
+        (
+            Os::Linux,
+            Backend::Pkexec,
+            |set, state| set.pkexec = state.map(|_| panic!("no row sets a found front")),
+            Auth::Gui,
+        ),
+        (
+            Os::MacOs,
+            Backend::Auto,
+            |set, state| set.osascript = state.clone(),
+            Auth::Gui,
+        ),
     ];
     for os in [Os::Linux, Os::Unix, Os::MacOs] {
-        rows.push((os, Backend::Doas, |set| &mut set.doas, Auth::Interactive));
-        rows.push((os, Backend::Doas, |set| &mut set.doas, Auth::NonInteractive));
+        rows.push((
+            os,
+            Backend::Doas,
+            |set, state| set.doas = state.clone(),
+            Auth::Interactive,
+        ));
+        rows.push((
+            os,
+            Backend::Doas,
+            |set, state| set.doas = state.clone(),
+            Auth::NonInteractive,
+        ));
     }
     for (os, backend, front, auth) in rows {
         for state in [FrontState::Absent, unexamined()] {
             let cause = matches!(state, FrontState::Unexamined(_)).then_some(40);
             let mut available = all_backends();
-            *front(&mut available) = state.clone();
+            front(&mut available, &state);
             let case = format!("{os:?}, {backend:?}, front {state:?}, {auth:?}");
             let root = Host {
                 os,
@@ -516,7 +529,7 @@ fn what_needs_sudo_under_auto_is_decided_by_both_fronts() {
                             matches!(
                                 plan,
                                 Transition::ElevatePosix {
-                                    backend: Backend::Sudo,
+                                    front: PosixFront::Sudo(_),
                                     ..
                                 }
                             ),
@@ -635,7 +648,7 @@ fn a_lookup_error_for_a_front_the_plan_does_not_use_changes_nothing() {
             matches!(
                 h.plan(Privilege::Elevated, facts(backend, Auth::Interactive)),
                 Transition::ElevatePosix {
-                    backend: Backend::Sudo,
+                    front: PosixFront::Sudo(_),
                     ..
                 }
             ),
@@ -656,8 +669,6 @@ fn macos_host(elevated: bool) -> Host {
         },
         os: Os::MacOs,
         arg_max: Some(1_048_576),
-        pkexec_version: crate::elevation::pkexec::PkexecVersion::NotProbed,
-        pkexec_pin: None,
     }
 }
 
@@ -674,7 +685,7 @@ fn macos_pkexec_is_unsupported_not_backend_unavailable() {
     // wrongly invite installing it. Even with a fabricated pkexec path present,
     // the verdict must be a platform Unsupported.
     let mut h = macos_host(false);
-    h.available.pkexec = FrontState::Found(PathBuf::from("/usr/bin/pkexec"));
+    h.available.pkexec = found_pkexec(polkit_121());
     assert_eq!(
         unsupported_platform(h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui))),
         "macos"
@@ -704,7 +715,7 @@ fn macos_sudo_still_works_like_other_unix() {
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Auto, Auth::Interactive)),
         Transition::ElevatePosix {
-            backend: Backend::Sudo,
+            front: PosixFront::Sudo(_),
             ..
         }
     ));
@@ -716,7 +727,7 @@ fn non_macos_unix_gui_still_requires_pkexec() {
     assert!(matches!(
         h.plan(Privilege::Elevated, facts(Backend::Pkexec, Auth::Gui)),
         Transition::ElevatePosix {
-            backend: Backend::Pkexec,
+            front: PosixFront::Pkexec(_),
             ..
         }
     ));
