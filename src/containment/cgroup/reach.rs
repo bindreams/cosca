@@ -20,6 +20,7 @@ use crate::child::owned::teardown::Reach;
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::error::Error;
 use crate::os_process::child::{ExitRecord, PeekOutcome};
+use crate::os_process::linux::fd_walk::{close_listed, Closing};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::signal::{Sent, Sig};
 
@@ -714,7 +715,7 @@ unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
             libc::close(dir);
             return true;
         }
-        close_by_walk(dir, ends.child)
+        close_listed(dir, &[ends.child], Closing::Every).is_ok()
     }
 }
 
@@ -745,65 +746,6 @@ fn ranges_around(kept: libc::c_uint, dir: libc::c_uint) -> [Option<(libc::c_uint
         (high - low > 1).then(|| (low + 1, high - 1)),
         high.checked_add(1).map(|first| (first, libc::c_uint::MAX)),
     ]
-}
-
-/// Closes every descriptor `dir` (this child's `/proc/self/fd`) lists but `keep` and `dir`, then
-/// `dir`. A pass that closed any starts the listing over, as glibc's `closefrom` fallback does; the
-/// walk ends at a pass that closes none. `false` if the listing failed.
-///
-/// # Safety
-///
-/// As [`probe_child`]'s.
-unsafe fn close_by_walk(dir: libc::c_int, keep: libc::c_int) -> bool {
-    /// `getdents64`'s buffer, aligned for its records.
-    #[repr(C, align(8))]
-    struct Buf([u8; 1024]);
-    // `struct linux_dirent64`: `d_ino` (8), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
-    const RECLEN: usize = 16;
-    const NAME: usize = 19;
-
-    let mut buf = Buf([0; 1024]);
-    // SAFETY: async-signal-safe calls in the forked child; the kernel fills `buf` with whole records.
-    unsafe {
-        loop {
-            let n = libc::syscall(libc::SYS_getdents64, dir, buf.0.as_mut_ptr(), buf.0.len());
-            if n < 0 {
-                libc::close(dir);
-                return false;
-            }
-            if n == 0 {
-                break;
-            }
-            let mut closed = false;
-            let mut at = 0;
-            while at < n as usize {
-                let reclen = usize::from(u16::from_ne_bytes([buf.0[at + RECLEN], buf.0[at + RECLEN + 1]]));
-                let name = &buf.0[at + NAME..at + reclen];
-                at += reclen;
-                let mut fd: libc::c_int = 0;
-                let mut digits = 0;
-                for &b in name.iter().take_while(|&&b| b != 0) {
-                    if !b.is_ascii_digit() {
-                        digits = 0;
-                        break;
-                    }
-                    fd = fd.wrapping_mul(10).wrapping_add(libc::c_int::from(b - b'0'));
-                    digits += 1;
-                }
-                if digits == 0 || fd == dir || fd == keep {
-                    continue;
-                }
-                libc::close(fd);
-                closed = true;
-            }
-            if closed && libc::lseek(dir, 0, libc::SEEK_SET) < 0 {
-                libc::close(dir);
-                return false;
-            }
-        }
-        libc::close(dir);
-    }
-    true
 }
 
 /// How a probe's child ended, as its reap saw it.

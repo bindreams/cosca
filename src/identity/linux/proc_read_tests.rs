@@ -130,6 +130,31 @@ fn the_proc_dir_says_a_failed_link_read_is_the_reads() {
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
 }
 
+/// A moved `/proc` reads through the descriptor its mover returned, a dup of the proven root (here
+/// at 200 or above). Mutant: `moved_by` keeps a fresh open of `/proc` instead (the lowest free
+/// number).
+#[skuld::test]
+fn a_moved_proc_dir_reads_through_the_descriptor_its_mover_returns() {
+    use std::os::fd::AsRawFd as _;
+
+    let moved = ProcDir::open()
+        .expect("/proc opens")
+        .moved_by(|fd| Ok(rustix::io::fcntl_dupfd_cloexec(&fd, 200)?))
+        .expect("the mover dups the root");
+    assert!(moved.0.as_raw_fd() >= 200, "kept {:?}", moved.0);
+    let status = String::from_utf8(moved.read("self/status").expect("read")).expect("UTF-8");
+    assert!(status.contains("Name:"), "{status}");
+}
+
+/// A mover's error is the move's. Mutant: a failed move opens `/proc` again.
+#[skuld::test]
+fn a_failed_move_of_the_proc_dir_is_the_movers_error() {
+    let moved = ProcDir::open()
+        .expect("/proc opens")
+        .moved_by(|_| Err(io::Error::from_raw_os_error(libc::EMFILE)));
+    assert_eq!(moved.expect_err("the mover failed").raw_os_error(), Some(libc::EMFILE));
+}
+
 /// The real links through the real `/proc` read as pid namespace links.
 #[skuld::test]
 fn this_threads_own_namespace_link_reads_through_the_proc_dir() {

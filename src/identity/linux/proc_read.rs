@@ -166,6 +166,14 @@ impl ProcDir {
         )
     }
 
+    /// This `/proc` over the descriptor `mover` returns for its own, such as a dup to another number: a
+    /// dup shares the open file description, so it is the same proven root. `mover`'s error is the
+    /// answer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 3 of #1095 consumes it"))]
+    pub(crate) fn moved_by(self, mover: impl FnOnce(OwnedFd) -> io::Result<OwnedFd>) -> io::Result<ProcDir> {
+        mover(self.0).map(ProcDir)
+    }
+
     /// Read the file at `path` under this `/proc`.
     pub(crate) fn read(&self, path: &str) -> Result<Vec<u8>, ReadFailure> {
         let file = self.open_beneath(path, OFlags::RDONLY).map_err(ReadFailure::Open)?;

@@ -13,6 +13,7 @@ use crate::identity::{
 };
 use crate::log_capture::warns_since;
 use crate::test_groups::{cgroup, Group};
+use crate::test_support::descriptors_of;
 
 /// A cgroup id with bits above the low 32, as kernfs gives once its 32-bit counter wraps.
 const HIGH: u64 = 0x1_0000_0007;
@@ -809,23 +810,6 @@ fn a_probe_whose_parent_is_gone_exits_without_reporting() {
     .expect("reap the probe")
     .expect("a blocking waitid returns a status");
     assert_eq!(status.exit_status(), Some(super::ABANDONED));
-}
-
-/// The descriptors open in the process `pid`, each with what it names (`readlink`).
-fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
-    std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .expect("list the probe child's descriptors")
-        .map(|entry| {
-            let entry = entry.expect("a descriptor entry");
-            let fd = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse().ok())
-                .expect("a numbered entry");
-            let target = std::fs::read_link(entry.path()).expect("read what the descriptor names");
-            (fd, target.to_string_lossy().into_owned())
-        })
-        .collect()
 }
 
 /// What this process's descriptor `fd` names.

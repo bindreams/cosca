@@ -10,6 +10,7 @@ use crate::identity::Kernel;
 use crate::signal::{send_pidfd, Sent, Sig};
 use crate::wait::exit_only::{self, Reap, Target};
 
+pub(crate) mod fd_walk;
 pub(crate) mod fork;
 pub(crate) mod open;
 
