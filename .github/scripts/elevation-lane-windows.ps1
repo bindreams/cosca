@@ -14,12 +14,11 @@
 # archive under C:\cosca-elevation-lane, and it writes its JUnit file into the workspace's `target\nextest\<profile>`.
 # The script exits with nextest's exit code. It creates an account, so it refuses outside a hosted runner.
 #
-# Everything it creates it removes, on failure too: the account, its profile, the ACE it was given on the JUnit
-# directory, and `$root`. `$root\account` records the account as "pending" before `New-LocalUser` and as "created" after
-# it, so only an account this script made is deleted; `New-LocalUser` itself fails if the account exists.
-#
-# `-Cleanup` does the whole teardown from that record, for a step that runs after this script was killed (a step
-# timeout ends it without running its `finally`). The `finally` runs the same code.
+# It tears nothing down itself: `-Cleanup`, a CI step that runs after this one whether it passed, failed or was killed,
+# prints the run's output and removes everything the run created: the account, its profile, the ACE it was given on the
+# JUnit directory, and `$root`. It goes by `$root\account`, written right after `$root` is created, which records the
+# account as "pending" before `New-LocalUser` and as "created" after it, so only an account this script made is
+# deleted; `New-LocalUser` itself fails if the account exists.
 $ErrorActionPreference = 'Stop'
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -93,10 +92,8 @@ function Stop-AccountProcess {
     if ($unstoppable.Count -gt 0) { throw "could not stop: $($unstoppable -join '; ')" }
 }
 
-# The whole teardown, from the record. `$Created` says that this script created `$root` itself (the in-script `finally`);
-# the `-Cleanup` mode has only the record to go by. Returns the failures.
+# The whole teardown, from the record. Returns the failures.
 function Invoke-LaneCleanup {
-    param([bool]$Created)
     $failures = [System.Collections.Generic.List[string]]::new()
     Invoke-CleanupStep $failures 'print the run output' {
         if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out | ForEach-Object { Write-Host $_ } }
@@ -136,7 +133,7 @@ function Invoke-LaneCleanup {
             if (Get-LocalUser -Name $account -ErrorAction SilentlyContinue) { throw "the account $account is still there after its removal" }
         }
     }
-    if ($Created -or $record) {
+    if ($record) {
         if (Test-Path -LiteralPath $root) {
             Invoke-CleanupStep $failures "remove $root" { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }
         }
@@ -147,7 +144,7 @@ function Invoke-LaneCleanup {
 }
 
 if ($args[0] -eq '-Cleanup') {
-    $failures = Invoke-LaneCleanup $false
+    $failures = Invoke-LaneCleanup
     if ($failures.Count -gt 0) { throw "cleanup failed: $($failures -join '; ')" }
     Write-Host 'the elevation lane left nothing behind'
     return
@@ -179,74 +176,53 @@ Write-Host "::add-mask::$password"
 # by `New-LocalUser` below.
 if (Test-Path -LiteralPath $root) { throw "$root already exists; refusing to adopt it" }
 
-$rootCreated = $false
-$laneError = $null
-$exitCode = $null
-try {
-    New-Item -ItemType Directory $root | Out-Null
-    $rootCreated = $true
-    New-Item -ItemType Directory -Force $marker, $work, $tmp, $bin, $extract, $junitDir | Out-Null
-    Copy-Item -LiteralPath $archive -Destination (Join-Path $bin 'elevation.tar.zst')
-    Copy-Item -LiteralPath $nextestExe -Destination (Join-Path $bin 'cargo-nextest.exe')
-    # The marker directory is what the elevated child writes to and the unelevated test reads: only
-    # administrators may write it, everyone may read it.
-    Set-Acl-Native $marker /inheritance:r
-    Set-Acl-Native $marker /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
-    Set-Acl-Native $bin /grant '*S-1-5-32-545:(OI)(CI)RX'
+New-Item -ItemType Directory $root | Out-Null
+# From this record on, the cleanup owns `$root`. A failure between the two lines leaves `$root` unrecorded, which the
+# cleanup reports and leaves alone.
+$nonce = [guid]::NewGuid().ToString()
+Write-AccountRecord 'pending' $nonce $junitDir
+New-Item -ItemType Directory -Force $marker, $work, $tmp, $bin, $extract, $junitDir | Out-Null
+Copy-Item -LiteralPath $archive -Destination (Join-Path $bin 'elevation.tar.zst')
+Copy-Item -LiteralPath $nextestExe -Destination (Join-Path $bin 'cargo-nextest.exe')
+# The marker directory is what the elevated child writes to and the unelevated test reads: only
+# administrators may write it, everyone may read it.
+Set-Acl-Native $marker /inheritance:r
+Set-Acl-Native $marker /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+Set-Acl-Native $bin /grant '*S-1-5-32-545:(OI)(CI)RX'
 
-    # "pending" before the account exists and "created" after: the cleanup deletes an account only if the record says it
-    # made it, and `New-LocalUser` fails when the account is already there.
-    $nonce = [guid]::NewGuid().ToString()
-    Write-AccountRecord 'pending' $nonce $junitDir
-    $user = New-LocalUser $account -Password (ConvertTo-SecureString $password -AsPlainText -Force) -AccountNeverExpires -Description $nonce
-    Write-AccountRecord 'created' $nonce $junitDir $user.SID.Value
-    Add-LocalGroupMember -Group 'Administrators' -Member $account
-    Set-Acl-Native $work /grant "${account}:(OI)(CI)M"
-    Set-Acl-Native $junitDir /grant "${account}:(OI)(CI)M"
+$user = New-LocalUser $account -Password (ConvertTo-SecureString $password -AsPlainText -Force) -AccountNeverExpires -Description $nonce
+Write-AccountRecord 'created' $nonce $junitDir $user.SID.Value
+Add-LocalGroupMember -Group 'Administrators' -Member $account
+Set-Acl-Native $work /grant "${account}:(OI)(CI)M"
+Set-Acl-Native $junitDir /grant "${account}:(OI)(CI)M"
 
-    $script = Join-Path $work 'run.cmd'
-    @(
-        "set TEMP=$tmp",
-        "set TMP=$tmp",
-        'set COSCA_TEST_ELEVATION=1',
-        'set COSCA_TEST_ELEVATION_CONSENT=1',
-        'set COSCA_TESTCFG_ELEVATION_EXPECT_KILL=ok',
-        "set COSCA_TESTCFG_ELEVATION_MARKER_DIR=$marker",
-        'set SKULD_LABELS=elevation',
-        "set NEXTEST_PROFILE=$nextestProfile",
-        "`"$(Join-Path $bin 'cargo-nextest.exe')`" nextest run --archive-file `"$(Join-Path $bin 'elevation.tar.zst')`" --extract-to `"$extract`" --workspace-remap `"$workspace`" --no-tests=fail -E `"binary(=elevation)`" > `"$out`" 2>&1"
-    ) | Set-Content -Path $script -Encoding ascii
+$script = Join-Path $work 'run.cmd'
+@(
+    "set TEMP=$tmp",
+    "set TMP=$tmp",
+    'set COSCA_TEST_ELEVATION=1',
+    'set COSCA_TEST_ELEVATION_CONSENT=1',
+    'set COSCA_TESTCFG_ELEVATION_EXPECT_KILL=ok',
+    "set COSCA_TESTCFG_ELEVATION_MARKER_DIR=$marker",
+    'set SKULD_LABELS=elevation',
+    "set NEXTEST_PROFILE=$nextestProfile",
+    "`"$(Join-Path $bin 'cargo-nextest.exe')`" nextest run --archive-file `"$(Join-Path $bin 'elevation.tar.zst')`" --extract-to `"$extract`" --workspace-remap `"$workspace`" --no-tests=fail -E `"binary(=elevation)`" > `"$out`" 2>&1"
+) | Set-Content -Path $script -Encoding ascii
 
-    # The logon happens in a pwsh of its own, so this script holds no logon session once the run is over.
-    $launcher = {
-        param($account, $script, $work)
-        $credential = New-Object System.Management.Automation.PSCredential(
-            "$env:COMPUTERNAME\$account", (ConvertTo-SecureString $env:COSCA_LANE_PASSWORD -AsPlainText -Force))
-        # The run inherits this environment; the password must not reach it, and the tests dump whole blocks, values included, to files.
-        Remove-Item Env:COSCA_LANE_PASSWORD
-        $process = Start-Process cmd.exe -ArgumentList '/c', $script -Credential $credential `
-            -WorkingDirectory $work -Wait -PassThru
-        exit $process.ExitCode
-    }
-    $env:COSCA_LANE_PASSWORD = $password
-    try {
-        & pwsh -NoProfile -NonInteractive -Command $launcher -args $account, $script, $work
-        $exitCode = $LASTEXITCODE
-    } finally {
-        Remove-Item Env:COSCA_LANE_PASSWORD
-    }
-} catch {
-    $laneError = $_
-} finally {
-    $failures = Invoke-LaneCleanup $rootCreated
+# The logon happens in a pwsh of its own, so this script holds no logon session once the run is over.
+$launcher = {
+    param($account, $script, $work)
+    $credential = New-Object System.Management.Automation.PSCredential(
+        "$env:COMPUTERNAME\$account", (ConvertTo-SecureString $env:COSCA_LANE_PASSWORD -AsPlainText -Force))
+    # The run inherits this environment; the password must not reach it, and the tests dump whole blocks, values included, to files.
+    Remove-Item Env:COSCA_LANE_PASSWORD
+    $process = Start-Process cmd.exe -ArgumentList '/c', $script -Credential $credential `
+        -WorkingDirectory $work -Wait -PassThru
+    exit $process.ExitCode
 }
+$env:COSCA_LANE_PASSWORD = $password
+& pwsh -NoProfile -NonInteractive -Command $launcher -args $account, $script, $work
+$exitCode = $LASTEXITCODE
 
-# The lane's own error is not replaced by the cleanup's: both are reported.
-if ($laneError -and $failures.Count -gt 0) {
-    throw "the lane failed: $laneError`; and the cleanup failed: $($failures -join '; ')"
-}
-if ($laneError) { throw $laneError }
-if ($failures.Count -gt 0) { throw "cleanup failed: $($failures -join '; ')" }
-
-Write-Host "nextest exit code: $exitCode"
+Write-Host "nextest exit code: $exitCode (its output is printed by the -Cleanup step)"
 exit $exitCode

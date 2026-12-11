@@ -79,22 +79,14 @@ Vagrant.configure("2") do |config|
   config.winrm.password = "vagrant"
 
   # The box's own embedded Vagrantfile declares forwarded ports "winrm" (guest+host 5985) and
-  # "rdp" (guest+host 3389) with no host_ip — measured directly (2026-09-23): redeclaring the
-  # same id with ONLY host_ip set, expecting Vagrant core to merge it against the box's
-  # existing host/guest values, does NOT work — `vagrant up` fails config validation
-  # ("Forwarded port definitions require a 'host' and 'guest' value", "Ports to forward must
-  # be 1 to 65535") for all three ids, including "winrm"/"rdp" which the box DOES declare.
-  # Whatever merge Vagrant core performs on same-id forwarded_port config, host_ip-only is not
-  # a valid partial update. Declaring host/guest explicitly here — matching the box's own
-  # values for winrm/rdp, and choosing 5986 for winrm-ssl (which the box doesn't declare at
-  # all) — sidesteps the merge question entirely. `auto_correct: true` matches the box's own
-  # declarations and lets Vagrant pick a different host port if this one's taken on a host
-  # already running another guest, rather than failing `up`. fix_qemu_loopback_only.rb above
-  # is defense-in-depth for all three regardless of how the host/guest/host_ip values here
-  # were arrived at.
-  config.vm.network "forwarded_port", id: "winrm", guest: 5985, host: 5985, host_ip: "127.0.0.1", auto_correct: true
-  config.vm.network "forwarded_port", id: "winrm-ssl", guest: 5986, host: 5986, host_ip: "127.0.0.1", auto_correct: true
-  config.vm.network "forwarded_port", id: "rdp", guest: 3389, host: 3389, host_ip: "127.0.0.1", auto_correct: true
+  # "rdp" (guest+host 3389); "winrm-ssl" is declared here on 5986, where Vagrant core's default
+  # would be 55986. `auto_correct: true` matches the box's own declarations and lets Vagrant
+  # pick a different host port if this one's taken on a host already running another guest,
+  # rather than failing `up`. None of them names a host_ip: fix_qemu_loopback_only.rb above
+  # binds every forward to loopback.
+  config.vm.network "forwarded_port", id: "winrm", guest: 5985, host: 5985, auto_correct: true
+  config.vm.network "forwarded_port", id: "winrm-ssl", guest: 5986, host: 5986, auto_correct: true
+  config.vm.network "forwarded_port", id: "rdp", guest: 3389, host: 3389, auto_correct: true
 
   # A fresh install booting under TCG (cross-arch emulation) can be extremely slow — give it
   # a lot of room rather than fail a merely-slow-not-stuck boot.

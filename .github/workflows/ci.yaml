@@ -449,10 +449,8 @@ jobs:
       # Lanes that run after the unprivileged tests =====
       #
       # Every lane below is a step group of this required job. Order: the Windows canaries, the root lanes, then
-      # elevation. `unattended-gui-elevation.py` changes system policy, so elevation goes last as a second line of
-      # defence; correctness does not rest on it. The macOS setuid and the elevation tests were built by
-      # `Build tests (tokio feature)`. Every step that reverts a lane's changes runs
-      # `always()`, straight after its own lane. The lanes' steps run `!cancelled()`, so one red lane does not hide
+      # elevation. The macOS setuid and the elevation tests were built by `Build tests (tokio feature)`. Every step that
+      # reverts a lane's changes runs `always()`, straight after its own lane. The lanes' steps run `!cancelled()`, so one red lane does not hide
       # another, and each step also requires its own lane's earlier step to have succeeded. Each lane's
       # `COSCA_TEST_<GROUP>` and `COSCA_TESTCFG_*` variables that turn a group on are set on its own steps; the only
       # job-wide values are the zeros of `.github/test-group-defaults.env`.
@@ -751,8 +749,8 @@ jobs:
       # (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the ordinary spawn's vfork release), as the unprivileged user that
       # built them (with a setuid-root copy of the test binary for the test that refuses one) and as root for the tests
       # that need root. The guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result
-      # file only on full success; each kernel's check step fails without the exact result, so a guest that failed or
-      # never ran cannot pass the job.
+      # file only on full success. That file is the verdict, not vng's exit status: each kernel's check step fails without
+      # the exact result, so a guest that failed or never ran cannot pass the job.
       - name: "Shim on Linux: install virtme-ng and allow KVM"
         id: shim_vng
         if: ${{ !cancelled() && matrix.os == 'linux' && matrix.arch == 'amd64' }}
@@ -822,12 +820,11 @@ jobs:
           rm -f "$dir/result"
           vng --run "$KERNEL" --verbose --append psi=0 --user root --cpus 2 --memory 4G --rwdir "$dir" \
             --exec "env PATH='$PATH' HOME='$HOME' CARGO_HOME='${CARGO_HOME:-$HOME/.cargo}' RUSTUP_HOME='${RUSTUP_HOME:-$HOME/.rustup}' bash '$PWD/.github/scripts/shim-old-kernel-guest.sh' '$KERNEL' '$dir/result' '$(id -u)' '$(id -g)' '$COSCA_TESTBIN'" \
-            2>&1 | tee "$dir/log"
+            2>&1 | tee "$dir/log" || echo "vng | tee exited $?"
 
-      # vng's own exit status is not trusted to carry the guest's: the guest's result is.
       - name: "Shim on Linux v5.6: check the result"
         id: shim_v56_check
-        if: ${{ !cancelled() && (steps.shim_v56_run.outcome == 'success' || steps.shim_v56_run.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.shim_v56_run.outcome == 'success' }}
         shell: bash
         env:
           KERNEL: v5.6
@@ -864,12 +861,11 @@ jobs:
           rm -f "$dir/result"
           vng --run "$KERNEL" --verbose --append psi=0 --user root --cpus 2 --memory 4G --rwdir "$dir" \
             --exec "env PATH='$PATH' HOME='$HOME' CARGO_HOME='${CARGO_HOME:-$HOME/.cargo}' RUSTUP_HOME='${RUSTUP_HOME:-$HOME/.rustup}' bash '$PWD/.github/scripts/shim-old-kernel-guest.sh' '$KERNEL' '$dir/result' '$(id -u)' '$(id -g)' '$COSCA_TESTBIN'" \
-            2>&1 | tee "$dir/log"
+            2>&1 | tee "$dir/log" || echo "vng | tee exited $?"
 
-      # vng's own exit status is not trusted to carry the guest's: the guest's result is.
       - name: "Shim on Linux v6.1: check the result"
         id: shim_v61_check
-        if: ${{ !cancelled() && (steps.shim_v61_run.outcome == 'success' || steps.shim_v61_run.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.shim_v61_run.outcome == 'success' }}
         shell: bash
         env:
           KERNEL: v6.1
@@ -997,8 +993,8 @@ jobs:
       # Elevation (Windows) =====
       #
       # See elevation-lane-windows.ps1 for why the tests run as a fresh local administrator.
-      # Reverted after the lane: the script removes the administrator account in its own `finally`, and `-Cleanup` does the
-      # same from its record if a step timeout killed the script; then `unattended-gui-elevation.py --revert`.
+      # Reverted after the lane: `-Cleanup` prints the run's output and removes the administrator account from the script's
+      # record, whether the run passed, failed or was killed by its timeout; then `unattended-gui-elevation.py --revert`.
       - name: Elevation (Windows) - allow unattended GUI elevation
         id: win_elev_policy
         if: ${{ !cancelled() && matrix.os == 'windows' }}
@@ -1022,7 +1018,7 @@ jobs:
           NEXTEST_PROFILE: ci-elevation
         run: ./.github/scripts/run-nextest.ps1 elevation pwsh -File ./.github/scripts/elevation-lane-windows.ps1 "$env:RUNNER_TEMP\elevation.tar.zst" (Get-Command cargo-nextest).Source
 
-      - name: Elevation (Windows) - remove the throwaway administrator
+      - name: Elevation (Windows) - print the run output, remove the throwaway administrator
         if: ${{ always() && steps.win_elev_run.outcome != 'skipped' && steps.win_elev_run.outcome != '' }}
         timeout-minutes: 5
         shell: pwsh

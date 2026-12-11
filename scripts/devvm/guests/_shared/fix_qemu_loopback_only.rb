@@ -7,10 +7,9 @@
 # *does* respect a Vagrantfile's host_ip — so no Vagrantfile-level config can loopback-bind
 # the SSH forward. Confirmed directly against the installed gem source, 2026-09-23.
 #
-# Other forwarded ports (winrm, rdp, ...) DO respect an explicit host_ip in the Vagrantfile,
-# via that same :ports list — see the host_ip: "127.0.0.1" redeclarations in
-# windows-x64/Vagrantfile. This patch is defense-in-depth for those (belt-and-suspenders
-# against a future misconfigured port lacking host_ip) and the *only* fix for SSH.
+# Other forwarded ports (winrm, rdp, ...) would respect an explicit host_ip in the Vagrantfile,
+# via that same :ports list. The guest Vagrantfiles set none: this patch is the one place
+# that binds forwards to loopback, SSH and the rest alike.
 #
 # QEMU's hostfwd syntax is [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport; the protocol
 # segment is itself optional (defaulting to tcp), so an unqualified forward can read

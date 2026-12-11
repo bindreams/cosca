@@ -425,9 +425,9 @@ Every guest's forwarded ports (WinRM, RDP, SSH) are bound to `127.0.0.1` on the 
 enforced, not just configured: `scripts/devvm/guests/_shared/fix_qemu_loopback_only.rb` is
 loaded unconditionally by every guest Vagrantfile and patches
 `VagrantPlugins::QEMU::Driver#execute` to rewrite any empty-hostaddr `hostfwd=` clause in the
-constructed QEMU command line to loopback before QEMU ever starts — needed because
-vagrant-qemu 0.6.3 hardcodes the SSH forward with no `host_ip` seam a Vagrantfile can reach at
-all, so `host_ip: "127.0.0.1"` in the Vagrantfile alone doesn't cover SSH.
+constructed QEMU command line to loopback before QEMU ever starts. The Vagrantfiles set no
+`host_ip`: vagrant-qemu 0.6.3 hardcodes the SSH forward with no `host_ip` seam a Vagrantfile
+can reach at all, so the patch is needed anyway, and it covers every forward.
 
 Because this reaches into a private method by name, it's pinned to exactly vagrant-qemu
 `0.6.3` (checked inside the patched `execute` itself, so only starting a new QEMU process —
