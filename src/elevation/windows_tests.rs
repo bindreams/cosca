@@ -1035,49 +1035,54 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
     }
 }
 
-/// One doubly poisoned request, one verdict on either backend: the elevated launch and the raw
-/// `CreateProcessW` backend name the same field. The raw request routes by `executable()`, which
-/// the elevated launch refuses, so it names the same program there; every field carries a NUL, so
-/// the raw spawn is refused before `CreateProcessW` whatever it checks first.
+/// Every non-empty subset of the fields both backends check for a NUL (program, working directory,
+/// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
+/// same refusal, so they check the fields in one order.
+///
+/// The raw request routes by `executable()`, which the elevated launch refuses, naming the same
+/// program. A clean program is this test binary: the raw lookup refuses a missing one before the
+/// arguments. Every row carries a NUL, so the raw spawn is refused before `CreateProcessW`.
 #[skuld::test]
-fn a_doubly_poisoned_request_names_the_same_field_on_the_elevated_and_raw_backends() {
-    let program = nul_between(r"C:\tools\x.exe", "junk");
-    let poison = nul_between("x", "y");
-    let dir = nul_between(r"C:\work", "junk");
-    for (row, argument, cwd) in [
-        ("program and argument", Some(&poison), None),
-        ("program and directory", None, Some(&dir)),
-    ] {
-        let argv: Vec<std::ffi::OsString> = [Some(program.clone()), argument.cloned()]
-            .into_iter()
-            .flatten()
-            .collect();
+fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let poisoned_program = nul_between(&exe.to_string_lossy(), "junk");
+    let poisoned_dir = nul_between(r"C:\work", "junk");
+    let poisoned_argument = nul_between("x", "y");
+    for row in 1..8u8 {
+        let (program, dir, argument) = (row & 1 != 0, row & 2 != 0, row & 4 != 0);
+        let label = format!("program={program} directory={dir} argument={argument}");
+        let program = if program {
+            poisoned_program.clone()
+        } else {
+            exe.clone().into_os_string()
+        };
+        let argument = if argument {
+            poisoned_argument.clone()
+        } else {
+            "x".into()
+        };
 
         let mut elevated = crate::test_child::command(Console::Hidden);
-        elevated.args(argv.iter().cloned()).elevate();
+        elevated.args([&program, &argument]).elevate();
         let mut raw = crate::test_child::command(Console::Hidden);
-        raw.executable(&program).args(argv.iter().cloned());
-        if let Some(cwd) = cwd {
-            elevated.current_dir(cwd);
-            raw.current_dir(cwd);
+        raw.executable(&program).args([&program, &argument]);
+        if dir {
+            elevated.current_dir(&poisoned_dir);
+            raw.current_dir(&poisoned_dir);
         }
 
         let elevated = match super::plan_runas(&elevated, &win_host(false)) {
-            Err(Error::Io(e)) => e.to_string(),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
             other => panic!(
-                "{row}: elevated: expected the NUL refusal, got {:?}",
+                "{label}: elevated: expected the NUL refusal, got {:?}",
                 other.map(|_| "Ok")
             ),
         };
-        let raw = match crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(row)) {
-            Error::Io(e) => e.to_string(),
-            other => panic!("{row}: raw: expected the NUL refusal, got {other:?}"),
+        let raw = match crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label)) {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
+            other => panic!("{label}: raw: expected the NUL refusal, got {other:?}"),
         };
-        assert!(
-            raw.contains("program path"),
-            "{row}: premise: raw names the program, got {raw}"
-        );
-        assert_eq!(elevated, raw, "{row}: the backends name different fields");
+        assert_eq!(elevated, raw, "{label}: the backends name different fields");
     }
 }
 

@@ -464,23 +464,23 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // The batch gate judges the program first, its NUL included, and only then are the other
-    // fields checked: the raw backend's order, so a request poisoned in several fields names the
-    // same one on either.
+    // The fields are checked in the raw backend's order, program, working directory, arguments, so
+    // a request poisoned in several names the same one on either backend.
     //
-    // It refuses a `.bat`/`.cmd` spelled in the program, argv[0]. `ShellExecuteEx`'s `runas`
-    // resolves the `batfile` association, which routes through `cmd.exe` and substitutes
-    // `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for whitespace, never for cmd
-    // metacharacters, so `args(["setup.bat", "a&calc"])` is command injection into an ELEVATED
-    // cmd.exe. That is CVE-2024-24576, which the raw and std backends both refuse outright.
+    // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
+    // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
+    // `cmd.exe` and substitutes `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for
+    // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
+    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
+    // both refuse outright.
     let program_path = std::path::Path::new(program);
     crate::child::spawn::reject_batch_path(program_path)?;
-    // `params` is checked per element, by index, inside `elevated_params`.
-    let params_w = elevated_params(argv)?;
     let dir = cmd
         .cwd()
         .map(|d| wide_nul("working directory", d.as_os_str()))
         .transpose()?;
+    // `params` is checked per element, by index, inside `elevated_params`.
+    let params_w = elevated_params(argv)?;
     let verb_w = wide_nul("verb", OsStr::new("runas"))?;
 
     // The batch gate and `shell_file` answer different questions, and neither covers the other. The
