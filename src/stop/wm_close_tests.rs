@@ -661,6 +661,51 @@ fn a_tree_target_asks_the_childs_own_process_whatever_the_mechanism_names() {
     }
 }
 
+/// A send asks the root's window by the `Child`'s handle, never by an open of its identity. The root is this
+/// test's own process, so an open by identity would succeed at `OpenProcess` and reach the kernel, which states
+/// nothing. The window's handle is null, which names no window: asking it reads no owner and posts nothing, so
+/// the window is gone, and the answer is the root's look, which finds it running: the no-window refusal.
+///
+/// Mutant: the root is asked by its identity, `Whose::Member` (the open reads the root's creation token through
+/// the kernel, which has no row for it).
+#[skuld::test]
+fn the_roots_window_is_asked_by_the_childs_handle() {
+    use crate::identity::{Key, ProcessId};
+
+    let own = std::process::id();
+    for tree in [false, true] {
+        let root = fake_root([Answer::Running]);
+        let mut child = child_with(&root, fake_tree());
+        // The fake's tables are shared with the child's clone: its pid becomes this process's.
+        let _ = root.clone().with_pid(own);
+        child.id = Some(ProcessId::from_parts_for_test(own, Key::for_test(1)));
+        let window = Listed { pid: own, ..plain(0) };
+
+        let answer = sent_over(&child, tree, |pids: &[u32]| {
+            assert_eq!(pids.first(), Some(&own), "tree: {tree}: the root is listed first");
+            Ok(vec![window.clone()])
+        });
+
+        let SendAnswer::NotSent(error, _) = &answer else {
+            panic!("tree: {tree}: {answer:?}")
+        };
+        let who = if tree {
+            "no member of the contained tree has an"
+        } else {
+            "the process has no"
+        };
+        assert!(
+            detail_of(error).contains(&format!("{who} unowned top-level window")),
+            "tree: {tree}: the no-window refusal: {error:?}"
+        );
+        assert_eq!(
+            root.looks(),
+            1,
+            "tree: {tree}: one look, after the window came to nothing"
+        );
+    }
+}
+
 /// A desktop that cannot be listed while the root is the only process to ask (a root target, or a tree whose
 /// mechanism names no other member) is followed by one look at the root: one that had exited is `RootExited`,
 /// and one that runs, or a look that fails, leaves the listing's failure the answer. With another member to
