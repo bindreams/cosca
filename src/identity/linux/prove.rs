@@ -32,9 +32,9 @@ pub(super) fn target(pid: RawPid) -> Option<Pid> {
 }
 
 /// A pidfd opened by pid. `thread` is the errno of the first open when the pidfd came from the retry.
-pub(super) struct Opened {
-    pub(super) fd: OwnedFd,
-    pub(super) thread: Option<Errno>,
+pub(crate) struct Opened {
+    pub(crate) fd: OwnedFd,
+    pub(crate) thread: Option<Errno>,
 }
 
 /// Opens a pidfd for `target`. A thread that leads no group is refused with `EINVAL` (before 6.16) or

@@ -736,7 +736,10 @@ pub(crate) struct Record {
 pub(crate) use backend::call_error;
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::prove::{prove, Proof};
+pub(crate) use backend::prove::{prove, Opened, Proof};
+
+#[cfg(target_os = "linux")]
+pub(crate) use backend::OfOpenedOutcome;
 
 #[cfg(target_os = "linux")]
 pub(crate) use backend::refusal::{warn_refused, FailedCall, Refusal};
@@ -774,8 +777,10 @@ pub(crate) use backend::proc_read::ReadFailure;
 pub(crate) use backend::proc_read::{utf8, OwnUnreadable, ProcDir};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_view::{
-    pidfd_pid_in, proc_view_with, PidfdTarget, ProcView, ViewUnreadable, DIVERGED_REASON,
+    pidfd_numbers, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
 };
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use backend::proc_view::{pidfd_pid_in, PidfdTarget};
 
 /// Why a by-pid read answered `Unknown`, when the read itself knows: on Linux, the unusable
 /// `/proc` view it went through or the failed pidfd call. Carried out of the failing read, so the
@@ -1040,6 +1045,20 @@ impl ProcessId {
         (read.map(|key| ProcessId { pid, key }), cause)
     }
 
+    /// [`of_with`](Self::of_with), keeping the pidfd the read opened; see the backend's `of_opened`.
+    pub(crate) fn of_opened_with(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<ProcessId> {
+        match backend::of_opened(kernel, pid) {
+            OfOpenedOutcome::Held { id: key, opened } => OfOpenedOutcome::Held {
+                id: ProcessId { pid, key },
+                opened,
+            },
+            OfOpenedOutcome::Unopened { liveness } => OfOpenedOutcome::Unopened { liveness },
+            OfOpenedOutcome::Gone => OfOpenedOutcome::Gone,
+            OfOpenedOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+            OfOpenedOutcome::Overtaken => OfOpenedOutcome::Overtaken,
+        }
+    }
+
     /// [`of_with`](Self::of_with), and the process's own `stat` record (its `ppid`, `pgrp`, ...),
     /// read so that it belongs to the identity returned: a `stat` of a later holder of the pid is
     /// never paired with this id.
@@ -1093,6 +1112,18 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> impl Kernel {
     unreadable(pid)
 }
 
+/// [`unreadable`] for an open by pid, which reads the `stat` only through a pidfd shown to be
+/// `pid`'s: Linux states the live process's own pidfd in place of the stand-in.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn unreadable_opened(pid: RawPid) -> impl Kernel {
+    let target = rustix::process::Pid::from_raw(pid as i32).expect("a live pid");
+    let pidfd =
+        rustix::process::pidfd_open(target, rustix::process::PidfdFlags::empty()).expect("the live pid's pidfd");
+    FakeKernel::over(&HostKernel)
+        .live_without_pidfs(pid, pidfd)
+        .on_read(&format!("{pid}/stat"), Err(libc::EACCES))
+}
+
 /// A kernel over the host's that states a host before Linux 6.9 for live `pid` (see
 /// [`FakeKernel::live_without_pidfs`]), its pidfd a stand-in that names no process: for a row about
 /// the `/proc` path of a read, whatever kernel runs the suite. A row whose kill must pass the pidfd
@@ -1132,6 +1163,12 @@ pub(crate) fn unreadable_anchor(pid: RawPid) -> FakeKernel<'static> {
         panic!("pid {pid} is live and has a record");
     };
     unreadable(pid).on_bsd_info(pid, Ok(record))
+}
+
+/// [`unreadable_opened`] on macOS: [`unreadable`], since an open by pid holds no descriptor there.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
+    unreadable(pid)
 }
 
 /// The assert-free identity reads every `exit_only` check uses.

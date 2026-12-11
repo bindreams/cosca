@@ -33,10 +33,8 @@ pub(crate) struct FakeKernel<'a> {
     pids: Mutex<Option<Listing>>,
     /// A pid, the number of earlier listings of its threads before the row answers, and the answer.
     tids: Mutex<Vec<TidsRow>>,
-    signal_probes: Vec<(Pid, Result<(), Errno>)>,
-    /// A pid, the flags the row answers (`None`: any), and the answer.
-    pidfd_opens: Vec<(Pid, Option<PidfdFlags>, PidfdRow)>,
-    /// A pid, the path whose earlier read the row waits for (`None`: no wait), and the answer.
+    signal_probes: Vec<(Pid, OpenWait, Result<(), Errno>)>,
+    pidfd_opens: Vec<PidfdOpenRow>,
     pidfs_inos: Vec<PidfsRow>,
     /// The descriptors this kernel has handed out, so that `pidfs_ino` can tell whose they are.
     opened: Mutex<Vec<Opened>>,
@@ -126,14 +124,42 @@ type ReadRow = (String, usize, ReadAnswer);
 /// and the answer (`Err` as for a read row).
 type TidsRow = (u32, usize, Listing);
 
-/// A `pidfs_ino` row: the pid, the path whose earlier read it waits for, and the answer.
-type PidfsRow = (Pid, Option<String>, Result<Option<u64>, Errno>);
+/// A `pidfd_open` row: the pid, the flags it answers (`None`: any), what it waits for, and the answer.
+type PidfdOpenRow = (Pid, Option<PidfdFlags>, OpenWait, PidfdRow);
 
-/// A pidfd this kernel opened: its number, the pid, and how many times each path had been read then.
+/// A `pidfs_ino` row: the pid, what it waits for, and the answer.
+type PidfsRow = (Pid, OpenWait, Result<Option<u64>, Errno>);
+
+/// Which opens of its pid a row (or, for `pidfs_ino`, their pidfds; for `signal_probe`, the probes)
+/// answers for. A waiting row beats a plain one once its wait is over.
+enum OpenWait {
+    /// Every open.
+    None,
+    /// The opens after this path was read this many times.
+    Read(String, usize),
+    /// The opens after this many earlier opens of the pid.
+    Opens(usize),
+}
+
+impl OpenWait {
+    /// Whether an open made when the paths had been read `reads` times, after `earlier_opens` opens
+    /// of the pid, is past this wait. `None` is never over: plain rows are the fallback.
+    fn is_over(&self, reads: &[(String, usize)], earlier_opens: usize) -> bool {
+        match self {
+            OpenWait::None => false,
+            OpenWait::Read(path, times) => reads.iter().any(|(p, n)| p == path && n >= times),
+            OpenWait::Opens(earlier) => earlier_opens >= *earlier,
+        }
+    }
+}
+
+/// A pidfd this kernel opened: its number, the pid, how many times each path had been read then, and
+/// how many opens of the pid came before it.
 struct Opened {
     fd: RawFd,
     pid: Pid,
     reads: Vec<(String, usize)>,
+    earlier_opens: usize,
 }
 
 /// What a `pidfd_open` row answers, on every call.
@@ -206,6 +232,11 @@ impl<'a> FakeKernel<'a> {
     /// held pidfd, whose pid no row can name beforehand, asks it.
     pub(crate) fn pidfs_ino_calls(&self) -> usize {
         self.pidfs_ino_calls.load(Ordering::Relaxed)
+    }
+
+    /// How many pidfds `pidfd_open` has handed out, whoever answered.
+    pub(crate) fn pidfds_opened(&self) -> usize {
+        self.opened.lock().expect("no panic holds the opens").len()
     }
 
     /// A kernel that answers its rows and passes every other call to `real`.
@@ -414,22 +445,54 @@ impl<'a> FakeKernel<'a> {
 
     /// `kill(target, 0)` answers `answer`.
     pub(crate) fn on_signal_probe(mut self, target: Pid, answer: Result<(), Errno>) -> Self {
-        self.signal_probes.push((target, answer));
+        self.signal_probes.push((target, OpenWait::None, answer));
+        self
+    }
+
+    /// [`on_signal_probe`](Self::on_signal_probe) for the probes of `target` after `path` was read
+    /// `reads` times: from then on this row answers in place of the plain one.
+    pub(crate) fn on_signal_probe_after_reads(
+        mut self,
+        target: Pid,
+        path: &str,
+        reads: usize,
+        answer: Result<(), Errno>,
+    ) -> Self {
+        self.signal_probes
+            .push((target, OpenWait::Read(path.to_owned(), reads), answer));
         self
     }
 
     /// `pidfd_open` of `pid`, with any flags, answers `answer` on every call. An fd the test opened
     /// itself is handed out as it is on the first call, and as a duplicate of it on each later one.
     pub(crate) fn on_pidfd_open(self, pid: u32, answer: Result<OwnedFd, Errno>) -> Self {
-        self.pidfd_open_row(pid, None, answer)
+        self.pidfd_open_row(pid, None, OpenWait::None, answer)
     }
 
     /// [`on_pidfd_open`](Self::on_pidfd_open) for opens with exactly `flags`.
     pub(crate) fn on_pidfd_open_flags(self, pid: u32, flags: PidfdFlags, answer: Result<OwnedFd, Errno>) -> Self {
-        self.pidfd_open_row(pid, Some(flags), answer)
+        self.pidfd_open_row(pid, Some(flags), OpenWait::None, answer)
     }
 
-    fn pidfd_open_row(mut self, pid: u32, flags: Option<PidfdFlags>, answer: Result<OwnedFd, Errno>) -> Self {
+    /// [`on_pidfd_open`](Self::on_pidfd_open) for the opens of `pid` after `path` was read `reads`
+    /// times: from then on this row answers in place of the plain one.
+    pub(crate) fn on_pidfd_open_after_reads(
+        self,
+        pid: u32,
+        path: &str,
+        reads: usize,
+        answer: Result<OwnedFd, Errno>,
+    ) -> Self {
+        self.pidfd_open_row(pid, None, OpenWait::Read(path.to_owned(), reads), answer)
+    }
+
+    fn pidfd_open_row(
+        mut self,
+        pid: u32,
+        flags: Option<PidfdFlags>,
+        wait: OpenWait,
+        answer: Result<OwnedFd, Errno>,
+    ) -> Self {
         let target = Self::target(pid);
         let row = match answer {
             Ok(fd) => PidfdRow::Fd {
@@ -438,21 +501,35 @@ impl<'a> FakeKernel<'a> {
             },
             Err(errno) => PidfdRow::Errno(errno),
         };
-        self.pidfd_opens.push((target, flags, row));
+        self.pidfd_opens.push((target, flags, wait, row));
         self
     }
 
     /// A pidfd this kernel opened for `pid` has `pidfs_ino` `answer`: `Some(inode)` on pidfs, `None`
     /// on a kernel whose pidfds have none, or an errno.
     pub(crate) fn on_pidfs_ino(mut self, pid: u32, answer: Result<Option<u64>, Errno>) -> Self {
-        self.pidfs_inos.push((Self::target(pid), None, answer));
+        self.pidfs_inos.push((Self::target(pid), OpenWait::None, answer));
         self
     }
 
     /// [`on_pidfs_ino`](Self::on_pidfs_ino) for the pidfds of `pid` opened after `path` was read
     /// once: from then on this row answers in place of the plain one.
     pub(crate) fn on_pidfs_ino_after_read(mut self, pid: u32, path: &str, answer: Result<Option<u64>, Errno>) -> Self {
-        self.pidfs_inos.push((Self::target(pid), Some(path.to_owned()), answer));
+        self.pidfs_inos
+            .push((Self::target(pid), OpenWait::Read(path.to_owned(), 1), answer));
+        self
+    }
+
+    /// [`on_pidfs_ino`](Self::on_pidfs_ino) for the pidfds of `pid` opened after `earlier_opens`
+    /// opens of it: from then on this row answers in place of the plain one.
+    pub(crate) fn on_pidfs_ino_after_opens(
+        mut self,
+        pid: u32,
+        earlier_opens: usize,
+        answer: Result<Option<u64>, Errno>,
+    ) -> Self {
+        self.pidfs_inos
+            .push((Self::target(pid), OpenWait::Opens(earlier_opens), answer));
         self
     }
 
@@ -527,14 +604,21 @@ impl<'a> FakeKernel<'a> {
 
 impl Kernel for FakeKernel<'_> {
     fn pidfd_open(&self, target: Pid, flags: PidfdFlags) -> Result<OwnedFd, Errno> {
-        let row = self
-            .pidfd_opens
-            .iter()
-            .rev()
-            .find(|(p, row_flags, _)| *p == target && row_flags.is_none_or(|f| f == flags));
+        let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
+        let mut opens = self.opened.lock().expect("no panic holds the opens");
+        let earlier_opens = opens.iter().filter(|o| o.pid == target).count();
+        let rows = || {
+            self.pidfd_opens
+                .iter()
+                .rev()
+                .filter(|(p, row_flags, _, _)| *p == target && row_flags.is_none_or(|f| f == flags))
+        };
+        let row = rows()
+            .find(|(_, _, wait, _)| wait.is_over(&reads, earlier_opens))
+            .or_else(|| rows().find(|(_, _, wait, _)| matches!(wait, OpenWait::None)));
         let opened = match row {
-            Some((_, _, PidfdRow::Errno(errno))) => return Err(*errno),
-            Some((_, _, PidfdRow::Fd { first, spare })) => {
+            Some((_, _, _, PidfdRow::Errno(errno))) => return Err(*errno),
+            Some((_, _, _, PidfdRow::Fd { first, spare })) => {
                 let first = first.lock().expect("no panic holds the row").take();
                 first.unwrap_or_else(|| spare.try_clone().expect("the row's fd duplicates"))
             }
@@ -542,11 +626,11 @@ impl Kernel for FakeKernel<'_> {
                 .real(&format!("pidfd_open of {target:?}"))
                 .pidfd_open(target, flags)?,
         };
-        let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
-        self.opened.lock().expect("no panic holds the opens").push(Opened {
+        opens.push(Opened {
             fd: opened.as_raw_fd(),
             pid: target,
             reads,
+            earlier_opens,
         });
         Ok(opened)
     }
@@ -558,11 +642,10 @@ impl Kernel for FakeKernel<'_> {
         let Some(open) = opened.iter().rev().find(|o| o.fd == raw) else {
             return self.real("pidfs_ino of a descriptor it did not open").pidfs_ino(fd);
         };
-        let read_before_open = |path: &str| open.reads.iter().any(|(p, n)| p == path && *n > 0);
         let rows = || self.pidfs_inos.iter().rev().filter(|(p, _, _)| *p == open.pid);
         let row = rows()
-            .find(|(_, after, _)| after.as_deref().is_some_and(read_before_open))
-            .or_else(|| rows().find(|(_, after, _)| after.is_none()));
+            .find(|(_, wait, _)| wait.is_over(&open.reads, open.earlier_opens))
+            .or_else(|| rows().find(|(_, wait, _)| matches!(wait, OpenWait::None)));
         match row {
             Some((_, _, answer)) => *answer,
             None => self.real(&format!("pidfs_ino of {:?}", open.pid)).pidfs_ino(fd),
@@ -611,8 +694,13 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn signal_probe(&self, target: Pid) -> Result<(), Errno> {
-        match self.signal_probes.iter().rev().find(|(p, _)| *p == target) {
-            Some((_, answer)) => *answer,
+        let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
+        let rows = || self.signal_probes.iter().rev().filter(|(p, _, _)| *p == target);
+        let row = rows()
+            .find(|(_, wait, _)| wait.is_over(&reads, 0))
+            .or_else(|| rows().find(|(_, wait, _)| matches!(wait, OpenWait::None)));
+        match row {
+            Some((_, _, answer)) => *answer,
             None => self.real(&format!("signal_probe of {target:?}")).signal_probe(target),
         }
     }

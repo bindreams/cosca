@@ -20,7 +20,8 @@ use rustix::process::{Pid, PidfdFlags};
 
 use crate::error::Error;
 use crate::identity::{
-    Existence, FailedCall, Kernel, Liveness, PidfdTarget, ProcView, ProcessId, Proof, ViewUnreadable,
+    Existence, FailedCall, Kernel, Liveness, Numbering, OfOpenedOutcome, Opened, ProcView, ProcessId, Proof, RawPid,
+    ViewUnreadable,
 };
 use crate::os_process::poll::{look_readable, PollFailure};
 use crate::os_process::{OpenFailure, OPEN_CONSEQUENCE};
@@ -64,38 +65,77 @@ pub(crate) fn open_verified_with(
         // ENOENT (>= 6.16) means either a reaped process-group leader whose pid lives on as a PGID
         // (gone), or a non-leader tid: live, or a ptraced zombie thread kept until its tracer
         // waits. Errno alone can't tell, so re-verify.
-        Err(e @ (rustix::io::Errno::INVAL | rustix::io::Errno::NOENT)) => {
-            verify_without_pidfd(kernel, id, e).map_err(OpenFailure::Finished)
-        }
+        Err(e @ (rustix::io::Errno::INVAL | rustix::io::Errno::NOENT)) => verify_without_pidfd(kernel, id, e)
+            .map(|()| None)
+            .map_err(OpenFailure::Finished),
         Err(e) => Err(OpenFailure::Call(FailedCall::pidfd_open(e))),
     }
 }
 
-/// `open_verified_with` for a `Pidfs` id: the pidfd's inode proves it, so no `/proc` is read.
+/// Open the process holding `pid` now, through `kernel`, with the pidfd its identity read opened.
+/// `Ok(None)`: no process holds the pid. A thread leading no group, which no pidfd opens before
+/// Linux 6.9, is [`Error::NotThreadGroupLeader`] while it runs and `Ok(None)` once it has exited.
 ///
-/// A pid that holds a thread leading no group opens with `PIDFD_THREAD`: a live one is
-/// [`Error::NotThreadGroupLeader`], and one that has exited (a ptraced zombie thread kept until its
-/// tracer waits; its pidfd polls readable) is gone. A process reaped after the open still has its
-/// inode, so the pidfd is returned and polls readable.
+/// The read is made again, with no cap, only when it saw the pid change holder
+/// ([`OfOpenedOutcome::Overtaken`]): each read made again follows a new holder.
+pub(crate) fn open_pid_with(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+) -> Result<Option<(ProcessId, rustix::fd::OwnedFd)>, OpenFailure> {
+    loop {
+        if let Some(answer) = answer_of(pid, ProcessId::of_opened_with(kernel, pid)) {
+            return answer;
+        }
+    }
+}
+
+/// What [`open_pid_with`] answers of `read`, one identity read of `pid`: `None` when the read saw the
+/// pid change holder ([`OfOpenedOutcome::Overtaken`]) and is made again.
+fn answer_of(
+    pid: RawPid,
+    read: OfOpenedOutcome<ProcessId>,
+) -> Option<Result<Option<(ProcessId, rustix::fd::OwnedFd)>, OpenFailure>> {
+    Some(match read {
+        OfOpenedOutcome::Held { id, opened } => held(pid, opened).map(|fd| fd.map(|fd| (id, fd))),
+        OfOpenedOutcome::Unopened { liveness } => leading_no_group(pid, liveness, rustix::io::Errno::INVAL)
+            .map(|()| None)
+            .map_err(OpenFailure::Finished),
+        OfOpenedOutcome::Gone => Ok(None),
+        OfOpenedOutcome::Unknown(cause) => Err(match cause.call() {
+            Some(call) => OpenFailure::Call(call),
+            None => OpenFailure::Finished(crate::identity::unqueryable(&format!("pid {pid}"), cause)),
+        }),
+        OfOpenedOutcome::Overtaken => return None,
+    })
+}
+
+/// `open_verified_with` for a `Pidfs` id: the pidfd's inode proves it, so no `/proc` is read. A
+/// process reaped after the open still has its inode, so the pidfd is returned and polls readable.
 fn open_proved(kernel: &dyn Kernel, id: ProcessId, ino: u64) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
     match crate::identity::prove(kernel, id.pid(), ino) {
-        Proof::Holds { fd, thread: None } => Ok(Some(fd)),
-        Proof::Holds {
-            fd,
-            thread: Some(errno),
-        } => match look_readable(fd.as_fd()) {
-            Ok(true) => Ok(None),
-            Ok(false) => Err(OpenFailure::Finished(Error::NotThreadGroupLeader {
-                pid: id.pid(),
-                detail: OPEN_CONSEQUENCE.into(),
-                source: Error::io_cause(std::io::Error::from(errno)),
-            })),
-            Err(PollFailure::Call(errno)) => Err(OpenFailure::Call(FailedCall::poll(errno))),
-            // `POLLERR` and `POLLNVAL` carry no errno.
-            Err(PollFailure::Revents(e)) => Err(OpenFailure::Finished(Error::Io(crate::error::io_context("poll", e)))),
-        },
+        Proof::Holds { fd, thread } => held(id.pid(), Opened { fd, thread }),
         Proof::Lost => Ok(None),
         Proof::Unknown(call) => Err(OpenFailure::Call(call)),
+    }
+}
+
+/// `opened`, a pidfd opened by `pid`, as the open's answer. A pid that holds a thread leading no
+/// group opens with `PIDFD_THREAD`: a live one is [`Error::NotThreadGroupLeader`], and one that has
+/// exited (a ptraced zombie thread kept until its tracer waits; its pidfd polls readable) is gone.
+fn held(pid: RawPid, opened: Opened) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
+    let Some(errno) = opened.thread else {
+        return Ok(Some(opened.fd));
+    };
+    match look_readable(opened.fd.as_fd()) {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(OpenFailure::Finished(Error::NotThreadGroupLeader {
+            pid,
+            detail: OPEN_CONSEQUENCE.into(),
+            source: Error::io_cause(std::io::Error::from(errno)),
+        })),
+        Err(PollFailure::Call(errno)) => Err(OpenFailure::Call(FailedCall::poll(errno))),
+        // `POLLERR` and `POLLNVAL` carry no errno.
+        Err(PollFailure::Revents(e)) => Err(OpenFailure::Finished(Error::Io(crate::error::io_context("poll", e)))),
     }
 }
 
@@ -116,7 +156,7 @@ fn io_or_unsupported(op: &str, call: FailedCall) -> Error {
     })
 }
 
-/// `pidfd_open` refused `id`'s pid with `errno`. `Ok(None)` when the process is provably gone;
+/// `pidfd_open` refused `id`'s pid with `errno`. `Ok` when the process is provably gone;
 /// otherwise an error, since a live target cannot be waited on or signalled through a pidfd.
 ///
 /// - `kill(pid, 0)` answering `ESRCH` is `Gone` whatever `/proc` shows.
@@ -128,40 +168,47 @@ fn io_or_unsupported(op: &str, call: FailedCall) -> Error {
 ///   reads as "gone".
 ///
 /// No pidfd to cross-check against, so the view comes from [`proc_view_with`](crate::identity::proc_view_with).
-fn verify_without_pidfd(
-    kernel: &dyn Kernel,
-    id: ProcessId,
-    errno: rustix::io::Errno,
-) -> Result<Option<rustix::fd::OwnedFd>, Error> {
+fn verify_without_pidfd(kernel: &dyn Kernel, id: ProcessId, errno: rustix::io::Errno) -> Result<(), Error> {
     if id.signal_says_no_such_process(kernel) {
-        return Ok(None);
+        return Ok(());
     }
     match crate::identity::proc_view_with(kernel) {
         ProcView::Same(proc_dir) => match id.exists_in(kernel, &proc_dir) {
-            Existence::Gone => Ok(None),
-            Existence::Present => match id.is_alive_in(kernel, &proc_dir) {
-                Liveness::Dead => Ok(None),
-                Liveness::Alive => Err(Error::NotThreadGroupLeader {
-                    pid: id.pid(),
-                    detail: OPEN_CONSEQUENCE.into(),
-                    source: Error::io_cause(std::io::Error::from(errno)),
-                }),
-                Liveness::Unknown => Err(unassessable(id, "the OS refused the liveness query", None, Some(errno))),
-            },
+            Existence::Gone => Ok(()),
+            Existence::Present => leading_no_group(id.pid(), id.is_alive_in(kernel, &proc_dir), errno),
             Existence::Unknown => Err(unassessable(
-                id,
+                id.pid(),
                 "the OS refused the existence query",
                 None,
                 Some(errno),
             )),
         },
         ProcView::Diverged => Err(unassessable(
-            id,
+            id.pid(),
             "this process's /proc is an outer pid namespace's",
             None,
             Some(errno),
         )),
-        ProcView::Unassessable(why) => Err(view_unreadable(id, why, Some(errno))),
+        ProcView::Unassessable(why) => Err(view_unreadable(id.pid(), why, Some(errno))),
+    }
+}
+
+/// A thread leading no group at `pid`, which `pidfd_open` refused with `errno`, as `liveness` says:
+/// `Ok` once it has exited (a ptraced zombie thread), [`Error::NotThreadGroupLeader`] while it runs.
+fn leading_no_group(pid: RawPid, liveness: Liveness, errno: rustix::io::Errno) -> Result<(), Error> {
+    match liveness {
+        Liveness::Dead => Ok(()),
+        Liveness::Alive => Err(Error::NotThreadGroupLeader {
+            pid,
+            detail: OPEN_CONSEQUENCE.into(),
+            source: Error::io_cause(std::io::Error::from(errno)),
+        }),
+        Liveness::Unknown => Err(unassessable(
+            pid,
+            "the OS refused the liveness query",
+            None,
+            Some(errno),
+        )),
     }
 }
 
@@ -179,45 +226,35 @@ fn verify_pidfd_target(
 ) -> Result<Option<rustix::fd::OwnedFd>, Error> {
     let proc_dir = kernel
         .open_proc()
-        .map_err(|why| view_unreadable(id, why.into(), None))?;
-    match crate::identity::pidfd_pid_in(kernel, &proc_dir, pidfd.as_fd()) {
-        Ok(PidfdTarget::Pid(pid)) if pid == id.pid() => {}
+        .map_err(|why| view_unreadable(id.pid(), why.into(), None))?;
+    match crate::identity::pidfd_numbers(kernel, &proc_dir, pidfd.as_fd(), id.pid()) {
+        Ok(Numbering::Matches) => {}
         // Reaped after `pidfd_open`: gone, and nothing to signal.
-        Ok(PidfdTarget::Reaped) => return Ok(None),
-        Ok(PidfdTarget::Pid(pid)) => {
-            return Err(unassessable(
-                id,
-                &format!(
-                    "the mounted /proc numbers the target {pid} (0 = invisible), so it is an outer pid namespace's"
-                ),
-                None,
-                None,
-            ));
-        }
-        Err(why) => return Err(view_unreadable(id, why, None)),
+        Ok(Numbering::Reaped) => return Ok(None),
+        Err(why) => return Err(view_unreadable(id.pid(), why, None)),
     }
     // A pid recycled before open means the original is already gone. An unassessable pid
     // (hidepid, EPERM) is NOT gone and must not be treated as one.
     match id.exists_in(kernel, &proc_dir) {
         Existence::Present => Ok(Some(pidfd)),
         Existence::Gone => Ok(None),
-        Existence::Unknown => Err(unassessable(id, "the OS refused the existence query", None, None)),
+        Existence::Unknown => Err(unassessable(id.pid(), "the OS refused the existence query", None, None)),
     }
 }
 
-/// `why`, the `/proc` view that could not be established, as an error for `id`:
+/// `why`, the `/proc` view that could not be established, as an error for `pid`:
 /// [`Error::Unsupported`] naming `openat2` when that is missing, else [`unassessable`].
-fn view_unreadable(id: ProcessId, why: ViewUnreadable, pidfd_errno: Option<rustix::io::Errno>) -> Error {
+fn view_unreadable(pid: RawPid, why: ViewUnreadable, pidfd_errno: Option<rustix::io::Errno>) -> Error {
     match why.unsupported(OP_NAME) {
         Some(unsupported) => unsupported,
-        None => unassessable(id, &why.reason, why.source, pidfd_errno),
+        None => unassessable(pid, &why.reason, why.source, pidfd_errno),
     }
 }
 
-/// [`Error::Unassessable`] for `id`. `source()` is the OS error behind `why` and the `pidfd_open`
+/// [`Error::Unassessable`] for `pid`. `source()` is the OS error behind `why` and the `pidfd_open`
 /// errno, whichever exist: both, the view's first, as an [`Error::Several`].
 fn unassessable(
-    id: ProcessId,
+    pid: RawPid,
     why: &str,
     source: Option<std::io::Error>,
     pidfd_errno: Option<rustix::io::Errno>,
@@ -226,10 +263,7 @@ fn unassessable(
         .into_iter()
         .chain(pidfd_errno.map(|errno| crate::error::io_context("pidfd_open", std::io::Error::from(errno))));
     Error::Unassessable {
-        detail: format!(
-            "pid {} identity could not be confirmed: {why}; {OPEN_CONSEQUENCE}",
-            id.pid()
-        ),
+        detail: format!("pid {pid} identity could not be confirmed: {why}; {OPEN_CONSEQUENCE}"),
         source: crate::error::Failures::collect(causes.map(Error::io_cause)).map(crate::error::Failures::into_cause),
     }
 }
@@ -241,6 +275,10 @@ mod open_tests;
 #[cfg(test)]
 #[path = "open_namespace_tests.rs"]
 mod open_namespace_tests;
+
+#[cfg(test)]
+#[path = "open_pid_tests.rs"]
+mod open_pid_tests;
 
 #[cfg(test)]
 #[path = "open_pidfs_tests.rs"]

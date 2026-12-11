@@ -46,7 +46,8 @@ that runs between fork and exec never does, and stays raw.
 
 The OS layer owns the kernel it asks, on every platform. `os_process::open_with(kernel, id)` checks
 `id` through `&kernel` and moves the same kernel into the process it returns (`LinuxProcess<K>`,
-`WindowsProcess<K>`, `MacosProcess<K>`); each child box (`OsChild`) takes its kernel the same way and
+`WindowsProcess<K>`, `MacosProcess<K>`). `os_process::open_pid_with(kernel, pid)` does the same
+for the process holding `pid`. Each child box (`OsChild`) takes its kernel as these do and
 lends it through `OsChild::kernel()`. A spawn starts with one kernel (`spawn_with(cmd, kernel)`;
 production passes `HostKernel`), erased once at its entry into a `SpawnKernel`, an `Arc<dyn Kernel +
 Send>`, so the spawn body below the entry is not generic. The child's box owns it, and the cgroup

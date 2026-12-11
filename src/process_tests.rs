@@ -36,12 +36,13 @@ fn process_is_send_and_sync() {
 }
 
 /// A live pid whose identity read is refused (`hidepid`, a sandbox) cannot be opened by pid: the
-/// error names the pid, it is not `Ok(None)`. Mutant: "an unqueryable pid is gone".
+/// error names the pid, it is not `Ok(None)`. Mutant: "an unqueryable pid is gone" (on Linux, the
+/// `stat` read's `Hidden` arm answers `Gone`).
 #[cfg(unix)]
 #[skuld::test]
 fn open_pid_of_a_pid_that_cannot_be_queried_is_unassessable() {
     let (child, id) = crate::test_child::live_exiting_member();
-    let kernel = crate::identity::unreadable(id.pid());
+    let kernel = crate::identity::unreadable_opened(id.pid());
     match Process::open_pid_with(kernel, id.pid()) {
         Err(Error::Unassessable { detail, .. }) => {
             assert!(

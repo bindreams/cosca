@@ -179,6 +179,38 @@ pub(crate) fn open_with<'k, K: crate::identity::Kernel + Send + 'k>(
     }
 }
 
+/// A process's id and the process opened from it.
+pub(crate) type IdAndProcess<'k> = (ProcessId, Box<dyn OsProcess + 'k>);
+
+/// [`open_with`] of the process holding `pid` now, with the id read of it.
+pub(crate) fn open_pid_with<'k, K: crate::identity::Kernel + Send + 'k>(
+    kernel: K,
+    pid: crate::identity::RawPid,
+) -> Result<Option<IdAndProcess<'k>>, OpenFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux::open::open_pid_with(&kernel, pid)?.map(|(id, pidfd)| {
+            (
+                id,
+                Box::new(linux::LinuxProcess::new(kernel, Some(pid), pidfd)) as Box<dyn OsProcess + 'k>,
+            )
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use crate::identity::Resolved;
+
+        match ProcessId::of_with(&kernel, pid) {
+            (Resolved::Found(id), _) => Ok(open_with(kernel, id)?.map(|os| (id, os))),
+            (Resolved::Gone, _) => Ok(None),
+            (Resolved::Unknown, cause) => Err(OpenFailure::Finished(crate::identity::unqueryable(
+                &format!("pid {pid}"),
+                cause,
+            ))),
+        }
+    }
+}
+
 /// Hard-kill the held process. Already gone: `Ok`.
 pub(crate) fn kill(p: &dyn OsProcess) -> Result<(), Error> {
     // `Gone` and `Delivered` are both success: nothing is left for the caller to do.

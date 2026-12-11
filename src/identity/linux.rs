@@ -76,29 +76,45 @@ fn read_stat(kernel: &dyn Kernel, pid: RawPid) -> Resolved<Vec<u8>> {
 fn read_stat_explained(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Vec<u8>>, UnknownCause) {
     match proc_view::proc_view_with(kernel).into_dir() {
         Ok(dir) => read_in(kernel, &dir, pid),
-        Err(why) => (
-            resolve_unreadable(
-                kernel,
-                pid,
-                format_args!(
-                    "the /proc view could not be established: {report}",
-                    report = crate::error::Report(&why)
-                ),
-            ),
-            UnknownCause::of_view(Some(why)),
-        ),
+        Err(why) => unviewable(kernel, pid, why),
     }
 }
 
-/// The one by-pid read of `pid`'s `stat`, via `openat` on `dir`, not a `/proc` path lookup. A failed
-/// read is `Gone` only when `kill(pid, 0)` says so ([`resolve_unreadable`]), else `Unknown`, and
-/// `Unknown` carries what the read knows: a refusal or an unreadable `stat`, as [`pid_file::read`]
-/// classes it, and no cause for an absence (`hidepid`, a racing exit). A whole-table scan has the
-/// other policy for `Gone`: it never asks `kill(pid, 0)`.
+/// What `pid`'s `stat` is when the `/proc` it would be read through is not shown to number pids as
+/// this process does (`why`): `Gone` only when `kill(pid, 0)` says so ([`resolve_unreadable`]), else
+/// `Unknown`, and the view is the cause.
+fn unviewable(kernel: &dyn Kernel, pid: RawPid, why: proc_view::ViewUnreadable) -> (Resolved<Vec<u8>>, UnknownCause) {
+    (
+        resolve_unreadable(
+            kernel,
+            pid,
+            format_args!(
+                "the /proc view could not be established: {report}",
+                report = crate::error::Report(&why)
+            ),
+        ),
+        UnknownCause::of_view(Some(why)),
+    )
+}
+
+/// The one by-pid read of `pid`'s `stat`, via `openat` on `dir`, not a `/proc` path lookup, as
+/// [`resolve_read`] resolves it.
 fn read_in(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> (Resolved<Vec<u8>>, UnknownCause) {
+    resolve_read(kernel, pid, pid_file::read(kernel, dir, pid, "stat"))
+}
+
+/// `read`, a read of `pid`'s `stat`. A failed read is `Gone` only when `kill(pid, 0)` says so
+/// ([`resolve_unreadable`]), else `Unknown`, and `Unknown` carries what the read knows: a refusal or
+/// an unreadable `stat`, as [`pid_file::read`] classes it, and no cause for an absence (`hidepid`, a
+/// racing exit). A whole-table scan has the other policy for `Gone`: it never asks `kill(pid, 0)`.
+fn resolve_read(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    read: Result<pid_file::ReadOutcome, pid_file::Unreadable>,
+) -> (Resolved<Vec<u8>>, UnknownCause) {
     use pid_file::ReadOutcome;
 
-    let (resolved, cause) = match pid_file::read(kernel, dir, pid, "stat") {
+    let (resolved, cause) = match read {
         Ok(ReadOutcome::Read(bytes)) => return (Resolved::Found(bytes), UnknownCause::default()),
         Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => (
             resolve_unreadable(kernel, pid, crate::error::Report(&e)),
@@ -116,6 +132,22 @@ fn read_in(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> (Resolved<Vec<u8>
     match resolved {
         Resolved::Unknown => (Resolved::Unknown, cause),
         resolved => (resolved, UnknownCause::default()),
+    }
+}
+
+/// [`resolve_read`] of a `stat` read that names `pid`'s holder, or `None` when it saw the holder change:
+/// `ESRCH` while `kill(pid, 0)` finds a task. `ESRCH` says the `struct pid` the read looked up has lost
+/// its task, and no `struct pid` gains one after (Linux v6.12: `proc_single_show`, `__change_pid`);
+/// `kill`'s answer is the task of the `struct pid` that holds the number now, so another one.
+fn resolve_holder_read(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    read: Result<pid_file::ReadOutcome, pid_file::Unreadable>,
+) -> Option<(Resolved<Vec<u8>>, UnknownCause)> {
+    let exited = matches!(read, Ok(pid_file::ReadOutcome::Exited(_)));
+    match resolve_read(kernel, pid, read) {
+        (Resolved::Unknown, _) if exited => None,
+        resolved => Some(resolved),
     }
 }
 
@@ -217,28 +249,64 @@ enum Look {
     Unknown(UnknownCause),
 }
 
-/// Opens `pid` and asks its pidfd which kind of key the process has.
+/// What a pid that gave no pidfd says about which kind of [`Key`] its process has.
+enum NoPidfd {
+    /// This host's pidfds have no inode of their own (before Linux 6.9): `/proc` says.
+    Ticks,
+    /// No process holds the pid.
+    Gone,
+    /// The open failed in a way that says nothing about the pid.
+    Unknown(UnknownCause),
+}
+
+impl From<NoPidfd> for Look {
+    fn from(refused: NoPidfd) -> Look {
+        match refused {
+            NoPidfd::Ticks => Look::Ticks,
+            NoPidfd::Gone => Look::Gone,
+            NoPidfd::Unknown(cause) => Look::Unknown(cause),
+        }
+    }
+}
+
+/// What opening a pid found.
+enum Opening {
+    /// The open took the pid: its pidfd.
+    Took(prove::Opened),
+    /// The open did not take the pid, and what that says about it.
+    Refused(NoPidfd),
+}
+
+/// Opens `pid`.
 ///
 /// A pid that neither open takes with `EINVAL` is a reaped group leader whose number lives on as a
 /// process-group id (6.12), or a kernel with no `PIDFD_THREAD` (before 6.9). Which one is a fact
 /// about the host, so the host's own pidfd is asked: on pidfs the pid is no task (`Gone`, and
 /// `/proc` is not read, so a process that takes the number meanwhile is not misread as ticks), and
 /// elsewhere `/proc` says.
-fn look(kernel: &dyn Kernel, pid: RawPid) -> Look {
+fn open(kernel: &dyn Kernel, pid: RawPid) -> Opening {
     let Some(target) = prove::target(pid) else {
-        return Look::Gone;
+        return Opening::Refused(NoPidfd::Gone);
     };
-    match prove::open(kernel, target) {
-        Ok(opened) => look_at(kernel, opened.fd.as_fd()),
+    Opening::Refused(match prove::open(kernel, target) {
+        Ok(opened) => return Opening::Took(opened),
         // `ENOENT` is the retry's: `open` retries only after `INVAL` or `ENOENT`, and `prove` takes
         // it as `Lost` too.
-        Err(Errno::SRCH | Errno::NOENT) => Look::Gone,
+        Err(Errno::SRCH | Errno::NOENT) => NoPidfd::Gone,
         Err(Errno::INVAL) => match own_pidfs_ino(kernel) {
-            Ok(Some(_)) => Look::Gone,
-            Ok(None) => Look::Ticks,
-            Err(failed) => Look::Unknown(UnknownCause::of_call(failed)),
+            Ok(Some(_)) => NoPidfd::Gone,
+            Ok(None) => NoPidfd::Ticks,
+            Err(failed) => NoPidfd::Unknown(UnknownCause::of_call(failed)),
         },
-        Err(e) => Look::Unknown(UnknownCause::of_call(FailedCall::pidfd_open(e))),
+        Err(e) => NoPidfd::Unknown(UnknownCause::of_call(FailedCall::pidfd_open(e))),
+    })
+}
+
+/// Opens `pid` and asks its pidfd which kind of key the process has.
+fn look(kernel: &dyn Kernel, pid: RawPid) -> Look {
+    match open(kernel, pid) {
+        Opening::Took(opened) => look_at(kernel, opened.fd.as_fd()),
+        Opening::Refused(refused) => refused.into(),
     }
 }
 
@@ -255,6 +323,144 @@ fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
 /// `Unknown`, when the read knows.
 pub(super) fn of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
     key_of(kernel, pid, look(kernel, pid))
+}
+
+/// What [`of_opened`] found at `pid`. `H` is a held process's key (above the backend, its id).
+pub(crate) enum OfOpenedOutcome<H> {
+    /// The process holding the pid, and the pidfd the read opened, which names it.
+    Held { id: H, opened: prove::Opened },
+    /// A thread leading no group holds the pid (before Linux 6.9): `pidfd_open` refused it with
+    /// `EINVAL` before and after two `stat` reads that show one start time, and the second read says
+    /// whether it runs.
+    Unopened { liveness: Liveness },
+    /// No process holds the pid.
+    Gone,
+    /// The read could not tell, for this cause.
+    Unknown(UnknownCause),
+    /// The read saw the pid change holder: the pidfd it opened shows its target reaped, a
+    /// `pidfd_open` took the pid after refusing it, a `stat` read failed with `ESRCH` while
+    /// `kill(pid, 0)` finds a task, or two `stat` reads show two start times. It says nothing of who
+    /// holds the pid now.
+    Overtaken,
+}
+
+impl<H> OfOpenedOutcome<H> {
+    /// `read`, a read that found nothing, and `cause` when it is `Unknown`.
+    fn unread<T>(read: Resolved<T>, cause: UnknownCause) -> Self {
+        debug_assert!(
+            !matches!(read, Resolved::Found(_)),
+            "a read that found its value has another outcome"
+        );
+        match read {
+            Resolved::Gone => OfOpenedOutcome::Gone,
+            Resolved::Found(_) | Resolved::Unknown => OfOpenedOutcome::Unknown(cause),
+        }
+    }
+}
+
+/// [`of`], keeping the pidfd the read opened.
+pub(super) fn of_opened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
+    match open(kernel, pid) {
+        Opening::Took(opened) => match look_at(kernel, opened.fd.as_fd()) {
+            Look::Pidfs(ino) => OfOpenedOutcome::Held {
+                id: Key::Pidfs(ino),
+                opened,
+            },
+            Look::Ticks => held_ticks(kernel, pid, opened),
+            Look::Gone => OfOpenedOutcome::Gone,
+            Look::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
+        },
+        Opening::Refused(NoPidfd::Ticks) => unopened(kernel, pid),
+        Opening::Refused(NoPidfd::Gone) => OfOpenedOutcome::Gone,
+        Opening::Refused(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
+    }
+}
+
+/// The `Ticks` key of the process `opened` names, which was opened by `pid`: its `stat` read through
+/// one `/proc` dirfd, then the pidfd's fdinfo read there ([`proc_view::pidfd_numbers`]). A target
+/// the fdinfo shows reaped may have left the pid to another process before the `stat` read:
+/// [`OfOpenedOutcome::Overtaken`], and so is a `stat` read that saw the holder change
+/// ([`resolve_holder_read`]). A target the fdinfo numbers as `pid` held it through the read, and the
+/// `stat`, or its failure, was its own; a view not shown to be ours, or a `/proc` that does not open,
+/// answers with its reason ([`unviewable`]).
+fn held_ticks(kernel: &dyn Kernel, pid: RawPid, opened: prove::Opened) -> OfOpenedOutcome<Key> {
+    let (stat, cause) = match kernel.open_proc() {
+        Ok(dir) => {
+            let read = pid_file::read(kernel, &dir, pid, "stat");
+            match proc_view::pidfd_numbers(kernel, &dir, opened.fd.as_fd(), pid) {
+                Ok(proc_view::Numbering::Matches) => match resolve_holder_read(kernel, pid, read) {
+                    Some(resolved) => resolved,
+                    None => return OfOpenedOutcome::Overtaken,
+                },
+                Ok(proc_view::Numbering::Reaped) => return OfOpenedOutcome::Overtaken,
+                Err(why) => unviewable(kernel, pid, why),
+            }
+        }
+        Err(why) => unviewable(kernel, pid, why.into()),
+    };
+    match ticks_from(pid, stat) {
+        Resolved::Found(ticks) => OfOpenedOutcome::Held {
+            id: Key::Ticks(ticks),
+            opened,
+        },
+        unread => OfOpenedOutcome::unread(unread, cause),
+    }
+}
+
+/// What holds `pid`, which `pidfd_open` refused with `EINVAL` (before Linux 6.9): its `stat` read,
+/// the pid opened again, and the `stat` read again, through one `/proc` view. An open that now takes
+/// the pid, a read that sees the holder change ([`resolve_holder_read`]), or two start times, is
+/// [`OfOpenedOutcome::Overtaken`]. A first read that shows the pid free is `Gone`, and one that sees
+/// the holder change is `Overtaken`, before the second open; one that says neither
+/// ([`unopened_stat`]) is the answer when the second open refuses the pid too.
+fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
+    let first = match proc_view::proc_view_with(kernel).into_dir() {
+        Ok(dir) => unopened_stat(kernel, &dir, pid).map(|seen| (dir, seen)),
+        Err(why) => {
+            let (stat, cause) = unviewable(kernel, pid, why);
+            Err(OfOpenedOutcome::unread(stat, cause))
+        }
+    };
+    if let Err(answer @ (OfOpenedOutcome::Gone | OfOpenedOutcome::Overtaken)) = first {
+        return answer;
+    }
+    match open(kernel, pid) {
+        Opening::Took(_) => return OfOpenedOutcome::Overtaken,
+        Opening::Refused(NoPidfd::Ticks) => {}
+        Opening::Refused(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
+        Opening::Refused(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
+    }
+    let (dir, (first, _)) = match first {
+        Ok(first) => first,
+        Err(answer) => return answer,
+    };
+    match unopened_stat(kernel, &dir, pid) {
+        Ok((now, stat)) if now == first => OfOpenedOutcome::Unopened {
+            liveness: super::stat_parse::running_from_stat(&stat, now),
+        },
+        Ok(_) => OfOpenedOutcome::Overtaken,
+        Err(answer) => answer,
+    }
+}
+
+/// One read of `pid`'s `stat` in `dir` for [`unopened`]: the task's start time and `stat`. A read that
+/// sees the holder change is `Err(Overtaken)` ([`resolve_holder_read`]); any other read that finds no
+/// task cannot tell who holds the pid: `Err` of what [`resolve_read`] makes of it, `Gone` or `Unknown`.
+/// A `stat` that `hidepid` hides says nothing of whether a task is there: `ENOENT` under
+/// `hidepid=invisible`, the same as of a task that is gone, or `EPERM` under `hidepid=noaccess`.
+fn unopened_stat(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<(u64, Vec<u8>), OfOpenedOutcome<Key>> {
+    match resolve_holder_read(kernel, pid, pid_file::read(kernel, dir, pid, "stat")) {
+        None => Err(OfOpenedOutcome::Overtaken),
+        Some((Resolved::Found(stat), _)) => match parse_starttime_jiffies(&stat) {
+            Some(ticks) => Ok((ticks, stat)),
+            None => {
+                // A task that exits mid-read can hand back a truncated record.
+                log::debug!("/proc/{pid}/stat has no parseable starttime");
+                Err(OfOpenedOutcome::Unknown(UnknownCause::default()))
+            }
+        },
+        Some((unread, cause)) => Err(OfOpenedOutcome::unread(unread, cause)),
+    }
 }
 
 /// [`of`] through `held`, a pidfd the caller already holds for `pid`, instead of opening the pid

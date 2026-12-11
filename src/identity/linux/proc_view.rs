@@ -316,6 +316,35 @@ pub(crate) fn pidfd_pid_in(
     parse_fdinfo_pid(&fdinfo).ok_or_else(|| ViewUnreadable::new("the pidfd's fdinfo has no parseable Pid line", None))
 }
 
+/// What a pidfd's fdinfo, read through a procfs, says of whether that procfs numbers the target as
+/// the pid the caller holds.
+#[derive(Debug)]
+pub(crate) enum Numbering {
+    /// The procfs numbers the target as the pid: its `{pid}/...` files are the target's.
+    Matches,
+    /// The target was reaped.
+    Reaped,
+}
+
+/// Whether the procfs at `dir` numbers `pidfd`'s target as `pid`, so that what it says of `pid` can be
+/// believed of the target. A target numbered otherwise (`0`: not shown there) makes the procfs an
+/// outer pid namespace's: the view is unreadable, naming the number.
+pub(crate) fn pidfd_numbers(
+    kernel: &dyn Kernel,
+    dir: &ProcDir,
+    pidfd: BorrowedFd<'_>,
+    pid: u32,
+) -> Result<Numbering, ViewUnreadable> {
+    match pidfd_pid_in(kernel, dir, pidfd)? {
+        PidfdTarget::Pid(shown) if shown == pid => Ok(Numbering::Matches),
+        PidfdTarget::Reaped => Ok(Numbering::Reaped),
+        PidfdTarget::Pid(shown) => Err(ViewUnreadable::new(
+            format!("the mounted /proc numbers the target {shown} (0 = invisible), so it is an outer pid namespace's"),
+            None,
+        )),
+    }
+}
+
 /// The `Pid:` the kernel prints for a pidfd whose target no longer has a task (`pidfd_show_fdinfo`).
 const REAPED: i64 = -1;
 

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::identity::{Liveness, ProcessId, RawPid, Resolved};
+use crate::identity::{Liveness, ProcessId, RawPid};
 use crate::os_process::{Exit, OsProcess};
 
 #[path = "process/graceful.rs"]
@@ -75,19 +75,9 @@ impl Process {
         kernel: K,
         pid: RawPid,
     ) -> Result<Option<Process>, Error> {
-        match ProcessId::of_with(&kernel, pid) {
-            (Resolved::Found(id), _) => Process::open_with(kernel, id),
-            (Resolved::Gone, _) => Ok(None),
-            (Resolved::Unknown, cause) => {
-                // A pidfd call that failed is the open's own failure: a refusal is `Unsupported`
-                // naming the open, as for `open`.
-                #[cfg(target_os = "linux")]
-                if let Some(call) = cause.call() {
-                    return Err(crate::os_process::linux::open::open_error(call));
-                }
-                Err(crate::identity::unqueryable(&format!("pid {pid}"), cause))
-            }
-        }
+        Ok(crate::os_process::open_pid_with(kernel, pid)
+            .map_err(crate::os_process::OpenFailure::into_open_error)?
+            .map(|(id, os)| Process { id, os }))
     }
 
     /// An open handle on this process itself. Errors as for [`open`](Self::open).
