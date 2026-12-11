@@ -114,7 +114,9 @@ fn tree_ops_on_uncontained_child_are_unsupported() {
     assert_eq!(child.containment(), cosca::Containment::None);
     for r in [
         child.kill_tree(),
+        child.send_kill_tree(),
         child.terminate_tree().map_err(cosca::error::Error::from),
+        child.graceful_shutdown_tree(Duration::ZERO).map(drop),
     ] {
         assert!(
             matches!(r, Err(cosca::error::Error::Unsupported { .. })),

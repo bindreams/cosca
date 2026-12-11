@@ -263,8 +263,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
-    // Fail fast before sending any signal. terminate_tree/kill_tree re-check this guard
-    // internally; the redundancy is intentional so an uncontained child errors up front.
+    // Before any signal: the cooperative stop and the sweep need a contained tree.
     w.child().require_contained()?;
 
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and

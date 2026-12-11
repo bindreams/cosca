@@ -56,6 +56,13 @@ async fn async_tree_ops_unsupported_when_uncontained() {
     let (mut child, sock) = common::spawn_blocker_async().await;
     let err = child.kill_tree().await.expect_err("uncontained kill_tree");
     assert!(matches!(err, cosca::error::Error::Unsupported { .. }), "got {err:?}");
+    let err = child.send_kill_tree().expect_err("uncontained send_kill_tree");
+    assert!(matches!(err, cosca::error::Error::Unsupported { .. }), "got {err:?}");
+    let err = child
+        .graceful_shutdown_tree(std::time::Duration::ZERO)
+        .await
+        .expect_err("uncontained graceful_shutdown_tree");
+    assert!(matches!(err, cosca::error::Error::Unsupported { .. }), "got {err:?}");
     let err = child.terminate_tree().await.expect_err("uncontained terminate_tree");
     assert!(
         matches!(err.error(), cosca::error::Error::Unsupported { .. }),

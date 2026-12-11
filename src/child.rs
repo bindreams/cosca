@@ -316,7 +316,9 @@ impl Child {
         self.tree.containment()
     }
 
-    /// Guard for the `_tree` operations (single-sourced with the async `Child`).
+    /// The entry check of `kill_tree`, `send_kill_tree`, `terminate_tree(_timeout)` and
+    /// `graceful_shutdown_tree(_timeout)`, sync and async; callees do not re-check. `wait_tree(_timeout)` asks
+    /// whether the tree has a drain edge instead, and does not call this.
     pub(crate) fn require_contained(&self) -> Result<(), Error> {
         self.tree.require_contained()
     }
@@ -620,6 +622,7 @@ impl Child {
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
     /// that only sends.
     pub fn kill_tree(&self) -> Result<(), Error> {
+        self.require_contained()?;
         self.kill_tree_after("kill_tree", None, None)
             .wait(None)
             .map_err(|failure| failure.error)
@@ -632,6 +635,7 @@ impl Child {
     /// kill, which waits for the tree's drain (on Windows, for each job member a system process
     /// snapshot still names, within the limit stated at [`wait_tree`](Child::wait_tree)).
     pub fn send_kill_tree(&self) -> Result<(), Error> {
+        self.require_contained()?;
         self.send_kill_tree_after("send_kill_tree", None)
             .map_err(|failure| failure.error)
     }
@@ -640,7 +644,8 @@ impl Child {
     /// `earlier`, so an error never claims the whole operation sent nothing. `op` names the call in
     /// what it reports. The [`Swept`] has the answer, which says whether the root is dead all the same
     /// on a failure ([`SweepFailure`]), and the wait for what the kill reached: a caller that waits
-    /// [`wait`](Swept::wait)s, and one that sends alone takes the [`answer`](Swept::answer).
+    /// [`wait`](Swept::wait)s, and one that sends alone takes the [`answer`](Swept::answer). The caller has
+    /// checked that the tree is contained ([`require_contained`](Self::require_contained)).
     ///
     /// `call`: the `graceful_shutdown_tree` call whose complete `SIGTERM` walk the sweep may stand on
     /// ([`TreeKilled::settle`](crate::containment::dispatch::TreeKilled::settle)); `None` for every
@@ -665,9 +670,10 @@ impl Child {
     fn sweep(&self, op: &'static str, earlier: Option<&str>, call: Option<&WalkToken>, kind: KillTree) -> Swept<'_> {
         #[cfg(not(unix))]
         let _ = earlier;
-        if let Err(e) = self.require_contained() {
-            return Swept::unwaited(op, Err(e.into()), self.proc.kernel());
-        }
+        debug_assert!(
+            self.require_contained().is_ok(),
+            "{op}: a sweep of a tree that is not contained"
+        );
         // The mechanism looks at the root right before it sends by the root's number, and sends the
         // root its own signal through this handle.
         let root_handle = self.proc.hold(self.pid());
