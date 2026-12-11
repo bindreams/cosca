@@ -1,8 +1,9 @@
 //! The shim process: it connects to cosca's socket, proves that the listener and the writer of the
 //! answer are cosca, starts the program, and supervises it until the program is gone.
 //!
-//! [`handshake`] is everything up to the answer, [`child`] makes the program's process,
-//! [`run_loop`] supervises it, and the pure [`step`](super::step) decides what each wake means.
+//! [`handshake`] is everything up to the answer, [`start`] everything after it, [`child`] makes the
+//! program's process, [`run_loop`] supervises it, and the pure [`step`](super::step) decides what each
+//! wake means.
 
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -73,7 +74,6 @@ impl Shim {
         self.say_hello()?;
         self.await_answer(args, &owner)?;
         self.gate(Gate::AfterAnswer);
-        self.recheck_owner(&owner)?;
         start::start_and_supervise(self, args, &owner)
     }
 

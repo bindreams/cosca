@@ -109,10 +109,10 @@ fn io_err(e: Errno) -> io::Error {
     e.into()
 }
 
-/// `path` and every ancestor, leaf first, with the first one that fails [`check_facts`]. Only the
-/// temp directory itself is checked for its filesystem: a local one under a network root is fine.
+/// The first ancestor of `real`, nearest first, that fails [`check_facts`]. `real` itself is the
+/// caller's to check, by descriptor.
 fn unsafe_ancestor(real: &Path, euid: u32) -> io::Result<Option<PathBuf>> {
-    for path in real.ancestors() {
+    for path in real.ancestors().skip(1) {
         let st = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
         if !check_facts(&DirFacts::read(path, &st, euid)?, euid) {
             return Ok(Some(path.to_owned()));
@@ -202,7 +202,8 @@ impl PrivateDir {
             Mode::empty(),
         )
         .map_err(|e| tmp_err(io_err(e)))?;
-        // The path walk above may have raced a rename; the descriptor we hold is checked again.
+        // By descriptor, so a rename cannot swap what was checked (the ACL is still read by path).
+        // A local temp directory under a network root is fine: no ancestor's filesystem is checked.
         let st = fstat(&parent).map_err(|e| tmp_err(io_err(e)))?;
         let facts = DirFacts::read_fd(parent.as_fd(), &real, &st, euid, over).map_err(tmp_err)?;
         match check_dir(&facts, euid) {

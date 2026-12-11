@@ -177,6 +177,7 @@ fn ancestor_writable_by_others_is_refused() {
     assert_eq!(offender, fs::canonicalize(&wide).unwrap());
 }
 
+/// Mutant: the temp directory's descriptor check removed.
 #[skuld::test]
 fn world_writable_tmpdir_itself_is_refused() {
     let root = private_tmp();
