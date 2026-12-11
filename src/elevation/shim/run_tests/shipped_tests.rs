@@ -2,6 +2,7 @@
 //! seams, which change what the shim does, so what a host really gets is checked here.
 
 use super::*;
+use crate::elevation::shim::link::fake_shim::my_euid;
 use crate::elevation::shim::link::probe::LinkEvent;
 use crate::elevation::shim::protocol::Command;
 use rustix::io::Errno;
@@ -48,10 +49,10 @@ fn a_shipped_shim_takes_p_for_a_protocol_violation() {
 #[skuld::test]
 fn a_shipped_shim_logs_to_stderr_and_to_nothing_else() {
     // The rig names a seam log; only the hooks write to it. The same refusal with hooks is the control.
-    let hooked = ShimRig::new().run_to_end(Spec::sh("true").cosca_pid(std::process::id() ^ 1));
+    let hooked = ShimRig::new().run_to_end(Spec::sh("true").cosca_euid(my_euid() + 1));
     assert!(hooked.logged("refused 122"), "{:#?}", hooked.lines);
 
-    let shipped = ShimRig::new().run_to_end(Spec::sh("true").cosca_pid(std::process::id() ^ 1).shipped());
+    let shipped = ShimRig::new().run_to_end(Spec::sh("true").cosca_euid(my_euid() + 1).shipped());
     assert_eq!(shipped.code, Some(122), "{}", shipped.stderr);
     assert!(shipped.stderr.contains("(exit 122)"), "{}", shipped.stderr);
     assert_eq!(

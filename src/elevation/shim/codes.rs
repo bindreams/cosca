@@ -15,9 +15,6 @@ pub(crate) const NO_PARENT: i32 = 119;
 pub(crate) const INVOCATION: i32 = 120;
 /// A set-id context.
 pub(crate) const SET_ID: i32 = 121;
-/// The listener's pid or euid is not cosca's, checked before hello: nothing is written. After hello
-/// the same code is [`Refusal::NotCosca`](super::protocol::Refusal::NotCosca).
-pub(crate) const NOT_COSCA: i32 = 122;
 /// Cosca exited before the start, checked before hello: nothing is written. After hello it is
 /// [`Refusal::CoscaGone`](super::protocol::Refusal::CoscaGone).
 pub(crate) const OWNER_GONE: i32 = 123;

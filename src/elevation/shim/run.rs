@@ -1,5 +1,5 @@
-//! The shim process: it connects to cosca's socket, proves that the listener and the writer of the
-//! answer are cosca, starts the program, and supervises it until the program is gone.
+//! The shim process: it connects to cosca's socket, proves that cosca wrote the answer, starts the
+//! program, and supervises it until the program is gone.
 //!
 //! [`handshake`] is everything up to the answer, [`start`] everything after it, [`child`] makes the
 //! program's process, [`run_loop`] supervises it, and the pure [`step`](super::step) decides what each
@@ -67,8 +67,7 @@ impl Shim {
         ));
         self.gate(Gate::BeforeConnect);
         self.connect(args)?;
-        self.gate(Gate::BeforeIdentity);
-        self.verify_listener(args)?;
+        self.gate(Gate::BeforeOwnerWatch);
         let owner = self.watch_owner(args)?;
         self.catch_signals()?;
         self.say_hello()?;

@@ -1,7 +1,7 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use super::{peer_credentials, recv_with_credentials, send_with_credentials, set_passcred, Creds, Received};
+use super::{recv_with_credentials, send_with_credentials, set_passcred, Creds, Received};
 
 #[skuld::test]
 fn explicit_credentials_arrive_with_the_byte() {
@@ -118,10 +118,4 @@ fn eof_is_eof() {
     set_passcred(receiver.as_fd()).unwrap();
     drop(sender);
     assert_eq!(recv_with_credentials(receiver.as_fd()).unwrap(), Received::Eof);
-}
-
-#[skuld::test]
-fn peer_credentials_name_the_process_that_made_the_pair() {
-    let (a, _b) = UnixStream::pair().unwrap();
-    assert_eq!(peer_credentials(a.as_fd()).unwrap(), Creds::own_effective());
 }

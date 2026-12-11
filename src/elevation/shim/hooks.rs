@@ -17,8 +17,8 @@ use std::path::PathBuf;
 pub enum Gate {
     /// Before the shim connects to cosca's socket.
     BeforeConnect,
-    /// After it connected and before it reads who cosca is.
-    BeforeIdentity,
+    /// After it connected, before it opens the owner watch.
+    BeforeOwnerWatch,
     /// After the answer `A`, before anything the start needs.
     AfterAnswer,
     /// After everything the clone needs, right before the clone.
@@ -37,7 +37,7 @@ impl Gate {
     pub fn name(self) -> &'static str {
         match self {
             Gate::BeforeConnect => "before-connect",
-            Gate::BeforeIdentity => "before-identity",
+            Gate::BeforeOwnerWatch => "before-owner-watch",
             Gate::AfterAnswer => "after-answer",
             Gate::BeforeClone => "before-clone",
             Gate::BeforeAbandon => "before-abandon",

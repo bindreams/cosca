@@ -5,6 +5,7 @@ use crate::elevation::shim::hooks::{Gate, Inject};
 use crate::elevation::shim::link::fake_shim::my_euid;
 use crate::elevation::shim::link::probe::LinkEvent;
 use crate::elevation::shim::link::KillOutcome;
+use crate::elevation::shim::protocol::Refusal;
 use crate::test_groups::{namespaces, Group};
 
 /// The shim's stderr lines.
@@ -14,25 +15,10 @@ fn stderr_lines(stderr: &str) -> Vec<&str> {
 
 /// Runs `spec` held after it connects until cosca has accepted it, and returns its end.
 fn run_after_accept(rig: &ShimRig, spec: Spec) -> rig::Finished {
-    let mut run = rig.spawn(spec.gate(Gate::BeforeIdentity));
+    let mut run = rig.spawn(spec.gate(Gate::BeforeOwnerWatch));
     rig.link.expect_event(LinkEvent::Accepted);
-    run.release(Gate::BeforeIdentity);
+    run.release(Gate::BeforeOwnerWatch);
     run.finish()
-}
-
-#[skuld::test]
-fn wrong_identity_is_refused_before_hello_and_not_started() {
-    let rig = ShimRig::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let marker = tmp.path().join("ran");
-    // The listener is this process, whatever argv says.
-    let done = run_after_accept(&rig, marker_program(&marker).cosca_pid(std::process::id() ^ 1));
-    assert_eq!(done.code, Some(122), "{}", done.stderr);
-    assert_eq!(stderr_lines(&done.stderr).len(), 1, "{}", done.stderr);
-    assert!(done.stderr.contains("(exit 122)"), "{}", done.stderr);
-    assert!(!done.logged("hello sent"), "{:#?}", done.lines);
-    assert_eq!(rig.link.link.wait().unwrap(), not_started_unconnected());
-    assert!(!marker.exists(), "the program ran");
 }
 
 #[skuld::test]
@@ -48,14 +34,23 @@ fn missing_proc_is_refused_and_says_proc_must_be_mounted(#[fixture(namespaces)] 
 }
 
 #[skuld::test]
-fn wrong_euid_is_refused() {
+fn an_answer_whose_euid_is_not_argvs_is_refused() {
     let rig = ShimRig::new();
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("ran");
-    let done = run_after_accept(&rig, marker_program(&marker).cosca_euid(my_euid() + 1));
+    // cosca answers with its own euid; argv names another.
+    let done = rig.run_to_end(marker_program(&marker).cosca_euid(my_euid() + 1));
     assert_eq!(done.code, Some(122), "{}", done.stderr);
-    assert!(!done.logged("hello sent"), "{:#?}", done.lines);
-    assert_eq!(rig.link.link.wait().unwrap(), not_started_unconnected());
+    assert_eq!(stderr_lines(&done.stderr).len(), 1, "{}", done.stderr);
+    assert!(done.stderr.contains("(exit 122)"), "{}", done.stderr);
+    assert!(done.logged("the answer was not written by cosca"), "{:#?}", done.lines);
+    assert_eq!(
+        rig.link.link.wait().unwrap(),
+        LinkOutcome::NotStarted(NotStarted {
+            shim_connected: true,
+            cause: NotStartedCause::ShimRefused(Refusal::NotCosca),
+        })
+    );
     assert!(!marker.exists(), "the program ran");
 }
 
@@ -64,11 +59,11 @@ fn answer_n_never_starts_the_program() {
     let rig = ShimRig::new();
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("ran");
-    let mut run = rig.spawn(marker_program(&marker).gate(Gate::BeforeIdentity));
+    let mut run = rig.spawn(marker_program(&marker).gate(Gate::BeforeOwnerWatch));
     rig.link.expect_event(LinkEvent::Accepted);
     // The start is refused while the shim is queued: it will be answered `N`.
     assert_eq!(rig.link.link.kill().unwrap(), KillOutcome::RefusedStart);
-    run.release(Gate::BeforeIdentity);
+    run.release(Gate::BeforeOwnerWatch);
     let done = run.finish();
     assert_eq!(done.code, Some(125), "{}", done.stderr);
     assert!(done.logged("first byte: N"), "{:#?}", done.lines);
@@ -105,7 +100,7 @@ fn refusal_codes_and_stderr_lines() {
     };
     let nowhere = tempfile::tempdir().unwrap();
     rig_for(Spec::sh("true").flag("--cosca-elevation-shim=2"), 120, true);
-    rig_for(Spec::sh("true").cosca_pid(std::process::id() ^ 1), 122, true);
+    rig_for(Spec::sh("true").cosca_euid(my_euid() + 1), 122, true);
     rig_for(Spec::sh("true").dir(&nowhere.path().join("gone")), 124, true);
     rig_for(Spec::sh("true").exhaust_fds(), 116, true);
     rig_for(

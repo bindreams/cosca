@@ -1,9 +1,8 @@
-//! Everything up to the answer: the connection, who cosca is, the owner watch, hello, and the
-//! answer.
+//! Everything up to the answer: the connection, the owner watch, hello, and the answer.
 //!
-//! Nothing is written until the listener is verified and the owner watch is open. A refusal before
-//! hello writes nothing, so cosca, which answers a connection only after hello, never sees it, and
-//! the outcome there is always "not started, shim not connected".
+//! Nothing is written until the owner watch is open. A refusal before hello writes nothing, so
+//! cosca, which answers a connection only after hello, never sees it, and the outcome there is
+//! always "not started, shim not connected".
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -16,7 +15,7 @@ use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use super::fds::{readable_now, wait_readable};
 use super::{Exit, Shim};
 use crate::elevation::shim::codes;
-use crate::elevation::shim::creds::{peer_credentials, recv_with_credentials, set_passcred, Received};
+use crate::elevation::shim::creds::{recv_with_credentials, set_passcred, Received};
 use crate::elevation::shim::hooks::Inject;
 use crate::elevation::shim::link::SOCKET_NAME;
 use crate::elevation::shim::owner_watch::OwnerPidfdFailure;
@@ -80,20 +79,6 @@ impl Shim {
         Ok(())
     }
 
-    /// The listener's pid and euid must be cosca's, as argv says.
-    pub(super) fn verify_listener(&mut self, args: &ShimArgs) -> Result<(), Exit> {
-        let creds = peer_credentials(self.conn().as_fd()).map_err(|e| {
-            self.refuse(
-                codes::NOT_COSCA,
-                &format!("cannot read the listener's credentials: {}", crate::error::Report(&e)),
-            )
-        })?;
-        if creds.pid != args.cosca_pid as i32 || creds.uid != args.cosca_euid {
-            return Err(self.refuse(codes::NOT_COSCA, "the listener's pid or euid is not cosca's"));
-        }
-        Ok(())
-    }
-
     /// Opens the owner watch: a pidfd on cosca's pid, before hello. cosca answers only after it has
     /// read the hello, and the answer's credentials name cosca's pid, so cosca was alive after
     /// this open and the pidfd names it.
@@ -121,7 +106,7 @@ impl Shim {
             };
             self.refuse(failure.exit_code(), why)
         })?;
-        self.log.line(format_args!("owner verified pid={}", args.cosca_pid));
+        self.log.line(format_args!("owner watch opened pid={}", args.cosca_pid));
         Ok(owner)
     }
 

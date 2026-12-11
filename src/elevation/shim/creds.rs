@@ -135,27 +135,6 @@ pub(crate) fn recv_with_credentials(fd: BorrowedFd<'_>) -> io::Result<Received> 
     Ok(Received::Byte(data, creds))
 }
 
-/// `SO_PEERCRED`: the pid, euid and egid of the process that made the listener.
-pub(crate) fn peer_credentials(fd: BorrowedFd<'_>) -> io::Result<Creds> {
-    // SAFETY: an all-zero `ucred` is valid.
-    let mut ucred: libc::ucred = unsafe { zeroed() };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `ucred` and `len` are valid for the call.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut ucred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(ucred.into())
-}
-
 /// Asks the kernel to attach the sender's credentials to what this socket receives.
 pub(crate) fn set_passcred(fd: BorrowedFd<'_>) -> io::Result<()> {
     rustix::net::sockopt::set_socket_passcred(fd, true).map_err(io::Error::from)
