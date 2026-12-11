@@ -293,3 +293,66 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
     assert_eq!(envp_strings(&exec.program.envp), ordinary, "the program's exec");
     assert_eq!(envp_strings(&exec.shell.envp), ordinary, "the /bin/sh retry");
 }
+
+/// A held child runs every other step before its hold, which closes the close-on-exec descriptors: the fd
+/// map's descriptor reaches the program.
+///
+/// Mutant: the hold runs before the fd map (its walk closes the map's source, and the map's step fails).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_held_child_runs_every_step_before_its_hold() {
+    use std::os::fd::AsFd;
+
+    use crate::child::spawn::fork_exec::{self, CloneOptions, Handlers, StepFailure};
+    use crate::child::spawn::hold::{self, HeldOutcome, Hold};
+    use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
+
+    let mut steps = InChild::default();
+    let (mut mapped_read, mapped_write) = std::io::pipe().expect("pipe");
+    // A number above every descriptor open here.
+    let mapped_fd = mapped_read.as_raw_fd() + 8;
+    fd_map::install(&mut steps, BTreeMap::from([(mapped_fd, OwnedFd::from(mapped_write))]))
+        .expect("install the mapping");
+    let gate = super::super::fork_spawn::prepare_hold(&crate::identity::HostKernel, &mut steps).expect("the hold");
+    let script = format!("echo mapped > /dev/fd/{mapped_fd}");
+    let program = fork_exec::fork_exec_tests::program("/bin/sh", &["sh", "-c", &script], &[]);
+    let keep_off = steps.mapped_fds();
+    let lock = super::super::spawn_lock();
+    // SAFETY: this thread holds `spawn_lock`; the steps are `InChild`'s.
+    let spawned = unsafe {
+        fork_exec::spawn(
+            CloneOptions {
+                kind: CloneKind::Plain,
+                handlers: Handlers::Reset,
+                parent_end: Some(gate.as_raw_fd()),
+            },
+            fork_with_pidfd,
+            &program,
+            &keep_off,
+            &mut |reporter| {
+                steps.run(reporter).map_err(|failed| StepFailure {
+                    kind: 1,
+                    value: failed.error.raw_os_error().unwrap_or(libc::EINVAL) as u16,
+                })
+            },
+            126,
+        )
+    }
+    .unwrap_or_else(|e| panic!("the held spawn failed: {e:?}"));
+    // The parent's copies, the hold's among them.
+    drop(steps);
+    drop(lock);
+    let fork_exec::Spawned { child, mut status } = spawned;
+    let outcome = hold::await_held(gate.as_fd(), &mut status, child.pidfd.as_fd());
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    let mut wait = Hold::new(gate, status, child.pid as u32)
+        .release()
+        .expect("the release");
+    crate::os_process::drive::run_until_done(&mut wait)
+        .expect("the wait")
+        .expect("the program started");
+    let mut mapped = String::new();
+    mapped_read.read_to_string(&mut mapped).expect("read the mapped pipe");
+    assert_eq!(mapped, "mapped\n", "the fd map lands the pipe on fd {mapped_fd}");
+    assert_eq!(crate::test_support::exit_status(&child), 0);
+}

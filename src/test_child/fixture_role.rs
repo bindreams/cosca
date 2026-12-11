@@ -54,6 +54,8 @@ static ROLES: &[&FixtureRole] = &[
     &super::signal_tree::LEAF,
     #[cfg(target_os = "linux")]
     &super::zombie_leader_root::ROLE,
+    #[cfg(target_os = "linux")]
+    &super::held_parent::ROLE,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]

@@ -21,14 +21,14 @@ type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 type ReportingSteps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
 
 /// The exec of the file `path`, found as a spawn finds it, with `argv` and exactly the environment `env`.
-fn program(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Program {
+pub(crate) fn program(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Program {
     let mut cmd = Command::new();
     cmd.executable(path).args(argv);
     let env = env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v)));
     crate::test_support::program(&cmd, env.collect())
 }
 
-fn tool(path: &str) -> Program {
+pub(crate) fn tool(path: &str) -> Program {
     program(path, &[path], &[])
 }
 
@@ -387,7 +387,7 @@ thread_local! {
 
 /// A fork that first makes a child which never execs and holds a copy of every descriptor the spawn
 /// has made so far, the status pipe's write end among them: another thread's fork-without-exec.
-unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
+pub(crate) unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract; the holder pauses for ever, which is async-signal-safe.
     match unsafe { fork_with_pidfd(CloneKind::Plain) }? {
         Fork::Child => loop {
@@ -400,8 +400,13 @@ unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
     unsafe { fork_with_pidfd(kind) }
 }
 
+/// The pid of the holder [`holder_then_fork`] made on this thread, while it lives.
+pub(crate) fn holder_pid() -> Option<libc::pid_t> {
+    HOLDER.with(|h| h.borrow().as_ref().map(|holder| holder.pid))
+}
+
 /// Ends the holder when the test does.
-struct Holder;
+pub(crate) struct Holder;
 
 impl Drop for Holder {
     fn drop(&mut self) {
@@ -866,4 +871,30 @@ fn a_report_to_a_parent_that_stopped_reading_is_no_error_and_leaves_no_sigpipe()
         0,
         "the mask the child inherited is back: {dump}"
     );
+}
+
+/// A moved channel keeps what the old pipe said before the move, also what was still unread in it, and
+/// reads on from the new pipe without blocking: the old pipe's end is the move, not the channel's end.
+///
+/// Mutants: the move does not read the old pipe first (the report is lost); the old pipe's end stays the
+/// answer; the new read end blocks.
+#[skuld::test]
+fn a_moved_channel_keeps_the_old_records_and_reads_on_from_the_new_pipe() {
+    let (mut status, old) = channel(CloneKind::Plain, &[]).expect("a channel");
+    write_record(&old, Record::Reported(7));
+    drop(old);
+    let (new_read, new_write) = std::io::pipe().expect("a pipe");
+    status.move_to(OwnedFd::from(new_read)).expect("the move");
+    assert_eq!(status.reported(), Some(7), "the report written before the move");
+    assert_nonblocking(&status);
+    assert_eq!(
+        status.progress().unwrap(),
+        Progress::Pending,
+        "the old pipe's end is the move"
+    );
+    let new_write = OwnedFd::from(new_write);
+    write_record(&new_write, Record::Ready);
+    assert_eq!(status.progress().unwrap(), Progress::Ready);
+    drop(new_write);
+    assert_eq!(status.progress().unwrap(), Progress::Ended { ready: true });
 }

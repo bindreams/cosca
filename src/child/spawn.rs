@@ -2854,6 +2854,11 @@ pub(crate) mod fork_exec;
 #[path = "spawn/fork_spawn.rs"]
 mod fork_spawn;
 
+// Linux: the held spawn's hold before the `execve`, an in-child step on the fork-exec core.
+#[cfg(target_os = "linux")]
+#[path = "spawn/hold.rs"]
+pub(crate) mod hold;
+
 // A failed spawn's answer to whether the program could have started.
 #[path = "spawn/failure.rs"]
 pub(crate) mod failure;

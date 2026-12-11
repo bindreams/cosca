@@ -13,7 +13,10 @@
 //!    into the caller's descriptor;
 //! 6. keep the fd marker open across `exec` (macOS);
 //! 7. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
-//! 8. macOS, a start-suspended spawn only: the exec, last ([`SuspendedExec`]).
+//! 8. macOS, a start-suspended spawn only: the exec, last ([`SuspendedExec`]);
+//! 9. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
+//!    descriptors the `execve` would, so it runs after every step that uses one, and waits for the
+//!    release.
 //!
 //! On Linux the first step that fails is a record on the core's status channel, whose write end is on
 //! none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`); cgroup self-placement reports
@@ -38,6 +41,8 @@ use std::os::unix::process::CommandExt;
 use super::fd_map;
 #[cfg(target_os = "linux")]
 use super::fork_exec::Reporter;
+#[cfg(target_os = "linux")]
+use super::hold::HoldStep;
 #[cfg(target_os = "macos")]
 use super::program::Program;
 
@@ -64,6 +69,9 @@ pub(crate) struct InChild {
     fd_map: Option<fd_map::Plan>,
     #[cfg(target_os = "macos")]
     exec: Option<SuspendedExec>,
+    /// Linux: the hold before the `execve`, which owns the child's ends of its descriptors.
+    #[cfg(target_os = "linux")]
+    hold: Option<HoldStep>,
 }
 
 /// The step of [`InChild::run`] that failed.
@@ -84,6 +92,8 @@ pub(crate) enum Step {
     FdMap,
     #[cfg(target_os = "macos")]
     ExecSuspended,
+    #[cfg(target_os = "linux")]
+    Hold,
 }
 
 impl Step {
@@ -168,6 +178,13 @@ impl InChild {
     pub(super) fn exec_suspended(&mut self, exec: SuspendedExec) {
         debug_assert!(self.exec.is_none(), "a spawn execs once");
         self.exec = Some(exec);
+    }
+
+    /// Linux: hold the child before its `execve` until the release, as the last step.
+    #[cfg(target_os = "linux")]
+    pub(super) fn hold(&mut self, step: HoldStep) {
+        debug_assert!(self.hold.is_none(), "a spawn holds its child once");
+        self.hold = Some(step);
     }
 
     /// Register the hook on `cmd`, unless there is no step. The hook owns every descriptor the steps
@@ -255,6 +272,12 @@ impl InChild {
         if let Some(exec) = &self.exec {
             // SAFETY: this is the forked child, after every other step.
             return Err(Step::ExecSuspended.failed(unsafe { exec.run() }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(step) = &self.hold {
+            // SAFETY: this is the forked child, after every other step.
+            unsafe { super::hold::hold(step, reporter) }
+                .map_err(|errno| Step::Hold.failed(io::Error::from_raw_os_error(errno)))?;
         }
         Ok(())
     }

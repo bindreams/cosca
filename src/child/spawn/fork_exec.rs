@@ -9,7 +9,8 @@
 //! # What the parent can know
 //!
 //! The parent reads the channel without blocking ([`Status::progress`]) and never waits for its end:
-//! another thread's fork-without-exec may hold a copy of the write end for as long as it lives.
+//! another thread's fork-without-exec may hold a copy of the write end for as long as it lives. A
+//! channel the child moved (below, "The held spawn") is the exception.
 //!
 //! - A failure record means the program did not start: the reset of [`Handlers::Reset`] failed, a step
 //!   failed, or the `execve` failed.
@@ -31,6 +32,15 @@
 //! With [`CloneKind::Vfork`] the kernel holds the parent until the child's `execve` or exit, so every
 //! record the child writes is in the channel when [`spawn`] returns; with [`CloneKind::Plain`] the
 //! caller reads the channel as it runs on.
+//!
+//! # The held spawn
+//!
+//! The held spawn clones with [`CloneKind::Plain`] and [`Handlers::Reset`], and its last step holds the
+//! child before the `execve` until the parent releases it (`child::spawn::hold`). That step moves the
+//! channel ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the
+//! parent, which reads on from it ([`Status::move_to`]). The child is single-threaded and never forks,
+//! so its copy is the new pipe's only write end: the end means its `execve` happened or it ended, and
+//! the parent may wait for it.
 //!
 //! # Before the steps
 //!
@@ -57,7 +67,7 @@
 //! reads libc's cached thread id (`raise`, `abort`, `pthread_*`). `steps` is bound by this too, and so
 //! is every function it calls. The core's own child code makes only `close`, `write`, `rt_sigprocmask`,
 //! `rt_sigpending`, `rt_sigtimedwait`, `rt_sigaction`, libc's `sigaction`, `execve` and `_exit`, and
-//! calls `steps`. The program is not searched for in the child (libc's `execvp` is not async-signal-safe:
+//! calls `steps`; [`Reporter::move_channel`], when a step calls it, adds `pipe2` and `dup3`. The program is not searched for in the child (libc's `execvp` is not async-signal-safe:
 //! it calls `getenv`, and an older glibc's allocates past its stack cutoff, so a lock another thread held
 //! at the clone could deadlock the child): the parent finds the file, and the child `execve`s that one
 //! file, with no `/bin/sh` retry of `ENOEXEC`. Any failure of the `execve` (`ENOENT` for a file removed
@@ -276,6 +286,26 @@ impl Status {
     pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
         self.read.as_fd()
     }
+
+    /// Reads on from `read`, the pipe the child moved the channel onto ([`Reporter::move_channel`]), once
+    /// the child has sent it. Reads what the old pipe holds first, without waiting for its end: the child
+    /// wrote its records there before the send. The old pipe's end, read now or before, means "moved", so
+    /// it is not kept as the channel's end. The ready record and the first report are kept. `Err` is a
+    /// garbled old pipe's ([`progress`](Self::progress)), or the failure to make `read` non-blocking; the
+    /// old pipe is kept then.
+    pub(crate) fn move_to(&mut self, read: OwnedFd) -> io::Result<()> {
+        let drained = self.progress()?;
+        debug_assert!(
+            !matches!(drained, Progress::Failed(_)),
+            "a child that sent its channel failed before it: {drained:?}"
+        );
+        crate::pipe::set_nonblocking(&read)?;
+        self.read = read;
+        if let Some(Progress::Ended { .. }) = self.settled {
+            self.settled = None;
+        }
+        Ok(())
+    }
 }
 
 /// The channel: a close-on-exec pipe, both ends moved out of the stdio slots, the read end
@@ -366,9 +396,66 @@ pub(crate) struct Spawned {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reporter {
     fd: RawFd,
+    /// The exit code of a child whose step failed, which [`move_channel`](Self::move_channel) ends with.
+    step_exit: libc::c_int,
 }
 
 impl Reporter {
+    /// The number of the channel's write end, which no step may close or replace before the `execve`.
+    pub(crate) fn fd(self) -> RawFd {
+        self.fd
+    }
+
+    /// Moves the channel onto a pipe this child makes, so that this child's is the only write end and the
+    /// channel's end says exactly that its `execve` happened or it ended. Makes the pipe (close-on-exec),
+    /// hands its read end to `send`, closes the read end, then `dup3`s the new write end onto the channel's
+    /// number (closing this child's copy of the old write end) and closes the new number. Every record
+    /// written from then on, the ready record among them, goes to the new pipe.
+    ///
+    /// `Err` is the errno of the pipe or of `send`, given before anything was sent: the old channel is
+    /// intact, and the step fails on it. A `dup3` that fails after the send writes a step failure of `kind`
+    /// on the new pipe, which the parent now reads, and the child exits with the core's step code.
+    ///
+    /// # Safety
+    ///
+    /// Called only in the child of the clone, by a step, which the child's contract binds; so is `send`.
+    pub(crate) unsafe fn move_channel(
+        self,
+        kind: u8,
+        send: &mut dyn FnMut(RawFd) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        // SAFETY: raw system calls on descriptors this child owns, and the calling thread's errno.
+        unsafe {
+            let errno = || *libc::__errno_location();
+            let mut ends = [0 as RawFd; 2];
+            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) == -1 {
+                return Err(errno());
+            }
+            let [read, write] = ends;
+            let sent = send(read);
+            libc::close(read);
+            if let Err(e) = sent {
+                libc::close(write);
+                return Err(e);
+            }
+            let moved = loop {
+                if libc::dup3(write, self.fd, libc::O_CLOEXEC) != -1 {
+                    break Ok(());
+                }
+                if errno() != libc::EINTR {
+                    break Err(errno());
+                }
+            };
+            if let Err(e) = moved {
+                // A record that cannot be written is lost; the child ends either way.
+                write_record(write, Record::Step(StepFailure { kind, value: e as u16 })).unwrap_or(());
+                libc::_exit(self.step_exit)
+            }
+            libc::close(write);
+            Ok(())
+        }
+    }
+
     /// Writes a report record, which the parent reads as [`Status::reported`]. The write never kills the
     /// child with `SIGPIPE` and leaves its signal state as it found it (see the module docs); a broken
     /// pipe is `Ok`: nobody reads, and the program runs, as with the ready record. `Err` is the errno of
@@ -559,7 +646,7 @@ unsafe fn run_child(
                 libc::_exit(step_exit)
             }
         }
-        if let Err(failure) = steps(Reporter { fd: write }) {
+        if let Err(failure) = steps(Reporter { fd: write, step_exit }) {
             // A record that cannot be written is lost; the child ends either way.
             write_record(write, Record::Step(failure)).unwrap_or(());
             libc::_exit(step_exit)
@@ -654,4 +741,4 @@ unsafe fn kernel_sigaction(
 
 #[cfg(test)]
 #[path = "fork_exec_tests.rs"]
-mod fork_exec_tests;
+pub(crate) mod fork_exec_tests;
