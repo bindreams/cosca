@@ -19,9 +19,9 @@ pub enum Gate {
     BeforeConnect,
     /// After it connected and before it reads who cosca is.
     BeforeIdentity,
-    /// After the answer `A`, before the owner re-check and the clone.
+    /// After the answer `A`, before anything the start needs.
     AfterAnswer,
-    /// After the owner re-check and everything the clone needs, right before the clone.
+    /// After everything the clone needs, right before the clone.
     BeforeClone,
     /// After the clone, when the start must not go on and the held child is about to be killed.
     BeforeAbandon,
@@ -62,7 +62,7 @@ pub enum Inject {
     StealReap,
     /// A host thread of the shim reaps with `waitpid(-1)` once released.
     ReapingHostThread,
-    /// The `poll` of an owner re-check fails: `RLIMIT_NOFILE`'s soft limit is 0 around it, and the
+    /// The `poll` of the owner check fails: `RLIMIT_NOFILE`'s soft limit is 0 around it, and the
     /// kernel answers `EINVAL` to a `poll` of more descriptors than that.
     OwnerPollFails,
     /// The child asks `PR_SET_PDEATHSIG` for a signal that does not exist, which the kernel refuses

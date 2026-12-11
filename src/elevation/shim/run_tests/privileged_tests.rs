@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::process::Stdio;
 
-use super::owner_tests::{assert_never_started, owned_by};
+use super::owner_tests::{assert_never_started, assert_never_started_after_the_clone, owned_by};
 use super::rig::Owner;
 use super::*;
 use crate::elevation::shim::hooks::{Gate, Inject};
@@ -98,7 +98,7 @@ fn owner_reaped_and_reused_after_a_is_123(#[fixture(namespaces)] _group: &Group)
     let mut stranger = Stranger::take_pid(owner.pid);
     run.release(Gate::AfterAnswer);
     let done = run.finish();
-    assert_never_started(&done, &marker, 123);
+    assert_never_started_after_the_clone(&done, &marker, 123);
     assert!(stranger.echoes(), "the stranger was touched");
 }
 

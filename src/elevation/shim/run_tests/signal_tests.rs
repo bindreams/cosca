@@ -240,7 +240,7 @@ fn a_signal_after_the_answer_and_before_the_start_is_not_started() {
         );
         assert_eq!(done.code, Some(124), "{signal:?}: {}", done.stderr);
         assert!(done.stderr.contains("(exit 124)"), "{signal:?}: {}", done.stderr);
-        assert!(!done.logged("forked child"), "{signal:?}: {:#?}", done.lines);
+        assert!(done.logged("held child reaped"), "{signal:?}: {:#?}", done.lines);
         assert!(!ran, "{signal:?}: the program ran");
     }
 }
