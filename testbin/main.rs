@@ -1217,6 +1217,39 @@ fn main() {
             let status = child.wait().expect("wait for `true`");
             assert!(status.success(), "the elevated `true` failed: {status:?}");
         }
+        // `tests/elevation.rs`: `elevate-without-terminal <sudo|doas> <program…>` starts a session of its own, which
+        // has no controlling terminal, and runs the program elevated through that tool with `Auth::Interactive` and
+        // this process's stdio. Prints `exit=<the tool's exit code>`, then `stdin=<the rest of its stdin, {:?}>`.
+        #[cfg(unix)]
+        "elevate-without-terminal" => {
+            // SAFETY: setsid has no preconditions; it fails only in a process group leader.
+            assert!(
+                unsafe { libc::setsid() } != -1,
+                "setsid: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(
+                std::fs::File::open("/dev/tty").is_err(),
+                "precondition: /dev/tty opens after setsid, so this session has a terminal"
+            );
+            let backend = match args[2].as_str() {
+                "sudo" => cosca::elevation::Backend::Sudo,
+                "doas" => cosca::elevation::Backend::Doas,
+                other => panic!("elevate-without-terminal: expected sudo or doas, got {other:?}"),
+            };
+            let mut c = cosca::Command::new();
+            c.args(&args[3..])
+                .elevation_backend(backend)
+                .elevation_auth(cosca::elevation::Auth::Interactive);
+            let status = c.status().expect("the elevated spawn");
+            outln!(
+                "exit={}",
+                status.code().expect("the tool exited, not killed by a signal")
+            );
+            let mut rest = Vec::new();
+            std::io::stdin().read_to_end(&mut rest).expect("read stdin");
+            outln!("stdin={:?}", String::from_utf8_lossy(&rest));
+        }
         // `tests/elevation_pkexec_version.rs`: a `Backend::Pkexec` + `Auth::Gui` spawn of
         // `/bin/true`, from a non-root uid, reported as `OK stripped_env=[…]` or
         // `UNSUPPORTED <detail>`. The test gives this process a `PATH` holding only a fake pkexec.

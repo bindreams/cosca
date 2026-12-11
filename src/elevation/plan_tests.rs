@@ -212,11 +212,10 @@ fn windows_accepts_only_interactive_and_gui() {
     ));
 }
 
-/// `Interactive` leaves authentication to the tool's policy, which may need no terminal (a
-/// `NOPASSWD` rule, a cached ticket, an askpass helper), so the planner elevates whether or not
-/// this run has one.
+/// `Interactive` is planned for `sudo`, `doas` and `Auto`: the tool's policy decides whether a
+/// prompt is needed.
 ///
-/// Mutant: the planner refuses `Interactive` with no controlling terminal.
+/// Mutant: the planner refuses `Interactive`.
 #[skuld::test]
 fn interactive_is_planned_for_each_tool() {
     for backend in [Backend::Sudo, Backend::Doas, Backend::Auto] {

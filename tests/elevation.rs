@@ -164,6 +164,75 @@ fn posix_askpass_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
     );
 }
 
+/// Runs `cosca_testbin elevate-without-terminal <backend> <program…>` with `stdin` on its stdin and returns its
+/// stdout and stderr. Its stdout is the program's, then `exit=<the tool's exit code>` and `stdin=<what the tool
+/// left unread>`. The testbin starts a session of its own, has no controlling terminal (it fails if `/dev/tty`
+/// opens), and runs the program elevated with `Auth::Interactive` and its stdio inherited.
+#[cfg(unix)]
+fn elevate_without_terminal(backend: &str, program: &[&str], stdin: &[u8]) -> (String, String) {
+    let mut argv = vec![
+        testbin().into_os_string(),
+        "elevate-without-terminal".into(),
+        backend.into(),
+    ];
+    argv.extend(program.iter().map(std::ffi::OsString::from));
+    let mut c = common::command(common::Console::Hidden);
+    c.args(argv);
+    c.stdin(cosca::Stdio::pipe()).unwrap();
+    c.stdout(cosca::Stdio::pipe()).unwrap();
+    c.stderr(cosca::Stdio::pipe()).unwrap();
+    let mut child = c.spawn().expect("spawn cosca_testbin elevate-without-terminal");
+    let out = child.communicate(Some(stdin)).expect("communicate");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "elevate-without-terminal failed ({:?}):\nstdout:\n{stdout}stderr:\n{stderr}",
+        out.status
+    );
+    (stdout, stderr)
+}
+
+/// With no terminal, `Auth::Interactive` leaves the decision to `sudo`: a `NOPASSWD` rule (the lane's, for `id`)
+/// runs the program.
+#[cfg(unix)]
+#[skuld::test]
+fn posix_interactive_without_a_terminal_runs_a_nopasswd_rule(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let (stdout, stderr) = elevate_without_terminal("sudo", &["id", "-u"], b"");
+    assert_eq!(stdout, "0\nexit=0\nstdin=\"\"\n", "stderr:\n{stderr}");
+}
+
+/// With no terminal, `sudo` under `Auth::Interactive` cannot ask for the password the lane's rule for `whoami`
+/// needs: it exits non-zero with its own message, does not run the program, and leaves the caller's stdin unread.
+#[cfg(unix)]
+#[skuld::test]
+fn posix_interactive_without_a_terminal_fails_as_the_tool_and_leaves_stdin(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let input = "data for the elevated program\n";
+    let (stdout, stderr) = elevate_without_terminal("sudo", &["whoami"], input.as_bytes());
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [exit, left] = lines[..] else {
+        panic!("expected only the exit and stdin lines (no program output):\n{stdout}stderr:\n{stderr}");
+    };
+    assert_ne!(exit, "exit=0", "sudo ran `whoami` with no password:\n{stderr}");
+    assert_eq!(left, format!("stdin={input:?}"), "sudo read the caller's stdin");
+    // Classic sudo: "a terminal is required to read the password"; sudo-rs: "A terminal is required to authenticate".
+    assert!(
+        stderr.to_lowercase().contains("terminal is required"),
+        "not sudo's own no-terminal refusal:\n{stderr}"
+    );
+}
+
+/// With no terminal, `Auth::Interactive` leaves the decision to `doas`: the lane's `nopass` rule runs the program.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn doas_interactive_without_a_terminal_runs_a_nopass_rule(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let (stdout, stderr) = elevate_without_terminal("doas", &["id", "-u"], b"");
+    assert_eq!(stdout, "0\nexit=0\nstdin=\"\"\n", "stderr:\n{stderr}");
+}
+
 // (POSIX) kill() on a non-contained elevated long-lived child is the typed Unkillable, with
 // the payload still alive, and dropping the child RETURNS (no hang).
 //

@@ -46,9 +46,17 @@ pub enum ElevationErrorKind {
     #[error("no usable elevation backend is available")]
     BackendUnavailable,
     /// POSIX: the [`Auth::Stdin`](crate::elevation::Auth::Stdin) password could not be written
-    /// to `sudo -S` in full. Windows: the `runas` launch failed. A tool that refuses the
-    /// credentials (a wrong password, `sudo -n` with no cached credential, no terminal to prompt
-    /// on) is not this: the tool reports it, on its stderr and in its exit status.
+    /// to `sudo -S` in full. Windows, one of:
+    ///
+    /// - COM could not be initialised, before the `runas` launch;
+    /// - `ShellExecuteEx(runas)` failed. Where the launch may have happened, a spawn returns this
+    ///   inside [`Error::MayHaveStarted`];
+    /// - `ShellExecuteEx(runas)` succeeded but returned no process handle. A spawn returns this
+    ///   inside [`Error::MayHaveStarted`]: the program may be running, and nothing tracks it.
+    ///
+    /// A tool that refuses the credentials (a wrong password, `sudo -n` with no cached credential,
+    /// no terminal to prompt on) is not this: the tool reports it, on its stderr and in its exit
+    /// status.
     #[error("elevation authentication failed")]
     AuthFailed,
     /// The UAC / GUI prompt was cancelled by the user (Windows `ERROR_CANCELLED`).
