@@ -106,9 +106,9 @@ async fn pause(step: Duration, deadline: Option<std::time::Instant>) {
     _ = crate::tokio::wait::arm_at(end, std::future::pending::<()>()).await;
 }
 
-/// No Windows `Waitable` asks for a recheck: there [`crate::os_process::OsProcess::exited`] never
-/// answers `Recheck`, nor does [`crate::os_process::child::OsChild::try_observe`]. It panics in every
-/// build: returning would have [`run`] look again at once, never pending.
+/// On Windows neither [`crate::os_process::OsProcess::exited`] nor
+/// [`crate::os_process::child::OsChild::try_observe`] answers `Recheck`. A return would have [`run`]
+/// look again at once, never pending.
 #[cfg(windows)]
 async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) {
     unreachable!("a Windows Waitable asked for a recheck");
