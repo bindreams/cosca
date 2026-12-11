@@ -342,8 +342,11 @@ pub(crate) fn block_until_drained(read_end: BorrowedFd<'_>, deadline: Option<Ins
 
 use crate::containment::fdmarker::{fd_pipe_info, pipe_fds_of, FdPipeInfoQuery, PipeQuery};
 
-/// Whether a descriptor of THIS process is the marker's write end. `false` when the kernel would
-/// not describe our descriptors, or `read_end` is not a pipe: the scan found no copy.
+/// Whether a descriptor of THIS process is the marker's write end. `false` also when the scan
+/// could not check: the kernel refused to describe our descriptors, `read_end` is not a pipe, or
+/// a descriptor's probe was refused. Each of those logs at `debug`, naming the query and the fd,
+/// so a debug log tells "could not check" from "checked, no copy". A sandboxed host may refuse
+/// these self-queries, so a refusal is not a broken contract.
 ///
 /// Exact rather than heuristic: the read end's `pipe_peerhandle` IS the write end's
 /// `pipe_handle`, so the comparison names one kernel object.
@@ -353,13 +356,42 @@ use crate::containment::fdmarker::{fd_pipe_info, pipe_fds_of, FdPipeInfoQuery, P
 /// the scan is not seen.
 fn holds_write_end(read_end: BorrowedFd<'_>) -> bool {
     let me = std::process::id();
-    let FdPipeInfoQuery::Found(info) = fd_pipe_info(me, read_end.as_raw_fd()) else {
-        return false;
+    let read_fd = read_end.as_raw_fd();
+    let info = match fd_pipe_info(me, read_fd) {
+        FdPipeInfoQuery::Found(info) => info,
+        FdPipeInfoQuery::Absent => {
+            log::debug!(
+                "marker write-end check skipped: PROC_PIDFDPIPEINFO for pid {me} read end fd {read_fd} found no pipe"
+            );
+            return false;
+        }
+        FdPipeInfoQuery::Denied => {
+            log::debug!(
+                "marker write-end check skipped: PROC_PIDFDPIPEINFO for pid {me} read end fd {read_fd} was refused"
+            );
+            return false;
+        }
     };
-    let PipeQuery::Found(fds) = pipe_fds_of(me) else {
-        return false;
+    let fds = match pipe_fds_of(me) {
+        PipeQuery::Found(fds) => fds,
+        PipeQuery::Gone => {
+            log::debug!("marker write-end check skipped: PROC_PIDLISTFDS for pid {me} found no such process");
+            return false;
+        }
+        PipeQuery::Denied => {
+            log::debug!("marker write-end check skipped: PROC_PIDLISTFDS for pid {me} was refused");
+            return false;
+        }
     };
-    fds.into_iter().filter(|&fd| fd != read_end.as_raw_fd()).any(
-        |fd| matches!(fd_pipe_info(me, fd), FdPipeInfoQuery::Found(other) if other.pipe_handle == info.pipe_peerhandle),
-    )
+    fds.into_iter()
+        .filter(|&fd| fd != read_fd)
+        .any(|fd| match fd_pipe_info(me, fd) {
+            FdPipeInfoQuery::Found(other) => other.pipe_handle == info.pipe_peerhandle,
+            // Closed since `pipe_fds_of` listed it: not a copy.
+            FdPipeInfoQuery::Absent => false,
+            FdPipeInfoQuery::Denied => {
+                log::debug!("marker write-end check incomplete: PROC_PIDFDPIPEINFO for pid {me} fd {fd} was refused");
+                false
+            }
+        })
 }
