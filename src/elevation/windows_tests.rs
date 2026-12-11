@@ -639,8 +639,8 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
 ///
-/// The `lpParameters` leg lands on the per-ELEMENT check, which is what can name `argument 1`, and
-/// is the line's only check. `verb_w`'s `wide_nul` has no failing input reachable from the public
+/// The `lpFile` leg lands on the batch gate, the program's only NUL check. The `lpParameters` leg
+/// lands on the per-ELEMENT check, which is what can name `argument 1`, and is the line's only check. `verb_w`'s `wide_nul` has no failing input reachable from the public
 /// builder (it is the literal `"runas"`), so it is not tested here.
 ///
 /// Run for both privilege levels because the check now sits above the short-circuit: an
@@ -758,6 +758,41 @@ fn launch_runas_refuses_an_absolute_argv0_batch_reached_through_normalisation_re
     for elevated in [false, true] {
         // Trailing dot; one trailing space; a file named `.bat`.
         for probe in [r"C:\t\setup.bat.", r"C:\t\setup.bat ", r"C:\t\.bat"] {
+            let mut c = crate::test_child::command(Console::Hidden);
+            c.args([probe, "a&calc"]).elevate();
+            let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+            assert!(
+                detail.contains("CVE-2024-24576"),
+                "elevated={elevated}, {probe:?}: {detail}"
+            );
+        }
+    }
+}
+
+/// A stream suffix whose last piece ends `.exe`/`.com` behind a batch-named piece passes
+/// `shell_file`, which reads the whole string's suffix, and is refused by the batch gate alone,
+/// which reads every stream piece. Why the elevated route keeps both gates.
+#[skuld::test]
+fn a_batch_behind_a_stream_suffix_is_refused_by_the_batch_gate_the_allowlist_passes() {
+    let probes = [
+        r"C:\x.bat:y.exe",
+        r"C:\x.bat.:y.exe",
+        // One space before the `:`.
+        r"C:\x.bat :y.exe",
+        r"C:\x.exe:p.bat:y.exe",
+        r"C:\x.cmd:y.com",
+        r"\\srv\sh\x.bat:y.exe",
+        r"C:\t\setup.bat:.exe",
+        r"\\?\C:\x.bat:y.exe",
+        r"\\?\UNC\srv\sh\x.bat:y.exe",
+        r"\\.\C:\x.bat:y.exe",
+    ];
+    for probe in probes {
+        assert!(
+            super::shell_file::reject_elevated_program(std::path::Path::new(probe)).is_ok(),
+            "premise: the allowlist passes {probe:?}"
+        );
+        for elevated in [false, true] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
             let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
@@ -936,41 +971,46 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
 }
 
 /// WHICH field a MULTI-poisoned request names. Every leg above poisons exactly one, so none of
-/// them pins the order: with the per-element argv loop running ahead of the program's own check,
-/// `args(["setup.bat\0junk", "x\0y"])` came back "argument 1" and never mentioned that the program
-/// path — the field deciding which image runs ELEVATED — is truncating too. NUL on the program
-/// path first, for attribution, as on the raw backend.
+/// them pins the order. The program's NUL is the batch gate's, which runs after the argument and
+/// directory checks, so either of those is named ahead of a poisoned program path.
 #[skuld::test]
-fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_cwd() {
+fn a_poisoned_argument_or_directory_is_named_before_a_poisoned_program_path() {
     for elevated in [false, true] {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.args([nul_between(r"C:\tools\setup.bat", "junk"), nul_between("x", "y")])
+        let mut by_argument = crate::test_child::command(Console::Hidden);
+        by_argument
+            .args([nul_between(r"C:\tools\setup.bat", "junk"), nul_between("x", "y")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => {
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput,
-                    "elevated={elevated}: expected the NUL refusal, got {e:?}"
-                );
-                assert!(
-                    e.to_string().contains("program path"),
-                    "elevated={elevated}: the program path outranks the other poisoned fields, got {e}"
-                );
+        let mut by_cwd = crate::test_child::command(Console::Hidden);
+        by_cwd
+            .args([nul_between(r"C:\tools\setup.bat", "junk")])
+            .current_dir(nul_between(r"C:\work", "junk"))
+            .elevate();
+        for (needle, c) in [("argument 1", &by_argument), ("working directory", &by_cwd)] {
+            match super::plan_runas(c, &win_host(elevated)) {
+                Err(Error::Io(e)) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "elevated={elevated}: expected the NUL refusal, got {e:?}"
+                    );
+                    assert!(
+                        e.to_string().contains(needle),
+                        "elevated={elevated}: the {needle} outranks the program path, got {e}"
+                    );
+                }
+                other => panic!(
+                    "elevated={elevated}: a truncating NUL must be refused, got {:?}",
+                    other.map(|_| "Ok")
+                ),
             }
-            other => panic!(
-                "elevated={elevated}: a truncating NUL must be refused, got {:?}",
-                other.map(|_| "Ok")
-            ),
         }
     }
 }
 
-/// The cwd leg of that same rule, which no test above reaches: each multi-field probe poisons the
-/// program too, so the program's own check short-circuits before `lpDirectory` is ever built. A
-/// clean `.bat` with a truncating `current_dir()` is a NUL the caller can fix, and "batch escaping
-/// is not implemented" would never mention that `lpDirectory` truncates as well.
+/// The batch gate must not jump ahead of a poisoned `current_dir()`. A clean `.bat` with a
+/// truncating `current_dir()` is a NUL the caller can fix, and "batch escaping is not implemented"
+/// would never mention that `lpDirectory` truncates as well.
 #[skuld::test]
 fn a_poisoned_working_directory_is_named_before_the_batch_gate() {
     for elevated in [false, true] {

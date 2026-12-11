@@ -248,7 +248,8 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::windows_raw::env_block::ensure_no_nul_wide;
+use crate::child::spawn::windows_raw::env_block::{debug_assert_no_nul_wide, ensure_no_nul_wide};
+use crate::child::spawn::windows_raw::to_wide_nul;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;
@@ -309,8 +310,9 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// `plan_runas`, not here.
 ///
 /// Fallible rather than a check at each call site, so the unchecked sink does not exist: every
-/// string field of the `SHELLEXECUTEINFOW` but `lpParameters` is built here. `what` names the field
-/// for the error. `lpParameters` is checked per argv element, in [`elevated_params`].
+/// string field of the `SHELLEXECUTEINFOW` but `lpFile` and `lpParameters` is built here. `what`
+/// names the field for the error. `lpFile`'s NUL is refused by the batch gate (`reject_batch_path`)
+/// and `lpParameters`'s per argv element, in [`elevated_params`].
 ///
 /// The predicate and its message come from the raw `CreateProcessW` backend rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
@@ -462,18 +464,11 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // Ahead of EVERY other field's check, including the per-element argv loop, because this is the
-    // field that decides which image runs ELEVATED: `C:\tools\setup` + NUL + `.bat` launches
-    // `C:\tools\setup`, a program the caller never named, and a request poisoning the program and
-    // an argument together would otherwise come back naming only `argument 1`. `reject_batch_path`
-    // below refuses an interior NUL too, but it runs after those fields, so this ordering is the
-    // elevated path's own.
-    let file_w = wide_nul("program path", program.as_os_str())?;
-
-    // Then EVERY remaining field, and only then the batch gate: a truncating argument or working
+    // EVERY field but the program's, and only then the batch gate: a truncating argument or working
     // directory is a defect the caller can fix, and "batch escaping is not implemented" would hide
     // it — a clean `.bat` next to a poisoned `current_dir()` would never mention that `lpDirectory`
-    // truncates too. `params` is checked per element, by index, inside `elevated_params`.
+    // truncates too. `params` is checked per element, by index, inside `elevated_params`. The
+    // program's NUL is the batch gate's.
     let params_w = elevated_params(argv)?;
     let dir = cmd
         .cwd()
@@ -488,14 +483,19 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
     // both refuse outright.
     //
-    // The batch gate judges the name Win32 resolves the token to — trailing dots and spaces, `..`
-    // collapse, drive and UNC and device roots, and data-stream pieces. The launch is `exefile`
-    // (`SEE_MASK_CLASSNAME`), which runs `HKCR\exefile\shell\runas\command` (`"%1" %*`) on
-    // `lpFile`. Measured only for an ELEVATED caller, which cosca never launches from: no App
-    // Paths, no bare-name search, `%` literal. The consent route an unelevated caller takes is
-    // unmeasured, so the rest is conservative (see `shell_file`): a fully qualified `.exe`/`.com`
-    // path, which leaves no extensionless name for `PATHEXT` to complete (whether it applies to a
-    // name already ending in `.exe` is unmeasured on every route), with no `"` or `%`, and a
+    // The two gates answer different questions, and neither covers the other. The batch gate asks
+    // which name Win32 resolves the token to — trailing dots and spaces, `..` collapse, drive and
+    // UNC and device roots, every data-stream piece — and refuses a NUL or a batch name there.
+    // `shell_file` asks whether `ShellExecuteEx` is left anything to resolve, reading the whole
+    // string's suffix: `C:\x.bat:y.exe` ends `.exe` and is fully qualified, so it passes
+    // `shell_file`, and only the batch gate refuses its `x.bat` piece.
+    //
+    // The launch is `exefile` (`SEE_MASK_CLASSNAME`), which runs `HKCR\exefile\shell\runas\command`
+    // (`"%1" %*`) on `lpFile`. Measured only for an ELEVATED caller, which cosca never launches
+    // from: no App Paths, no bare-name search, `%` literal. The consent route an unelevated caller
+    // takes is unmeasured, so `shell_file` is conservative: a fully qualified `.exe`/`.com` path,
+    // which leaves no extensionless name for `PATHEXT` to complete (whether it applies to a name
+    // already ending in `.exe` is unmeasured on every route), with no `"` or `%`, and a
     // `current_dir()` with no `%`. A relative or bare token is refused until the image is resolved
     // before the launch.
     let program_path = std::path::Path::new(program);
@@ -515,8 +515,9 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         Transition::ElevateWindows { .. } => {}
     }
 
+    debug_assert_no_nul_wide("program path", program.as_os_str());
     Ok(RunasStep::Launch(Box::new(RunasLaunch {
-        file_w,
+        file_w: to_wide_nul(program.as_os_str()),
         class_w: wide_nul("class", OsStr::new("exefile"))?,
         params_w,
         dir_w: dir,
