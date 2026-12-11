@@ -506,8 +506,13 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// The start-up connects the console before the child's own image runs any code (measured), so from then on
 /// the attach succeeds and the event is sent, though the start-up is not over. When the attach finds none,
 /// or fails as a child on this process's console fails it before its setup (Win32 error 31), the call reads
-/// the child once, through the handle it holds, to tell the two apart. The read of a child that has exited
-/// fails, so a read that succeeds was of a child that had not:
+/// the child once, through the handle it holds, to tell the two apart. A read that succeeds is taken to be of
+/// a child that had not exited. Measured, not promised: on native x64 Windows 11 24H2 (build 26100), over
+/// 10,000 exits per case, reads of an exiting child failed with `ERROR_PARTIAL_COPY` before its handle was
+/// signalled and never succeeded after. The cases were the child's own exit after start-up;
+/// `TerminateProcess` of a child that had not run, one just resumed, one held inside its start-up and one
+/// that had finished it; a start-up that failed in the loader; and `TerminateJobObject` during and after
+/// start-up. A child under a debugger and an ARM64 host were not measured. The call answers:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
