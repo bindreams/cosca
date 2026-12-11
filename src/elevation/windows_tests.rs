@@ -623,10 +623,7 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
     assert!(!w[..w.len() - 1].contains(&0), "no interior NUL in a clean value");
 }
 
-/// THE WIRING of the fallible call sites, not the helper. `wide_nul` being correct is worthless
-/// if a field is built by an inline `encode_wide().chain(once(0))` instead — reverting any single
-/// call site to that leaves the helper's own tests green, so this drives `plan_runas` and pins
-/// that the truncating value is actually refused, AND blamed on the right field, where it is used.
+/// That `plan_runas` refuses a truncating NUL in each caller-supplied field and names that field.
 ///
 /// A call site that ESCAPED the check comes back `Ok(Launch)`, which the fall-through arm below
 /// panics on. That is the whole reason this drives the pure seam: on `launch_runas_with_host` the
@@ -639,9 +636,8 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
 ///
-/// The `lpFile` leg lands on the batch gate, the program's only NUL check. The `lpParameters` leg
-/// lands on the per-ELEMENT check, which is what can name `argument 1`, and is the line's only check. `verb_w`'s `wide_nul` has no failing input reachable from the public
-/// builder (it is the literal `"runas"`), so it is not tested here.
+/// The `lpFile` leg lands on the batch gate and the `lpParameters` leg on the per-element check.
+/// `verb_w` is the literal `"runas"`, so it has no leg.
 ///
 /// Run for both privilege levels because the check now sits above the short-circuit: an
 /// already-elevated caller must get the same refusal, not a silent `AlreadyElevated`.
@@ -1008,8 +1004,7 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     }
 }
 
-/// A clean `.bat` with a truncating `current_dir()` is refused as the batch file: the program is
-/// judged first, as on the raw backend.
+/// The program is judged first, as on the raw backend.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {
@@ -1022,8 +1017,7 @@ fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     }
 }
 
-/// A clean `.bat` with a truncating argument is refused as the batch file: the program is judged
-/// first, as on the raw backend.
+/// The program is judged first, as on the raw backend.
 #[skuld::test]
 fn the_batch_gate_is_named_before_a_poisoned_argument() {
     for elevated in [false, true] {
@@ -1039,8 +1033,8 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
 /// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
 /// same refusal, so they check the fields in one order.
 ///
-/// The raw request routes by `executable()`, which the elevated launch refuses, naming the same
-/// program. A clean program is this test binary: the raw lookup refuses a missing one before the
+/// The raw request names the program a second time, in `executable()`, to take the raw route; the
+/// elevated launch refuses that setter, so its request omits it. A clean program is this test binary: the raw lookup refuses a missing one before the
 /// arguments. Every row carries a NUL, so the raw spawn is refused before `CreateProcessW`.
 #[skuld::test]
 fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
