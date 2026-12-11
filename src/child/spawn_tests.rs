@@ -2260,7 +2260,8 @@ fn piping_one_childs_stdout_into_anothers_stdin_delivers_the_bytes() {
 }
 
 /// Saves one of this process's std handles and restores it on drop. [`StdSwap::set`] stands in for
-/// another thread's `SetStdHandle` during a spawn.
+/// another thread's `SetStdHandle` during a spawn. The restore is for the next row of a test that
+/// swaps several slots in turn: a row's handle closes after its row.
 #[cfg(windows)]
 struct StdSwap {
     which: windows::Win32::System::Console::STD_HANDLE,
@@ -2269,7 +2270,10 @@ struct StdSwap {
 
 #[cfg(windows)]
 impl StdSwap {
-    fn new(which: windows::Win32::System::Console::STD_HANDLE) -> StdSwap {
+    fn new(
+        _alone: &crate::test_own_process::Completion,
+        which: windows::Win32::System::Console::STD_HANDLE,
+    ) -> StdSwap {
         use windows::Win32::System::Console::GetStdHandle;
         // SAFETY: a call with a plain argument.
         let saved = unsafe { GetStdHandle(which) }.expect("GetStdHandle");
@@ -2323,15 +2327,23 @@ fn swappable_std_slots() -> [(
 }
 
 /// A piped std slot's end is its pipe, never this process's handle for that slot.
+///
+/// Mutant: a std slot's child end is made by inheriting, whatever its configuration.
 #[cfg(windows)]
 #[skuld::test]
 fn a_std_slot_that_does_not_inherit_gets_its_own_end() {
     use crate::stdio::ResolvedStdio;
     use std::os::windows::io::AsRawHandle;
 
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_std_slot_that_does_not_inherit_gets_its_own_end),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
     for (slot, which, dir) in swappable_std_slots() {
         let file = tempfile::tempfile().expect("tempfile");
-        let std = StdSwap::new(which);
+        let std = StdSwap::new(&done, which);
         std.set(file.as_raw_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
@@ -2345,13 +2357,21 @@ fn a_std_slot_that_does_not_inherit_gets_its_own_end() {
 }
 
 /// A std slot that does not inherit never has its handle copied: a stale handle there is no error.
+///
+/// Mutant: `resolve_stdio` copies every std slot's handle and discards the copy.
 #[cfg(windows)]
 #[skuld::test]
 fn a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error() {
     use crate::stdio::ResolvedStdio;
 
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
     for (slot, which, dir) in swappable_std_slots() {
-        let std = StdSwap::new(which);
+        let std = StdSwap::new(&done, which);
         std.set(never_open_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
@@ -2363,12 +2383,20 @@ fn a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error() {
 
 /// A std handle that cannot be copied fails the resolution of a slot that inherits it; the child
 /// never gets an absent end in its place.
+///
+/// Mutant: a failed copy becomes an absent end.
 #[cfg(windows)]
 #[skuld::test]
 fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
     use windows::Win32::System::Console::STD_INPUT_HANDLE;
 
-    let std = StdSwap::new(STD_INPUT_HANDLE);
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_failed_copy_of_an_inherited_std_handle_fails_the_resolution),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(never_open_handle());
 
     let result = super::resolve_stdio(&std::collections::BTreeMap::new());
@@ -2380,14 +2408,22 @@ fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
 }
 
 /// An inherited std end is a copy of this process's handle for that slot.
+///
+/// Mutant: an inherited stdin's end is a fresh handle to `NUL`.
 #[cfg(windows)]
 #[skuld::test]
 fn an_inherited_std_end_is_a_copy_of_this_processs_handle() {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::System::Console::STD_INPUT_HANDLE;
 
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(an_inherited_std_end_is_a_copy_of_this_processs_handle),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
     let file = tempfile::tempfile().expect("tempfile");
-    let std = StdSwap::new(STD_INPUT_HANDLE);
+    let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(file.as_raw_handle());
 
     let ends = super::resolve_stdio(&std::collections::BTreeMap::new()).expect("resolve the slots");
