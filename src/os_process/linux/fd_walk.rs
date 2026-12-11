@@ -2,8 +2,7 @@
 //! not use `close_range` (refused, or it must ask each descriptor's flags first).
 //!
 //! The walk runs between fork and exec, so it is bound by that window's contract: raw system calls
-//! and async-signal-safe libc only, no allocation, formatting or panic. It lists the directory into a
-//! buffer on its own stack.
+//! and async-signal-safe libc only, no allocation, formatting or panic.
 
 use std::os::fd::RawFd;
 
@@ -19,10 +18,12 @@ pub(crate) enum Closing {
 /// Closes the descriptors `dir` (this forked child's `/proc/self/fd`, opened by
 /// [`ProcDir::open_own_fd_dir`](crate::identity::ProcDir::open_own_fd_dir)) lists, as `closing`
 /// says, but those in `keep` and `dir` itself; then closes `dir`, on every path. Under
-/// [`Closing::CloseOnExec`] a descriptor whose `F_GETFD` fails is skipped: it is closed already. A
-/// pass that closed any starts the listing over, as glibc's `closefrom` fallback does; the walk ends
-/// at a pass that closes none. `Err` is the errno of a failed `getdents64` or `lseek`, after which
-/// some descriptors may be left open.
+/// [`Closing::CloseOnExec`] a descriptor whose `F_GETFD` answers `EBADF` is skipped: it is closed
+/// already. A `close` that answers `EBADF`, `EINTR` or `EIO` counts as closed: Linux has released the
+/// number. A pass that closed any starts the listing over, as glibc's `closefrom` fallback does; the
+/// walk ends at a pass that closes none. `Err` is the errno of a failed `getdents64` or `lseek`, of
+/// an `F_GETFD` that answers anything else, or of a `close` that answers anything else; some
+/// descriptors may be left open after it.
 ///
 /// # Safety
 ///
@@ -39,7 +40,7 @@ pub(crate) unsafe fn close_listed(dir: RawFd, keep: &[RawFd], closing: Closing) 
     let mut buf = Buf([0; 1024]);
     // SAFETY: async-signal-safe calls in the forked child; the kernel fills `buf` with whole records.
     unsafe {
-        let walked = loop {
+        let walked = 'walk: loop {
             let n = libc::syscall(libc::SYS_getdents64, dir, buf.0.as_mut_ptr(), buf.0.len());
             if n < 0 {
                 break Err(*libc::__errno_location());
@@ -68,11 +69,22 @@ pub(crate) unsafe fn close_listed(dir: RawFd, keep: &[RawFd], closing: Closing) 
                 }
                 if closing == Closing::CloseOnExec {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
-                    if flags < 0 || flags & libc::FD_CLOEXEC == 0 {
+                    if flags < 0 {
+                        match *libc::__errno_location() {
+                            libc::EBADF => continue,
+                            errno => break 'walk Err(errno),
+                        }
+                    }
+                    if flags & libc::FD_CLOEXEC == 0 {
                         continue;
                     }
                 }
-                libc::close(fd);
+                if libc::close(fd) < 0 {
+                    match *libc::__errno_location() {
+                        libc::EBADF | libc::EINTR | libc::EIO => {}
+                        errno => break 'walk Err(errno),
+                    }
+                }
                 closed = true;
             }
             if closed && libc::lseek(dir, 0, libc::SEEK_SET) < 0 {

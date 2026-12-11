@@ -3,6 +3,7 @@ use std::io::Read as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 
 use super::{close_listed, Closing};
+use crate::containment::cgroup::test_support::alone;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::test_support::descriptors_of;
 
@@ -27,14 +28,18 @@ fn own_inheritable() -> BTreeSet<RawFd> {
 /// A close-on-exec walk of a child's own `/proc/self/fd` closes exactly its close-on-exec
 /// descriptors, but the kept ones and its directory: the child is left with what this process held
 /// without `FD_CLOEXEC` at the clone, the three of its 100 files it cleared `FD_CLOEXEC` on, and the
-/// two kept pipe ends (close-on-exec both). The 100 files outgrow one `getdents64` batch, and the
-/// three cleared are spread across them.
+/// two kept pipe ends (close-on-exec both). The 100 files outgrow one `getdents64` batch. Run
+/// [`alone`]: the expected set is this process's descriptor table, which another test's thread
+/// changes.
 ///
 /// Mutants: the filter is ignored (the cleared three and the inherited ones close); `keep` is ignored
 /// (the child cannot report, and the read sees the pipe's end); the walk stops after its first batch
 /// (later files stay open); `dir` is left open.
 #[skuld::test]
 fn a_close_on_exec_walk_closes_only_close_on_exec_descriptors_but_the_kept() {
+    if !alone("os_process::linux::fd_walk::fd_walk_tests::a_close_on_exec_walk_closes_only_close_on_exec_descriptors_but_the_kept") {
+        return;
+    }
     let files: Vec<_> = (0..100)
         .map(|_| std::fs::File::open("/dev/null").expect("open /dev/null"))
         .collect();
@@ -101,5 +106,52 @@ fn a_close_on_exec_walk_closes_only_close_on_exec_descriptors_but_the_kept() {
     assert_eq!(
         held, expected,
         "the child holds what is not close-on-exec, and the kept"
+    );
+}
+
+/// A walk of a descriptor that is no directory is `getdents64`'s `ENOTDIR`, and the descriptor is
+/// closed all the same. Mutants: the failed walk leaves `dir` open; its errno is dropped.
+#[skuld::test]
+fn a_walk_of_a_non_directory_is_its_errno_and_closes_it() {
+    let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+    let not_dir = null.as_raw_fd();
+    let (mut report_r, report_w) = std::io::pipe().expect("the report pipe");
+    let report_fd = report_w.as_raw_fd();
+
+    let new = {
+        let _lock = crate::child::spawn::spawn_lock();
+        // SAFETY: this thread holds `spawn_lock`, and the child makes only raw system calls and ends
+        // in `_exit`.
+        match unsafe { fork_with_pidfd(CloneKind::Plain) }.expect("fork") {
+            // SAFETY: this is the forked child; every call is async-signal-safe.
+            Fork::Child => unsafe {
+                let errno = match close_listed(not_dir, &[report_fd], Closing::Every) {
+                    Ok(()) => 0,
+                    Err(errno) => errno,
+                };
+                let mut report = [0u8; 5];
+                report[..4].copy_from_slice(&errno.to_ne_bytes());
+                report[4] = u8::from(libc::fcntl(not_dir, libc::F_GETFD) >= 0);
+                libc::write(report_fd, report.as_ptr().cast(), report.len());
+                libc::_exit(0)
+            },
+            Fork::Parent(new) => new,
+        }
+    };
+    drop(report_w);
+
+    let mut report = [0u8; 5];
+    let read = report_r.read_exact(&mut report);
+    rustix::process::waitid(
+        rustix::process::WaitId::PidFd(new.pidfd.as_fd()),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .expect("reap the child");
+    read.expect("read the child's report");
+    let errno = i32::from_ne_bytes([report[0], report[1], report[2], report[3]]);
+    assert_eq!(
+        (errno, report[4]),
+        (libc::ENOTDIR, 0),
+        "the walk's errno, and whether the descriptor was left open"
     );
 }
