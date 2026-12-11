@@ -2,10 +2,9 @@
 //! environment the spawn makes (`vars_os`), changed by the command's ops. The program lookup
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
-//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A Linux child gets the
-//! list. A macOS child, start-suspended or not, gets one entry per name, in name order, even when nothing
-//! changes the environment ([`one_per_name`]). [`child_env_over`] says which entry of a duplicated name a
-//! child gets.
+//! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A Linux child gets every
+//! entry; [`one_per_name`] says what a macOS child gets. [`child_env_over`] says which entry of a
+//! duplicated name a child gets.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};

@@ -377,11 +377,9 @@ impl SpawnAttributes {
     /// It is safe between fork and exec. In xnu f6217f891ac0bb64f3d375211650a4c1ff8ca1ea,
     /// `libsyscall/wrappers/spawn/posix_spawn.c`, `posix_spawn` (lines 3013-3113), given attributes and
     /// no file actions, fills a descriptor on its stack from the attributes' fields and calls
-    /// `__posix_spawn`: it takes no lock and allocates nothing. Its one indirection,
-    /// `posix_spawn_with_filter` (lines 53-67), is "Always NULL on customer installs", and `execve`, which
-    /// std's own spawn calls at this point, goes through the same kind of hook (`execve_with_filter`,
-    /// lines 69-71 and 3115-3125). The allocation is `posix_spawnattr_init`'s (lines 227-239), which
-    /// [`start_suspended`](Self::start_suspended) calls before the fork.
+    /// `__posix_spawn`: it takes no lock and allocates nothing. Its one hook, `posix_spawn_with_filter`,
+    /// is "Always NULL on customer installs". The only allocation is `posix_spawnattr_init`'s, which
+    /// [`start_suspended`](Self::start_suspended) makes before the fork.
     ///
     /// # Safety
     ///
@@ -406,7 +404,8 @@ impl SpawnAttributes {
 impl Drop for SpawnAttributes {
     fn drop(&mut self) {
         // SAFETY: an initialised attributes object, destroyed once.
-        unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+        let errno = unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+        debug_assert_eq!(errno, 0, "posix_spawnattr_destroy");
     }
 }
 

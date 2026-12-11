@@ -1,8 +1,7 @@
 //! macOS: `Command::spawn_suspended_with(SuspendMode::StartSuspended)`, on real children.
 //!
 //! The program of most tests is `/usr/bin/touch <marker>`: the marker exists once the program has
-//! run, and never before. The lib's own tests (`src/child/suspended_macos_tests.rs`) state the
-//! kernel's reads for the spawn's wait for the stop.
+//! run, and never before.
 //!
 //! The parent-death tests re-exec this binary as the parent (`frozen_parent_main`): it spawns the
 //! frozen child, reports its pid, and is killed with `SIGKILL`. A child left frozen is killed by the
@@ -114,9 +113,8 @@ fn start_suspended_reports_start_suspended() {
     assert_eq!(frozen.suspension(), Suspension::StartSuspended);
 }
 
-/// A resume right after the spawn returns runs the child. A smoke test only: the window the spawn's
-/// wait for the stop closes lies inside the kernel's `exec`, so one run of this shows little; the
-/// lib's `spawn_returns_only_after_the_child_is_seen_stopped` proves the wait.
+/// A resume right after the spawn returns runs the child. Smoke test only;
+/// `spawn_returns_only_after_the_child_is_seen_stopped` proves the wait.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn start_suspended_resume_right_after_spawn_runs() {

@@ -2803,8 +2803,7 @@ pub(crate) use batch_gate::reject_batch_path;
 #[path = "spawn/fd_map.rs"]
 pub(crate) mod fd_map;
 
-// The environment a unix child gets; the one search that reads its `PATH`, and what the child's exec is
-// given, built in the parent.
+// The child's environment, program search and exec arguments, all made in the parent.
 #[cfg(unix)]
 #[path = "spawn/child_env.rs"]
 pub(crate) mod child_env;

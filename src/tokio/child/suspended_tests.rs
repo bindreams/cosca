@@ -1202,7 +1202,7 @@ mod on_windows {
 
 #[cfg(target_os = "macos")]
 mod on_macos {
-    //! The async twins of `tests/macos_suspended.rs`'s first, second and drop tests. The program is
+    //! Async twins of the sync resume, identity and drop tests. The program of most is
     //! `/usr/bin/touch <marker>`: the marker exists once it has run, and never before.
 
     use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-//! Off Windows there is no frozen spawn yet: every mode is refused.
+//! This platform has no frozen spawn yet: every mode is refused.
 
 use super::{SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
@@ -24,10 +24,10 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     _policy: SpawnPolicy,
     _kernel: K,
 ) -> Result<Child, SpawnFailure> {
-    unreachable!("resolve refuses every mode off Windows")
+    unreachable!("resolve refuses every mode on this platform")
 }
 
 /// There is no `SuspendedChild` to resume here: `spawn` never returns one.
 pub(crate) fn release(_child: &Child) -> std::io::Result<()> {
-    unreachable!("spawn_suspended_with never returns a SuspendedChild off Windows")
+    unreachable!("spawn_suspended_with never returns a SuspendedChild on this platform")
 }

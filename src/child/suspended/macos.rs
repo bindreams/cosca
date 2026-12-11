@@ -46,8 +46,7 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
 
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
-/// down, and the spawn fails as one that may have started. The async frozen spawn runs it on the
-/// blocking pool.
+/// down, and the spawn fails as one that may have started.
 pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
@@ -57,10 +56,13 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
     let Err(cause) = await_frozen(&child.proc) else {
         return Ok(child);
     };
-    let behind_front = child.proc.tracked_kind().front().is_some();
+    debug_assert!(
+        child.proc.tracked_kind().front().is_none(),
+        "a frozen spawn is never elevated"
+    );
     // As after a failed release: a child whose kill is refused may stay stopped, so it is left.
     let torn = child.tear_down_or_hand_back(Disposition::Leave);
-    Err(failed_after_the_spawn(cause, torn, behind_front))
+    Err(failed_after_the_spawn(cause, torn, false))
 }
 
 /// `<sys/proc_info.h>` `pbsi_flags` bit: the process has called exec. Not in `libc`.

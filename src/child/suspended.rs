@@ -132,7 +132,7 @@ impl Command {
     /// - **A session of its own** (a [`Session`] root) is sent nothing.
     /// - **A shared group that another member still ties to its session** is sent nothing.
     ///
-    /// A child sent nothing **stays frozen until someone kills it, and its program never runs**;
+    /// A child sent nothing **stays frozen until someone kills or continues it**;
     /// its recorded [`id`](SuspendedChild::id) names it.
     ///
     /// # Errors
@@ -276,7 +276,6 @@ pub(crate) fn spawn_frozen<T>(
     suspension: Suspension,
     spawn: impl FnOnce(&mut Command) -> Result<T, SpawnFailure>,
 ) -> Result<(T, bool), SpawnFailure> {
-    // What every `platform::resolve` accepts today: start-suspended, not elevated.
     debug_assert!(
         suspension == Suspension::StartSuspended && !cmd.elevation_request().enabled,
         "spawn_frozen takes only a suspension platform::resolve gave for this command"
