@@ -734,7 +734,7 @@ fn pidfd_signal(pidfd: std::os::fd::BorrowedFd<'_>, signal: Signal, through: Thr
 
 /// `pidfd_send_signal(pidfd, signo, NULL, flags)`. The kernel's errno is the answer.
 #[cfg(target_os = "linux")]
-fn pidfd_send_syscall(
+pub(crate) fn pidfd_send_syscall(
     pidfd: std::os::fd::BorrowedFd<'_>,
     signo: libc::c_int,
     flags: libc::c_uint,

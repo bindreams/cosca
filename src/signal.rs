@@ -11,7 +11,7 @@ mod public;
 #[cfg(unix)]
 pub use public::Signal;
 
-/// Default action is to ignore (SIGCHLD, SIGURG, SIGWINCH) or to continue (SIGCONT).
+/// The signals whose default action neither terminates nor stops: ignore, or continue (`SIGCONT`).
 #[cfg(target_os = "linux")]
 pub(crate) const NOT_TERMINATING: [libc::c_int; 4] = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH, libc::SIGCONT];
 

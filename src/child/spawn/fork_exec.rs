@@ -11,7 +11,8 @@
 //! The parent reads the channel without blocking ([`Status::progress`]) and never waits for its end:
 //! another thread's fork-without-exec may hold a copy of the write end for as long as it lives.
 //!
-//! - A failure record means the program did not start: a step failed, or the `execve` failed.
+//! - A failure record means the program did not start: the reset of [`Handlers::Reset`] failed, a step
+//!   failed, or the `execve` failed.
 //! - No ready record means the child ended before it got to the `execve`: not started. A child whose
 //!   ready record cannot be written ends too, with the step code, and does not exec; only a broken
 //!   pipe (nobody reads) lets it exec.
@@ -39,10 +40,12 @@
 //! dispositions, mask and pending signals that a spawn with its handlers kept gives it. The parent blocks
 //! every signal on the calling thread across the clone and then restores its mask; the child, with every
 //! signal still blocked, leaves each signal's action as `execve` would (`SIG_DFL` for a caught one,
-//! ignored ones and `SIG_DFL` kept), and then restores the spawning thread's mask. A caught signal whose
-//! default is to ignore it gets a handler of the child's own that does nothing instead of `SIG_DFL`,
-//! which would discard it if pending; `execve` resets that handler too. A signal sent to the child from
-//! then on acts as it would on the program at its first instruction.
+//! ignored ones and `SIG_DFL` kept), and then restores the spawning thread's mask. A caught signal of
+//! [`NOT_TERMINATING`] gets a handler of the child's own that does nothing instead of `SIG_DFL`: the
+//! kernel discards a pending one of these, `SIGCONT` included, when its action is set to `SIG_DFL`, and
+//! `execve` keeps it. `execve` resets that handler too. A signal sent to the child from then on acts as
+//! it would on the program at its first instruction. A call of the reset that fails (one a seccomp filter
+//! refuses) is a [`Failure::Reset`] record, and the child exits with the step code before its steps.
 //!
 //! # The child's contract
 //!
@@ -94,6 +97,8 @@ pub(crate) struct StepFailure {
 /// Why the child ended before the program started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failure {
+    /// The reset of [`Handlers::Reset`] failed with this errno.
+    Reset(i32),
     /// A step failed.
     Step(StepFailure),
     /// The `execve` failed with this errno.
@@ -120,6 +125,8 @@ pub(crate) enum Progress {
 enum Record {
     Ready,
     Reported(u16),
+    /// The reset failed with this errno.
+    Reset(u16),
     /// A step failed.
     Step(StepFailure),
     /// The `execve` failed with this errno.
@@ -130,6 +137,7 @@ enum Record {
 const KIND_READY: u16 = 0xffff;
 const KIND_EXEC: u16 = 0xfffe;
 const KIND_REPORT: u16 = 0xfffd;
+const KIND_RESET: u16 = 0xfffc;
 
 impl Record {
     fn encode(self) -> [u8; 4] {
@@ -137,6 +145,7 @@ impl Record {
             Record::Ready => (KIND_READY, 0),
             Record::Reported(value) => (KIND_REPORT, value),
             Record::Exec(errno) => (KIND_EXEC, errno),
+            Record::Reset(errno) => (KIND_RESET, errno),
             Record::Step(step) => (u16::from(step.kind), step.value),
         };
         (u32::from(kind) << 16 | u32::from(value)).to_ne_bytes()
@@ -150,6 +159,7 @@ impl Record {
             KIND_READY => Ok(Record::Ready),
             KIND_REPORT => Ok(Record::Reported(value)),
             KIND_EXEC => Ok(Record::Exec(value)),
+            KIND_RESET => Ok(Record::Reset(value)),
             kind => match u8::try_from(kind) {
                 Ok(kind) => Ok(Record::Step(StepFailure { kind, value })),
                 Err(_) => Err(kind),
@@ -215,6 +225,7 @@ impl Status {
                     Ok(Record::Reported(value)) => _ = self.reported.get_or_insert(value),
                     Ok(Record::Step(step)) => return Ok(self.fail(Failure::Step(step))),
                     Ok(Record::Exec(errno)) => return Ok(self.fail(Failure::Exec(i32::from(errno)))),
+                    Ok(Record::Reset(errno)) => return Ok(self.fail(Failure::Reset(i32::from(errno)))),
                     Err(kind) => return Err(self.garble(Garbled::Kind(kind))),
                 },
                 Ok(0) => return Ok(*self.settled.insert(Progress::Ended { ready: self.ready })),
@@ -337,7 +348,7 @@ pub(crate) enum Handlers {
     /// The child runs with this process's handlers until its `execve`.
     Kept,
     /// Before its steps, the child leaves every signal's action as `execve` would.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 5 consumes it"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn will use it"))]
     Reset,
 }
 
@@ -399,15 +410,19 @@ pub(crate) unsafe fn spawn(
     } = options;
     let (status, write) =
         channel(kind, keep_off).map_err(|e| SpawnError::Pipe(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    // The thread's own mask, when every signal is blocked across the clone: no signal reaches the child
-    // before its reset.
+    // Every signal is blocked across the clone, so none is delivered to the child before its reset.
     let spawning_mask = match handlers {
         Handlers::Kept => None,
-        Handlers::Reset => Some(set_thread_mask(libc::SIG_BLOCK, KernelSigSet::MAX)),
+        Handlers::Reset => {
+            let blocked = set_thread_mask(libc::SIG_BLOCK, KernelSigSet::MAX);
+            debug_assert_eq!(blocked.err(), None, "rt_sigprocmask(SIG_BLOCK)");
+            Some(blocked.unwrap_or_default())
+        }
     };
     let restore = || {
         if let Some(mask) = spawning_mask {
-            set_thread_mask(libc::SIG_SETMASK, mask);
+            let restored = set_thread_mask(libc::SIG_SETMASK, mask);
+            debug_assert_eq!(restored.err(), None, "rt_sigprocmask(SIG_SETMASK)");
         }
     };
     // SAFETY: the caller's contract.
@@ -440,22 +455,24 @@ pub(crate) unsafe fn spawn(
     }
 }
 
-/// Sets the calling thread's mask by `how` (`SIG_BLOCK` or `SIG_SETMASK`) and `set`, by a raw
-/// `rt_sigprocmask`, which the child may make too, and returns the mask it replaced. It cannot fail:
-/// only a bad `how` or pointer does.
-fn set_thread_mask(how: libc::c_int, set: KernelSigSet) -> KernelSigSet {
+/// Applies `set` to the calling thread's mask by `how` and returns the replaced mask. Raw
+/// `rt_sigprocmask`, so the child may call it. `Err` is the errno: with a valid `how` the call fails
+/// only when a seccomp filter refuses it.
+fn set_thread_mask(how: libc::c_int, set: KernelSigSet) -> Result<KernelSigSet, i32> {
     let mut old: KernelSigSet = 0;
-    // SAFETY: valid pointers to sets of the kernel's size.
+    // SAFETY: valid pointers to sets of the kernel's size; the calling thread's errno.
     unsafe {
-        libc::syscall(
+        match libc::syscall(
             libc::SYS_rt_sigprocmask,
             how as libc::c_long,
             &set,
             &mut old,
             KERNEL_SIGSET_BYTES,
-        );
+        ) {
+            0 => Ok(old),
+            _ => Err(*libc::__errno_location()),
+        }
     }
-    old
 }
 
 /// A signal set as the kernel's `rt_sig*` calls take it: one bit per signal, signal `n` at bit `n - 1`.
@@ -481,17 +498,7 @@ unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> {
     // SAFETY: raw system calls on valid pointers to sets of the kernel's size, and `write` of `bytes`
     // for its length. The mask is the child's own: it has no `CLONE_THREAD`.
     unsafe {
-        let mut mask: KernelSigSet = 0;
-        if libc::syscall(
-            libc::SYS_rt_sigprocmask,
-            libc::SIG_BLOCK as libc::c_long,
-            &SIGPIPE_SET,
-            &mut mask,
-            KERNEL_SIGSET_BYTES,
-        ) != 0
-        {
-            return Err(errno());
-        }
+        let mask = set_thread_mask(libc::SIG_BLOCK, SIGPIPE_SET)?;
         let mut pending: KernelSigSet = 0;
         libc::syscall(libc::SYS_rt_sigpending, &mut pending, KERNEL_SIGSET_BYTES);
         let written = loop {
@@ -514,13 +521,7 @@ unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> {
                 KERNEL_SIGSET_BYTES,
             );
         }
-        libc::syscall(
-            libc::SYS_rt_sigprocmask,
-            libc::SIG_SETMASK as libc::c_long,
-            &mask,
-            std::ptr::null_mut::<KernelSigSet>(),
-            KERNEL_SIGSET_BYTES,
-        );
+        _ = set_thread_mask(libc::SIG_SETMASK, mask);
         written
     }
 }
@@ -549,8 +550,12 @@ unsafe fn run_child(
             libc::close(fd);
         }
         if let Some(mask) = spawning_mask {
-            reset_handlers();
-            set_thread_mask(libc::SIG_SETMASK, mask);
+            let reset = reset_handlers().and_then(|()| set_thread_mask(libc::SIG_SETMASK, mask));
+            if let Err(errno) = reset {
+                // A record that cannot be written is lost; the child ends either way.
+                write_record(write, Record::Reset(errno as u16)).unwrap_or(());
+                libc::_exit(step_exit)
+            }
         }
         if let Err(failure) = steps(Reporter { fd: write }) {
             // A record that cannot be written is lost; the child ends either way.
@@ -578,30 +583,30 @@ const KERNEL_SIGNALS: libc::c_int = KernelSigSet::BITS as libc::c_int;
 /// architecture the raw clone supports; all zeros is `SIG_DFL` with no flags and an empty mask.
 type KernelSigAction = [u64; 4];
 
-/// The child's own handler for a caught signal whose default is to ignore it: [`reset_handlers`] gives
-/// it in place of the caller's. `execve` resets it to `SIG_DFL` as it does every caught one.
+/// The child's own handler for a caught signal of [`NOT_TERMINATING`]. `execve` resets it to `SIG_DFL`
+/// as it does every caught one.
 extern "C" fn ignore_in_child(_: libc::c_int) {}
 
 /// Leaves every signal's action as `execve` would: a caught signal gets `SIG_DFL`, and an ignored one or
-/// one at `SIG_DFL` stays. A caught signal whose default is to ignore it ([`NOT_TERMINATING`]) gets
-/// [`ignore_in_child`] instead, because setting an ignoring `SIG_DFL` discards a pending one, which
-/// `execve` keeps for the program.
+/// one at `SIG_DFL` stays. A caught signal in [`NOT_TERMINATING`] gets [`ignore_in_child`] instead,
+/// because setting its `SIG_DFL` discards a pending one, which `execve` keeps for the program.
 ///
 /// Reads and `SIG_DFL` are raw `rt_sigaction`s, which reach the signals libc's `sigaction` refuses
 /// (glibc's 32 and 33). The handler is set by libc's `sigaction`, which adds the restorer the kernel
-/// needs to return from it on x86_64. Runs with every signal blocked.
+/// needs to return from it on x86_64. Runs with every signal blocked. `Err` is the errno of the first
+/// call that failed (one a seccomp filter refuses), with the actions after it left as they were.
 ///
 /// # Safety
 ///
 /// Called only in the child of the clone.
-unsafe fn reset_handlers() {
+unsafe fn reset_handlers() -> Result<(), i32> {
     for signal in 1..=KERNEL_SIGNALS {
         if signal == libc::SIGKILL || signal == libc::SIGSTOP {
             continue;
         }
         let mut action: KernelSigAction = [0; 4];
-        // SAFETY: a record of the kernel's size, or larger; the read of a valid signal cannot fail.
-        unsafe { kernel_sigaction(signal, std::ptr::null(), &mut action) };
+        // SAFETY: a record of the kernel's size, or larger.
+        unsafe { kernel_sigaction(signal, std::ptr::null(), &mut action) }?;
         let handler = action[0] as libc::sighandler_t;
         if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
             continue;
@@ -611,23 +616,38 @@ unsafe fn reset_handlers() {
             let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
             ignore.sa_sigaction = ignore_in_child as *const () as libc::sighandler_t;
             ignore.sa_flags = libc::SA_RESTART;
-            // SAFETY: async-signal-safe, on a valid record of a signal libc accepts.
-            unsafe { libc::sigaction(signal, &ignore, std::ptr::null_mut()) };
+            // SAFETY: async-signal-safe, on a valid record of a signal libc accepts; the calling
+            // thread's errno.
+            unsafe {
+                if libc::sigaction(signal, &ignore, std::ptr::null_mut()) != 0 {
+                    return Err(*libc::__errno_location());
+                }
+            }
         } else {
             // SAFETY: an all-zero record is `SIG_DFL`, which needs no restorer.
-            unsafe { kernel_sigaction(signal, &[0; 4], std::ptr::null_mut()) };
+            unsafe { kernel_sigaction(signal, &[0; 4], std::ptr::null_mut()) }?;
         }
     }
+    Ok(())
 }
 
-/// One raw `rt_sigaction`.
+/// One raw `rt_sigaction`. `Err` is the errno.
 ///
 /// # Safety
 ///
 /// `set` and `old` are null or valid records.
-unsafe fn kernel_sigaction(signal: libc::c_int, set: *const KernelSigAction, old: *mut KernelSigAction) {
-    // SAFETY: the caller's contract.
-    unsafe { libc::syscall(libc::SYS_rt_sigaction, signal, set, old, KERNEL_SIGSET_BYTES) };
+unsafe fn kernel_sigaction(
+    signal: libc::c_int,
+    set: *const KernelSigAction,
+    old: *mut KernelSigAction,
+) -> Result<(), i32> {
+    // SAFETY: the caller's contract; the calling thread's errno.
+    unsafe {
+        match libc::syscall(libc::SYS_rt_sigaction, signal, set, old, KERNEL_SIGSET_BYTES) {
+            0 => Ok(()),
+            _ => Err(*libc::__errno_location()),
+        }
+    }
 }
 
 #[cfg(test)]

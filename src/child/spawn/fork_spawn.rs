@@ -167,7 +167,7 @@ fn kernel_release() -> String {
 /// placement step is [`Error::Containment`]; any other is the errno.
 fn failed(pid: u32, failure: Failure) -> Error {
     let errno = match failure {
-        Failure::Exec(errno) => errno,
+        Failure::Exec(errno) | Failure::Reset(errno) => errno,
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
         Failure::Step(StepFailure {
             kind: KIND_PLACEMENT,

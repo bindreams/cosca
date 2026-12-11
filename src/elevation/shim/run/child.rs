@@ -155,6 +155,7 @@ const KIND_TERMINATED: u8 = 4;
 pub(in crate::elevation::shim) fn not_executed(failure: Failure) -> std::io::Result<NotExecuted> {
     Ok(match failure {
         Failure::Exec(errno) => NotExecuted::ExecFailed(Errno(errno)),
+        Failure::Reset(errno) => NotExecuted::SetupFailed(Errno(errno)),
         Failure::Step(StepFailure {
             kind: KIND_SETUP,
             value,
