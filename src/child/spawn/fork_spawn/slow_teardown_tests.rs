@@ -60,7 +60,7 @@ fn dead_child() -> (
                         teardown_warn_after: crate::tokio::slow_teardown_after(),
                         ..SpawnPolicy::SYNC
                     },
-                    tracked: crate::elevation::front::TrackedKind::Own,
+                    elevation: None,
                     placement: None,
                     refusing_placement: false,
                 },

@@ -16,7 +16,6 @@ use super::spawn_suspended_with_kernel;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::child::spawn::identity_macos_tests::{is_reaped, other_unique_id};
-use crate::elevation::front::TrackedKind;
 use crate::error::first_os_code;
 use crate::error::{ChildFate, Error};
 use crate::identity::exit_begun_tests::await_exit_without_reaping;
@@ -43,7 +42,7 @@ fn child_of(kernel: &Arc<FakeKernel<'static>>) -> OwnedChild {
 }
 
 fn boxed(os: FakeProcess) -> OwnedChild {
-    OwnedChild::new(Box::new(os), TrackedKind::Own)
+    OwnedChild::new(Box::new(os), None)
 }
 
 /// The flags of a child that has not exec'd.

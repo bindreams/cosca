@@ -9,7 +9,6 @@ use std::time::Duration;
 use super::teardown::{due_now, exit, fake, id, slow_warns, PID};
 use crate::child::owned::teardown::{FrontLook, LookOutcome, Reach};
 use crate::child::owned::OwnedChild;
-use crate::elevation::front::TrackedKind;
 use crate::error::{ChildFate, Error};
 use crate::identity::ProcessId;
 use crate::os_process::child::Foreign;
@@ -85,7 +84,7 @@ fn look_logged(
     warn_after: Option<Duration>,
 ) -> (FrontLook, Vec<(log::Level, String)>) {
     crate::log_capture::install();
-    let child = OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own);
+    let child = OwnedChild::new(Box::new(fake.clone()), None);
     let mark = crate::log_capture::mark();
     let torn = child.look_at_front(id, reach, warn_after);
     (torn, crate::log_capture::records_since_on_current_thread(mark, ""))

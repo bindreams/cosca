@@ -1736,10 +1736,7 @@ fn the_ranges_around_two_descriptors_cover_every_other_number() {
 fn a_subtree_asked_about_a_pidless_child_cannot_place_it() {
     use crate::child::owned::teardown::Reach;
 
-    let child = crate::child::owned::OwnedChild::new(
-        Box::new(crate::os_process::fake::FakeProcess::new([])),
-        crate::elevation::front::TrackedKind::Own,
-    );
+    let child = crate::child::owned::OwnedChild::new(Box::new(crate::os_process::fake::FakeProcess::new([])), None);
     let subtree = subtree(HIGH, true);
     assert!(subtree.reached(&child).is_err());
     assert!(subtree.would_reach(&child).is_err());
@@ -1809,6 +1806,6 @@ fn probe_end_of_an_unreadable_record() -> ProbeEnd {
     use crate::os_process::fake::{FakeProcess, ReapAnswer};
 
     let fake = FakeProcess::new([]).reaps([ReapAnswer::Exited(ExitRecord::Unreadable { si_code: 7 })]);
-    let child = OwnedChild::new(Box::new(fake), crate::elevation::front::TrackedKind::Own);
+    let child = OwnedChild::new(Box::new(fake), None);
     super::reap_through(1, &child).expect("the reap answers")
 }

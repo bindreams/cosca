@@ -359,7 +359,7 @@ fn report_of_a_spawn_after_removing(found: &Path, dirs: &[&OsStr]) -> String {
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         fork_spawn::OnFailure {
             policy: SpawnPolicy::SYNC,
-            tracked: crate::elevation::front::TrackedKind::Own,
+            elevation: None,
             placement: None,
             refusing_placement: false,
         },

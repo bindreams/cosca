@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::elevation::front::TrackedKind;
+use crate::elevation::ElevationReport;
 use crate::error::Error;
 use crate::os_process::child::{ExitRecord, Foreign, OsChild, PeekOutcome};
 use crate::signal::{Sent, Sig};
@@ -147,9 +148,9 @@ pub(crate) enum ChildWaitOutcome {
 pub(crate) struct OwnedChild {
     /// Outside the mutex: the holder waits on the `WaitFor` its look returned with the lock released.
     os: Box<dyn OsChild>,
-    /// Who the tracked process is, as the spawn left it; the kill rule reads it
-    /// ([`kill_root`](OwnedChild::kill_root)).
-    kind: TrackedKind,
+    /// What the spawn's elevation achieved, `None` if none was requested. Who the tracked process is
+    /// follows from it ([`tracked_kind`](OwnedChild::tracked_kind)).
+    elevation: Option<ElevationReport>,
     inner: Mutex<Inner>,
     condvar: Condvar,
     /// The thread that holds `inner`, for [`OwnedChild::lock`]'s self-deadlock check.
@@ -160,12 +161,11 @@ pub(crate) struct OwnedChild {
 // Construction =====
 
 impl OwnedChild {
-    /// Take over `os`, whose tracked process is `kind`. **Makes no call to it**: an already-exited
-    /// child is still a zombie afterwards.
-    pub(crate) fn new(os: Box<dyn OsChild>, kind: TrackedKind) -> OwnedChild {
+    /// Take over `os`. **Makes no call to it**: an already-exited child is still a zombie afterwards.
+    pub(crate) fn new(os: Box<dyn OsChild>, elevation: Option<ElevationReport>) -> OwnedChild {
         OwnedChild {
             os,
-            kind,
+            elevation,
             inner: Mutex::new(Inner {
                 state: State::N,
                 next_token: 0,
@@ -186,11 +186,11 @@ impl OwnedChild {
         kernel: K,
         pid: Option<u32>,
         pidfd: std::os::fd::OwnedFd,
-        kind: TrackedKind,
+        elevation: Option<ElevationReport>,
     ) -> OwnedChild {
         OwnedChild::new(
             Box::new(crate::os_process::linux::LinuxProcess::new(kernel, pid, pidfd)),
-            kind,
+            elevation,
         )
     }
 
@@ -205,9 +205,9 @@ impl OwnedChild {
     pub(crate) fn adopt(
         child: std::process::Child,
         id: crate::identity::ProcessId,
-        kind: TrackedKind,
+        elevation: Option<ElevationReport>,
     ) -> Result<OwnedChild, (Error, std::process::Child)> {
-        crate::os_process::child::adopt_std(child, id).map(|os| OwnedChild::new(os, kind))
+        crate::os_process::child::adopt_std(child, id).map(|os| OwnedChild::new(os, elevation))
     }
 
     /// [`adopt`](Self::adopt) on macOS with the kernel `kernel(pid, unique)` makes, for a test whose
@@ -222,9 +222,9 @@ impl OwnedChild {
         kernel: impl FnOnce(u32, u64) -> K,
         child: std::process::Child,
         id: crate::identity::ProcessId,
-        kind: TrackedKind,
+        elevation: Option<ElevationReport>,
     ) -> Result<OwnedChild, (Error, std::process::Child)> {
-        crate::os_process::child::adopt_std_over(kernel, child, id).map(|os| OwnedChild::new(os, kind))
+        crate::os_process::child::adopt_std_over(kernel, child, id).map(|os| OwnedChild::new(os, elevation))
     }
 
     /// The child's pid, if its spawn learned it; see [`OsChild::pid`].
@@ -232,10 +232,16 @@ impl OwnedChild {
         self.os.pid()
     }
 
-    /// Who the tracked process is. A forced kill is decided by [`kill_root`](OwnedChild::kill_root);
-    /// this is for wording, and for the teardowns that look at a front instead of killing it.
+    /// Who the tracked process is, by the report this box holds ([`TrackedKind::of`]). A forced kill
+    /// is decided by [`kill_root`](OwnedChild::kill_root); this is for wording, and for the teardowns
+    /// that look at a front instead of killing it.
     pub(crate) fn tracked_kind(&self) -> TrackedKind {
-        self.kind
+        TrackedKind::of(self.elevation.as_ref())
+    }
+
+    /// What the spawn's elevation achieved, `None` if none was requested.
+    pub(crate) fn elevation(&self) -> Option<&ElevationReport> {
+        self.elevation.as_ref()
     }
 
     /// A number that names this child's OS handle object and no other's, for as long as the child is

@@ -9,7 +9,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::fake::FakeContains;
 use crate::containment::{Containment, Mechanism, Refusal, Skip, Tree, Why};
-use crate::elevation::front::{Front, TrackedKind};
+use crate::elevation::ElevationReport;
 use crate::error::{ChildFate, Error};
 use crate::os_process::child::{ExitRecord, KillRefusal, PeekOutcome};
 use crate::os_process::fake::{Answer, FakeProcess, ReapAnswer};
@@ -151,7 +151,7 @@ fn a_late_front_is_looked_at_and_handed_back_not_killed() {
     const PID: u32 = 4245;
     let fake = delivered_kill(PID, [Answer::Exited]).reaps([ReapAnswer::Err(std::io::ErrorKind::Other)]);
 
-    let (failure, _) = abandon_as(TrackedKind::Front(Front::Sudo), &fake, PID);
+    let (failure, _) = abandon_as(crate::child::front_kill_tests::sudo_report(), &fake, PID);
 
     let SpawnFailure::MayHaveStarted { fate, unreaped, .. } = failure else {
         panic!("a late front's failure says the program may have started: {failure:?}");
@@ -484,7 +484,7 @@ fn a_late_teardowns_notes_and_cleanup_follow_what_each_step_came_to() {
     crate::log_capture::install();
     for row in ROWS {
         let fake = root_killed(row.kill, PID);
-        let owned = OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own);
+        let owned = OwnedChild::new(Box::new(fake.clone()), None);
         if matches!(row.kill, RootKilled::AlreadyReaped) {
             owned.wait(None).expect("the fake reaps it");
         }
@@ -582,12 +582,12 @@ fn delivered_kill(pid: u32, exits: impl IntoIterator<Item = Answer>) -> FakeProc
 /// The teardown of an uncontained late child over `fake`, under a policy that warns at once: the
 /// failure it answers, and how many slow-wait warns it logged.
 fn abandon_over(fake: &FakeProcess, pid: u32) -> (SpawnFailure, usize) {
-    abandon_as(TrackedKind::Own, fake, pid)
+    abandon_as(None, fake, pid)
 }
 
-/// [`abandon_over`] for a box that tracks `tracked`.
-fn abandon_as(tracked: TrackedKind, fake: &FakeProcess, pid: u32) -> (SpawnFailure, usize) {
-    let box_ = OwnedChild::new(Box::new(fake.clone()), tracked);
+/// [`abandon_over`] for a box whose spawn's elevation achieved `elevation`.
+fn abandon_as(elevation: Option<ElevationReport>, fake: &FakeProcess, pid: u32) -> (SpawnFailure, usize) {
+    let box_ = OwnedChild::new(Box::new(fake.clone()), elevation);
     let prepared = crate::containment::Prepared {
         mode: None,
         is_root: true,

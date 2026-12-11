@@ -616,7 +616,7 @@ fn fork_probe(
             kernel,
             Some(u32::try_from(new.pid).expect("a forked child's pid is positive")),
             new.pidfd,
-            crate::elevation::front::TrackedKind::Own,
+            None,
         ),
         channel: Some(channel),
     })

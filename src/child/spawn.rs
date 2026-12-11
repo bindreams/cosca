@@ -585,9 +585,7 @@ pub(crate) fn spawn_unelevated(
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
     let elevation = cmd.elevation_report().cloned();
-    let behind_front = elevation
-        .as_ref()
-        .is_some_and(|report| report.tracked().front().is_some());
+    let behind_front = TrackedKind::of(elevation.as_ref()).front().is_some();
     spawn_reported(
         cmd,
         kill_on_drop,
@@ -600,8 +598,7 @@ pub(crate) fn spawn_unelevated(
     .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
-/// [`spawn_unelevated`] for the report `elevation` the command carries; the kind of process the box
-/// tracks is the report's ([`ElevationReport::tracked`](crate::elevation::ElevationReport::tracked)).
+/// [`spawn_unelevated`] for the report `elevation` the command carries, which the child's box holds.
 fn spawn_reported(
     cmd: &mut Command,
     kill_on_drop: bool,
@@ -610,11 +607,8 @@ fn spawn_reported(
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<Child, SpawnFailure> {
-    let tracked = elevation
-        .as_ref()
-        .map_or(TrackedKind::Own, crate::elevation::ElevationReport::tracked);
     #[cfg(unix)]
-    let front = tracked.front();
+    let front = TrackedKind::of(elevation.as_ref()).front();
     // Read the routing rule BEFORE the take, which empties the map the rule reads. Evaluated
     // after, it would collapse to "does it have an executable()", and a high-descriptor-only
     // command would take the std path — whose fd >= 3 collection is unix-only, so the
@@ -629,6 +623,12 @@ fn spawn_reported(
     // CONTAINED children (Job Object / TreeWalk).
     #[cfg(windows)]
     if to_raw_backend {
+        if let Some(report) = &elevation {
+            unreachable!(
+                "an elevated command routed to the raw backend ({report:?}): the Windows elevation refuses \
+                 fd >= 3 (`reject_unsupported_config`) and `executable()` (`elevated_argv`)"
+            );
+        }
         return windows_raw::spawn_raw(cmd, fds, kill_on_drop, policy, kernel);
     }
     #[cfg(unix)]
@@ -735,7 +735,7 @@ fn spawn_reported(
         let refusing_placement = prepared.refuses_failed_placement();
         let on_failure = fork_spawn::OnFailure {
             policy,
-            tracked,
+            elevation,
             placement: prepared.placement_leaf(),
             refusing_placement,
         };
@@ -794,7 +794,7 @@ fn spawn_reported(
                     std::os::windows::io::OwnedHandle::from(child),
                     pid,
                 )),
-                tracked,
+                elevation,
             ),
         )
     };
@@ -813,13 +813,13 @@ fn spawn_reported(
         fault::run_at(fault::SpawnPoint::BeforeAdopt, pid);
         let unique = match unique_report::adopted_id(unique, pid) {
             Ok(unique) => unique,
-            Err(not_adopted) => return Err(abandon_unadopted(child, not_adopted, tracked, prepared, policy)),
+            Err(not_adopted) => return Err(abandon_unadopted(child, not_adopted, elevation, prepared, policy)),
         };
         // A refused kqueue is the one way to fail, and no box exists then ([`leave_unwatched_child`]).
         match crate::os_process::macos::child::MacosChild::new(std::sync::Arc::clone(&kernel), pid, unique) {
             Ok(os) => {
                 drop(child);
-                (pid, OwnedChild::new(Box::new(os), tracked))
+                (pid, OwnedChild::new(Box::new(os), elevation))
             }
             Err(refusal) => {
                 return Err(leave_unwatched_child(
@@ -1000,7 +1000,6 @@ fn spawn_reported(
         parent_ends,
         kill_on_drop,
         attachment,
-        elevation,
         policy,
         cmd.stop_action(),
         #[cfg(windows)]
@@ -1047,13 +1046,13 @@ pub(crate) fn warn_still_waiting(pid: Option<u32>, after: std::time::Duration) {
 fn abandon_unadopted(
     child: std::process::Child,
     not_adopted: unique_report::NotAdopted,
-    tracked: TrackedKind,
+    elevation: Option<crate::elevation::ElevationReport>,
     prepared: crate::containment::Prepared,
     policy: SpawnPolicy,
 ) -> SpawnFailure {
     use unique_report::Unadoptable;
 
-    let front = tracked.front();
+    let front = TrackedKind::of(elevation.as_ref()).front();
     let pid = child.id();
     let error = not_adopted.error;
     match not_adopted.why {
@@ -1064,7 +1063,7 @@ fn abandon_unadopted(
             drop(child);
             SpawnFailure::NotStarted(error)
         }
-        Unadoptable::Late(unique) => late_child::abandon_late_child(child, unique, error, tracked, prepared, policy),
+        Unadoptable::Late(unique) => late_child::abandon_late_child(child, unique, error, elevation, prepared, policy),
         Unadoptable::Unverified => {
             let fate = leave_unverified_child(child);
             SpawnFailure::started(error, fate, None).with_detail(FrontFate::LeftUnreaped.detail(front, Some(pid)))

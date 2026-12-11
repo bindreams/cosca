@@ -3,7 +3,6 @@
 
 use super::teardown::{exit, fake, id, PID};
 use crate::child::owned::unreaped::{DropKind, Unreaped};
-use crate::elevation::front::TrackedKind;
 use crate::error::Error;
 use crate::os_process::child::Foreign;
 use crate::os_process::fake::{FakeProcess, ReapAnswer};
@@ -222,7 +221,7 @@ fn dropping_an_unreaped_while_panicking_gives_the_child_up_without_waiting() {
     // Declared first so it drops last: the stdin closes before the guard waits.
     let _exit = crate::test_child::ExitGuard::new(None, blocker_id);
     let (child, stdin) = blocker.into_parts();
-    let owned = OwnedChild::adopt(child, blocker_id, TrackedKind::Own).unwrap_or_else(|(e, _)| panic!("adopt: {e}"));
+    let owned = OwnedChild::adopt(child, blocker_id, None).unwrap_or_else(|(e, _)| panic!("adopt: {e}"));
     let unreaped = Unreaped::new(owned, Some(blocker_id), DropKind::Wait);
     let stdin = Rc::new(RefCell::new(Some(stdin)));
     crate::wait::block_probe::take();
@@ -263,7 +262,7 @@ fn dropping_an_unreaped_blocker_waits_for_it_and_reaps_it() {
 
     let (child, stdin) = crate::test_child::blocker().into_parts();
     let blocker_id = identity_of(&child);
-    let owned = OwnedChild::adopt(child, blocker_id, TrackedKind::Own).unwrap_or_else(|(e, _)| panic!("adopt: {e}"));
+    let owned = OwnedChild::adopt(child, blocker_id, None).unwrap_or_else(|(e, _)| panic!("adopt: {e}"));
     let unreaped = Unreaped::new(owned, Some(blocker_id), DropKind::Wait);
     crate::wait::block_probe::take();
     let _end = crate::wait::block_probe::on_blocking(move || drop(stdin));
@@ -367,7 +366,7 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
     let (os, blocker_id, stdin) = adopted_blocker();
     let fake = FakeProcess::over(os);
     let child = Unreaped::new(
-        OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own),
+        OwnedChild::new(Box::new(fake.clone()), None),
         Some(blocker_id),
         DropKind::Wait,
     );
@@ -392,7 +391,7 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
     assert!(said.contains(&blocker_id.pid().to_string()), "{said}");
     // The test's clone of the fake still holds the real child, which the drop gave up running.
     drop(stdin.borrow_mut().take());
-    let status = wait_for_status(&OwnedChild::new(Box::new(fake), TrackedKind::Own), Orphaned::Warn)
+    let status = wait_for_status(&OwnedChild::new(Box::new(fake), None), Orphaned::Warn)
         .expect("the child exits once its stdin closes");
     assert!(status.success(), "the child exited by itself, not by a kill: {status}");
 }
@@ -463,7 +462,7 @@ async fn an_unpolled_wait_async_lets_a_running_child_go_without_blocking() {
     crate::log_capture::install();
     let fake = fake().reaps([ReapAnswer::Running, ReapAnswer::Foreign(Foreign::Gone)]);
     let child = Unreaped::new(
-        OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own),
+        OwnedChild::new(Box::new(fake.clone()), None),
         Some(id()),
         DropKind::Wait,
     );
@@ -494,7 +493,7 @@ async fn a_let_go_of_a_child_someone_else_reaped_logs_one_debug_line() {
     crate::log_capture::install();
     let fake = fake().reaps([ReapAnswer::Foreign(Foreign::Gone)]);
     let child = Unreaped::new(
-        OwnedChild::new(Box::new(fake.clone()), TrackedKind::Own),
+        OwnedChild::new(Box::new(fake.clone()), None),
         Some(id()),
         DropKind::Wait,
     );

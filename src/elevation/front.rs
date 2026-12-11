@@ -30,6 +30,7 @@ use std::io;
 
 use crate::child::owned::teardown::Reach;
 use crate::child::owned::OwnedChild;
+use crate::elevation::ElevationReport;
 use crate::error::{ElevationErrorKind, Error, Failures};
 use crate::os_process::child::PeekOutcome;
 use crate::signal::{Sent, Sig};
@@ -42,9 +43,9 @@ pub(crate) fn front_named(pid: Option<u32>) -> String {
     )
 }
 
-/// Who the process an [`OwnedChild`] tracks is, as the spawn left it. The box holds it, and its
-/// [`kill_root`](OwnedChild::kill_root) and [`terminate_by`](OwnedChild::terminate_by) apply the
-/// rule this module states.
+/// Who the process an [`OwnedChild`] tracks is, as the spawn left it. It is derived from the spawn's
+/// elevation report ([`TrackedKind::of`]). The box's [`kill_root`](OwnedChild::kill_root) and
+/// [`terminate_by`](OwnedChild::terminate_by) apply the rule this module states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackedKind {
     /// This process's own child: a plain spawn, an already-elevated parent's child.
@@ -56,6 +57,12 @@ pub(crate) enum TrackedKind {
 }
 
 impl TrackedKind {
+    /// Who a spawn whose elevation report is `elevation` tracks: the report's
+    /// ([`ElevationReport::tracked`]), and this process's own child when no elevation was requested.
+    pub(crate) fn of(elevation: Option<&ElevationReport>) -> TrackedKind {
+        elevation.map_or(TrackedKind::Own, ElevationReport::tracked)
+    }
+
     /// The front this is, for wording and for ending a child that has no box. Teardowns that look at
     /// a front instead of killing it read it from the box; `kill_root` decides every forced kill.
     pub(crate) fn front(self) -> Option<Front> {

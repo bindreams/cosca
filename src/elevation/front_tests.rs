@@ -85,6 +85,13 @@ fn kill_error_on_a_plain_child_stays_io() {
     assert!(matches!(TrackedKind::Own.refusal(eperm), Error::Io(_)));
 }
 
+/// A spawn that requested no elevation tracks its own child. Mutant: `TrackedKind::of`'s `None` arm
+/// answers `AnotherUser`.
+#[skuld::test]
+fn no_report_is_this_process_own_child() {
+    assert_eq!(TrackedKind::of(None), TrackedKind::Own);
+}
+
 #[skuld::test]
 fn non_permission_kill_error_stays_io_even_when_elevated() {
     let other = io::Error::from(io::ErrorKind::NotFound);
@@ -141,7 +148,7 @@ fn kill_gate_asking_in_turn(
     };
     let running = in_turn(running);
     let g = kill_gate(
-        report.and_then(|report| report.tracked().front()),
+        TrackedKind::of(report.as_ref()).front(),
         PID,
         || {
             note('r');
@@ -360,9 +367,7 @@ fn a_child_that_is_not_a_front_is_open_whatever_its_containment() {
             let (g, asked) = kill_gate_asking(reported.clone(), Ok(true), Ok(in_cgroup));
             assert_eq!(asked, "", "{via:?}");
             assert!(matches!(g, Gate::Open), "{via:?}: {g:?}");
-            let g = terminate_gate(reported.and_then(|reported| reported.tracked().front()), PID, || {
-                panic!("not asked")
-            });
+            let g = terminate_gate(TrackedKind::of(reported.as_ref()).front(), PID, || panic!("not asked"));
             assert!(matches!(g, Gate::Open), "{via:?}: {g:?}");
         }
     }

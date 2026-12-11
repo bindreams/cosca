@@ -85,7 +85,6 @@ use crate::child::spawn::{
 };
 use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
-use crate::elevation::front::TrackedKind;
 use crate::error::{win32_io_error, Error};
 use crate::lookup::windows::{exact_with, find_with, windows_system_dirs, Host};
 use crate::lookup::{ErrorPolicy, Target};
@@ -96,7 +95,7 @@ use crate::stdio::{Fd, ResolvedStdio};
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
-/// come after it started.
+/// come after it started. The child has no elevation report: elevated commands never route here.
 pub(crate) fn spawn_raw(
     cmd: &Command,
     fds: BTreeMap<Fd, ResolvedStdio>,
@@ -203,10 +202,7 @@ pub(crate) fn spawn_raw(
         frozen: cmd.flags_request().suspended.is_some(),
         kernel: std::sync::Arc::clone(&kernel),
     };
-    let tracked = cmd
-        .elevation_report()
-        .map_or(TrackedKind::Own, crate::elevation::ElevationReport::tracked);
-    let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), tracked);
+    let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), None);
     let raw_handle = owned.os_handle().as_raw_handle();
     let (resolved, cause, mut why) = resolve_identity(owned.kernel(), pid, &owned);
     let id = crate::child::spawn::windows_identity_or_keep(pid, resolved, cause, &mut why);
@@ -228,7 +224,6 @@ pub(crate) fn spawn_raw(
         parent_ends,
         kill_on_drop,
         attachment,
-        cmd.elevation_report().cloned(),
         policy,
         cmd.stop_action(),
         cmd.ctrl_proxy_setting(),

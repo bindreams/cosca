@@ -4,11 +4,13 @@
 use std::cell::RefCell;
 
 use super::SignalTreeCooperativelyOutcome;
+use crate::child::front_kill_tests::sudo_report;
 use crate::child::owned::slot::ChildSlot;
 use crate::child::owned::OwnedChild;
 use crate::containment::fake::FakeContains;
 use crate::containment::{Containment, Refusal, Skip, SkipCall, TerminateOutcome, Why};
-use crate::elevation::front::{Front, TrackedKind};
+use crate::elevation::elevation_tests::report;
+use crate::elevation::ElevatedVia;
 use crate::error::{ElevationErrorKind, Error};
 use crate::log_capture::warns_since;
 use crate::os_process::child::PeekOutcome;
@@ -96,9 +98,9 @@ fn run(
     child.proc = ChildSlot::new(OwnedChild::new(
         Box::new(root.clone().with_pid(child.pid())),
         match kind {
-            LiveBox::Own => TrackedKind::Own,
-            LiveBox::Osascript => TrackedKind::Front(Front::Osascript),
-            LiveBox::SudoOutsideACgroup => TrackedKind::Front(Front::Sudo),
+            LiveBox::Own => None,
+            LiveBox::Osascript => Some(report(ElevatedVia::MacosOsascript)),
+            LiveBox::SudoOutsideACgroup => sudo_report(),
         },
     ));
     let outcome = super::shutdown::run_ready(super::shutdown::signal_tree_cooperatively(

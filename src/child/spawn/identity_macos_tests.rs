@@ -331,7 +331,9 @@ fn macos_sync_spawn_identity_failure_of_a_nested_session_notes_its_group() {
 fn macos_sync_spawn_identity_failure_of_a_front_notes_no_group() {
     let sudo = crate::child::front_kill_tests::sudo_report();
     assert!(
-        sudo.as_ref().and_then(|r| r.tracked().front()).is_some(),
+        crate::elevation::front::TrackedKind::of(sudo.as_ref())
+            .front()
+            .is_some(),
         "sudo launches a front"
     );
     let (_, warns) = foreign_reread_warns(crate::ContainMode::Session, sudo);

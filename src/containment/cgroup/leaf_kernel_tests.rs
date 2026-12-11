@@ -189,7 +189,7 @@ fn a_subtree_places_a_child_through_the_kernel_its_box_owns() {
         .on_read(&format!("{STATED}/cgroup"), Ok(b"0::/leaf/inner\n"));
     let child = OwnedChild::new(
         Box::new(FakeProcess::new([]).with_pid(STATED).with_kernel(spawn_kernel(kernel))),
-        crate::elevation::front::TrackedKind::Own,
+        None,
     );
     let subtree = Subtree::new(
         None,

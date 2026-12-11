@@ -316,15 +316,11 @@ fn wide_nul(what: &str, s: &OsStr) -> Result<Vec<u16>, Error> {
     Ok(s.encode_wide().chain(std::iter::once(0)).collect())
 }
 
-/// The outcome of a runas launch. `Launched` carries the box over the process handle, the child's
-/// stable identity (`None` when the OS refused to report it), and the report.
+/// The outcome of a runas launch. `Launched` carries the child's box, with the report in it, and
+/// the child's stable identity (`None` when the OS refused to report it).
 pub(crate) enum RunasOutcome {
     AlreadyElevated,
-    Launched {
-        owned: OwnedChild,
-        id: Option<ProcessId>,
-        report: ElevationReport,
-    },
+    Launched { owned: OwnedChild, id: Option<ProcessId> },
 }
 
 /// Balances a `CoInitializeEx` with `CoUninitialize` only when WE incremented the refcount.
@@ -612,7 +608,7 @@ pub(crate) fn launch_runas_with_host(
 }
 
 /// The child a UAC launch started, taken from the process handle `ShellExecuteEx` returned: its pid
-/// and identity read, the elevation report it carries, and the box over the handle.
+/// and identity read, and the box over the handle.
 pub(crate) fn adopt_launched(
     proc: OwnedHandle,
     policy: SpawnPolicy,
@@ -631,7 +627,7 @@ pub(crate) fn adopt_launched(
     // The box first: the process is running, and everything after reaches it through the box.
     let owned = OwnedChild::new(
         Box::new(WindowsProcess::for_uac(kernel, proc, pid.as_ref().ok().copied())),
-        report.tracked(),
+        Some(report),
     );
     // A `Child` has a pid. Auth SUCCEEDED, so the child runs: end it and wait for it, and report what
     // became of it in the detail — the kind stays neutral.
@@ -645,7 +641,7 @@ pub(crate) fn adopt_launched(
     // Kept with no identity, as every spawn keeps one (see `Child::id`).
     let id = windows_identity_or_keep(pid, resolved, cause, &mut why).ok();
 
-    Ok(RunasOutcome::Launched { owned, id, report })
+    Ok(RunasOutcome::Launched { owned, id })
 }
 
 pub(crate) fn spawn_elevated(
@@ -656,13 +652,12 @@ pub(crate) fn spawn_elevated(
 ) -> Result<crate::child::Child, SpawnFailure> {
     match launch_runas(&*cmd, policy, std::sync::Arc::clone(&kernel))? {
         RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, kill_on_drop, policy, kernel),
-        RunasOutcome::Launched { owned, id, report } => Ok(crate::child::Child::from_parts(
+        RunasOutcome::Launched { owned, id } => Ok(crate::child::Child::from_parts(
             owned,
             id,
             BTreeMap::new(),
             kill_on_drop,
             Attachment::uac_elevated(),
-            Some(report),
             policy,
             cmd.stop_action(),
             cmd.ctrl_proxy_setting(),

@@ -53,19 +53,19 @@ pub(super) fn abandon_late_child(
     child: std::process::Child,
     unique: u64,
     error: Error,
-    tracked: crate::elevation::front::TrackedKind,
+    elevation: Option<crate::elevation::ElevationReport>,
     prepared: crate::containment::Prepared,
     policy: SpawnPolicy,
 ) -> SpawnFailure {
     let kernel = std::sync::Arc::clone(&prepared.kernel);
-    let front = tracked.front();
+    let front = crate::elevation::front::TrackedKind::of(elevation.as_ref()).front();
     let pid = child.id();
     #[cfg(test)]
     super::fault::capture(ProcessId::of(pid));
     let owned = match MacosChild::new(std::sync::Arc::clone(&kernel), pid, unique) {
         Ok(os) => {
             drop(child);
-            OwnedChild::new(Box::new(os), tracked)
+            OwnedChild::new(Box::new(os), elevation)
         }
         Err(refusal) => {
             return super::leave_unwatched_child(

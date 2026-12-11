@@ -190,9 +190,6 @@ pub struct Child {
     /// What the spawn recorded about the child's console, which the Windows stop functions read.
     #[cfg(windows)]
     pub(crate) console: crate::containment::windows::ConsoleFacts,
-    /// What the spawn achieved; the box holds who the tracked process is
-    /// ([`OwnedChild::tracked_kind`]).
-    elevation: Option<crate::elevation::ElevationReport>,
     /// What a failed-spawn cleanup already warned of, so the drop reports a repeat of it at `debug`
     /// and anything new at `warn`
     /// ([`DropReport::emit`](crate::child::drop_report::DropReport::emit)).
@@ -224,7 +221,6 @@ impl Child {
         pipes: BTreeMap<Fd, ParentEnd>,
         kill_on_drop: bool,
         attachment: crate::containment::Attachment,
-        elevation: Option<crate::elevation::ElevationReport>,
         policy: SpawnPolicy,
         stop: crate::stop::StopAction,
         #[cfg(windows)] ctrl_proxy: std::sync::Arc<crate::stop::proxy::CtrlProxy>,
@@ -233,14 +229,6 @@ impl Child {
         debug_assert!(
             id.is_none_or(|id| proc.pid() == Some(id.pid())),
             "a child's process and identity name one pid"
-        );
-        debug_assert_eq!(
-            proc.tracked_kind(),
-            elevation.as_ref().map_or(
-                crate::elevation::front::TrackedKind::Own,
-                crate::elevation::ElevationReport::tracked
-            ),
-            "the box tracks who the report says the spawn left tracked"
         );
         Child {
             proc: ChildSlot::new(proc),
@@ -253,7 +241,6 @@ impl Child {
             ctrl_proxy,
             #[cfg(windows)]
             console: attachment.console,
-            elevation,
             #[cfg(unix)]
             reported: Vec::new(),
             policy,
@@ -305,7 +292,7 @@ impl Child {
     /// The achieved elevation state, or `None` if elevation was not requested
     /// (mirrors [`Child::containment`]).
     pub fn elevation(&self) -> Option<crate::elevation::ElevationReport> {
-        self.elevation.clone()
+        self.proc.elevation().cloned()
     }
 
     /// The tree-teardown mechanism for this child: a nested member reports

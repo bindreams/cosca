@@ -884,7 +884,7 @@ fn abandon(
         child,
         unique,
         error,
-        crate::elevation::front::TrackedKind::Own,
+        None,
         prepared_over(mode, &kernel),
         SpawnPolicy::SYNC,
     );

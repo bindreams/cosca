@@ -447,7 +447,7 @@ pub(super) fn spawn_sh_placed(
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         super::fork_spawn::OnFailure {
             policy: super::policy::SpawnPolicy::SYNC,
-            tracked: crate::elevation::front::TrackedKind::Own,
+            elevation: None,
             placement: leaf,
             refusing_placement: false,
         },

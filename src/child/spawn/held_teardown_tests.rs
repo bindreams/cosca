@@ -357,7 +357,7 @@ fn a_front_with_no_pid_is_named_as_such() {
                 .reaps([ReapAnswer::Running])
                 .with_kill_refusal(KillRefusal::Permission),
         ),
-        crate::elevation::front::TrackedKind::Front(Front::Sudo),
+        crate::child::front_kill_tests::sudo_report(),
     );
     let mark = crate::log_capture::mark();
 
