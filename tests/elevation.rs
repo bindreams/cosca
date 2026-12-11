@@ -233,6 +233,28 @@ fn doas_interactive_without_a_terminal_runs_a_nopass_rule(#[fixture(elevation)] 
     assert_eq!(stdout, "0\nexit=0\nstdin=\"\"\n", "stderr:\n{stderr}");
 }
 
+/// With no terminal, `doas` under `Auth::Interactive` cannot ask for the password the lane's rule for `whoami`
+/// needs: it exits non-zero with its own message, does not run the program, and leaves the caller's stdin unread.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn doas_interactive_without_a_terminal_fails_as_the_tool_and_leaves_stdin(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let input = "data for the elevated program\n";
+    let (stdout, stderr) = elevate_without_terminal("doas", &["whoami"], input.as_bytes());
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [exit, left] = lines[..] else {
+        panic!("expected only the exit and stdin lines (no program output):\n{stdout}stderr:\n{stderr}");
+    };
+    assert_ne!(exit, "exit=0", "doas ran `whoami` with no password:\n{stderr}");
+    assert_eq!(left, format!("stdin={input:?}"), "doas read the caller's stdin");
+    // OpenDoas built with PAM (Ubuntu's) fails its password conversation with no terminal; `-n` would say
+    // "Authentication required" instead.
+    assert!(
+        stderr.contains("doas: Authentication failed"),
+        "not doas's own failure to ask:\n{stderr}"
+    );
+}
+
 // (POSIX) kill() on a non-contained elevated long-lived child is the typed Unkillable, with
 // the payload still alive, and dropping the child RETURNS (no hang).
 //
@@ -352,7 +374,7 @@ fn pkexec_gui_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
     );
 }
 
-// `Backend::Doas`: the lane's `doas.conf` lets the user run anything as root without a password.
+// `Backend::Doas`: the lane's `doas.conf` lets the user run anything but `whoami` as root without a password.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn doas_non_interactive_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
