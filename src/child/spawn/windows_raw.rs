@@ -81,7 +81,7 @@ use crate::child::spawn::held_teardown::tear_down_after_failed_windows_attach;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{
     attach_or_fault, null_end, reject_batch_path, resolve_identity, resolve_stdio, spawn_lock, ChildEnd, Classify,
-    ParentStd, SpawnFailure,
+    ResolvedStdioEnds, SpawnFailure,
 };
 use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
@@ -129,7 +129,6 @@ pub(crate) fn spawn_raw(
         crate::command::flags::SpawnBackend::Raw,
     )
     .not_started()?;
-    debug_assert_eq!(plan.marker_env, spawn_env.marker_env, "the marker decision drifted");
 
     // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
     // have `CreateProcessW` read this process's cwd again.
@@ -143,17 +142,20 @@ pub(crate) fn spawn_raw(
     ensure_fd_table_fits(&fds).not_started()?;
 
     // Resolve 0/1/2 (always) plus any configured fd >= 3. `resolve_stdio` rejects inherit on fd >= 3.
-    let parent_std = ParentStd::read();
-    let (child_ends, parent_ends) = resolve_stdio(&fds, parent_std).not_started()?;
+    let ResolvedStdioEnds {
+        child_ends,
+        parent_ends,
+        replaced_std_live,
+    } = resolve_stdio(&fds).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
     // fd-table the child CRT reads back from `lpReserved2`.
     let table = build_fd_table(&child_ends).not_started()?;
 
     // The table (`bytes`) and the attribute list stay alive until after CreateProcessW.
-    let startup = startup_info(&child_ends, &table, parent_std).not_started()?;
+    let startup = startup_info(&child_ends, &table, replaced_std_live).not_started()?;
     // The listed handles: `table.handles` (the non-null ends among 0/1/2 + fd >= 3, each a distinct
-    // fresh dup from `resolve_stdio`, its 0/1/2 entries being the hStd* handles) or, when that is
+    // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
     // The complete word, composed above by the ONE function all three backends share — the two
@@ -280,12 +282,11 @@ pub(crate) struct SpawnEnv {
     /// as `GetEnvironmentVariableW` reads it.
     pub(crate) child: env_snapshot::EnvSnapshot,
     pub(crate) is_root: bool,
-    pub(crate) marker_env: bool,
 }
 
 /// Read this process's environment once and derive `cmd`'s [`SpawnEnv`] from it. The containment
-/// marker decision is the pure `windows_contain_setup` that `flags::windows_spawn` also makes, taken
-/// early so the image is resolved against the final environment, marker included.
+/// marker decision is made here, early, so the image is resolved against the final environment,
+/// marker included.
 pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     let snapshot = env_snapshot::EnvSnapshot::read()?;
     let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
@@ -304,7 +305,6 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
         snapshot,
         child: env_snapshot::EnvSnapshot::from_block(child_env.into_block()?),
         is_root,
-        marker_env,
     })
 }
 
@@ -468,21 +468,22 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 ///
 /// A null end reaches the child as null, but only through `STARTF_USESTDHANDLES`: without the flag
 /// the child gets this process's handle in that slot. So the flag is set whenever a child end or
-/// this process's handle for any std slot (as read in `parent_std`) is non-null, and only when all six are null does the child
-/// get the OS default, as with std. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
+/// this process's handle for any std slot is non-null, and only when all six are null does the
+/// child get the OS default, as with std. An inheriting slot's handle is non-null exactly where its
+/// end is; `replaced_std_live` answers for the other std slots. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
 /// (never blanket inheritance), and a list cannot be empty: when the flag is set and no child end
 /// is listed, a NUL handle opened for this spawn is the list. Without the flag and without ends
 /// there is no list.
 pub(crate) fn startup_info(
     child_ends: &BTreeMap<Fd, ChildEnd>,
     table: &crt_fds::FdTable,
-    parent_std: ParentStd,
+    replaced_std_live: bool,
 ) -> Result<Startup, Error> {
     // resolve_stdio with the 0/1/2 slot list always resolves all three (None -> inherit).
     let std_handle = |slot: Fd| HANDLE(child_ends[&slot].as_raw_handle());
     let mut si = STARTUPINFOEXW::default();
     let (stdin, stdout, stderr) = (std_handle(Fd::STDIN), std_handle(Fd::STDOUT), std_handle(Fd::STDERR));
-    if [stdin, stdout, stderr].iter().any(|h| !h.0.is_null()) || parent_std.any_live() {
+    if [stdin, stdout, stderr].iter().any(|h| !h.0.is_null()) || replaced_std_live {
         si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = stdin;
         si.StartupInfo.hStdOutput = stdout;
