@@ -112,7 +112,6 @@ pub(super) fn detect(elevated: bool) -> Host {
     }
     Host {
         elevated,
-        has_tty: false, // Windows never prompts on a TTY — UAC is a GUI gate.
         available: BackendSet::default(),
         os: Os::Windows,
         arg_max: None,

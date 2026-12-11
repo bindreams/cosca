@@ -137,7 +137,6 @@ fn inherit_only_is_accepted() {
 fn win_host(elevated: bool) -> crate::elevation::plan::Host {
     crate::elevation::plan::Host {
         elevated,
-        has_tty: false,
         available: crate::elevation::plan::BackendSet::default(),
         os: crate::elevation::plan::Os::Windows,
         arg_max: None,

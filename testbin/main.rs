@@ -1254,26 +1254,6 @@ fn main() {
                 Err(e) => outln!("ERROR {}", cosca::error::Report::new(&e)),
             }
         }
-        #[cfg(unix)]
-        "controlling-terminal" => {
-            let present = cosca::elevation::controlling_terminal_present();
-            outln!("{}", if present { "1" } else { "0" });
-        }
-        // Linux PTY harness: become a session leader with no ctty (setsid), acquire the
-        // inherited pty slave (fd 3) as controlling terminal (TIOCSCTTY), then probe. stdin
-        // is /dev/null, so a `1` here proves the probe reads /dev/tty, not isatty(STDIN).
-        #[cfg(target_os = "linux")]
-        "acquire-ctty-and-probe" => {
-            // SAFETY: setsid has no preconditions here; TIOCSCTTY on the inherited slave fd 3
-            // makes it this new session's controlling terminal. Both are one-shot syscalls.
-            unsafe {
-                assert!(libc::setsid() != -1, "setsid failed");
-                let slave = rustix::fd::BorrowedFd::borrow_raw(3);
-                rustix::process::ioctl_tiocsctty(slave).unwrap_or_else(|e| panic!("TIOCSCTTY failed: {e}"));
-            }
-            let present = cosca::elevation::controlling_terminal_present();
-            outln!("{}", if present { "1" } else { "0" });
-        }
         "write-marker" => {
             let path = &args[2];
             std::fs::write(path, b"1").expect("write marker");

@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use zeroize::Zeroize;
 
 // Effect-layer submodules are crate-internal (matching the `containment` convention); only the
-// public types below are exported. The one exception is `controlling_terminal_present`, a
-// `#[doc(hidden)]` probe the separate `testbin` binary (an external consumer) needs — re-exported
-// at this module's root so `posix` itself stays `pub(crate)`.
+// public types below are exported.
 // Pure and cross-tested, so it is compiled everywhere — but its only in-crate
 // caller is `posix.rs`, which is `cfg(unix)`. Off-unix every item is therefore
 // test-only, exactly like the `command.rs` accessors it calls.
@@ -68,10 +66,6 @@ pub(crate) mod shim;
 #[cfg(windows)]
 #[path = "elevation/windows.rs"]
 pub(crate) mod windows;
-
-#[cfg(unix)]
-#[doc(hidden)]
-pub use posix::controlling_terminal_present;
 
 /// One backend's words for the argv refusals every elevation path shares ([`elevation_argv`]).
 pub(crate) struct ArgvRefusals {
@@ -252,13 +246,14 @@ pub enum Backend {
     Pkexec,
 }
 
-/// How the backend authenticates. `Interactive` (default) prompts on the
-/// controlling TTY; with no controlling terminal it is a loud
-/// [`crate::error::ElevationErrorKind::NoTty`].
+/// How the backend authenticates. `Interactive` (default) runs `sudo` or `doas` with no
+/// authentication flag, so the tool's policy decides: a `NOPASSWD` rule, a cached ticket, an
+/// askpass helper, or a prompt on the controlling terminal. With nowhere to ask, the tool's own
+/// failure is the result.
 ///
 /// `Gui` is the system graphical authentication dialog — the one form of elevation
-/// that works in a windowed application, which has no controlling terminal to
-/// prompt on:
+/// that can ask for a password in a windowed application, which has no controlling
+/// terminal to prompt on:
 ///
 /// | Platform | `Auth::Gui` | Backend |
 /// |---|---|---|

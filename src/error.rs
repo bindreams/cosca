@@ -45,15 +45,15 @@ pub enum ElevationErrorKind {
     /// leave a request open for every caller.
     #[error("no usable elevation backend is available")]
     BackendUnavailable,
-    /// Wrong password, or `sudo -n` found no cached credential, or the launch failed.
+    /// POSIX: the [`Auth::Stdin`](crate::elevation::Auth::Stdin) password could not be written
+    /// to `sudo -S` in full. Windows: the `runas` launch failed. A tool that refuses the
+    /// credentials (a wrong password, `sudo -n` with no cached credential, no terminal to prompt
+    /// on) is not this: the tool reports it, on its stderr and in its exit status.
     #[error("elevation authentication failed")]
     AuthFailed,
     /// The UAC / GUI prompt was cancelled by the user (Windows `ERROR_CANCELLED`).
     #[error("elevation prompt was declined")]
     AuthDeclined,
-    /// Interactive auth requested but there is no controlling terminal to prompt on.
-    #[error("no controlling terminal for interactive elevation")]
-    NoTty,
     /// An unprivileged parent could not signal or stop its elevated child: the OS refused the
     /// signal (EPERM on POSIX, ACCESS_DENIED on Windows), or the tracked process is a front (see
     /// [`Child::kill`](crate::Child::kill)), so nothing was sent. `detail` says which, and whether

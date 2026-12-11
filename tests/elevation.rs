@@ -9,9 +9,9 @@
 //! on Windows an unelevated administrator, with `COSCA_TESTCFG_ELEVATION_MARKER_DIR` a directory only an
 //! administrator can write. The pure tiers cover all logic unconditionally; only the privilege gain runs here.
 //!
-//! Outside the group: the controlling-terminal probes below, which need no elevation, and the `group` module,
-//! whose tests carry no label, so the elevation lanes deselect them. They run in the main Test lanes, where
-//! they re-exec this binary on one live test under chosen variables and never run its body.
+//! Outside the group: the `group` module, whose tests carry no label, so the elevation lanes deselect them.
+//! They run in the main Test lanes, where they re-exec this binary on one live test under chosen variables and
+//! never run its body.
 
 use std::path::PathBuf;
 
@@ -81,76 +81,6 @@ fn posix_child_self_detects_elevation(#[fixture(elevation)] _group: &Group) {
         .elevation_auth(cosca::elevation::Auth::NonInteractive);
     let s = c.read().expect("read");
     assert_eq!(s.trim(), "1", "elevated testbin did not self-detect elevation");
-}
-
-// Outside the group, `#[cfg(feature = "pty")]`: NON-VACUOUS proof that the probe consults the
-// session's controlling terminal (/dev/tty), not isatty(STDIN). Under the test runner
-// there is no controlling terminal, so we ALLOCATE a real pty and have the child acquire it
-// as its controlling terminal (setsid + TIOCSCTTY on the inherited slave fd 3) WHILE its
-// stdin is /dev/null. The probe must then report `1` — impossible for an isatty(STDIN) impl,
-// since stdin is not a tty. Gated to the `pty` CI leg so it never ships a CI-vacuous assert.
-#[cfg(all(target_os = "linux", feature = "pty"))]
-#[skuld::test]
-fn controlling_terminal_probe_consults_ctty_not_stdin() {
-    use std::os::fd::{AsFd, OwnedFd};
-
-    fn is_cloexec(fd: &impl AsFd) -> bool {
-        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).expect("F_GETFD failed");
-        flags & libc::FD_CLOEXEC != 0
-    }
-
-    // A real pty pair, close-on-exec: tests run on parallel threads, and a child spawned by another
-    // test must not inherit either end. Keep the master alive for the child's session lifetime.
-    let master =
-        nix::pty::posix_openpt(nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NOCTTY | nix::fcntl::OFlag::O_CLOEXEC)
-            .expect("posix_openpt");
-    nix::pty::grantpt(&master).expect("grantpt");
-    nix::pty::unlockpt(&master).expect("unlockpt");
-    let master: OwnedFd = master.into();
-    // TIOCGPTPEER takes the slave from the master fd, not a devpts path lookup (ptsname + open):
-    // a path can resolve to the wrong devpts instance in a mount namespace (Linux 4.13+).
-    let slave: OwnedFd = rustix::pty::ioctl_tiocgptpeer(
-        &master,
-        rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap_or_else(|e| panic!("TIOCGPTPEER: {e}"));
-    assert!(is_cloexec(&master));
-    assert!(is_cloexec(&slave));
-    let slave_file = std::fs::File::from(slave);
-
-    let exe = testbin();
-    let mut c = common::command(common::Console::Hidden);
-    c.args([exe.into_os_string(), "acquire-ctty-and-probe".into()]);
-    // stdin = /dev/null: a buggy isatty(STDIN) probe would answer 0 here.
-    c.stdin(cosca::Stdio::null()).unwrap();
-    c.stdout(cosca::Stdio::pipe()).unwrap();
-    // Pass the pty slave as fd 3; the child acquires it as its controlling terminal.
-    c.fd(3, cosca::Stdio::from_file(slave_file)).unwrap();
-    let mut ch = c.spawn().expect("spawn");
-    let out = ch.communicate(None).expect("communicate");
-    let _ = &master;
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "1",
-        "probe must see the controlling terminal even with stdin=/dev/null",
-    );
-}
-
-// Outside the group: setsid detaches the controlling terminal, so the probe must report 0.
-// Linux-only (macOS ships no `setsid` binary; the probe itself is tested cross-platform
-// in the unit suite).
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn controlling_terminal_probe_is_false_after_setsid() {
-    let exe = testbin();
-    let mut c = common::command(common::Console::Hidden);
-    c.args(["setsid".into(), exe.into_os_string(), "controlling-terminal".into()]);
-    let s = c.read().expect("read setsid child output");
-    assert_eq!(
-        s.trim(),
-        "0",
-        "controlling_terminal_present() must be false after setsid"
-    );
 }
 
 // Auth::Stdin feeds the real password to `sudo -S`; the elevated child is root. It runs `whoami`, the one
