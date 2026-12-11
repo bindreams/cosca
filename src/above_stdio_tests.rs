@@ -1,6 +1,6 @@
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use super::{above_stdio, above_stdio_keeping};
+use super::{above_stdio, above_stdio_avoiding, above_stdio_keeping};
 
 fn pipe() -> (OwnedFd, OwnedFd) {
     let (r, w) = std::io::pipe().expect("pipe");
@@ -93,4 +93,58 @@ fn fixture_above_stdio_keeping_at_the_limit() {
     assert_eq!(set, 0, "lower the limit");
     assert!(low < 3, "the precondition: the pipe landed in a stdio slot");
     assert_eq!(outcome, Some(low), "the failed move hands the same descriptor back");
+}
+
+/// A descriptor on a number to avoid moves to a close-on-exec dup on another, above stdio; one on
+/// none stays.
+///
+/// Mutant: the descriptor stays on an avoided number; it is always duplicated.
+#[skuld::test]
+fn a_descriptor_on_an_avoided_number_moves_off_it() {
+    let (r, w) = pipe();
+    let (at, stays) = (r.as_raw_fd(), w.as_raw_fd());
+    let moved = above_stdio_avoiding(r, &[at]).expect("the move");
+    assert!(
+        moved.as_raw_fd() != at && moved.as_raw_fd() >= 3,
+        "moved from {at} to {moved:?}"
+    );
+    assert!(is_cloexec(&moved), "close-on-exec");
+    assert_eq!(above_stdio_avoiding(w, &[at]).expect("no move").as_raw_fd(), stays);
+}
+
+/// A move with no number left below the descriptor limit is `F_DUPFD_CLOEXEC`'s `EMFILE`. Runs in a
+/// re-exec'd child with the limit just above the descriptor and every number from 3 to it avoided.
+///
+/// Mutant: a failed move keeps the descriptor on its avoided number.
+#[skuld::test]
+fn a_move_with_no_number_left_is_emfile() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(
+        fixture_above_stdio_avoiding_at_the_limit
+    ));
+}
+
+#[skuld::test]
+fn fixture_above_stdio_avoiding_at_the_limit() {
+    if !crate::test_child::is_fixture_reexec() {
+        return;
+    }
+    let (r, _w) = pipe();
+    let at = r.as_raw_fd();
+    let avoid: Vec<RawFd> = (3..=at).collect();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads this fixture process's own descriptor limit into `limit`.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0, "read the limit");
+    limit.rlim_cur = libc::rlim_t::try_from(at + 1).expect("a descriptor number is positive");
+    // SAFETY: lowers this fixture process's own descriptor limit.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0, "lower the limit");
+    let moved = above_stdio_avoiding(r, &avoid);
+    assert_eq!(
+        moved.map(|fd| fd.as_raw_fd()).map_err(|e| e.raw_os_error()),
+        Err(Some(libc::EMFILE))
+    );
 }

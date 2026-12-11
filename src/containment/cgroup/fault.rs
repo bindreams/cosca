@@ -35,7 +35,7 @@ thread_local! {
     static PIDFD_INFO_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
     static PROBE_DUMPABLE: Cell<bool> = const { Cell::new(false) };
     static PROBE_CLOSE_RANGE_ALLOWED: Cell<Option<u32>> = const { Cell::new(None) };
-    static PROBE_FD_DIR_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
+    static PROBE_SETUP_FAILS: Cell<Option<(super::reach::SetupStep, i32)>> = const { Cell::new(None) };
     static PROBE_ENDS: std::cell::RefCell<Vec<super::reach::ProbeEnd>> = const { std::cell::RefCell::new(Vec::new()) };
     static CGROUP_ID_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
     static LIVENESS_READ_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
@@ -260,26 +260,29 @@ pub(crate) fn probe_close_range_refused() -> bool {
     })
 }
 
-/// While the guard lives, the placement probe's child forked from this thread cannot open its
-/// `/proc/self/fd`: its `openat2` answers `errno`, as under a seccomp filter that refuses it.
-pub(crate) fn fail_probe_fd_dir(errno: i32) -> FailProbeFdDir {
-    PROBE_FD_DIR_FAILS.with(|f| f.set(Some(errno)));
-    FailProbeFdDir(())
+/// While the guard lives, the placement probe's child forked from this thread fails `step` of its
+/// descriptor setup with `errno`: its open of its `/proc/self/fd` answers it, as under a seccomp
+/// filter that refuses the `openat2`, or its walk of that directory does.
+pub(crate) fn fail_probe_setup(step: super::reach::SetupStep, errno: i32) -> FailProbeSetup {
+    PROBE_SETUP_FAILS.with(|f| f.set(Some((step, errno))));
+    FailProbeSetup(())
 }
 
-#[must_use = "the directory opens again as soon as the guard is dropped"]
-pub(crate) struct FailProbeFdDir(());
+#[must_use = "the setup succeeds again as soon as the guard is dropped"]
+pub(crate) struct FailProbeSetup(());
 
-impl Drop for FailProbeFdDir {
+impl Drop for FailProbeSetup {
     fn drop(&mut self) {
-        PROBE_FD_DIR_FAILS.with(|f| f.set(None));
+        PROBE_SETUP_FAILS.with(|f| f.set(None));
     }
 }
 
-/// The errno the probe child's open of its `/proc/self/fd` answers, if a test makes it fail. Read in
-/// the forked child: a `const` thread-local with no destructor, so async-signal-safe.
-pub(crate) fn probe_fd_dir_fails() -> Option<i32> {
-    PROBE_FD_DIR_FAILS.with(Cell::get)
+/// The errno the probe child's `step` answers, if a test makes it fail. Read in the forked child: a
+/// `const` thread-local with no destructor, so async-signal-safe.
+pub(crate) fn probe_setup_fails(step: super::reach::SetupStep) -> Option<i32> {
+    PROBE_SETUP_FAILS
+        .with(Cell::get)
+        .and_then(|(failing, errno)| (failing == step).then_some(errno))
 }
 
 /// Notes how a placement probe's child ended, once it was reaped, on this thread.

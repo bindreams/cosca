@@ -61,7 +61,9 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+use crate::above_stdio::{dup_avoiding, dup_fd_cloexec_at_or_above};
 
 use super::in_child::InChild;
 
@@ -210,59 +212,6 @@ pub(super) fn preserve(fds: &[OwnedFd]) -> io::Result<()> {
         clear_cloexec(fd.as_raw_fd())?;
     }
     Ok(())
-}
-
-/// `fcntl(fd, F_DUPFD_CLOEXEC, min)` — a fresh, `FD_CLOEXEC`-set duplicate of `fd`, at the
-/// lowest available number `>= min`. Retries `EINTR`.
-fn dup_fd_cloexec_at_or_above(fd: RawFd, min: RawFd) -> io::Result<RawFd> {
-    // SAFETY: `fd` is a mapping source this plan keeps open for the call.
-    let from = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
-    rustix::io::retry_on_intr(|| rustix::io::fcntl_dupfd_cloexec(from, min))
-        .map(IntoRawFd::into_raw_fd)
-        .map_err(io::Error::from)
-}
-
-/// A `FD_CLOEXEC` temporary duplicate of `fd`, at a number not in `forbidden` (every `child_fd`
-/// in this mapping set). Starts the search at 3 and re-requests above any candidate that lands
-/// on a forbidden number, closing the collision first so its number is free again for whichever
-/// mapping actually wants it.
-///
-/// Bounded by `forbidden.len()` retries: each collision raises `min` past that exact number, and
-/// nothing in this loop ever frees a lower number back up, so the same forbidden number can
-/// never be returned twice — each retry permanently rules out one more element of `forbidden`.
-///
-/// Async-signal-safe: no allocation. `dup_fd_cloexec_at_or_above`'s `?` can propagate an ordinary
-/// OS failure (e.g. `EMFILE` — too many open files) as-is. Separately, `min`'s `checked_add` can
-/// overflow, but only if `forbidden` contains `i32::MAX` AND the process has enough open-file
-/// headroom for `F_DUPFD_CLOEXEC` to actually hand back `i32::MAX` — not reachable in practice.
-pub(super) fn dup_avoiding(fd: RawFd, forbidden: &[RawFd]) -> io::Result<RawFd> {
-    let mut min: RawFd = 3;
-    loop {
-        let tmp = dup_fd_cloexec_at_or_above(fd, min)?;
-        if forbidden.binary_search(&tmp).is_err() {
-            return Ok(tmp);
-        }
-        // SAFETY: `tmp` was just returned by a successful F_DUPFD_CLOEXEC — a fresh,
-        // uniquely-owned descriptor nothing else references yet; closing it just frees its
-        // number back up for whichever mapping actually wants it.
-        //
-        // The result is intentionally ignored — the same way `OwnedFd`'s own `Drop` ignores
-        // `close`'s result. On Linux, `close` runs the file's `f_op->flush` on EVERY close, not
-        // just the last reference, so closing a dup of an NFS file with a pending writeback error
-        // (`EIO`), or of a FUSE-backed file whose daemon returned an error to `FUSE_FLUSH`
-        // (likewise `EIO`), can return -1 even though the fd table slot is released regardless.
-        // `close` can also report `EINTR` for the same reason (the kernel maps a restarted signal
-        // to `EINTR` after the slot is already cleared). A mapping's `parent_fd` is any
-        // caller-supplied `Stdio::from_file`, so it can live on either. Treating that as fatal —
-        // worse, as a `debug_assert!`ed logic bug — would panic this post-fork child on a `close`
-        // that did exactly what it was asked; std aborts a panicking child silently, so
-        // `spawn()` would then wrongly return `Ok` for a child that never reached `exec`, which is
-        // exactly the failure class this module exists to close off.
-        let _ = unsafe { libc::close(tmp) };
-        min = tmp
-            .checked_add(1)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    }
 }
 
 /// `dup2(oldfd, newfd)` — closes `newfd` first if it was already open. Retries `EINTR`.

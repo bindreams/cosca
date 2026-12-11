@@ -22,6 +22,24 @@ pub(crate) fn kill_and_two_graceful_signals() -> [crate::signal::Sig; 3] {
     [Sig::Kill, Sig::Graceful(Signal::Term), Sig::Graceful(Signal::Usr1)]
 }
 
+/// The descriptors open in the process `pid`, each with what it names (`readlink`).
+#[cfg(target_os = "linux")]
+pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap_or_else(|e| panic!("list the descriptors of {pid}: {e}"))
+        .map(|entry| {
+            let entry = entry.expect("a descriptor entry");
+            let fd = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse().ok())
+                .expect("a numbered entry");
+            let target = std::fs::read_link(entry.path()).expect("read what the descriptor names");
+            (fd, target.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 /// Blocks until the spawn core's status has said all it will: a failure record, or the end.
 #[cfg(target_os = "linux")]
 pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> crate::child::spawn::fork_exec::Progress {

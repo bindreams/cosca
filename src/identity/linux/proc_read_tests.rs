@@ -130,6 +130,21 @@ fn the_proc_dir_says_a_failed_link_read_is_the_reads() {
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
 }
 
+/// A `/proc` moved off its own number reads through a dup at another number, above stdio. Mutant:
+/// `moved_off` keeps its descriptor where it is.
+#[skuld::test]
+fn a_proc_dir_moved_off_its_number_reads_through_a_dup_elsewhere() {
+    use std::os::fd::AsRawFd as _;
+
+    let proc = ProcDir::open().expect("/proc opens");
+    let at = proc.0.as_raw_fd();
+    let moved = proc.moved_off(&[at]).expect("the move dups the root");
+    let now = moved.0.as_raw_fd();
+    assert!(now != at && now >= 3, "moved from {at} to {now}");
+    let status = String::from_utf8(moved.read("self/status").expect("read")).expect("UTF-8");
+    assert!(status.contains("Name:"), "{status}");
+}
+
 /// The real links through the real `/proc` read as pid namespace links.
 #[skuld::test]
 fn this_threads_own_namespace_link_reads_through_the_proc_dir() {

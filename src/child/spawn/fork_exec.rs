@@ -59,12 +59,12 @@
 //! The caller holds `spawn_lock` across [`spawn`], as `fork_with_pidfd` requires.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 
 use super::program::Program;
-use crate::above_stdio::above_stdio;
+use crate::above_stdio::{above_stdio, above_stdio_avoiding};
 use crate::os_process::linux::fork::{CloneKind, Fork, ForkFn, NewChild};
 
 /// A step of the child that failed, in the caller's own terms. The program never runs.
@@ -256,15 +256,9 @@ impl Status {
 pub(super) fn channel(kind: CloneKind, keep_off: &[RawFd]) -> io::Result<(Status, OwnedFd)> {
     let (read, write) = crate::pipe::pair()?;
     let read = above_stdio(OwnedFd::from(read))?;
-    let mut write = above_stdio(OwnedFd::from(write))?;
     let mut keep_off = keep_off.to_vec();
     keep_off.sort_unstable();
-    if keep_off.binary_search(&write.as_raw_fd()).is_ok() {
-        let moved = super::fd_map::dup_avoiding(write.as_raw_fd(), &keep_off)?;
-        // SAFETY: `moved` was just returned by a successful `F_DUPFD_CLOEXEC`: a fresh descriptor nothing
-        // else owns.
-        write = unsafe { OwnedFd::from_raw_fd(moved) };
-    }
+    let write = above_stdio_avoiding(OwnedFd::from(write), &keep_off)?;
     crate::pipe::set_nonblocking(&read)?;
     Ok((
         Status {

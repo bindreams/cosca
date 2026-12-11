@@ -20,6 +20,7 @@ use crate::child::owned::teardown::Reach;
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::error::Error;
 use crate::os_process::child::{ExitRecord, PeekOutcome};
+use crate::os_process::linux::fd_walk::{close_listed, Closing};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::signal::{Sent, Sig};
 
@@ -526,12 +527,37 @@ const RELEASED: i32 = 0;
 /// The probe child's exit status when it was not released: its socket closed or failed with no
 /// byte, its descriptors could not be set up, or its parent was gone.
 const ABANDONED: i32 = 1;
-/// The first byte of the report of a probe child that could not open its `/proc/self/fd`, instead of
-/// the ready report (whose first byte, `PR_GET_DUMPABLE`'s, is at most 2): four bytes follow, the
-/// errno of the failed open as a native-endian `i32`. The child then exits [`ABANDONED`].
-const SETUP_FAILED: u8 = 0xFF;
-/// The length of that report, which is also the longest the probe reads.
+/// The length of the report of a probe child whose descriptor setup failed, instead of the ready
+/// report (whose first byte, `PR_GET_DUMPABLE`'s, is at most 2): the failed step's
+/// [`SetupStep::tag`], then the errno as a native-endian `i32`. The child then exits [`ABANDONED`].
+/// It is also the longest report the probe reads.
 const SETUP_FAILED_LEN: usize = 5;
+
+/// A step of the probe child's descriptor setup ([`keep_only_own`]) whose failure it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupStep {
+    /// The open of its `/proc/self/fd`.
+    OpenFdDir,
+    /// The walk of that directory ([`close_listed`]), where `close_range` is refused.
+    Walk,
+}
+
+impl SetupStep {
+    /// The first byte of this step's failure report: above any first byte of the ready report.
+    fn tag(self) -> u8 {
+        match self {
+            SetupStep::OpenFdDir => 0xFF,
+            SetupStep::Walk => 0xFE,
+        }
+    }
+
+    /// The step whose [`tag`](Self::tag) `byte` is, if any.
+    fn tagged(byte: u8) -> Option<SetupStep> {
+        [SetupStep::OpenFdDir, SetupStep::Walk]
+            .into_iter()
+            .find(|step| step.tag() == byte)
+    }
+}
 
 /// A forked probe child (see [`fork_probe`]). Dropped without [`end`](Self::end), as by an unwind,
 /// it is ended all the same: no probe process outlives it.
@@ -675,8 +701,8 @@ unsafe fn probe_child(proc: &crate::identity::ProcDir, parent: libc::pid_t, dump
 /// first, which leaves the walk's directory a free number. That directory is opened before any
 /// range is closed, which may close the `/proc` handle it opens through, and no range closes it: a
 /// range that fails after another succeeded leaves the walk its directory. `false` if the directory
-/// cannot be opened, whose errno is first reported on `ends.child` ([`SETUP_FAILED`]), or the walk
-/// fails.
+/// cannot be opened or the walk fails; the failed [`SetupStep`] and its errno are first reported on
+/// `ends.child` ([`report_setup_failed`]).
 ///
 /// # Safety
 ///
@@ -688,7 +714,7 @@ unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
     unsafe {
         libc::close(ends.parent);
         #[cfg(test)]
-        let opened = match super::fault::probe_fd_dir_fails() {
+        let opened = match super::fault::probe_setup_fails(SetupStep::OpenFdDir) {
             Some(errno) => Err(rustix::io::Errno::from_raw_os_error(errno)),
             None => proc.open_own_fd_dir(),
         };
@@ -698,7 +724,7 @@ unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
             Ok(dir) => dir.into_raw_fd(),
             // The parent classifies the errno; this child only says it.
             Err(errno) => {
-                report_setup_failed(ends.child, errno.raw_os_error());
+                report_setup_failed(ends.child, SetupStep::OpenFdDir, errno.raw_os_error());
                 return false;
             }
         };
@@ -714,20 +740,37 @@ unsafe fn keep_only_own(proc: &crate::identity::ProcDir, ends: Ends) -> bool {
             libc::close(dir);
             return true;
         }
-        close_by_walk(dir, ends.child)
+        #[cfg(test)]
+        let walked = match super::fault::probe_setup_fails(SetupStep::Walk) {
+            Some(errno) => {
+                libc::close(dir);
+                Err(errno)
+            }
+            None => close_listed(dir, &[ends.child], Closing::Every),
+        };
+        #[cfg(not(test))]
+        let walked = close_listed(dir, &[ends.child], Closing::Every);
+        match walked {
+            Ok(()) => true,
+            Err(errno) => {
+                report_setup_failed(ends.child, SetupStep::Walk, errno);
+                false
+            }
+        }
     }
 }
 
-/// Writes the [`SETUP_FAILED`] report with `errno` to the child's end `fd`: one raw `write`, with no
-/// allocation or formatting. A write that fails is lost: the parent then sees the child exit
-/// [`ABANDONED`] without a report, as it does for the failures that report no errno.
+/// Writes the report that `step` failed with `errno` ([`SETUP_FAILED_LEN`]) to the child's end
+/// `fd`: one raw `write`, with no allocation or formatting. A write that fails is lost: the parent
+/// then sees the child exit [`ABANDONED`] without a report, as it does for the failures that report
+/// no errno.
 ///
 /// # Safety
 ///
 /// As [`probe_child`]'s.
-unsafe fn report_setup_failed(fd: libc::c_int, errno: i32) {
+unsafe fn report_setup_failed(fd: libc::c_int, step: SetupStep, errno: i32) {
     let mut report = [0u8; SETUP_FAILED_LEN];
-    report[0] = SETUP_FAILED;
+    report[0] = step.tag();
     report[1..].copy_from_slice(&errno.to_ne_bytes());
     // SAFETY: an async-signal-safe `write` of a local buffer, in the forked child.
     unsafe {
@@ -745,65 +788,6 @@ fn ranges_around(kept: libc::c_uint, dir: libc::c_uint) -> [Option<(libc::c_uint
         (high - low > 1).then(|| (low + 1, high - 1)),
         high.checked_add(1).map(|first| (first, libc::c_uint::MAX)),
     ]
-}
-
-/// Closes every descriptor `dir` (this child's `/proc/self/fd`) lists but `keep` and `dir`, then
-/// `dir`. A pass that closed any starts the listing over, as glibc's `closefrom` fallback does; the
-/// walk ends at a pass that closes none. `false` if the listing failed.
-///
-/// # Safety
-///
-/// As [`probe_child`]'s.
-unsafe fn close_by_walk(dir: libc::c_int, keep: libc::c_int) -> bool {
-    /// `getdents64`'s buffer, aligned for its records.
-    #[repr(C, align(8))]
-    struct Buf([u8; 1024]);
-    // `struct linux_dirent64`: `d_ino` (8), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
-    const RECLEN: usize = 16;
-    const NAME: usize = 19;
-
-    let mut buf = Buf([0; 1024]);
-    // SAFETY: async-signal-safe calls in the forked child; the kernel fills `buf` with whole records.
-    unsafe {
-        loop {
-            let n = libc::syscall(libc::SYS_getdents64, dir, buf.0.as_mut_ptr(), buf.0.len());
-            if n < 0 {
-                libc::close(dir);
-                return false;
-            }
-            if n == 0 {
-                break;
-            }
-            let mut closed = false;
-            let mut at = 0;
-            while at < n as usize {
-                let reclen = usize::from(u16::from_ne_bytes([buf.0[at + RECLEN], buf.0[at + RECLEN + 1]]));
-                let name = &buf.0[at + NAME..at + reclen];
-                at += reclen;
-                let mut fd: libc::c_int = 0;
-                let mut digits = 0;
-                for &b in name.iter().take_while(|&&b| b != 0) {
-                    if !b.is_ascii_digit() {
-                        digits = 0;
-                        break;
-                    }
-                    fd = fd.wrapping_mul(10).wrapping_add(libc::c_int::from(b - b'0'));
-                    digits += 1;
-                }
-                if digits == 0 || fd == dir || fd == keep {
-                    continue;
-                }
-                libc::close(fd);
-                closed = true;
-            }
-            if closed && libc::lseek(dir, 0, libc::SEEK_SET) < 0 {
-                libc::close(dir);
-                return false;
-            }
-        }
-        libc::close(dir);
-    }
-    true
 }
 
 /// How a probe's child ended, as its reap saw it.
@@ -895,13 +879,13 @@ fn reaped_elsewhere(pid: libc::pid_t) {
 }
 
 /// What the probe's child's `end` says of it, in words, as `read` set the scene: a child that
-/// reported [`SETUP_FAILED`] states the step it reported failing (the errno is the error's source)
-/// and that it was ended, then how; a child that was `Gone` says why first; every end is a full
+/// reported a failed [`SetupStep`] states the step it reported failing (the errno is the error's
+/// source) and that it was ended, then how; a child that was `Gone` says why first; every end is a full
 /// clause. The end is as the reap returned it.
 fn describe_end(read: &ProbeRead, end: ProbeEnd) -> String {
     let ended = match end {
         ProbeEnd::Signal(signo) => format!("it was killed by signal {signo}"),
-        ProbeEnd::Exit(ABANDONED) if matches!(read, ProbeRead::SetupFailed(_)) => {
+        ProbeEnd::Exit(ABANDONED) if matches!(read, ProbeRead::SetupFailed(..)) => {
             format!("it exited ABANDONED ({ABANDONED})")
         }
         ProbeEnd::Exit(ABANDONED) => format!(
@@ -914,20 +898,24 @@ fn describe_end(read: &ProbeRead, end: ProbeEnd) -> String {
         }
     };
     match read {
-        ProbeRead::SetupFailed(_) => format!(
-            "the probe's child could not open its /proc/self/fd (it reported the failure); it was ended: {ended}"
-        ),
+        ProbeRead::SetupFailed(step, _) => {
+            let failed = match step {
+                SetupStep::OpenFdDir => "open its /proc/self/fd",
+                SetupStep::Walk => "close its other descriptors by a walk of its /proc/self/fd",
+            };
+            format!("the probe's child could not {failed} (it reported the failure); it was ended: {ended}")
+        }
         ProbeRead::Gone(why) => format!("{why}: {ended}"),
         ProbeRead::Answer(_) => ended,
     }
 }
 
 /// Logs how the probe's child `pid` ended: `debug` for the ends the probe makes (the kill, the
-/// release) and for any end of a child that reported [`SETUP_FAILED`], whose cause is the returned
-/// error; `warn` for any other, which is the child's own doing.
+/// release) and for any end of a child that reported a failed [`SetupStep`], whose cause is the
+/// returned error; `warn` for any other, which is the child's own doing.
 fn log_probe_end(pid: libc::pid_t, read: &ProbeRead, end: ProbeEnd) {
     match (read, end) {
-        (ProbeRead::SetupFailed(_), _) | (_, ProbeEnd::Signal(libc::SIGKILL) | ProbeEnd::Exit(RELEASED)) => {
+        (ProbeRead::SetupFailed(..), _) | (_, ProbeEnd::Signal(libc::SIGKILL) | ProbeEnd::Exit(RELEASED)) => {
             log::debug!(
                 "containment::cgroup: the placement probe's child {pid} ended: {}",
                 describe_end(read, end)
@@ -949,9 +937,9 @@ enum ProbeRead {
     /// The child ended before it reported, or before the read was confirmed to have named it: these
     /// words, then its status once it is reaped, say why.
     Gone(&'static str),
-    /// The child could not open its `/proc/self/fd` and reported the errno ([`SETUP_FAILED`]); its
-    /// status once it is reaped is part of the answer.
-    SetupFailed(i32),
+    /// The child's descriptor setup failed at this step, and it reported the errno
+    /// ([`report_setup_failed`]); its status once it is reaped is part of the answer.
+    SetupFailed(SetupStep, i32),
 }
 
 /// The probe's `read` of its child's cgroup, once the child's pidfd has said (`peeked`) whether the
@@ -1010,21 +998,21 @@ fn untraceable_cgroup_readable(kernel: &crate::identity::SpawnKernel) -> Result<
             other => break other,
         }
     };
-    let read = match readied {
-        Ok(SETUP_FAILED_LEN) if ready[0] == SETUP_FAILED => {
-            ProbeRead::SetupFailed(i32::from_ne_bytes([ready[1], ready[2], ready[3], ready[4]]))
+    let read = match (readied, SetupStep::tagged(ready[0])) {
+        (Ok(SETUP_FAILED_LEN), Some(step)) => {
+            ProbeRead::SetupFailed(step, i32::from_ne_bytes([ready[1], ready[2], ready[3], ready[4]]))
         }
-        Ok(2) if ready[0] != 0 => ProbeRead::Answer(Err(Unreadable::Probe(io::Error::other(
+        (Ok(2), _) if ready[0] != 0 => ProbeRead::Answer(Err(Unreadable::Probe(io::Error::other(
             "the probe's child could not make itself non-dumpable",
         )))),
-        Ok(2) if i32::from(ready[1]) != libc::SIGKILL => ProbeRead::Answer(Err(Unreadable::Probe(io::Error::other(
-            "the probe's child could not ask to die with its parent",
-        )))),
+        (Ok(2), _) if i32::from(ready[1]) != libc::SIGKILL => ProbeRead::Answer(Err(Unreadable::Probe(
+            io::Error::other("the probe's child could not ask to die with its parent"),
+        ))),
         // The child is ours and unreaped, so a read that is not shown its entry is `/proc` hiding it
         // (`ENOENT` under `hidepid=2`, `EPERM` under `hidepid=1`, measured on Linux 7.0); an exit is
         // the probe's own failure. The read is by the child's number, so it counts only if its pidfd
         // shows the child had not exited (else the number may be reused).
-        Ok(2) => {
+        (Ok(2), _) => {
             use crate::identity::pid_file::ReadOutcome;
 
             let child = u32::try_from(pid).expect("a forked child's pid is positive");
@@ -1037,15 +1025,19 @@ fn untraceable_cgroup_readable(kernel: &crate::identity::SpawnKernel) -> Result<
             };
             confirmed(read, probe.child.peek())
         }
-        Ok(_) => ProbeRead::Gone("the probe's child died before it was ready"),
-        Err(e) => ProbeRead::Answer(Err(Unreadable::Probe(e))),
+        (Ok(_), _) => ProbeRead::Gone("the probe's child died before it was ready"),
+        (Err(e), _) => ProbeRead::Answer(Err(Unreadable::Probe(e))),
     };
     let end = probe.end().map_err(Unreadable::Probe)?;
     log_probe_end(pid, &read, end);
     match read {
         ProbeRead::Answer(answer) => answer,
         ProbeRead::Gone(_) => Err(Unreadable::Probe(io::Error::other(describe_end(&read, end)))),
-        ProbeRead::SetupFailed(errno) => {
+        ProbeRead::SetupFailed(SetupStep::Walk, errno) => Err(Unreadable::Probe(crate::error::io_context(
+            describe_end(&read, end),
+            io::Error::from_raw_os_error(errno),
+        ))),
+        ProbeRead::SetupFailed(SetupStep::OpenFdDir, errno) => {
             use crate::identity::OwnUnreadable;
 
             // The child's `openat2` of its own `/proc/self/fd`.

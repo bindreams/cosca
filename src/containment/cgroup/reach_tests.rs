@@ -4,8 +4,8 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
-use super::ProbeEnd;
 use super::{dying_in, front_placement, proc_names, Subtree};
+use super::{ProbeEnd, SetupStep};
 use crate::containment::cgroup::fault;
 use crate::containment::cgroup::test_support::{alone, kill_record};
 use crate::identity::{
@@ -13,6 +13,7 @@ use crate::identity::{
 };
 use crate::log_capture::warns_since;
 use crate::test_groups::{cgroup, Group};
+use crate::test_support::descriptors_of;
 
 /// A cgroup id with bits above the low 32, as kernfs gives once its 32-bit counter wraps.
 const HIGH: u64 = 0x1_0000_0007;
@@ -811,23 +812,6 @@ fn a_probe_whose_parent_is_gone_exits_without_reporting() {
     assert_eq!(status.exit_status(), Some(super::ABANDONED));
 }
 
-/// The descriptors open in the process `pid`, each with what it names (`readlink`).
-fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
-    std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .expect("list the probe child's descriptors")
-        .map(|entry| {
-            let entry = entry.expect("a descriptor entry");
-            let fd = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse().ok())
-                .expect("a numbered entry");
-            let target = std::fs::read_link(entry.path()).expect("read what the descriptor names");
-            (fd, target.to_string_lossy().into_owned())
-        })
-        .collect()
-}
-
 /// What this process's descriptor `fd` names.
 fn own_descriptor(fd: &impl std::os::fd::AsRawFd) -> String {
     let target = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("read an own descriptor");
@@ -1052,7 +1036,7 @@ fn a_probe_child_that_dies_early_with_sigchld_ignored_says_so() {
     crate::log_capture::install();
     let _ignored = ignore_sigchld();
     let _missing = fault::miss_pidfd_info();
-    let _no_dir = fault::fail_probe_fd_dir(libc::EMFILE);
+    let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, libc::EMFILE);
     fault::take_probe_ends();
     let mark = crate::log_capture::mark();
     let err = front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)).expect_err("the probe's child is gone");
@@ -1368,7 +1352,7 @@ fn a_probe_dropped_unended_is_killed_and_reaped() {
 fn a_probe_child_whose_fd_directory_open_fails_is_reported_with_its_errno_and_its_actual_end() {
     crate::log_capture::install();
     let _missing = fault::miss_pidfd_info();
-    let _no_dir = fault::fail_probe_fd_dir(libc::EMFILE);
+    let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, libc::EMFILE);
     fault::take_probe_ends();
     let mark = crate::log_capture::mark();
     let err = front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)).expect_err("the probe fails");
@@ -1412,6 +1396,30 @@ fn a_probe_child_whose_fd_directory_open_fails_is_reported_with_its_errno_and_it
     );
 }
 
+/// A probe child whose walk of its `/proc/self/fd` fails (`close_range` refused) reports the errno:
+/// the spawn's error names the walk and carries the errno. Mutants: the walk's errno is dropped (the
+/// error is the unreported `ABANDONED` one, with no code); the report names the open instead.
+#[skuld::test]
+fn a_probe_child_whose_walk_fails_is_reported_with_its_errno() {
+    let _missing = fault::miss_pidfd_info();
+    let _refused = fault::refuse_probe_close_range();
+    let _walk = fault::fail_probe_setup(SetupStep::Walk, libc::EIO);
+    let err = front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)).expect_err("the probe fails");
+    let said = crate::error::said(&err);
+    assert!(
+        matches!(&err, crate::error::Error::Io(_))
+            && said.contains(
+                "the probe's child could not close its other descriptors by a walk of its /proc/self/fd (it reported the failure)"
+            ),
+        "the error names the failed walk: {said}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(&err),
+        Some(libc::EIO),
+        "the error carries the errno the child reported: {err:?}"
+    );
+}
+
 /// `err` is the spawn's refusal for an `openat2` that answered `errno`: `Unsupported` naming the
 /// requirement, not `hidepid`, with `errno` as its source.
 fn assert_refused_openat2(err: &crate::error::Error, errno: i32) {
@@ -1432,7 +1440,7 @@ fn assert_refused_openat2(err: &crate::error::Error, errno: i32) {
 fn a_probe_childs_refused_openat2_refuses_the_spawn_naming_it() {
     let _missing = fault::miss_pidfd_info();
     for errno in [libc::ENOSYS, libc::EPERM, libc::ENODEV] {
-        let _no_dir = fault::fail_probe_fd_dir(errno);
+        let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, errno);
         let err = front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)).expect_err("the probe's child cannot set up");
         assert_refused_openat2(&err, errno);
     }

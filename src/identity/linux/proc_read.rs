@@ -7,7 +7,7 @@
 //! ([`proc_view`](super::proc_view)); both are built on it.
 
 use std::io::{self, Read};
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 
 use rustix::fs::{openat2, FsWord, Mode, OFlags, ResolveFlags, CWD, PROC_SUPER_MAGIC};
 use rustix::io::Errno;
@@ -164,6 +164,15 @@ impl ProcDir {
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
         )
+    }
+
+    /// This `/proc` on a descriptor at 3 or above and on no number in `keep_off` (sorted ascending),
+    /// close-on-exec: its own descriptor, or a dup of it, which shares the open file description and
+    /// so is the same proven root. `Err` is the dup's (`EMFILE` when no number below the descriptor
+    /// limit is left), after which this `/proc` is closed.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn consumes it"))]
+    pub(crate) fn moved_off(self, keep_off: &[RawFd]) -> io::Result<ProcDir> {
+        crate::above_stdio::above_stdio_avoiding(self.0, keep_off).map(ProcDir)
     }
 
     /// Read the file at `path` under this `/proc`.
