@@ -269,43 +269,25 @@ impl InChild {
 #[cfg(target_os = "macos")]
 pub(crate) struct SuspendedExec {
     program: Program,
-    /// `/bin/sh` with `["sh", path, argv[1..]]`, the arguments `execvp` gives it.
+    /// The `ENOEXEC` retry ([`Program::shell_run`]).
     shell: Program,
     attributes: SpawnAttributes,
 }
 
 #[cfg(target_os = "macos")]
 impl SuspendedExec {
-    /// A start-suspended child execs the found file itself, as its last in-child step: the program
-    /// `invocation`'s find left, with its argv and exactly the environment `env` names.
-    /// `InvalidInput` if any of them holds a NUL.
+    /// A start-suspended child execs the found file itself, as its last in-child step: `exec`'s
+    /// program, with its argv and exactly the environment `env` names. `InvalidInput` if any of them
+    /// holds a NUL.
     pub(crate) fn of(
-        invocation: &super::Invocation,
+        exec: &super::program::Exec,
         env: &BTreeMap<&OsStr, &OsStr>,
     ) -> Result<SuspendedExec, crate::error::Error> {
-        Self::new(&invocation.program, &invocation.argv(), env).map_err(crate::error::Error::Io)
-    }
-
-    /// The exec of the file `path` with `argv` (its first element is `argv[0]`) and exactly the
-    /// environment `env` names, in its order. `InvalidInput` if any of them holds a NUL.
-    fn new(path: &OsStr, argv: &[&OsStr], env: &BTreeMap<&OsStr, &OsStr>) -> io::Result<SuspendedExec> {
-        let nul = |_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the program, an argument or the environment holds a NUL",
-            )
-        };
         let pairs = || env.iter().map(|(&key, &value)| (key.to_owned(), value.to_owned()));
-        let program = Program::new(&[path], argv, pairs()).map_err(nul)?;
-        let shell_argv: Vec<&OsStr> = [OsStr::new("sh"), path]
-            .into_iter()
-            .chain(argv.iter().skip(1).copied())
-            .collect();
-        let shell = Program::new(&[OsStr::new(SHELL)], &shell_argv, pairs()).map_err(nul)?;
         Ok(SuspendedExec {
-            program,
-            shell,
-            attributes: SpawnAttributes::start_suspended()?,
+            program: Program::of(exec, pairs())?,
+            shell: Program::shell_run(exec, pairs())?,
+            attributes: SpawnAttributes::start_suspended().map_err(crate::error::Error::Io)?,
         })
     }
 
@@ -320,22 +302,17 @@ impl SuspendedExec {
             shell,
             attributes,
         } = self;
-        // SAFETY: the caller's contract; the paths are the programs' own, and the attributes and
-        // programs were made before the fork.
+        // SAFETY: the caller's contract; the attributes and programs were made before the fork.
         let errno = unsafe {
-            match attributes.exec(program.paths[0], program) {
+            match attributes.exec(program) {
                 // `execvp`'s retry.
-                libc::ENOEXEC => attributes.exec(shell.paths[0], shell),
+                libc::ENOEXEC => attributes.exec(shell),
                 errno => errno,
             }
         };
         io::Error::from_raw_os_error(errno)
     }
 }
-
-/// The shell `execvp` runs an `ENOEXEC` file through (`_PATH_BSHELL`).
-#[cfg(target_os = "macos")]
-const SHELL: &str = "/bin/sh";
 
 /// A `posix_spawnattr_t` with `POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED` and nothing else
 /// set, destroyed on drop.
@@ -371,8 +348,7 @@ impl SpawnAttributes {
         Ok(attributes)
     }
 
-    /// `posix_spawn` of `path` with `program`'s argv and environment and these attributes: returns
-    /// only if it failed, with its errno.
+    /// `posix_spawn` of `program` and these attributes: returns only if it failed, with its errno.
     ///
     /// It is safe between fork and exec. In xnu f6217f891ac0bb64f3d375211650a4c1ff8ca1ea,
     /// `libsyscall/wrappers/spawn/posix_spawn.c`, `posix_spawn` (lines 3013-3113), given attributes and
@@ -383,14 +359,14 @@ impl SpawnAttributes {
     ///
     /// # Safety
     ///
-    /// Called only in the forked child, with a NUL-terminated `path`.
-    unsafe fn exec(&self, path: *const libc::c_char, program: &Program) -> libc::c_int {
+    /// Called only in the forked child.
+    unsafe fn exec(&self, program: &Program) -> libc::c_int {
         // SAFETY: the pointers are into `program`'s strings and this object, all made before the
         // fork and alive for the call; `argv` and `envp` are null-terminated.
         unsafe {
             libc::posix_spawn(
                 std::ptr::null_mut(),
-                path,
+                program.path,
                 std::ptr::null(),
                 &self.0,
                 program.argv.as_ptr().cast(),
@@ -432,17 +408,12 @@ pub(super) fn spawn_sh_placed(
     steps: &mut InChild,
     leaf: Option<&mut crate::containment::cgroup::CgroupLeaf>,
 ) -> io::Result<super::fork_spawn::Started> {
-    use std::ffi::OsStr;
-
-    let argv = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)];
-    let sh = crate::lookup::Candidate {
-        path: "/bin/sh".into(),
-        entry: None,
-    };
-    let launch = super::launch::Launch::new(vec![sh], &argv, std::env::vars_os()).expect("no NUL");
+    let mut cmd = crate::Command::new();
+    cmd.executable("/bin/sh").args(["sh", "-c", script]);
+    let program = crate::test_support::program(&cmd, std::env::vars_os().collect());
     let lock = super::spawn_lock();
     super::fork_spawn::start(
-        &launch,
+        &program,
         steps,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         super::fork_spawn::OnFailure {

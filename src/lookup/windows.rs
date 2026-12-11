@@ -107,10 +107,7 @@ pub(crate) fn find_with(
     };
     check_base(&input)?;
     let found = search(input)?;
-    Ok(found.map(|(candidate, _)| Target {
-        file: candidate.path,
-        dir: Some(dir),
-    }))
+    Ok(found.map(|file| Target { file, dir: Some(dir) }))
 }
 
 /// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the

@@ -74,7 +74,7 @@ fn an_absolute_name_needs_no_base() {
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap().unwrap().0.path, tool);
+    assert_eq!(got.unwrap().unwrap(), tool);
 }
 
 /// A bare name is searched on `PATH` alone, so it needs no base either.
@@ -100,7 +100,7 @@ fn a_bare_name_needs_no_base() {
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap().unwrap().0.path, tool);
+    assert_eq!(got.unwrap().unwrap(), tool);
 }
 
 /// Win32 reads a name starting with two separators as UNC. One that parses no share names no
@@ -422,7 +422,6 @@ fn search_tool(dirs: &[&Path], windows: bool, policy: &ErrorPolicy) -> Result<Op
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
-    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 /// The env var [`stat_errno_via_grandchild`] sets `fixture_stat_errno_probe`'s target to.
@@ -776,7 +775,7 @@ fn a_candidate_made_verbatim_by_its_base_is_normalised() {
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     });
-    assert_eq!(got.unwrap().unwrap().0.path, tool);
+    assert_eq!(got.unwrap().unwrap(), tool);
     assert_eq!(*seen.borrow(), [PathBuf::from(r"\\?\C:\d\sub.\tool.exe")]);
 }
 

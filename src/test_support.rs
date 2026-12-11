@@ -39,6 +39,21 @@ pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> cr
     }
 }
 
+/// The exec of `cmd` with exactly the environment `env`, made as a spawn makes it: the program is found over
+/// `env`'s `PATH`.
+#[cfg(target_os = "linux")]
+pub(crate) fn program(
+    cmd: &crate::Command,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> crate::child::spawn::program::Program {
+    use crate::child::spawn::{child_env, invocation, program::Program};
+
+    let exec = invocation(cmd)
+        .and_then(|invocation| invocation.find(child_env::path_of(&env)))
+        .expect("the program is found");
+    Program::of(&exec, env).expect("no NUL")
+}
+
 /// The exit status of `child`, a clone the spawn core made, reaped through its pidfd.
 #[cfg(target_os = "linux")]
 pub(crate) fn exit_status(child: &crate::os_process::linux::fork::NewChild) -> i32 {

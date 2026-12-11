@@ -5,7 +5,6 @@
 //! Cosca's exit or a signal after `A` is seen only by that check, after the clone: a step before the
 //! clone that fails meanwhile answers its own failure (117), not 123 or 124.
 
-use std::ffi::OsStr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use rustix::fs::OFlags;
@@ -19,12 +18,14 @@ use super::run_loop::Loop;
 use super::signals;
 use super::{Exit, Shim};
 use crate::child::spawn::fork_exec::Spawned;
-use crate::child::spawn::launch::Launch;
+use crate::child::spawn::invocation;
+use crate::child::spawn::program::Program;
 use crate::elevation::shim::codes;
 use crate::elevation::shim::hooks::{Gate, Inject};
 use crate::elevation::shim::protocol::{Errno, Frame, NotExecuted, Refusal, ShimArgs};
 use crate::elevation::shim::step::{conclude, LoopState};
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, ForkFn, NewChild};
+use crate::Command;
 
 /// A pipe, both ends close-on-exec.
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -99,10 +100,12 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     };
     signals::reset_sigchld();
 
-    // Found before the clone, by the one search, so that the child's only call is `execve`.
+    // Found before the clone, by the one search a spawn makes, so that the child's only call is `execve`.
     let search = args.search_path.clone().or_else(|| std::env::var_os("PATH"));
-    let found = match crate::lookup::posix::lookup(std::path::Path::new(&args.program), None, search.as_deref()) {
-        Ok(found) => found,
+    let mut cmd = Command::new();
+    cmd.arg(&args.program).args(&args.args);
+    let exec = match invocation(&cmd).and_then(|invocation| invocation.find(search.as_deref())) {
+        Ok(exec) => exec,
         Err(error) => {
             // The wire carries only the errno; the written line keeps the entry.
             let errno = crate::lookup::posix::errno_of(&error);
@@ -110,13 +113,9 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
             return Err(shim.not_executed(NotExecuted::ExecFailed(Errno(errno)), &why, &error));
         }
     };
-    let argv: Vec<&OsStr> = std::iter::once(args.program.as_os_str())
-        .chain(args.args.iter().map(|a| a.as_os_str()))
-        .collect();
     // Left in, the variable would make the program's own `init_helpers` play the shim.
     let environment = std::env::vars_os().filter(|(name, _)| name != crate::role::HELPER_ENV);
-    let launch =
-        Launch::new(found.into_candidates(), &argv, environment).expect("argv carries no NUL: ShimArgs::parse checked");
+    let program = Program::of(&exec, environment).expect("argv carries no NUL: ShimArgs::parse checked");
     let gate_path = shim.hooks.and_then(|h| h.child_gate());
     let prepared = Prepared::new(
         inherited,
@@ -150,7 +149,7 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     };
     let spawned = {
         let _lock = crate::child::spawn::spawn_lock();
-        child::spawn(&prepared, launch.program(), fork)
+        child::spawn(&prepared, &program, fork)
     };
     let Spawned { child, mut status } = match spawned {
         Ok(spawned) => spawned,
@@ -195,7 +194,6 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
         conn: shim.conn().as_fd(),
         owner: owner.as_fd(),
         child: &child,
-        candidates: launch.candidates(),
         wake: shim.wake().rx.as_fd(),
         status: &mut status,
         failure,

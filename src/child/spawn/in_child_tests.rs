@@ -235,9 +235,12 @@ fn is_empty_counts_every_step() {
 
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::OsStr;
-        let path = OsStr::new("/usr/bin/true");
-        let exec = super::SuspendedExec::new(path, &[path], &BTreeMap::new()).expect("no NUL");
+        let mut cmd = crate::Command::new();
+        cmd.args(["/usr/bin/true"]);
+        let exec = crate::child::spawn::invocation(&cmd)
+            .and_then(|invocation| invocation.find(None))
+            .expect("an absolute name is found without a PATH");
+        let exec = super::SuspendedExec::of(&exec, &BTreeMap::new()).expect("no NUL");
         let mut steps = InChild::default();
         steps.exec_suspended(exec);
         assert!(!steps.is_empty(), "is_empty ignores the exec step");

@@ -309,21 +309,17 @@ impl Command {
     /// - The first candidate that exists as a file is the program, whatever its mode: the execute bit is
     ///   not part of the search. If it cannot be started the spawn fails with that error (`EACCES` is
     ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. That
-    ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). (On Linux a
-    ///   candidate that is gone when the child starts it, removed after the search, is passed over for the
-    ///   next `PATH` entry that is a file, by the same rules.) A file that is no executable format and has
-    ///   no `#!` line fails with
-    ///   `ENOEXEC` on Linux, and is not handed to `/bin/sh`. (On macOS std's own launch still hands it to
-    ///   `/bin/sh`.)
+    ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). A file that is
+    ///   no executable format and has no `#!` line fails with `ENOEXEC` on Linux, and is not handed to
+    ///   `/bin/sh`. (On macOS std's own launch still hands it to `/bin/sh`.) A file removed after the
+    ///   search fails the spawn with `ENOENT`, after the child exists.
     /// - A candidate that cannot be examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends
     ///   the search with an error that names the entry and the candidate, even if a later directory holds
     ///   the program. The top [`std::io::Error`] has no OS code of its own
     ///   ([`first_os_code`](crate::error::first_os_code) finds the cause's) and takes its
-    ///   [`kind`](std::io::Error::kind) from the cause. Only a definite
-    ///   absence, `ENOENT` or `ENOTDIR`, goes on. The error is the same whether the search meets the candidate or, on Linux,
-    ///   the child does when the file found is gone by the time it starts.
-    ///   A name given with a path has no `PATH` entry to name, so its error is the OS's own, with the
-    ///   code on the error.
+    ///   [`kind`](std::io::Error::kind) from the cause. Only a definite absence, `ENOENT` or `ENOTDIR`,
+    ///   goes on. A name given with a path has no `PATH` entry to name, so its error is the OS's own,
+    ///   with the code on the error.
     /// - A program that is not found is `ENOENT` ([`std::io::ErrorKind::NotFound`]); a name that names no
     ///   file (`""`, `.`, `..`, one ending in `/`) or holds a NUL is [`std::io::ErrorKind::InvalidInput`].
     ///   Either is the spawn's error before any child exists.

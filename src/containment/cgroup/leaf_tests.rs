@@ -3082,11 +3082,11 @@ fn take_placement_reads_the_childs_state_before_cgroup_procs() {
 #[cfg(target_os = "linux")]
 fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::child::spawn::fork_exec::Spawned {
     use crate::child::spawn::fork_exec::{spawn, StepFailure};
-    use crate::child::spawn::program::Program;
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
-    use std::ffi::OsStr;
 
-    let program = Program::new(&[OsStr::new("/bin/true")], &[OsStr::new("true")], std::iter::empty()).expect("no NUL");
+    let mut cmd = crate::Command::new();
+    cmd.executable("/bin/true").arg("true");
+    let program = crate::test_support::program(&cmd, Vec::new());
     let _lock = crate::child::spawn::spawn_lock();
     // SAFETY: this thread holds `spawn_lock`, and the step makes raw system calls only and never waits on
     // the parent.
@@ -3230,9 +3230,7 @@ fn a_write_that_wrote_nothing_is_reported_as_failed() {
 #[skuld::test]
 fn a_placement_whose_report_cannot_be_written_ends_the_child() {
     use crate::child::spawn::fork_exec::{spawn, Progress};
-    use crate::child::spawn::program::Program;
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
-    use std::ffi::OsStr;
     use std::os::fd::AsRawFd;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3244,18 +3242,11 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
         .expect("open /dev/null");
     let procs_fd = procs.as_raw_fd();
     let marker = dir.path().join("ran");
-    let ran = Program::new(
-        &[OsStr::new("/bin/sh")],
-        &[
-            OsStr::new("sh"),
-            OsStr::new("-c"),
-            OsStr::new("echo > \"$1\""),
-            OsStr::new("sh"),
-            marker.as_os_str(),
-        ],
-        std::iter::empty(),
-    )
-    .expect("no NUL");
+    let mut cmd = crate::Command::new();
+    cmd.executable("/bin/sh")
+        .args(["sh", "-c", "echo > \"$1\"", "sh"])
+        .arg(&marker);
+    let ran = crate::test_support::program(&cmd, Vec::new());
     for refusing in [false, true] {
         let _lock = crate::child::spawn::spawn_lock();
         // The two lowest free numbers, which the core's `pipe2` takes next: the write end gets the second.

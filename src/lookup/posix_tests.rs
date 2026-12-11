@@ -13,11 +13,6 @@ fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
     path
 }
 
-/// [`super::lookup`], keeping the match only.
-fn lookup(program: &Path, cwd: Option<&Path>, path_var: Option<&OsStr>) -> Result<PathBuf, Error> {
-    super::lookup(program, cwd, path_var).map(|found| found.path)
-}
-
 fn path_of(dirs: &[&Path]) -> OsString {
     std::env::join_paths(dirs).unwrap()
 }
@@ -103,11 +98,12 @@ fn empty_and_relative_path_elements_are_skipped() {
     }
 }
 
-/// An entry that cannot be examined stops the search with an error that names the entry and the
-/// candidate, and carries the OS code (`ELOOP` here, the one failure no uid is exempt from) down its
-/// `source()` chain, with the cause's kind kept.
+/// An entry that cannot be examined stops the search with an error that names the entry as written
+/// (with or without a trailing `/`) and the candidate, and carries the OS code (`ELOOP` here, the one
+/// failure no uid is exempt from) down its `source()` chain, with the cause's kind kept.
 ///
-/// Mutants: the entry is skipped with a warning; the error is the bare OS error, which names no entry.
+/// Mutants: the entry is skipped with a warning; the error is the bare OS error, which names no entry;
+/// the entry named is the candidate's parent, not the element as written.
 #[skuld::test]
 fn an_unexaminable_entry_stops_the_search_with_an_error_naming_it() {
     let root = tempfile::tempdir().unwrap();
@@ -122,21 +118,26 @@ fn an_unexaminable_entry_stops_the_search_with_an_error_naming_it() {
         "precondition: the entry cannot be examined"
     );
 
-    let path = path_of(&[&looping, &open]);
-    match lookup(Path::new("tool"), Some(root.path()), Some(&path)) {
-        Err(error @ Error::Io(_)) => {
-            let Error::Io(e) = &error else { unreachable!() };
-            assert_eq!(e.kind(), cause.kind(), "{error:?}");
-            assert_eq!(crate::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}");
-            let report = crate::error::Report(&error).to_string();
-            for named in [&looping, &looping.join("tool")] {
-                assert!(
-                    report.contains(&format!("{named:?}")),
-                    "{named:?} is not named: {report}"
-                );
+    for suffix in ["", "/"] {
+        let mut element = looping.clone().into_os_string();
+        element.push(suffix);
+        let element = PathBuf::from(element);
+        let path = path_of(&[&element, &open]);
+        match lookup(Path::new("tool"), Some(root.path()), Some(&path)) {
+            Err(error @ Error::Io(_)) => {
+                let Error::Io(e) = &error else { unreachable!() };
+                assert_eq!(e.kind(), cause.kind(), "{error:?}");
+                assert_eq!(crate::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}");
+                let report = crate::error::Report(&error).to_string();
+                for named in [&element, &looping.join("tool")] {
+                    assert!(
+                        report.contains(&format!("{named:?}")),
+                        "{named:?} is not named: {report}"
+                    );
+                }
             }
+            other => panic!("the entry {element:?} must stop the search: {other:?}"),
         }
-        other => panic!("the entry must stop the search: {other:?}"),
     }
 }
 
@@ -263,45 +264,6 @@ fn a_symlink_is_read_through_and_the_first_existing_file_is_the_match() {
         lookup(Path::new("tool"), Some(cwd.path()), Some(&without)).unwrap(),
         real
     );
-}
-
-/// A bare name's match comes with the candidates after it, for a launch that finds the match gone: the
-/// `PATH` elements after the match's, joined to the name, in order, the empty and relative ones left
-/// out, none of them probed (a missing directory and a directory of the name stay in). A located name has
-/// none.
-///
-/// Mutant: no later candidates; the elements before the match come too; a relative element is joined.
-#[skuld::test]
-fn a_bare_names_match_comes_with_the_candidates_after_it() {
-    let root = tempfile::tempdir().unwrap();
-    let before = root.path().join("before");
-    let first = root.path().join("first");
-    let missing = root.path().join("missing");
-    let dir_of_the_name = root.path().join("dir-of-the-name");
-    let last = root.path().join("last");
-    for dir in [&before, &first, &dir_of_the_name, &last] {
-        std::fs::create_dir(dir).unwrap();
-    }
-    std::fs::create_dir(dir_of_the_name.join("tool")).unwrap();
-    plant(&first, "tool", 0o755);
-    plant(&last, "tool", 0o755);
-    let mut elements = vec![before.clone().into_os_string(), first.clone().into_os_string()];
-    elements.extend(["".into(), "relative".into()]);
-    elements.extend([missing.clone(), dir_of_the_name.clone(), last.clone()].map(PathBuf::into_os_string));
-    let path = elements.join(OsStr::new(":"));
-
-    let found = super::lookup(Path::new("tool"), Some(root.path()), Some(&path)).unwrap();
-    assert_eq!(found.path, first.join("tool"));
-    assert_eq!(found.entry.as_deref(), Some(first.as_path()));
-    let after = |dir: &PathBuf| Candidate {
-        path: dir.join("tool"),
-        entry: Some(dir.clone()),
-    };
-    assert_eq!(found.later, [after(&missing), after(&dir_of_the_name), after(&last)]);
-
-    let located = super::lookup(Path::new("./tool"), Some(&first), Some(&path)).unwrap();
-    assert!(located.later.is_empty(), "{:?}", located.later);
-    assert_eq!(located.entry, None, "a located name has no PATH element");
 }
 
 /// A located name is the one entry it names, whatever the entry is: a directory or a device is the

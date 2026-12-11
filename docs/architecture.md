@@ -272,8 +272,8 @@ In order:
    process's `PATH` calls the public `lookup::find`: a miss is an absent front, and an entry that
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
-   Linux child only `execve`s the path it is given (and the `PATH` entries after it that are files,
-   if that file is gone at the `execve`), and macOS hands std the path. macOS still launches through
+   Linux child and the elevation shim only `execve` the one path they are given (a file removed after
+   the search fails with `ENOENT`), and macOS hands std the path. macOS still launches through
    std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. A
    start-suspended macOS spawn execs in its last in-child step instead (`posix_spawn` with
    `POSIX_SPAWN_SETEXEC`): it execs only the file the parent's search found, with the same

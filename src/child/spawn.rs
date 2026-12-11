@@ -636,15 +636,17 @@ fn spawn_reported(
     #[cfg(unix)]
     let (env, marker_present) = child_env::child_env_of(cmd, inherited);
     #[cfg(target_os = "linux")]
-    let (invocation, candidates) = {
-        let mut invocation = invocation(cmd).not_started()?;
+    let exec = {
         // Before anything is made (stdio, a cgroup leaf), so a program that is nowhere fails the spawn
         // with nothing to tear down.
-        let candidates = invocation.find(&env).not_started()?;
-        if let Some(dir) = &invocation.cwd {
+        let exec = invocation(cmd)
+            .not_started()?
+            .find(child_env::path_of(&env))
+            .not_started()?;
+        if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
         }
-        (invocation, candidates)
+        exec
     };
     #[cfg(target_os = "macos")]
     let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
@@ -729,7 +731,7 @@ fn spawn_reported(
         if let Some(leaf) = prepared.cgroup_leaf.as_ref().filter(|_| front.is_some()) {
             crate::containment::cgroup::front_placement(&kernel, || leaf.id()).not_started()?;
         }
-        let launch = fork_spawn::launch(&invocation, candidates, env).not_started()?;
+        let program = program::Program::of(&exec, env).not_started()?;
 
         let guard = spawn_lock();
         let refusing_placement = prepared.refuses_failed_placement();
@@ -739,7 +741,7 @@ fn spawn_reported(
             placement: prepared.placement_leaf(),
             refusing_placement,
         };
-        let started = fork_spawn::start(&launch, &mut steps, kernel, on_failure, &guard);
+        let started = fork_spawn::start(&program, &mut steps, kernel, on_failure, &guard);
         // The child's ends of its pipes and its fd map's sources close here, under the lock, as std's
         // spawn closed them, whether or not the spawn started: a fork that does not exec, made by
         // another thread, holds a copy of an end until it ends.
@@ -1292,12 +1294,10 @@ pub(crate) fn build_std_command_with<R>(
     #[cfg(windows)] env: &windows_raw::EnvReading<'_>,
     first: impl FnOnce(&mut std::process::Command) -> R,
 ) -> Result<(std::process::Command, R), Error> {
-    #[cfg_attr(not(unix), allow(unused_mut, reason = "only a unix spawn searches for its program"))]
-    let mut invocation = invocation(cmd)?;
-    // Found here, in the parent, over the `PATH` the child will have: std is handed a path with a `/` in
-    // it, which it does not search for.
+    let invocation = invocation(cmd)?;
+    // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
-    invocation.find(env)?;
+    let invocation = invocation.find(child_env::path_of(env))?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
     #[cfg(target_os = "macos")]
@@ -1305,7 +1305,7 @@ pub(crate) fn build_std_command_with<R>(
         steps.exec_suspended(in_child::SuspendedExec::of(&invocation, &env)?);
     }
     let mut std_cmd = invocation.std_command();
-    let Invocation { cwd, enter, .. } = invocation;
+    let (cwd, enter) = (invocation.cwd.as_deref(), invocation.enter);
     // std is handed the whole environment, so it reads none of this process's at the spawn.
     #[cfg(unix)]
     {
@@ -1317,7 +1317,7 @@ pub(crate) fn build_std_command_with<R>(
     let first = first(&mut std_cmd);
     match cwd {
         #[cfg(unix)]
-        Some(dir) if enter => enter_in_child(steps, &dir)?,
+        Some(dir) if enter => enter_in_child(steps, dir)?,
         #[cfg(not(unix))]
         Some(_) if enter => unreachable!("only anchor_posix asks the child to enter its directory"),
         Some(dir) => {
@@ -1410,29 +1410,29 @@ fn resolve_program_argv<'a>(
 }
 
 /// What a command runs, resolved the way every spawn through the platform's own launcher needs it: the
-/// program to load, the directory to run it in, and the arguments.
+/// program to load, the directory to run it in, and the arguments. Made only by [`invocation`].
 pub(crate) struct Invocation {
-    pub(crate) program: std::ffi::OsString,
+    program: std::ffi::OsString,
     /// POSIX: `argv[0]`, when `executable()` overrides the loaded file: the user's own name for the
     /// program, which the loaded path would otherwise replace. `None`: `argv[0]` is `program`.
     #[cfg(unix)]
-    pub(crate) arg0: Option<std::ffi::OsString>,
+    arg0: Option<std::ffi::OsString>,
     /// The arguments after `argv[0]`.
-    pub(crate) args: Vec<std::ffi::OsString>,
+    args: Vec<std::ffi::OsString>,
     /// Windows: the command line after its first token, which std appends as it is.
     #[cfg(windows)]
     raw_args: Option<std::ffi::OsString>,
-    pub(crate) cwd: Option<std::path::PathBuf>,
+    cwd: Option<std::path::PathBuf>,
     /// The child enters `cwd` itself; see `crate::lookup::exact::Anchored::enter`.
     #[cfg_attr(
         target_os = "linux",
         allow(dead_code, reason = "the Linux child enters every directory itself, asked or not")
     )]
-    pub(crate) enter: bool,
+    enter: bool,
     /// POSIX: `program` is a name for [`find`](Invocation::find) to search for; `false` for one the
     /// caller named exactly (`raw_executable`), which is launched as it is.
     #[cfg(unix)]
-    pub(crate) searched: bool,
+    searched: bool,
 }
 
 impl Invocation {
@@ -1445,26 +1445,15 @@ impl Invocation {
             .collect()
     }
 
-    /// The `std::process::Command` of this invocation, with no environment, directory or stdio set.
-    #[cfg(not(target_os = "linux"))]
+    /// Windows: the `std::process::Command` of this invocation, with no environment, directory or stdio
+    /// set. (macOS: `program::Exec::std_command`.)
+    #[cfg(windows)]
     fn std_command(&self) -> std::process::Command {
         let mut c = std::process::Command::new(&self.program);
-        // POSIX: std's argv[0] would be the (possibly completed) program path, which drops the name
-        // `executable()` keeps in `arg0`.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let argv = self.argv();
-            c.arg0(argv[0]);
-            c.args(&argv[1..]);
-        }
-        #[cfg(windows)]
-        {
-            c.args(&self.args);
-            if let Some(raw) = &self.raw_args {
-                use std::os::windows::process::CommandExt;
-                c.raw_arg(raw); // args only — program is prepended by std
-            }
+        c.args(&self.args);
+        if let Some(raw) = &self.raw_args {
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(raw); // args only — program is prepended by std
         }
         c
     }
@@ -2830,11 +2819,6 @@ pub(crate) mod fd_channel;
 #[cfg(target_os = "linux")]
 #[path = "spawn/fork_exec.rs"]
 pub(crate) mod fork_exec;
-
-// Linux: a program and the candidates its paths came from, which word a stop in its walk.
-#[cfg(target_os = "linux")]
-#[path = "spawn/launch.rs"]
-pub(crate) mod launch;
 
 // Linux: the ordinary spawn, on the fork-exec core.
 #[cfg(target_os = "linux")]

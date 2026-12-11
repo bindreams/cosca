@@ -1087,40 +1087,21 @@ pub(crate) fn rooted_on_verbatim(name: &Path) -> Error {
     ))
 }
 
-/// A file a search names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Candidate {
-    pub(crate) path: PathBuf,
-    /// The `PATH` element, as written, the path was joined to. `None` for a located name and for any name on
-    /// the Windows grammar: only the POSIX grammar has an element to name (a Windows match can be in a
-    /// system directory, which is no `PATH` element).
-    pub(crate) entry: Option<PathBuf>,
-}
-
 /// What a search says when it stops at `candidate`, which it cannot examine: in `dir`, the entry the
-/// candidate was joined to, when it has one (a bare name; a located one has none). The one text of the
-/// stop, for the parent's search and for the child's walk of the later candidates, which both stop there.
-/// With no `candidate` (the child's report did not name it) it says only that a later one cannot be told.
-pub(crate) fn unexamined_context(candidate: Option<&Path>, dir: Option<&Path>) -> String {
-    match (candidate, dir) {
-        (Some(candidate), Some(dir)) => {
-            format!("could not tell whether {candidate:?} exists in {dir:?}, so the search stops")
-        }
-        (Some(candidate), None) => format!("could not tell whether {candidate:?} exists, so the search stops"),
-        (None, _) => "could not tell whether a later candidate exists, so the search stops".into(),
+/// candidate was joined to, when it has one (a bare name; a located one has none).
+fn unexamined_context(candidate: &Path, dir: Option<&Path>) -> String {
+    match dir {
+        Some(dir) => format!("could not tell whether {candidate:?} exists in {dir:?}, so the search stops"),
+        None => format!("could not tell whether {candidate:?} exists, so the search stops"),
     }
 }
 
-/// The file `input.program` names, and with the match the candidates after it: for a POSIX bare
-/// name, the `PATH` elements after the one the match is in, joined to the name, in order and fully
-/// qualified only (not probed), each with its element; empty for any other name and for the Windows
-/// grammar. The match carries the element it was found in when the name is bare, on the POSIX
-/// grammar.
+/// The file `input.program` names.
 ///
 /// `None` for a miss: the name was accepted and searched, and nothing matched. A refusal or a stop is
 /// an `Err` (see the module doc). The caller has refused the name ([`refusal`]) and checked the base
 /// ([`check_base`]), with its refusals, first: this reads no base.
-pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<(Candidate, Vec<Candidate>)>, Error> {
+pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> {
     let name = input.program.as_os_str();
     // The base contract, reported at the call boundary rather than where the base is first used.
     debug_assert!(
@@ -1210,7 +1191,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<(Candidate, Vec<C
 
     // The first entry the policy passed over, for a `FirstError` end.
     let mut passed_over: Option<(PathBuf, &Path, std::io::Error)> = None;
-    for (at, dir) in dirs.iter().enumerate() {
+    for dir in &dirs {
         for candidate in &candidates {
             let made_verbatim = input.windows
                 && shape == Shape::Located
@@ -1251,29 +1232,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<(Candidate, Vec<C
             }
             .and_then(|path| Ok(is_file(&path, !input.windows && shape == Shape::Located)?.then_some(path)));
             match probed {
-                Ok(Some(path)) => {
-                    // A POSIX search also answers the candidates after the match, for a launch that finds
-                    // the match gone: see `posix::lookup`.
-                    let later = if !input.windows && shape == Shape::BareName {
-                        dirs[at + 1..]
-                            .iter()
-                            .flat_map(|dir| {
-                                candidates
-                                    .iter()
-                                    .map(move |c| (dir, join_candidate(dir, c, false, false)))
-                            })
-                            .filter(|(_, joined)| accepted(joined, false))
-                            .map(|(dir, path)| Candidate {
-                                path,
-                                entry: Some(dir.clone()),
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let entry = (!input.windows && shape == Shape::BareName).then(|| dir.clone());
-                    return Ok(Some((Candidate { path, entry }, later)));
-                }
+                Ok(Some(path)) => return Ok(Some(path)),
                 Ok(None) => {}
                 // A POSIX located name is no search: its error is the OS's own, bare, for a spawn's
                 // caller to branch on.
@@ -1291,8 +1250,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<(Candidate, Vec<C
                 // supply the program. The error names the candidate and the entry; the OS code is
                 // down its `source()` chain, as the `Error` docs say.
                 Err(e) => {
-                    let context =
-                        unexamined_context(Some(&joined), (shape == Shape::BareName).then_some(dir.as_path()));
+                    let context = unexamined_context(&joined, (shape == Shape::BareName).then_some(dir.as_path()));
                     return Err(Error::Io(crate::error::io_context(context, e)));
                 }
             }

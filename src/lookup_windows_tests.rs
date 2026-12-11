@@ -93,7 +93,6 @@ fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, 
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
-    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 /// [`OpenProcessToken`] wrapped to return the handle by value instead of through an out-param,
@@ -686,7 +685,7 @@ fn pass_over_unlisted_code_stops() {
 }
 
 /// `program`, a located name, searched under `policy`.
-fn search_located(program: &Path, policy: &ErrorPolicy) -> Result<Option<(Candidate, Vec<Candidate>)>, Error> {
+fn search_located(program: &Path, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
     search(ResolveInput {
         program,
         cwd: None,

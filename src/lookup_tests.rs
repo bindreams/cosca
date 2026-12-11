@@ -67,7 +67,6 @@ fn go(program: &str, cwd: &Path, path: Option<&OsStr>) -> Result<Option<std::pat
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
-    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 /// Join directories into a `PATH` string using the GIVEN platform's separator, independent of the
@@ -399,7 +398,6 @@ fn go_win_path(program: &str, cwd: &Path, path: Option<&OsStr>) -> Result<Option
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
-    .map(|found| found.map(|(candidate, _)| candidate.path))
 }
 
 fn go_win(program: &str, cwd: &Path) -> Result<Option<std::path::PathBuf>, Error> {
@@ -709,7 +707,7 @@ fn bare_name_in_a_system_dir_and_on_path_resolves_from_the_system_dir() {
     let system_dirs = [sysdir.path().to_path_buf()];
     let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system_dirs.to_vec()) };
     let path = path_var_for(&[pathdir.path()], true);
-    let (got, later) = search(ResolveInput {
+    let got = search(ResolveInput {
         program: Path::new("tool"),
         cwd: Some(cwd.path()),
         system_dirs: &system_dirs_fn,
@@ -722,10 +720,7 @@ fn bare_name_in_a_system_dir_and_on_path_resolves_from_the_system_dir() {
     })
     .unwrap()
     .unwrap();
-    assert_eq!(got.path.canonicalize().unwrap(), want.canonicalize().unwrap());
-    // Only the POSIX grammar has a `PATH` element to name: the match is in a system directory.
-    assert_eq!(got.entry, None);
-    assert!(later.is_empty(), "{later:?}");
+    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
 }
 
 #[skuld::test]
@@ -753,9 +748,7 @@ fn bare_name_only_on_path_still_resolves_from_path() {
         same_drive: &ascii_same_drive,
     })
     .unwrap()
-    .unwrap()
-    .0
-    .path;
+    .unwrap();
     assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
 }
 
@@ -785,9 +778,7 @@ fn empty_system_dirs_reproduces_the_pre_fix_path_only_search() {
         same_drive: &ascii_same_drive,
     })
     .unwrap()
-    .unwrap()
-    .0
-    .path;
+    .unwrap();
     assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
 
     // Negative control: nothing on PATH and an empty system_dirs must still fail closed, not
@@ -868,9 +859,7 @@ fn a_located_name_still_resolves_when_the_system_dirs_query_fails() {
         same_drive: &ascii_same_drive,
     })
     .unwrap()
-    .unwrap()
-    .0
-    .path;
+    .unwrap();
     assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
 }
 
@@ -1378,18 +1367,13 @@ fn a_prefix_ending_in_exe_is_not_an_image_name() {
     }
 }
 
-/// The words of the stop are pinned literally: every other test derives its expected text from
-/// [`unexamined_context`], so none would notice the candidate and the entry swapped, or the wording changed.
+/// The words of the stop are pinned literally, so that swapping the candidate and the entry fails.
 ///
-/// Mutants: the candidate and the entry are swapped; the wording changes; the no-candidate text names a candidate.
+/// Mutants: the candidate and the entry are swapped; the wording changes.
 #[skuld::test]
 fn the_stop_names_the_candidate_then_the_entry() {
     assert_eq!(
-        unexamined_context(Some(Path::new("/bin/d/tool")), Some(Path::new("/bin/d"))),
+        unexamined_context(Path::new("/bin/d/tool"), Some(Path::new("/bin/d"))),
         r#"could not tell whether "/bin/d/tool" exists in "/bin/d", so the search stops"#
-    );
-    assert_eq!(
-        unexamined_context(None, None),
-        "could not tell whether a later candidate exists, so the search stops"
     );
 }
