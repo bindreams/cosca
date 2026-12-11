@@ -232,6 +232,16 @@ fn is_empty_counts_every_step() {
     let mut steps = InChild::default();
     fd_map::install(&mut steps, BTreeMap::from([(9, OwnedFd::from(write))])).expect("install the mapping");
     assert!(!steps.is_empty(), "is_empty ignores the fd map step");
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsStr;
+        let path = OsStr::new("/usr/bin/true");
+        let exec = super::SuspendedExec::new(path, &[path], &BTreeMap::new()).expect("no NUL");
+        let mut steps = InChild::default();
+        steps.exec_suspended(exec);
+        assert!(!steps.is_empty(), "is_empty ignores the exec step");
+    }
 }
 
 /// The `KEY=value` strings of a null-terminated `envp`.

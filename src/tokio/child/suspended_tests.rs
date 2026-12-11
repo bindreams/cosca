@@ -1427,4 +1427,50 @@ mod on_macos {
             assert!(!marker.exists(), "{mode:?}: the program never ran");
         }
     }
+
+    /// Async twin of the sync `resumed_drop_with_kill_on_drop_off_leaves_the_child_running`, under
+    /// `Strongest`.
+    ///
+    /// Mutant: the async `resume` leaves the frozen spawn's forced `kill_on_drop` on.
+    #[skuld::test]
+    async fn resumed_drop_with_kill_on_drop_off_leaves_the_child_running() {
+        use ::tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args(["/bin/cat"])
+            .kill_on_drop(false)
+            .contain_with(ContainMode::Strongest);
+        cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
+        cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
+        let mut child = cmd
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .await
+            .expect("spawn start-suspended")
+            .resume()
+            .await
+            .expect("resume");
+        let pid = child.pid();
+        let mut stdin = child.stdin().expect("piped stdin");
+        let mut stdout = ::tokio::io::BufReader::new(child.stdout().expect("piped stdout"));
+
+        drop(child);
+
+        stdin.write_all(b"alive\n").await.expect("write to the child");
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.expect("read from the child");
+        assert_eq!(line, "alive\n", "the child runs after the drop");
+
+        // SAFETY: `pid` is this test's own unreaped child.
+        let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+        assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: as above; this blocks until the killed child exits.
+        let reaped = unsafe { libc::waitpid(libc::pid_t::try_from(pid).expect("a pid fits"), &mut status, 0) };
+        assert_eq!(
+            u32::try_from(reaped).ok(),
+            Some(pid),
+            "waitpid: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }

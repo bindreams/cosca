@@ -131,62 +131,81 @@ fn start_suspended_resume_right_after_spawn_runs() {
     assert!(marker.exists(), "the program ran");
 }
 
-/// The program prints its argv, its directory and its environment.
+/// The program prints its argv, its directory, its environment and its open descriptors, and
+/// writes `mapped` to descriptor 5.
 #[cfg(target_os = "macos")]
-const SHOW: &str = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\npwd -P\n/usr/bin/env | /usr/bin/sort\n";
+const SHOW: &str =
+    "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\npwd -P\n/usr/bin/env | /usr/bin/sort\n/bin/ls /dev/fd\necho mapped >&5\n";
 
-/// A contained (so the nesting marker is added) `./show a 'b c'` in `dir`, with only `ONLY=1` in
-/// its environment and its stdout piped.
+/// A `./show a 'b c'` in `dir` contained under `mode` (so the nesting marker is added, and the fd
+/// marker inherited), with only `ONLY=1` in its environment, its stdout piped and descriptor 5
+/// mapped to `mapped`.
 #[cfg(target_os = "macos")]
-fn show(dir: &Path) -> cosca::Command {
+fn show(dir: &Path, mode: ContainMode, mapped: &Path) -> cosca::Command {
     let mut cmd = common::command(common::Console::Hidden);
     cmd.args(["./show", "a", "b c"])
         .current_dir(dir)
         .env_clear()
         .env("ONLY", "1")
-        .contain();
+        .contain_with(mode);
     cmd.stdout(cosca::Stdio::pipe()).expect("stdout pipe");
+    let file = std::fs::File::create(mapped).expect("create the mapped file");
+    cmd.fd(5, cosca::Stdio::from_file(file)).expect("map descriptor 5");
     cmd
 }
 
-/// What the program reads of its argv, environment and directory is what [`spawn`] gives it, for a
-/// relative program found against `current_dir`, a cleared environment with one variable, and the
-/// nesting marker.
+/// What the program reads of its argv, environment, directory and open descriptors is what
+/// [`spawn`] gives it, for a relative program found against `current_dir`, a cleared environment
+/// with one variable, the nesting marker and a mapped descriptor, under `Strongest` and under
+/// `TreeWalk` (whose only mechanism on macOS is the inherited fd marker).
 ///
 /// [`spawn`]: cosca::Command::spawn
 #[cfg(target_os = "macos")]
 #[skuld::test]
-fn start_suspended_gives_the_argv_environment_and_directory_spawn_gives() {
+fn start_suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let script = dir.path().join("show");
     std::fs::write(&script, SHOW).expect("write the program");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mapped = dir.path().join("mapped");
 
-    let spawned = show(dir.path()).output().expect("spawn");
-    assert!(spawned.status.success(), "{spawned:?}");
+    for mode in [ContainMode::Strongest, ContainMode::TreeWalk] {
+        let spawned = show(dir.path(), mode, &mapped).output().expect("spawn");
+        assert!(spawned.status.success(), "{mode:?}: {spawned:?}");
+        assert_eq!(
+            std::fs::read_to_string(&mapped).expect("read"),
+            "mapped\n",
+            "{mode:?}: spawn"
+        );
 
-    let mut child = show(dir.path())
-        .spawn_suspended_with(SuspendMode::StartSuspended)
-        .expect("spawn start-suspended")
-        .resume()
-        .expect("resume");
-    let mut held = Vec::new();
-    child
-        .stdout()
-        .expect("piped stdout")
-        .read_to_end(&mut held)
-        .expect("read the program's output");
-    assert!(child.wait().expect("wait").success());
+        let mut child = show(dir.path(), mode, &mapped)
+            .spawn_suspended_with(SuspendMode::StartSuspended)
+            .expect("spawn start-suspended")
+            .resume()
+            .expect("resume");
+        let mut held = Vec::new();
+        child
+            .stdout()
+            .expect("piped stdout")
+            .read_to_end(&mut held)
+            .expect("read the program's output");
+        assert!(child.wait().expect("wait").success(), "{mode:?}");
 
-    let text = String::from_utf8_lossy(&held);
-    assert!(text.contains("ONLY=1"), "{text}");
-    assert_eq!(
-        text,
-        String::from_utf8_lossy(&spawned.stdout),
-        "start-suspended against spawn"
-    );
+        let text = String::from_utf8_lossy(&held);
+        assert!(text.contains("ONLY=1"), "{mode:?}: {text}");
+        assert_eq!(
+            std::fs::read_to_string(&mapped).expect("read"),
+            "mapped\n",
+            "{mode:?}: start-suspended"
+        );
+        assert_eq!(
+            text,
+            String::from_utf8_lossy(&spawned.stdout),
+            "{mode:?}: start-suspended against spawn"
+        );
+    }
 }
 
 /// A file with no `#!` and no Mach-O header, which `exec` refuses with `ENOEXEC`, runs through
@@ -257,6 +276,43 @@ fn start_suspended_gives_a_file_without_shebang_the_argv_spawn_gives() {
     );
 }
 
+/// A file whose `#!` names an interpreter that does not exist fails the frozen spawn as it fails
+/// `spawn`: with the same OS error, and not started.
+///
+/// Mutant: the frozen exec retries through `/bin/sh` on any failure, which runs the file.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn start_suspended_of_a_file_whose_interpreter_is_missing_fails_as_spawn_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("orphan");
+    std::fs::write(&script, "#!/cosca-no-such-interpreter\n").expect("write the file");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let command = || {
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.args([&script]);
+        cmd
+    };
+
+    let Err(spawned) = command().spawn() else {
+        panic!("spawn ran a file whose interpreter is missing");
+    };
+    let Err(frozen) = command().spawn_suspended_with(SuspendMode::StartSuspended) else {
+        panic!("the frozen spawn made a child of a file whose interpreter is missing");
+    };
+
+    assert_eq!(spawned.fate(), None, "spawn: not started: {spawned:?}");
+    assert_eq!(frozen.fate(), None, "start-suspended: not started: {frozen:?}");
+    let code = cosca::error::first_os_code(&spawned);
+    assert!(code.is_some(), "spawn's error carries the OS error: {spawned:?}");
+    assert_eq!(
+        cosca::error::first_os_code(&frozen),
+        code,
+        "start-suspended against spawn: {frozen:?}"
+    );
+}
+
 /// A bare name runs the file the parent finds on the child's `PATH`, with `argv[0]` as written.
 #[cfg(target_os = "macos")]
 #[skuld::test]
@@ -294,35 +350,96 @@ fn start_suspended_runs_a_bare_name_found_on_path() {
     );
 }
 
-/// A frozen child dropped before `resume` is killed and reaped, under every containment, and its
-/// program never runs.
+/// Every containment a frozen spawn takes, and none.
+#[cfg(target_os = "macos")]
+const MODES: [Option<ContainMode>; 5] = [
+    Some(ContainMode::Strongest),
+    Some(ContainMode::BestEffort),
+    Some(ContainMode::Session),
+    Some(ContainMode::TreeWalk),
+    None,
+];
+
+/// A frozen child dropped before `resume` is killed and reaped, under every containment and
+/// whatever its command's `kill_on_drop`, and its program never runs.
+///
+/// Mutant: the frozen spawn keeps the command's `kill_on_drop(false)` instead of forcing it on.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn unresumed_drop_kills_and_reaps() {
-    for mode in [
-        Some(ContainMode::Strongest),
-        Some(ContainMode::Session),
-        Some(ContainMode::TreeWalk),
-        None,
-    ] {
-        let (_dir, marker) = marker();
-        let mut cmd = touch(&marker);
+    for mode in MODES {
+        for kill_on_drop in [true, false] {
+            let (_dir, marker) = marker();
+            let mut cmd = touch(&marker);
+            cmd.kill_on_drop(kill_on_drop);
+            if let Some(mode) = mode {
+                cmd.contain_with(mode);
+            }
+            let frozen = cmd
+                .spawn_suspended_with(SuspendMode::StartSuspended)
+                .expect("spawn start-suspended");
+            let id = frozen.id().expect("the frozen child's identity");
+
+            drop(frozen);
+
+            assert_eq!(
+                id.exists(),
+                cosca::identity::Existence::Gone,
+                "{mode:?}, kill_on_drop({kill_on_drop}): the drop killed and reaped the child"
+            );
+            assert!(
+                !marker.exists(),
+                "{mode:?}, kill_on_drop({kill_on_drop}): the program never ran"
+            );
+        }
+    }
+}
+
+/// A resumed child whose command had `kill_on_drop(false)` is left running by its drop, under
+/// every containment: it still echoes what it is sent. The test then kills and reaps it.
+///
+/// Mutant: `resume` leaves the frozen spawn's forced `kill_on_drop` on.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn resumed_drop_with_kill_on_drop_off_leaves_the_child_running() {
+    use std::io::Write as _;
+
+    for mode in MODES {
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.args(["/bin/cat"]).kill_on_drop(false);
         if let Some(mode) = mode {
             cmd.contain_with(mode);
         }
-        let frozen = cmd
+        cmd.stdin(cosca::Stdio::pipe()).expect("stdin pipe");
+        cmd.stdout(cosca::Stdio::pipe()).expect("stdout pipe");
+        let mut child = cmd
             .spawn_suspended_with(SuspendMode::StartSuspended)
-            .expect("spawn start-suspended");
-        let id = frozen.id().expect("the frozen child's identity");
+            .expect("spawn start-suspended")
+            .resume()
+            .expect("resume");
+        let pid = child.pid();
+        let mut stdin = child.stdin().expect("piped stdin");
+        let mut stdout = BufReader::new(child.stdout().expect("piped stdout"));
 
-        drop(frozen);
+        drop(child);
 
+        stdin.write_all(b"alive\n").expect("write to the child");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read from the child");
+        assert_eq!(line, "alive\n", "{mode:?}: the child runs after the drop");
+
+        // SAFETY: `pid` is this test's own unreaped child.
+        let killed = unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid fits"), libc::SIGKILL) };
+        assert_eq!(killed, 0, "{mode:?}: kill: {}", std::io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: as above; this blocks until the killed child exits.
+        let reaped = unsafe { libc::waitpid(libc::pid_t::try_from(pid).expect("a pid fits"), &mut status, 0) };
         assert_eq!(
-            id.exists(),
-            cosca::identity::Existence::Gone,
-            "{mode:?}: the drop killed and reaped the child"
+            u32::try_from(reaped).ok(),
+            Some(pid),
+            "{mode:?}: waitpid: {}",
+            std::io::Error::last_os_error()
         );
-        assert!(!marker.exists(), "{mode:?}: the program never ran");
     }
 }
 
