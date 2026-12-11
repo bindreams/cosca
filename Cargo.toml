@@ -25,7 +25,7 @@ license = "Apache-2.0"
 repository = "https://github.com/bindreams/cosca"
 
 [workspace.dependencies]
-skuld = "0.6.0"
+skuld = "0.7.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
@@ -60,7 +60,7 @@ serde = { version = "1", optional = true, features = ["derive"] }
 # per-instance wait observer (a `#[cfg(test)]` oneshot seam) the raw async backend is tested with.
 tokio = { version = "1", optional = true, features = ["process", "rt", "io-util", "macros", "net", "sync", "time"] }
 # The wait loop's backoff schedule (`os_process::drive`). No default features: only the iterator.
-backon = { version = "=1.6.0", default-features = false }
+backon = { version = "=1.7.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.11"
@@ -115,7 +115,7 @@ static_assertions = "1"
 # case-insensitive way CreateProcess* itself does) to MEASURE the platform rather than to use
 # cosca; `windows_shell_execute` calls ShellExecuteExW from an STA and writes one volatile App
 # Paths key in HKLM and one in HKCU (see its module doc).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -146,7 +146,7 @@ libc = "0.2"
 # `Win32_Networking_WinSock` is compile-time bindings only, for the testbin's `WSAEventSelect`-based
 # death-watched accept (`tests/common/accept.rs`, included by `#[path]`): a `[[bin]]` target cannot
 # see the dev-dependencies' feature.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Foundation",
     # `NtOpenFile`, for the child pipe.
     "Wdk_Storage_FileSystem",
@@ -176,7 +176,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(unix)'.dependencies]
 # 0.2.187 added `proc_bsdshortinfo` and `PROC_PIDT_SHORTBSDINFO`; 0.2.191 added `F_SETNOSIGPIPE`.
 libc = "0.2.191"
-nix = { version = "0.31", features = ["signal", "process", "event", "fs", "user"] }
+nix = { version = "0.32", features = ["signal", "process", "event", "fs", "user"] }
 # Typed `fcntl` wrappers: the raw call is variadic, and the right argument width differs per libc.
 rustix = { version = "1", features = ["fs", "net", "event", "stdio"] }
 # The random part of a cgroup leaf's name and of the elevation shim's private directory's.
@@ -191,7 +191,7 @@ rustix = { version = "1", features = ["process", "event", "net", "thread", "mm"]
 [target.'cfg(target_os = "macos")'.dependencies]
 # `task_info(TASK_AUDIT_TOKEN)`: the fork guard's identity of the process; also raw Mach threads for
 # the tracer helper's thread-listing tests.
-mach2 = "0.7"
+mach2 = "0.8"
 # Reads the ACL that decides who may rename entries of a directory the shim channel lives under.
 exacl = "0.13"
 
