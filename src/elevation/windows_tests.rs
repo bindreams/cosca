@@ -623,10 +623,7 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
     assert!(!w[..w.len() - 1].contains(&0), "no interior NUL in a clean value");
 }
 
-/// THE WIRING of the fallible call sites, not the helper. `wide_nul` being correct is worthless
-/// if a field is built by an inline `encode_wide().chain(once(0))` instead — reverting any single
-/// call site to that leaves the helper's own tests green, so this drives `plan_runas` and pins
-/// that the truncating value is actually refused, AND blamed on the right field, where it is used.
+/// That `plan_runas` refuses a truncating NUL in each caller-supplied field and names that field.
 ///
 /// A call site that ESCAPED the check comes back `Ok(Launch)`, which the fall-through arm below
 /// panics on. That is the whole reason this drives the pure seam: on `launch_runas_with_host` the
@@ -639,10 +636,8 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
 ///
-/// The `lpParameters` leg lands on the per-ELEMENT check, which is what can name `argument 1`;
-/// `plan_runas` has two further `wide_nul(...)?` sites with no failing input reachable from the
-/// public builder (`verb_w` is the literal `"runas"`, and `params_w` is the join of elements this
-/// leg already checked), so neither is tested here.
+/// The `lpFile` leg lands on the batch gate and the `lpParameters` leg on the per-element check.
+/// `verb_w` is the literal `"runas"`, so it has no leg.
 ///
 /// Run for both privilege levels because the check now sits above the short-circuit: an
 /// already-elevated caller must get the same refusal, not a silent `AlreadyElevated`.
@@ -759,6 +754,41 @@ fn launch_runas_refuses_an_absolute_argv0_batch_reached_through_normalisation_re
     for elevated in [false, true] {
         // Trailing dot; one trailing space; a file named `.bat`.
         for probe in [r"C:\t\setup.bat.", r"C:\t\setup.bat ", r"C:\t\.bat"] {
+            let mut c = crate::test_child::command(Console::Hidden);
+            c.args([probe, "a&calc"]).elevate();
+            let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+            assert!(
+                detail.contains("CVE-2024-24576"),
+                "elevated={elevated}, {probe:?}: {detail}"
+            );
+        }
+    }
+}
+
+/// A stream suffix whose last piece ends `.exe`/`.com` behind a batch-named piece passes
+/// `shell_file`, which reads the whole string's suffix, and is refused by the batch gate alone,
+/// which reads every stream piece. Why the elevated route keeps both gates.
+#[skuld::test]
+fn a_batch_behind_a_stream_suffix_is_refused_by_the_batch_gate_the_allowlist_passes() {
+    let probes = [
+        r"C:\x.bat:y.exe",
+        r"C:\x.bat.:y.exe",
+        // One space before the `:`.
+        r"C:\x.bat :y.exe",
+        r"C:\x.exe:p.bat:y.exe",
+        r"C:\x.cmd:y.com",
+        r"\\srv\sh\x.bat:y.exe",
+        r"C:\t\setup.bat:.exe",
+        r"\\?\C:\x.bat:y.exe",
+        r"\\?\UNC\srv\sh\x.bat:y.exe",
+        r"\\.\C:\x.bat:y.exe",
+    ];
+    for probe in probes {
+        assert!(
+            super::shell_file::reject_elevated_program(std::path::Path::new(probe)).is_ok(),
+            "premise: the allowlist passes {probe:?}"
+        );
+        for elevated in [false, true] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
             let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
@@ -937,87 +967,116 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
 }
 
 /// WHICH field a MULTI-poisoned request names. Every leg above poisons exactly one, so none of
-/// them pins the order: with the per-element argv loop running ahead of the program's own check,
-/// `args(["setup.bat\0junk", "x\0y"])` came back "argument 1" and never mentioned that the program
-/// path — the field deciding which image runs ELEVATED — is truncating too. NUL on the program
-/// path first, for attribution, as on the raw backend.
+/// them pins the order. The program is judged first, as on the raw backend, so a poisoned program
+/// path is named ahead of a poisoned argument or directory.
 #[skuld::test]
-fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_cwd() {
+fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
     for elevated in [false, true] {
-        let mut c = crate::test_child::command(Console::Hidden);
-        c.args([nul_between(r"C:\tools\setup.bat", "junk"), nul_between("x", "y")])
+        let mut by_argument = crate::test_child::command(Console::Hidden);
+        by_argument
+            .args([nul_between(r"C:\tools\setup.bat", "junk"), nul_between("x", "y")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => {
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput,
-                    "elevated={elevated}: expected the NUL refusal, got {e:?}"
-                );
-                assert!(
-                    e.to_string().contains("program path"),
-                    "elevated={elevated}: the program path outranks the other poisoned fields, got {e}"
-                );
+        let mut by_cwd = crate::test_child::command(Console::Hidden);
+        by_cwd
+            .args([nul_between(r"C:\tools\setup.bat", "junk")])
+            .current_dir(nul_between(r"C:\work", "junk"))
+            .elevate();
+        for (other_field, c) in [("argument 1", &by_argument), ("working directory", &by_cwd)] {
+            match super::plan_runas(c, &win_host(elevated)) {
+                Err(Error::Io(e)) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "elevated={elevated}: expected the NUL refusal, got {e:?}"
+                    );
+                    assert!(
+                        e.to_string().contains("program path"),
+                        "elevated={elevated}: the program path outranks the {other_field}, got {e}"
+                    );
+                }
+                other => panic!(
+                    "elevated={elevated}: a truncating NUL must be refused, got {:?}",
+                    other.map(|_| "Ok")
+                ),
             }
-            other => panic!(
-                "elevated={elevated}: a truncating NUL must be refused, got {:?}",
-                other.map(|_| "Ok")
-            ),
         }
     }
 }
 
-/// The cwd leg of that same rule, which no test above reaches: each multi-field probe poisons the
-/// program too, so the program's own check short-circuits before `lpDirectory` is ever built. A
-/// clean `.bat` with a truncating `current_dir()` is a NUL the caller can fix, and "batch escaping
-/// is not implemented" would never mention that `lpDirectory` truncates as well.
+/// The program is judged first, as on the raw backend.
 #[skuld::test]
-fn a_poisoned_working_directory_is_named_before_the_batch_gate() {
+fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => {
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput,
-                    "elevated={elevated}: expected the NUL refusal, got {e:?}"
-                );
-                assert!(
-                    e.to_string().contains("working directory"),
-                    "elevated={elevated}: the refusal must name the working directory, got {e}"
-                );
-            }
-            other => panic!(
-                "elevated={elevated}: the cwd's NUL must be refused before the batch gate, got {:?}",
-                other.map(|_| "Ok")
-            ),
-        }
+        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
     }
 }
 
-/// The other side of that ordering: the batch gate must not jump ahead of a poisoned ARGUMENT
-/// either. A clean `.bat` with a truncating argument is a NUL the caller can fix, and
-/// "batch escaping is not implemented" would hide it.
+/// The program is judged first, as on the raw backend.
 #[skuld::test]
-fn a_poisoned_argument_is_named_before_the_batch_gate() {
+fn the_batch_gate_is_named_before_a_poisoned_argument() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat"), nul_between("x", "y")])
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
-            Err(Error::Io(e)) => assert!(
-                e.to_string().contains("argument 1"),
-                "elevated={elevated}: the refusal must name the poisoned argument, got {e}"
-            ),
+        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
+    }
+}
+
+/// Every non-empty subset of the fields both backends check for a NUL (program, working directory,
+/// argument) poisoned at once: the elevated launch and the raw `CreateProcessW` backend give the
+/// same refusal, so they check the fields in one order.
+///
+/// The raw request names the program a second time, in `executable()`, to take the raw route; the
+/// elevated launch refuses that setter, so its request omits it. A clean program is this test binary: the raw lookup refuses a missing one before the
+/// arguments. Every row carries a NUL, so the raw spawn is refused before `CreateProcessW`.
+#[skuld::test]
+fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_and_raw_backends() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let poisoned_program = nul_between(&exe.to_string_lossy(), "junk");
+    let poisoned_dir = nul_between(r"C:\work", "junk");
+    let poisoned_argument = nul_between("x", "y");
+    for row in 1..8u8 {
+        let (program, dir, argument) = (row & 1 != 0, row & 2 != 0, row & 4 != 0);
+        let label = format!("program={program} directory={dir} argument={argument}");
+        let program = if program {
+            poisoned_program.clone()
+        } else {
+            exe.clone().into_os_string()
+        };
+        let argument = if argument {
+            poisoned_argument.clone()
+        } else {
+            "x".into()
+        };
+
+        let mut elevated = crate::test_child::command(Console::Hidden);
+        elevated.args([&program, &argument]).elevate();
+        let mut raw = crate::test_child::command(Console::Hidden);
+        raw.executable(&program).args([&program, &argument]);
+        if dir {
+            elevated.current_dir(&poisoned_dir);
+            raw.current_dir(&poisoned_dir);
+        }
+
+        let elevated = match super::plan_runas(&elevated, &win_host(false)) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
             other => panic!(
-                "elevated={elevated}: the argument's NUL must be refused before the batch gate, got {:?}",
+                "{label}: elevated: expected the NUL refusal, got {:?}",
                 other.map(|_| "Ok")
             ),
-        }
+        };
+        let raw = match crate::child::spawn::failure::expect_not_started(raw.spawn().expect_err(&label)) {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
+            other => panic!("{label}: raw: expected the NUL refusal, got {other:?}"),
+        };
+        assert_eq!(elevated, raw, "{label}: the backends name different fields");
     }
 }
 

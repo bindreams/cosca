@@ -107,14 +107,15 @@ impl ChildEnv {
 
 /// Reject a string carrying an embedded NUL, which Win32 would silently truncate at.
 ///
-/// Serves every wide string built out of CALLER INPUT on either Windows launch path: the raw
-/// backend's environment block, working directory, argv tokens and command line, and the elevated
-/// `SHELLEXECUTEINFOW`'s fields (via `elevation::windows::wide_nul`). `what` names the offending
-/// field, so the refusal does not blame one caller's field for another's defect. Shared rather than
-/// restated per path — the predicate and the sentence are the same.
+/// Serves the wide strings built out of CALLER INPUT on either Windows launch path: the raw
+/// backend's environment block, working directory, argv tokens and command line; the elevated
+/// launch's directory, verb and class fields (via `elevation::windows::wide_nul`) and its arguments
+/// (per element, in `elevation::windows::elevated_params`). `what` names the offending field, so
+/// the refusal does not blame one caller's field for another's defect. Shared rather than restated
+/// per path — the predicate and the sentence are the same.
 ///
-/// A NUL in the raw backend's program is refused first, by the batch gate (`reject_batch_path`);
-/// see [`debug_assert_no_nul_wide`].
+/// A NUL in the program, on the raw and the elevated route alike, is refused by the batch gate
+/// (`reject_batch_path`) instead; see [`debug_assert_no_nul_wide`].
 pub(crate) fn ensure_no_nul_wide(what: &str, s: &OsStr) -> Result<(), Error> {
     if s.encode_wide().any(|unit| unit == 0) {
         return Err(Error::Io(std::io::Error::new(
