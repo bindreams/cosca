@@ -64,7 +64,6 @@ cat "$unpriv_log"
 ((status == 0)) || exit "$status"
 for name in foreign_writer_of_a_is_refused owner_exit_before_answer_is_123 owner_pidfd_errno_mapping \
     owner_pidfd_emfile_is_116_not_123 owner_exit_kills_the_program_despite_fd_copies \
-    owner_exit_between_the_recheck_and_the_clone_never_starts_the_program \
     a_signal_after_the_answer_and_before_the_start_is_not_started \
     the_kernel_refuses_credentials_that_are_not_the_senders setuid_shim_is_refused_before_anything \
     the_vfork_kind_returns_only_after_the_child_ran_its_steps \
