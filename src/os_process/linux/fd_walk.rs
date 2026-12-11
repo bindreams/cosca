@@ -19,11 +19,10 @@ pub(crate) enum Closing {
 /// [`ProcDir::open_own_fd_dir`](crate::identity::ProcDir::open_own_fd_dir)) lists, as `closing`
 /// says, but those in `keep` and `dir` itself; then closes `dir`, on every path. Under
 /// [`Closing::CloseOnExec`] a descriptor whose `F_GETFD` answers `EBADF` is skipped: it is closed
-/// already. A `close` that answers `EBADF`, `EINTR` or `EIO` counts as closed: Linux has released the
-/// number. A pass that closed any starts the listing over, as glibc's `closefrom` fallback does; the
-/// walk ends at a pass that closes none. `Err` is the errno of a failed `getdents64` or `lseek`, of
-/// an `F_GETFD` that answers anything else, or of a `close` that answers anything else; some
-/// descriptors may be left open after it.
+/// already. A `close` counts as closed whatever it answers: Linux has released the number. A pass
+/// that closed any starts the listing over, as glibc's `closefrom` fallback does; the walk ends at a
+/// pass that closes none. `Err` is the errno of a failed `getdents64` or `lseek`, or of an
+/// `F_GETFD` that answers anything else; some descriptors may be left open after it.
 ///
 /// # Safety
 ///
@@ -79,12 +78,9 @@ pub(crate) unsafe fn close_listed(dir: RawFd, keep: &[RawFd], closing: Closing) 
                         continue;
                     }
                 }
-                if libc::close(fd) < 0 {
-                    match *libc::__errno_location() {
-                        libc::EBADF | libc::EINTR | libc::EIO => {}
-                        errno => break 'walk Err(errno),
-                    }
-                }
+                // Whatever it answers, Linux has released the number (`f_op->flush` errors come after
+                // the release), as `dup_avoiding` relies on too.
+                libc::close(fd);
                 closed = true;
             }
             if closed && libc::lseek(dir, 0, libc::SEEK_SET) < 0 {
