@@ -1,16 +1,24 @@
 //! A child created frozen: the window in which its identity can be recorded before it executes
 //! one instruction. See [`Command::spawn_suspended_with`](crate::Command::spawn_suspended_with).
 
+use std::io;
+
+use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_teardown, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
-use crate::error::Error;
+use crate::containment::dispatch::TeardownCaller;
+use crate::error::{ChildFate, Error};
 use crate::identity::ProcessId;
+use crate::os_process::drive;
 
-// What differs by OS: `resolve`, `spawn_held` and `release`. They and `spawn_frozen` are also the
-// async frozen spawn's core.
+// What differs by OS: `resolve`, `spawn_held`, `release`, `Hold` and `ExecWait`. They and
+// `spawn_frozen` are also the async frozen spawn's core.
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "suspended/loaded.rs"]
+mod loaded;
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 pub(crate) mod platform;
@@ -61,6 +69,8 @@ pub struct SuspendedChild {
     /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
     wanted_kill_on_drop: bool,
     suspension: Suspension,
+    /// The platform's [`Hold`](platform::Hold), which `release` takes.
+    hold: platform::Hold,
 }
 
 impl Command {
@@ -166,13 +176,14 @@ pub(crate) fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Send + 's
     kernel: K,
 ) -> Result<SuspendedChild, Error> {
     let suspension = platform::resolve(cmd, mode)?;
-    let (child, wanted_kill_on_drop) = spawn_frozen(cmd, suspension, |cmd| {
+    let ((child, hold), wanted_kill_on_drop) = spawn_frozen(cmd, suspension, |cmd| {
         platform::spawn_held(cmd, SpawnPolicy::SYNC, kernel)
     })?;
     Ok(SuspendedChild {
         child,
         wanted_kill_on_drop,
         suspension,
+        hold,
     })
 }
 
@@ -220,23 +231,92 @@ impl SuspendedChild {
             mut child,
             wanted_kill_on_drop,
             suspension: _,
+            hold,
         } = self;
-        match platform::release(&child) {
-            Ok(()) => {
-                child.kill_on_drop = wanted_kill_on_drop;
-                child.commit_kill_on_drop().map_err(Error::from)
-            }
-            Err(e) => {
-                let behind_front = child.proc.tracked_kind().front().is_some();
-                let torn_down = child.tear_down_or_hand_back(Disposition::Leave);
-                Err(Error::from(failed_after_teardown(
-                    could_not_resume(e),
-                    behind_front,
-                    Ok(torn_down),
-                )))
-            }
+        let resumed = platform::release(&child, hold)
+            .map_err(ResumeFailure::Release)
+            .and_then(|mut wait| exec_outcome(drive::run_until_done(&mut wait)));
+        if let Err(failure) = resumed {
+            let pid = child.pid();
+            let behind_front = child.proc.tracked_kind().front().is_some();
+            let torn_down = child.tear_down_or_hand_back(failure.teardown_caller(), Disposition::Leave);
+            return Err(resume_failed(failure, pid, behind_front, Ok(torn_down)));
+        }
+        child.kill_on_drop = wanted_kill_on_drop;
+        child.commit_kill_on_drop().map_err(Error::from)
+    }
+}
+
+/// Why a resume failed, sync and async alike.
+#[derive(Debug)]
+pub(crate) enum ResumeFailure {
+    /// The release failed: the program may have started.
+    Release(io::Error),
+    /// The release was sent, and the program did not start: the error `spawn` gives for the same
+    /// end.
+    NotStarted(Error),
+    /// The wait for the program's start failed: it may have started.
+    Wait(Error),
+}
+
+impl ResumeFailure {
+    /// Who tears the child down after this failure, leading the teardown's one warn.
+    pub(crate) fn teardown_caller(&self) -> TeardownCaller {
+        match self {
+            ResumeFailure::NotStarted(_) => TeardownCaller::NotStartedResume,
+            ResumeFailure::Release(_) | ResumeFailure::Wait(_) => TeardownCaller::FailedRun,
         }
     }
+}
+
+/// What the wait for the program's start, through [`drive::run_until_done`] or its async twin,
+/// gives `resume`: the platform's `ExecWait` answers `Err` with the cause of a program that did not
+/// start.
+pub(crate) fn exec_outcome(waited: Result<Result<(), Error>, Error>) -> Result<(), ResumeFailure> {
+    match waited {
+        Ok(started) => started.map_err(ResumeFailure::NotStarted),
+        Err(e) => Err(ResumeFailure::Wait(e)),
+    }
+}
+
+/// The error of a resume of the child `pid` that failed as `failure` says, after the child was torn
+/// down by [`teardown_caller`](ResumeFailure::teardown_caller) as `torn_down` says (`Err`: the
+/// teardown did not run). A failed release or wait is [`failed_after_teardown`]'s error. A program
+/// that did not start is its bare cause, as a spawn's not-started failure is. The teardown's own
+/// warn said what it did; a teardown that did not run is warned here, with the cause.
+pub(crate) fn resume_failed(
+    failure: ResumeFailure,
+    pid: u32,
+    behind_front: bool,
+    torn_down: Result<Torn, Error>,
+) -> Error {
+    let cause = match failure {
+        ResumeFailure::Release(e) => could_not_resume(e),
+        ResumeFailure::Wait(e) => e,
+        ResumeFailure::NotStarted(cause) => {
+            let fate = match torn_down {
+                Ok(Torn { fate, unreaped, .. }) => {
+                    debug_assert!(
+                        unreaped.is_none(),
+                        "a resume tears its child down with Disposition::Leave, which hands nothing back"
+                    );
+                    fate
+                }
+                Err(not_run) => {
+                    let fate = ChildFate::Unknown;
+                    log::warn!(
+                        "the resume of {} failed: the program did not start ({}), and {}; {fate}",
+                        crate::os_process::child_named(Some(pid)),
+                        crate::error::Report(&cause),
+                        crate::error::Report(&not_run)
+                    );
+                    fate
+                }
+            };
+            return Error::from(SpawnFailure::NotStartedWithChild { cause, fate });
+        }
+    };
+    Error::from(failed_after_teardown(cause, behind_front, torn_down))
 }
 
 /// A command borrowed for one frozen spawn: its `kill_on_drop` forced on and the suspension request
@@ -277,8 +357,12 @@ pub(crate) fn spawn_frozen<T>(
     suspension: Suspension,
     spawn: impl FnOnce(&mut Command) -> Result<T, SpawnFailure>,
 ) -> Result<(T, bool), SpawnFailure> {
+    let mode = match suspension {
+        Suspension::StartSuspended => SuspendMode::StartSuspended,
+        Suspension::HoldBeforeExec => SuspendMode::HoldBeforeExec,
+    };
     debug_assert!(
-        suspension == Suspension::StartSuspended && !cmd.elevation_request().enabled,
+        matches!(platform::resolve(cmd, mode), Ok(resolved) if resolved == suspension),
         "spawn_frozen takes only a suspension platform::resolve gave for this command"
     );
     let borrowed = Borrowed::new(cmd, suspension);
@@ -287,7 +371,7 @@ pub(crate) fn spawn_frozen<T>(
 }
 
 /// The cause of a resume that failed to release the child's initial thread, sync and async alike.
-pub(crate) fn could_not_resume(release_error: std::io::Error) -> Error {
+fn could_not_resume(release_error: io::Error) -> Error {
     Error::Containment {
         detail: "could not resume the frozen child".into(),
         source: Some(Error::io_cause(release_error)),

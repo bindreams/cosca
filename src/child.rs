@@ -286,7 +286,10 @@ impl Child {
     pub(crate) fn tear_down_refused_commit(mut self) -> drop_teardown::Torn {
         // Armed, whatever the caller asked for: the teardown leaves a `kill_on_drop(false)` child.
         self.kill_on_drop = true;
-        self.tear_down_or_hand_back(crate::child::owned::teardown::Disposition::HandBack)
+        self.tear_down_or_hand_back(
+            crate::containment::dispatch::TeardownCaller::FailedRun,
+            crate::child::owned::teardown::Disposition::HandBack,
+        )
     }
 
     /// The achieved elevation state, or `None` if elevation was not requested

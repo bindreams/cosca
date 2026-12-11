@@ -6,6 +6,23 @@ use crate::child::spawn::SpawnFailure;
 use crate::child::Child;
 use crate::command::Command;
 use crate::error::Error;
+use crate::os_process::drive::{Step, Waitable};
+
+/// No child is ever held here.
+#[derive(Debug)]
+pub(crate) enum Hold {}
+
+/// No child is ever released here.
+#[derive(Debug)]
+pub(crate) enum ExecWait {}
+
+impl Waitable for ExecWait {
+    type Output = Result<(), Error>;
+
+    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
+        match *self {}
+    }
+}
 
 /// The refusal both frozen spawns give, for every mode, before anything of the command is touched
 /// or any runtime is asked for.
@@ -23,11 +40,11 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     _cmd: &mut Command,
     _policy: SpawnPolicy,
     _kernel: K,
-) -> Result<Child, SpawnFailure> {
+) -> Result<(Child, Hold), SpawnFailure> {
     unreachable!("resolve refuses every mode on this platform")
 }
 
-/// There is no `SuspendedChild` to resume here: `spawn` never returns one.
-pub(crate) fn release(_child: &Child) -> std::io::Result<()> {
-    unreachable!("spawn_suspended_with never returns a SuspendedChild on this platform")
+/// There is no `SuspendedChild` to resume here: no [`Hold`] exists.
+pub(crate) fn release(_child: &Child, hold: Hold) -> std::io::Result<ExecWait> {
+    match hold {}
 }

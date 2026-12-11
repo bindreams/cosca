@@ -11,10 +11,11 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{failed_after_the_spawn, spawn_uncommitted, SpawnFailure};
 use crate::child::Child;
 use crate::command::Command;
+use crate::containment::dispatch::TeardownCaller;
 use crate::error::Error;
 use crate::identity::{Kernel, RawPid, ReadErr};
 use crate::os_process::child::{ExitRecord, PeekOutcome};
-use crate::os_process::drive::{self, RunOutcome, Step, Waitable};
+use crate::os_process::drive::{self, Step, Waitable};
 use crate::signal::{Sent, Sig, Signal};
 
 /// How `cmd` is held as `mode` asks, or why it cannot be, before anything of it is touched or any
@@ -44,6 +45,8 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
+pub(crate) use super::loaded::{ExecWait, Hold};
+
 /// The uncommitted spawn of `cmd`, which carries the start-suspended request, returned once the
 /// child is seen stopped ([`await_frozen`]). A child that ended first, or is seen running, is torn
 /// down, and the spawn fails as one that may have started.
@@ -51,17 +54,17 @@ pub(crate) fn spawn_held<K: Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,
-) -> Result<Child, SpawnFailure> {
+) -> Result<(Child, Hold), SpawnFailure> {
     let child = spawn_uncommitted(cmd, policy, kernel)?;
     let Err(cause) = await_frozen(&child.proc) else {
-        return Ok(child);
+        return Ok((child, Hold));
     };
     debug_assert!(
         child.proc.tracked_kind().front().is_none(),
         "a frozen spawn is never elevated"
     );
     // As after a failed release: a child whose kill is refused may stay stopped, so it is left.
-    let torn = child.tear_down_or_hand_back(Disposition::Leave);
+    let torn = child.tear_down_or_hand_back(TeardownCaller::FailedRun, Disposition::Leave);
     Err(failed_after_the_spawn(cause, torn, false))
 }
 
@@ -95,10 +98,7 @@ pub(crate) fn await_frozen(child: &OwnedChild) -> Result<(), Error> {
         pid,
         unconfirmed: false,
     };
-    match drive::run(&mut frozen, None)? {
-        RunOutcome::Done(()) => Ok(()),
-        RunOutcome::DeadlinePassed => unreachable!("a wait with no deadline runs until it is done"),
-    }
+    drive::run_until_done(&mut frozen)
 }
 
 /// The child's stop at the start of its program, as a [`Waitable`]: each look is one state read,
@@ -203,9 +203,9 @@ fn read_refused(errno: i32) -> Error {
 
 /// Continue the child with `SIGCONT`, through its box's exact send. A send that reached no process
 /// (the child had exited or is gone) or failed is the error.
-pub(crate) fn release(child: &Child) -> io::Result<()> {
+pub(crate) fn release(child: &Child, _hold: Hold) -> io::Result<ExecWait> {
     match child.proc.signal(Sig::Graceful(Signal::Cont)) {
-        Ok(Sent::Delivered) => Ok(()),
+        Ok(Sent::Delivered) => Ok(ExecWait),
         Ok(Sent::Exited | Sent::Gone) => Err(crate::error::io_context(
             "SIGCONT reached no process: the child had exited",
             io::Error::from_raw_os_error(libc::ESRCH),

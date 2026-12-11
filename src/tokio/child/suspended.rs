@@ -4,11 +4,11 @@
 use super::Child;
 use crate::child::owned::teardown::Disposition;
 use crate::child::refused_commit;
-use crate::child::spawn::failed_after_teardown;
-use crate::child::suspended::platform::{release, resolve, spawn_held};
-use crate::child::suspended::{could_not_resume, spawn_frozen};
+use crate::child::suspended::platform::{release, resolve, spawn_held, ExecWait, Hold};
+use crate::child::suspended::{exec_outcome, resume_failed, spawn_frozen, ResumeFailure};
 use crate::error::Error;
 use crate::identity::ProcessId;
+use crate::os_process::drive;
 use crate::tokio::child::async_policy;
 use crate::tokio::spawn::{on_pool, spawn_failure};
 use crate::tokio::wait::{on_blocking_pool, Hop, Unjoined};
@@ -38,6 +38,8 @@ pub struct SuspendedChild {
     /// The command's `kill_on_drop`, applied by `resume`. The child itself was made with `true`.
     wanted_kill_on_drop: bool,
     suspension: Suspension,
+    /// The platform's `Hold`, which `release` takes.
+    hold: Hold,
 }
 
 impl Command {
@@ -87,7 +89,7 @@ pub(crate) async fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Sen
     // Before the runtime is asked for: a refusal is the same verdict inside and outside one.
     let suspension = resolve(cmd.as_sync_mut(), mode)?;
     let policy = async_policy();
-    let (child, wanted_kill_on_drop) = on_pool(
+    let ((child, hold), wanted_kill_on_drop) = on_pool(
         cmd.as_sync_mut(),
         "cosca::tokio::Command::spawn_suspended_with",
         move |cmd| spawn_frozen(cmd, suspension, |cmd| spawn_held(cmd, policy, kernel)),
@@ -98,6 +100,7 @@ pub(crate) async fn spawn_suspended_with_kernel<K: crate::identity::Kernel + Sen
         child: Child::from_sync(child),
         wanted_kill_on_drop,
         suspension,
+        hold,
     })
 }
 
@@ -169,16 +172,26 @@ impl SuspendedChild {
             mut child,
             wanted_kill_on_drop,
             suspension: _,
+            hold,
         } = self;
         let behind_front = child.inner.proc.tracked_kind().front().is_some();
-        if let Err(e) = release(&child.inner) {
-            let torn_down =
-                on_blocking_pool(RESUME, move || child.inner.tear_down_or_hand_back(Disposition::Leave)).await;
-            return Err(Error::from(failed_after_teardown(
-                could_not_resume(e),
+        let resumed = match release(&child.inner, hold) {
+            Ok(wait) => program_started(wait).await,
+            Err(e) => Err(ResumeFailure::Release(e)),
+        };
+        if let Err(failure) = resumed {
+            let pid = child.inner.pid();
+            let caller = failure.teardown_caller();
+            let torn_down = on_blocking_pool(RESUME, move || {
+                child.inner.tear_down_or_hand_back(caller, Disposition::Leave)
+            })
+            .await;
+            return Err(resume_failed(
+                failure,
+                pid,
                 behind_front,
                 torn_down.map_err(dropped_instead),
-            )));
+            ));
         }
         child.inner.kill_on_drop = wanted_kill_on_drop;
         let Err(refusal) = child.inner.try_commit_kill_on_drop() else {
@@ -200,6 +213,16 @@ impl SuspendedChild {
             }
         };
         Err(Error::from(refused_commit(refusal, behind_front, torn_down)))
+    }
+}
+
+/// Wait for the program's start after the release: on the runtime when there is one, and otherwise
+/// on the calling thread, which is then no runtime thread.
+async fn program_started(mut wait: ExecWait) -> Result<(), ResumeFailure> {
+    if ::tokio::runtime::Handle::try_current().is_ok() {
+        exec_outcome(crate::tokio::drive::run_until_done(&mut wait).await)
+    } else {
+        exec_outcome(drive::run_until_done(&mut wait))
     }
 }
 

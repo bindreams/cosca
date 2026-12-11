@@ -92,6 +92,11 @@ pub(crate) async fn run<W: Waitable + ?Sized>(
     }
 }
 
+/// [`run`] with no deadline: the output of the look that is done.
+pub(crate) async fn run_until_done<W: Waitable + ?Sized>(w: &mut W) -> Result<W::Output, Error> {
+    run(w, None).await.map(RunOutcome::without_deadline)
+}
+
 /// [`run`]'s pause for a [`Step::Recheck`]. Nothing wakes it early, so a `Waitable` that others must
 /// reach during the pause holds no lock across it.
 #[cfg(unix)]

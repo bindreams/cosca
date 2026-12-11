@@ -54,16 +54,19 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
     Ok(suspension)
 }
 
+pub(crate) use super::loaded::{ExecWait, Hold};
+
 /// The uncommitted spawn of `cmd`, whose suspended request creates the child suspended.
 pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     cmd: &mut Command,
     policy: SpawnPolicy,
     kernel: K,
-) -> Result<Child, SpawnFailure> {
-    spawn_uncommitted(cmd, policy, kernel)
+) -> Result<(Child, Hold), SpawnFailure> {
+    Ok((spawn_uncommitted(cmd, policy, kernel)?, Hold))
 }
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
-pub(crate) fn release(child: &Child) -> std::io::Result<()> {
-    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)
+pub(crate) fn release(child: &Child, _hold: Hold) -> std::io::Result<ExecWait> {
+    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)?;
+    Ok(ExecWait)
 }

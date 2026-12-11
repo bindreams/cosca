@@ -348,7 +348,9 @@ fn the_reap_after_a_tree_kill_is_said_of_the_subject_its_caller_names() {
 }
 
 /// Every caller says every row as one line: its own name, a colon, the clause, at the clause's
-/// level. A line at warn is the one warn of the event; a lower one is logged on its own.
+/// level. A line at warn is the one warn of the event; a lower one is logged on its own. A caller
+/// whose error has no place for the teardown's failures says a row with a refused kill, whose
+/// refusal is a failure, at warn.
 ///
 /// Mutants: a caller words the clause itself or drops its own name; a line is logged at the wrong
 /// level; a clause is logged twice.
@@ -357,14 +359,19 @@ fn every_caller_says_every_row_as_one_line_under_its_own_name() {
     crate::log_capture::install();
     for row in rows() {
         for disposition in [Disposition::Leave, Disposition::HandBack] {
-            for (label, say) in callers() {
+            for (label, say, warns_every_failure) in callers() {
                 // The teardown logs nothing of its own but the OS layer's: the callers log the clause.
                 let torn = outcome(&row, disposition);
+                let level = if warns_every_failure && row.kill == Kill::Refused {
+                    log::Level::Warn
+                } else {
+                    row.level
+                };
                 let mark = crate::log_capture::mark();
                 say(torn);
                 assert_eq!(
                     crate::log_capture::records_since_on_current_thread(mark, ""),
-                    [(row.level, format!("{label}: {}", row.clause(disposition)))],
+                    [(level, format!("{label}: {}", row.clause(disposition)))],
                     "{label} {:?} {:?} {disposition:?}",
                     row.kill,
                     row.found
@@ -376,33 +383,49 @@ fn every_caller_says_every_row_as_one_line_under_its_own_name() {
 
 type Say = fn(TeardownOutcome);
 
-/// Each caller's name, and what it logs of an outcome.
-fn callers() -> Vec<(&'static str, Say)> {
+/// Each caller's name, what it logs of an outcome, and whether its error has no place for the
+/// teardown's failures.
+fn callers() -> Vec<(&'static str, Say, bool)> {
     use crate::containment::dispatch::TeardownCaller;
-    let mut callers: Vec<(&'static str, Say)> = Vec::new();
+    let mut callers: Vec<(&'static str, Say, bool)> = Vec::new();
     #[cfg(unix)]
     {
-        callers.push((TeardownCaller::Drop.label(), |torn| {
-            say_in_a_report(TeardownCaller::Drop, torn)
-        }));
-        callers.push((TeardownCaller::FailedRun.label(), |torn| {
-            say_in_a_report(TeardownCaller::FailedRun, torn);
-        }));
-        callers.push((TeardownCaller::FinishElevated.label(), |torn| {
-            say_in_a_report(TeardownCaller::FinishElevated, torn);
-        }));
+        callers.push((
+            TeardownCaller::Drop.label(),
+            |torn| say_in_a_report(TeardownCaller::Drop, torn),
+            false,
+        ));
+        callers.push((
+            TeardownCaller::FailedRun.label(),
+            |torn| say_in_a_report(TeardownCaller::FailedRun, torn),
+            false,
+        ));
+        callers.push((
+            TeardownCaller::NotStartedResume.label(),
+            |torn| say_in_a_report(TeardownCaller::NotStartedResume, torn),
+            true,
+        ));
+        callers.push((
+            TeardownCaller::FinishElevated.label(),
+            |torn| say_in_a_report(TeardownCaller::FinishElevated, torn),
+            false,
+        ));
     }
     #[cfg(any(target_os = "linux", windows))]
-    callers.push((TeardownCaller::FailedSpawn.label(), |torn| {
-        use crate::child::owned::teardown::{Expect, HandleTeardown, Past};
-        use crate::os_process::child::KillRefusal;
-        // A look on the handle failed, so only the wait check is waived; the refusal is the handle's.
-        let expect = Expect {
-            refusal: KillRefusal::Permission,
-            past: Past::WaitMayFail,
-        };
-        HandleTeardown::new(torn, expect).say_as_failed_spawn(&mut crate::child::spawn::Diagnosis::default());
-    }));
+    callers.push((
+        TeardownCaller::FailedSpawn.label(),
+        |torn| {
+            use crate::child::owned::teardown::{Expect, HandleTeardown, Past};
+            use crate::os_process::child::KillRefusal;
+            // A look on the handle failed, so only the wait check is waived; the refusal is the handle's.
+            let expect = Expect {
+                refusal: KillRefusal::Permission,
+                past: Past::WaitMayFail,
+            };
+            HandleTeardown::new(torn, expect).say_as_failed_spawn(&mut crate::child::spawn::Diagnosis::default());
+        },
+        false,
+    ));
     callers
 }
 

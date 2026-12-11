@@ -1229,7 +1229,10 @@ impl Command {
 /// carries it when its teardown could not end it.
 fn after_the_spawn(error: Error, child: crate::Child) -> Error {
     let behind_front = child.proc.tracked_kind().front().is_some();
-    let torn = child.tear_down_or_hand_back(crate::child::owned::teardown::Disposition::HandBack);
+    let torn = child.tear_down_or_hand_back(
+        crate::containment::dispatch::TeardownCaller::FailedRun,
+        crate::child::owned::teardown::Disposition::HandBack,
+    );
     crate::child::spawn::after_the_spawn(error, torn, behind_front)
 }
 

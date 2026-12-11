@@ -732,39 +732,69 @@ mod settlement {
     /// A clause at warn is the outcome's warn text for the caller's one warn, and is logged by
     /// nobody; one below it is logged at its level, led by the caller's label and a colon, and
     /// returns nothing. Either way the clause is taken, and what is left is the fate and whether the
-    /// child is uncollected.
+    /// child is uncollected. A caller whose error has no place for the teardown's failures takes a
+    /// clause below warn that carries one as its warn too, and logs one that carries none.
     ///
     /// Mutants: a debug clause is returned; a warn is logged; the label is dropped; the remains
-    /// lose the uncollected child.
+    /// lose the uncollected child; a clause with a failure is logged at its level for every caller;
+    /// every clause below warn is the warn of a caller that warns every failure.
     #[skuld::test]
     fn a_clause_at_warn_is_the_warn_and_anything_below_is_logged() {
+        use crate::containment::dispatch::TeardownCaller;
         crate::log_capture::install();
         let outcome = |answer| {
             TeardownOutcome::of_settlement(&Settlement::new(answer, false), None, "S", None, Disposition::Leave)
         };
+        let failing = |answer| {
+            outcome(answer).failing([
+                std::sync::Arc::new(Error::Io(io::Error::other("cosca-refused-1"))),
+                std::sync::Arc::new(Error::Io(io::Error::other("cosca-refused-2"))),
+            ])
+        };
 
         let mark = crate::log_capture::mark();
-        let (warn, remains) = outcome(foreign(Foreign::Gone)).take_warn("lead");
+        let (warn, remains) = outcome(foreign(Foreign::Gone)).take_warn(TeardownCaller::FailedRun);
         assert_eq!(warn, None);
         assert!(!remains.uncollected);
-        let (warn, remains) = outcome(exited()).take_warn("lead");
+        let (warn, remains) = outcome(exited()).take_warn(TeardownCaller::FailedRun);
         assert_eq!(warn, None);
         assert!(!remains.uncollected);
+        let (warn, _) = failing(foreign(Foreign::Gone)).take_warn(TeardownCaller::FailedRun);
+        assert_eq!(warn, None, "a caller whose error holds the failures");
+        let (warn, _) = outcome(exited()).take_warn(TeardownCaller::NotStartedResume);
+        assert_eq!(warn, None, "a clause with no failure");
         assert_eq!(
             crate::log_capture::records_since_on_current_thread(mark, "S:"),
             vec![
-                (log::Level::Debug, "lead: S: reaped by someone else".to_owned()),
-                (log::Level::Debug, "lead: S: reaped it".to_owned()),
+                (
+                    log::Level::Debug,
+                    "teardown after a failed run: S: reaped by someone else".to_owned()
+                ),
+                (
+                    log::Level::Debug,
+                    "teardown after a failed run: S: reaped it".to_owned()
+                ),
+                (
+                    log::Level::Debug,
+                    "teardown after a failed run: S: reaped by someone else".to_owned()
+                ),
+                (
+                    log::Level::Debug,
+                    "teardown after a resume whose program did not start: S: reaped it".to_owned()
+                ),
             ]
         );
 
         let mark = crate::log_capture::mark();
-        let (warn, remains) = outcome(failed()).take_warn("lead");
+        let (warn, remains) = outcome(failed()).take_warn(TeardownCaller::FailedRun);
         assert_eq!(
             warn.as_deref(),
             Some(format!("S: the wait failed: {}{LEFT}", crate::error::io_said("cosca-wait-e5a1")).as_str())
         );
         assert!(remains.uncollected);
+        let (warn, remains) = failing(foreign(Foreign::Gone)).take_warn(TeardownCaller::NotStartedResume);
+        assert_eq!(warn.as_deref(), Some("S: reaped by someone else"));
+        assert_eq!(remains.failures.map(|f| f.iter().count()), Some(2));
         assert_eq!(
             crate::log_capture::records_since_on_current_thread(mark, "S:"),
             Vec::<(log::Level, String)>::new()

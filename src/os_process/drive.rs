@@ -78,6 +78,16 @@ pub(crate) enum RunOutcome<T> {
     DeadlinePassed,
 }
 
+impl<T> RunOutcome<T> {
+    /// The output of a run with no deadline, which ends only once a look is done.
+    pub(crate) fn without_deadline(self) -> T {
+        match self {
+            RunOutcome::Done(out) => out,
+            RunOutcome::DeadlinePassed => unreachable!("a wait with no deadline runs until it is done"),
+        }
+    }
+}
+
 /// The instant a pause of `step` from `now` ends, cut to `deadline`; `None` once `deadline` has
 /// passed at `now`: there is no pause, and the driver looks again, which [`Control`] makes the final
 /// look. Both drivers call it with a clock read immediately before they sleep or arm, so the
@@ -215,6 +225,11 @@ impl Control {
 /// [`Waitable::block_failed`], which ends the loop with the error unless it is survived.
 pub(crate) fn run<W: Waitable + ?Sized>(w: &mut W, deadline: Option<Instant>) -> Result<RunOutcome<W::Output>, Error> {
     run_with(w, deadline, pause)
+}
+
+/// [`run`] with no deadline: the output of the look that is done.
+pub(crate) fn run_until_done<W: Waitable + ?Sized>(w: &mut W) -> Result<W::Output, Error> {
+    run(w, None).map(RunOutcome::without_deadline)
 }
 
 /// [`run`] with the way to pause for a [`Step::Recheck`]: `pause` is given the length of
