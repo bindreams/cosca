@@ -232,7 +232,7 @@ pub(crate) fn runas_show_command(
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::core::PCWSTR;
@@ -248,7 +248,8 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
-use crate::child::spawn::windows_raw::env_block::ensure_no_nul_wide;
+use crate::child::spawn::windows_raw::env_block::{debug_assert_no_nul_wide, ensure_no_nul_wide};
+use crate::child::spawn::windows_raw::to_wide_nul;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;
@@ -295,25 +296,17 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
 /// A NUL-terminated wide string for a `SHELLEXECUTEINFOW` field, REFUSING an interior NUL.
 ///
 /// `PCWSTR` stops at the first NUL, so a value containing one is silently TRUNCATED rather than
-/// rejected — and every field here decides something security-relevant:
+/// rejected: a truncated `lpDirectory` would run the elevated child somewhere other than
+/// `current_dir()` asked for.
 ///
-/// - `lpFile` truncated at the NUL would load a DIFFERENT FILE than the caller named, elevated.
-/// - `lpDirectory` would run the elevated child somewhere other than `current_dir()` asked for.
-/// - `lpParameters` would drop everything after the NUL, silently shortening the argument line an
-///   elevated program acts on.
+/// The raw `CreateProcessW` backend refuses the same NUL, so this closes the interior-NUL
+/// divergence between the elevated and unelevated paths. `ShellExecuteEx` RESOLVING a program
+/// `CreateProcessW` would refuse — completing an extension-less token, or dispatching `.lnk`,
+/// `.vbs`, `.msc`, … through an association — is closed by the gates in `plan_runas`, not here.
 ///
-/// The raw `CreateProcessW` backend already refuses all three via its own NUL checks, so this
-/// closes the interior-NUL divergence between the elevated and unelevated paths. `ShellExecuteEx`
-/// RESOLVING a program `CreateProcessW` would refuse — completing an extension-less token, or
-/// dispatching `.lnk`, `.vbs`, `.msc`, … through an association — is closed by the gates in
-/// `plan_runas`, not here.
-///
-/// Fallible rather than a check at each call site, so the unchecked sink does not exist: every
-/// string field of the `SHELLEXECUTEINFOW` is built here. `what` names the field for the error.
-/// `lpParameters` is additionally checked per argv ELEMENT by [`ensure_no_nul_wide`] before the
-/// join, because by the time it is one string the refusal can no longer say which `args([..])`
-/// entry carried the NUL; the check here stays as the field's own, so removing that loop cannot
-/// open an unchecked sink.
+/// Builds `lpDirectory`, `lpVerb` and `lpClass`; `what` names the field for the error. `lpFile`'s
+/// NUL is refused by the batch gate (`reject_batch_path`) and `lpParameters`'s per argv element, in
+/// [`elevated_params`].
 ///
 /// The predicate and its message come from the raw `CreateProcessW` backend rather than being
 /// restated here. Two copies of one sentence is exactly how the wording drifted apart before —
@@ -368,8 +361,8 @@ impl Drop for ComInit {
     }
 }
 
-/// The argv runas can work from at all. Split from [`elevated_params`] so the program's NUL check
-/// can sit between them — see [`plan_runas`].
+/// The argv runas can work from at all. Split from [`elevated_params`] so the batch gate, which
+/// owns the program's NUL, can judge the program between them — see [`plan_runas`].
 fn elevated_argv(cmd: &Command) -> Result<&[OsString], Error> {
     super::elevation_argv(cmd, &ARGV_REFUSALS)
 }
@@ -382,16 +375,20 @@ pub(crate) const ARGV_REFUSALS: super::ArgvRefusals = super::ArgvRefusals {
     setter: super::SETTER_REFUSAL,
 };
 
-/// The joined `lpParameters` line, NUL-checked per element BEFORE the join: `lpParameters` is one
-/// string, so a refusal built from it could only say that SOME element carried a NUL.
-fn elevated_params(argv: &[OsString]) -> Result<OsString, Error> {
+/// The joined `lpParameters` line, NUL-terminated, NUL-checked per element before the join:
+/// `lpParameters` is one string, so a refusal built from it could only say that SOME element
+/// carried a NUL. The join adds no NUL, so the line holds none either.
+fn elevated_params(argv: &[OsString]) -> Result<Vec<u16>, Error> {
     let mut tail_wide: Vec<Vec<u16>> = Vec::with_capacity(argv.len() - 1);
     for (i, a) in argv.iter().enumerate().skip(1) {
         ensure_no_nul_wide(&format!("argument {i}"), a)?;
         tail_wide.push(a.encode_wide().collect());
     }
     let tail_refs: Vec<&[u16]> = tail_wide.iter().map(|v| v.as_slice()).collect();
-    Ok(OsString::from_wide(&crate::quote::windows::join_wide(&tail_refs)))
+    let mut line = crate::quote::windows::join_wide(&tail_refs);
+    debug_assert!(!line.contains(&0), "the joined argument line holds a NUL: {line:?}");
+    line.push(0);
+    Ok(line)
 }
 
 // Both the sync (`spawn_elevated`) and async spawn arms route an elevated `Command` here.
@@ -461,45 +458,27 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // Ahead of EVERY other field's check, including the per-element argv loop, because this is the
-    // field that decides which image runs ELEVATED: `C:\tools\setup` + NUL + `.bat` launches
-    // `C:\tools\setup`, a program the caller never named, and a request poisoning the program and
-    // an argument together would otherwise come back naming only `argument 1`. `reject_batch_path`
-    // below refuses an interior NUL too, but it runs after those fields, so this ordering is the
-    // elevated path's own.
-    let file_w = wide_nul("program path", program.as_os_str())?;
-
-    // Then EVERY remaining field, and only then the batch gate: a truncating argument or working
-    // directory is a defect the caller can fix, and "batch escaping is not implemented" would hide
-    // it — a clean `.bat` next to a poisoned `current_dir()` would never mention that `lpDirectory`
-    // truncates too. `params` is checked per element, by index, inside `elevated_params`.
-    let params = elevated_params(argv)?;
+    // A NUL is refused in the raw backend's order, program, working directory, arguments, so a
+    // request with a NUL in several fields names the same one on either backend.
+    //
+    // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
+    // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
+    // `cmd.exe` and substitutes `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for
+    // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
+    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
+    // both refuse outright.
+    let program_path = std::path::Path::new(program);
+    crate::child::spawn::reject_batch_path(program_path)?;
     let dir = cmd
         .cwd()
         .map(|d| wide_nul("working directory", d.as_os_str()))
         .transpose()?;
-    let params_w = wide_nul("argument line", params.as_os_str())?;
+    let params_w = elevated_params(argv)?;
     let verb_w = wide_nul("verb", OsStr::new("runas"))?;
 
-    // Refuse a `.bat`/`.cmd` spelled in the program, argv[0]. `ShellExecuteEx`'s `runas` resolves
-    // the `batfile` association, which routes through `cmd.exe` and substitutes `lpParameters`
-    // into `%*` UNESCAPED — and `join_wide` quotes only for
-    // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
-    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
-    // both refuse outright.
-    //
-    // The batch gate judges the name Win32 resolves the token to — trailing dots and spaces, `..`
-    // collapse, drive and UNC and device roots, and data-stream pieces. The launch is `exefile`
-    // (`SEE_MASK_CLASSNAME`), which runs `HKCR\exefile\shell\runas\command` (`"%1" %*`) on
-    // `lpFile`. Measured only for an ELEVATED caller, which cosca never launches from: no App
-    // Paths, no bare-name search, `%` literal. The consent route an unelevated caller takes is
-    // unmeasured, so the rest is conservative (see `shell_file`): a fully qualified `.exe`/`.com`
-    // path, which leaves no extensionless name for `PATHEXT` to complete (whether it applies to a
-    // name already ending in `.exe` is unmeasured on every route), with no `"` or `%`, and a
-    // `current_dir()` with no `%`. A relative or bare token is refused until the image is resolved
-    // before the launch.
-    let program_path = std::path::Path::new(program);
-    crate::child::spawn::reject_batch_path(program_path)?;
+    // Both gates are needed. The batch gate judges the name Win32 resolves the token to;
+    // `shell_file` reads only the whole string's suffix, so `C:\x.bat:y.exe` passes it and only
+    // the batch gate refuses the `x.bat` piece.
     shell_file::reject_elevated_program(program_path)?;
     if let Some(dir) = cmd.cwd() {
         shell_file::reject_percent_in_directory(dir)?;
@@ -515,8 +494,9 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         Transition::ElevateWindows { .. } => {}
     }
 
+    debug_assert_no_nul_wide("program path", program.as_os_str());
     Ok(RunasStep::Launch(Box::new(RunasLaunch {
-        file_w,
+        file_w: to_wide_nul(program.as_os_str()),
         class_w: wide_nul("class", OsStr::new("exefile"))?,
         params_w,
         dir_w: dir,
