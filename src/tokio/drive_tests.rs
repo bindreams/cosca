@@ -311,6 +311,20 @@ async fn async_run_survives_a_failed_wait_when_the_waitable_does() {
     assert_eq!(w.looks, 3);
 }
 
+/// A recheck on Windows is a broken contract, and `run` panics on it instead of looking again.
+///
+/// Mutant: `pause` returns. `run` looks again, and the script, which has no second move, panics
+/// with another message.
+#[cfg(windows)]
+#[skuld::test]
+#[should_panic(expected = "a Windows Waitable asked for a recheck")]
+fn async_run_panics_on_a_windows_recheck() {
+    use crate::os_process::drive::drive_tests::{Move, Scripted};
+
+    let mut w = Scripted::new([Move::Recheck]);
+    _ = poll_once(run(&mut w, None));
+}
+
 #[cfg(windows)]
 mod windows {
     //! The Windows exit wait is a registered wait on the process handle: none occupies the blocking
