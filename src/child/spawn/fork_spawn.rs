@@ -31,7 +31,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 
-use super::fork_exec::{self, Failure, Progress, SpawnError, Spawned, Status, StepFailure};
+use super::fork_exec::{self, CloneOptions, Failure, Handlers, Progress, SpawnError, Spawned, Status, StepFailure};
 use super::in_child::{InChild, Step, StepError};
 use super::policy::SpawnPolicy;
 use super::program::Program;
@@ -99,7 +99,11 @@ pub(super) fn start_via(
     // and never waits on the parent.
     let spawned = unsafe {
         fork_exec::spawn(
-            CloneKind::Vfork,
+            CloneOptions {
+                kind: CloneKind::Vfork,
+                handlers: Handlers::Kept,
+                parent_end: None,
+            },
             fork,
             program,
             &keep_off,
@@ -140,7 +144,9 @@ fn not_spawned(error: SpawnError) -> Error {
                 refusal.errno(),
             )))),
         },
-        SpawnError::Fork(errno) | SpawnError::Pipe(errno) => Error::Io(io::Error::from_raw_os_error(errno)),
+        SpawnError::Fork(errno) | SpawnError::Pipe(errno) | SpawnError::Mask(errno) => {
+            Error::Io(io::Error::from_raw_os_error(errno))
+        }
     }
 }
 
@@ -163,7 +169,7 @@ fn kernel_release() -> String {
 /// placement step is [`Error::Containment`]; any other is the errno.
 fn failed(pid: u32, failure: Failure) -> Error {
     let errno = match failure {
-        Failure::Exec(errno) => errno,
+        Failure::Exec(errno) | Failure::Reset(errno) => errno,
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
         Failure::Step(StepFailure {
             kind: KIND_PLACEMENT,

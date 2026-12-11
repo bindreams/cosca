@@ -1,17 +1,21 @@
 use std::cell::RefCell;
-use std::ffi::OsString;
+use std::ffi::{CStr, CString, OsString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 use rustix::process::{pidfd_send_signal, waitid, Signal, WaitId, WaitIdOptions};
 
 use super::{
-    channel, spawn, Failure, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned, Status, StepFailure,
+    channel, spawn, CloneOptions, Failure, Handlers, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned,
+    Status, StepFailure,
 };
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};
 use crate::Command;
+
+#[path = "fork_exec_tests/signals.rs"]
+mod signals;
 
 type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 type ReportingSteps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
@@ -44,10 +48,38 @@ fn start_reporting(
     program: &Program,
     steps: ReportingSteps<'_>,
 ) -> Result<Spawned, SpawnError> {
+    start_with(kept(kind), fork, program, steps)
+}
+
+/// [`start_reporting`] with the clone's `options`.
+fn start_with(
+    options: CloneOptions,
+    fork: ForkFn,
+    program: &Program,
+    steps: ReportingSteps<'_>,
+) -> Result<Spawned, SpawnError> {
     let _lock = spawn_lock();
     // SAFETY: this thread holds `spawn_lock`, and every `steps` of these tests makes raw system calls
     // only.
-    unsafe { spawn(kind, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
+    unsafe { spawn(options, fork, program, &[], &mut |reporter| steps(reporter), STEP_EXIT) }
+}
+
+/// The clone that keeps this process's handlers and closes nothing of the parent's.
+fn kept(kind: CloneKind) -> CloneOptions {
+    CloneOptions {
+        kind,
+        handlers: Handlers::Kept,
+        parent_end: None,
+    }
+}
+
+/// The held spawn's clone.
+fn reset() -> CloneOptions {
+    CloneOptions {
+        kind: CloneKind::Plain,
+        handlers: Handlers::Reset,
+        parent_end: None,
+    }
 }
 
 fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
@@ -58,6 +90,11 @@ fn started(kind: CloneKind, program: &Program, steps: Steps<'_>) -> Spawned {
 fn started_reporting(kind: CloneKind, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
     start_reporting(kind, fork_with_pidfd, program, steps)
         .unwrap_or_else(|e| panic!("the spawn of a {kind:?} child failed: {e:?}"))
+}
+
+fn started_with(options: CloneOptions, program: &Program, steps: ReportingSteps<'_>) -> Spawned {
+    start_with(options, fork_with_pidfd, program, steps)
+        .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"))
 }
 
 /// The signal the child died of, reaped through its pidfd.
@@ -211,6 +248,7 @@ fn every_record_decodes_to_what_was_encoded() {
         Record::Reported(9),
         Record::Step(step),
         Record::Exec(libc::ENOENT as u16),
+        Record::Reset(libc::EPERM as u16),
     ] {
         assert_eq!(Record::decode(record.encode()), Ok(record), "{record:?}");
     }
@@ -297,12 +335,6 @@ fn a_child_that_was_ready_and_execed_is_started() {
 /// only the returned parent gives.
 #[skuld::test]
 fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
-    let nonblocking_pipe = || {
-        let (read, write) = std::io::pipe().unwrap();
-        let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
-        rustix::fs::fcntl_setfl(&read, flags).unwrap();
-        (read, write)
-    };
     let program = tool("/bin/true");
     let (witness_read, witness_write) = nonblocking_pipe();
     let w = witness_write.as_raw_fd();
@@ -339,6 +371,14 @@ fn the_vfork_kind_returns_only_after_the_child_ran_its_steps() {
     drop(release_write);
     assert_eq!(exit_status(&spawned.child), 0);
     assert_eq!(rustix::io::read(&witness_read, &mut byte), Ok(1));
+}
+
+/// A pipe whose read end does not block.
+fn nonblocking_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (read, write) = std::io::pipe().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
+    rustix::fs::fcntl_setfl(&read, flags).unwrap();
+    (read, write)
 }
 
 thread_local! {
@@ -478,19 +518,28 @@ fn a_program_killed_after_its_exec_is_started_and_not_failed() {
     assert_eq!(terminating_signal(&spawned.child), Some(libc::SIGKILL));
 }
 
+/// The step failure kind of a hold whose `read` failed: a handler without `SA_RESTART` interrupted it.
+const HOLD_FAILED: u8 = 8;
+
 /// A plain-cloned child holds at a read of `release` until the test drops the write end: its steps
-/// close their copy of the write end first, so the drop is the end of the pipe.
+/// close their copy of the write end first, so the drop is the end of the pipe. A `read` that fails
+/// fails the step with [`HOLD_FAILED`] and the errno, so a hold that ends early shows.
 fn held_until_released(
     release_read: &std::io::PipeReader,
     release_write: &std::io::PipeWriter,
 ) -> impl Fn() -> Result<(), StepFailure> {
     let (r, w) = (release_read.as_raw_fd(), release_write.as_raw_fd());
     move || {
-        // SAFETY: `close` and a one-byte `read` into a valid buffer.
+        // SAFETY: `close`, a one-byte `read` into a valid buffer, and the calling thread's errno.
         unsafe {
             libc::close(w);
             let mut byte = 0u8;
-            libc::read(r, (&mut byte as *mut u8).cast(), 1);
+            if libc::read(r, (&mut byte as *mut u8).cast(), 1) == -1 {
+                return Err(StepFailure {
+                    kind: HOLD_FAILED,
+                    value: *libc::__errno_location() as u16,
+                });
+            }
         }
         Ok(())
     }
@@ -534,7 +583,7 @@ fn status_dump() -> Program {
     )
 }
 
-/// The mask `field` (`SigPnd:` or `SigBlk:`) of a `/proc/<pid>/status` dump.
+/// The mask `field` (`SigPnd:`, `SigBlk:` or `SigIgn:`) of a `/proc/<pid>/status` dump.
 fn signal_mask(dump: &str, field: &str) -> u64 {
     let hex = dump
         .lines()
@@ -549,17 +598,12 @@ fn signal_mask(dump: &str, field: &str) -> u64 {
 fn status_of_a_program_whose_parent_stopped_reading(steps: impl Fn(Reporter) + 'static) -> String {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("status");
-    let out_c = std::ffi::CString::new(out.to_str().unwrap()).unwrap();
+    let out_c = CString::new(out.to_str().unwrap()).unwrap();
     let dump = status_dump();
     let (release_read, release_write) = std::io::pipe().unwrap();
     let hold = held_until_released(&release_read, &release_write);
     let Spawned { child, status } = started_reporting(CloneKind::Plain, &dump, &move |reporter| {
-        // SAFETY: `open`, `dup2` and `close` on a prebuilt path and a descriptor it returned.
-        unsafe {
-            let file = libc::open(out_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644);
-            libc::dup2(file, 1);
-            libc::close(file);
-        }
+        redirect_stdout(&out_c);
         steps(reporter);
         hold()
     });
@@ -567,6 +611,30 @@ fn status_of_a_program_whose_parent_stopped_reading(steps: impl Fn(Reporter) + '
     drop(status);
     drop(release_write);
     assert_eq!(exit_status(&child), 0);
+    std::fs::read_to_string(out).unwrap()
+}
+
+/// A child step that opens `path` as its stdout.
+fn redirect_stdout(path: &CStr) {
+    // SAFETY: `open`, `dup2` and `close` on a prebuilt path and a descriptor it returned.
+    unsafe {
+        let file = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644);
+        libc::dup2(file, 1);
+        libc::close(file);
+    }
+}
+
+/// The `/proc/<pid>/status` of [`status_dump`]'s program, spawned with `options` by `fork`.
+fn status_of_program(options: CloneOptions, fork: ForkFn) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("status");
+    let out_c = CString::new(out.to_str().unwrap()).unwrap();
+    let spawned = start_with(options, fork, &status_dump(), &|_| {
+        redirect_stdout(&out_c);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("the spawn of a {options:?} child failed: {e:?}"));
+    assert_eq!(exit_status(&spawned.child), 0);
     std::fs::read_to_string(out).unwrap()
 }
 

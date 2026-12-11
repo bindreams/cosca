@@ -19,7 +19,7 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::signals::{Inherited, FAULTS, TERMINATIONS};
-use crate::child::spawn::fork_exec::{self, Failure, SpawnError, Spawned, StepFailure};
+use crate::child::spawn::fork_exec::{self, CloneOptions, Failure, Handlers, SpawnError, Spawned, StepFailure};
 use crate::child::spawn::program::Program;
 use crate::elevation::shim::protocol::{Errno, NotExecuted, Signal};
 use crate::elevation::shim::step::ToChild;
@@ -108,7 +108,11 @@ pub(in crate::elevation::shim) fn spawn(
     // child, for which `prepared` was built.
     unsafe {
         fork_exec::spawn(
-            CloneKind::Plain,
+            CloneOptions {
+                kind: CloneKind::Plain,
+                handlers: Handlers::Kept,
+                parent_end: None,
+            },
             fork,
             program,
             &[],
@@ -122,6 +126,11 @@ pub(in crate::elevation::shim) fn spawn(
 pub(in crate::elevation::shim) fn not_spawned(error: SpawnError) -> (NotExecuted, &'static str, i32) {
     match error {
         SpawnError::Pipe(errno) => (NotExecuted::SetupFailed(Errno(errno)), "cannot create a pipe", errno),
+        SpawnError::Mask(errno) => (
+            NotExecuted::SetupFailed(Errno(errno)),
+            "cannot block the signal mask",
+            errno,
+        ),
         SpawnError::Unsupported(refusal) => (
             NotExecuted::Unsupported(Errno(refusal.errno())),
             "the kernel cannot make a child with a pidfd",
@@ -151,6 +160,7 @@ const KIND_TERMINATED: u8 = 4;
 pub(in crate::elevation::shim) fn not_executed(failure: Failure) -> std::io::Result<NotExecuted> {
     Ok(match failure {
         Failure::Exec(errno) => NotExecuted::ExecFailed(Errno(errno)),
+        Failure::Reset(errno) => NotExecuted::SetupFailed(Errno(errno)),
         Failure::Step(StepFailure {
             kind: KIND_SETUP,
             value,

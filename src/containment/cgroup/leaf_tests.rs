@@ -3081,7 +3081,7 @@ fn take_placement_reads_the_childs_state_before_cgroup_procs() {
 /// `procs_fd` and then `/bin/true`, with the core's status channel to read.
 #[cfg(target_os = "linux")]
 fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::child::spawn::fork_exec::Spawned {
-    use crate::child::spawn::fork_exec::{spawn, StepFailure};
+    use crate::child::spawn::fork_exec::{spawn, CloneOptions, Handlers, StepFailure};
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 
     let mut cmd = crate::Command::new();
@@ -3092,7 +3092,11 @@ fn run_placement_step(procs_fd: std::os::fd::RawFd, refusing: bool) -> crate::ch
     // the parent.
     unsafe {
         spawn(
-            CloneKind::Vfork,
+            CloneOptions {
+                kind: CloneKind::Vfork,
+                handlers: Handlers::Kept,
+                parent_end: None,
+            },
             fork_with_pidfd,
             &program,
             &[],
@@ -3229,7 +3233,7 @@ fn a_write_that_wrote_nothing_is_reported_as_failed() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_placement_whose_report_cannot_be_written_ends_the_child() {
-    use crate::child::spawn::fork_exec::{spawn, Progress};
+    use crate::child::spawn::fork_exec::{spawn, CloneOptions, Handlers, Progress};
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
     use std::os::fd::AsRawFd;
 
@@ -3261,7 +3265,11 @@ fn a_placement_whose_report_cannot_be_written_ends_the_child() {
         // SAFETY: this thread holds `spawn_lock`; the step makes raw system calls only.
         let mut spawned = unsafe {
             spawn(
-                CloneKind::Plain,
+                CloneOptions {
+                    kind: CloneKind::Plain,
+                    handlers: Handlers::Kept,
+                    parent_end: None,
+                },
                 fork_with_pidfd,
                 &ran,
                 &[],

@@ -91,6 +91,18 @@ pub(crate) fn exit_status(child: &crate::os_process::linux::fork::NewChild) -> i
     }) as i32
 }
 
+/// Whether the thread `task` (`/proc/<pid>/task/<tid>`, or `/proc/<pid>` for its main thread) is
+/// blocked in one of the system calls `calls`, as the kernel's `syscall` file reports it. `Err` is the
+/// file's read error: `EACCES` for a process that is exiting.
+#[cfg(target_os = "linux")]
+pub(crate) fn blocked_in(task: &str, calls: &[libc::c_long]) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(format!("{task}/syscall"))?;
+    let Some(Ok(number)) = text.split_whitespace().next().map(str::parse::<libc::c_long>) else {
+        return Ok(false); // `running`
+    };
+    Ok(calls.contains(&number))
+}
+
 /// Closes every descriptor above stdio, the spawn core's status channel among them, which the core's
 /// contract forbids a real step: the child's writes to the channel are then `EBADF`. For a step run in
 /// the child of a spawn; it makes raw system calls only.
