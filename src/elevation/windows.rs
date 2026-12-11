@@ -464,8 +464,8 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // The fields are checked in the raw backend's order, program, working directory, arguments, so
-    // a request poisoned in several names the same one on either backend.
+    // A NUL is refused in the raw backend's order, program, working directory, arguments, so a
+    // request with a NUL in several fields names the same one on either backend.
     //
     // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
     // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
