@@ -275,9 +275,13 @@ fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
     assert_eq!(child.containment(), crate::Containment::JobObject);
     let grand = grand.expect("a grandchild was asked for");
     let root = child.id().expect("the root's identity").pid();
-    let _failed = force_next_for_thread(Step::Identity, ERROR_ACCESS_DENIED.0, root);
+    let failed = force_next_for_thread(Step::Identity, ERROR_ACCESS_DENIED.0, root);
 
     let members = child.tree.member_ids(root).expect("the job lists its members");
+
+    // The failure is the listing's alone: the kill below reads the root's identity when the drain's snapshot
+    // still names it, and must not fail there (#1113).
+    drop(failed);
 
     assert!(
         members.named.contains(&grand.id),
