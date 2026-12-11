@@ -94,7 +94,7 @@ fn is_posix_absolute(s: &OsStr) -> Result<bool, Error> {
 /// exit, since [`ElevatedStdio::OsascriptRelay`] never relays the payload's stderr.
 ///
 /// Precondition: `program` and `cwd` are POSIX-absolute — enforced by
-/// [`reject_structural_gui_config`].
+/// [`gui_structural_launch`].
 pub(crate) fn build_shell_command(program: &OsStr, args: &[OsString], cwd: Option<&Path>) -> Result<Vec<u8>, Error> {
     debug_assert!(
         matches!(is_posix_absolute(program), Ok(true)),
@@ -197,35 +197,18 @@ pub(crate) const ARGV_REFUSALS: super::ArgvRefusals = super::ArgvRefusals {
     setter: super::SETTER_REFUSAL,
 };
 
-/// The argv, refused unless it is one `do shell script` can exec.
-fn checked_argv(cmd: &Command) -> Result<&[OsString], Error> {
-    super::elevation_argv(cmd, &ARGV_REFUSALS)
-}
-
-/// Program + args + the directory to run them in: argv[0], the rest, and `current_dir()` as given.
-/// Reads nothing.
-pub(crate) fn program_and_args(cmd: &Command) -> Result<Launch, Error> {
-    let argv = checked_argv(cmd)?;
-    Ok(Launch {
-        program: argv[0].clone(),
-        args: argv[1..].to_vec(),
-        cwd: cmd.cwd().map(Path::to_path_buf),
-    })
-}
-
 /// The honest capability matrix for macOS graphical elevation. Every rejection below
 /// is a thing Authorization Services genuinely cannot do — reported loudly rather
 /// than half-honored.
 ///
-/// Returns `Error::Unsupported { platform: "macos", .. }` for a capability mismatch,
-/// and `Error::Quote(NonUtf8)` for a program or directory with no byte form
-/// (reachable only off-unix, where an `OsStr` is WTF-16). Both are typed; neither is
-/// a panic.
+/// Returns the [`Launch`] it accepted. Refuses with `Error::Unsupported { platform: "macos", .. }`
+/// for a capability mismatch, and `Error::Quote(NonUtf8)` for a program or directory with no byte
+/// form (reachable only off-unix, where an `OsStr` is WTF-16).
 /// Reads nothing: an already-root caller runs no osascript, and needs no path to its cwd.
-pub(crate) fn reject_structural_gui_config(cmd: &Command) -> Result<(), Error> {
+pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
     // First, so a program set by `executable()` or `raw_executable()` is refused whatever else is
     // wrong, as on every backend.
-    let argv = checked_argv(cmd)?;
+    let argv = super::elevation_argv(cmd, &ARGV_REFUSALS)?;
     // The caller's cwd is applied twice — to osascript, and as `cd -P --` inside the
     // script — and the trampoline does not carry a cwd across, so a RELATIVE path
     // resolves against two different bases and the two silently disagree. Absolute
@@ -302,7 +285,11 @@ pub(crate) fn reject_structural_gui_config(cmd: &Command) -> Result<(), Error> {
     // so rejecting it would reject every default-constructed command and make this
     // path unreachable. What a kill and a drop do to it (nothing: osascript is a
     // front) is documented on `ElevatedVia::MacosOsascript` instead.
-    Ok(())
+    Ok(Launch {
+        program: program.clone(),
+        args: argv[1..].to_vec(),
+        cwd: cmd.cwd().map(Path::to_path_buf),
+    })
 }
 
 /// What a graphically elevated child reports.
@@ -320,8 +307,8 @@ pub(crate) fn osascript_report() -> ElevationReport {
 /// keeps its `input`/`env_ops`; its fd 0-2 stdio is MOVED (`ResolvedStdio::File` is not `Clone`),
 /// as [`Command::derive_for_elevation`] does for every arm.
 ///
-/// Precondition: [`reject_structural_gui_config`] passed and `launch` is [`program_and_args`]'s,
-/// so the program and cwd are absolute, and there are no env ops and no containment. `kill_on_drop`
+/// Precondition: `launch` is what [`gui_structural_launch`] returned for `cmd`, so the
+/// program and cwd are absolute, and there are no env ops and no containment. `kill_on_drop`
 /// is NOT gated (see that function), so the derived command carries it.
 pub(crate) fn build_rewrite(
     cmd: &mut Command,
@@ -335,15 +322,15 @@ pub(crate) fn build_rewrite(
     // second call site ever reaches here without passing the gate.
     debug_assert!(
         cmd.env_ops().is_empty(),
-        "reject_structural_gui_config must reject env ops before build_rewrite"
+        "gui_structural_launch must reject env ops before build_rewrite"
     );
     debug_assert!(
         cmd.contain_request().mode.is_none(),
-        "reject_structural_gui_config must reject containment before build_rewrite"
+        "gui_structural_launch must reject containment before build_rewrite"
     );
     debug_assert!(
         cmd.fds().keys().all(|s| s.raw() < 3),
-        "reject_structural_gui_config must reject fd >= 3 before build_rewrite"
+        "gui_structural_launch must reject fd >= 3 before build_rewrite"
     );
     let Launch { program, args, cwd } = launch;
     let shell_command = build_shell_command(&program, &args, cwd.as_deref())?;

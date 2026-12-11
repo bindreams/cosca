@@ -679,32 +679,17 @@ pub(crate) const ARGV_REFUSALS: super::ArgvRefusals = super::ArgvRefusals {
     setter: super::SETTER_REFUSAL,
 };
 
-/// The argv, refused unless a backend can wrap it ([`super::elevation_argv`]).
-fn checked_argv(cmd: &Command) -> Result<&[OsString], Error> {
-    super::elevation_argv(cmd, &ARGV_REFUSALS)
-}
-
-/// Program + args + directory for a POSIX backend: argv[0], the rest, and `current_dir()` as
-/// given, entered by the wrapper at `fork`. Reads nothing. Every backend runs the program in the
-/// directory it is started in: `sudo` and `doas` unasked, `pkexec` told `--keep-cwd`
-/// ([`build_argv`]).
-fn program_and_args(cmd: &Command) -> Result<Launch, Error> {
-    let argv = checked_argv(cmd)?;
-    Ok(Launch {
-        program: argv[0].clone(),
-        args: argv[1..].to_vec(),
-        cwd: cmd.cwd().map(Path::to_path_buf),
-    })
-}
-
 /// Structural request-validation, evaluated against the REQUESTED backend so the verdict
 /// is privilege-independent. Run BEFORE the already-elevated short-circuit, so an
 /// already-elevated caller gets the same rejection.
 ///
+/// Returns the [`Launch`] it accepted. Its cwd is `current_dir()` as given, entered by the wrapper at
+/// `fork`: `sudo` and `doas` unasked, `pkexec` told `--keep-cwd` ([`build_argv`]).
+///
 /// Reads nothing: an already-root caller runs no backend, and needs no path to its cwd.
-fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) -> Result<(), Error> {
+fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Result<Launch, Error> {
     // executable() / raw_executable() / commandline() / empty.
-    let argv = checked_argv(cmd)?;
+    let argv = super::elevation_argv(cmd, &ARGV_REFUSALS)?;
     // pkexec has no `--` terminator, so a program starting with `-` would be taken for an option.
     if backend == Backend::Pkexec && program_starts_with_dash(&argv[0]) {
         return Err(Error::Unsupported {
@@ -742,7 +727,11 @@ fn reject_structural_posix_config(cmd: &Command, backend: Backend, auth: &Auth) 
             source: None,
         });
     }
-    Ok(())
+    Ok(Launch {
+        program: argv[0].clone(),
+        args: argv[1..].to_vec(),
+        cwd: cmd.cwd().map(Path::to_path_buf),
+    })
 }
 
 /// [`rewrite_with`] on this host: its OS and privilege, and the backends on `path_var`, the `PATH` of
@@ -756,12 +745,12 @@ pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<Pos
 /// `is_macos_gui_auto`'s doc and the ambient-privilege invariant `structural_posix` documents.
 /// Keying on the resolved `Transition` instead would break it: `plan()` yields `RunAsIs` under
 /// root, so the same request would be accepted as root and rejected as a normal user.
-fn reject_structural(cmd: &Command, os: Os) -> Result<(), Error> {
+fn structural_launch(cmd: &Command, os: Os) -> Result<Launch, Error> {
     let request = cmd.elevation_request();
     if super::plan::is_macos_gui_auto(os, request.backend, &request.auth) {
-        super::macos::reject_structural_gui_config(cmd)
+        super::macos::gui_structural_launch(cmd)
     } else {
-        reject_structural_posix_config(cmd, request.backend, &request.auth)
+        posix_structural_launch(cmd, request.backend, &request.auth)
     }
 }
 
@@ -775,7 +764,7 @@ pub(crate) fn rewrite_with(
     os: Os,
     detect: impl FnOnce(&RequestFacts) -> Host,
 ) -> Result<PosixRewrite, Error> {
-    reject_structural(cmd, os)?;
+    let launch = structural_launch(cmd, os)?;
     let env = sanitized_env(cmd)?;
     let request = request_facts(cmd, &env);
     let host = detect(&request);
@@ -786,7 +775,6 @@ pub(crate) fn rewrite_with(
         Transition::Reject { error } => Err(error),
         Transition::ElevateWindows { .. } => unreachable!("planner never yields ElevateWindows on a unix host"),
         Transition::ElevateMacosGui { osascript, arg_max } => {
-            let launch = super::macos::program_and_args(cmd)?;
             let derived =
                 super::macos::build_rewrite(cmd, launch, &osascript, arg_max, super::macos::osascript_report())?;
             Ok(PosixRewrite {
@@ -803,7 +791,7 @@ pub(crate) fn rewrite_with(
             // command (the ORIGINAL argv, sanitized env, fds MOVED). No backend runs, so the
             // derived command spawns as an unelevated one does.
             let env_ops: Vec<EnvOp> = kept.iter().map(|(k, v)| EnvOp::Set(k.clone(), v.clone())).collect();
-            let input = CommandInput::Argv(checked_argv(cmd)?.to_vec());
+            let input = CommandInput::Argv(std::iter::once(launch.program).chain(launch.args).collect());
             let derived = cmd.derive_for_elevation(
                 input,
                 env_ops,
@@ -831,7 +819,7 @@ pub(crate) fn rewrite_with(
                     (real, Some(pin))
                 }
             };
-            let Launch { program, args, .. } = program_and_args(cmd)?;
+            let Launch { program, args, .. } = launch;
             let argv = build_argv(backend, path.as_os_str(), &auth, &program, &args, &kept);
 
             // --- build the DERIVED command (the caller's Command stays intact) ---

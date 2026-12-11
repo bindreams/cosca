@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use crate::test_child::Console;
 use std::path::Path;
 
-use super::{build_rewrite, build_shell_command, reject_structural_gui_config, wrap_do_shell_script};
+use super::{build_rewrite, build_shell_command, gui_structural_launch, wrap_do_shell_script};
 use crate::command::{Command, CommandInput};
 use crate::elevation::{ElevatedStdio, ElevatedVia};
 use crate::error::{ElevationErrorKind, Error, QuoteErrorKind};
@@ -21,13 +21,9 @@ fn shell(program: &str, a: &[&str], cwd: Option<&str>) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-fn gate(c: &Command) -> Result<(), Error> {
-    reject_structural_gui_config(c)
-}
-
-/// [`build_rewrite`] alone, bypassing the gate.
+/// [`build_rewrite`] of what the gate accepted.
 fn build(c: &mut Command, arg_max: Option<usize>) -> Result<Command, Error> {
-    let launch = super::program_and_args(c)?;
+    let launch = gui_structural_launch(c)?;
     build_rewrite(
         c,
         launch,
@@ -45,7 +41,7 @@ fn gui_cmd() -> Command {
 }
 
 fn assert_rejected(c: &Command, needle: &str) {
-    match gate(c) {
+    match gui_structural_launch(c) {
         Err(Error::Unsupported { platform, detail, .. }) => {
             assert_eq!(platform, "macos");
             assert!(detail.contains(needle), "detail {detail:?} must mention {needle:?}");
@@ -215,7 +211,7 @@ fn a_plain_argv_command_is_accepted() {
     // `gui_cmd()` is default-constructed, so kill_on_drop is already `true`. This
     // pins that the default does NOT make the whole path unreachable.
     assert!(gui_cmd().kill_on_drop_flag(), "the builder default is assumed here");
-    assert!(gate(&gui_cmd()).is_ok());
+    assert!(gui_structural_launch(&gui_cmd()).is_ok());
 }
 
 #[skuld::test]
@@ -232,7 +228,7 @@ fn absoluteness_is_judged_by_posix_rules_not_the_build_hosts() {
     // `Path::is_absolute` gets both backwards on Windows.
     let mut ok = crate::test_child::command(Console::Hidden);
     ok.args(["/usr/bin/id"]).elevation_auth(crate::elevation::Auth::Gui);
-    assert!(gate(&ok).is_ok());
+    assert!(gui_structural_launch(&ok).is_ok());
 
     let mut windows_style = crate::test_child::command(Console::Hidden);
     windows_style
@@ -292,7 +288,7 @@ fn only_null_and_inherit_are_accepted_on_stdin() {
     for allowed in [crate::Stdio::null(), crate::Stdio::inherit()] {
         let mut ok = gui_cmd();
         ok.stdin(allowed).unwrap();
-        assert!(gate(&ok).is_ok());
+        assert!(gui_structural_launch(&ok).is_ok());
     }
 }
 
@@ -304,7 +300,7 @@ fn stdout_and_stderr_may_be_captured_because_they_carry_the_relay() {
     c.stdout(crate::Stdio::pipe()).unwrap();
     c.stderr(crate::Stdio::pipe()).unwrap();
     c.stdin(crate::Stdio::null()).unwrap();
-    assert!(gate(&c).is_ok(), "output()/read() must be usable");
+    assert!(gui_structural_launch(&c).is_ok(), "output()/read() must be usable");
 }
 
 #[skuld::test]
@@ -343,7 +339,7 @@ fn the_gate_reports_a_byte_formless_program_as_a_quote_error() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([OsString::from_wide(&[0xD800])])
         .elevation_auth(crate::elevation::Auth::Gui);
-    let e = gate(&c).unwrap_err();
+    let e = gui_structural_launch(&c).unwrap_err();
     assert!(
         matches!(e, Error::Quote(ref q) if q.kind == QuoteErrorKind::NonUtf8),
         "{e}"
@@ -356,7 +352,7 @@ fn argv0_yields_that_program_and_the_remaining_args() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["/usr/bin/id", "-u", "-r"])
         .elevation_auth(crate::elevation::Auth::Gui);
-    let launch = super::program_and_args(&c).expect("an argv program");
+    let launch = gui_structural_launch(&c).expect("an argv program");
     assert_eq!(launch.program, OsString::from("/usr/bin/id"));
     assert_eq!(launch.args, args(&["-u", "-r"]));
 }
