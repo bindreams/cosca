@@ -3281,7 +3281,6 @@ fn prepare_creates_the_leaf_with_its_spawns_warn_threshold(#[fixture(cgroup)] _g
         &crate::command::flags::FlagsRequest::default(),
         &[],
         false,
-        &[],
         Some(threshold),
         &crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -3314,7 +3313,6 @@ fn prepare_places_the_marker_above_the_callers_reserved_fds() {
         &crate::command::flags::FlagsRequest::default(),
         &[3, 4, 5, 6, 7, 8, 9, 10],
         false,
-        &[],
         None,
         &crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -3347,7 +3345,6 @@ fn prepare_with_a_failing_marker_install(
         &crate::command::flags::FlagsRequest::default(),
         &[],
         false,
-        &[],
         None,
         &crate::identity::spawn_kernel(crate::identity::HostKernel),
     )
@@ -3413,7 +3410,6 @@ fn prepare_installs_no_marker_for_an_elevation_derived_spawn() {
         &crate::command::flags::FlagsRequest::default(),
         &[],
         true,
-        &[],
         None,
         &crate::identity::spawn_kernel(crate::identity::HostKernel),
     )

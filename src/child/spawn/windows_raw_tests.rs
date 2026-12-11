@@ -188,6 +188,36 @@ fn the_containment_marker_is_named_as_std_names_it() {
     assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
 }
 
+/// A contained std command carries the reading's whole environment, so std does not merge this
+/// process's environment again at `CreateProcessW`. `get_envs` lists only what was set explicitly,
+/// so the snapshot's own entry shows only when the reading's capture is what was set. The
+/// `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
+#[skuld::test]
+fn a_contained_std_command_carries_the_readings_environment() {
+    let snapshot =
+        env_snapshot::EnvSnapshot::from_block("COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect());
+    let reading = EnvReading {
+        snapshot,
+        marker_present: false,
+        is_root: true,
+        contained: true,
+        ops: Cow::Owned(vec![EnvOp::Set("A".into(), "1".into()), EnvOp::Remove("GONE".into())]),
+    };
+    let mut std_cmd = std::process::Command::new("unused");
+    reading.apply_to_std(&mut std_cmd);
+    let envs: Vec<_> = std_cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+        .collect();
+    assert_eq!(
+        envs,
+        [
+            (OsString::from("A"), Some(OsString::from("1"))),
+            (OsString::from("COSCA_ONLY_IN_READING"), Some(OsString::from("r"))),
+        ]
+    );
+}
+
 // `target`: the Search/Exact distinction, at the one site that applies it ────────────
 //
 // These run on the Windows CI runner rather than the host, because `target` is inside the

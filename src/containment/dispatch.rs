@@ -1472,10 +1472,10 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
     }
 }
 
-/// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. On Unix, what the child
-/// does for itself between `fork` and `exec` goes into `steps`, which the caller registers, and
-/// `marker_present` is whether the spawn's one reading of this process's environment carries the
-/// nesting marker.
+/// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
+/// whether the spawn's one reading of this process's environment carries the nesting marker. On
+/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`, which the
+/// caller registers.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
@@ -1497,7 +1497,7 @@ pub(crate) fn prepare(
     #[cfg(not(target_os = "linux"))] std_cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
-    #[cfg(unix)] marker_present: bool,
+    marker_present: bool,
     #[cfg_attr(
         not(windows),
         allow(
@@ -1517,11 +1517,6 @@ pub(crate) fn prepare(
     )]
     marker_suppressed: bool,
     #[cfg_attr(
-        not(windows),
-        allow(unused_variables, reason = "only the Windows path composes env ops into the request")
-    )]
-    env_ops: &[crate::command::EnvOp],
-    #[cfg_attr(
         not(target_os = "linux"),
         allow(unused_variables, reason = "only a Linux cgroup leaf waits for its drain")
     )]
@@ -1529,16 +1524,6 @@ pub(crate) fn prepare(
     kernel: &crate::identity::SpawnKernel,
 ) -> Result<Prepared, Error> {
     let mode = req.mode;
-    // Windows: read once, above every branch, so the word is composed exactly once per spawn and no
-    // two compositions can disagree. Reading it for an uncontained spawn too is unobservable. The
-    // marker comes from one snapshot, and a contained child's whole environment is built from that
-    // same snapshot below: the decision and the child agree.
-    #[cfg(windows)]
-    let snapshot = crate::child::spawn::windows_raw::env_snapshot::EnvSnapshot::read()?;
-    #[cfg(windows)]
-    let marker_present = snapshot
-        .var(std::ffi::OsStr::new(crate::containment::NESTED_ENV))
-        .is_some();
     let is_root = is_root_spawn(marker_present, mode);
 
     #[cfg(windows)]
@@ -1570,19 +1555,6 @@ pub(crate) fn prepare(
             kernel: std::sync::Arc::clone(kernel),
         });
     }
-    #[cfg(windows)]
-    let marker_env = marks_environment(req, is_root);
-    // Windows: hand std the whole environment, rebuilt from the snapshot the marker was read from,
-    // so std does not read this process's environment again at `CreateProcessW`. The marker is an
-    // op after the user's, named as std names it; it survives a user `env_clear`.
-    #[cfg(windows)]
-    {
-        use crate::child::spawn::windows_raw::{child_ops, env_block::ChildEnv};
-        let env = ChildEnv::capture(&snapshot, &child_ops(env_ops, marker_env));
-        std_cmd.env_clear();
-        std_cmd.envs(env.captured_vars().expect("a capture is never inherited"));
-    }
-
     // Linux: session mode or (cgroup v2 + process group).
     // Mechanism selection via `unix_setup_for` (setsid/pgroup mutual exclusivity):
     // Session → setsid only; Strongest/TreeWalk → process_group(0) + try cgroup.

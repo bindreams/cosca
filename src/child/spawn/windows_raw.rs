@@ -288,30 +288,80 @@ pub(crate) struct SpawnEnv {
 /// marker decision is made here, early, so the image is resolved against the final environment,
 /// marker included.
 pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
-    let snapshot = env_snapshot::EnvSnapshot::read()?;
-    let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
-    let is_root = crate::containment::dispatch::is_root_spawn(marker_present, cmd.contain_request().mode);
-    let marker_env = crate::containment::dispatch::windows_contain_setup(&cmd.contain_request(), is_root).marker_env;
-    let ops = child_ops(cmd.env_ops(), marker_env);
+    let reading = EnvReading::read(cmd)?;
+    let is_root = reading.is_root();
     // Verbatim only when nothing reads the environment for a decision: a contained spawn's
     // environment must be the one std would build from the same snapshot, and std cannot pass a
     // block verbatim.
-    let child_env = if ops.is_empty() && cmd.contain_request().mode.is_none() {
-        env_block::ChildEnv::inherit(&snapshot)
+    let child_env = if reading.ops.is_empty() && !reading.contained {
+        env_block::ChildEnv::inherit(&reading.snapshot)
     } else {
-        env_block::ChildEnv::capture(&snapshot, &ops)
+        reading.captured()
     };
     Ok(SpawnEnv {
-        snapshot,
+        snapshot: reading.snapshot,
         child: env_snapshot::EnvSnapshot::from_block(child_env.into_block()?),
         is_root,
     })
 }
 
+/// One read of this process's environment for a Windows spawn, and the containment marker decision
+/// made from it. Both backends build the child's environment from it: the raw one in [`spawn_env`],
+/// the std one in [`EnvReading::apply_to_std`].
+pub(crate) struct EnvReading<'a> {
+    snapshot: env_snapshot::EnvSnapshot,
+    /// Whether the snapshot carries the nesting marker: this process is inside a contained root's tree.
+    pub(crate) marker_present: bool,
+    /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
+    is_root: bool,
+    contained: bool,
+    /// The command's env ops, then the marker's when this spawn sets it ([`child_ops`]).
+    ops: Cow<'a, [EnvOp]>,
+}
+
+impl<'a> EnvReading<'a> {
+    /// Read this process's environment for a spawn of `cmd`.
+    pub(crate) fn read(cmd: &'a Command) -> Result<Self, Error> {
+        let snapshot = env_snapshot::EnvSnapshot::read()?;
+        let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
+        let req = cmd.contain_request();
+        let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
+        let marker_env = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
+        Ok(Self {
+            snapshot,
+            marker_present,
+            is_root,
+            contained: req.mode.is_some(),
+            ops: child_ops(cmd.env_ops(), marker_env),
+        })
+    }
+
+    fn is_root(&self) -> bool {
+        self.is_root
+    }
+
+    /// The snapshot with the ops applied, rebuilt.
+    fn captured(&self) -> env_block::ChildEnv {
+        env_block::ChildEnv::capture(&self.snapshot, &self.ops)
+    }
+
+    /// Give the std backend's command the child's environment. A contained child gets the whole of
+    /// it, from the snapshot, so std does not read this process's environment again at
+    /// `CreateProcessW`. An uncontained child gets this process's environment as of
+    /// `CreateProcessW`, with the ops merged in by std.
+    pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {
+        if !self.contained {
+            crate::child::spawn::apply_env(std_cmd, &self.ops);
+            return;
+        }
+        std_cmd.env_clear();
+        std_cmd.envs(self.captured().captured_vars().expect("a capture is never inherited"));
+    }
+}
+
 /// `ops`, plus the inherited root marker when `marker_env`. Appended AFTER the user's ops so it
-/// survives a user `env_clear()` and is named as std names it, as the std path sets it after the
-/// user's env.
-pub(crate) fn child_ops(ops: &[EnvOp], marker_env: bool) -> Cow<'_, [EnvOp]> {
+/// survives a user `env_clear()` and is named as std names it.
+fn child_ops(ops: &[EnvOp], marker_env: bool) -> Cow<'_, [EnvOp]> {
     if !marker_env {
         return Cow::Borrowed(ops);
     }

@@ -57,38 +57,60 @@ fn parse_block(stdout: &[u8]) -> Vec<OsString> {
 }
 
 #[cfg(windows)]
+/// Uncontained and contained alike: a contained child's environment is the caller's ops over the
+/// inherited one, plus the root marker, so a removed or cleared variable stays out of it.
 #[skuld::test]
 fn raw_and_std_backends_give_a_child_the_same_environment_block() {
     let system_root = std::env::var("SystemRoot").expect("SystemRoot");
     let set_root = format!("set:SystemRoot={system_root}");
-    // Each case: the ops, and entries std's block must contain (a control that the case exercises
-    // what it names).
-    let cases: [(Vec<&str>, Vec<&str>); 6] = [
-        (vec!["set:PATH=x"], vec!["Path=x"]),
-        (vec!["remove:PATH", "set:pAth=x"], vec!["Path=x"]),
-        (vec!["set:ß=x"], vec!["SS=inh", "ß=x"]),
+    // Each case: the ops, entries std's block must contain (a control that the case exercises what
+    // it names), and inherited entries it must not.
+    let cases: [(Vec<&str>, Vec<&str>, Vec<&str>); 6] = [
+        (vec!["set:PATH=x"], vec!["Path=x"], vec!["Path=inh"]),
+        (vec!["remove:PATH", "set:pAth=x"], vec!["Path=x"], vec!["Path=inh"]),
+        (vec!["set:ß=x"], vec!["SS=inh", "ß=x"], vec![]),
         (
             vec!["set:foo=1", "set:FOO=2", "set:New=1", "set:NEW=2"],
             vec!["Foo=2", "New=2"],
+            vec!["Foo=inh"],
         ),
-        (vec!["remove:ss", "set:ﬁ=1", "set:FI=2"], vec!["FI=2", "ﬁ=1"]),
+        (
+            vec!["remove:ss", "set:ﬁ=1", "set:FI=2"],
+            vec!["FI=2", "ﬁ=1"],
+            vec!["SS=inh"],
+        ),
         (
             vec![
                 "clear", &set_root, "set:a=1", "remove:A", "set:A=2", "set:ß=x", "set:SS=y",
             ],
             vec!["A=2", "SS=y", "ß=x"],
+            vec!["Path=inh", "SS=inh", "Foo=inh", "zz=inh"],
         ),
     ];
-    for (ops, expect) in cases {
-        let ops: Vec<String> = ops.into_iter().map(String::from).collect();
-        let std = child_block("std", &ops);
-        for entry in expect {
-            assert!(
-                std.iter().any(|e| e == entry),
-                "{ops:?}: std block lacks {entry:?}: {std:?}"
-            );
+    for contain in [false, true] {
+        for (ops, present, absent) in &cases {
+            let mut ops: Vec<String> = ops.iter().copied().map(String::from).collect();
+            let mut present = present.clone();
+            if contain {
+                ops.push("contain".into());
+                // The intermediate's environment has no marker, so the child is a root and gets it.
+                present.push("__COSCA_GROUP_ROOT=1");
+            }
+            let std = child_block("std", &ops);
+            for entry in present {
+                assert!(
+                    std.iter().any(|e| e == entry),
+                    "{ops:?}: std block lacks {entry:?}: {std:?}"
+                );
+            }
+            for entry in absent {
+                assert!(
+                    !std.iter().any(|e| e == entry),
+                    "{ops:?}: std block has {entry:?}: {std:?}"
+                );
+            }
+            assert_eq!(child_block("raw", &ops), std, "{ops:?}");
         }
-        assert_eq!(child_block("raw", &ops), std, "{ops:?}");
     }
 }
 

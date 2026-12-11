@@ -649,7 +649,9 @@ fn spawn_reported(
     #[cfg(target_os = "macos")]
     let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
     #[cfg(windows)]
-    let mut std_cmd = build_std_command(cmd).not_started()?;
+    let env = windows_raw::EnvReading::read(cmd).not_started()?;
+    #[cfg(windows)]
+    let mut std_cmd = build_std_command(cmd, &env).not_started()?;
 
     let reserved = reserved_fds(&fds);
 
@@ -681,7 +683,6 @@ fn spawn_reported(
                 cmd.flags_request(),
                 &reserved,
                 cmd.fd_marker_suppressed(),
-                cmd.env_ops(),
                 policy.teardown_warn_after,
                 &kernel,
             )
@@ -720,7 +721,6 @@ fn spawn_reported(
             cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
-            cmd.env_ops(),
             policy.teardown_warn_after,
             &kernel,
         )
@@ -754,10 +754,10 @@ fn spawn_reported(
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
+            env.marker_present,
             cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
-            cmd.env_ops(),
             policy.teardown_warn_after,
             &kernel,
         )
@@ -1272,19 +1272,25 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn build_std_command(cmd: &Command) -> Result<std::process::Command, Error> {
-    build_std_command_with(cmd, |_| ()).map(|(std_cmd, ())| std_cmd)
+pub(crate) fn build_std_command(
+    cmd: &Command,
+    env: &windows_raw::EnvReading<'_>,
+) -> Result<std::process::Command, Error> {
+    build_std_command_with(cmd, env, |_| ()).map(|(std_cmd, ())| std_cmd)
 }
 
 /// [`build_std_command`], running `first` on the command before anything else is set on it, so a
 /// hook `first` registers runs first in the child. Returns what `first` returned. On Unix this
 /// registers no hook: the child's own steps go into `steps`, for the caller to register last; `env` is
-/// the child's environment ([`child_env::child_env_of`]).
+/// the child's environment ([`child_env::child_env_of`]). On Windows `env` is the spawn's one reading
+/// of this process's environment, which gives the command the child's
+/// ([`EnvReading::apply_to_std`](windows_raw::EnvReading::apply_to_std)).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn build_std_command_with<R>(
     cmd: &Command,
     #[cfg(unix)] steps: &mut in_child::InChild,
     #[cfg(unix)] env: &[(std::ffi::OsString, std::ffi::OsString)],
+    #[cfg(windows)] env: &windows_raw::EnvReading<'_>,
     first: impl FnOnce(&mut std::process::Command) -> R,
 ) -> Result<(std::process::Command, R), Error> {
     #[cfg_attr(not(unix), allow(unused_mut, reason = "only a unix spawn searches for its program"))]
@@ -1308,7 +1314,7 @@ pub(crate) fn build_std_command_with<R>(
         std_cmd.envs(env);
     }
     #[cfg(windows)]
-    apply_env(&mut std_cmd, cmd.env_ops());
+    env.apply_to_std(&mut std_cmd);
     let first = first(&mut std_cmd);
     match cwd {
         #[cfg(unix)]
