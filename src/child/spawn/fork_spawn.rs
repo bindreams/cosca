@@ -36,23 +36,23 @@ use super::fork_exec::{self, CloneOptions, Failure, Handlers, Progress, SpawnErr
 use super::in_child::{InChild, Step, StepError};
 use super::policy::SpawnPolicy;
 use super::program::Program;
-use super::{held_teardown, Diagnosis, SpawnFailure, SpawnLockGuard};
+use super::{held_teardown, hold, Diagnosis, SpawnFailure, SpawnLockGuard};
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::error::Error;
-use crate::identity::SpawnKernel;
+use crate::identity::{Kernel, SpawnKernel};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
-const KIND_STEP: u8 = 1;
+pub(crate) const KIND_STEP: u8 = 1;
 
 /// The kind of step failure of the placement step: the child's cgroup placement failed, with this errno.
 const KIND_PLACEMENT: u8 = 2;
 
 /// The exit status of a child whose step failed: not the 127 of a failed `execve`.
-const STEP_EXIT: i32 = 126;
+pub(crate) const STEP_EXIT: i32 = 126;
 
 /// A spawned child, in the box over the pidfd its clone gave it.
 pub(super) struct Started {
@@ -118,6 +118,17 @@ pub(super) fn start_via(
     }
 }
 
+/// Readies `steps` to hold the child of `program`'s spawn before its `execve`, as their last step
+/// ([`hold`]): the gate, a pidfd of this process and `/proc` are opened here, off the fd map's numbers. `steps` owns the child's ends of
+/// them, so dropping it closes them in this process. Returns this process's end of the gate. A failure
+/// is the spawn's, before any child: `Unsupported` for a refused `pidfd_open` or `/proc`.
+#[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
+pub(super) fn prepare_hold(kernel: &dyn Kernel, steps: &mut InChild, program: &Program) -> Result<OwnedFd, Error> {
+    let (gate, step) = hold::open(kernel, &steps.mapped_fds(), program, KIND_STEP)?;
+    steps.hold(step);
+    Ok(gate)
+}
+
 /// The failure record of a failed step: the placement step's own kind, or the other steps'.
 fn step_failure(failed: StepError) -> StepFailure {
     StepFailure {
@@ -168,7 +179,7 @@ fn kernel_release() -> String {
 
 /// The error of the child `pid`, which ended before the program started, from its record: a failure of the
 /// placement step is [`Error::Containment`]; any other is the errno.
-fn failed(pid: u32, failure: Failure) -> Error {
+pub(super) fn failed(pid: u32, failure: Failure) -> Error {
     let errno = match failure {
         Failure::Exec(errno) | Failure::Reset(errno) => errno,
         Failure::Step(StepFailure { kind: KIND_STEP, value }) => i32::from(value),
@@ -197,11 +208,21 @@ fn failed(pid: u32, failure: Failure) -> Error {
 }
 
 /// The error of a child that ended with no ready record and no record of a failure.
-fn died_before_exec(pid: u32) -> Error {
+pub(super) fn died_before_exec(pid: u32) -> Error {
     Error::Io(io::Error::other(format!(
         "the spawned child ({}) died before exec: the program never ran",
         super::named(Some(pid))
     )))
+}
+
+/// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
+/// started.
+pub(super) fn warn_garbled(pid: u32, e: &io::Error) {
+    log::warn!(
+        "{}: its status channel is unreadable ({}); taken to have started",
+        super::named(Some(pid)),
+        crate::error::Report(e)
+    );
 }
 
 /// What `status` says so far and what the child reported of its placement, which is recorded on `leaf`
@@ -268,11 +289,7 @@ fn conclude(
                 // A status channel that cannot be read proves nothing: the program did start, as far as
                 // this spawn can tell.
                 Err(e) => {
-                    log::warn!(
-                        "{}: its status channel is unreadable ({}); taken to have started",
-                        super::named(Some(pid)),
-                        crate::error::Report(&e)
-                    );
+                    warn_garbled(pid, &e);
                     None
                 }
             },

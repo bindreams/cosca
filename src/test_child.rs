@@ -45,6 +45,9 @@ pub(crate) mod signal_tree;
 #[cfg(target_os = "linux")]
 pub(crate) mod zombie_leader_root;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod held_parent;
+
 #[cfg(unix)]
 pub(crate) mod foreign;
 
