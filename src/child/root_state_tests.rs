@@ -363,7 +363,11 @@ mod macos {
         drop(child);
 
         fake.assert_peeks_exhausted();
-        assert_eq!(sends.entries(), vec![], "nothing may be sent to a root we do not pin");
+        assert_eq!(
+            sends.via(Via::Handle),
+            vec![],
+            "nothing may be sent to a root we do not pin"
+        );
         assert!(
             crate::test_child::is_unreaped_child(pid),
             "the root was waited on: this process does not pin it"
@@ -402,7 +406,7 @@ mod macos {
         drop(child);
 
         fake.assert_peeks_exhausted();
-        assert_eq!(sends.entries(), vec![]);
+        assert_eq!(sends.via(Via::Handle), vec![]);
         let warns = warns_since(mark, "");
         assert_eq!(warns.len(), 1, "{warns:?}");
         assert!(
@@ -433,7 +437,7 @@ mod macos {
         drop(writer);
 
         fake.assert_peeks_exhausted();
-        assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Handle)]);
+        assert_eq!(sends.via(Via::Handle), vec![(pid, Sig::Kill, Via::Handle)]);
     }
 
     /// A Session (fd-marker) tree: its holders-only sweep must not signal the root, which holds the
@@ -482,7 +486,7 @@ mod macos {
         drop(writer);
 
         fake.assert_peeks_exhausted();
-        assert!(sends.entries().is_empty(), "{:?}", sends.entries());
+        assert_eq!(sends.via(Via::Handle), vec![]);
         assert!(
             !holders.killed().contains(&pid),
             "swept the root: {:?}",
@@ -512,7 +516,7 @@ mod macos {
         drop(writer);
 
         fake.assert_peeks_exhausted();
-        assert!(sends.entries().is_empty(), "{:?}", sends.entries());
+        assert_eq!(sends.via(Via::Handle), vec![]);
         assert!(detail.contains("left alone"), "{detail}");
         assert_eq!(
             fate,

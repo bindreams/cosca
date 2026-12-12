@@ -9,9 +9,10 @@
 //! [`probe_signal`](crate::containment::unix::probe_signal) after the syscall returned, with the
 //! signal number it handed the syscall. Where a test seam answers in the kernel's place, no syscall
 //! is made, and the step is still recorded. A send to one process is one [`Entry`], written by the
-//! syscall site that addresses it (a pidfd's, an audit token's), once per syscall; the route is the
-//! one its caller names ([`Via`]). The group steps and those sends are two logs;
-//! [`Capture::ordered_steps`] merges them in the order the thread took them.
+//! function that addresses it (a pidfd's, an audit token's) once per call, with the number of attempts
+//! the call took (an audit-token send that meets an `exec` sends again); the route is the one its
+//! caller names ([`Via`]). The group steps and those sends are two logs; [`Capture::ordered_steps`]
+//! merges them in the order the thread took them.
 
 use std::cell::RefCell;
 
@@ -19,7 +20,7 @@ use crate::signal::Sig;
 
 /// What addressed the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "each platform and later unit feeds a subset")]
+#[allow(dead_code, reason = "each platform feeds a subset")]
 pub(crate) enum Via {
     /// A pidfd: Linux's one route to a single process, whether the child's own or opened by identity.
     Pidfd,
@@ -90,7 +91,7 @@ pub(crate) enum OrderedStep {
 
 thread_local! {
     // Each record of this log and the group log carries its place in this thread's one sequence.
-    static LOG: RefCell<Option<Vec<(u64, Entry)>>> = const { RefCell::new(None) };
+    static LOG: RefCell<Option<Vec<(u64, Entry, u32)>>> = const { RefCell::new(None) };
     #[cfg(unix)]
     static GROUP: RefCell<Option<Vec<(u64, GroupStep)>>> = const { RefCell::new(None) };
     #[cfg(unix)]
@@ -117,11 +118,11 @@ pub(crate) fn record_group(step: GroupStep) {
     });
 }
 
-/// Records one send attempt on this thread, if a [`Capture`] is live.
-pub(crate) fn record(pid: u32, sig: Sig, via: Via) {
+/// Records one send call on this thread, which took `attempts` sends, if a [`Capture`] is live.
+pub(crate) fn record(pid: u32, sig: Sig, via: Via, attempts: u32) {
     LOG.with(|log| {
         if let Some(entries) = log.borrow_mut().as_mut() {
-            entries.push((next_place(), (pid, sig, via)));
+            entries.push((next_place(), (pid, sig, via), attempts));
         }
     });
 }
@@ -147,12 +148,24 @@ impl Capture {
             log.as_ref()
                 .expect("a live capture has a log")
                 .iter()
-                .map(|&(_, entry)| entry)
+                .map(|&(_, entry, _)| entry)
                 .collect()
         })
     }
 
-    /// The sends that went by `via`, in order.
+    /// The attempts each entry of [`entries`](Self::entries) took, in the same order.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attempts(&self) -> Vec<u32> {
+        LOG.with(|log| {
+            let log = log.borrow();
+            log.as_ref()
+                .expect("a live capture has a log")
+                .iter()
+                .map(|&(_, _, attempts)| attempts)
+                .collect()
+        })
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn via(&self, via: Via) -> Vec<Entry> {
         let mut entries = self.entries();
@@ -188,7 +201,7 @@ impl Capture {
             steps.extend(
                 sends
                     .iter()
-                    .map(|&(place, (pid, sig, _))| (place, OrderedStep::Process(pid, sig.as_libc()))),
+                    .map(|&(place, (pid, sig, _), _)| (place, OrderedStep::Process(pid, sig.as_libc()))),
             );
         });
         steps.sort_by_key(|&(place, _)| place);

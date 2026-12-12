@@ -200,7 +200,7 @@ pub(crate) fn send_pidfd(
         None => rustix::process::pidfd_send_signal(pidfd, sig.as_rustix()),
     };
     #[cfg(test)]
-    crate::send_log::record(pid.unwrap_or(0), sig, crate::send_log::Via::Pidfd);
+    crate::send_log::record(pid.unwrap_or(0), sig, crate::send_log::Via::Pidfd, 1);
     match sent {
         Ok(()) => Ok(Sent::Delivered),
         Err(rustix::io::Errno::SRCH) => {

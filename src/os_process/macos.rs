@@ -161,14 +161,13 @@ fn audit_token(pid: u32, id_version: i32) -> audit_token_t {
     token
 }
 
-/// Signal `sig` to `pid` if its `p_idversion` is still `id_version`. `Err` is the errno. A test's
-/// `via` is the route the caller sends by, which the send log records with this send.
-fn send_with_token(pid: u32, id_version: i32, sig: Sig, #[cfg(test)] via: crate::send_log::Via) -> Result<(), i32> {
+/// Signal `sig` to `pid` if its `p_idversion` is still `id_version`. `Err` is the errno.
+fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
     #[cfg(test)]
     let seam = crate::signal::seams::kills_refused();
     #[cfg(not(test))]
     let seam: Option<i32> = None;
-    let sent = match seam {
+    match seam {
         Some(errno) => Err(errno),
         None => {
             let mut token = audit_token(pid, id_version);
@@ -178,10 +177,7 @@ fn send_with_token(pid: u32, id_version: i32, sig: Sig, #[cfg(test)] via: crate:
                 errno => Err(errno),
             }
         }
-    };
-    #[cfg(test)]
-    crate::send_log::record(pid, sig, via);
-    sent
+    }
 }
 
 /// How [`signal_by_token`] ended.
@@ -240,14 +236,25 @@ pub(crate) fn signal_by_token(
     sig: Sig,
     #[cfg(test)] via: crate::send_log::Via,
 ) -> io::Result<SignalByTokenOutcome> {
+    let mut attempts = 0;
+    let outcome = send_until_settled(kernel, pid, unique, idversion, sig, &mut attempts);
+    #[cfg(test)]
+    crate::send_log::record(pid, sig, via, attempts);
+    outcome
+}
+
+/// The loop of [`signal_by_token`]: sends until the process answers, and counts the sends in `attempts`.
+fn send_until_settled(
+    kernel: &dyn Kernel,
+    pid: u32,
+    unique: u64,
+    idversion: &mut i32,
+    sig: Sig,
+    attempts: &mut u32,
+) -> io::Result<SignalByTokenOutcome> {
     loop {
-        match send_with_token(
-            pid,
-            *idversion,
-            sig,
-            #[cfg(test)]
-            via,
-        ) {
+        *attempts += 1;
+        match send_with_token(pid, *idversion, sig) {
             Ok(()) => return Ok(SignalByTokenOutcome::Delivered),
             Err(libc::ESRCH) => {}
             // `P_LEXIT` is never cleared, so an `EPERM` that came from the exit shows it at this read.

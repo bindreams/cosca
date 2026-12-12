@@ -363,12 +363,10 @@ fn signal_reaches_a_process_that_execed_after_open() {
         Sent::Delivered,
         "an exec'd process still runs: it is not Gone"
     );
+    assert_eq!(sends.entries(), vec![(id.pid(), Sig::Kill, Via::Identity)]);
     assert_eq!(
-        sends.entries(),
-        vec![
-            (id.pid(), Sig::Kill, Via::Identity),
-            (id.pid(), Sig::Kill, Via::Identity)
-        ],
+        sends.attempts(),
+        vec![2],
         "the first token was stale (exec changed p_idversion), the second carried the new one"
     );
     assert!(exited_held(&*p, None).unwrap());
@@ -388,7 +386,7 @@ fn signal_to_a_zombie_is_gone_after_one_attempt() {
     wait_until_zombie(id.pid());
     let sends = crate::send_log::Capture::start();
     assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Gone);
-    assert_eq!(sends.entries().len(), 1, "a zombie is not signalled again");
+    assert_eq!(sends.attempts(), vec![1], "a zombie is not signalled again");
 }
 
 /// Mutant: `ESRCH` after the reap is an error, or the re-read of a missing process loops.
