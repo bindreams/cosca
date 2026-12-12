@@ -241,7 +241,6 @@ unsafe fn send_channel(gate: RawFd, read: RawFd) -> Result<(), i32> {
 
 /// How the wait for a held child ended.
 #[derive(Debug)]
-#[expect(dead_code, reason = "the held suspended spawn's verdict reads the errors")]
 pub(crate) enum HeldOutcome {
     /// The child sent its channel, which `status` now reads: it is held.
     Held,
@@ -268,7 +267,6 @@ pub(crate) enum HeldOutcome {
 /// without blocking. The child writes its records before its message, and sends that before its move
 /// closes the old channel, so a child seen exited has said all it will, and a message is never missed
 /// for the channel's end. `child` must not sit in a stdio slot: another thread may `dup2` over it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
 pub(crate) fn await_held(gate: BorrowedFd<'_>, status: &mut Status, child: BorrowedFd<'_>) -> HeldOutcome {
     debug_assert!(child.as_raw_fd() >= 3, "the child's pidfd sits in a stdio slot");
     let mut gate_open = true;
@@ -380,7 +378,6 @@ pub(crate) struct Hold {
 
 impl Hold {
     /// The hold of the child `pid`, whose `status` reads the moved channel ([`HeldOutcome::Held`]).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
     pub(crate) fn new(gate: OwnedFd, status: Status, pid: u32) -> Hold {
         Hold { gate, status, pid }
     }
@@ -389,7 +386,6 @@ impl Hold {
     /// the child's end gone (`EPIPE`, `ECONNRESET`, `ECONNREFUSED`) still gives the wait: the child has
     /// ended, and the channel says why. `Err` is any other failure of the send; the child is still held,
     /// or has ended.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
     pub(crate) fn release(self) -> io::Result<ExecWait> {
         let Hold { gate, status, pid } = self;
         loop {
@@ -434,4 +430,4 @@ impl Waitable for ExecWait {
 
 #[cfg(test)]
 #[path = "hold_tests.rs"]
-mod hold_tests;
+pub(crate) mod hold_tests;

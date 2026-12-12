@@ -18,7 +18,7 @@
 //!   ready record cannot be written ends too, with the step code, and does not exec; only a broken
 //!   pipe (nobody reads) lets it exec.
 //! - A ready record and no failure means the program started, or was killed between the ready record
-//!   and the `execve`. [`Status::could_have_started`] says this much and no more: `Ok` means the
+//!   and the `execve`. [`Progress::could_have_started`] says this much and no more: `true` means the
 //!   spawn could not prove the program did not start, and the child's wait reports the signal.
 //!
 //! - A step may also write reports ([`Reporter::report`]): the core keeps the first ([`Status::reported`])
@@ -129,6 +129,23 @@ pub(crate) enum Progress {
     /// Every copy of the write end is closed: the `execve` closed the child's, or the child ended.
     /// `ready` is whether the ready record came first.
     Ended { ready: bool },
+}
+
+impl Progress {
+    /// Whether the program could have started, after a clone of `kind`: `false` only when the channel
+    /// shows that no `execve` ran. A failure, and an end with no ready record, show it. So does a
+    /// channel with nothing in it yet when the clone was [`CloneKind::Vfork`]: the kernel held the
+    /// parent until the child's `execve` or exit, so a child that had got as far as the ready record
+    /// has written it. After a [`CloneKind::Plain`] clone the child runs beside the parent, and a
+    /// channel with nothing in it shows nothing, so the answer is `true`. The one gap, both kinds: a
+    /// kill between the ready record and the `execve`.
+    pub(crate) fn could_have_started(self, kind: CloneKind) -> bool {
+        match self {
+            Progress::Ready | Progress::Ended { ready: true } => true,
+            Progress::Pending => kind == CloneKind::Plain,
+            Progress::Failed(_) | Progress::Ended { ready: false } => false,
+        }
+    }
 }
 
 /// One record on the channel: a native-endian `u32`, `kind << 16 | value`. A write of four bytes to a
@@ -267,19 +284,9 @@ impl Status {
         garbled.error()
     }
 
-    /// Whether the program could have started: `false` only when the channel shows that no `execve`
-    /// ran. A failure, and an end with no ready record, show it. So does a channel with nothing in it
-    /// yet when the clone was [`CloneKind::Vfork`]: the kernel held the parent until the child's
-    /// `execve` or exit, so a child that had got as far as the ready record has written it. After a
-    /// [`CloneKind::Plain`] clone the child runs beside the parent, and a channel with nothing in it
-    /// shows nothing, so the answer is `true`. The one gap, both kinds: a kill between the ready
-    /// record and the `execve`.
-    pub(crate) fn could_have_started(&mut self) -> io::Result<bool> {
-        Ok(match self.progress()? {
-            Progress::Ready | Progress::Ended { ready: true } => true,
-            Progress::Pending => self.kind == CloneKind::Plain,
-            Progress::Failed(_) | Progress::Ended { ready: false } => false,
-        })
+    /// How the child was cloned.
+    pub(crate) fn kind(&self) -> CloneKind {
+        self.kind
     }
 
     /// The descriptor to poll for the channel having something to say: readable on a record and on the
@@ -382,7 +389,6 @@ pub(crate) enum Handlers {
     /// The child runs with this process's handlers until its `execve`.
     Kept,
     /// Before its steps, the child leaves every signal's action as `execve` would.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn will use it"))]
     Reset,
 }
 
