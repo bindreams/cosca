@@ -161,8 +161,9 @@ fn audit_token(pid: u32, id_version: i32) -> audit_token_t {
     token
 }
 
-/// Signal `sig` to `pid` if its `p_idversion` is still `id_version`. `Err` is the errno.
-fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
+/// Signal `sig` to `pid` if its `p_idversion` is still `id_version`. `Err` is the errno. A test's
+/// `via` is the route the caller sends by, which the send log records with this send.
+fn send_with_token(pid: u32, id_version: i32, sig: Sig, #[cfg(test)] via: crate::send_log::Via) -> Result<(), i32> {
     #[cfg(test)]
     let seam = crate::signal::seams::kills_refused();
     #[cfg(not(test))]
@@ -179,7 +180,7 @@ fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
         }
     };
     #[cfg(test)]
-    crate::send_log::record_by_identity(pid, sig.as_libc());
+    crate::send_log::record(pid, sig, via);
     sent
 }
 
@@ -237,9 +238,16 @@ pub(crate) fn signal_by_token(
     unique: u64,
     idversion: &mut i32,
     sig: Sig,
+    #[cfg(test)] via: crate::send_log::Via,
 ) -> io::Result<SignalByTokenOutcome> {
     loop {
-        match send_with_token(pid, *idversion, sig) {
+        match send_with_token(
+            pid,
+            *idversion,
+            sig,
+            #[cfg(test)]
+            via,
+        ) {
             Ok(()) => return Ok(SignalByTokenOutcome::Delivered),
             Err(libc::ESRCH) => {}
             // `P_LEXIT` is never cleared, so an `EPERM` that came from the exit shows it at this read.
@@ -305,7 +313,15 @@ impl<K: Kernel + Send> OsProcess for MacosProcess<K> {
             });
         }
         let mut idversion = self.idversion.load(Ordering::Relaxed);
-        let outcome = signal_by_token(&self.kernel, pid, self.unique, &mut idversion, sig);
+        let outcome = signal_by_token(
+            &self.kernel,
+            pid,
+            self.unique,
+            &mut idversion,
+            sig,
+            #[cfg(test)]
+            crate::send_log::Via::Identity,
+        );
         self.idversion.store(idversion, Ordering::Relaxed);
         match outcome.map_err(Error::Io)? {
             SignalByTokenOutcome::Delivered => Ok(Sent::Delivered),

@@ -258,11 +258,16 @@ pub(crate) fn via_audit_token(
         log::debug!("child {pid} is gone or its pid names another process; {sig} not sent");
         return Ok(Sent::Gone);
     };
-    let sent = signal_by_token(kernel, pid, unique, &mut idversion, sig);
-    // Every return of `signal_by_token` follows a send attempt, whatever it answered.
-    #[cfg(test)]
-    crate::send_log::record(pid, sig, crate::send_log::Via::Identity);
-    Ok(match sent? {
+    let sent = signal_by_token(
+        kernel,
+        pid,
+        unique,
+        &mut idversion,
+        sig,
+        #[cfg(test)]
+        crate::send_log::Via::Handle,
+    )?;
+    Ok(match sent {
         SignalByTokenOutcome::Delivered => Sent::Delivered,
         SignalByTokenOutcome::ExitedUnreaped | SignalByTokenOutcome::Exiting => Sent::Exited,
         SignalByTokenOutcome::Gone => Sent::Gone,

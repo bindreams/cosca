@@ -1114,9 +1114,9 @@ fn the_probe_child_is_killed_through_its_pidfd() {
     let sends = crate::send_log::Capture::start();
     front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Signal(libc::SIGKILL)]);
-    let sent = sends.by_identity();
+    let sent = sends.entries();
     assert!(
-        matches!(sent[..], [(pid, libc::SIGKILL)] if pid > 0),
+        matches!(sent[..], [(pid, crate::signal::Sig::Kill, _)] if pid > 0),
         "one kill of the probe's child, through its box: {sent:?}"
     );
 }
@@ -1148,8 +1148,8 @@ fn a_probe_child_whose_pidfd_kill_fails_is_released_and_reaped_through_its_pidfd
     let sends = crate::send_log::Capture::start();
     let mark = crate::log_capture::mark();
     front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
-    let sent = sends.by_identity();
-    let [(pid, libc::SIGKILL)] = sent[..] else {
+    let sent = sends.entries();
+    let [(pid, crate::signal::Sig::Kill, _)] = sent[..] else {
         panic!("the probe's child was sent one kill: {sent:?}")
     };
     let pid = pid as libc::pid_t;

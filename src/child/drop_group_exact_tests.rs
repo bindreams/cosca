@@ -300,10 +300,10 @@ fn a_drop_leaves_alone_a_group_that_took_the_number_of_its_emptied_group(
     let mark = crate::log_capture::mark();
     let capture = Capture::start();
     drop(child);
-    let sent = capture.by_identity();
+    let sent = capture.entries();
     armed.finish();
     assert!(
-        sent.iter().all(|&(pid, _)| pid == root),
+        sent.iter().all(|&(pid, _, _)| pid == root),
         "nothing was resent to a member: {sent:?}"
     );
     let warns = crate::log_capture::warns_since(mark, "");

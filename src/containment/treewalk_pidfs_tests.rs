@@ -388,7 +388,7 @@ fn a_root_whose_proof_finds_another_process_walks_nothing() {
         assert_eq!(children.expect("a gone root is Ok"), vec![], "{recursive:?}");
     }
     assert_eq!(walks.walked(), Vec::<u32>::new(), "no walk began");
-    assert!(sends.by_identity().is_empty(), "{:?}", sends.by_identity());
+    assert!(sends.entries().is_empty(), "{:?}", sends.entries());
 }
 
 /// A root whose proof cannot be made is an error from every entry point, never an empty walk:
@@ -429,7 +429,7 @@ fn a_root_whose_proof_cannot_be_made_is_unassessable_and_signals_nothing() {
         }
     }
     assert_eq!(walks.walked(), Vec::<u32>::new(), "no walk began");
-    assert!(sends.by_identity().is_empty(), "{:?}", sends.by_identity());
+    assert!(sends.entries().is_empty(), "{:?}", sends.entries());
 }
 
 // The kill goes through the proved pidfd =====

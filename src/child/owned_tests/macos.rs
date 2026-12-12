@@ -291,7 +291,7 @@ fn kill_signals_a_live_child_through_its_audit_token() {
     let b = Blocker::spawn();
     let log = crate::send_log::Capture::start();
     b.owned.signal(Sig::Kill).expect("kill");
-    assert_eq!(log.entries(), [(b.pid, Sig::Kill, crate::send_log::Via::Identity)]);
+    assert_eq!(log.entries(), [(b.pid, Sig::Kill, crate::send_log::Via::Handle)]);
     let status = wait_status(&b.owned);
     assert_eq!(super::fixtures::signal_of(status), Some(libc::SIGKILL));
 }

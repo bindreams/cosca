@@ -8,8 +8,10 @@
 //! [`send_signal`](crate::containment::unix::send_signal) or
 //! [`probe_signal`](crate::containment::unix::probe_signal) after the syscall returned, with the
 //! signal number it handed the syscall. Where a test seam answers in the kernel's place, no syscall
-//! is made, and the step is still recorded. The group steps and the identity-checked sends are two
-//! logs; [`Capture::ordered_steps`] merges them in the order the thread took them.
+//! is made, and the step is still recorded. A send to one process is one [`Entry`], written by the
+//! syscall site that addresses it (a pidfd's, an audit token's), once per syscall; the route is the
+//! one its caller names ([`Via`]). The group steps and those sends are two logs;
+//! [`Capture::ordered_steps`] merges them in the order the thread took them.
 
 use std::cell::RefCell;
 
@@ -19,17 +21,16 @@ use crate::signal::Sig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, reason = "each platform and later unit feeds a subset")]
 pub(crate) enum Via {
+    /// A pidfd: Linux's one route to a single process, whether the child's own or opened by identity.
     Pidfd,
     Pid,
+    /// macOS: the child's own handle, an audit token the spawn checked.
     Handle,
+    /// macOS: a process opened by its identity (a tree walk's member, a marker holder).
     Identity,
 }
 
 pub(crate) type Entry = (u32, Sig, Via);
-
-/// A signal sent to a process after checking its identity: the pid and the signal number. Kept
-/// apart from [`Entry`] so the by-handle log of the drops keeps its shape.
-pub(crate) type IdentityEntry = (u32, i32);
 
 /// One step of a send to a process group, in order: a check of the root, or a send.
 #[cfg(unix)]
@@ -77,20 +78,19 @@ pub(crate) enum Route {
     Number,
 }
 
-/// One step in the order this thread took it, across the group steps and the identity-checked
-/// sends, which are kept in separate logs.
+/// One step in the order this thread took it, across the group steps and the sends to one process,
+/// which are kept in separate logs.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrderedStep {
     Group(GroupStep),
-    /// An identity-checked send: the pid, and the signal's number.
-    Identity(u32, i32),
+    /// A send to one process: the pid, and the signal's number.
+    Process(u32, i32),
 }
 
 thread_local! {
-    static LOG: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
-    // Each record of the next two carries its place in this thread's one sequence.
-    static BY_IDENTITY: RefCell<Option<Vec<(u64, IdentityEntry)>>> = const { RefCell::new(None) };
+    // Each record of this log and the group log carries its place in this thread's one sequence.
+    static LOG: RefCell<Option<Vec<(u64, Entry)>>> = const { RefCell::new(None) };
     #[cfg(unix)]
     static GROUP: RefCell<Option<Vec<(u64, GroupStep)>>> = const { RefCell::new(None) };
     #[cfg(unix)]
@@ -117,21 +117,11 @@ pub(crate) fn record_group(step: GroupStep) {
     });
 }
 
-/// Records one identity-checked send attempt (`signo`), if a [`Capture`] is live.
-#[cfg(unix)]
-pub(crate) fn record_by_identity(pid: u32, signo: i32) {
-    BY_IDENTITY.with(|log| {
-        if let Some(entries) = log.borrow_mut().as_mut() {
-            entries.push((next_place(), (pid, signo)));
-        }
-    });
-}
-
 /// Records one send attempt on this thread, if a [`Capture`] is live.
 pub(crate) fn record(pid: u32, sig: Sig, via: Via) {
     LOG.with(|log| {
         if let Some(entries) = log.borrow_mut().as_mut() {
-            entries.push((pid, sig, via));
+            entries.push((next_place(), (pid, sig, via)));
         }
     });
 }
@@ -146,30 +136,13 @@ impl Capture {
             assert!(log.is_none(), "a send-log capture is already live on this thread");
             *log = Some(Vec::new());
         });
-        BY_IDENTITY.with(|log| *log.borrow_mut() = Some(Vec::new()));
         #[cfg(unix)]
         GROUP.with(|log| *log.borrow_mut() = Some(Vec::new()));
         Capture(())
     }
 
     pub(crate) fn entries(&self) -> Vec<Entry> {
-        LOG.with(|log| log.borrow().clone().expect("a live capture has a log"))
-    }
-
-    /// Whether `sig` was sent to `pid`, by whatever route: the send was made, which a root reaped
-    /// before its status could be read still shows.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn sent(&self, pid: u32, sig: Sig) -> bool {
-        self.entries().iter().any(|&(p, s, _)| p == pid && s == sig)
-    }
-}
-
-impl Capture {
-    /// The identity-checked sends: every signal a held `os_process` sends, written inside that send
-    /// (a pidfd's on Linux, an audit token's on macOS), whatever the kernel answered.
-    #[cfg(unix)]
-    pub(crate) fn by_identity(&self) -> Vec<IdentityEntry> {
-        BY_IDENTITY.with(|log| {
+        LOG.with(|log| {
             let log = log.borrow();
             log.as_ref()
                 .expect("a live capture has a log")
@@ -179,7 +152,24 @@ impl Capture {
         })
     }
 
-    /// The group steps (no signal-0 probe) and the identity-checked sends together, in the order
+    /// The sends that went by `via`, in order.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn via(&self, via: Via) -> Vec<Entry> {
+        let mut entries = self.entries();
+        entries.retain(|&(_, _, sent_via)| sent_via == via);
+        entries
+    }
+
+    /// Whether `sig` was sent to `pid`, by whatever route: the send was made, which a root reaped
+    /// before its status could be read still shows.
+    #[cfg(any(feature = "tokio", target_os = "macos"))]
+    pub(crate) fn sent(&self, pid: u32, sig: Sig) -> bool {
+        self.entries().iter().any(|&(p, s, _)| p == pid && s == sig)
+    }
+}
+
+impl Capture {
+    /// The group steps (no signal-0 probe) and the sends to one process together, in the order
     /// this thread took them.
     #[cfg(unix)]
     pub(crate) fn ordered_steps(&self) -> Vec<OrderedStep> {
@@ -192,13 +182,13 @@ impl Capture {
                 .map(|&(place, step)| (place, OrderedStep::Group(step)))
                 .collect()
         });
-        BY_IDENTITY.with(|log| {
+        LOG.with(|log| {
             let log = log.borrow();
             let sends = log.as_ref().expect("a live capture has a log");
             steps.extend(
                 sends
                     .iter()
-                    .map(|&(place, (pid, signo))| (place, OrderedStep::Identity(pid, signo))),
+                    .map(|&(place, (pid, sig, _))| (place, OrderedStep::Process(pid, sig.as_libc()))),
             );
         });
         steps.sort_by_key(|&(place, _)| place);
@@ -213,7 +203,7 @@ impl Capture {
     pub(crate) fn require_a_send(self, signo: i32) -> Result<(), crate::error::Error> {
         let attempted = self.ordered_steps().into_iter().any(|step| match step {
             OrderedStep::Group(GroupStep::Group(_, sent) | GroupStep::Leader(_, sent)) => sent == signo,
-            OrderedStep::Identity(_, sent) => sent == signo,
+            OrderedStep::Process(_, sent) => sent == signo,
             OrderedStep::Group(_) => false,
         });
         if attempted {
@@ -252,7 +242,6 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         LOG.with(|log| *log.borrow_mut() = None);
-        BY_IDENTITY.with(|log| *log.borrow_mut() = None);
         #[cfg(unix)]
         GROUP.with(|log| *log.borrow_mut() = None);
     }

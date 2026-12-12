@@ -10,6 +10,7 @@ use crate::identity::{
 };
 use crate::os_process::drive::exited_held;
 use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
+use crate::send_log::Via;
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
 use crate::test_support::kill_and_two_graceful_signals;
@@ -153,7 +154,7 @@ fn open_with_wrong_start_token_is_none_and_sends_nothing() {
     let sends = crate::send_log::Capture::start();
     let other = id.with_other_value();
     assert!(open(other).unwrap().is_none(), "a wrong start token opens nothing");
-    assert_eq!(sends.by_identity(), vec![], "nothing may be sent to a stranger");
+    assert_eq!(sends.entries(), vec![], "nothing may be sent to a stranger");
     // Still running: the right identity opens and sees no exit.
     let p = open(id).unwrap().expect("the blocker is alive");
     assert!(!exited_held(&*p, Some(Duration::ZERO)).unwrap());
@@ -363,8 +364,11 @@ fn signal_reaches_a_process_that_execed_after_open() {
         "an exec'd process still runs: it is not Gone"
     );
     assert_eq!(
-        sends.by_identity(),
-        vec![(id.pid(), libc::SIGKILL), (id.pid(), libc::SIGKILL)],
+        sends.entries(),
+        vec![
+            (id.pid(), Sig::Kill, Via::Identity),
+            (id.pid(), Sig::Kill, Via::Identity)
+        ],
         "the first token was stale (exec changed p_idversion), the second carried the new one"
     );
     assert!(exited_held(&*p, None).unwrap());
@@ -384,7 +388,7 @@ fn signal_to_a_zombie_is_gone_after_one_attempt() {
     wait_until_zombie(id.pid());
     let sends = crate::send_log::Capture::start();
     assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Gone);
-    assert_eq!(sends.by_identity().len(), 1, "a zombie is not signalled again");
+    assert_eq!(sends.entries().len(), 1, "a zombie is not signalled again");
 }
 
 /// Mutant: `ESRCH` after the reap is an error, or the re-read of a missing process loops.
@@ -439,7 +443,7 @@ fn a_token_send_refused_while_the_exit_has_begun_is_exiting() {
         let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: an exiting process is no refuser: {e}")),
@@ -465,7 +469,7 @@ fn a_token_send_refused_with_no_exit_begun_keeps_the_raw_eperm() {
         let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), false)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         let err = outcome.expect_err("a live refuser is an error");
         assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{sig}: {err}");
@@ -484,7 +488,7 @@ fn a_token_send_refused_with_an_unreadable_exit_keeps_the_raw_eperm() {
         let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Err(ReadErr::Refused(libc::EACCES)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         let err = outcome.expect_err("an unreadable exit settles nothing");
         assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{sig}: {err}");
@@ -516,7 +520,7 @@ fn a_pid_taken_or_a_read_refused_after_the_exit_was_read_settles_nothing() {
                 .on_unique_info(id.pid(), second(id.pid()));
             let mut idversion = known.id_version;
             let refused = crate::signal::seams::refuse_kills();
-            let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+            let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
             drop(refused);
             match expected {
                 Some(expected) => assert_eq!(outcome.expect("answered"), expected, "{sig}"),
@@ -545,7 +549,7 @@ fn a_token_send_refused_for_a_pid_that_is_gone_is_gone() {
         let kernel = FakeKernel::over(&HostKernel).on_unique_info(id.pid(), UniqRead::Gone);
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: a gone process is no refuser: {e}")),
@@ -571,7 +575,7 @@ fn a_token_send_refused_for_a_pid_that_names_another_process_is_gone() {
             .on_short_bsd(id.pid(), Ok(short_info_with_exit(id.pid(), true)));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: another process's pid is no refuser: {e}")),
@@ -600,7 +604,7 @@ fn a_token_send_refused_by_a_zombie_is_exited_unreaped() {
         let kernel = FakeKernel::over(&HostKernel).on_short_bsd(id.pid(), Ok(zombie));
         let mut idversion = known.id_version;
         let refused = crate::signal::seams::refuse_kills();
-        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig);
+        let outcome = signal_by_token(&kernel, id.pid(), known.unique_id, &mut idversion, sig, Via::Identity);
         drop(refused);
         assert_eq!(
             outcome.unwrap_or_else(|e| panic!("{sig}: a zombie is no refuser: {e}")),
@@ -1024,7 +1028,7 @@ fn pid_zero_is_refused_unassessable() {
         matches!(err, Error::Unassessable { source: None, .. }),
         "pid 0 is refused as Unassessable: {err:?}"
     );
-    assert_eq!(sends.by_identity(), vec![], "nothing reached the kernel");
+    assert_eq!(sends.entries(), vec![], "nothing reached the kernel");
 }
 
 /// `kill(0, sig)` would signal the caller's ENTIRE process group, so pid 0 must never be signalled.

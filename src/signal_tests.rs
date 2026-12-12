@@ -181,7 +181,7 @@ mod macos {
             via_audit_token(&kernel, NEVER_A_PID, 7, Sig::Kill).expect("gone is Ok"),
             Sent::Gone
         );
-        assert_eq!(log.entries(), [(NEVER_A_PID, Sig::Kill, Via::Identity)]);
+        assert_eq!(log.entries(), [(NEVER_A_PID, Sig::Kill, Via::Handle)]);
     }
 
     /// A child that has exited and is not reaped is ours, not gone, and the kernel took nothing: `Exited`.
@@ -258,7 +258,7 @@ mod macos {
             via_audit_token(&HostKernel, child.id(), identity, Sig::Kill).expect("send"),
             Sent::Delivered
         );
-        assert_eq!(log.entries(), [(child.id(), Sig::Kill, Via::Identity)]);
+        assert_eq!(log.entries(), [(child.id(), Sig::Kill, Via::Handle)]);
         let status = child.wait().expect("reap");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),

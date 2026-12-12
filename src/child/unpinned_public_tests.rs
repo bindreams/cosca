@@ -236,11 +236,10 @@ pub(crate) fn assert_holders_only(err: &Error, op: &str, state: Untrusted) {
     }
 }
 
-/// Nothing was sent to the root by pid or by identity.
+/// Nothing was sent to the root by its handle or by identity.
 #[track_caller]
 pub(crate) fn assert_nothing_sent(sends: &Capture) {
     assert_eq!(sends.entries(), vec![], "nothing may be sent to a root we do not pin");
-    assert_eq!(sends.by_identity(), vec![], "nothing may be sent by identity either");
 }
 
 /// The holders a sweep signalled, sorted.
@@ -251,20 +250,20 @@ pub(crate) fn sorted(mut pids: Vec<u32>) -> Vec<u32> {
     pids
 }
 
-/// Every pid in `want` was sent signal `signo` by identity, as `sends` logged it: the log is written
-/// after the `kill(2)`, so a holder the recorder names but no signal went to fails here.
+/// Every pid in `want` was sent `sig` by identity, as `sends` logged it: the log is written after
+/// the `kill(2)`, so a holder the recorder names but no signal went to fails here.
 #[track_caller]
-pub(crate) fn assert_sent_by_identity(sends: &Capture, signo: i32, want: &[u32], what: impl std::fmt::Debug) {
+pub(crate) fn assert_sent_by_identity(sends: &Capture, sig: Sig, want: &[u32], what: impl std::fmt::Debug) {
     let sent: Vec<u32> = sends
-        .by_identity()
+        .via(Via::Identity)
         .into_iter()
-        .filter(|&(_, sent)| sent == signo)
-        .map(|(pid, _)| pid)
+        .filter(|&(_, sent, _)| sent == sig)
+        .map(|(pid, _, _)| pid)
         .collect();
     for pid in want {
         assert!(
             sent.contains(pid),
-            "{what:?}: signal {signo} never went to pid {pid}: {sent:?}"
+            "{sig}: never went to pid {pid} by identity ({what:?}): {sent:?}"
         );
     }
 }
@@ -313,7 +312,7 @@ fn kill_of_an_untrusted_root_answers_what_its_send_answers() {
             assert_eq!(fake.peeks_left(), 1, "{row:?}: kill read the root's state");
             drop(fake.peeks([]));
             if real {
-                assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)], "{row:?}");
+                assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Handle)], "{row:?}");
             }
             drop(writer);
         }
@@ -353,7 +352,11 @@ fn terminate_of_an_untrusted_root_answers_what_its_send_answers() {
             assert_eq!(fake.peeks_left(), 1, "{row:?}: terminate read the root's state");
             drop(fake.peeks([]));
             if real {
-                assert_eq!(sends.by_identity(), vec![(pid, libc::SIGTERM)], "{row:?}");
+                assert_eq!(
+                    sends.entries(),
+                    vec![(pid, Sig::Graceful(crate::signal::Signal::Term), Via::Handle)],
+                    "{row:?}"
+                );
             }
             drop(writer);
         }
@@ -387,11 +390,7 @@ fn kill_tree_of_an_untrusted_walked_root_sends_nothing() {
         assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "{state:?}");
 
         child.kill_tree().expect("an unreaped root is killed with its tree");
-        assert!(
-            sends.by_identity().contains(&(pid, libc::SIGKILL)),
-            "{state:?}: {:?}",
-            sends.by_identity()
-        );
+        assert!(sends.sent(pid, Sig::Kill), "{state:?}: {:?}", sends.entries());
         drop(writer);
     }
 }
@@ -455,13 +454,13 @@ fn kill_tree_of_an_untrusted_session_root_kills_its_holders_only() {
         fake.assert_peeks_exhausted();
         assert_eq!(groups.killed(), Vec::<i32>::new(), "{state:?}");
         assert_eq!(walks.walked(), Vec::<u32>::new(), "{state:?}");
-        assert_eq!(sends.entries(), vec![], "{state:?}: nothing by pid");
+        assert_eq!(sends.via(Via::Handle), vec![], "{state:?}: nothing by pid");
         let want = match state {
             Untrusted::Unpinned => vec![descendant],
             Untrusted::Unknown => sorted(vec![pid, descendant]),
         };
         assert_eq!(sorted(holders.killed()), want, "{state:?}");
-        assert_sent_by_identity(&sends, libc::SIGKILL, &want, state);
+        assert_sent_by_identity(&sends, Sig::Kill, &want, state);
         assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "{state:?}");
         assert_descendant_dies(gone);
         drop(writer);
@@ -512,9 +511,9 @@ fn terminate_tree_of_an_untrusted_walked_root_sends_nothing() {
             .terminate_tree()
             .expect("an unreaped root is signalled with its tree");
         assert!(
-            sends.by_identity().contains(&(pid, libc::SIGTERM)),
+            sends.sent(pid, Sig::Graceful(crate::signal::Signal::Term)),
             "{state:?}: {:?}",
-            sends.by_identity()
+            sends.entries()
         );
         drop(writer);
     }
@@ -578,13 +577,13 @@ fn terminate_tree_of_an_untrusted_session_root_signals_its_holders_only() {
         fake.assert_peeks_exhausted();
         assert_eq!(groups.termed(), Vec::<i32>::new(), "{state:?}");
         assert_eq!(walks.walked(), Vec::<u32>::new(), "{state:?}");
-        assert_eq!(sends.entries(), vec![], "{state:?}: nothing by pid");
+        assert_eq!(sends.via(Via::Handle), vec![], "{state:?}: nothing by pid");
         let want = match state {
             Untrusted::Unpinned => vec![descendant],
             Untrusted::Unknown => sorted(vec![pid, descendant]),
         };
         assert_eq!(sorted(holders.killed()), want, "{state:?}");
-        assert_sent_by_identity(&sends, libc::SIGTERM, &want, state);
+        assert_sent_by_identity(&sends, Sig::Graceful(crate::signal::Signal::Term), &want, state);
         assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "{state:?}");
         assert_descendant_dies(gone);
         drop(writer);
@@ -685,13 +684,9 @@ fn kill_tree_skips_its_backstop_for_a_root_orphaned_during_the_sweep() {
     // The walk kills the root through the handle, as the backstop would: one kill through it is the
     // walk's, and a second would be the backstop's.
     assert_eq!(
-        sends.entries(),
-        vec![(pid, Sig::Kill, Via::Identity)],
+        sends.via(Via::Handle),
+        vec![(pid, Sig::Kill, Via::Handle)],
         "the backstop must send nothing after the walk's own kill of the root"
-    );
-    assert!(
-        sends.by_identity().contains(&(pid, libc::SIGKILL)),
-        "the sweep ran first"
     );
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     drop(writer);
@@ -717,8 +712,8 @@ fn kill_tree_keeps_its_backstop_for_an_unknown_root() {
     // The walk's own kill of the root and the backstop's go through the same handle: the second kill
     // through it is the backstop's.
     assert_eq!(
-        sends.entries(),
-        vec![(pid, Sig::Kill, Via::Identity), (pid, Sig::Kill, Via::Identity)]
+        sends.via(Via::Handle),
+        vec![(pid, Sig::Kill, Via::Handle), (pid, Sig::Kill, Via::Handle)]
     );
     drop(writer);
 }

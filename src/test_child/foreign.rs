@@ -55,8 +55,13 @@ pub(crate) fn blocked_tree() -> BlockedTree {
 /// The identity-checked `SIGTERM`s of the tree walk over `root` and its `grandchild`: exactly the
 /// root, then the grandchild.
 pub(crate) fn assert_tree_sigtermed(sends: &Capture, root: u32, grandchild: u32) {
+    let sent: Vec<_> = sends
+        .entries()
+        .into_iter()
+        .map(|(pid, sig, _)| (pid, sig.as_libc()))
+        .collect();
     assert_eq!(
-        sends.by_identity(),
+        sent,
         [(root, libc::SIGTERM), (grandchild, libc::SIGTERM)],
         "the walk must SIGTERM the root {root}, then its grandchild {grandchild}"
     );

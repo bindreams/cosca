@@ -433,7 +433,7 @@ mod macos {
         drop(writer);
 
         fake.assert_peeks_exhausted();
-        assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)]);
+        assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Handle)]);
     }
 
     /// A Session (fd-marker) tree: its holders-only sweep must not signal the root, which holds the

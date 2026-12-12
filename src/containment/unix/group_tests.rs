@@ -454,7 +454,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
             matches!(&reached, super::Reached::Unknown(why) if first_os_code(why) == Some(errno.raw_os_error())),
             "{errno}: got {reached:?}"
         );
-        assert_eq!(capture.by_identity(), [], "{errno}: nothing was sent");
+        assert_eq!(capture.entries(), [], "{errno}: nothing was sent");
         assert!(capture.group_steps().is_empty(), "{errno}: nothing was sent by number");
         let lines = crate::log_capture::records_since_on_current_thread(mark, "could not be opened by identity");
         assert_eq!(lines.len(), 1, "{errno}: {lines:?}");
@@ -573,7 +573,7 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut Vec::new(),
     );
-    let sent = (capture.group_steps(), capture.by_identity());
+    let sent = (capture.group_steps(), capture.entries());
     drop(capture);
 
     assert!(state.is_err(), "the group cannot be listed: {state:?}");

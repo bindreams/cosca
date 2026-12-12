@@ -276,11 +276,7 @@ fn kill_tree_sends_the_roots_kill_through_the_held_handle() {
     // to the fake handle.
     #[cfg(unix)]
     {
-        assert_eq!(
-            sends.by_identity(),
-            vec![],
-            "the root was sent a signal by its identity"
-        );
+        assert_eq!(sends.entries(), vec![], "the root was sent a signal by its identity");
         assert!(
             child.try_wait().expect("look at the live process").is_none(),
             "the real root exited (a kill by its number or identity would do this)"

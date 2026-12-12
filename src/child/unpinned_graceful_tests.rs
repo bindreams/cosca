@@ -253,7 +253,7 @@ fn graceful_shutdown_tree_of_an_untrusted_session_root_signals_its_holders_only(
             }
         };
         assert_eq!(signalled, want, "{state:?}");
-        assert_sent_by_identity(&sends, libc::SIGTERM, &want, state);
+        assert_sent_by_identity(&sends, Sig::Graceful(crate::signal::Signal::Term), &want, state);
         assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "{state:?}");
         assert_descendant_dies(gone);
         drop(writer);
@@ -323,13 +323,13 @@ fn graceful_shutdown_tree_sweep_refuses_a_root_orphaned_during_the_grace() {
     );
     // The terminate sent the root its SIGTERM through the handle; the refused sweep sent it nothing.
     assert_eq!(
-        sends.entries(),
-        vec![(pid, Sig::Graceful(crate::signal::Signal::Term), Via::Identity)]
+        sends.via(Via::Handle),
+        vec![(pid, Sig::Graceful(crate::signal::Signal::Term), Via::Handle)]
     );
     assert!(
-        !sends.by_identity().iter().any(|(_, signo)| *signo == libc::SIGKILL),
+        !sends.entries().iter().any(|&(_, sig, _)| sig == Sig::Kill),
         "{:?}",
-        sends.by_identity()
+        sends.entries()
     );
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
     drop(writer);
