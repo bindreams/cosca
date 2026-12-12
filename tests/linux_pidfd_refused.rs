@@ -371,6 +371,39 @@ fn a_seccomp_refused_pidfd_open_does_not_fail_a_spawn() {
     }
 }
 
+/// A held spawn opens a pidfd of this process, for its child to watch, which `spawn` does not: a refused
+/// `pidfd_open` fails it `Unsupported`, naming the request, before any child is made. No child is
+/// left, not even a zombie, and the program never ran.
+///
+/// Mutants: the hold's refused `pidfd_open` is the bare `Io`; the hold opens it after the clone.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_seccomp_refused_pidfd_open_fails_a_held_spawn_unsupported() {
+    for (code, name) in REFUSALS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.arg("/usr/bin/touch").arg(&marker);
+        let (result, waited) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    common::seccomp::deny_pidfd_open_on_this_thread(code);
+                    let result = cmd.spawn_suspended();
+                    (result, common::own_children_of_this_thread())
+                })
+                .join()
+                .expect("the filtered thread")
+        });
+        assert_refused(
+            result,
+            "spawn_suspended_with(SuspendMode::HoldBeforeExec)",
+            (code, name),
+        );
+        assert_eq!(waited, (-1, Some(libc::ECHILD)), "{name}: no child, not even a zombie");
+        assert!(!marker.exists(), "{name}: the program never ran");
+    }
+}
+
 /// The errnos [`assert_clone_refused`] has `clone(CLONE_PIDFD)` answer, with each one's name and whether
 /// it is a refusal.
 #[cfg(target_os = "linux")]
@@ -401,17 +434,7 @@ fn assert_clone_refused<C: Send, T: std::fmt::Debug + Send>(
                 .spawn(|| {
                     common::seccomp::deny_pidfd_clones_on_this_thread(code);
                     let result = spawn(&mut cmd);
-                    // `__WNOTHREAD`: only this thread's children. ECHILD: it has none.
-                    // SAFETY: a `waitid` with no output buffer, `WNOWAIT`: it consumes nothing.
-                    let rc = unsafe {
-                        libc::waitid(
-                            libc::P_ALL,
-                            0,
-                            std::ptr::null_mut(),
-                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WNOTHREAD,
-                        )
-                    };
-                    (result, (rc, std::io::Error::last_os_error().raw_os_error()))
+                    (result, common::own_children_of_this_thread())
                 })
                 .join()
                 .expect("the filtered thread")

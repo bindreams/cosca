@@ -238,14 +238,17 @@ fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
     }
 }
 
-/// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): every mode on
-/// Linux, all but `StartSuspended` on macOS.
+/// The modes this platform refuses (`None`: `spawn_suspended()`, which is `Portable`): all but
+/// `StartSuspended` on macOS, only `StartSuspended` on Linux, every mode elsewhere.
 #[cfg(not(windows))]
 pub(crate) const REFUSED_MODES: &[Option<crate::SuspendMode>] = &[
+    #[cfg(not(target_os = "linux"))]
     None,
+    #[cfg(not(target_os = "linux"))]
     Some(crate::SuspendMode::Portable),
     #[cfg(not(target_os = "macos"))]
     Some(crate::SuspendMode::StartSuspended),
+    #[cfg(not(target_os = "linux"))]
     Some(crate::SuspendMode::HoldBeforeExec),
 ];
 
@@ -297,6 +300,41 @@ fn start_suspended_with_elevate_is_unsupported_on_macos() {
     };
     assert!(op.contains("StartSuspended") && op.contains("elevate"), "{op}");
     assert!(!cmd.kill_on_drop_flag(), "the refusal must leave the command as it was");
+}
+
+/// Linux: a held spawn with `elevate()` is refused, naming both, before the command is touched; so is
+/// `spawn_suspended()`, which holds.
+///
+/// Mutant: `resolve` lets an elevated held spawn through.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn hold_before_exec_with_elevate_is_unsupported_on_linux() {
+    for mode in [None, Some(crate::SuspendMode::HoldBeforeExec)] {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.args(["/bin/true"]);
+        cmd.elevate();
+        cmd.kill_on_drop(false);
+
+        let err = match mode {
+            None => cmd.spawn_suspended(),
+            Some(mode) => cmd.spawn_suspended_with(mode),
+        }
+        .expect_err("a held spawn cannot be elevated");
+
+        let Error::Unsupported { op, platform, .. } = &err else {
+            panic!("{mode:?}: expected Unsupported, got {err:?}");
+        };
+        let named = mode.unwrap_or(crate::SuspendMode::Portable);
+        assert!(
+            op.contains(&format!("{named:?}")) && op.contains("elevate"),
+            "{mode:?}: {op}"
+        );
+        assert_eq!(*platform, "linux");
+        assert!(
+            !cmd.kill_on_drop_flag(),
+            "{mode:?}: the refusal must leave the command as it was"
+        );
+    }
 }
 
 #[cfg(windows)]

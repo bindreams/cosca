@@ -717,7 +717,7 @@ fn spawn_reported(
     // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone
     // and the reads are under `spawn_lock`.
     #[cfg(target_os = "linux")]
-    let (mut prepared, pid, owned, parent_ends) = {
+    let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
         let contain = cmd.contain_request();
@@ -746,13 +746,28 @@ fn spawn_reported(
             placement: prepared.placement_leaf(),
             refusing_placement,
         };
-        let started = fork_spawn::start(&program, &mut steps, kernel, on_failure, &guard);
-        // The child's ends of its pipes and its fd map's sources close here, under the lock, as std's
-        // spawn closed them, whether or not the spawn started: a fork that does not exec, made by
-        // another thread, holds a copy of an end until it ends.
-        drop(steps);
-        let started = started?;
-        (prepared, started.pid, started.owned, parent_ends)
+        // The child's ends of its pipes and its fd map's sources close under the lock, as std's spawn
+        // closed them, whether or not the spawn started: a fork that does not exec, made by another
+        // thread, holds a copy of an end until it ends. The held spawn closes them itself, right after
+        // its clone.
+        let (started, hold) = if cmd.flags_request().suspended == Some(crate::Suspension::HoldBeforeExec) {
+            debug_assert!(front.is_none(), "a held spawn is never elevated");
+            match fork_spawn::prepare_hold(&*kernel, &mut steps, &program) {
+                Ok(gate) => {
+                    let (started, hold) = fork_spawn::start_held(&program, steps, gate, kernel, on_failure, guard)?;
+                    (started, Some(hold))
+                }
+                Err(e) => {
+                    drop(steps);
+                    return Err(SpawnFailure::NotStarted(e));
+                }
+            }
+        } else {
+            let started = fork_spawn::start(&program, &mut steps, kernel, on_failure, &guard);
+            drop(steps);
+            (started?, None)
+        };
+        (prepared, started.pid, started.owned, parent_ends, hold)
     };
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
@@ -1002,7 +1017,7 @@ fn spawn_reported(
             ));
         }
     };
-    Ok(Child::from_parts(
+    let child = Child::from_parts(
         owned,
         id_read,
         parent_ends,
@@ -1012,7 +1027,14 @@ fn spawn_reported(
         cmd.stop_action(),
         #[cfg(windows)]
         cmd.ctrl_proxy_setting(),
-    ))
+    );
+    #[cfg(target_os = "linux")]
+    let child = {
+        let mut child = child;
+        child.hold = hold;
+        child
+    };
+    Ok(child)
 }
 
 /// macOS: an attach given a verified identity reads nothing, so it cannot fail.

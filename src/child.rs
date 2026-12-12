@@ -197,6 +197,9 @@ pub struct Child {
     pub(crate) reported: Vec<crate::child::drop_report::PartKey>,
     /// What the spawn that made this child was told about its teardowns.
     pub(crate) policy: SpawnPolicy,
+    /// The hold of a child spawned held before its `execve`, until the suspended spawn takes it.
+    #[cfg(target_os = "linux")]
+    pub(crate) hold: Option<crate::child::spawn::hold::Hold>,
 }
 
 /// What a commit fails with when the disarm of `kill_on_drop` was refused, sync and async alike: the
@@ -244,6 +247,8 @@ impl Child {
             #[cfg(unix)]
             reported: Vec::new(),
             policy,
+            #[cfg(target_os = "linux")]
+            hold: None,
         }
     }
 

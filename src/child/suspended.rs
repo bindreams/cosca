@@ -25,7 +25,10 @@ pub(crate) mod platform;
 #[cfg(target_os = "macos")]
 #[path = "suspended/macos.rs"]
 pub(crate) mod platform;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+#[path = "suspended/linux.rs"]
+pub(crate) mod platform;
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[path = "suspended/unsupported.rs"]
 pub(crate) mod platform;
 
@@ -35,12 +38,12 @@ pub(crate) mod platform;
 pub enum SuspendMode {
     /// Whatever this OS offers that keeps the promises every mode keeps: the child's identity and
     /// containment can be read before the program runs, and the program runs only after `resume`.
-    /// Windows: `StartSuspended`. Other platforms: [`Error::Unsupported`].
+    /// Windows: `StartSuspended`. Linux: `HoldBeforeExec`. Other platforms: [`Error::Unsupported`].
     #[default]
     Portable,
     /// The program is loaded and stopped before its first instruction. Windows, macOS.
     StartSuspended,
-    /// The child stops before `exec`, on a pipe only this process holds. No platform offers it yet.
+    /// The child waits before `exec` until this process releases it. Linux.
     HoldBeforeExec,
 }
 
@@ -50,7 +53,7 @@ pub enum SuspendMode {
 pub enum Suspension {
     /// The program is loaded and stopped before its first instruction; `resume` lets it run.
     StartSuspended,
-    /// The child waits before `exec` on a pipe only this process holds; `resume` lets it `exec`.
+    /// The child waits before `exec` until this process releases it; `resume` lets it `exec`.
     HoldBeforeExec,
 }
 
@@ -62,7 +65,8 @@ pub enum Suspension {
 /// opt-out applies to the [`Child`] `resume` returns.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
+/// Linux the held child never runs its program.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -88,11 +92,11 @@ impl Command {
     /// [`resume`](SuspendedChild::resume) it. [`suspension`](SuspendedChild::suspension) says how
     /// the child is held.
     ///
-    /// | `mode` | Windows | macOS | Other platforms |
-    /// | --- | --- | --- | --- |
-    /// | [`Portable`](SuspendMode::Portable) | [`Suspension::StartSuspended`] | [`Error::Unsupported`] | [`Error::Unsupported`] |
-    /// | [`StartSuspended`](SuspendMode::StartSuspended) | [`Suspension::StartSuspended`] | [`Suspension::StartSuspended`] | [`Error::Unsupported`] |
-    /// | [`HoldBeforeExec`](SuspendMode::HoldBeforeExec) | [`Error::Unsupported`] | [`Error::Unsupported`] | [`Error::Unsupported`] |
+    /// | `mode` | Windows | macOS | Linux | Other platforms |
+    /// | --- | --- | --- | --- | --- |
+    /// | [`Portable`](SuspendMode::Portable) | [`Suspension::StartSuspended`] | [`Error::Unsupported`] | [`Suspension::HoldBeforeExec`] | [`Error::Unsupported`] |
+    /// | [`StartSuspended`](SuspendMode::StartSuspended) | [`Suspension::StartSuspended`] | [`Suspension::StartSuspended`] | [`Error::Unsupported`] | [`Error::Unsupported`] |
+    /// | [`HoldBeforeExec`](SuspendMode::HoldBeforeExec) | [`Error::Unsupported`] | [`Error::Unsupported`] | [`Suspension::HoldBeforeExec`] | [`Error::Unsupported`] |
     ///
     /// A mode this OS does not offer is refused before the command is touched, with an `op` that
     /// names the mode.
@@ -145,6 +149,44 @@ impl Command {
     /// A child sent nothing **stays frozen until someone kills or continues it**;
     /// its recorded [`id`](SuspendedChild::id) names it.
     ///
+    /// # Linux
+    ///
+    /// The child is made as [`spawn`](Self::spawn) makes it, and runs every step `spawn`'s child runs
+    /// before its `execve` (stdio, directory, process group, containment). Then, in place of the
+    /// `execve`, it waits until this process releases it; `spawn_suspended_with` returns once it waits.
+    /// [`resume`](SuspendedChild::resume) releases it and returns once the `execve` has happened, or
+    /// fails with the error `spawn` gives for an `execve` that failed. The program gets the argv,
+    /// environment, directory, descriptors and signal dispositions, mask and pending signals that
+    /// `spawn` gives it.
+    ///
+    /// **If this process dies while the child is held, the child never runs its program.**
+    ///
+    /// A signal sent to a held child acts as it would on the program at its first instruction: one
+    /// whose default ends a process ends it, even if this process catches it. A held child that ends
+    /// so fails `resume`. A held child that something stops (`SIGSTOP`, or `SIGTSTP` from a terminal)
+    /// holds `spawn_suspended_with`, or `resume`, until it is continued.
+    ///
+    /// A held child is a copy-on-write image of this process: its memory grows with every page this
+    /// process writes while it is held.
+    ///
+    /// The spawn needs `pidfd_open` of this process and `/proc`, which `spawn` does not: a seccomp
+    /// profile that refuses `pidfd_open`, or an `openat2` refusal that leaves `/proc` unopened, is
+    /// [`Error::Unsupported`], with no child made.
+    ///
+    /// Two limits:
+    ///
+    /// - **A program reached through a close-on-exec descriptor:** the held child closes this
+    ///   process's close-on-exec descriptors before it waits, as the `execve` would close them. It
+    ///   keeps the one a program path names as `/proc/self/fd/N`, `/proc/thread-self/fd/N` or
+    ///   `/dev/fd/N`, with or without more path after it. A program that reaches such a descriptor
+    ///   any other way (a symlink into `/proc/self/fd`, a relative path under such a directory) fails
+    ///   at `resume` with the `execve`'s `ENOENT`, not started. Use one of the forms above, or clear
+    ///   `FD_CLOEXEC` on the descriptor.
+    /// - **This process's `exec`:** do not exec this process while a `SuspendedChild` is alive;
+    ///   resume or drop it first. If a process forked from this one without exec, not by cosca, is
+    ///   alive then, the child stays held, never running its program, until that process ends or the
+    ///   child is killed by its recorded id.
+    ///
     /// # Errors
     ///
     /// As [`spawn`](Self::spawn), the refusal of a mode this OS does not offer, and one more that
@@ -157,8 +199,10 @@ impl Command {
     /// that was seen running, or whose state could not be read, is torn down, and the spawn fails
     /// with [`Error::MayHaveStarted`]. A kill still in flight at that read may let the spawn return
     /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
-    /// A suspended spawn with [`elevate`](Self::elevate) is [`Error::Unsupported`] on every platform,
-    /// even for an already-elevated caller.
+    /// On Linux, a child that ends before it waits fails the spawn as `spawn`'s child does, with the
+    /// same error; one whose state could not be read is torn down, and the spawn fails with
+    /// [`Error::MayHaveStarted`]. A suspended spawn with [`elevate`](Self::elevate) is
+    /// [`Error::Unsupported`] on every platform, even for an already-elevated caller.
     ///
     /// [`Strongest`]: crate::ContainMode::Strongest
     /// [`BestEffort`]: crate::ContainMode::BestEffort
@@ -217,10 +261,16 @@ impl SuspendedChild {
     /// [`Error::MayHaveStarted`] when the resume failed or only partly happened (a thread that
     /// something else also suspended stays suspended), or, on Windows, when the command had
     /// `kill_on_drop(false)` and the job refused the disarm (the cause is then [`Error::Io`]). The
-    /// child is then torn down and the error's `fate` says how. A child killed by something else
-    /// *before* the call is this error too, on macOS only one that had already exited when the
-    /// `SIGCONT` was sent: a kill still in flight may give `Ok`, and shows in [`Child::wait`]. On
-    /// macOS the resume also fails when the send failed.
+    /// child is then torn down and the error's `fate` says how. On Windows and macOS, a child killed
+    /// by something else *before* the call is this error too, on macOS only one that had already
+    /// exited when the `SIGCONT` was sent: a kill still in flight may give `Ok`, and shows in
+    /// [`Child::wait`]. On macOS the resume also fails when the send failed.
+    ///
+    /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it: the
+    /// `execve`'s error (the file removed or made unexecutable since the spawn), or a child that ended
+    /// before its `execve` (killed before or during the call). It is not wrapped in
+    /// [`Error::MayHaveStarted`], and the child has been reaped. `Ok` means the `execve` happened, or
+    /// the child was killed right before it, which then shows in [`Child::wait`].
     ///
     /// If the kill is refused and the child still runs, `unreaped` depends on the arm. After a failed
     /// release it is `None`: the child is left and warned, with `fate` `Running`, since its initial
@@ -385,3 +435,7 @@ pub(crate) mod suspended_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "suspended_macos_tests.rs"]
 pub(crate) mod suspended_macos_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "suspended_linux_tests.rs"]
+mod suspended_linux_tests;

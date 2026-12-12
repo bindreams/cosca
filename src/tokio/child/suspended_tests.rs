@@ -1474,3 +1474,170 @@ mod on_macos {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+mod on_linux {
+    //! The async resume of a held child, which waits for the child's `execve` after the release. The
+    //! program is `/usr/bin/touch <marker>`: the marker exists once it has run, and never before. Each
+    //! child is stopped while held, so that its `execve` waits until the test continues it.
+
+    use std::cell::Cell;
+    use std::future::Future as _;
+    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    use rustix::process::{pidfd_open, Pid, PidfdFlags};
+
+    use super::{answered_at_once, Console, SuspendedChild};
+    use crate::child::spawn::hold::hold_tests::until;
+    use crate::tokio::Command;
+    use crate::wait::block_probe::on_each_block;
+
+    /// A spawn of `/usr/bin/touch marker`.
+    fn touch(marker: &Path) -> Command {
+        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+        cmd.args([Path::new("/usr/bin/touch"), marker]);
+        cmd
+    }
+
+    /// A temporary directory, and the path of the marker [`touch`] makes in it.
+    fn marker() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        (dir, marker)
+    }
+
+    fn runtime() -> ::tokio::runtime::Runtime {
+        ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the runtime")
+    }
+
+    fn signal(pidfd: &OwnedFd, signal: libc::c_int) {
+        crate::identity::pidfd_send_signal(pidfd.as_fd(), signal, 0)
+            .unwrap_or_else(|e| panic!("pidfd_send_signal({signal}): {e}"));
+    }
+
+    /// Whether the process `pid` is stopped, as its `/proc/<pid>/stat` state says.
+    fn stopped(pid: u32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read the child's stat");
+        let (_, after_name) = stat.rsplit_once(')').expect("a stat line");
+        after_name.trim_start().starts_with('T')
+    }
+
+    /// A held spawn of `touch marker` made on `rt`, stopped (`SIGSTOP`) and seen stopped, and a pidfd of
+    /// it.
+    fn held_and_stopped(rt: &::tokio::runtime::Runtime, cmd: &mut Command) -> (SuspendedChild, OwnedFd) {
+        let held = rt.block_on(cmd.spawn_suspended()).expect("the held spawn");
+        let pidfd = pidfd_open(
+            Pid::from_raw(held.pid() as i32).expect("a positive pid"),
+            PidfdFlags::empty(),
+        )
+        .expect("pidfd_open of the held child");
+        signal(&pidfd, libc::SIGSTOP);
+        let pid = held.pid();
+        until(|| stopped(pid).then_some(()));
+        (held, pidfd)
+    }
+
+    /// Arms a hook on this thread that, at each block, notes it in the returned cell and continues the
+    /// child of `pidfd`.
+    fn continue_at_each_block(pidfd: &OwnedFd) -> (crate::wait::block_probe::Armed, Rc<Cell<bool>>) {
+        let blocked = Rc::new(Cell::new(false));
+        let pidfd = pidfd.try_clone().expect("dup the pidfd");
+        let armed = on_each_block({
+            let blocked = Rc::clone(&blocked);
+            move |_| {
+                blocked.set(true);
+                signal(&pidfd, libc::SIGCONT);
+            }
+        });
+        (armed, blocked)
+    }
+
+    /// Inside a runtime, the wait for the held child's `execve` blocks no thread: a poll of `resume`
+    /// whose child cannot exec yet (it is stopped) is pending, and nothing blocked. Once the child is
+    /// continued, the same future gives the child, whose program ran.
+    ///
+    /// Mutant: the wait runs the sync drive inside a runtime (the poll blocks; the hook continues the
+    /// child, and the poll is ready).
+    #[skuld::test]
+    fn a_held_resume_inside_a_runtime_blocks_no_thread() {
+        let rt = runtime();
+        let (_dir, marker) = marker();
+        let (held, pidfd) = held_and_stopped(&rt, &mut touch(&marker));
+        let (_armed, blocked) = continue_at_each_block(&pidfd);
+
+        let mut resume = std::pin::pin!(held.resume());
+        {
+            let _entered = rt.enter();
+            let polled = resume.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_pending(), "the resume answered before the child's execve");
+        }
+        assert!(!blocked.get(), "the resume blocked the runtime's thread");
+
+        signal(&pidfd, libc::SIGCONT);
+        let mut child = rt.block_on(resume).expect("resume");
+        assert!(rt.block_on(child.wait()).expect("wait").success());
+        assert!(marker.exists(), "the program ran after resume");
+    }
+
+    /// Outside any runtime, the wait for the held child's `execve` blocks the calling thread, and the
+    /// resume succeeds: the hook continues the child at the block.
+    ///
+    /// Mutant: the wait runs the tokio drive outside a runtime (it panics with no reactor).
+    #[skuld::test]
+    fn a_held_resume_outside_a_runtime_succeeds() {
+        let rt = runtime();
+        let (_dir, marker) = marker();
+        let (held, pidfd) = held_and_stopped(&rt, &mut touch(&marker));
+
+        let resumed = std::thread::spawn(move || {
+            let (_armed, blocked) = continue_at_each_block(&pidfd);
+            let resumed = answered_at_once(held.resume());
+            assert!(blocked.get(), "the resume did not wait for the stopped child's execve");
+            resumed
+        })
+        .join()
+        .expect("the resuming thread");
+
+        let mut child = resumed.expect("resume");
+        assert!(rt.block_on(child.wait()).expect("wait").success());
+        assert!(marker.exists(), "the program ran after resume");
+    }
+
+    /// A `resume` future dropped after its release, while it waits for the `execve`, drops the child it
+    /// holds, still armed whatever `kill_on_drop` asked: the drop kills and reaps it, and its program never
+    /// runs.
+    ///
+    /// Mutant: `resume` applies `kill_on_drop(false)` before the wait (the dropped child is left held).
+    #[skuld::test]
+    fn a_resume_future_dropped_after_its_send_kills_the_child() {
+        let rt = runtime();
+        let (_dir, marker) = marker();
+        let mut cmd = touch(&marker);
+        cmd.kill_on_drop(false);
+        let (held, pidfd) = held_and_stopped(&rt, &mut cmd);
+
+        let mut resume = Box::pin(held.resume());
+        {
+            let _entered = rt.enter();
+            let polled = resume.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(
+                matches!(polled, Poll::Pending),
+                "the resume answered before the child's execve"
+            );
+        }
+        drop(resume);
+
+        let ended = crate::os_process::poll::is_readable(pidfd.as_fd()).expect("look at the child's pidfd");
+        if !ended {
+            signal(&pidfd, libc::SIGKILL);
+        }
+        assert!(ended, "the dropped resume left its child alive");
+        assert!(!marker.exists(), "the program never ran");
+    }
+}

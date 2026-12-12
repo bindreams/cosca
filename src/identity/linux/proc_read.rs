@@ -170,7 +170,6 @@ impl ProcDir {
     /// close-on-exec: its own descriptor, or a dup of it, which shares the open file description and
     /// so is the same proven root. `Err` is the dup's (`EMFILE` when no number below the descriptor
     /// limit is left), after which this `/proc` is closed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn consumes it"))]
     pub(crate) fn moved_off(self, keep_off: &[RawFd]) -> io::Result<ProcDir> {
         crate::above_stdio::above_stdio_avoiding(self.0, keep_off).map(ProcDir)
     }
