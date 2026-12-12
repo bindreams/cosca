@@ -3,9 +3,6 @@
 //!
 //! The logic lives once, in functions that take `&dyn Kernel`; every production caller passes
 //! `&HostKernel`. Reads no test answers for stay raw until a test needs them.
-//!
-//! What this kernel has is a fact of the host that no call changes: each such capability is a
-//! method, which [`HostKernel`] asks once and keeps, and a test states.
 
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::OnceLock;
@@ -30,9 +27,17 @@ pub(crate) trait Kernel: Sync {
     fn pidfd_open(&self, target: Pid, flags: PidfdFlags) -> Result<OwnedFd, Errno>;
 
     /// The inode of the pidfd `fd` on pidfs (Linux 6.9+), where it is one per process: `Some`.
-    /// `None` for a pidfd with no inode of its own, which an older kernel hands out. `fstatfs`
-    /// names the filesystem, then `fstat` the inode.
+    /// `None` for a pidfd with no inode of its own, which an older kernel hands out. The kind is
+    /// [`host_pidfs`](Self::host_pidfs); the inode is then an `fstat`.
     fn pidfs_ino(&self, fd: BorrowedFd<'_>) -> Result<Option<u64>, Errno>;
+
+    /// Whether this host's pidfds are pidfs, as `fstatfs` of the pidfd `fd` names its filesystem. It
+    /// reads no inode.
+    fn host_pidfs(&self, fd: BorrowedFd<'_>) -> Result<bool, Errno>;
+
+    /// The answer [`host_pidfs`](Self::host_pidfs) keeps for this host, if one is kept. `None`
+    /// until an ask is answered. Makes no call.
+    fn pidfs_kept(&self) -> Option<bool>;
 
     /// `ProcDir::open`: `openat2` of `/proc`, proven procfs's root.
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure>;
@@ -101,6 +106,9 @@ pub(crate) enum Support {
 /// The real kernel. A capability is kept from the first definitive answer; a refusal is that call's
 /// answer and is never kept (a policy may refuse one pidfd and not another).
 pub(crate) struct HostKernel;
+
+/// Whether [`HostKernel::pidfs_ino`]'s kernel hands out pidfds on pidfs, once a read answered.
+static PIDFS: OnceLock<bool> = OnceLock::new();
 
 /// Whether [`HostKernel::pidfd_info`]'s kernel has it, once it answered.
 static PIDFD_INFO: OnceLock<bool> = OnceLock::new();
@@ -190,10 +198,22 @@ impl Kernel for HostKernel {
     }
 
     fn pidfs_ino(&self, fd: BorrowedFd<'_>) -> Result<Option<u64>, Errno> {
-        if fstatfs(fd)?.f_type as i64 != PID_FS_MAGIC {
+        if !self.host_pidfs(fd)? {
             return Ok(None);
         }
         Ok(Some(fstat(fd)?.st_ino as u64))
+    }
+
+    fn host_pidfs(&self, fd: BorrowedFd<'_>) -> Result<bool, Errno> {
+        if let Some(&kept) = PIDFS.get() {
+            return Ok(kept);
+        }
+        let shown = fstatfs(fd)?.f_type as i64 == PID_FS_MAGIC;
+        Ok(*PIDFS.get_or_init(|| shown))
+    }
+
+    fn pidfs_kept(&self) -> Option<bool> {
+        PIDFS.get().copied()
     }
 
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure> {
@@ -313,6 +333,8 @@ fn waitid_record(fd: BorrowedFd<'_>, options: WaitIdOptions) -> Result<Option<Re
 forward_kernel! {
     fn pidfd_open(&self, target: Pid, flags: PidfdFlags) -> Result<OwnedFd, Errno>;
     fn pidfs_ino(&self, fd: BorrowedFd<'_>) -> Result<Option<u64>, Errno>;
+    fn host_pidfs(&self, fd: BorrowedFd<'_>) -> Result<bool, Errno>;
+    fn pidfs_kept(&self) -> Option<bool>;
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure>;
     fn read(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;
     fn read_link(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;

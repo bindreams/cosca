@@ -1289,6 +1289,14 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
         HostKernel.pidfs_ino(fd)
     }
 
+    fn host_pidfs(&self, fd: std::os::fd::BorrowedFd<'_>) -> Result<bool, rustix::io::Errno> {
+        HostKernel.host_pidfs(fd)
+    }
+
+    fn pidfs_kept(&self) -> Option<bool> {
+        HostKernel.pidfs_kept()
+    }
+
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure> {
         HostKernel.open_proc()
     }

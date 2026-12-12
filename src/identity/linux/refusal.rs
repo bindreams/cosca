@@ -32,7 +32,7 @@ impl FailedCall {
         }
     }
 
-    /// A read of a pidfd's inode that answered `errno`.
+    /// A read of a pidfd's inode, or of whether it is on pidfs, that answered `errno`.
     pub(crate) const fn pidfs_ino(errno: Errno) -> FailedCall {
         FailedCall {
             call: Call::PidfsIno,

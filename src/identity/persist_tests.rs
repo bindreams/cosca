@@ -24,7 +24,6 @@ fn linux_scope() -> Scope {
     Scope {
         boot_id: Some("36c39237-f06e-4e88-a74d-ea99d42b817c".into()),
         pid_ns: Some(4_026_531_836),
-        token_kind: Some(TokenKind::Pidfs),
     }
 }
 
@@ -300,7 +299,6 @@ fn a_scope_mismatch_names_the_values_that_diverged() {
     let live = Scope {
         boot_id: Some("11111111-2222-3333-4444-555555555555".into()),
         pid_ns: Some(4_026_539_999),
-        token_kind: Some(TokenKind::Ticks),
     };
     let e = reject(&linux_record(), &live, RecordErrorKind::ForeignBootSession);
     let rendered = e.to_string();
@@ -319,48 +317,33 @@ fn a_scope_mismatch_names_the_values_that_diverged() {
     assert!(rendered.contains("4026539999"), "and the live one: {rendered}");
     assert!(rendered.contains("4242"), "and the pid: {rendered}");
     assert!(rendered.contains("pidfs"), "the record's kind of token: {rendered}");
-    assert!(rendered.contains("ticks"), "and the live host's: {rendered}");
 }
 
+/// A record of this boot names this kernel's kind of token, so either kind this build knows
+/// validates: the boot check has already decided it.
+///
+/// Mutant: one of the kinds is refused.
 #[skuld::test]
-fn a_record_of_the_other_kind_of_token_is_rejected() {
-    // A pidfs inode is no starttime: compared with each other they would alias.
-    for (record_kind, host_kind) in [
-        (TokenKind::Pidfs, TokenKind::Ticks),
-        (TokenKind::Ticks, TokenKind::Pidfs),
-    ] {
+fn a_record_of_either_known_kind_of_token_validates() {
+    for kind in [TokenKind::Pidfs, TokenKind::Ticks] {
         let mut r = linux_record();
-        r.token_kind = Some(record_kind.clone());
-        let scope = Scope {
-            token_kind: Some(host_kind.clone()),
-            ..linux_scope()
-        };
+        r.token_kind = Some(kind.clone());
         assert_eq!(
-            validate(&r, &Platform::Linux, &scope),
-            Err(RecordErrorKind::ForeignTokenKind),
-            "{record_kind:?} record on a {host_kind:?} host"
+            validate(&r, &Platform::Linux, &linux_scope()),
+            Ok((4242, 162_431_157)),
+            "{kind:?}"
         );
     }
 }
 
+/// Mutant: a kind this build does not know validates.
 #[skuld::test]
-fn a_record_of_the_same_kind_of_token_validates() {
-    let mut r = linux_record();
-    r.token_kind = Some(TokenKind::Ticks);
-    let scope = Scope {
-        token_kind: Some(TokenKind::Ticks),
-        ..linux_scope()
-    };
-    assert_eq!(validate(&r, &Platform::Linux, &scope), Ok((4242, 162_431_157)));
-}
-
-#[skuld::test]
-fn an_unknown_kind_of_token_is_rejected_as_foreign() {
+fn an_unknown_kind_of_token_is_rejected_as_unknown() {
     let mut r = linux_record();
     r.token_kind = Some(TokenKind::Other("tsc".into()));
     assert_eq!(
         validate(&r, &Platform::Linux, &linux_scope()),
-        Err(RecordErrorKind::ForeignTokenKind)
+        Err(RecordErrorKind::UnknownTokenKind)
     );
 }
 
@@ -379,7 +362,7 @@ fn a_linux_record_without_a_kind_of_token_is_rejected() {
 #[skuld::test]
 fn the_kind_of_token_is_checked_after_the_pid_namespace() {
     let mut r = linux_record();
-    r.token_kind = Some(TokenKind::Ticks);
+    r.token_kind = Some(TokenKind::Other("tsc".into()));
     let scope = Scope {
         pid_ns: Some(1),
         ..linux_scope()
@@ -607,13 +590,9 @@ fn an_unreadable_boot_session_is_reported_with_its_path_and_cause() {
     // cannot fail at all, and the pure mapping is covered by
     // `a_scope_read_failure_keeps_the_path_and_the_cause`.
     let missing = std::path::Path::new("/proc/cosca-no-such-boot-id");
-    let err = crate::identity::backend::session_scope_at(
-        &crate::identity::HostKernel,
-        missing,
-        std::path::Path::new("/proc/self/ns/pid"),
-    )
-    .map_err(scope_error)
-    .expect_err("a nonexistent path must fail");
+    let err = crate::identity::backend::session_scope_at(missing, std::path::Path::new("/proc/self/ns/pid"))
+        .map_err(scope_error)
+        .expect_err("a nonexistent path must fail");
     let Error::IdentityRecord { kind, detail, source } = &err else {
         panic!("expected Error::IdentityRecord, got {err:?}");
     };
@@ -635,96 +614,41 @@ fn a_blank_boot_id_is_refused_rather_than_stored() {
     let dir = tempfile::tempdir().expect("tempdir");
     let blank = dir.path().join("boot_id");
     std::fs::write(&blank, "\n").expect("write");
-    let err = crate::identity::backend::session_scope_at(
-        &crate::identity::HostKernel,
-        &blank,
-        std::path::Path::new("/proc/self/ns/pid"),
-    )
-    .map_err(scope_error)
-    .expect_err("a blank boot_id must be refused");
+    let err = crate::identity::backend::session_scope_at(&blank, std::path::Path::new("/proc/self/ns/pid"))
+        .map_err(scope_error)
+        .expect_err("a blank boot_id must be refused");
     let Error::IdentityRecord { kind, .. } = &err else {
         panic!("expected Error::IdentityRecord, got {err:?}");
     };
     assert_eq!(*kind, RecordErrorKind::ScopeUnreadable);
 }
 
-/// The host's kind of token is read from its own pidfd. A host that refuses `pidfd_open` to this
-/// process cannot say, and neither a record can be written nor one checked: `ScopeUnreadable`
-/// naming `pidfd_open`.
+/// A process that `pidfd_open` refuses to itself (a seccomp filter) writes a record and restores it:
+/// neither direction reads a pidfd.
+///
+/// Mutant: the scope reads this process's own pidfd (`ScopeUnreadable`).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_host_whose_own_pidfd_cannot_be_opened_has_no_scope() {
-    let kernel = crate::identity::FakeKernel::new().on_pidfd_open(std::process::id(), Err(rustix::io::Errno::PERM));
-    let err = crate::identity::backend::session_scope_at(
-        &kernel,
-        std::path::Path::new("/proc/sys/kernel/random/boot_id"),
-        std::path::Path::new("/proc/self/ns/pid"),
-    )
-    .map_err(scope_error)
-    .expect_err("a refused pidfd_open must fail the scope");
-    let Error::IdentityRecord { kind, detail, source } = &err else {
-        panic!("expected Error::IdentityRecord, got {err:?}");
-    };
-    assert_eq!(*kind, RecordErrorKind::ScopeUnreadable);
-    assert!(detail.contains("pidfd_open"), "{detail}");
-    assert_eq!(
-        crate::error::first_os_code(&**source.as_ref().expect("cause preserved")),
-        Some(libc::EPERM)
-    );
+fn a_record_is_written_and_restored_where_pidfd_open_is_refused() {
+    let me = ProcessId::current();
+    let (written, restored) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM);
+                let written = me.to_record();
+                let restored = written.as_ref().ok().map(ProcessId::try_from);
+                (written, restored)
+            })
+            .join()
+            .expect("the filtered thread")
+    });
+    assert!(written.is_ok(), "{written:?}");
+    assert!(matches!(restored, Some(Ok(back)) if back == me), "{restored:?}");
 }
 
-/// A host whose own pidfd's inode cannot be read has no scope either, and the error names that read,
-/// not `pidfd_open`, with its errno.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn a_host_whose_own_pidfs_ino_cannot_be_read_has_no_scope() {
-    let (pidfd, _writer) = std::io::pipe().expect("a pipe");
-    let kernel = crate::identity::FakeKernel::new()
-        .on_pidfd_open(std::process::id(), Ok(pidfd.into()))
-        .on_pidfs_ino(std::process::id(), Err(rustix::io::Errno::BADF));
-    let err = crate::identity::backend::session_scope_at(
-        &kernel,
-        std::path::Path::new("/proc/sys/kernel/random/boot_id"),
-        std::path::Path::new("/proc/self/ns/pid"),
-    )
-    .map_err(scope_error)
-    .expect_err("a failed inode read must fail the scope");
-    let Error::IdentityRecord { kind, detail, source } = &err else {
-        panic!("expected Error::IdentityRecord, got {err:?}");
-    };
-    assert_eq!(*kind, RecordErrorKind::ScopeUnreadable);
-    assert!(
-        detail.contains("pidfs_ino") && !detail.contains("pidfd_open"),
-        "{detail}"
-    );
-    assert_eq!(
-        crate::error::first_os_code(&**source.as_ref().expect("cause preserved")),
-        Some(libc::EBADF)
-    );
-}
-
-/// The kind a pidfd shows is the kind of the scope: pidfs says `pidfs`, a pidfd with no inode
-/// says `ticks`.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn the_scope_names_the_kind_of_token_the_hosts_pidfds_give() {
-    let (pidfd, _writer) = std::io::pipe().expect("a pipe");
-    for (answer, kind) in [(Some(5), TokenKind::Pidfs), (None, TokenKind::Ticks)] {
-        let kernel = crate::identity::FakeKernel::new()
-            .on_pidfd_open(std::process::id(), Ok(pidfd.try_clone().expect("dup").into()))
-            .on_pidfs_ino(std::process::id(), Ok(answer));
-        let scope = crate::identity::backend::session_scope_at(
-            &kernel,
-            std::path::Path::new("/proc/sys/kernel/random/boot_id"),
-            std::path::Path::new("/proc/self/ns/pid"),
-        )
-        .expect("the scope reads");
-        assert_eq!(scope.token_kind, Some(kind));
-    }
-}
-
-/// A record names the kind of the id it holds, whatever the host's kind is; the host's kind is
-/// what the way back checks. Mutant: "the record is written with the host's kind".
+/// A record names the kind of the id it holds and restores into an id of that kind.
+///
+/// Mutants: the record is written with one kind for both; a record restores into the other kind.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_record_names_its_ids_own_kind_and_restores_into_it() {
@@ -732,31 +656,12 @@ fn a_record_names_its_ids_own_kind_and_restores_into_it() {
 
     for (key, kind) in [(Key::Pidfs(77), TokenKind::Pidfs), (Key::Ticks(77), TokenKind::Ticks)] {
         let id = ProcessId::from_parts_for_test(4242, key);
-        let scope = Scope {
-            token_kind: Some(kind.clone()),
-            ..linux_scope()
-        };
-        let record = record_from(&id, Ok(scope.clone())).expect("a record");
+        let record = record_from(&id, Ok(linux_scope())).expect("a record");
         assert_eq!(record.token, 77);
         assert_eq!(record.token_kind, Some(kind));
-        assert_eq!(restore(&record, &Platform::Linux, Ok(scope)).expect("restores"), id);
+        assert_eq!(
+            restore(&record, &Platform::Linux, Ok(linux_scope())).expect("restores"),
+            id
+        );
     }
-    let id = ProcessId::from_parts_for_test(4242, Key::Pidfs(77));
-    let ticks_host = Scope {
-        token_kind: Some(TokenKind::Ticks),
-        ..linux_scope()
-    };
-    let record = record_from(&id, Ok(ticks_host.clone())).expect("a record");
-    assert_eq!(record.token_kind, Some(TokenKind::Pidfs));
-    let err = restore(&record, &Platform::Linux, Ok(ticks_host)).expect_err("another kind of host");
-    assert!(
-        matches!(
-            err,
-            Error::IdentityRecord {
-                kind: RecordErrorKind::ForeignTokenKind,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
 }

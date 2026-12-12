@@ -44,6 +44,8 @@ pub(crate) struct FakeKernel<'a> {
     /// What every peek answers when no row of `peeks` does.
     every_peek: Option<Result<Option<Record>, Errno>>,
     consumes: Mutex<WaitRows>,
+    host_pidfs: Capability<Result<bool, Errno>>,
+    pidfs_kept: Capability<Option<bool>>,
     pidfd_info: Capability<Support>,
     pidfd_info_kept: Capability<Option<bool>>,
     pidfd_group_signal: Capability<bool>,
@@ -66,13 +68,11 @@ impl<T> Drop for StatedCapability<'_, T> {
     }
 }
 
-/// States `answer` in `slot`.
 fn state_capability<T>(slot: &Capability<T>, answer: T) -> StatedCapability<'_, T> {
     let before = slot.lock().expect("no panic holds the capability").replace(answer);
     StatedCapability { slot, before }
 }
 
-/// `slot`'s stated answer, else `real`'s.
 fn ask_capability<T: Copy>(slot: &Capability<T>, real: impl FnOnce() -> T) -> T {
     let stated = *slot.lock().expect("no panic holds the capability");
     stated.unwrap_or_else(real)
@@ -227,10 +227,24 @@ impl<'a> FakeKernel<'a> {
             peeks: Mutex::new(Vec::new()),
             every_peek: None,
             consumes: Mutex::new(Vec::new()),
+            host_pidfs: Mutex::new(None),
+            pidfs_kept: Mutex::new(None),
             pidfd_info: Mutex::new(None),
             pidfd_info_kept: Mutex::new(None),
             pidfd_group_signal: Mutex::new(None),
         }
+    }
+
+    /// Every [`host_pidfs`](Kernel::host_pidfs) answers `answer`.
+    pub(crate) fn on_host_pidfs(self, answer: Result<bool, Errno>) -> Self {
+        *self.host_pidfs.lock().expect("no panic holds the capability") = Some(answer);
+        self
+    }
+
+    /// [`pidfs_kept`](Kernel::pidfs_kept) answers `kept`.
+    pub(crate) fn on_pidfs_kept(self, kept: Option<bool>) -> Self {
+        *self.pidfs_kept.lock().expect("no panic holds the capability") = Some(kept);
+        self
     }
 
     /// Every [`pidfd_info`](Kernel::pidfd_info) answers `answer`.
@@ -603,15 +617,17 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
-    /// Live `pid` on a host before Linux 6.9: its pidfd opens as `pidfd` and has no inode of its
-    /// own, so the process is told by its `/proc` `starttime`. Rows of its own that follow replace
-    /// these.
+    /// Live `pid` on a host before Linux 6.9: the host keeps that its pidfds are not pidfs, and
+    /// `pid`'s opens as `pidfd` and has no inode of its own, so the process is told by its `/proc`
+    /// `starttime`. Rows of its own that follow replace these.
     ///
     /// `pidfd` is what a send or a pidfd proof reaches: a stand-in (`/dev/null`) fits a row that stops
     /// before either; a row about what a proof reads of `pid`, or whom a signal hits, passes the
     /// process's own.
     pub(crate) fn live_without_pidfs(self, pid: u32, pidfd: OwnedFd) -> Self {
-        self.on_pidfd_open(pid, Ok(pidfd)).on_pidfs_ino(pid, Ok(None))
+        self.on_pidfs_kept(Some(false))
+            .on_pidfd_open(pid, Ok(pidfd))
+            .on_pidfs_ino(pid, Ok(None))
     }
 
     fn target(pid: u32) -> Pid {
@@ -720,6 +736,14 @@ impl Kernel for FakeKernel<'_> {
             Some((_, _, answer)) => *answer,
             None => self.real(&format!("pidfs_ino of {:?}", open.pid)).pidfs_ino(fd),
         }
+    }
+
+    fn host_pidfs(&self, fd: BorrowedFd<'_>) -> Result<bool, Errno> {
+        ask_capability(&self.host_pidfs, || self.real("host_pidfs").host_pidfs(fd))
+    }
+
+    fn pidfs_kept(&self) -> Option<bool> {
+        ask_capability(&self.pidfs_kept, || self.real("pidfs_kept").pidfs_kept())
     }
 
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure> {

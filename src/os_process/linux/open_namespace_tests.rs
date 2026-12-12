@@ -190,6 +190,14 @@ impl Kernel for PauseKernel<'_> {
         self.inner.pidfs_ino(fd)
     }
 
+    fn host_pidfs(&self, fd: std::os::fd::BorrowedFd<'_>) -> Result<bool, Errno> {
+        self.inner.host_pidfs(fd)
+    }
+
+    fn pidfs_kept(&self) -> Option<bool> {
+        self.inner.pidfs_kept()
+    }
+
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure> {
         self.inner.open_proc()
     }

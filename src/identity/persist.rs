@@ -17,7 +17,8 @@
 //!
 //! So the persisted form is an explicit, versioned, self-describing [`ProcessIdRecord`] and
 //! the only way back is [`TryFrom`], which rejects a record from another platform, another
-//! boot session, another pid namespace, another kind of token, or an unknown format version.
+//! boot session or another pid namespace, one with no kind of token or an unknown one, and an
+//! unknown format version.
 //!
 //! A restored `ProcessId` says nothing about whether the process is still there — ask
 //! [`ProcessId::exists`](super::ProcessId::exists) or
@@ -92,6 +93,14 @@ impl Platform {
             other => Platform::Other(other.to_owned()),
         }
     }
+
+    /// Whether this platform's records name a [`TokenKind`]: Linux has two kinds of token.
+    fn has_token_kinds(&self) -> bool {
+        match self {
+            Platform::Linux => true,
+            Platform::MacOs | Platform::Windows | Platform::Other(_) => false,
+        }
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -112,8 +121,7 @@ impl<'de> serde::Deserialize<'de> for Platform {
     }
 }
 
-/// What a Linux record's `token` is. The two kinds are never comparable, so a record of one is
-/// refused on a host of the other.
+/// What a Linux record's `token` is. The two kinds are never comparable.
 ///
 /// [`TokenKind::Other`] exists for the reason [`Platform::Other`] does: a record from a newer
 /// `cosca` with a kind this build does not know still *parses*, and validation refuses it.
@@ -216,8 +224,7 @@ pub struct ProcessIdRecord {
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub pid_ns: Option<u64>,
     /// Linux: what `token` is, the pidfd's inode (Linux 6.9+) or the `starttime` (below it). Tokens
-    /// of the two kinds are never comparable, so a record of one is refused on a host of the
-    /// other. `None` on Windows and macOS, which have one kind.
+    /// of the two kinds are never comparable. `None` on Windows and macOS, which have one kind.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub token_kind: Option<TokenKind>,
 }
@@ -228,8 +235,6 @@ pub struct ProcessIdRecord {
 pub(crate) struct Scope {
     pub(crate) boot_id: Option<String>,
     pub(crate) pid_ns: Option<u64>,
-    /// The kind of token this host's ids have: Linux `Pidfs` or `Ticks`.
-    pub(crate) token_kind: Option<TokenKind>,
 }
 
 impl Scope {
@@ -287,7 +292,7 @@ pub(crate) fn reject(record: &ProcessIdRecord, scope: &Scope, kind: RecordErrorK
         kind,
         detail: format!(
             "record v{} from {} for pid {} (boot_id {:?} vs live {:?}, pid_ns {:?} vs live {:?}, \
-             token_kind {:?} vs live {:?})",
+             token_kind {:?})",
             record.version,
             record.platform.as_str(),
             record.pid,
@@ -296,7 +301,6 @@ pub(crate) fn reject(record: &ProcessIdRecord, scope: &Scope, kind: RecordErrorK
             record.pid_ns,
             scope.pid_ns,
             record.token_kind.as_ref().map(TokenKind::as_str),
-            scope.token_kind.as_ref().map(TokenKind::as_str),
         ),
         source: None,
     }
@@ -311,6 +315,10 @@ pub(crate) fn reject(record: &ProcessIdRecord, scope: &Scope, kind: RecordErrorK
 /// The scope rule is one-sided by design: a field the host does not use (`None` in `scope`)
 /// is ignored in the record. Since the platform tag has already matched, the two sides
 /// always agree on which fields are in use.
+///
+/// The kind of token is not compared with the host's: a record of this boot was written on this
+/// kernel, which fixes the kind. On a platform with kinds, the record must name one this build
+/// knows.
 pub(crate) fn validate(
     record: &ProcessIdRecord,
     here: &Platform,
@@ -339,11 +347,11 @@ pub(crate) fn validate(
             Some(_) => {}
         }
     }
-    if let Some(live) = &scope.token_kind {
+    if here.has_token_kinds() {
         match &record.token_kind {
             None => return Err(RecordErrorKind::MissingTokenKind),
-            Some(saved) if saved != live => return Err(RecordErrorKind::ForeignTokenKind),
-            Some(_) => {}
+            Some(TokenKind::Other(_)) => return Err(RecordErrorKind::UnknownTokenKind),
+            Some(TokenKind::Pidfs | TokenKind::Ticks) => {}
         }
     }
     Ok((record.pid, record.token))

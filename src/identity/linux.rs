@@ -191,12 +191,13 @@ impl Key {
         }
     }
 
-    /// A key restored from a record's `token` of the kind the record names. The record was
-    /// validated against this host's kind first, so the kind is one of the two.
+    /// A key restored from a record's `token` of the kind the record names, which validation has
+    /// shown to be a kind this build knows. A record whose kind disagrees with its boot gives a key
+    /// of the other kind, which [`of_stat`]'s arms read as `Gone`.
     pub(super) fn restored(token: u64, kind: Option<&TokenKind>) -> Key {
         debug_assert!(
             matches!(kind, Some(TokenKind::Pidfs | TokenKind::Ticks)),
-            "a validated record names a kind of token, not {kind:?}"
+            "a validated record names a kind of token this build knows, not {kind:?}"
         );
         match kind {
             Some(TokenKind::Pidfs) => Key::Pidfs(token),
@@ -280,9 +281,9 @@ enum Opening {
 /// Opens `pid`.
 ///
 /// A pid that neither open takes with `EINVAL` is a reaped group leader whose number lives on as a
-/// process-group id (6.12), or a kernel with no `PIDFD_THREAD` (before 6.9). Which one is a fact
-/// about the host, so the host's own pidfd is asked: on pidfs the pid is no task (`Gone`, and
-/// `/proc` is not read, so a process that takes the number meanwhile is not misread as ticks), and
+/// process-group id (6.12), or a kernel with no `PIDFD_THREAD` (before 6.9). Which one is whether
+/// this host's pidfds are pidfs ([`host_is_pidfs`]). On pidfs the pid is no task (`Gone`, and
+/// `/proc` is not read, so a process that takes the number meanwhile is not misread as ticks);
 /// elsewhere `/proc` says.
 fn open(kernel: &dyn Kernel, pid: RawPid) -> Opening {
     let Some(target) = prove::target(pid) else {
@@ -293,13 +294,22 @@ fn open(kernel: &dyn Kernel, pid: RawPid) -> Opening {
         // `ENOENT` is the retry's: `open` retries only after `INVAL` or `ENOENT`, and `prove` takes
         // it as `Lost` too.
         Err(Errno::SRCH | Errno::NOENT) => NoPidfd::Gone,
-        Err(Errno::INVAL) => match own_pidfs_ino(kernel) {
-            Ok(Some(_)) => NoPidfd::Gone,
-            Ok(None) => NoPidfd::Ticks,
+        Err(Errno::INVAL) => match host_is_pidfs(kernel) {
+            Ok(true) => NoPidfd::Gone,
+            Ok(false) => NoPidfd::Ticks,
             Err(failed) => NoPidfd::Unknown(UnknownCause::of_call(failed)),
         },
         Err(e) => NoPidfd::Unknown(UnknownCause::of_call(FailedCall::pidfd_open(e))),
     })
+}
+
+/// Whether this host's pidfds are pidfs: the kept answer, else this process's own pidfd's.
+fn host_is_pidfs(kernel: &dyn Kernel) -> Result<bool, FailedCall> {
+    if let Some(kept) = kernel.pidfs_kept() {
+        return Ok(kept);
+    }
+    let pidfd = own_pidfd(kernel)?;
+    kernel.host_pidfs(pidfd.as_fd()).map_err(FailedCall::pidfs_ino)
 }
 
 /// Opens `pid` and asks its pidfd which kind of key the process has.
@@ -802,25 +812,18 @@ const PID_NS_PATH: &str = "/proc/self/ns/pid";
 ///
 /// `boot_id` scopes the token, which restarts at every boot (the jiffy counter, the pidfs inode
 /// counter); the `/proc/self/ns/pid` inode scopes the PID, because a container shares the host's
-/// `boot_id` (it is not namespaced) while numbering its processes independently; and the kind of
-/// token says whether the host's tokens are `pidfs` inodes or `starttime` ticks, which are not
-/// comparable. Any one alone would let a saved token be compared against an unrelated process.
+/// `boot_id` (it is not namespaced) while numbering its processes independently. Either alone
+/// would let a saved token be compared against an unrelated process.
 ///
-/// The first two reads are of the caller's own `/proc` entries, which no `hidepid` mount hides
-/// from the task itself; a failure there means `/proc` is not mounted at all. The kind is read from
-/// the caller's own pidfd, so a host that refuses `pidfd_open` to it has no scope either.
+/// Both reads are of the caller's own `/proc` entries, which no `hidepid` mount hides from the
+/// task itself; a failure there means `/proc` is not mounted at all.
 pub(super) fn session_scope() -> Result<Scope, ScopeReadError> {
-    session_scope_at(
-        &kernel::HostKernel,
-        std::path::Path::new(BOOT_ID_PATH),
-        std::path::Path::new(PID_NS_PATH),
-    )
+    session_scope_at(std::path::Path::new(BOOT_ID_PATH), std::path::Path::new(PID_NS_PATH))
 }
 
-/// [`session_scope`] through `kernel`, with the two `/proc` paths as parameters, so a test can
-/// point them at paths that really do not exist and exercise the failure without mocking a syscall.
+/// [`session_scope`] with the two `/proc` paths as parameters, so a test can point them at paths
+/// that really do not exist and exercise the failure without mocking a syscall.
 pub(super) fn session_scope_at(
-    kernel: &dyn Kernel,
     boot_id_path: &std::path::Path,
     pid_ns_path: &std::path::Path,
 ) -> Result<Scope, ScopeReadError> {
@@ -850,29 +853,21 @@ pub(super) fn session_scope_at(
             source,
         })?
         .ino();
-    let token_kind = own_token_kind(kernel).map_err(|failed| ScopeReadError {
-        path: format!("{} of this process", failed.name()),
-        source: std::io::Error::from(failed.errno()),
-    })?;
     Ok(Scope {
         boot_id: Some(boot_id.to_owned()),
         pid_ns: Some(pid_ns),
-        token_kind: Some(token_kind),
     })
 }
 
 /// The inode of this process's own pidfd: `Some` on pidfs, `None` where pidfds have none.
 fn own_pidfs_ino(kernel: &dyn Kernel) -> Result<Option<u64>, FailedCall> {
-    let pidfd = kernel
-        .pidfd_open(rustix::process::getpid(), PidfdFlags::empty())
-        .map_err(FailedCall::pidfd_open)?;
+    let pidfd = own_pidfd(kernel)?;
     kernel.pidfs_ino(pidfd.as_fd()).map_err(FailedCall::pidfs_ino)
 }
 
-/// The kind of [`Key`] this host's processes have, as a record names it.
-fn own_token_kind(kernel: &dyn Kernel) -> Result<TokenKind, FailedCall> {
-    Ok(match own_pidfs_ino(kernel)? {
-        Some(_) => TokenKind::Pidfs,
-        None => TokenKind::Ticks,
-    })
+/// A pidfd of this process.
+fn own_pidfd(kernel: &dyn Kernel) -> Result<std::os::fd::OwnedFd, FailedCall> {
+    kernel
+        .pidfd_open(rustix::process::getpid(), PidfdFlags::empty())
+        .map_err(FailedCall::pidfd_open)
 }

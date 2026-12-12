@@ -17,6 +17,95 @@ fn group_leader() -> (StdChild, OwnedFd) {
 
 // Capabilities -----
 
+/// This process's own pidfd: a pidfd that no identity read has asked about.
+fn own_pidfd() -> OwnedFd {
+    HostKernel
+        .pidfd_open(getpid(), PidfdFlags::empty())
+        .expect("this process opens")
+}
+
+/// What `fstatfs` says of `pidfd`, asked directly: whether it is on pidfs.
+fn on_pidfs(pidfd: &OwnedFd) -> bool {
+    rustix::fs::fstatfs(pidfd).expect("fstatfs of a pidfd").f_type as i64 == super::PID_FS_MAGIC
+}
+
+/// `ask` on a thread whose `fstatfs` answers `errno`.
+fn with_fstatfs_denied<T: Send>(errno: i32, ask: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_fstatfs_on_this_thread(errno);
+                ask()
+            })
+            .join()
+            .expect("the filtered thread")
+    })
+}
+
+/// `HostKernel::pidfs_ino` on a thread whose `fstatfs` answers `errno`.
+fn pidfs_ino_with_fstatfs_denied(pidfd: &OwnedFd, errno: i32) -> Result<Option<u64>, Errno> {
+    with_fstatfs_denied(errno, || HostKernel.pidfs_ino(pidfd.as_fd()))
+}
+
+/// `HostKernel::host_pidfs` on a thread whose `fstatfs` answers `errno`.
+fn host_pidfs_with_fstatfs_denied(pidfd: &OwnedFd, errno: i32) -> Result<bool, Errno> {
+    with_fstatfs_denied(errno, || HostKernel.host_pidfs(pidfd.as_fd()))
+}
+
+/// The host keeps whether its pidfds are pidfs from the first read of one, as `fstatfs` says it; the
+/// inode is the pidfd's own.
+///
+/// Mutants: the answer is not kept; the host keeps a constant.
+#[skuld::test]
+fn the_first_pidfs_read_keeps_whether_the_hosts_pidfds_are_pidfs() {
+    let pidfd = own_pidfd();
+    assert_eq!(HostKernel.pidfs_kept(), None, "no read has been made");
+    let read = HostKernel.pidfs_ino(pidfd.as_fd()).expect("a pidfd reads");
+    let expected = on_pidfs(&pidfd).then(|| rustix::fs::fstat(&pidfd).expect("fstat").st_ino as u64);
+    assert_eq!(read, expected);
+    assert_eq!(HostKernel.pidfs_kept(), Some(on_pidfs(&pidfd)));
+}
+
+/// The kind ask answers what `fstatfs` says and keeps it. A refusal is that ask's own answer and
+/// keeps nothing. Once the kind is kept, `pidfs_ino` reads the inode under a filter that refuses
+/// `fstatfs`: the ask and the read share the one store.
+///
+/// Mutants: the ask is not kept; a refusal is kept; `pidfs_ino` keeps a store of its own.
+#[skuld::test]
+fn the_kind_ask_answers_by_fstatfs_and_keeps_it_and_a_refusal_keeps_nothing() {
+    let pidfd = own_pidfd();
+    assert_eq!(host_pidfs_with_fstatfs_denied(&pidfd, libc::EACCES), Err(Errno::ACCESS));
+    assert_eq!(HostKernel.pidfs_kept(), None, "a refusal keeps nothing");
+    assert_eq!(HostKernel.host_pidfs(pidfd.as_fd()), Ok(on_pidfs(&pidfd)));
+    assert_eq!(HostKernel.pidfs_kept(), Some(on_pidfs(&pidfd)));
+    let ino = pidfs_ino_with_fstatfs_denied(&pidfd, libc::EACCES).expect("the kept kind needs no fstatfs");
+    assert_eq!(ino.is_some(), on_pidfs(&pidfd));
+}
+
+/// A host that refuses `fstatfs` (a seccomp filter) answers the refusal for that read and keeps
+/// nothing: a later read where `fstatfs` is allowed gets the kernel's own answer, and keeps it.
+///
+/// Mutants: a refusal reads as a pidfd with no inode; a refusal is kept.
+#[skuld::test]
+fn a_refused_pidfs_read_answers_its_errno_and_is_not_kept() {
+    let pidfd = own_pidfd();
+    assert_eq!(pidfs_ino_with_fstatfs_denied(&pidfd, libc::EACCES), Err(Errno::ACCESS));
+    assert_eq!(HostKernel.pidfs_kept(), None, "a refusal keeps nothing");
+    HostKernel.pidfs_ino(pidfd.as_fd()).expect("a pidfd reads");
+    assert_eq!(HostKernel.pidfs_kept(), Some(on_pidfs(&pidfd)));
+}
+
+/// Once the host keeps whether its pidfds are pidfs, a read asks no `fstatfs`: a thread that refuses
+/// it reads what the first read did.
+///
+/// Mutant: every read asks `fstatfs` (the kept answer is not read).
+#[skuld::test]
+fn a_kept_answer_needs_no_fstatfs() {
+    let pidfd = own_pidfd();
+    let first = HostKernel.pidfs_ino(pidfd.as_fd()).expect("a pidfd reads");
+    assert_eq!(pidfs_ino_with_fstatfs_denied(&pidfd, libc::EACCES), Ok(first));
+}
+
 /// An ioctl the kernel does not know (`ENOTTY`, `EINVAL`), or an answer without the cgroup id, is a
 /// kernel without `PIDFD_GET_INFO`; an id, or `ESRCH` (the task is reaped), one with it. Any other
 /// errno refused the ask, which carries it.

@@ -52,6 +52,19 @@ pub fn deny_openat2_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `fstatfs` fail with `errno` on the calling thread and every process it forks, as a seccomp
+/// profile or LSM that blocks it does.
+pub fn deny_fstatfs_on_this_thread(errno: i32) {
+    deny_syscall_on_this_thread(libc::SYS_fstatfs, errno);
+    // The filter answers before the descriptor is looked at.
+    let denied = rustix::fs::fstatfs(rustix::fs::CWD);
+    assert_eq!(
+        denied.map(drop).map_err(|e| e.raw_os_error()),
+        Err(errno),
+        "fstatfs must be denied with the requested errno"
+    );
+}
+
 /// Make `ioctl` with the request `request` fail with `errno`, as a seccomp profile or LSM that blocks
 /// one request does. Other requests are allowed.
 pub fn deny_ioctl_on_this_thread(request: u32, errno: i32) {

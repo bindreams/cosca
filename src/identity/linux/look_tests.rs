@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::process::PidfdFlags;
 
-use super::kernel::PIDFD_THREAD;
+use super::kernel::{Kernel as _, PIDFD_THREAD};
 use crate::error::Error;
 use crate::identity::stat_parse::stat_fixture;
 use crate::identity::{FakeKernel, HostKernel, Key, ProcessId, Resolved, UnknownCause};
@@ -15,7 +15,8 @@ use crate::identity::{FakeKernel, HostKernel, Key, ProcessId, Resolved, UnknownC
 const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
 
-/// This process's number: the pid whose pidfd tells which kind of key the host's processes have.
+/// This process's number: the pid whose pidfd tells which kind of key the host's processes have,
+/// when the host has kept no answer.
 fn own() -> u32 {
     std::process::id()
 }
@@ -25,20 +26,29 @@ fn stand_in() -> OwnedFd {
     OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null opens"))
 }
 
-/// A kernel on which this process's own pidfd has a pidfs inode.
+/// A kernel that keeps that its pidfds are pidfs.
 fn pidfs_host() -> FakeKernel<'static> {
-    FakeKernel::new()
-        .on_pidfd_open(own(), Ok(stand_in()))
-        .on_pidfs_ino(own(), Ok(Some(1)))
+    FakeKernel::new().on_pidfs_kept(Some(true))
 }
 
-/// A kernel on which this process's own pidfd has no inode, and `PID` shows `stat` in `/proc`.
+/// A kernel that keeps that its pidfds are not pidfs, on which `PID` shows `stat` in `/proc`.
 fn ticks_host_showing(stat: &[u8]) -> FakeKernel<'static> {
+    showing(FakeKernel::over(&HostKernel), stat).on_pidfs_kept(Some(false))
+}
+
+/// `kernel`, on which `PID` shows `stat` in this namespace's `/proc`.
+fn showing<'a>(kernel: FakeKernel<'a>, stat: &[u8]) -> FakeKernel<'a> {
+    kernel.same_view().on_read(STAT, Ok(stat))
+}
+
+/// A kernel that has kept no answer, on which asking this process's own pidfd whether it is on pidfs
+/// answers `pidfs`. Reading that pidfd's inode is refused: the kind is decided without it.
+fn unkept_with_own(pidfs: Result<bool, Errno>) -> FakeKernel<'static> {
     FakeKernel::over(&HostKernel)
-        .same_view()
-        .on_read(STAT, Ok(stat))
+        .on_pidfs_kept(None)
         .on_pidfd_open(own(), Ok(stand_in()))
-        .on_pidfs_ino(own(), Ok(None))
+        .on_host_pidfs(pidfs)
+        .on_pidfs_ino(own(), Err(Errno::IO))
 }
 
 /// `PID` is refused `first` and then, with `PIDFD_THREAD`, `retry`.
@@ -77,6 +87,79 @@ fn a_pid_both_opens_refuse_with_einval_takes_the_ticks_path_on_a_ticks_host() {
             Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
             other => panic!("{name}: got {other:?}"),
         }
+    }
+}
+
+/// The kept answer decides a pid both opens refuse with `EINVAL`, and this process's own pidfd is not
+/// opened: here it would say the other kind.
+///
+/// Mutant: the own pidfd is read whatever is kept.
+#[skuld::test]
+fn a_kept_answer_decides_a_pid_both_opens_refuse_with_einval_without_opening_this_process() {
+    for kept in [true, false] {
+        let kernel = refused_twice(
+            showing(FakeKernel::over(&HostKernel), &stat_fixture("S", 777))
+                .on_pidfs_kept(Some(kept))
+                .on_pidfd_open(own(), Ok(stand_in()))
+                .on_host_pidfs(Ok(!kept)),
+            Errno::INVAL,
+            Errno::INVAL,
+        );
+        for (name, got, _) in both(&kernel) {
+            match (kept, got) {
+                (true, Resolved::Gone) => {}
+                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
+                (kept, got) => panic!("kept {kept}, {name}: got {got:?}"),
+            }
+        }
+        assert_eq!(kernel.pidfds_opened(), 0, "kept {kept}: no pidfd is opened");
+    }
+}
+
+/// With nothing kept, whether this process's own pidfd is on pidfs decides a pid both opens refuse
+/// with `EINVAL`: pidfs is `Gone`, otherwise ticks. The own pidfd's inode is not read (here it would
+/// fail).
+///
+/// Mutants: with nothing kept, the arm answers one kind or `Unknown`; the arm reads the own pidfd's
+/// inode for the kind.
+#[skuld::test]
+fn with_nothing_kept_this_processs_own_pidfd_kind_decides_a_pid_both_opens_refuse_with_einval() {
+    for pidfs in [true, false] {
+        let kernel = refused_twice(
+            showing(unkept_with_own(Ok(pidfs)), &stat_fixture("S", 777)),
+            Errno::INVAL,
+            Errno::INVAL,
+        );
+        for (name, got, _) in both(&kernel) {
+            match (pidfs, got) {
+                (true, Resolved::Gone) => {}
+                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
+                (pidfs, got) => panic!("pidfs {pidfs}, {name}: got {got:?}"),
+            }
+        }
+    }
+}
+
+/// The arm's read of this process's own pidfd keeps the host's answer, through `HostKernel`: the
+/// kernel is the real one under `FakeKernel::over`, and states nothing of the kind.
+///
+/// Mutant: the arm reads the kind around the keep (`fstatfs` straight, or no keep).
+#[skuld::test]
+fn the_arms_read_of_this_processs_own_pidfd_keeps_the_answer() {
+    assert_eq!(HostKernel.pidfs_kept(), None, "nothing is kept before the arm reads");
+    let kernel = refused_twice(
+        showing(FakeKernel::over(&HostKernel), &stat_fixture("S", 777)),
+        Errno::INVAL,
+        Errno::INVAL,
+    );
+    let (got, _) = ProcessId::of_with(&kernel, PID);
+    let kept = HostKernel
+        .pidfs_kept()
+        .expect("the arm's own-pidfd read kept the answer");
+    match (kept, got) {
+        (true, Resolved::Gone) => {}
+        (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777)),
+        (kept, got) => panic!("kept {kept}: got {got:?}"),
     }
 }
 
@@ -125,11 +208,16 @@ fn a_pid_the_open_cannot_take_for_want_of_descriptors_is_unknown_with_the_errno(
     }
 }
 
+/// With nothing kept, a failed open of this process's own pidfd is that call's `Unknown`, with its
+/// errno.
+///
 /// Mutant: "the own pidfd's failure is `Gone`, or a guess at ticks".
 #[skuld::test]
 fn a_failing_own_pidfd_open_is_unknown_with_the_errno() {
     let kernel = refused_twice(
-        FakeKernel::new().on_pidfd_open(own(), Err(Errno::MFILE)),
+        FakeKernel::new()
+            .on_pidfs_kept(None)
+            .on_pidfd_open(own(), Err(Errno::MFILE)),
         Errno::INVAL,
         Errno::INVAL,
     );
@@ -139,11 +227,12 @@ fn a_failing_own_pidfd_open_is_unknown_with_the_errno() {
 }
 
 #[skuld::test]
-fn a_failing_own_pidfs_ino_is_unknown_with_the_errno() {
+fn a_failing_own_pidfd_kind_read_is_unknown_with_the_errno() {
     let kernel = refused_twice(
         FakeKernel::new()
+            .on_pidfs_kept(None)
             .on_pidfd_open(own(), Ok(stand_in()))
-            .on_pidfs_ino(own(), Err(Errno::BADF)),
+            .on_host_pidfs(Err(Errno::BADF)),
         Errno::INVAL,
         Errno::INVAL,
     );

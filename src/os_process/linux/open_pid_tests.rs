@@ -325,9 +325,7 @@ fn row_kernel(row: &Row, hidden: i32) -> FakeKernel<'static> {
                 .on_read(&fdinfo, Ok(format!("Pid:\t{PID}\n").as_bytes()))
         }
         Open::Einval => kernel.on_pidfd_open(PID, Err(Errno::INVAL)),
-        Open::EinvalOnPidfs => kernel
-            .on_pidfd_open(PID, Err(Errno::INVAL))
-            .on_pidfs_ino(std::process::id(), Ok(Some(1))),
+        Open::EinvalOnPidfs => kernel.on_pidfd_open(PID, Err(Errno::INVAL)).on_pidfs_kept(Some(true)),
         Open::Esrch => kernel.on_pidfd_open(PID, Err(Errno::SRCH)),
         Open::Emfile => kernel.on_pidfd_open(PID, Err(Errno::MFILE)),
     };
