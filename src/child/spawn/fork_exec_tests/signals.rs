@@ -177,7 +177,7 @@ unsafe fn fork_refusing(kind: CloneKind) -> Result<Fork, i32> {
 /// # Safety
 ///
 /// `filter` points to a valid program.
-unsafe fn install(filter: *const libc::sock_fprog) -> Result<(), i32> {
+pub(crate) unsafe fn install(filter: *const libc::sock_fprog) -> Result<(), i32> {
     // SAFETY: raw `prctl`s on the caller's valid program; the calling thread's errno.
     unsafe {
         if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
@@ -191,7 +191,7 @@ unsafe fn install(filter: *const libc::sock_fprog) -> Result<(), i32> {
 
 /// A seccomp filter that fails with `EPERM` the system call `nr` made with every `(index, value)` of
 /// `args`, and lets every other call through.
-fn refusing(nr: libc::c_long, args: &[(u32, u64)]) -> Vec<libc::sock_filter> {
+pub(crate) fn refusing(nr: libc::c_long, args: &[(u32, u64)]) -> Vec<libc::sock_filter> {
     // `struct seccomp_data`: the call's number at 0, its arguments from 16, eight bytes each.
     let (low, high) = if cfg!(target_endian = "little") { (0, 4) } else { (4, 0) };
     let mut words = vec![(0, nr as u32)];

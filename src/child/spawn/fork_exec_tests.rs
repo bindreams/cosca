@@ -15,7 +15,7 @@ use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settl
 use crate::Command;
 
 #[path = "fork_exec_tests/signals.rs"]
-mod signals;
+pub(crate) mod signals;
 
 type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 type ReportingSteps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;

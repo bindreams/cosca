@@ -313,9 +313,10 @@ fn a_held_child_runs_every_step_before_its_hold() {
     let mapped_fd = mapped_read.as_raw_fd() + 8;
     fd_map::install(&mut steps, BTreeMap::from([(mapped_fd, OwnedFd::from(mapped_write))]))
         .expect("install the mapping");
-    let gate = super::super::fork_spawn::prepare_hold(&crate::identity::HostKernel, &mut steps).expect("the hold");
     let script = format!("echo mapped > /dev/fd/{mapped_fd}");
     let program = fork_exec::fork_exec_tests::program("/bin/sh", &["sh", "-c", &script], &[]);
+    let gate =
+        super::super::fork_spawn::prepare_hold(&crate::identity::HostKernel, &mut steps, &program).expect("the hold");
     let keep_off = steps.mapped_fds();
     let lock = super::super::spawn_lock();
     // SAFETY: this thread holds `spawn_lock`; the steps are `InChild`'s.

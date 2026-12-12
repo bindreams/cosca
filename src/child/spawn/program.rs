@@ -122,6 +122,13 @@ impl Program {
         Program::new(OsStr::new(SHELL), &shell_argv, env.into_iter()).map_err(nul)
     }
 
+    /// The file the child execs.
+    #[cfg(target_os = "linux")]
+    pub(super) fn file(&self) -> &std::ffi::CStr {
+        // SAFETY: `path` points into a NUL-terminated string of `_strings`, which `self` owns.
+        unsafe { std::ffi::CStr::from_ptr(self.path) }
+    }
+
     /// The file `path`, which the child execs (a name with no `/` is read against the child's directory,
     /// not searched for), `argv` (its first element is `argv[0]`), and exactly the environment `env`
     /// names. `Err` if any of them holds a NUL.

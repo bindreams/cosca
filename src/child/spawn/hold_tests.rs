@@ -8,13 +8,15 @@ use std::process::Stdio;
 
 use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
-use super::{await_held, hold, open, wake_set, ExecWait, HeldOutcome, Hold, HoldStep};
+use super::{await_held, exec_through, hold, open, wake_set, ExecWait, HeldOutcome, Hold, HoldStep};
+use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::fork_exec::fork_exec_tests::{holder_then_fork, program, tool, Holder};
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
+use crate::child::spawn::fork_spawn::{self, KIND_STEP, STEP_EXIT};
 use crate::child::spawn::program::Program;
-use crate::child::spawn::{fork_spawn, spawn_lock};
+use crate::child::spawn::spawn_lock;
 use crate::child::suspended::{exec_outcome, ResumeFailure};
 use crate::error::Error;
 use crate::identity::HostKernel;
@@ -22,12 +24,6 @@ use crate::os_process::drive::{self, Step, Waitable};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_child::held_parent;
 use crate::test_support::{blocked_in, exit_status};
-
-/// The step failure kind of these tests' failed holds.
-const KIND: u8 = 3;
-
-/// The exit code of a child whose step failed, or whose hold ended it.
-const STEP_EXIT: i32 = 117;
 
 /// The system calls a thread blocked in `poll(2)` shows: glibc's `poll` is `ppoll` where there is no
 /// `poll` call.
@@ -39,15 +35,20 @@ const POLLS: &[libc::c_long] = &[libc::SYS_ppoll];
 type Before<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
 type After<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 
-/// The hold, opened as the spawn opens it, with no fd map.
-fn opened() -> (OwnedFd, HoldStep) {
-    open(&HostKernel, &[], KIND, STEP_EXIT).expect("open the hold")
+/// The hold of `program`'s spawn, opened as the spawn opens it, with no fd map.
+fn opened(program: &Program) -> (OwnedFd, HoldStep) {
+    open(&HostKernel, &[], program, KIND_STEP).expect("open the hold")
 }
 
-/// The held spawn of `program` through `fork`, under `spawn_lock`: `before`, the hold of `opened`, then
-/// `after`. The step's descriptors are closed here once the clone has returned. Returns this process's end
-/// of the gate.
-fn start_held(
+/// The held spawn of `program` through `fork`, under `spawn_lock`: `before`, the hold, then `after`.
+/// Returns this process's end of the gate and the spawned child.
+fn start_held(fork: ForkFn, program: &Program, before: Before<'_>, after: After<'_>) -> (OwnedFd, Spawned) {
+    start_held_with(fork, program, opened(program), before, after)
+}
+
+/// [`start_held`] with the hold `opened`, whose step's descriptors are closed here once the clone has
+/// returned.
+fn start_held_with(
     fork: ForkFn,
     program: &Program,
     (gate, step): (OwnedFd, HoldStep),
@@ -69,7 +70,7 @@ fn start_held(
             &mut |reporter| {
                 before(reporter)?;
                 hold(&step, reporter).map_err(|errno| StepFailure {
-                    kind: KIND,
+                    kind: KIND_STEP,
                     value: errno as u16,
                 })?;
                 after()
@@ -124,8 +125,7 @@ fn until<T>(look: impl FnMut() -> Option<T>) -> T {
     drive::run_until_done(&mut Until(look)).expect("a look that cannot fail")
 }
 
-/// The precondition of the reads of `/proc/<pid>/syscall` below: this process may read its children's
-/// (Yama's `ptrace_scope` at most 1, or `CAP_SYS_PTRACE`), read of a live child.
+/// Panics unless this process may read its children's `/proc/<pid>/syscall`.
 fn require_syscall_readable() {
     let cat = crate::test_child::blocker();
     if let Err(e) = blocked_in(&format!("/proc/{}", cat.id()), POLLS) {
@@ -136,7 +136,6 @@ fn require_syscall_readable() {
     }
 }
 
-/// What [`polling_or_ended`] saw.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
     Polling,
@@ -168,7 +167,7 @@ fn a_held_child_runs_nothing_until_released_then_execs() {
     require_syscall_readable();
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("ran");
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), opened(), &nothing, &then_nothing);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
     assert_eq!(
@@ -198,15 +197,14 @@ fn the_reports_written_before_the_hold_are_read_when_it_is_held() {
     let report = |reporter: Reporter| {
         // SAFETY: called in the child, by a step.
         unsafe { reporter.report(7) }.map_err(|errno| StepFailure {
-            kind: KIND,
+            kind: KIND_STEP,
             value: errno as u16,
         })
     };
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), opened(), &report, &then_nothing);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &report, &then_nothing);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
     assert_eq!(spawned.status.reported(), Some(7));
-    // The gate's end ends the held child.
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
 }
@@ -217,7 +215,7 @@ fn the_reports_written_before_the_hold_are_read_when_it_is_held() {
 #[skuld::test]
 fn a_step_that_fails_before_the_hold_is_settled_not_held() {
     let failing = |_: Reporter| Err(StepFailure { kind: 9, value: 3 });
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), opened(), &failing, &then_nothing);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &failing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Settled), "{outcome:?}");
     assert_eq!(
@@ -239,7 +237,7 @@ fn a_child_that_exits_before_its_hold_while_a_fork_holds_the_channel_is_exited_u
         // SAFETY: a plain system call in the child.
         unsafe { libc::_exit(5) }
     };
-    let (gate, mut spawned) = start_held(holder_then_fork, &tool("/bin/true"), opened(), &exits, &then_nothing);
+    let (gate, mut spawned) = start_held(holder_then_fork, &tool("/bin/true"), &exits, &then_nothing);
     let _hook = crate::wait::block_probe::on_each_block(|block| {
         assert!(block.n < Some(2), "waited again after the child exited");
     });
@@ -297,7 +295,8 @@ fn exited_child() -> NewChild {
 /// hook fails it).
 #[skuld::test]
 fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
-    let (gate, step) = opened();
+    let program = tool("/bin/true");
+    let (gate, step) = opened(&program);
     let child_gate = step.gate.as_raw_fd();
     let (mut witness_read, witness_write) = std::io::pipe().expect("a pipe");
     let (release_read, release_write) = std::io::pipe().expect("a pipe");
@@ -318,13 +317,7 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
         }
         Ok(())
     };
-    let (gate, mut spawned) = start_held(
-        fork_with_pidfd,
-        &tool("/bin/true"),
-        (gate, step),
-        &ends_the_gate,
-        &then_nothing,
-    );
+    let (gate, mut spawned) = start_held_with(fork_with_pidfd, &program, (gate, step), &ends_the_gate, &then_nothing);
     drop((witness_write, release_read));
     // The child has closed its end of the gate, the only one left.
     witness_read.read_exact(&mut [0u8]).expect("the child's witness");
@@ -352,7 +345,7 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
     assert!(
         matches!(
             progress,
-            Progress::Failed(Failure::Step(StepFailure { kind: KIND, .. }))
+            Progress::Failed(Failure::Step(StepFailure { kind: KIND_STEP, .. }))
         ),
         "{progress:?}"
     );
@@ -368,7 +361,7 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
 #[skuld::test]
 fn a_held_child_whose_fork_holds_the_old_channel_still_shows_its_exec() {
     let _holder = Holder;
-    let (gate, mut spawned) = start_held(holder_then_fork, &tool("/bin/true"), opened(), &nothing, &then_nothing);
+    let (gate, mut spawned) = start_held(holder_then_fork, &tool("/bin/true"), &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
     let Spawned { child, status } = spawned;
@@ -393,7 +386,7 @@ fn a_failed_exec_after_release_is_the_error_spawn_gives() {
     let path = dir.path().join("true");
     std::fs::copy("/bin/true", &path).expect("copy /bin/true");
     let program = tool(path.to_str().expect("a UTF-8 path"));
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &program, opened(), &nothing, &then_nothing);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &program, &nothing, &then_nothing);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
     std::fs::remove_file(&path).expect("remove the program");
@@ -432,7 +425,7 @@ fn a_held_child_killed_after_release_before_ready_did_not_start() {
             // SAFETY: `fcntl` of a descriptor the child holds, and the calling thread's errno.
             if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
                 return Err(StepFailure {
-                    kind: KIND,
+                    kind: KIND_STEP,
                     // SAFETY: the calling thread's errno.
                     value: unsafe { *libc::__errno_location() } as u16,
                 });
@@ -449,7 +442,7 @@ fn a_held_child_killed_after_release_before_ready_did_not_start() {
         }
         Ok(())
     };
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), opened(), &keep, &stalls);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &keep, &stalls);
     let outcome = held(&gate, &mut spawned);
     assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
 
@@ -491,12 +484,11 @@ fn a_full_descriptor_table_at_the_gate_message_is_truncated() {
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("ran");
-    let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), opened(), &nothing, &then_nothing);
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), &nothing, &then_nothing);
     let restore = crate::test_child::exhaust_fds(&done);
     let outcome = held(&gate, &mut spawned);
     drop(restore);
     assert!(matches!(outcome, HeldOutcome::Truncated), "{outcome:?}");
-    // The gate's end ends the held child, unrun.
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
     assert!(!marker.exists(), "the program ran");
@@ -505,8 +497,8 @@ fn a_full_descriptor_table_at_the_gate_message_is_truncated() {
 /// A held child whose parent died before its hold ends without running the program. Its hold's send fails
 /// on the gate, which nothing holds any longer.
 ///
-/// No mutant of the hold's poll fails this one: [`the_parent_gone_before_the_hold_ends_the_child_unrun_while_a_fork_holds_the_gate`]
-/// is its pair.
+/// Pair: [`the_parent_gone_before_the_hold_ends_the_child_unrun_while_a_fork_holds_the_gate`] pins the
+/// poll.
 #[skuld::test]
 fn the_parent_gone_before_the_hold_ends_the_child_unrun() {
     let Some(_done) = crate::test_own_process::own_process(
@@ -536,9 +528,8 @@ fn the_parent_gone_before_the_hold_ends_the_child_unrun_while_a_fork_holds_the_g
     parent_gone_before_the_hold(held_parent::Fork::Holder);
 }
 
-/// Starts [`held_parent`] with `fork`, kills it while its held child reads its stdin (before the hold),
-/// then closes that stdin, and checks that the child ends with the step code and never runs the program.
-/// This process becomes a child subreaper first, so the orphans become its children.
+/// Kills [`held_parent`] before its child's hold and checks the orphan ends with the step code, unrun.
+/// Becomes a child subreaper first, so the orphans are this process's children.
 fn parent_gone_before_the_hold(fork: held_parent::Fork) {
     // SAFETY: `prctl` of this process, which runs this test alone.
     assert_eq!(
@@ -593,7 +584,7 @@ fn parent_gone_before_the_hold(fork: held_parent::Fork) {
         pidfd_send_signal(&holder, Signal::KILL).expect("kill the holder");
         waitid(WaitId::PidFd(holder.as_fd()), WaitIdOptions::EXITED).expect("reap the holder");
     }
-    assert_eq!(fate, Ok(Some(held_parent::STEP_EXIT)));
+    assert_eq!(fate, Ok(Some(STEP_EXIT)));
     assert!(!marker.exists(), "the program ran");
 }
 
@@ -611,4 +602,257 @@ fn parse_report(line: &str) -> (i32, Option<i32>) {
     let pid = field("pid").parse().expect("the child's pid");
     let holder = field("holder");
     (pid, (holder != "-").then(|| holder.parse().expect("the holder's pid")))
+}
+
+/// A release on the gate is read before this process's end: a child that finds both is released. (Which
+/// of the two one `poll` reports cannot be forced, so this pins the rule: the gate is read first.)
+///
+/// Mutant: a readable pidfd of this process ends the hold before the gate is read.
+#[skuld::test]
+fn a_release_sent_before_this_process_ended_is_read_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let program = touch(&marker);
+    let (gate, mut step) = opened(&program);
+    // This process's end, as the child sees it: a pidfd that is readable already.
+    let ended = exited_child();
+    step.this_process = ended.pidfd.try_clone().expect("a copy of the pidfd");
+    let sent = rustix::net::send(&gate, &[super::RELEASE], rustix::net::SendFlags::NOSIGNAL);
+    assert_eq!(sent, Ok(1), "the release");
+    let (gate, mut spawned) = start_held_with(fork_with_pidfd, &program, (gate, step), &nothing, &then_nothing);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    let Spawned { child, status } = spawned;
+    let started = resumed(&mut ExecWait {
+        status,
+        pid: child.pid as u32,
+    });
+    assert!(started.is_ok(), "the released child ended unrun: {started:?}");
+    assert_eq!(exit_status(&child), 0);
+    assert!(marker.exists(), "the released program ran");
+    assert_eq!(exit_status(&ended), 0);
+}
+
+/// The held spawn of `/bin/true`, whose first step installs a seccomp filter that refuses each of `calls`
+/// with `EPERM`; the child is held.
+fn held_refusing(calls: &[libc::c_long]) -> (OwnedFd, Spawned) {
+    let mut filters: Vec<_> = calls.iter().map(|&nr| refusing(nr, &[])).collect();
+    let programs: Vec<libc::sock_fprog> = filters
+        .iter_mut()
+        .map(|filter| libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        })
+        .collect();
+    let refuse = |_: Reporter| {
+        for program in &programs {
+            // SAFETY: a program `programs` and `filters` keep alive across the clone; raw `prctl`s.
+            unsafe { install(program) }.map_err(|errno| StepFailure {
+                kind: KIND_STEP,
+                value: errno as u16,
+            })?;
+        }
+        Ok(())
+    };
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &refuse, &then_nothing);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    (gate, spawned)
+}
+
+/// Checks that `wait` gives `resume` the error a spawn gives for a step of the child `pid` refused with
+/// `EPERM`.
+fn assert_refused(wait: &mut ExecWait, pid: u32) {
+    let cause = match resumed(wait) {
+        Err(ResumeFailure::NotStarted(cause)) => cause,
+        other => panic!("the program did not start: {other:?}"),
+    };
+    let refused = Failure::Step(StepFailure {
+        kind: KIND_STEP,
+        value: libc::EPERM as u16,
+    });
+    match (&cause, &fork_spawn::failed(pid, refused)) {
+        (Error::Io(cause), Error::Io(spawn_gives)) => {
+            assert_eq!(cause.raw_os_error(), spawn_gives.raw_os_error(), "{cause}");
+        }
+        (cause, spawn_gives) => panic!("{cause:?} is not the error a spawn gives: {spawn_gives:?}"),
+    }
+}
+
+/// A read of the gate that fails once the child is held is the hold's failure: a record on the moved
+/// channel, which the wait after the release reads.
+///
+/// Mutant: the failed read ends the child with no record.
+#[skuld::test]
+fn a_failed_read_of_the_gate_after_the_move_is_the_holds_failure() {
+    let (gate, Spawned { child, status }) = held_refusing(&[libc::SYS_recvfrom]);
+    let pid = child.pid as u32;
+    // The release wakes the child's `poll`, and its read of the gate is refused.
+    let mut wait = Hold::new(gate, status, pid).release().expect("the release");
+    assert_refused(&mut wait, pid);
+    assert_eq!(exit_status(&child), STEP_EXIT);
+}
+
+/// A `poll` that fails once the child is held is the hold's failure, on the moved channel; the release,
+/// sent once the child has ended, gives the wait, which reads it.
+///
+/// Mutants: the failed `poll` ends the child with no record; a release that finds the child's end of the
+/// gate gone is an error.
+#[skuld::test]
+fn a_failed_poll_after_the_move_is_the_holds_failure_and_the_release_reads_it() {
+    let (gate, Spawned { child, status }) = held_refusing(POLLS);
+    let pid = child.pid as u32;
+    waitid(
+        WaitId::PidFd(child.pidfd.as_fd()),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .expect("waitid");
+    let mut wait = match Hold::new(gate, status, pid).release() {
+        Ok(wait) => wait,
+        Err(e) => panic!("the release of an ended child is its wait, not an error: {e}"),
+    };
+    assert_refused(&mut wait, pid);
+    assert_eq!(exit_status(&child), STEP_EXIT);
+}
+
+/// The hold closes the close-on-exec descriptors the child inherited, as the `execve` would: a pipe this
+/// process made before the clone ends while the child is held.
+///
+/// Mutant: the hold closes nothing.
+#[skuld::test]
+fn a_held_child_has_closed_its_close_on_exec_descriptors() {
+    let (read, write) = std::io::pipe().expect("a pipe");
+    crate::pipe::set_nonblocking(&read).expect("a non-blocking read end");
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &nothing, &then_nothing);
+    drop(write);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    assert_eq!(
+        rustix::io::read(&read, &mut [0u8; 1][..]),
+        Ok(0),
+        "the held child keeps the pipe's write end open"
+    );
+    drop(gate);
+    assert_eq!(exit_status(&spawned.child), STEP_EXIT);
+}
+
+/// A program given as `/proc/self/fd/N` of a close-on-exec descriptor runs once released.
+///
+/// Mutant: the hold keeps no descriptor for the program's path.
+#[skuld::test]
+fn a_held_program_given_through_proc_self_fd_runs() {
+    runs_through("/proc/self/fd/");
+}
+
+/// As [`a_held_program_given_through_proc_self_fd_runs`], as `/dev/fd/N`.
+#[skuld::test]
+fn a_held_program_given_through_dev_fd_runs() {
+    runs_through("/dev/fd/");
+}
+
+/// Spawns `/bin/true` held, as `<form>N` of a close-on-exec descriptor `N` of it, releases it, and checks
+/// that it ran.
+fn runs_through(form: &str) {
+    let file = std::fs::File::open("/bin/true").expect("open /bin/true");
+    let program = tool(&format!("{form}{}", file.as_raw_fd()));
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &program, &nothing, &then_nothing);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    let Spawned { child, status } = spawned;
+    let mut wait = Hold::new(gate, status, child.pid as u32)
+        .release()
+        .expect("the release");
+    let started = resumed(&mut wait);
+    assert!(started.is_ok(), "{started:?}");
+    assert_eq!(exit_status(&child), 0);
+}
+
+/// The descriptor a program's path names, by the path's form.
+#[skuld::test]
+fn the_descriptor_a_programs_path_names() {
+    for (path, fd) in [
+        ("/proc/self/fd/7", Some(7)),
+        ("/proc/thread-self/fd/7", Some(7)),
+        ("/dev/fd/7", Some(7)),
+        ("/proc/self/fd/7/bin/tool", Some(7)),
+        ("//proc/self/fd/7", Some(7)),
+        ("/proc/self/./fd/7", Some(7)),
+        ("/proc/self/fd/7/", Some(7)),
+        ("/proc/self/fd/7/../tool", None),
+        ("/proc/self/../self/fd/7", None),
+        ("/proc/1/fd/7", None),
+        ("proc/self/fd/7", None),
+        ("./dev/fd/7", None),
+        ("/proc/self/fd/07", None),
+        ("/proc/self/fd/+7", None),
+        ("/proc/self/fd/99999999999", None),
+        ("/proc/self/fd", None),
+        ("/proc/self/fdinfo/7", None),
+        ("/bin/true", None),
+    ] {
+        assert_eq!(exec_through(Path::new(path)), fd, "{path}");
+    }
+}
+
+/// A child that ends before its hold, with no record and no other copy of the channel, is settled by the
+/// channel's end.
+///
+/// Mutant: the channel's end is not the answer (the wait answers `ExitedUnheld` once the exit shows).
+#[skuld::test]
+fn a_child_that_ends_before_its_hold_is_settled_by_the_channels_end() {
+    let exits = |_: Reporter| {
+        // SAFETY: a plain system call in the child.
+        unsafe { libc::_exit(5) }
+    };
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &exits, &then_nothing);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Settled), "{outcome:?}");
+    assert_eq!(spawned.status.progress().unwrap(), Progress::Ended { ready: false });
+    assert_eq!(exit_status(&spawned.child), 5);
+}
+
+/// A child already held when the wait begins is held: the wait reads its message before the end of the
+/// old channel, which the move closed.
+///
+/// Mutant: the channel's end is the answer before the gate is read.
+#[skuld::test]
+fn a_child_held_before_the_wait_begins_is_held() {
+    require_syscall_readable();
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &tool("/bin/true"), &nothing, &then_nothing);
+    assert_eq!(polling_or_ended(&spawned.child), Seen::Polling);
+    let outcome = held(&gate, &mut spawned);
+    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    drop(gate);
+    assert_eq!(exit_status(&spawned.child), STEP_EXIT);
+}
+
+/// A channel that arrives in a stdio slot, with no number above stdio free to move it to, is
+/// `Unmovable`, and the child stays unrun.
+///
+/// Mutant: an unmovable channel is `Unknown`.
+#[skuld::test]
+fn a_channel_with_no_number_above_stdio_is_unmovable() {
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_channel_with_no_number_above_stdio_is_unmovable),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    require_syscall_readable();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let (gate, mut spawned) = start_held(fork_with_pidfd, &touch(&marker), &nothing, &then_nothing);
+    // The message is on the gate before the numbers run out.
+    assert_eq!(polling_or_ended(&spawned.child), Seen::Polling);
+    let stdio = crate::test_child::close_stdio_keeping_a_copy();
+    let lowest_free = rustix::io::fcntl_dupfd_cloexec(&gate, 3).expect("a number above stdio");
+    let limit = crate::test_child::lower_fd_limit(&done, lowest_free.as_raw_fd() as libc::rlim_t);
+    drop(lowest_free);
+    let outcome = held(&gate, &mut spawned);
+    drop(limit);
+    drop(stdio);
+    assert!(matches!(outcome, HeldOutcome::Unmovable(_)), "{outcome:?}");
+    drop(gate);
+    assert_eq!(exit_status(&spawned.child), STEP_EXIT);
+    assert!(!marker.exists(), "the program ran");
 }

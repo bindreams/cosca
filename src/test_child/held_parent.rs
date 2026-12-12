@@ -11,16 +11,11 @@ use std::os::fd::AsRawFd as _;
 
 use super::fixture_role::FixtureRole;
 use crate::child::spawn::fork_exec::{self, fork_exec_tests, CloneOptions, Handlers, StepFailure};
+use crate::child::spawn::fork_spawn::{KIND_STEP, STEP_EXIT};
 use crate::child::spawn::hold;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 
 pub(crate) const ROLE: FixtureRole = FixtureRole::new("--cosca-held-parent", run);
-
-/// The exit code of the held child's failed step, and of its hold's end.
-pub(crate) const STEP_EXIT: i32 = 126;
-
-/// The step failure kind of the held child's steps.
-const KIND: u8 = 1;
 
 /// How the fixture clones its held child.
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +45,7 @@ fn run(args: &[OsString]) -> ! {
         other => panic!("held_parent: no fork {other:?}"),
     };
     let program = fork_exec_tests::program("/usr/bin/touch", &["touch", marker.to_str().expect("UTF-8")], &[]);
-    let (gate, step) = hold::open(&crate::identity::HostKernel, &[], KIND, STEP_EXIT).expect("open the hold");
+    let (gate, step) = hold::open(&crate::identity::HostKernel, &[], &program, KIND_STEP).expect("open the hold");
     let lock = crate::child::spawn::spawn_lock();
     // SAFETY: this thread holds `spawn_lock`; the steps make raw system calls only.
     let spawned = unsafe {
@@ -71,7 +66,7 @@ fn run(args: &[OsString]) -> ! {
                         0 => break,
                         -1 if *libc::__errno_location() != libc::EINTR => {
                             return Err(StepFailure {
-                                kind: KIND,
+                                kind: KIND_STEP,
                                 value: *libc::__errno_location() as u16,
                             })
                         }
@@ -79,7 +74,7 @@ fn run(args: &[OsString]) -> ! {
                     }
                 }
                 hold::hold(&step, reporter).map_err(|errno| StepFailure {
-                    kind: KIND,
+                    kind: KIND_STEP,
                     value: errno as u16,
                 })
             },

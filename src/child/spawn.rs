@@ -2852,7 +2852,7 @@ pub(crate) mod fork_exec;
 // Linux: the ordinary spawn, on the fork-exec core.
 #[cfg(target_os = "linux")]
 #[path = "spawn/fork_spawn.rs"]
-mod fork_spawn;
+pub(crate) mod fork_spawn;
 
 // Linux: the held spawn's hold before the `execve`, an in-child step on the fork-exec core.
 #[cfg(target_os = "linux")]

@@ -46,13 +46,13 @@ use crate::identity::{Kernel, SpawnKernel};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
-const KIND_STEP: u8 = 1;
+pub(crate) const KIND_STEP: u8 = 1;
 
 /// The kind of step failure of the placement step: the child's cgroup placement failed, with this errno.
 const KIND_PLACEMENT: u8 = 2;
 
 /// The exit status of a child whose step failed: not the 127 of a failed `execve`.
-const STEP_EXIT: i32 = 126;
+pub(crate) const STEP_EXIT: i32 = 126;
 
 /// A spawned child, in the box over the pidfd its clone gave it.
 pub(super) struct Started {
@@ -118,13 +118,13 @@ pub(super) fn start_via(
     }
 }
 
-/// Readies `steps` to hold the child before its `execve`, as their last step ([`hold`]): the gate, a pidfd
-/// of this process and `/proc` are opened here, off the fd map's numbers. `steps` owns the child's ends of
+/// Readies `steps` to hold the child of `program`'s spawn before its `execve`, as their last step
+/// ([`hold`]): the gate, a pidfd of this process and `/proc` are opened here, off the fd map's numbers. `steps` owns the child's ends of
 /// them, so dropping it closes them in this process. Returns this process's end of the gate. A failure
 /// is the spawn's, before any child: `Unsupported` for a refused `pidfd_open` or `/proc`.
 #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
-pub(super) fn prepare_hold(kernel: &dyn Kernel, steps: &mut InChild) -> Result<OwnedFd, Error> {
-    let (gate, step) = hold::open(kernel, &steps.mapped_fds(), KIND_STEP, STEP_EXIT)?;
+pub(super) fn prepare_hold(kernel: &dyn Kernel, steps: &mut InChild, program: &Program) -> Result<OwnedFd, Error> {
+    let (gate, step) = hold::open(kernel, &steps.mapped_fds(), program, KIND_STEP)?;
     steps.hold(step);
     Ok(gate)
 }

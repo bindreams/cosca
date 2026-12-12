@@ -4,14 +4,16 @@
 //! Before the clone, this process makes the gate (a `SOCK_SEQPACKET` socket pair), a pidfd of itself and
 //! a `/proc` handle ([`open`]). In the child, [`hold`]:
 //!
-//! 1. closes every close-on-exec descriptor but its own (`fd_walk`), which the `execve` would close: a
-//!    held child would otherwise keep another spawn's pipe ends, and that spawn's output, open;
+//! 1. closes every close-on-exec descriptor but its own and the one the program's path names, if any
+//!    ([`exec_through`]), which the `execve` would close: a held child would otherwise keep another
+//!    spawn's pipe ends, and that spawn's output, open;
 //! 2. moves the status channel onto a pipe it makes ([`Reporter::move_channel`]) and sends the read end
 //!    over the gate: the message also says "held";
-//! 3. waits in `poll`, with no timeout, on the gate and on the pidfd of this process. A release byte on
-//!    the gate is read first and lets the child go on to its `execve`, whatever else is ready. A readable
-//!    pidfd (this process ended), or the gate's end or error (the release can no longer come), ends the
-//!    child with `_exit` and no record: nobody is left to read one, and the program never runs.
+//! 3. waits in `poll`, with no timeout, on the gate and on the pidfd of this process. On every wake it
+//!    reads the gate first: a release byte lets the child go on to its `execve`, whatever else is ready.
+//!    This process's send of the release has finished before it ends, so once its pidfd is readable an
+//!    empty gate means no release is coming. That, or the gate's end, ends the child with `_exit` and no
+//!    record: nobody is left to read one, and the program never runs.
 //!
 //! The gate alone would not do: another thread's fork-without-exec may hold a copy of this process's end
 //! for as long as it lives, and the child would outlive this process, held for good. `PR_SET_PDEATHSIG`
@@ -20,8 +22,11 @@
 //! This process waits for the message ([`await_held`]), and for the `execve` after the release through
 //! the moved channel ([`ExecWait`]), which no other process can hold open.
 
+use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Component, Path};
 
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
@@ -29,6 +34,7 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFl
 
 use super::fork_exec::{Progress, Reporter, Status};
 use super::fork_spawn;
+use super::program::Program;
 use crate::above_stdio::{above_stdio_avoiding, above_stdio_keeping};
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, ProcDir, ViewUnreadable};
@@ -39,7 +45,7 @@ use crate::os_process::WaitFor;
 /// What a refusal of this step's needs names: the request that needs them.
 const OP: &str = "spawn_suspended_with(SuspendMode::HoldBeforeExec)";
 
-/// The release byte. Any one byte releases; the gate carries nothing else this way.
+/// The release byte; the child accepts any one byte.
 const RELEASE: u8 = 1;
 
 /// What the child's hold uses, every descriptor made in this process before the clone, at 3 or above and
@@ -53,24 +59,25 @@ pub(crate) struct HoldStep {
     this_process: OwnedFd,
     /// `/proc`, through which the child lists its own descriptors.
     proc: ProcDir,
+    /// The descriptor the program's path names ([`exec_through`]), which the hold leaves open.
+    exec_through: Option<RawFd>,
     /// The step failure kind of a late failure of the channel's move.
     kind: u8,
-    /// The core's step code, which the hold exits with.
-    step_exit: libc::c_int,
 }
 
-/// Opens what the hold needs (module docs), off the numbers in `keep_off` that the fd map `dup2`s onto,
-/// and returns this process's end of the gate beside the step. `kind` and `step_exit` are the core's
-/// caller's: the step failure kind and exit code of a failed step.
+/// Opens what the hold of `program`'s spawn needs (module docs), off the numbers in `keep_off` that the
+/// fd map `dup2`s onto, and returns this process's end of the gate beside the step. `kind` is the core's
+/// caller's step failure kind.
 ///
 /// A refused `pidfd_open` or `/proc` is `Unsupported`, naming the request; any other failure is
 /// [`Error::Io`]. No child exists yet.
 pub(crate) fn open(
     kernel: &dyn Kernel,
     keep_off: &[RawFd],
+    program: &Program,
     kind: u8,
-    step_exit: libc::c_int,
 ) -> Result<(OwnedFd, HoldStep), Error> {
+    let exec_through = exec_through(Path::new(OsStr::from_bytes(program.file().to_bytes())));
     let mut keep_off = keep_off.to_vec();
     keep_off.sort_unstable();
     let moved = |fd: OwnedFd, what: &str| {
@@ -107,16 +114,44 @@ pub(crate) fn open(
         gate: moved(child, "the held child's gate")?,
         this_process: moved(this_process, "the pidfd of this process")?,
         proc,
+        exec_through,
         kind,
-        step_exit,
     };
     Ok((moved(parent, "this process's end of the gate")?, step))
 }
 
-/// The hold (module docs): returns once the release byte has come. `Err` is the errno of a failure before
-/// the channel's move ended, which the core writes as this step's failure; the old channel is intact
-/// then. A failure of the move after its send, an end of this process, or the end of the gate ends the
-/// child here.
+/// The descriptor number `N` an `execve` of `path` reaches through, read from the path's form alone:
+/// `/proc/self/fd/N`, `/proc/thread-self/fd/N` or `/dev/fd/N`, with or without more after it. The
+/// `execve` resolves its path before it closes close-on-exec descriptors, so the hold keeps `N` open
+/// for it. A path with `..` is not read: it cannot be resolved without the filesystem.
+///
+/// Stated limit: a descriptor the path reaches any other way (a symlink, a relative path) is closed.
+fn exec_through(path: &Path) -> Option<RawFd> {
+    let mut parts = path.components();
+    if parts.next()? != Component::RootDir || path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    let mut next = || match parts.next()? {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    };
+    let fd = match next()? {
+        "proc" if matches!(next()?, "self" | "thread-self") && next()? == "fd" => next()?,
+        "dev" if next()? == "fd" => next()?,
+        _ => return None,
+    };
+    // As `/proc` names a descriptor: decimal digits, with no leading zero.
+    if !fd.bytes().all(|b| b.is_ascii_digit()) || (fd.len() > 1 && fd.starts_with('0')) {
+        return None;
+    }
+    fd.parse().ok()
+}
+
+/// The hold (module docs): returns once the release byte has come. `Err` is the errno of a failure the
+/// core writes as this step's failure: before the channel's move ended, on the old channel, which is
+/// intact then; after it, on the moved one (a failed `poll`, or a read of the gate that fails). A failure
+/// of the move after its send, an end of this process with no release on the gate, or the end of the
+/// gate ends the child here, with no record.
 ///
 /// # Safety
 ///
@@ -132,7 +167,8 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), i32
         let dir = step.proc.open_own_fd_dir().map_err(Errno::raw_os_error)?;
         close_listed(
             std::os::fd::IntoRawFd::into_raw_fd(dir),
-            &[gate, this_process, reporter.fd()],
+            // -1 is no descriptor's number.
+            &[gate, this_process, reporter.fd(), step.exec_through.unwrap_or(-1)],
             Closing::CloseOnExec,
         )?;
         reporter.move_channel(step.kind, &mut |read| send_channel(gate, read))?;
@@ -150,22 +186,25 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), i32
                 },
             ];
             if libc::poll(fds.as_mut_ptr(), 2, -1) == -1 {
-                if errno() == libc::EINTR {
-                    continue;
+                match errno() {
+                    libc::EINTR => continue,
+                    e => return Err(e),
                 }
-                libc::_exit(step.step_exit);
             }
-            if fds[0].revents != 0 {
-                let mut byte = 0u8;
-                match libc::recv(gate, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) {
-                    1 => return Ok(()),
-                    -1 if matches!(errno(), libc::EINTR | libc::EAGAIN) => continue,
-                    // The end, or an error: the release can no longer come.
-                    _ => libc::_exit(step.step_exit),
-                }
+            // The gate first, whatever woke the poll (module docs).
+            let mut byte = 0u8;
+            match libc::recv(gate, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) {
+                1 => return Ok(()),
+                // Every copy of this process's end is closed: the release can no longer come.
+                0 => reporter.end_step(),
+                _ => match errno() {
+                    libc::EINTR => continue,
+                    libc::EAGAIN => {}
+                    e => return Err(e),
+                },
             }
             if fds[1].revents != 0 {
-                libc::_exit(step.step_exit);
+                reporter.end_step();
             }
         }
     }
@@ -290,10 +329,10 @@ fn wake_set<'a>(channel: BorrowedFd<'a>, child: BorrowedFd<'a>, gate: Option<Bor
 /// What one non-blocking read of the gate found.
 #[derive(Debug)]
 enum Received {
-    /// The child's channel.
     Channel(OwnedFd),
     /// A message without its descriptor.
     Truncated,
+    /// No message yet.
     Nothing,
     /// Every copy of the child's end is closed.
     End,
@@ -331,7 +370,7 @@ fn receive(gate: BorrowedFd<'_>) -> io::Result<Received> {
     Ok(channel.map_or(Received::Truncated, Received::Channel))
 }
 
-/// A held child, as the spawn hands it on: this process's end of the gate and the moved channel.
+/// A held child: this process's end of the gate and the moved channel.
 #[derive(Debug)]
 pub(crate) struct Hold {
     gate: OwnedFd,
@@ -346,14 +385,16 @@ impl Hold {
         Hold { gate, status, pid }
     }
 
-    /// Sends the release byte and closes the gate: the child goes on to its `execve`. `Err` is the
-    /// send's; the child is still held, or has ended.
+    /// Sends the release byte and closes the gate: the child goes on to its `execve`. A send that finds
+    /// the child's end gone (`EPIPE`, `ECONNRESET`, `ECONNREFUSED`) still gives the wait: the child has
+    /// ended, and the channel says why. `Err` is any other failure of the send; the child is still held,
+    /// or has ended.
     #[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
     pub(crate) fn release(self) -> io::Result<ExecWait> {
         let Hold { gate, status, pid } = self;
         loop {
             match rustix::net::send(&gate, &[RELEASE], SendFlags::NOSIGNAL) {
-                Ok(1) => break,
+                Ok(1) | Err(Errno::PIPE | Errno::CONNRESET | Errno::CONNREFUSED) => break,
                 // A one-byte message is whole or not sent.
                 Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
                 Err(Errno::INTR) => {}
