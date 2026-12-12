@@ -372,6 +372,30 @@ fn a_seccomp_refused_openat2_leaves_an_async_treewalk_roots_kill_tree_an_error_a
     }
 }
 
+/// A held spawn opens `/proc`, through which its child lists the descriptors it closes, which `spawn`
+/// does not: with `openat2` refused, it fails `Unsupported`, naming the request and the refusal, before
+/// any child is made. No child is left, not even a zombie, and the program never ran.
+///
+/// Mutant: the hold's refused `/proc` is the bare `Io`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_refused_openat2_fails_a_held_spawn_before_any_child() {
+    for (errno, name) in REFUSALS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let mut cmd = common::command(common::Console::Hidden);
+        cmd.arg("/usr/bin/touch").arg(&marker);
+        let (result, waited) = with_openat2_refused(errno, || {
+            let result = cmd.spawn_suspended().map(drop);
+            (result, common::own_children_of_this_thread())
+        });
+        let op = assert_unsupported_naming(result, (errno, name), "a held spawn");
+        assert_eq!(op, "spawn_suspended_with(SuspendMode::HoldBeforeExec)", "{name}");
+        assert_eq!(waited, (-1, Some(libc::ECHILD)), "{name}: no child, not even a zombie");
+        assert!(!marker.exists(), "{name}: the program never ran");
+    }
+}
+
 #[path = "../src/test_harness.rs"]
 mod test_harness;
 

@@ -121,7 +121,7 @@ impl<T, F: FnMut() -> Option<T>> Waitable for Until<F> {
     }
 }
 
-fn until<T>(look: impl FnMut() -> Option<T>) -> T {
+pub(crate) fn until<T>(look: impl FnMut() -> Option<T>) -> T {
     drive::run_until_done(&mut Until(look)).expect("a look that cannot fail")
 }
 

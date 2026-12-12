@@ -185,7 +185,7 @@ fn assert_garbage_ends_the_channel(garbage: &[u8]) {
         std::io::ErrorKind::InvalidData,
         "a whole record after {garbage:?} is not decoded"
     );
-    assert!(status.could_have_started().is_err());
+    assert!(status.progress().is_err());
 }
 
 /// The child writes each record in one write of four bytes, which a pipe keeps whole, so a short read
@@ -228,7 +228,14 @@ fn an_exec_that_fails_gives_its_errno_record() {
             settled(&mut spawned.status)
         };
         assert_eq!(progress, Progress::Failed(Failure::Exec(libc::ENOENT)), "{kind:?}");
-        assert!(!spawned.status.could_have_started().unwrap(), "{kind:?}");
+        assert!(
+            !spawned
+                .status
+                .progress()
+                .unwrap()
+                .could_have_started(spawned.status.kind()),
+            "{kind:?}"
+        );
         assert_eq!(exit_status(&spawned.child), 127, "{kind:?}");
     }
 }
@@ -304,7 +311,14 @@ fn a_child_that_dies_before_ready_is_not_started() {
         matches!(progress, Progress::Pending | Progress::Ended { ready: false }),
         "{progress:?}"
     );
-    assert!(!spawned.status.could_have_started().unwrap(), "{progress:?}");
+    assert!(
+        !spawned
+            .status
+            .progress()
+            .unwrap()
+            .could_have_started(spawned.status.kind()),
+        "{progress:?}"
+    );
     assert_eq!(exit_status(&spawned.child), 5);
     assert_eq!(settled(&mut spawned.status), Progress::Ended { ready: false });
 }
@@ -320,7 +334,14 @@ fn a_child_that_was_ready_and_execed_is_started() {
         let mut spawned = started(kind, &exits_3, &|| Ok(()));
         let progress = settled(&mut spawned.status);
         assert_eq!(progress, Progress::Ended { ready: true }, "{kind:?}");
-        assert!(spawned.status.could_have_started().unwrap(), "{kind:?}");
+        assert!(
+            spawned
+                .status
+                .progress()
+                .unwrap()
+                .could_have_started(spawned.status.kind()),
+            "{kind:?}"
+        );
         assert_eq!(exit_status(&spawned.child), 3, "{kind:?}");
     }
 }
@@ -442,7 +463,11 @@ fn a_fork_without_exec_holding_the_channel_does_not_hold_the_return() {
         Progress::Ready,
         "the pipe has a second writer, so it has not ended"
     );
-    assert!(spawned.status.could_have_started().unwrap());
+    assert!(spawned
+        .status
+        .progress()
+        .unwrap()
+        .could_have_started(spawned.status.kind()));
     exit_status(&spawned.child);
 }
 
@@ -561,7 +586,11 @@ fn after_a_plain_clone_an_empty_channel_could_still_start() {
     let steps = held_until_released(&release_read, &release_write);
     let mut spawned = started(CloneKind::Plain, &tool("/bin/true"), &steps);
     assert_eq!(spawned.status.progress().unwrap(), Progress::Pending);
-    assert!(spawned.status.could_have_started().unwrap());
+    assert!(spawned
+        .status
+        .progress()
+        .unwrap()
+        .could_have_started(spawned.status.kind()));
     drop(release_write);
     assert_eq!(settled(&mut spawned.status), Progress::Ended { ready: true });
     assert_eq!(exit_status(&spawned.child), 0);

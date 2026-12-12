@@ -35,8 +35,18 @@ fn catch(signal: libc::c_int) -> std::io::PipeReader {
     read
 }
 
+/// [`catch`], with the write end of the handler's pipe not close-on-exec, so that a child which runs the
+/// handler writes to it, held or past its `execve`.
+pub(crate) fn catch_in_children(signal: libc::c_int) -> std::io::PipeReader {
+    let caught = catch(signal);
+    // SAFETY: `CAUGHT` is the write end `catch` keeps open for the rest of the process.
+    let write = unsafe { std::os::fd::BorrowedFd::borrow_raw(CAUGHT.load(Ordering::Relaxed)) };
+    rustix::io::fcntl_setfd(write, rustix::io::FdFlags::empty()).expect("clear FD_CLOEXEC on the handler's pipe");
+    caught
+}
+
 /// Sets `signal`'s action in this process to `handler` (a function, `SIG_DFL` or `SIG_IGN`), by libc.
-fn set_action(signal: libc::c_int, handler: libc::sighandler_t) {
+pub(crate) fn set_action(signal: libc::c_int, handler: libc::sighandler_t) {
     // SAFETY: an all-zero `sigaction` is valid.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handler;
@@ -62,7 +72,7 @@ fn catch_past_libc(signal: libc::c_int) -> std::io::PipeReader {
 
 /// Whether this process's handler ran in another process, by the pids it wrote: a run in this process
 /// (a `SIGWINCH` from a terminal resize) is not a child's.
-fn ran_in_a_child(caught: &std::io::PipeReader) -> bool {
+pub(crate) fn ran_in_a_child(caught: &std::io::PipeReader) -> bool {
     let own = std::process::id() as i32;
     let mut ran = false;
     loop {

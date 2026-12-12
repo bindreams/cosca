@@ -1,4 +1,4 @@
-//! Linux: the ordinary spawn, on the fork-exec core ([`fork_exec`]).
+//! Linux: the spawn, ordinary and held, on the fork-exec core ([`fork_exec`]).
 //!
 //! The child is cloned with [`CloneKind::Vfork`]: the parent is suspended until the child's `execve` or
 //! exit, so every record the child wrote is in the status channel when the clone returns, and the
@@ -13,6 +13,10 @@
 //! - a ready record and no errno: the program started, or was killed between the ready record and the
 //!   `execve`. `Ok` means the spawn could not prove the program did not start, and the child's wait
 //!   reports the signal.
+//!
+//! A held spawn ([`start_held`]) clones [`CloneKind::Plain`] instead: its child runs beside the parent
+//! and holds before its `execve` ([`hold`]). The spawn waits for the hold, and judges by that wait as well
+//! as by the records ([`verdict`]).
 //!
 //! The channel also carries the child's placement report when it has a cgroup leaf: the spawn records it
 //! on the leaf, whatever becomes of the child, and the leaf's verdict reads it without waiting. A channel
@@ -30,9 +34,10 @@
 //! made; a file removed after the search fails the `execve` with `ENOENT`.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 
 use super::fork_exec::{self, CloneOptions, Failure, Handlers, Progress, SpawnError, Spawned, Status, StepFailure};
+use super::hold::{HeldOutcome, Hold};
 use super::in_child::{InChild, Step, StepError};
 use super::policy::SpawnPolicy;
 use super::program::Program;
@@ -41,7 +46,7 @@ use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
-use crate::error::Error;
+use crate::error::{io_context, Error};
 use crate::identity::{Kernel, SpawnKernel};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
 
@@ -113,16 +118,67 @@ pub(super) fn start_via(
         )
     };
     match spawned {
-        Ok(Spawned { child, status }) => conclude(child, status, kernel, on_failure),
+        Ok(Spawned { child, mut status }) => conclude(child, &mut status, None, kernel, on_failure),
         Err(error) => Err(SpawnFailure::NotStarted(not_spawned(error))),
     }
+}
+
+/// Spawns `program` held before its `execve`, after `steps`, whose last is the hold [`prepare_hold`]
+/// readied; `gate` is this process's end of its gate. `lock` is the caller's `spawn_lock`. The child is
+/// cloned [`CloneKind::Plain`] with its handlers reset, since it runs on beside this process. `steps`
+/// (the child's ends of its descriptors), then `lock`, are dropped right after the clone, so the wait
+/// for the hold ([`hold::await_held`]) holds no other spawn. Returns the child and its hold, which
+/// `resume` releases.
+pub(super) fn start_held(
+    program: &Program,
+    steps: InChild,
+    gate: OwnedFd,
+    kernel: SpawnKernel,
+    on_failure: OnFailure<'_>,
+    lock: SpawnLockGuard,
+) -> Result<(Started, Hold), SpawnFailure> {
+    start_held_via(fork_with_pidfd, program, steps, gate, kernel, on_failure, lock)
+}
+
+/// [`start_held`] with the clone `fork`, which a test replaces.
+pub(super) fn start_held_via(
+    fork: ForkFn,
+    program: &Program,
+    mut steps: InChild,
+    gate: OwnedFd,
+    kernel: SpawnKernel,
+    on_failure: OnFailure<'_>,
+    lock: SpawnLockGuard,
+) -> Result<(Started, Hold), SpawnFailure> {
+    let keep_off = steps.mapped_fds();
+    // SAFETY: the caller holds `spawn_lock` (`lock`), and `InChild::run` makes raw system calls only. Its
+    // hold waits for this process, which a `Plain` clone allows: this process runs on beside the child.
+    let spawned = unsafe {
+        fork_exec::spawn(
+            CloneOptions {
+                kind: CloneKind::Plain,
+                handlers: Handlers::Reset,
+                parent_end: Some(gate.as_raw_fd()),
+            },
+            fork,
+            program,
+            &keep_off,
+            &mut |reporter| steps.run(reporter).map_err(step_failure),
+            STEP_EXIT,
+        )
+    };
+    drop(steps);
+    drop(lock);
+    let Spawned { child, mut status } = spawned.map_err(|error| SpawnFailure::NotStarted(not_spawned(error)))?;
+    let started = conclude(child, &mut status, Some(gate.as_fd()), kernel, on_failure)?;
+    let hold = Hold::new(gate, status, started.pid);
+    Ok((started, hold))
 }
 
 /// Readies `steps` to hold the child of `program`'s spawn before its `execve`, as their last step
 /// ([`hold`]): the gate, a pidfd of this process and `/proc` are opened here, off the fd map's numbers. `steps` owns the child's ends of
 /// them, so dropping it closes them in this process. Returns this process's end of the gate. A failure
 /// is the spawn's, before any child: `Unsupported` for a refused `pidfd_open` or `/proc`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the held suspended spawn calls it"))]
 pub(super) fn prepare_hold(kernel: &dyn Kernel, steps: &mut InChild, program: &Program) -> Result<OwnedFd, Error> {
     let (gate, step) = hold::open(kernel, &steps.mapped_fds(), program, KIND_STEP)?;
     steps.hold(step);
@@ -225,6 +281,71 @@ pub(super) fn warn_garbled(pid: u32, e: &io::Error) {
     );
 }
 
+/// What a spawn's channel, and for a held spawn its wait for the hold, say of the child.
+#[derive(Debug)]
+pub(super) enum Verdict {
+    /// The program started, or may have: the spawn goes on.
+    Started,
+    /// The program did not start, for this reason: the child is torn down as one that never ran.
+    NotStarted(Error),
+    /// What the child did is unknown, for this reason: it is torn down, and the spawn fails as one whose
+    /// program may have started.
+    MayHaveStarted(Error),
+}
+
+/// Why a held child whose gate message came without its descriptor ([`HeldOutcome::Truncated`]) did not
+/// start.
+pub(super) const TRUNCATED: &str = "the held child's status channel arrived without its descriptor (MSG_CTRUNC): \
+                                    this process is at RLIMIT_NOFILE, or a security module refused it";
+
+/// The verdict on the child `pid`, cloned as `kind`, from `progress`, what its status channel says now,
+/// and `held`, how the wait for its hold ended (`None`: an ordinary spawn's child). `refused`: the child
+/// reported that its refusing placement failed, which the attach reads.
+///
+/// A child that was held, or settled before its hold, is judged by its channel as any child is. One that
+/// exited unheld did not start, though another process holds its channel open. One whose channel came
+/// truncated, or could not be moved above stdio, cannot be resumed with confirmation: it never ran. A
+/// gate or channel that could not be read says nothing of what the child did.
+pub(super) fn verdict(
+    pid: u32,
+    held: Option<HeldOutcome>,
+    progress: io::Result<Progress>,
+    kind: CloneKind,
+    refused: bool,
+) -> Verdict {
+    match held {
+        None | Some(HeldOutcome::Held | HeldOutcome::Settled) => {
+            if refused {
+                return Verdict::Started;
+            }
+            match progress {
+                Ok(Progress::Failed(failure)) => Verdict::NotStarted(failed(pid, failure)),
+                Ok(progress) if !progress.could_have_started(kind) => Verdict::NotStarted(died_before_exec(pid)),
+                Ok(_) => Verdict::Started,
+                // A status channel that cannot be read proves nothing: the program did start, as far as
+                // this spawn can tell.
+                Err(e) => {
+                    warn_garbled(pid, &e);
+                    Verdict::Started
+                }
+            }
+        }
+        Some(HeldOutcome::ExitedUnheld) => Verdict::NotStarted(match progress {
+            Ok(Progress::Failed(failure)) => failed(pid, failure),
+            _ => died_before_exec(pid),
+        }),
+        Some(HeldOutcome::Truncated) => Verdict::NotStarted(Error::Io(io::Error::other(TRUNCATED))),
+        Some(HeldOutcome::Unmovable(e)) => Verdict::NotStarted(Error::Io(io_context(
+            "moving the held child's status channel above stdio",
+            e,
+        ))),
+        Some(HeldOutcome::Unknown(e)) => Verdict::MayHaveStarted(Error::Io(io_context(
+            "reading the held child's gate or status channel",
+            e,
+        ))),
+    }
+}
+
 /// What `status` says so far and what the child reported of its placement, which is recorded on `leaf`
 /// when there is one. The records are final once the progress is a failure, the end or `Ready`.
 ///
@@ -254,10 +375,12 @@ fn read_records(status: &mut Status, leaf: Option<&mut CgroupLeaf>) -> (io::Resu
 }
 
 /// What the status channel says of `child`: started, or torn down, and the program did not start. The
-/// child's placement report, if the channel holds one, is recorded on `on_failure.placement`.
+/// child's placement report, if the channel holds one, is recorded on `on_failure.placement`. `gate`:
+/// this process's end of a held child's gate; the hold is waited for first ([`hold::await_held`]).
 fn conclude(
     child: NewChild,
-    mut status: Status,
+    status: &mut Status,
+    gate: Option<BorrowedFd<'_>>,
     kernel: SpawnKernel,
     mut on_failure: OnFailure<'_>,
 ) -> Result<Started, SpawnFailure> {
@@ -269,37 +392,24 @@ fn conclude(
     let pidfd = match crate::above_stdio::above_stdio_keeping(child.pidfd) {
         Ok(pidfd) => pidfd,
         Err((e, pidfd)) => {
-            _ = read_records(&mut status, on_failure.placement.as_deref_mut());
-            return Err(unmovable(pid, pidfd, e, kernel, on_failure));
+            _ = read_records(status, on_failure.placement.as_deref_mut());
+            let cause = Error::Io(io_context("moving the child's pidfd above stdio", e));
+            return Err(may_have_started(pid, pidfd, cause, kernel, on_failure));
         }
     };
-    let (progress, report) = read_records(&mut status, on_failure.placement.as_deref_mut());
+    let held = gate.map(|gate| hold::await_held(gate, status, pidfd.as_fd()));
+    let (progress, report) = read_records(status, on_failure.placement.as_deref_mut());
     // A child whose refusing placement failed ended in its placement step: the attach reads the report,
     // which says why, and ends the child.
     let refused = on_failure.refusing_placement && matches!(report, Some(PlacementReport::WriteFailed(_)));
-    // `Some`: the program did not start, for this reason.
-    let did_not_start = if refused {
-        None
-    } else {
-        match progress {
-            Ok(Progress::Failed(failure)) => Some(failed(pid, failure)),
-            progress => match progress.and_then(|_| status.could_have_started()) {
-                Ok(true) => None,
-                Ok(false) => Some(died_before_exec(pid)),
-                // A status channel that cannot be read proves nothing: the program did start, as far as
-                // this spawn can tell.
-                Err(e) => {
-                    warn_garbled(pid, &e);
-                    None
-                }
-            },
-        }
-    };
-    let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
-    match did_not_start {
-        Some(cause) => {
+    match verdict(pid, held, progress, status.kind(), refused) {
+        Verdict::Started => Ok(Started {
+            pid,
+            owned: OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation),
+        }),
+        Verdict::NotStarted(cause) => {
             let torn = held_teardown::tear_down_unexecuted(
-                owned,
+                OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation),
                 None,
                 Past::Unexecuted,
                 on_failure.policy,
@@ -307,13 +417,19 @@ fn conclude(
             );
             Err(SpawnFailure::NotStartedWithChild { cause, fate: torn.fate })
         }
-        None => Ok(Started { pid, owned }),
+        Verdict::MayHaveStarted(cause) => Err(may_have_started(pid, pidfd, cause, kernel, on_failure)),
     }
 }
 
-/// The failed spawn of the child `pid`, whose pidfd `e` kept from moving above stdio: the child may be
-/// running, so it is torn down through the box over the pidfd as it is, as any other failure of a held child.
-fn unmovable(pid: u32, pidfd: OwnedFd, e: io::Error, kernel: SpawnKernel, on_failure: OnFailure<'_>) -> SpawnFailure {
+/// The failed spawn of the child `pid` for `cause`, after which the child may be running: it is torn
+/// down through the box over `pidfd` as it is, as any other failure of a held child.
+fn may_have_started(
+    pid: u32,
+    pidfd: OwnedFd,
+    cause: Error,
+    kernel: SpawnKernel,
+    on_failure: OnFailure<'_>,
+) -> SpawnFailure {
     let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
     let how = held_teardown::HeldTeardown {
         id: None,
@@ -327,13 +443,9 @@ fn unmovable(pid: u32, pidfd: OwnedFd, e: io::Error, kernel: SpawnKernel, on_fai
         unreaped,
         cleanup,
     } = torn;
-    SpawnFailure::started(
-        Error::Io(crate::error::io_context("moving the child's pidfd above stdio", e)),
-        fate,
-        unreaped,
-    )
-    .with_detail(detail)
-    .with_cleanup(cleanup)
+    SpawnFailure::started(cause, fate, unreaped)
+        .with_detail(detail)
+        .with_cleanup(cleanup)
 }
 
 #[cfg(test)]

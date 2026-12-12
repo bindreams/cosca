@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use super::{conclude, start, start_via, OnFailure, Started};
+use super::{conclude, prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -571,7 +571,7 @@ fn an_unreadable_status_channel_is_a_started_spawn_with_a_warning() {
     let handed = HANDED_OVER
         .with(|handed| handed.borrow_mut().take())
         .expect("a handed-over child");
-    let (status, _write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
+    let (mut status, _write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
     let read_end = status.as_fd().as_raw_fd();
     let directory = File::open("/").expect("open a directory");
     // SAFETY: `dup2` of an open descriptor onto the channel's read end, which only `status` owns; it stays
@@ -579,7 +579,8 @@ fn an_unreadable_status_channel_is_a_started_spawn_with_a_warning() {
     assert_eq!(unsafe { libc::dup2(directory.as_raw_fd(), read_end) }, read_end);
     let started = conclude(
         handed,
-        status,
+        &mut status,
+        None,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -1114,4 +1115,320 @@ fn the_childs_sigpipe_is_the_default() {
         0,
         "the child ignores SIGPIPE: SigIgn {mask:#x}"
     );
+}
+
+/// The verdict on a spawn's child is what its wait for the hold and its channel show: an ordinary or a
+/// held child by its records, as an ordinary spawn's has always been judged; a child that exited
+/// unheld, or held with a channel that cannot be resumed with confirmation, did not start; a gate or
+/// channel that could not be read leaves the start unknown.
+///
+/// Mutants: a child that exited unheld with a channel still pending is started; a held child's
+/// unreadable gate or channel is taken to have started.
+#[skuld::test]
+fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
+    use std::io;
+
+    use super::fork_exec::{Failure, Progress};
+    use super::hold::HeldOutcome;
+    use super::{verdict, Verdict, TRUNCATED};
+    use crate::error::{first_os_code, Report};
+
+    const PID: u32 = 4_000_001;
+    #[derive(Debug)]
+    enum Expected {
+        Started,
+        /// Not started, with this errno.
+        NotStartedErrno(i32),
+        /// Not started, saying this.
+        NotStartedSaying(&'static str),
+        /// May have started, saying this, with this errno.
+        MayHaveStarted(&'static str, i32),
+    }
+    let garbled = || Err(io::Error::new(io::ErrorKind::InvalidData, "a short read of 2 bytes"));
+    let exec = Ok(Progress::Failed(Failure::Exec(libc::ENOENT)));
+    type Row = (
+        &'static str,
+        Option<HeldOutcome>,
+        io::Result<Progress>,
+        CloneKind,
+        bool,
+        Expected,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "ordinary, failed",
+            None,
+            exec,
+            CloneKind::Vfork,
+            false,
+            Expected::NotStartedErrno(libc::ENOENT),
+        ),
+        (
+            "ordinary, ended unready",
+            None,
+            Ok(Progress::Ended { ready: false }),
+            CloneKind::Vfork,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "ordinary, nothing after a vfork",
+            None,
+            Ok(Progress::Pending),
+            CloneKind::Vfork,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "ordinary, ready",
+            None,
+            Ok(Progress::Ready),
+            CloneKind::Vfork,
+            false,
+            Expected::Started,
+        ),
+        (
+            "ordinary, garbled",
+            None,
+            garbled(),
+            CloneKind::Vfork,
+            false,
+            Expected::Started,
+        ),
+        (
+            "ordinary, refused placement",
+            None,
+            Ok(Progress::Failed(Failure::Exec(libc::EBUSY))),
+            CloneKind::Vfork,
+            true,
+            Expected::Started,
+        ),
+        (
+            "held, pending",
+            Some(HeldOutcome::Held),
+            Ok(Progress::Pending),
+            CloneKind::Plain,
+            false,
+            Expected::Started,
+        ),
+        (
+            "held, ended unready",
+            Some(HeldOutcome::Held),
+            Ok(Progress::Ended { ready: false }),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "held, garbled",
+            Some(HeldOutcome::Held),
+            garbled(),
+            CloneKind::Plain,
+            false,
+            Expected::Started,
+        ),
+        (
+            "settled, failed",
+            Some(HeldOutcome::Settled),
+            Ok(Progress::Failed(Failure::Exec(libc::EACCES))),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedErrno(libc::EACCES),
+        ),
+        (
+            "settled, ended unready",
+            Some(HeldOutcome::Settled),
+            Ok(Progress::Ended { ready: false }),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "exited unheld, failed",
+            Some(HeldOutcome::ExitedUnheld),
+            Ok(Progress::Failed(Failure::Exec(libc::ENOENT))),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedErrno(libc::ENOENT),
+        ),
+        (
+            "exited unheld, pending",
+            Some(HeldOutcome::ExitedUnheld),
+            Ok(Progress::Pending),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "exited unheld, garbled",
+            Some(HeldOutcome::ExitedUnheld),
+            garbled(),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying("died before exec"),
+        ),
+        (
+            "truncated",
+            Some(HeldOutcome::Truncated),
+            Ok(Progress::Pending),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying(TRUNCATED),
+        ),
+        (
+            "unmovable",
+            Some(HeldOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
+            Ok(Progress::Pending),
+            CloneKind::Plain,
+            false,
+            Expected::NotStartedSaying("moving the held child's status channel above stdio"),
+        ),
+        (
+            "unknown",
+            Some(HeldOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
+            Ok(Progress::Pending),
+            CloneKind::Plain,
+            false,
+            Expected::MayHaveStarted("reading the held child's gate or status channel", libc::EBADF),
+        ),
+    ];
+    for (row, held, progress, kind, refused, expected) in rows {
+        let got = verdict(PID, held, progress, kind, refused);
+        match (&expected, &got) {
+            (Expected::Started, Verdict::Started) => {}
+            (Expected::NotStartedErrno(errno), Verdict::NotStarted(cause)) => {
+                assert_eq!(first_os_code(cause), Some(*errno), "{row}: {cause:?}");
+            }
+            (Expected::NotStartedSaying(said), Verdict::NotStarted(cause)) => {
+                let text = Report(cause).to_string();
+                assert!(text.contains(said), "{row}: {text}");
+            }
+            (Expected::MayHaveStarted(said, errno), Verdict::MayHaveStarted(cause)) => {
+                let text = Report(cause).to_string();
+                assert!(text.contains(said), "{row}: {text}");
+                assert_eq!(first_os_code(cause), Some(*errno), "{row}: {cause:?}");
+            }
+            _ => panic!("{row}: expected {expected:?}, got {got:?}"),
+        }
+    }
+}
+
+/// The held spawn of `/bin/true` through `fork`, as `spawn` makes it, with no containment. [`GATE`] is
+/// this process's end of the gate, for `fork` to read.
+fn start_held_over(fork: ForkFn) -> Result<(Started, super::Hold), SpawnFailure> {
+    let program = program_of("/bin/true", &["true"]);
+    let mut steps = InChild::default();
+    let gate = prepare_hold(&crate::identity::HostKernel, &mut steps, &program).expect("ready the hold");
+    GATE.set(gate.as_raw_fd());
+    let lock = crate::child::spawn::spawn_lock();
+    start_held_via(
+        fork,
+        &program,
+        steps,
+        gate,
+        crate::identity::spawn_kernel(crate::identity::HostKernel),
+        OnFailure {
+            policy: SpawnPolicy::SYNC,
+            elevation: None,
+            placement: None,
+            refusing_placement: false,
+        },
+        lock,
+    )
+}
+
+thread_local! {
+    /// This process's end of the gate of [`start_held_over`]'s spawn.
+    static GATE: std::cell::Cell<RawFd> = const { std::cell::Cell::new(-1) };
+}
+
+/// Panics unless the child [`CLONED`] names was reaped.
+#[track_caller]
+fn assert_cloned_child_reaped() {
+    let pid = CLONED.get().expect("the clone ran");
+    // SAFETY: a `waitid` with no output buffer, `WNOWAIT`: it consumes nothing.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            std::ptr::null_mut(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(
+        (waited, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::ECHILD)),
+        "the spawn ended and reaped its held child"
+    );
+}
+
+/// A held spawn whose child's gate message comes without its descriptor (`MSG_CTRUNC`: this process is
+/// at its descriptor limit, lowered right after the clone) cannot resume its child with confirmation:
+/// the spawn fails not started, naming it, and the held child is killed and reaped.
+///
+/// Mutant: a truncated gate message is taken as a held child (the spawn returns it).
+#[skuld::test]
+fn a_held_spawn_whose_gate_message_comes_truncated_fails_and_leaves_no_child() {
+    let Some(_done) = own_process(
+        test_path!(a_held_spawn_whose_gate_message_comes_truncated_fails_and_leaves_no_child),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads this process's own limit.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+    let failure = start_held_over(clone_then_refuse_new_descriptors);
+    // SAFETY: puts this process's own soft limit back.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &before) }, 0);
+    let (cause, _fate) = match failure {
+        Ok((started, _hold)) => panic!(
+            "a held child with a truncated gate message started: pid {}",
+            started.pid
+        ),
+        Err(failure) => failure.expect_not_started_with_child(),
+    };
+    let said = crate::error::Report(&cause).to_string();
+    assert!(said.contains("MSG_CTRUNC"), "{said}");
+    assert_cloned_child_reaped();
+}
+
+/// The real clone, after which this process's end of the gate ([`GATE`]) is a descriptor of `/dev/null`:
+/// a read of it as a socket fails (`ENOTSOCK`).
+///
+/// # Safety
+///
+/// As `fork_with_pidfd`.
+unsafe fn clone_then_spoil_the_gate(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
+    if let Fork::Parent(child) = &forked {
+        CLONED.set(Some(child.pid.unsigned_abs()));
+        let null = File::open("/dev/null").expect("open /dev/null");
+        // SAFETY: `dup2` onto this process's own end of the gate, which the spawn holds open.
+        assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), GATE.get()) }, GATE.get());
+    }
+    Ok(forked)
+}
+
+/// A held spawn whose gate cannot be read does not know what its child did: the child is torn down, and
+/// the spawn fails as one whose program may have started, naming the read.
+///
+/// Mutant: a gate or channel that cannot be read is taken as a held child (the spawn returns it).
+#[skuld::test]
+fn a_held_spawn_whose_gate_cannot_be_read_tears_its_child_down_as_one_that_may_have_started() {
+    let (cause, _fate) = match start_held_over(clone_then_spoil_the_gate) {
+        Ok((started, _hold)) => panic!("a held child whose gate cannot be read started: pid {}", started.pid),
+        Err(failure) => failure.expect_may_have_started_with(),
+    };
+    let said = crate::error::Report(&cause).to_string();
+    assert!(
+        said.contains("reading the held child's gate or status channel"),
+        "{said}"
+    );
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::ENOTSOCK), "{cause:?}");
+    assert_cloned_child_reaped();
 }

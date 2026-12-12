@@ -31,7 +31,8 @@ mod platform;
 /// opt-out applies to the [`Child`] `resume` returns. The drop is the async [`Child`]'s.
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]).
+/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
+/// Linux the held child never runs its program.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -74,7 +75,8 @@ impl Command {
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
     /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
     /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
-    /// not be read, before it was seen stopped.
+    /// not be read, before it was seen stopped. On Linux, [`Error::MayHaveStarted`] also for a child
+    /// whose state could not be read before it was seen held.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
         spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel).await
     }
@@ -130,16 +132,22 @@ impl SuspendedChild {
     /// Let the child run, returning the ordinary async [`Child`].
     ///
     /// The resume itself is bounded work on the calling thread that waits for no process exit (on
-    /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send); so is
-    /// the commit of `kill_on_drop`, which on Windows asks the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
+    /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send, on Linux
+    /// one send of the release; Linux then waits for the `execve`, see Runtime); so is the commit of
+    /// `kill_on_drop`, which on Windows asks the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
     /// work does: the teardown of a child whose resume failed or whose disarm was refused (a kill and
     /// the wait for the child to be reaped). A future dropped during that work leaves it running to
     /// its end on the pool.
     ///
     /// # Runtime
     ///
-    /// A resume that succeeds needs no runtime: it can be polled on any thread. A teardown needs one,
-    /// for its hop. Where it has none:
+    /// A resume that succeeds needs no runtime: it can be polled on any thread. On Linux it waits for
+    /// the child's `execve` after the release: inside a runtime without blocking a runtime thread,
+    /// through the runtime's I/O driver (a runtime built without I/O panics); outside one on the
+    /// calling thread, which then blocks. A future dropped after the release leaves the child to its
+    /// handle's drop, which kills it, perhaps after its program started.
+    ///
+    /// A teardown needs a runtime, for its hop. Where it has none:
     ///
     /// - A refused disarm is torn down on the calling thread, as the child's drop would: the call
     ///   blocks it until the child is reaped, and the error carries the teardown's real fate and the
@@ -156,15 +164,21 @@ impl SuspendedChild {
     ///
     /// [`Error::MayHaveStarted`] when the resume failed or only partly happened (a thread that
     /// something else also suspended stays suspended). The child is then torn down and the error's
-    /// `fate` says how. A child killed by something else *before* the call is this error too, on
-    /// macOS only one that had already exited when the `SIGCONT` was sent: a kill still in flight
-    /// may give `Ok`, and shows in [`Child::wait`]. On Windows the same error, with cause [`Error::Io`], is returned when the command had
+    /// `fate` says how. On Windows and macOS, a child killed by something else *before* the call is
+    /// this error too, on macOS only one that had already exited when the `SIGCONT` was sent: a kill
+    /// still in flight may give `Ok`, and shows in [`Child::wait`]. On Windows the same error, with
+    /// cause [`Error::Io`], is returned when the command had
     /// `kill_on_drop(false)` and the job refused the disarm. A child whose kill is refused is left
     /// and warned, with `unreaped` `None` after a failed release, and handed back after the disarm's
     /// refusal, as for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume). The same
     /// error, with `fate` [`ChildFate::Unknown`], when a drop stood in for the teardown (see Runtime):
     /// its cause is still the release's (or the disarm's) failure, and the `cleanup` says that the
     /// teardown did not run.
+    ///
+    /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it, as
+    /// for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume): the `execve`'s error,
+    /// or a child that ended before its `execve`, killed before or during the call. It is not wrapped
+    /// in [`Error::MayHaveStarted`].
     ///
     /// [`ChildFate::Unknown`]: crate::error::ChildFate::Unknown
     pub async fn resume(self) -> Result<Child, Error> {
