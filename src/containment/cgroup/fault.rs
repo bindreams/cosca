@@ -41,11 +41,8 @@ thread_local! {
     static SUBTREE_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
     static TERMINATE_FAILS: Cell<Option<(TerminateStep, i32, bool)>> = const { Cell::new(None) };
     static RMDIR_HOOK: std::cell::RefCell<Option<RmdirHook>> = std::cell::RefCell::new(None);
-    static FORCE_KILL_ON_DROP_WAITID_EINTR: Cell<bool> = const { Cell::new(false) };
-    static FORCE_KILL_ON_DROP_KILL_FAILURE: Cell<bool> = const { Cell::new(false) };
     static AFTER_FORK_STILL_LOCKED: std::cell::RefCell<Option<Hook>> = std::cell::RefCell::new(None);
     static ON_FORK_RUNNING_LOCK_CONTENDED: std::cell::RefCell<Option<Hook>> = std::cell::RefCell::new(None);
-    static FORK_RUNNING_LOCK_HELD_REPORT_FD: Cell<Option<std::os::fd::RawFd>> = const { Cell::new(None) };
 }
 
 /// Given the leaf's path, answers a leaf's `rmdir` in the production removal's place, or `None`
@@ -561,27 +558,6 @@ pub(crate) fn run_fork_running_lock_contended() {
     }
 }
 
-/// RAII: dropping this clears the fd [`set_fork_running_lock_held_report_fd`] registered, even if
-/// `fork_running` never consumed it, so it can't leak into a later call on this thread.
-#[must_use = "dropping this immediately clears the registered fd; bind it for the scope that needs it"]
-pub(crate) struct ForkRunningLockHeldReportFdGuard(());
-impl Drop for ForkRunningLockHeldReportFdGuard {
-    fn drop(&mut self) {
-        FORK_RUNNING_LOCK_HELD_REPORT_FD.with(|f| f.set(None));
-    }
-}
-
-/// Give the NEXT `fork_running` call on this thread a pipe write fd; its child writes one byte
-/// (`1`/`0`) for whether it inherited `spawn_lock` as held. `fork_running` takes the fd once,
-/// before forking.
-pub(crate) fn set_fork_running_lock_held_report_fd(fd: std::os::fd::RawFd) -> ForkRunningLockHeldReportFdGuard {
-    FORK_RUNNING_LOCK_HELD_REPORT_FD.with(|f| f.set(Some(fd)));
-    ForkRunningLockHeldReportFdGuard(())
-}
-pub(crate) fn take_fork_running_lock_held_report_fd() -> Option<std::os::fd::RawFd> {
-    FORK_RUNNING_LOCK_HELD_REPORT_FD.with(|f| f.take())
-}
-
 /// Run `hook` in the NEXT `CgroupLeaf::terminate` on this thread, once it has read `cgroup.procs`
 /// and before it signals any member: the window in which a listed member can leave the leaf.
 pub(crate) fn set_after_procs_read(hook: impl FnOnce() + 'static) -> crate::oneshot_hook::Armed {
@@ -718,24 +694,6 @@ pub(crate) fn notify_pump_batch(name: &std::ffi::OsStr, notified: bool) {
             _ = notify.send(notified);
         }
     }
-}
-
-/// Make `KillOnDrop::drop`'s NEXT `waitid` on this thread report one synthetic `EINTR` before its
-/// real call, exercising the retry loop deterministically. Consumed by that one iteration.
-pub(crate) fn set_force_kill_on_drop_waitid_eintr(on: bool) {
-    FORCE_KILL_ON_DROP_WAITID_EINTR.with(|f| f.set(on));
-}
-pub(crate) fn take_force_kill_on_drop_waitid_eintr() -> bool {
-    FORCE_KILL_ON_DROP_WAITID_EINTR.with(|f| f.replace(false))
-}
-
-/// Make `KillOnDrop::drop`'s NEXT `pidfd_send_signal` on this thread fail with `EPERM`, without
-/// sending a real signal. Consumed by that call.
-pub(crate) fn set_force_kill_on_drop_kill_failure(on: bool) {
-    FORCE_KILL_ON_DROP_KILL_FAILURE.with(|f| f.set(on));
-}
-pub(crate) fn take_force_kill_on_drop_kill_failure() -> bool {
-    FORCE_KILL_ON_DROP_KILL_FAILURE.with(|f| f.replace(false))
 }
 
 /// Run `hook` when the next leaf on this thread starts to settle its placement verdict
