@@ -288,7 +288,6 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
     Ok(Launch {
         program: program.clone(),
         args: argv[1..].to_vec(),
-        cwd: cmd.cwd().map(Path::to_path_buf),
     })
 }
 
@@ -308,8 +307,8 @@ pub(crate) fn osascript_report() -> ElevationReport {
 /// as [`Command::derive_for_elevation`] does for every arm.
 ///
 /// Precondition: `launch` is what [`gui_structural_launch`] returned for `cmd`, so the
-/// program and cwd are absolute, and there are no env ops and no containment. `kill_on_drop`
-/// is NOT gated (see that function), so the derived command carries it.
+/// program and `cmd.cwd()` are absolute (that gate made them so), and there are no env ops and no
+/// containment. `kill_on_drop` is NOT gated (see that function), so the derived command carries it.
 pub(crate) fn build_rewrite(
     cmd: &mut Command,
     launch: Launch,
@@ -332,8 +331,8 @@ pub(crate) fn build_rewrite(
         cmd.fds().keys().all(|s| s.raw() < 3),
         "gui_structural_launch must reject fd >= 3 before build_rewrite"
     );
-    let Launch { program, args, cwd } = launch;
-    let shell_command = build_shell_command(&program, &args, cwd.as_deref())?;
+    let Launch { program, args } = launch;
+    let shell_command = build_shell_command(&program, &args, cmd.cwd())?;
     let script = wrap_do_shell_script(&shell_command, arg_max)?;
 
     // The derived command carries the cwd AS WELL AS the script stating it: a bogus

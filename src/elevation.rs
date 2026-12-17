@@ -127,20 +127,19 @@ pub(crate) fn elevation_argv<'a>(
     Ok(argv)
 }
 
-/// What an elevation gate validated and the build then wraps: the program (argv[0]), its
-/// arguments, and `current_dir()` as given.
+/// What an elevation gate validated and the build then wraps: the program (argv[0]) and its
+/// arguments.
 #[cfg_attr(
     not(unix),
     allow(
         dead_code,
-        reason = "Launch is only constructed by the unix-only macos.rs and posix.rs backends; dead off-unix"
+        reason = "Launch is built only through posix.rs's structural step, which is cfg(unix)"
     )
 )]
 #[derive(Debug)]
 pub(crate) struct Launch {
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
-    pub(crate) cwd: Option<PathBuf>,
 }
 pub use sanitize::EnvSanitizer;
 

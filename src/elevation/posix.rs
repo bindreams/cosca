@@ -80,7 +80,7 @@ pub(crate) fn build_argv(
         Backend::Doas => {
             debug_assert!(
                 env.is_empty(),
-                "doas forwards no env; the planner refuses a forwarded .env() for doas"
+                "cosca forwards .env() only through sudo; the planner refuses it for doas"
             );
             if matches!(auth, Auth::NonInteractive) {
                 argv.push("-n".into());
@@ -89,7 +89,7 @@ pub(crate) fn build_argv(
         Backend::Pkexec => {
             debug_assert!(
                 env.is_empty(),
-                "pkexec forwards no env; the planner refuses a forwarded .env() for pkexec"
+                "cosca forwards .env() only through sudo; the planner refuses it for pkexec"
             );
             // Fail loud if the graphical agent is missing, instead of a blocking text prompt.
             argv.push("--disable-internal-agent".into());
@@ -689,7 +689,7 @@ pub(crate) const ARGV_REFUSALS: super::ArgvRefusals = super::ArgvRefusals {
 /// is privilege-independent. Run BEFORE the already-elevated short-circuit, so an
 /// already-elevated caller gets the same rejection.
 ///
-/// Returns the [`Launch`] it accepted. Its cwd is `current_dir()` as given, entered by the wrapper at
+/// Returns the [`Launch`] it accepted. The cwd is `current_dir()` as given, entered by the wrapper at
 /// `fork`: `sudo` and `doas` unasked, `pkexec` told `--keep-cwd` ([`build_argv`]).
 ///
 /// Reads nothing: an already-root caller runs no backend, and needs no path to its cwd.
@@ -736,7 +736,6 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
     Ok(Launch {
         program: argv[0].clone(),
         args: argv[1..].to_vec(),
-        cwd: cmd.cwd().map(Path::to_path_buf),
     })
 }
 
@@ -828,7 +827,7 @@ pub(crate) fn rewrite_with(
                     (real, Some(pin))
                 }
             };
-            let Launch { program, args, .. } = launch;
+            let Launch { program, args } = launch;
             let argv = build_argv(backend, path.as_os_str(), &auth, &program, &args, &kept);
 
             // --- build the DERIVED command (the caller's Command stays intact) ---
