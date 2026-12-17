@@ -11,7 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn RtlAreLongPathsEnabled() -> u8;
 }
 

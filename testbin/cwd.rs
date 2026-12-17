@@ -85,7 +85,7 @@ mod probe {
     use std::path::{Path, PathBuf};
 
     #[link(name = "ntdll", kind = "raw-dylib")]
-    extern "system" {
+    unsafe extern "system" {
         /// Whether this process may use paths past `MAX_PATH`: its manifest opts in AND the
         /// `LongPathsEnabled` policy is set.
         fn RtlAreLongPathsEnabled() -> u8;

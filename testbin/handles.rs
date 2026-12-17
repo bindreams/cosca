@@ -21,7 +21,7 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESTDHANDLES, STARTUPINFOW};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// `GetStdHandle` unwrapped: the `windows` crate turns a null handle into an error carrying a
     /// stale last-error code, and a null std handle is what M2 measures.
     #[link_name = "GetStdHandle"]

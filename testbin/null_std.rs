@@ -27,14 +27,14 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESTDHANDLES, STARTUPINFOW};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// `GetStdHandle` unwrapped: the `windows` crate turns a null handle into an error.
     #[link_name = "GetStdHandle"]
     fn raw_std_handle(id: STD_HANDLE) -> HANDLE;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// `class` 4 is `FileFsDeviceInformation`: a [`DeviceInfo`]. `io_status` is an
     /// `IO_STATUS_BLOCK`: two pointer-sized words.
     fn NtQueryVolumeInformationFile(
@@ -180,7 +180,7 @@ fn device_type(h: HANDLE) -> Option<u32> {
 fn crt_handle(fd: i32) -> Option<HANDLE> {
     extern "C" fn ignore(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
     #[link(name = "ucrt")]
-    extern "C" {
+    unsafe extern "C" {
         fn _set_invalid_parameter_handler(
             handler: Option<extern "C" fn(*const u16, *const u16, *const u16, u32, usize)>,
         ) -> usize;

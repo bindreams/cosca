@@ -5,7 +5,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// `process` is a process handle; `info` is `len` bytes for `class`, and `ret_len` receives the
     /// size the class needs.
     fn NtQueryInformationProcess(

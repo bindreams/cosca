@@ -25,7 +25,7 @@ use kqueue::{Kqueue, Subscription};
 pub(crate) mod child;
 pub(crate) mod kqueue;
 
-extern "C" {
+unsafe extern "C" {
     /// `libproc.h`, macOS 14.4 and later. Not in `libc`. Returns `0` once the signal is sent, and
     /// otherwise the `errno` value itself (`libproc.c` returns `errno` when `__proc_info` fails),
     /// not `-1`. `EINVAL`: `sig` is not in `1..NSIG` (signal `0` is refused) or the pid is not

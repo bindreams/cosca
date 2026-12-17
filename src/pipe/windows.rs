@@ -55,7 +55,7 @@ const PIPE_DIRECTORY: &str = r"\Device\NamedPipe\";
 
 // `windows` 0.62 does not bind `NtCreateNamedPipeFile`.
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn NtCreateNamedPipeFile(
         file_handle: *mut HANDLE,
         desired_access: u32,
