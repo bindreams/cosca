@@ -202,6 +202,29 @@
 //! `Command::ctrl_proxy`. A Windows stop that would start the host as the proxy panics in a host that did
 //! neither; see [`stop::default`](stop::default#panics).
 //!
+//! # Windows: handles another spawner can take
+//!
+//! A cosca spawn marks the child's pipe ends inheritable and closes them again under a lock that
+//! orders cosca's own spawns only. A `CreateProcessW` elsewhere in the process with `bInheritHandles`
+//! TRUE and no handle list (`std::process::Command`, another crate) can inherit those ends in that
+//! window. Its child then holds a pipe end, so the pipe never reaches EOF while that child lives.
+//!
+//! What a child of a cosca spawn inherits from this process, by route. Spawning suspended, and a spawn
+//! from async code, take the same routes.
+//!
+//! | Route | Taken when | The child inherits |
+//! | --- | --- | --- |
+//! | `CreateProcessW` with a handle list | The command has [`executable`](Command::executable) or [`raw_executable`](Command::raw_executable), or a descriptor >= 3, and is not elevated | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
+//! | `std::process::Command` | The command has neither, no descriptor >= 3, and is not elevated; or it is elevated and the caller is already elevated | Every inheritable handle of this process (`bInheritHandles` TRUE, no list) |
+//! | `ShellExecuteEx(runas)` | The command is elevated and the caller is not | None: the child is created by a system service |
+//!
+//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt: it follows the unelevated
+//! routing, and only the second row can apply, since elevation refuses descriptors >= 3 and the
+//! executable settings.
+//!
+//! cosca does not close the window by creating each child under a helper process that holds the
+//! handles.
+//!
 //! # A child under a debugger
 //!
 //! A debugger that traces a [`Child`] owns its signal delivery: a graceful signal, such as the

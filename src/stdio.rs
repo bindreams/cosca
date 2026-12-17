@@ -80,6 +80,9 @@ enum StdioKind {
 
 impl Stdio {
     /// Pass the parent's matching descriptor through to the child.
+    ///
+    /// A descriptor >= 3 has no parent stream: `inherit` on one is refused at spawn with
+    /// [`Error::Unsupported`].
     pub fn inherit() -> Stdio {
         Stdio(StdioKind::Inherit)
     }
@@ -114,6 +117,9 @@ impl Stdio {
     /// when the merge leaves all three of the child's std ends null, `std` sets no flag and the
     /// child gets this process's live handles instead. Issue #156, which moves every Windows spawn
     /// onto the raw backend, removes that route.
+    ///
+    /// A merge whose target is itself a merge is refused at spawn with
+    /// [`Error::Unsupported`]; name a pipe, file, null or inherited slot instead.
     pub fn merge(other: Fd) -> Stdio {
         Stdio(StdioKind::Merge(other))
     }
