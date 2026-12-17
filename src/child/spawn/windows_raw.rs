@@ -59,6 +59,8 @@ mod proc;
 
 // The exit-status reader, which `wait::exit_only` reads a signalled handle's code through too.
 pub(crate) use proc::exit_status;
+// Also used by the std route.
+pub(crate) use proc::{spawn_std, without_error_box};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -400,7 +402,7 @@ fn spawn_step(
     // See [`target_with`] for why NULL is a security boundary and not a convenience. `env` is
     // non-optional for the same reason: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
-    proc::create_process(Some(app), cmdline, si, Some(env), cwd, flags)
+    proc::without_error_box(|off| proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags))
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 

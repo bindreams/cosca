@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, STARTUPINFOEXW,
 };
 
-use super::proc::create_process;
+use super::proc::{create_process, without_error_box};
 use crate::child::drop_teardown::Torn;
 use crate::child::lifecycle::Wording;
 use crate::child::owned::owned_tests::teardown_lines::{HANDED_BACK, LEFT};
@@ -48,14 +48,17 @@ impl Suspended {
     fn spawn() -> Suspended {
         let mut cmdline: Vec<u16> = "cmd /C exit 0\0".encode_utf16().collect();
         let mut si = STARTUPINFOEXW::default();
-        let (proc, pid) = create_process(
-            None,
-            &mut cmdline,
-            &mut si,
-            None,
-            &None,
-            EXTENDED_STARTUPINFO_PRESENT.0 | CREATE_SUSPENDED.0 | NO_WINDOW,
-        )
+        let (proc, pid) = without_error_box(|off| {
+            create_process(
+                off,
+                None,
+                &mut cmdline,
+                &mut si,
+                None,
+                &None,
+                EXTENDED_STARTUPINFO_PRESENT.0 | CREATE_SUSPENDED.0 | NO_WINDOW,
+            )
+        })
         .expect("spawn suspended");
         Suspended {
             owned: OwnedChild::new(Box::new(WindowsProcess::for_child(HostKernel, proc, pid)), None),

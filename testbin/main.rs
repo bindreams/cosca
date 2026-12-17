@@ -1127,6 +1127,15 @@ fn main() {
         "report-breakaway" => {
             breakaway::run(&args[2], &args[3], &args[4]);
         }
+        // Exits with its process error mode in the low 16 bits and its main thread's in the high 16:
+        // the mode a parent's spawn handed down, for the tests of the spawn's own error-mode guard.
+        #[cfg(windows)]
+        "error-mode" => {
+            use windows::Win32::System::Diagnostics::Debug::{GetErrorMode, GetThreadErrorMode};
+            // SAFETY: plain process- and thread-state reads.
+            let (process, thread) = unsafe { (GetErrorMode(), GetThreadErrorMode()) };
+            exit(((thread << 16) | process) as i32);
+        }
         #[cfg(windows)]
         "report-console-identity" => {
             let caller_pid: u32 = args[3].parse().expect("argv[3]: the spawning process's pid");

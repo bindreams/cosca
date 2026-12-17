@@ -774,11 +774,11 @@ fn spawn_reported(
         // spawn against the raw backend's inheritable-handle window via the shared spawn lock: std's
         // own handle-inheritance marking must not overlap a raw spawn on another thread.
         let c = {
-            let _guard = spawn_lock();
+            let lock = spawn_lock();
             // Classified at the SYSCALL, not around the whole spawn: an access-denied from stdio
             // resolution or the post-spawn attach has nothing to do with a breakaway request.
-            #[allow(clippy::disallowed_methods, reason = "spawn_lock is held by `_guard` above")]
-            let spawned = std_cmd.spawn().map_err(Error::Io);
+            let spawned = windows_raw::without_error_box(|off| windows_raw::spawn_std(&mut std_cmd, &lock, off))
+                .map_err(Error::Io);
             let spawned =
                 spawned.map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, *cmd.flags_request()));
             spawned.not_started()?
