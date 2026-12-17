@@ -313,7 +313,7 @@ fn a_first_group_send_answered_einval_goes_by_the_number_and_keeps_the_kernel_wi
 /// is kept as a kernel without the flag (the later send goes by the number).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_group_send_refused_with_eperm_signals_the_leader_and_keeps_nothing() {
+fn a_group_send_refused_with_eperm_signals_the_leader_and_keeps_nothing(#[fixture(pidfd_group_signal)] _group: &Group) {
     let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {
         crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EPERM);
     });
