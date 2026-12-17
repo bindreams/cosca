@@ -779,10 +779,10 @@ fn final_component(program: &OsStr, windows: bool) -> &[u8] {
 /// Script extensions (`.bat`/`.cmd`) are deliberately NOT in the allowlist — but NOT because this
 /// crate treats a script as an illegitimate target. Resolving a bare name to a script is a
 /// SEPARATE, CURRENTLY UNIMPLEMENTED feature: batch support needs its own `cmd.exe`
-/// metacharacter quoter (alongside the existing MSVCRT one) plus PATHEXT-based resolution, and is
-/// planned as its own follow-up PR. This is unrelated to — and does not weaken — this crate's
-/// existing, separate batch-path rejection (see `reject_batch_path`'s own message: "cmd.exe batch
-/// escaping is not implemented (CVE-2024-24576)").
+/// metacharacter quoter (alongside the existing MSVCRT one) plus PATHEXT-based resolution. This
+/// is unrelated to — and does not weaken — this crate's existing, separate batch-path rejection
+/// (see `reject_batch_path`'s own message: "cmd.exe batch escaping is not implemented
+/// (CVE-2024-24576)").
 ///
 /// # Monotonicity of the BARE-name rule — stated honestly, in both directions
 ///

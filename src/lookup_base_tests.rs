@@ -1,8 +1,9 @@
 //! [`ResolveInput::cwd`]: which names need a base, and that `None` resolves those that do not.
+//! Also the `PATH` entries that cannot be examined, and what each [`ErrorPolicy`] does with them.
 
 use super::*;
 #[cfg(unix)]
-use crate::lookup::lookup_tests::assert_unexamined;
+use crate::lookup::lookup_tests::{assert_unexamined, path_var_for};
 #[cfg(unix)]
 use crate::test_groups::{root, Group};
 
@@ -282,32 +283,6 @@ fn a_candidate_is_accepted_when_fully_qualified() {
     }
 }
 
-/// Joins directories into the `PATH` value [`search_tool`]'s `windows: true` parses. Not
-/// `std::env::join_paths`, which uses the host's `:`. Each entry is quoted, which
-/// [`split_path_var_windows`] copies through literally, so a `;` in an ambient `TMPDIR` cannot split
-/// an entry.
-///
-/// Panics on a `"` in any path: the grammar has no escape for one, and NTFS forbids it in a name.
-#[cfg(unix)]
-fn windows_path_var(dirs: &[&Path]) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStrExt;
-    let mut path = std::ffi::OsString::new();
-    for (at, dir) in dirs.iter().enumerate() {
-        assert!(
-            !dir.as_os_str().as_bytes().contains(&b'"'),
-            "precondition: {dir:?} must not contain a `\"` — NTFS forbids it, and the Windows \
-             PATH grammar cannot express one"
-        );
-        if at > 0 {
-            path.push(";");
-        }
-        path.push("\"");
-        path.push(dir);
-        path.push("\"");
-    }
-    path
-}
-
 #[cfg(unix)]
 #[skuld::test]
 fn windows_path_var_resolves_two_ordinary_directories() {
@@ -327,13 +302,6 @@ fn windows_path_var_resolves_a_directory_whose_name_contains_the_separator() {
     std::fs::write(second.path().join("tool.exe"), b"x").unwrap();
     let got = search_tool(&[first.path(), second.path()], true, &ErrorPolicy::STOP);
     assert_eq!(got.unwrap(), Some(second.path().join("tool.exe")));
-}
-
-#[cfg(unix)]
-#[skuld::test]
-#[should_panic(expected = "must not contain a `\"`")]
-fn windows_path_var_refuses_a_component_holding_a_quote() {
-    windows_path_var(&[Path::new("/tmp/has\"quote"), Path::new("/tmp/b")]);
 }
 
 /// A `PATH` entry whose candidate cannot be checked, followed by one that holds the name.
@@ -407,7 +375,7 @@ pub(crate) fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf) {
 #[cfg(unix)]
 fn search_tool(dirs: &[&Path], windows: bool, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
     let path_var = if windows {
-        windows_path_var(dirs)
+        path_var_for(dirs, true)
     } else {
         std::env::join_paths(dirs).unwrap()
     };

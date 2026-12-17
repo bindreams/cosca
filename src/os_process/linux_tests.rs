@@ -82,7 +82,7 @@ fn the_wait_is_on_the_pidfd_of_the_process() {
         Exit::Running(crate::os_process::WaitFor::Readable(fd)) => {
             let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
             assert!(
-                info.lines().any(|line| line == format!("Pid:	{}", id.pid())),
+                info.lines().any(|line| line == format!("Pid:\t{}", id.pid())),
                 "not a pidfd of {}: {info}",
                 id.pid()
             );

@@ -76,14 +76,30 @@ fn go(program: &str, cwd: &Path, path: Option<&OsStr>) -> Result<Option<std::pat
 /// that IS the point (system directories are a Windows-only policy, exercised from any host per
 /// this module's own design) — so they need a `PATH` string built for the SIMULATED platform, not
 /// the host's.
-fn path_var_for(dirs: &[&Path], windows: bool) -> OsString {
-    let sep = if windows { ";" } else { ":" };
-    OsString::from(
-        dirs.iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(sep),
-    )
+///
+/// On the Windows grammar each entry is quoted, which `split_path_var_windows` copies through
+/// literally, so a `;` in an ambient `TMPDIR` cannot split an entry. Panics on a `"` in any path:
+/// the grammar has no escape for one, and NTFS forbids it in a name.
+pub(crate) fn path_var_for(dirs: &[&Path], windows: bool) -> OsString {
+    let mut path = OsString::new();
+    for (at, dir) in dirs.iter().enumerate() {
+        if at > 0 {
+            path.push(if windows { ";" } else { ":" });
+        }
+        if windows {
+            assert!(
+                !dir.as_os_str().as_encoded_bytes().contains(&b'"'),
+                "precondition: {dir:?} must not contain a `\"` — NTFS forbids it, and the Windows \
+                 PATH grammar cannot express one"
+            );
+            path.push("\"");
+            path.push(dir);
+            path.push("\"");
+        } else {
+            path.push(dir);
+        }
+    }
+    path
 }
 
 // ── pure logic: safe to simulate either platform, since nothing touches the filesystem ──
