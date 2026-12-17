@@ -31,7 +31,6 @@ thread_local! {
     static WALK_FAILURE: std::cell::RefCell<Option<WalkFailure>> = const { std::cell::RefCell::new(None) };
     static PIDFD_INFO_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
     static PROBE_DUMPABLE: Cell<bool> = const { Cell::new(false) };
-    static PROBE_CLOSE_RANGE_ALLOWED: Cell<Option<u32>> = const { Cell::new(None) };
     static PROBE_SETUP_FAILS: Cell<Option<(super::reach::SetupStep, i32)>> = const { Cell::new(None) };
     static PROBE_ENDS: std::cell::RefCell<Vec<super::reach::ProbeEnd>> = const { std::cell::RefCell::new(Vec::new()) };
     static CGROUP_ID_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
@@ -198,43 +197,9 @@ pub(crate) fn probe_kept_dumpable() -> bool {
     PROBE_DUMPABLE.with(Cell::get)
 }
 
-/// While the guard lives, the placement probe's child forked from this thread finds `close_range`
-/// refused, as on a kernel before 5.9, and closes its other descriptors by a walk of `/proc`.
-pub(crate) fn refuse_probe_close_range() -> RefuseProbeCloseRange {
-    refuse_probe_close_range_after(0)
-}
-
-/// [`refuse_probe_close_range`], once the child's first `allowed` calls have succeeded.
-pub(crate) fn refuse_probe_close_range_after(allowed: u32) -> RefuseProbeCloseRange {
-    PROBE_CLOSE_RANGE_ALLOWED.with(|f| f.set(Some(allowed)));
-    RefuseProbeCloseRange(())
-}
-
-#[must_use = "close_range is allowed again as soon as the guard is dropped"]
-pub(crate) struct RefuseProbeCloseRange(());
-
-impl Drop for RefuseProbeCloseRange {
-    fn drop(&mut self) {
-        PROBE_CLOSE_RANGE_ALLOWED.with(|f| f.set(None));
-    }
-}
-
-/// Whether the forked probe child's next `close_range` is refused, counting it. Read in the child: a
-/// `const` thread-local with no destructor, so async-signal-safe.
-pub(crate) fn probe_close_range_refused() -> bool {
-    PROBE_CLOSE_RANGE_ALLOWED.with(|f| match f.get() {
-        None => false,
-        Some(0) => true,
-        Some(allowed) => {
-            f.set(Some(allowed - 1));
-            false
-        }
-    })
-}
-
 /// While the guard lives, the placement probe's child forked from this thread fails `step` of its
 /// descriptor setup with `errno`: its open of its `/proc/self/fd` answers it, as under a seccomp
-/// filter that refuses the `openat2`, or its walk of that directory does.
+/// filter that refuses the `openat2`.
 pub(crate) fn fail_probe_setup(step: super::reach::SetupStep, errno: i32) -> FailProbeSetup {
     PROBE_SETUP_FAILS.with(|f| f.set(Some((step, errno))));
     FailProbeSetup(())

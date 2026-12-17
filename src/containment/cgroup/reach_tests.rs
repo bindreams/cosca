@@ -1086,22 +1086,88 @@ fn probes_forked_with_no_proc_hold_only_their_own_descriptors() {
     assert_two_probes_hold_only_their_own(None);
 }
 
-/// The same where `close_range` is refused (a kernel before 5.9, or a seccomp filter): the child
-/// closes the rest by a walk of its `/proc/self/fd`. Mutant: "the walk closes nothing".
+/// Where `close_range` answers `ENOSYS` (a kernel before 5.9, or a seccomp filter) and there is a
+/// `/proc`, the child closes the rest by a walk of its `/proc/self/fd`. Mutants: "no walk after a
+/// failed range" (the child exits `ABANDONED` and the probe reports nothing); "the walk closes
+/// nothing" (the children keep what they inherited).
 #[skuld::test]
-fn probes_children_hold_only_their_own_descriptors_without_close_range() {
-    let _refused = fault::refuse_probe_close_range();
-    assert_two_probes_hold_only_their_own(Some(&proc_dir()));
+fn probes_forked_with_a_proc_close_by_the_walk_where_close_range_is_refused() {
+    on_a_filtered_thread(
+        || crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None),
+        || assert_two_probes_hold_only_their_own(Some(&proc_dir())),
+    );
 }
 
-/// A `close_range` that closes the first range and is refused the next leaves the child to close the
-/// rest by the walk: the walk's directory is opened before any range is closed. Mutant: "the walk
-/// opens its directory only after the ranges ran" (the first range closes the `/proc` handle it opens
-/// through, and the child dies `ABANDONED`).
+/// With no `/proc` there is no walk: where `close_range` is refused the probe's child fails, and the
+/// placement's answer is still the `/proc` open's refusal, with the child ended and reaped. Mutants:
+/// "the probe's child is not ended when the open's error returns" (no end recorded); "the refusal
+/// is not the open's" (the error is not `Unsupported` naming `openat2`).
 #[skuld::test]
-fn probes_children_hold_only_their_own_descriptors_when_a_later_close_range_is_refused() {
-    let _refused = fault::refuse_probe_close_range_after(1);
-    assert_two_probes_hold_only_their_own(Some(&proc_dir()));
+fn a_probe_forked_with_no_proc_where_close_range_is_refused_is_refused_for_the_open_and_ended() {
+    // The ends are recorded on the thread that ended the probe, the filtered one.
+    let (err, ends) = on_a_filtered_thread(
+        || crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None),
+        || {
+            fault::take_probe_ends();
+            let unopened = without_pidfd_info().open_proc_fails(rustix::io::Errno::NOSYS);
+            let err = front_placement(&spawn_kernel(unopened), || Ok(HIGH))
+                .expect_err("no /proc to read the probe's cgroup through");
+            (err, fault::take_probe_ends())
+        },
+    );
+    assert_refused_openat2(&err, libc::ENOSYS);
+    // The child's own exit and the probe's kill race to end it; either is the end.
+    assert!(
+        matches!(
+            ends[..],
+            [ProbeEnd::Exit(super::ABANDONED) | ProbeEnd::Signal(libc::SIGKILL)]
+        ),
+        "the probe's child is ended and reaped: {ends:?}"
+    );
+}
+
+/// Where `close_range` closes the first range and fails the rest, the child still walks its
+/// `/proc/self/fd`: the walk's directory was opened before any range closed. Mutant: "the walk's
+/// directory is opened after the ranges" (the first range closes the `/proc` handle, so the open
+/// fails).
+#[skuld::test]
+fn probes_forked_with_a_proc_walk_after_a_close_range_that_closed_only_the_first_range() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    let proc = proc_dir();
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
+    let proc_fd = *descriptors_of(parent)
+        .iter()
+        .find(|(_, names)| names.as_str() == "/proc")
+        .expect("this process holds its /proc handle")
+        .0;
+    let unfiltered = super::fork_probe(Some(&proc), parent, true, spawn_kernel(HostKernel)).expect("fork a probe");
+    let mut expected = [0u8; 2];
+    unfiltered
+        .channel()
+        .read_exact(&mut expected)
+        .expect("an unfiltered probe reports");
+    let (channel_fd, held) = on_a_filtered_thread(
+        || crate::test_seccomp::deny_close_range_on_this_thread(libc::EPERM, Some(0)),
+        || {
+            let probe = super::fork_probe(Some(&proc), parent, true, spawn_kernel(HostKernel)).expect("fork the probe");
+            let mut report = [0u8; 2];
+            probe.channel().read_exact(&mut report).expect("the probe reports");
+            // Before the descriptors are read: a child that failed has already ended.
+            assert_eq!(report, expected, "the probe reports as an unfiltered one does");
+            let held: Vec<_> = descriptors_of(probe.pid).into_values().collect();
+            (probe.channel().as_raw_fd(), held)
+        },
+    );
+    assert!(
+        proc_fd < channel_fd,
+        "the /proc handle ({proc_fd}) is below the probe's descriptors ({channel_fd}), so the first range closes it"
+    );
+    assert!(
+        matches!(held.as_slice(), [one] if one.starts_with("socket:")),
+        "the probe's child holds only its end of the socket: {held:?}"
+    );
 }
 
 /// The probe's child is killed through its box and reaped through it: one identity-checked send of
@@ -1633,14 +1699,19 @@ fn a_probe_child_whose_fd_directory_open_fails_is_reported_with_its_errno_and_it
     );
 }
 
-/// A probe child whose walk of its `/proc/self/fd` fails (`close_range` refused) reports the errno:
-/// the spawn's error names the walk and carries the errno. Mutants: the walk's errno is dropped (the
-/// error is the unreported `ABANDONED` one, with no code); the report names the open instead.
+/// A probe child whose walk of its `/proc/self/fd` fails (`close_range` refused, `getdents64` answering
+/// `EIO`) reports the errno: the spawn's error names the walk and carries the errno. Mutants: the walk's
+/// errno is dropped (the error is the unreported `ABANDONED` one, with no code); the report names the
+/// open instead; `close_listed` returns `Ok` on a failed listing (the child goes on, the probe places).
 #[skuld::test]
 fn a_probe_child_whose_walk_fails_is_reported_with_its_errno() {
-    let _refused = fault::refuse_probe_close_range();
-    let _walk = fault::fail_probe_setup(SetupStep::Walk, libc::EIO);
-    let err = front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)).expect_err("the probe fails");
+    let err = on_a_filtered_thread(
+        || {
+            crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None);
+            crate::test_seccomp::deny_getdents64_on_this_thread(libc::EIO);
+        },
+        || front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)).expect_err("the probe fails"),
+    );
     let said = crate::error::said(&err);
     assert!(
         matches!(&err, crate::error::Error::Io(_))
@@ -1888,17 +1959,20 @@ fn the_walk_closes_the_lowest_descriptors_with_fds_0_and_1_closed() {
     ) else {
         return;
     };
-    let _refused = fault::refuse_probe_close_range();
     // Declared before `proc`, which takes descriptor 0: it is closed before the restore puts back
     // the standard descriptor there.
     let restore = RestoreStdio::close(&done, &[0, 1]);
     let proc = proc_dir();
     let parent = rustix::process::getpid().as_raw_nonzero().get();
-    let probe = super::fork_probe(Some(&proc), parent, true, spawn_kernel(HostKernel)).expect("fork the probe");
-    let mut report = [0u8; 2];
-    probe.channel().read_exact(&mut report).expect("the probe reports");
-    let held: Vec<_> = descriptors_of(probe.pid).into_values().collect();
-    drop(probe);
+    let held: Vec<_> = on_a_filtered_thread(
+        || crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None),
+        || {
+            let probe = super::fork_probe(Some(&proc), parent, true, spawn_kernel(HostKernel)).expect("fork the probe");
+            let mut report = [0u8; 2];
+            probe.channel().read_exact(&mut report).expect("the probe reports");
+            descriptors_of(probe.pid).into_values().collect()
+        },
+    );
     drop(proc);
     drop(restore);
     assert!(
@@ -1922,12 +1996,17 @@ fn the_walk_closes_a_listing_longer_than_one_batch() {
         .map(|_| std::fs::File::open("/dev/null").expect("open /dev/null"))
         .collect();
     drop(files.drain(10..12));
-    let _refused = fault::refuse_probe_close_range();
     let parent = rustix::process::getpid().as_raw_nonzero().get();
-    let probe = super::fork_probe(Some(&proc_dir()), parent, true, spawn_kernel(HostKernel)).expect("fork the probe");
-    let mut report = [0u8; 2];
-    probe.channel().read_exact(&mut report).expect("the probe reports");
-    let held: Vec<_> = descriptors_of(probe.pid).into_values().collect();
+    let held: Vec<_> = on_a_filtered_thread(
+        || crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None),
+        || {
+            let probe =
+                super::fork_probe(Some(&proc_dir()), parent, true, spawn_kernel(HostKernel)).expect("fork the probe");
+            let mut report = [0u8; 2];
+            probe.channel().read_exact(&mut report).expect("the probe reports");
+            descriptors_of(probe.pid).into_values().collect()
+        },
+    );
     assert!(
         matches!(held.as_slice(), [one] if one.starts_with("socket:")),
         "the probe's child holds only its end of the socket: {held:?}"

@@ -675,16 +675,17 @@ unsafe fn probe_child(proc: Option<&crate::identity::ProcDir>, parent: libc::pid
     }
 }
 
-/// Closes every descriptor of this forked child but `ends.child`, which stays where it is: by
-/// `close_range` (Linux 5.9), else by a walk of its `/proc/self/fd`. A fork copies every descriptor
-/// of the process, another probe's parent end included, which would otherwise stay open as long as
-/// this child. Needs no descriptor beyond the ones the parent holds: the parent's end is closed
-/// first, which leaves the walk's directory a free number. That directory is opened before any
-/// range is closed, which may close the `/proc` handle it opens through, and no range closes it: a
-/// range that fails after another succeeded leaves the walk its directory. `false` if the directory
-/// cannot be opened or the walk fails; the failed [`SetupStep`] and its errno are first reported on
-/// `ends.child` ([`report_setup_failed`]). With no `proc` there is no walk: `false` if `close_range`
-/// fails, with no report.
+/// Closes every descriptor of this forked child but `ends.child`, which stays where it is. A fork
+/// copies every descriptor of the process, another probe's parent end included, which would
+/// otherwise stay open as long as this child. `close_range` (Linux 5.9), then a walk of its
+/// `/proc/self/fd` ([`close_listed`]) only if a range failed: each works where the other is refused
+/// (a kernel before 5.9 or a filter on `close_range`; a filter on `openat2` or `getdents64`). Needs
+/// no descriptor beyond the ones the parent holds: the parent's end is closed first, which leaves
+/// the walk's directory a free number. That directory is opened before any range is closed, which may close the `/proc` handle it opens
+/// through, and no range closes it: a range that fails after another succeeded leaves the walk its
+/// directory. `false` if the directory cannot be opened or the walk fails; the failed [`SetupStep`]
+/// and its errno are first reported on `ends.child` ([`report_setup_failed`]). With no `proc` there
+/// is no walk: `false` if `close_range` fails, with no report.
 ///
 /// # Safety
 ///
@@ -696,10 +697,6 @@ unsafe fn keep_only_own(proc: Option<&crate::identity::ProcDir>, ends: Ends) -> 
     unsafe {
         libc::close(ends.parent);
         let close_range = |first: libc::c_uint, last: libc::c_uint| {
-            #[cfg(test)]
-            if super::fault::probe_close_range_refused() {
-                return false;
-            }
             libc::syscall(libc::SYS_close_range, first, last, 0 as libc::c_uint) == 0
         };
         let Some(proc) = proc else {
@@ -726,17 +723,7 @@ unsafe fn keep_only_own(proc: Option<&crate::identity::ProcDir>, ends: Ends) -> 
             libc::close(dir);
             return true;
         }
-        #[cfg(test)]
-        let walked = match super::fault::probe_setup_fails(SetupStep::Walk) {
-            Some(errno) => {
-                libc::close(dir);
-                Err(errno)
-            }
-            None => close_listed(dir, &[ends.child], Closing::Every),
-        };
-        #[cfg(not(test))]
-        let walked = close_listed(dir, &[ends.child], Closing::Every);
-        match walked {
+        match close_listed(dir, &[ends.child], Closing::Every) {
             Ok(()) => true,
             Err(errno) => {
                 report_setup_failed(ends.child, SetupStep::Walk, errno);

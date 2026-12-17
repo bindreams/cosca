@@ -77,6 +77,62 @@ pub fn deny_openat2_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `close_range` fail with `errno` (a positive `libc` constant) on the calling thread and every
+/// process it forks, as a kernel before 5.9 (`ENOSYS`) or a seccomp-filtered container does. With
+/// `allowing_first`, a call whose first descriptor is that number is allowed and every other fails:
+/// a profile that lets one range through and refuses the rest.
+pub fn deny_close_range_on_this_thread(errno: i32, allowing_first: Option<u32>) {
+    match allowing_first {
+        None => deny_syscall_on_this_thread(libc::SYS_close_range, errno),
+        Some(first) => {
+            // `args[0]` low word: offset 16, or 20 on big-endian.
+            const FIRST: u32 = if cfg!(target_endian = "big") { 20 } else { 16 };
+            install_on_this_thread(&[
+                load(0),
+                jump(libc::BPF_JEQ, libc::SYS_close_range as u32, 0, 3),
+                load(FIRST),
+                jump(libc::BPF_JEQ, first, 1, 0),
+                ret(libc::SECCOMP_RET_ERRNO | errno as u32),
+                ret(libc::SECCOMP_RET_ALLOW),
+            ]);
+        }
+    }
+    // A range whose first descriptor is above its last closes nothing where the call is allowed
+    // (`EINVAL`); the filter answers before that is looked at.
+    // SAFETY: closes no descriptor either way.
+    let denied = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            libc::c_uint::MAX,
+            0 as libc::c_uint,
+            0 as libc::c_uint,
+        )
+    };
+    assert_eq!(
+        (denied, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(errno)),
+        "close_range must be denied with the requested errno"
+    );
+}
+
+/// Make `getdents64` fail with `errno` (a positive `libc` constant) on the calling thread and every
+/// process it forks, as a seccomp-filtered container does. Run the denied code on its own thread to
+/// keep the test's own directory reads.
+pub fn deny_getdents64_on_this_thread(errno: i32) {
+    use std::os::fd::AsRawFd;
+
+    deny_syscall_on_this_thread(libc::SYS_getdents64, errno);
+    let root = std::fs::File::open("/").expect("open /");
+    let mut buf = [0u8; 64];
+    // SAFETY: a `getdents64` into a local buffer of the length passed; the filter refuses it first.
+    let denied = unsafe { libc::syscall(libc::SYS_getdents64, root.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+    assert_eq!(
+        (denied, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(errno)),
+        "getdents64 must be denied with the requested errno"
+    );
+}
+
 /// Make `fstatfs` fail with `errno` on the calling thread and every process it forks, as a seccomp
 /// profile or LSM that blocks it does.
 pub fn deny_fstatfs_on_this_thread(errno: i32) {
