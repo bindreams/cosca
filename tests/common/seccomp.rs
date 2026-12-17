@@ -14,6 +14,31 @@ pub fn deny_pidfd_open_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `pidfd_send_signal` fail with `errno` (a positive `libc` constant) on the calling thread and
+/// every process it forks, whatever the signal and the flags, as a seccomp profile or LSM that blocks
+/// the call does. Run the denied code on its own thread to keep the test's own sends.
+pub fn deny_pidfd_send_signal_on_this_thread(errno: i32) {
+    deny_syscall_on_this_thread(libc::SYS_pidfd_send_signal, errno);
+    let own = rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty())
+        .expect("this process opens");
+    // SAFETY: a signal 0 send through a live pidfd, with no `siginfo`, sends nothing; the filter
+    // refuses it before that.
+    let denied = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            std::os::fd::AsRawFd::as_raw_fd(&own),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(
+        (denied, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(errno)),
+        "pidfd_send_signal must be denied with the requested errno"
+    );
+}
+
 /// The refusals of `pidfd_open` a host can answer, as `(errno, its name)`: `ENOSYS` before Linux
 /// 5.3, and `EPERM`, `EACCES` or `ENODEV` under a seccomp profile or LSM that blocks it.
 pub const PIDFD_OPEN_REFUSALS: [(i32, &str); 4] = [
