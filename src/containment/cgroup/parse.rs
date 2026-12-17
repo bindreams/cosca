@@ -105,6 +105,33 @@ pub(crate) fn parse_populated(contents: &str) -> Option<bool> {
     None
 }
 
+/// One line of a cgroup v2 `cgroup.procs`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProcsLine {
+    /// A member's pid in this process's pid namespace.
+    Pid(u32),
+    /// `0`: a member in a pid namespace this process cannot see, which has no number here.
+    Unseen,
+    /// A line that is no pid, as read.
+    NoPid(String),
+}
+
+/// The [`ProcsLine`] `line` of a `cgroup.procs` is.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "cgroup::leaf is this function's only caller and is linux-gated; kept host-agnostic"
+    )
+)]
+pub(crate) fn parse_procs_line(line: &str) -> ProcsLine {
+    match line.trim().parse::<u32>() {
+        Ok(0) => ProcsLine::Unseen,
+        Ok(pid) => ProcsLine::Pid(pid),
+        Err(_) => ProcsLine::NoPid(line.to_owned()),
+    }
+}
+
 #[cfg(test)]
 #[path = "parse_tests.rs"]
 mod parse_tests;

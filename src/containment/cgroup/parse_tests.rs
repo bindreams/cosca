@@ -150,3 +150,20 @@ fn a_cgroup_path_is_inside_a_leaf_only_at_or_under_its_own_path() {
         "a leaf under the root cgroup"
     );
 }
+
+/// A `cgroup.procs` line is a member's pid, `0` for a member in a pid namespace this process cannot
+/// see, or a line that is no pid, kept as read.
+#[skuld::test]
+fn a_procs_line_is_a_pid_an_unseen_member_or_no_pid() {
+    use crate::containment::cgroup::{parse_procs_line, ProcsLine};
+    for (line, expected) in [
+        ("4242", ProcsLine::Pid(4242)),
+        (" 4242 ", ProcsLine::Pid(4242)),
+        ("0", ProcsLine::Unseen),
+        ("abc", ProcsLine::NoPid("abc".to_owned())),
+        ("-1", ProcsLine::NoPid("-1".to_owned())),
+        ("", ProcsLine::NoPid(String::new())),
+    ] {
+        assert_eq!(parse_procs_line(line), expected, "{line:?}");
+    }
+}

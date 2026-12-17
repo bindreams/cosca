@@ -164,9 +164,10 @@ fn cgroup_a_walk_and_a_sweep_of_a_many_piece_chain_hold_at_most_the_peak(#[fixtu
 
 // control flow -----
 
-/// A listing that fails part-way, at a cgroup the sweep already found, still has what was found
-/// removed, and then fails with the listing's own `errno`. Mutants: "the sweep fails before it
-/// removes anything"; "a failed traversal is a success".
+/// A cgroup the sweep found but cannot list is removed, the walk goes on past it to the rest of the
+/// tree, which is removed too, and the sweep then fails with the listing's own `errno`. Mutants: "the
+/// sweep fails before it removes anything"; "the walk ends at the cgroup it cannot list"; "a failed
+/// traversal is a success".
 #[skuld::test]
 fn cgroup_a_sweep_whose_traversal_fails_removes_what_it_found_then_fails(#[fixture(cgroup)] _group: &Group) {
     let scratch = Scratch::new("sweep-fails");
@@ -181,7 +182,10 @@ fn cgroup_a_sweep_whose_traversal_fails_removes_what_it_found_then_fails(#[fixtu
         Ok(n) => panic!("the sweep removed {n} and did not fail"),
     }
     assert!(!scratch.path().join("b").exists(), "`b` was found, so it is removed");
-    assert!(scratch.path().join("a/x").exists(), "`a/x` was never found");
+    assert!(
+        !scratch.path().join("a/x").exists(),
+        "the walk went on past `b` to `a/x`"
+    );
 }
 
 /// A root that is gone has nothing to remove: `Ok(0)`, whichever step found it gone. Mutant: "a gone

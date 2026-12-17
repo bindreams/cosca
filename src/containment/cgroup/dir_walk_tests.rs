@@ -334,12 +334,15 @@ fn cgroup_a_walk_of_a_root_gone_at_any_step_cannot_tell(#[fixture(cgroup)] _grou
 }
 
 /// A refusal the walk cannot get past (`EACCES` from a cgroup this process may not read, or `EIO`)
-/// is `Unknown`, never `Absent`, at any step, and the error keeps its `errno`. Mutants: "the refusal
-/// is skipped like a removed cgroup"; "the error is rebuilt without its `errno`".
+/// at any step leaves a cgroup sought nowhere `Unknown`, never `Absent`, and the error keeps its
+/// `errno`. The walk goes on past the refused cgroup: one sought elsewhere in the tree is `Found`.
+/// Mutants: "the refusal is skipped like a removed cgroup"; "the error is rebuilt without its
+/// `errno`"; "the walk ends at the refused cgroup".
 #[skuld::test]
 fn cgroup_a_walk_that_is_refused_cannot_tell(#[fixture(cgroup)] _group: &Group) {
     let scratch = Scratch::new("walk-refused");
     scratch.make("a/b");
+    let elsewhere = id_at(&scratch.make("z/target"));
     let root = scratch.fd();
     for step in [WalkStep::Open, WalkStep::Id, WalkStep::List, WalkStep::Entries] {
         for errno in [libc::EIO, libc::EACCES] {
@@ -349,7 +352,26 @@ fn cgroup_a_walk_that_is_refused_cannot_tell(#[fixture(cgroup)] _group: &Group) 
                 Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(errno), "{step:?} {errno}: {e}"),
                 other => panic!("{step:?} {errno}: {other:?}"),
             }
+            let walked = find_descendant(root.as_fd(), elsewhere);
+            assert!(matches!(walked, Walked::Found), "{step:?} {errno}: {walked:?}");
         }
+    }
+}
+
+/// A cgroup whose id cannot be read is still walked under: one sought under it is `Found`, and one
+/// sought nowhere is `Unknown` with that `errno`. Mutant: "the walk passes over what is under a
+/// cgroup whose id it cannot read".
+#[skuld::test]
+fn cgroup_a_walk_goes_under_a_cgroup_whose_id_it_cannot_read(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("walk-id-refused");
+    let under = id_at(&scratch.make("a/b"));
+    let root = scratch.fd();
+    let _refused = fail_walk_step("./a", WalkStep::Id, libc::EACCES);
+    let walked = find_descendant(root.as_fd(), under);
+    assert!(matches!(walked, Walked::Found), "{walked:?}");
+    match find_descendant(root.as_fd(), 1) {
+        Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -399,27 +421,62 @@ fn cgroup_the_walk_holds_no_descriptor_between_cgroups(#[fixture(cgroup)] _group
     );
 }
 
-/// A walk that fails at a later entry of a listing than the first, after cgroups were queued from
-/// the entries before it, cannot tell: `Unknown`, not the target of a queued cgroup, and not
-/// `Absent`. Mutant: "the entries fault fires at the first entry only".
+/// A walk that fails at a later entry of a listing than the first still visits the cgroups queued
+/// from the entries before it: one sought under them is `Found`. One sought nowhere is `Unknown`, not
+/// `Absent`. A listing of the same walk shows the fault fires at that entry: the first-listed
+/// cgroup's `x` is reached, the other's is not. Mutants: "a failure after entries were queued ends
+/// the walk"; "it is dropped"; "the fault fires past the last entry or never".
 #[skuld::test]
-fn cgroup_a_walk_that_fails_after_entries_were_queued_cannot_tell(#[fixture(cgroup)] _group: &Group) {
+fn cgroup_a_walk_that_fails_after_entries_were_queued_visits_them(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault::fail_walk_step_after;
     let scratch = Scratch::new("walk-late-entry");
-    let queued = id_at(&scratch.make("a/x"));
-    scratch.make("b");
+    let ids = [id_at(&scratch.make("a/x")), id_at(&scratch.make("b/x"))];
     let root = scratch.fd();
-    // Entries of the root: `.`, `..`, and what `read_dir` lists; the last of them is the one to fail.
-    let entries = std::fs::read_dir(scratch.path()).expect("list the root").count() + 2;
-    let failing =
-        crate::containment::cgroup::fault::fail_walk_step_after(".", WalkStep::Entries, libc::EIO, entries - 1);
-    match find_descendant(root.as_fd(), queued) {
+    // The walk's `getdents` gives `.`, `..`, then the root's entries in the order `read_dir` lists
+    // them. The entry of whichever of `a` and `b` is listed second is the one to fail, so the one
+    // listed first was queued and the other never is.
+    let names: Vec<_> = std::fs::read_dir(scratch.path())
+        .expect("list the root")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    let is_ab = |n: &std::ffi::OsString| n == "a" || n == "b";
+    let first = names.iter().position(is_ab).expect("`a` or `b` is listed");
+    let second = names.iter().rposition(is_ab).expect("`a` and `b` are listed");
+    assert_ne!(first, second, "{names:?}");
+    let (queued, unqueued) = if names[first] == "b" {
+        (ids[1], ids[0])
+    } else {
+        (ids[0], ids[1])
+    };
+    // The countdown of the fault is used up by one walk, so each walk is under a guard of its own.
+    let arm = || fail_walk_step_after(".", WalkStep::Entries, libc::EIO, second + 2);
+
+    let known = Swept::default();
+    let (_, failure) = {
+        let _failing = arm();
+        procs_under(root.as_fd(), &known)
+    };
+    let failure = failure.expect("the root's listing failed");
+    assert_eq!(failure.raw_os_error(), Some(libc::EIO), "{names:?}: {failure}");
+    assert!(
+        known.holds(queued),
+        "{names:?}: the entry before the failure was walked"
+    );
+    assert!(
+        !known.holds(unqueued),
+        "{names:?}: the entry at the failure was never queued"
+    );
+
+    let walked = {
+        let _failing = arm();
+        find_descendant(root.as_fd(), queued)
+    };
+    assert!(matches!(walked, Walked::Found), "{names:?}: {walked:?}");
+    let _failing = arm();
+    match find_descendant(root.as_fd(), 1) {
         Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}"),
         other => panic!("{other:?}"),
     }
-    drop(failing);
-    let _past = crate::containment::cgroup::fault::fail_walk_step_after(".", WalkStep::Entries, libc::EIO, entries);
-    let walked = find_descendant(root.as_fd(), queued);
-    assert!(matches!(walked, Walked::Found), "no entry past the last: {walked:?}");
 }
 
 /// A cgroup behind a mount cannot be listed, so a walk that meets one cannot tell what is under
@@ -513,5 +570,37 @@ impl Drop for TmpfsOver {
         // SAFETY: `umount2` on a valid NUL-terminated string.
         let rc = unsafe { libc::umount2(self.0.as_ptr(), 0) };
         assert_eq!(rc, 0, "unmount the tmpfs: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// `source` bind-mounted over the directory or file `target` is held on, unmounted when dropped,
+/// while `target` is still held. Made only in a thread that called [`enter_private_mount_ns`]. A
+/// failed unmount panics: nothing is removed through a mount.
+pub(crate) struct BindOver(std::ffi::CString);
+
+impl BindOver {
+    pub(crate) fn new(source: &Path, target: &OwnedFd) -> BindOver {
+        let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).expect("no NUL");
+        let target = std::ffi::CString::new(super::fd_path(target.as_fd())).expect("no NUL");
+        // SAFETY: `mount` on valid NUL-terminated strings.
+        let rc = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "bind over the cgroup: {}", std::io::Error::last_os_error());
+        BindOver(target)
+    }
+}
+
+impl Drop for BindOver {
+    fn drop(&mut self) {
+        // SAFETY: `umount2` on a valid NUL-terminated string.
+        let rc = unsafe { libc::umount2(self.0.as_ptr(), 0) };
+        assert_eq!(rc, 0, "unmount the bind: {}", std::io::Error::last_os_error());
     }
 }

@@ -221,6 +221,38 @@ pub(crate) struct Listed {
     seen: Option<u64>,
 }
 
+/// What [`CgroupLeaf::listed_pids`] read: one walk for the signal and the kill alike.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct Listing {
+    /// Every `cgroup.procs` line, the leaf's own first, then those of the cgroups under it; each pid
+    /// once (see [`Listing::new`]).
+    lines: Vec<ProcsLine>,
+    /// Why the cgroups under the leaf could not all be listed; the lines of every one that could be are
+    /// in `lines`.
+    unlisted: Option<io::Error>,
+}
+
+#[cfg(target_os = "linux")]
+impl Listing {
+    /// The listing of `lines`, each pid kept once, where first listed: a member that moved from one
+    /// cgroup to another between their reads is listed by both, and the kernel documents that one
+    /// `cgroup.procs` may list a pid twice.
+    fn new(lines: impl IntoIterator<Item = ProcsLine>, unlisted: Option<io::Error>) -> Listing {
+        let mut seen = std::collections::HashSet::new();
+        Listing {
+            lines: lines
+                .into_iter()
+                .filter(|line| match line {
+                    ProcsLine::Pid(pid) => seen.insert(*pid),
+                    ProcsLine::Unseen | ProcsLine::NoPid(_) => true,
+                })
+                .collect(),
+            unlisted,
+        }
+    }
+}
+
 /// A live leaf sub-cgroup created for a single spawned process tree. See
 /// [`place_self_in_cgroup`] for the placement write's contract.
 ///
@@ -813,18 +845,13 @@ impl CgroupLeaf {
     /// (the leaf is gone or lists no member, or every listed member was gone, unproven or refused).
     /// Never [`RootExited`](SendAnswer::RootExited): the leaf looks at no walk.
     pub(crate) fn terminate(&self, signal: crate::signal::Signal) -> SendAnswer {
-        let path = self.leaf_path.join("cgroup.procs");
-        let content = match self.dir.read("cgroup.procs") {
-            Ok(c) => c,
-            Err(e) if removed_after_drain(&e) => {
-                log::debug!("cgroup terminate: leaf {} is already gone", path.display());
-                return SendAnswer::NoneReached(Ok(()));
-            }
+        let listing = match self.listed_pids() {
+            Ok(listing) => listing,
             Err(e) => return SendAnswer::NotSent(crate::error::Error::Io(e), UnsentKind::NotSent),
         };
         #[cfg(test)]
         fault::run_after_procs_read();
-        self.terminate_listed_sent(&content, signal)
+        self.terminate_listing(listing, signal)
     }
 
     /// [`terminate_listed_sent`](Self::terminate_listed_sent), as the check after the sends found it.
@@ -833,28 +860,66 @@ impl CgroupLeaf {
         self.terminate_listed_sent(procs, signal).into_tree_result()
     }
 
-    /// [`terminate`](Self::terminate) for the members `procs` lists, in `cgroup.procs`' format: whether the
-    /// signal reached any member, and what the sends found.
+    /// [`terminate_listing`](Self::terminate_listing) of the members `procs` lists, in `cgroup.procs`'
+    /// format, with every cgroup under the leaf listed.
+    #[cfg(test)]
     fn terminate_listed_sent(&self, procs: &str, signal: crate::signal::Signal) -> SendAnswer {
+        self.terminate_listing(Listing::new(procs.lines().map(parse_procs_line), None), signal)
+    }
+
+    /// The lines of `cgroup.procs` of the leaf and of every cgroup under it, the leaf's first, read
+    /// now: the members [`terminate`](Self::terminate) signals and [`list_members`](Self::list_members)
+    /// names. A leaf already gone lists none. `Err` is the leaf's own `cgroup.procs` unreadable, with
+    /// nothing listed.
+    fn listed_pids(&self) -> io::Result<Listing> {
+        let content = match self.dir.read("cgroup.procs") {
+            Ok(content) => content,
+            Err(e) if removed_after_drain(&e) => {
+                log::debug!(
+                    "cgroup: leaf {} is already gone, so it lists no member",
+                    self.leaf_path.display()
+                );
+                return Ok(Listing::default());
+            }
+            Err(e) => return Err(e),
+        };
+        let (nested, unlisted) = self.dir.nested_procs();
+        let lines = content
+            .lines()
+            .chain(nested.iter().map(String::as_str))
+            .map(parse_procs_line);
+        Ok(Listing::new(lines, unlisted))
+    }
+
+    /// [`terminate`](Self::terminate) for the members `listing` names: whether the signal reached any
+    /// member, and what the sends found.
+    fn terminate_listing(&self, listing: Listing, signal: crate::signal::Signal) -> SendAnswer {
         use crate::error::Error;
         let mut pids = Vec::new();
         let mut unproven: Vec<Error> = Vec::new();
-        for line in procs.lines() {
-            match line.trim().parse::<u32>() {
+        for line in listing.lines {
+            match line {
                 // A live member outside this process's pid namespace: it has no number here to
                 // pin or signal.
-                Ok(0) => unproven.push(Error::Unassessable {
+                ProcsLine::Unseen => unproven.push(Error::Unassessable {
                     detail: "pid 0: it is a member in a pid namespace this process cannot see".to_owned(),
                     source: None,
                 }),
-                Ok(pid) => pids.push(pid),
-                Err(_) => unproven.push(Error::Unassessable {
+                ProcsLine::Pid(pid) => pids.push(pid),
+                ProcsLine::NoPid(line) => unproven.push(Error::Unassessable {
                     detail: format!("cgroup.procs line {line:?} is no pid"),
                     source: None,
                 }),
             }
         }
-        if pids.is_empty() && unproven.is_empty() {
+        let unlisted = listing.unlisted.map(|e| Error::Unassessable {
+            detail: format!(
+                "the cgroups under the leaf could not all be listed, so their members may have got no {}",
+                signal.name()
+            ),
+            source: Some(Error::io_cause(e)),
+        });
+        if pids.is_empty() && unproven.is_empty() && unlisted.is_none() {
             return SendAnswer::NoneReached(Ok(()));
         }
         let subtree = self.listing_subtree();
@@ -876,7 +941,7 @@ impl CgroupLeaf {
                 SendAnswer::NoneReached(checked)
             }
         };
-        if failed.is_empty() && unproven.is_empty() {
+        if failed.is_empty() && unproven.is_empty() && unlisted.is_none() {
             return answer(Ok(()));
         }
         let leaf = self.leaf_path.display();
@@ -890,16 +955,25 @@ impl CgroupLeaf {
                 unproven.len()
             ));
         }
+        if unlisted.is_some() {
+            parts.push("the cgroups under it could not all be listed".to_owned());
+        }
         let detail = format!(
-            "cgroup leaf {leaf}: listed members got no {}: {}",
+            "cgroup leaf {leaf}: members got no {}: {}",
             signal.name(),
             parts.join("; ")
         );
-        // Each member says its own pid and cause: one is the call's `source`, and two or more are a
-        // `Several`, the failed sends first.
+        // Each member says its own pid and cause, and the failed listing its own: one is the call's
+        // `source`, and two or more are a `Several`, the failed sends first.
         let any_failed = !failed.is_empty();
-        let source = crate::error::Failures::collect(failed.into_iter().chain(unproven).map(std::sync::Arc::new))
-            .map(crate::error::Failures::into_cause);
+        let source = crate::error::Failures::collect(
+            failed
+                .into_iter()
+                .chain(unproven)
+                .chain(unlisted)
+                .map(std::sync::Arc::new),
+        )
+        .map(crate::error::Failures::into_cause);
         let error = if any_failed {
             Error::Containment { detail, source }
         } else {
@@ -936,9 +1010,8 @@ impl CgroupLeaf {
     pub(crate) fn list_members(&self) -> (Vec<Listed>, Vec<Unnamed>) {
         use crate::error::Error;
 
-        let content = match self.dir.read("cgroup.procs") {
-            Ok(c) => c,
-            Err(e) if removed_after_drain(&e) => return (Vec::new(), Vec::new()),
+        let listing = match self.listed_pids() {
+            Ok(listing) => listing,
             Err(e) => {
                 let why = Error::Unassessable {
                     detail: format!(
@@ -950,11 +1023,9 @@ impl CgroupLeaf {
                 return (Vec::new(), vec![Unnamed::nameless(why)]);
             }
         };
-        // `cgroup.kill` reaches the cgroups under the leaf too, so their members are listed as well.
-        let (nested, failure) = self.dir.nested_procs();
         let subtree = self.listing_subtree();
         let (mut members, mut unobserved) = (Vec::new(), Vec::new());
-        if let Some(e) = failure {
+        if let Some(e) = listing.unlisted {
             unobserved.push(Unnamed::nameless(Error::Unassessable {
                 detail: format!(
                     "cgroup leaf {}: the cgroups under it could not all be listed before the kill, so the exit of \
@@ -964,20 +1035,20 @@ impl CgroupLeaf {
                 source: Some(Error::io_cause(e)),
             }));
         }
-        for line in content.lines().chain(nested.iter().map(String::as_str)) {
-            match line.trim().parse::<u32>() {
-                Ok(0) => unobserved.push(Unnamed::nameless(Error::Unassessable {
+        for line in listing.lines {
+            match line {
+                ProcsLine::Unseen => unobserved.push(Unnamed::nameless(Error::Unassessable {
                     detail: "a member of the leaf in a pid namespace this process cannot see was killed, but its exit \
                              cannot be observed"
                         .to_owned(),
                     source: None,
                 })),
-                Ok(pid) => match self.listed_member(pid, &subtree) {
+                ProcsLine::Pid(pid) => match self.listed_member(pid, &subtree) {
                     Ok(Some(id)) => members.push(id),
                     Ok(None) => {}
                     Err(why) => unobserved.push(Unnamed::member(pid, why)),
                 },
-                Err(_) => unobserved.push(Unnamed::nameless(Error::Unassessable {
+                ProcsLine::NoPid(line) => unobserved.push(Unnamed::nameless(Error::Unassessable {
                     detail: format!("cgroup.procs line {line:?} is no pid, so that member's exit cannot be observed"),
                     source: None,
                 })),

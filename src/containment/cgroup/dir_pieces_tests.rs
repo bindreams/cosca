@@ -2,12 +2,12 @@
 //! into pieces, what the pieces are opened with, and what the traversal stores of the tree.
 
 use std::ffi::OsStr;
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::AsFd as _;
 
 use rustix::io::Errno;
 
 use super::{cgroup_id, find_descendant, open_cgroup, pieces, traverse, LeafDir, Tree, Visit, Walked, PATH_MAX_BYTES};
-use crate::containment::cgroup::dir_walk_tests::{enter_private_mount_ns, open_path, DeepTree, Scratch};
+use crate::containment::cgroup::dir_walk_tests::{enter_private_mount_ns, open_path, BindOver, DeepTree, Scratch};
 use crate::test_groups::{cgroup, Group};
 
 fn names_of(lens: &[usize]) -> Vec<String> {
@@ -141,38 +141,6 @@ fn cgroup_a_mount_at_the_split_of_a_long_path_is_not_crossed(#[fixture(cgroup)] 
             matches!(find_descendant(root.as_fd(), bottom), Walked::Found),
             "mount at {mounted}: the sweep removed what is beyond the mount"
         );
-    }
-}
-
-/// `source` bind-mounted over the directory `target` is held on, unmounted when dropped. Made only
-/// in a thread that called [`enter_private_mount_ns`]. A failed unmount panics: nothing is removed
-/// through a mount.
-struct BindOver(std::ffi::CString);
-
-impl BindOver {
-    fn new(source: &std::path::Path, target: &OwnedFd) -> BindOver {
-        let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).expect("no NUL");
-        let target = std::ffi::CString::new(super::fd_path(target.as_fd())).expect("no NUL");
-        // SAFETY: `mount` on valid NUL-terminated strings.
-        let rc = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
-        };
-        assert_eq!(rc, 0, "bind over the cgroup: {}", std::io::Error::last_os_error());
-        BindOver(target)
-    }
-}
-
-impl Drop for BindOver {
-    fn drop(&mut self) {
-        // SAFETY: `umount2` on a valid NUL-terminated string.
-        let rc = unsafe { libc::umount2(self.0.as_ptr(), 0) };
-        assert_eq!(rc, 0, "unmount the bind: {}", std::io::Error::last_os_error());
     }
 }
 

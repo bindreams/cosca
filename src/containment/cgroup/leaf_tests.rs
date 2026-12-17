@@ -3723,6 +3723,166 @@ fn cgroup_terminate_sends_a_member_its_sigterm(#[fixture(cgroup)] _group: &Group
     result.expect("terminate");
 }
 
+/// `terminate` signals a member in a cgroup under the leaf, as `cgroup.kill` reaches it. The member
+/// ends at its stdin's EOF after the call, so only a `SIGTERM` sent shows as its death by that signal.
+/// Mutant: "the listing reads only the leaf's own `cgroup.procs`".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_terminate_signals_a_member_in_a_cgroup_under_the_leaf(#[fixture(cgroup)] _group: &Group) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let (leaf, mut member) = entered_real_leaf();
+    crate::child::front_cgroup_tests::move_under_its_leaf(member.id());
+    let result = sent(leaf.terminate(crate::signal::Signal::Term));
+    let status = member.wait().expect("reap the member");
+    drop(leaf);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
+    result.expect("terminate");
+}
+
+/// When the cgroups under the leaf cannot all be listed, `terminate` still signals the leaf's own
+/// member, then answers `Unassessable` with the walk's error below it: a member under the leaf may
+/// have got no signal. Mutant: "a failed walk under the leaf is dropped, and the call is `Ok`".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_terminate_whose_walk_under_the_leaf_failed_signals_the_leaf_and_is_unassessable(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    use crate::containment::cgroup::fault::fail_walk_step;
+    use crate::containment::cgroup::WalkStep;
+    use std::os::unix::process::ExitStatusExt as _;
+    let (leaf, mut member) = entered_real_leaf();
+    let failing = fail_walk_step(".", WalkStep::List, libc::EIO);
+    let result = sent(leaf.terminate(crate::signal::Signal::Term));
+    drop(failing);
+    let status = member.wait().expect("reap the member");
+    drop(leaf);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
+    let err = result.expect_err("a member under the leaf may have got no SIGTERM");
+    assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EIO), "{err:?}");
+}
+
+/// A pid listed twice (a member that moved from one cgroup to another between their reads, or one
+/// `cgroup.procs` listing it twice, as the kernel may) is one member: kept once, where first listed,
+/// so it is pinned and signalled once. Each line that names no pid stays. Mutant: "the listing keeps
+/// every line it read".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_listing_keeps_a_pid_listed_twice_once() {
+    use crate::containment::cgroup::{parse_procs_line, ProcsLine};
+    let listing = super::Listing::new(["7", "0", "8", "7", "x", "0", "x", "8"].map(parse_procs_line), None);
+    assert_eq!(
+        listing.lines,
+        [
+            ProcsLine::Pid(7),
+            ProcsLine::Unseen,
+            ProcsLine::Pid(8),
+            ProcsLine::NoPid("x".to_owned()),
+            ProcsLine::Unseen,
+            ProcsLine::NoPid("x".to_owned()),
+        ]
+    );
+}
+
+/// A threaded cgroup under the leaf lists no process of its own: its threads' processes are in its
+/// threaded domain's `cgroup.procs`, and a read of its own answers `EOPNOTSUPP`. `terminate`
+/// signals the member whose one thread is in it, and answers `Ok`. Mutant: "an `EOPNOTSUPP` from a
+/// cgroup under the leaf fails the listing".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_terminate_reaches_a_member_whose_thread_is_in_a_threaded_cgroup_under_the_leaf(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let (leaf, mut member) = entered_real_leaf();
+    let threaded = leaf.path().join("t");
+    std::fs::create_dir(&threaded).expect("make a cgroup under the leaf");
+    std::fs::write(threaded.join("cgroup.type"), "threaded").expect("make it threaded");
+    std::fs::write(threaded.join("cgroup.threads"), member.id().to_string()).expect("move the member's thread");
+    let result = sent(leaf.terminate(crate::signal::Signal::Term));
+    let status = member.wait().expect("reap the member");
+    drop(leaf);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
+    result.expect("terminate");
+}
+
+/// A cgroup under the leaf that cannot be listed, at its open, its listing or its entries, is
+/// skipped and the walk goes on: a member in a cgroup queued after it still gets its `SIGTERM`, and
+/// the call answers `Unassessable` with that cgroup's `errno`. `a`'s failure comes before `c/d` is
+/// visited, whichever of `a` and `c` is listed first. Mutant: "the walk ends at the first cgroup it
+/// cannot list".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_terminate_walks_past_a_cgroup_under_the_leaf_it_cannot_list(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::fault::fail_walk_step;
+    use crate::containment::cgroup::WalkStep;
+    use std::os::unix::process::ExitStatusExt as _;
+    for step in [WalkStep::Open, WalkStep::List, WalkStep::Entries] {
+        let (leaf, mut member) = entered_real_leaf();
+        std::fs::create_dir(leaf.path().join("a")).expect("make `a`");
+        std::fs::create_dir_all(leaf.path().join("c/d")).expect("make `c/d`");
+        place(&member, &leaf.path().join("c/d"));
+        let failing = fail_walk_step("./a", step, libc::EIO);
+        let result = sent(leaf.terminate(crate::signal::Signal::Term));
+        drop(failing);
+        let status = member.wait().expect("reap the member");
+        drop(leaf);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{step:?}: got {status:?}");
+        let err = result.expect_err("`a` could not be listed");
+        assert!(
+            matches!(err, crate::error::Error::Unassessable { .. }),
+            "{step:?}: {err:?}"
+        );
+        assert_eq!(crate::error::first_os_code(&err), Some(libc::EIO), "{step:?}: {err:?}");
+    }
+}
+
+/// A cgroup under the leaf whose `cgroup.procs` cannot be read is still walked under: a member in a
+/// cgroup under it gets its `SIGTERM`, and the call answers `Unassessable` with that read's `errno`.
+/// The read fails for real: `a`'s write-only `cgroup.kill` is bind-mounted over its `cgroup.procs`,
+/// whose read then fails with `EINVAL` (measured on Linux 6.12, as root). The thread has its own
+/// mount namespace, in which it makes the leaf; the mount is gone with the thread. Mutant: "the walk
+/// passes over what is under a cgroup whose `cgroup.procs` it cannot read".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_terminate_walks_under_a_cgroup_whose_procs_it_cannot_read(#[fixture(cgroup)] _group: &Group) {
+    use crate::containment::cgroup::dir_walk_tests::{enter_private_mount_ns, BindOver};
+    use std::os::unix::process::ExitStatusExt as _;
+    let (signal, kind, code) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                enter_private_mount_ns();
+                let (leaf, mut member) = entered_real_leaf();
+                let a = leaf.path().join("a");
+                std::fs::create_dir_all(a.join("b")).expect("make `a/b`");
+                place(&member, &a.join("b"));
+                let procs = rustix::fs::open(
+                    a.join("cgroup.procs"),
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .expect("hold `a`'s cgroup.procs");
+                let result = {
+                    let _unreadable = BindOver::new(&a.join("cgroup.kill"), &procs);
+                    sent(leaf.terminate(crate::signal::Signal::Term))
+                };
+                let status = member.wait().expect("reap the member");
+                drop(leaf);
+                let err = result.expect_err("`a`'s cgroup.procs could not be read");
+                (
+                    status.signal(),
+                    matches!(err, crate::error::Error::Unassessable { .. }),
+                    crate::error::first_os_code(&err),
+                )
+            })
+            .join()
+            .expect("the terminating thread")
+    });
+    assert_eq!(signal, Some(libc::SIGTERM), "the member under `a`");
+    assert!(kind, "the call is Unassessable");
+    assert_eq!(code, Some(libc::EINVAL), "the errno of `a`'s read");
+}
+
 /// A member that exits and is reaped after `terminate` pinned it, before it is placed, is gone, not
 /// a failure: its place can no longer be read, and its pidfd says it exited. Nothing is sent, and
 /// nothing warns; the debug record of it carries the placement error. Mutants: "a placement error
