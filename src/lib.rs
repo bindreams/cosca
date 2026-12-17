@@ -128,8 +128,8 @@
 //!
 //! # Platform requirements
 //!
-//! **Linux 5.6 or newer**, with `pidfd_open` and `openat2` not blocked by a seccomp profile or an
-//! LSM.
+//! **Linux 5.6 or newer**, with the calls below not blocked by a seccomp profile (a systemd unit's
+//! `SystemCallFilter`, a container profile) or an LSM.
 //!
 //! Each requirement comes from a different syscall:
 //!
@@ -150,6 +150,27 @@
 //!   which is a process's identity: `pidfd_open` by pid, then `fstat`, with no `/proc`. Before 6.9
 //!   the identity is the `starttime` in `/proc/<pid>/stat`. cosca finds out which by asking the
 //!   pidfd's filesystem, and never parses a kernel version.
+//! - `fstatfs` on a pidfd is how 6.9+ is told, and so how an identity is read. A refusal is not
+//!   `Unsupported`: [`Process::open`] is [`Error::Io`](error::Error::Io) naming `pidfs_ino`, and an
+//!   identity read is unknown, so a spawned child has no [`id`](Child::id) and a containment that
+//!   needs one fails the spawn.
+//! - `pidfd_send_signal` (5.1) makes the kill and terminate of a child or an open process, and the
+//!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
+//!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
+//!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
+//!   apart. What is sent, and what a refusal returns (`Io` is [`Error::Io`](error::Error::Io) with
+//!   the errno, a [`Child`]'s `terminate` returning it inside a [`StopError`](stop::StopError);
+//!   `Unkillable` is [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
+//!
+//!   | Call and child | Sent | A refusal returns |
+//!   |---|---|---|
+//!   | `Child::kill`, a plain child (no elevation, or already elevated) | `pidfd_send_signal` | `Io` |
+//!   | `Child::kill`, a `pkexec` child | `pidfd_send_signal` | `EPERM`: `Unkillable`; another errno: `Io` |
+//!   | `Child::kill`, a live `sudo` or `doas` front in a cgroup | `cgroup.kill` only | the write failing, or not reaching the front: `Unkillable` |
+//!   | `Child::kill`, a live `sudo` or `doas` front not in a cgroup | nothing | `Unkillable` |
+//!   | `Child::kill`, a `sudo` or `doas` front that has exited | `pidfd_send_signal` | `EPERM`: `Ok`; another errno: `Io` |
+//!   | `Child::terminate`, any of these children | `pidfd_send_signal` to the child, `SIGTERM` | `Io`, never `Unkillable` |
+//!   | `Process::kill`, `Process::terminate` | `pidfd_send_signal` | `Io` |
 //! - `waitid(P_PIDFD)` needs 5.4, and is how an owned child is waited for and reaped, by its
 //!   pidfd and not its pid.
 //! - `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS` needs 5.6. The
@@ -162,6 +183,13 @@
 //!   process group or the process table, and a start time (`created_at`), still do.
 //!   [`ProcessId::current`](identity::ProcessId::current) needs only a readable `/proc/self/stat`
 //!   before 6.9, and on 6.9+ no `/proc` at all.
+//! - `ioctl(PIDFD_GET_INFO)` (6.13) reads the cgroup of a process to place it: an elevated command's
+//!   front, and each process cosca places in a cgroup (a member it lists or signals, one a
+//!   `cgroup.kill` reached). A refusal when an elevated command's front is placed at spawn is
+//!   [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until an answer is
+//!   kept. A refusal when a member is placed is [`Error::Io`](error::Error::Io) with the errno once
+//!   the leaf's cgroup id is known, and a placement by `/proc` before it. Before 6.13 the process's
+//!   `/proc/<pid>/cgroup` is read instead.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
 //!   and does not start the program. Windows has none. It needs `/proc` mounted: it reaches cosca's socket through
 //!   `/proc/thread-self/fd`. Without it the shim refuses, saying so, and the program is not started.

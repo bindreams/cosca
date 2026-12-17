@@ -124,6 +124,38 @@ fn a_child_shuts_down_and_kills_through_its_own_handle_under_a_refused_pidfd_ope
     }
 }
 
+/// A refused `pidfd_send_signal` fails `Child::kill` as `Error::Io` with the errno, and the child
+/// keeps running: the kill sends nothing by the child's number. The control socket is released only
+/// afterwards, so a child that was sent `SIGKILL` anyway does not exit 0.
+///
+/// Mutant: `kill` falls back to `kill(2)` by pid on `EPERM` (the call is `Ok` and the child dies of
+/// `SIGKILL`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_seccomp_refused_pidfd_send_signal_fails_child_kill_and_leaves_the_child() {
+    let (child, control) = common::spawn_blocker();
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                common::seccomp::deny_pidfd_send_signal_on_this_thread(libc::EPERM);
+                child.kill()
+            })
+            .join()
+            .expect("the filtered thread")
+    });
+    match result {
+        Err(e @ Error::Io(_)) => assert_eq!(
+            cosca::error::first_os_code(&e),
+            Some(libc::EPERM),
+            "the refusing errno is the source: {e:?}"
+        ),
+        other => panic!("a refused pidfd_send_signal must fail the kill as Io, got {other:?}"),
+    }
+    drop(control);
+    let status = child.wait().expect("reap the released child");
+    assert_eq!(status.code(), Some(0), "the child was not killed: {status:?}");
+}
+
 /// An open made before the filter serves every act after it: no act opens a second pidfd.
 ///
 /// Mutant: an act re-opens the process by its identity.
