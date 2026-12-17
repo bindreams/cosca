@@ -241,15 +241,16 @@ fn resume_of_a_held_child_whose_program_was_removed_fails_not_started() {
 }
 
 /// A release this process cannot send (a seccomp filter on the resuming thread refuses its `sendto`)
-/// fails `resume` as one whose program may have started; the child is torn down, and, never released,
-/// never ran. No other errno of the send is reachable: the child's end gone is the wait's answer.
+/// never reached the child, which never ran: `resume` fails not started, with the send's error, and the
+/// child is reaped. No other errno of the send is reachable: the child's end gone is the wait's answer.
 ///
-/// Mutant: a send that fails for any reason is taken as the child's end gone.
+/// Mutants: a send that fails for any reason is taken as the child's end gone; a failed send is one
+/// whose program may have started.
 #[skuld::test]
-fn resume_whose_release_cannot_be_sent_fails_as_may_have_started() {
+fn resume_whose_release_cannot_be_sent_fails_not_started() {
     // Its own process: the filter stays on the resuming thread.
     let Some(_done) = own_process(
-        test_path!(resume_whose_release_cannot_be_sent_fails_as_may_have_started),
+        test_path!(resume_whose_release_cannot_be_sent_fails_not_started),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -265,10 +266,47 @@ fn resume_whose_release_cannot_be_sent_fails_as_may_have_started() {
     // SAFETY: a valid program, which the kernel copies.
     assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of sendto");
 
-    let err = held.resume().expect_err("an unsent release does not resume");
-    let (cause, _fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
-    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    let err =
+        crate::child::spawn::failure::expect_not_started(held.resume().expect_err("an unsent release does not resume"));
+    assert!(
+        matches!(&err, Error::Io(_)) && Report(&err).to_string().contains(super::platform::RELEASE),
+        "{err:?}"
+    );
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err:?}");
     assert_reaped(&pidfd);
+    assert!(!marker.exists(), "the program never ran");
+}
+
+/// A held spawn whose identity read fails never released its child: not started, the child reaped, and
+/// the program never ran.
+///
+/// Mutant: the held identity-read failure is one whose program may have started.
+#[skuld::test]
+fn a_held_spawn_whose_identity_read_fails_is_not_started() {
+    assert_a_failed_held_spawn_is_not_started(crate::child::spawn::fault::set_force_identity_vanished);
+}
+
+/// A held spawn whose attach fails never released its child: not started, the child reaped, and the
+/// program never ran.
+///
+/// Mutant: the held attach failure is one whose program may have started.
+#[skuld::test]
+fn a_held_spawn_whose_attach_fails_is_not_started() {
+    assert_a_failed_held_spawn_is_not_started(crate::child::spawn::fault::set_force_attach_failure);
+}
+
+/// The held spawn of `touch` with the failure `force` arms forced: not started, the child reaped, and no
+/// marker.
+#[track_caller]
+fn assert_a_failed_held_spawn_is_not_started(force: fn(bool)) {
+    let (_dir, marker) = marker();
+    force(true);
+    let spawned = touch(&marker).spawn_suspended();
+    force(false);
+    crate::child::spawn::failure::expect_not_started(spawned.expect_err("the forced failure fails the spawn"));
+    crate::child::spawn::fault::assert_child_reaped(
+        crate::child::spawn::fault::take_captured().expect("the seam captured the child's identity"),
+    );
     assert!(!marker.exists(), "the program never ran");
 }
 

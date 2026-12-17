@@ -2,9 +2,7 @@
 //! the child's last step ([`hold`](crate::child::spawn::hold)). `resume` releases the hold and waits for
 //! the `execve`.
 
-use std::io;
-
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::child::Child;
@@ -51,7 +49,13 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     crate::child::spawn::spawn_held(cmd, policy, kernel)
 }
 
-/// Releases the hold; the returned wait confirms the `execve`.
-pub(crate) fn release(_child: &Child, hold: Hold) -> io::Result<ExecWait> {
+/// Releases the hold; the returned wait confirms the `execve`. A failed send is
+/// [`ResumeFailure::NotStarted`]: the one-byte release is sent whole or not at all, so the child, still
+/// held, never ran.
+pub(crate) fn release(_child: &Child, hold: Hold) -> Result<ExecWait, ResumeFailure> {
     hold.release()
+        .map_err(|e| ResumeFailure::NotStarted(Error::Io(crate::error::io_context(RELEASE, e))))
 }
+
+/// What failed for a held child whose release could not be sent.
+pub(crate) const RELEASE: &str = "sending the held child's release";

@@ -193,6 +193,7 @@ pub(super) struct Held;
 
 impl super::Start for Held {
     type Hold = Hold;
+    const HOLDS: bool = true;
 
     fn start(
         self,
@@ -341,8 +342,9 @@ pub(super) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
 pub(super) enum Verdict {
     /// The program started, or may have: the spawn goes on.
     Started,
-    /// The program did not start, for this reason: the child is torn down as one that never ran.
-    NotStarted(Error),
+    /// The program did not start, for this reason: the child is torn down as one that never ran, with
+    /// what is known of its pidfd.
+    NotStarted(Error, Past),
 }
 
 /// Why a held child whose gate message came without its descriptor ([`HeldOutcome::Truncated`]) did not
@@ -355,6 +357,9 @@ pub(super) const UNMOVABLE: &str = "moving the held child's status channel above
 
 /// What failed for a held child whose gate or channel could not be read ([`HeldOutcome::Unknown`]).
 pub(super) const UNREADABLE: &str = "reading the held child's gate or status channel";
+
+/// What failed for a held child whose pidfd could not be looked at ([`HeldOutcome::Unlooked`]).
+pub(super) const UNLOOKED: &str = "looking at the held child's pidfd";
 
 /// What failed for a child whose pidfd could not be moved above stdio.
 pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
@@ -373,14 +378,15 @@ pub(super) fn verdict(
     kind: CloneKind,
     refused: bool,
 ) -> Verdict {
+    let not_started = |cause| Verdict::NotStarted(cause, Past::Unexecuted);
     match held {
         None | Some(HeldOutcome::Held | HeldOutcome::Settled) => {
             if refused {
                 return Verdict::Started;
             }
             match progress {
-                Ok(Progress::Failed(failure)) => Verdict::NotStarted(failed(pid, failure)),
-                Ok(progress) if !progress.could_have_started(kind) => Verdict::NotStarted(died_before_exec(pid)),
+                Ok(Progress::Failed(failure)) => not_started(failed(pid, failure)),
+                Ok(progress) if !progress.could_have_started(kind) => not_started(died_before_exec(pid)),
                 Ok(_) => Verdict::Started,
                 // A status channel that cannot be read proves nothing: the program did start, as far as
                 // this spawn can tell.
@@ -390,7 +396,7 @@ pub(super) fn verdict(
                 }
             }
         }
-        Some(HeldOutcome::ExitedUnheld) => Verdict::NotStarted(match progress {
+        Some(HeldOutcome::ExitedUnheld) => not_started(match progress {
             Ok(Progress::Failed(failure)) => failed(pid, failure),
             Ok(_) => died_before_exec(pid),
             Err(e) => {
@@ -398,9 +404,10 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(HeldOutcome::Truncated) => Verdict::NotStarted(Error::Io(io::Error::other(TRUNCATED))),
-        Some(HeldOutcome::Unmovable(e)) => Verdict::NotStarted(Error::Io(io_context(UNMOVABLE, e))),
-        Some(HeldOutcome::Unknown(e)) => Verdict::NotStarted(Error::Io(io_context(UNREADABLE, e))),
+        Some(HeldOutcome::Truncated) => not_started(Error::Io(io::Error::other(TRUNCATED))),
+        Some(HeldOutcome::Unmovable(e)) => not_started(Error::Io(io_context(UNMOVABLE, e))),
+        Some(HeldOutcome::Unknown(e)) => not_started(Error::Io(io_context(UNREADABLE, e))),
+        Some(HeldOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e)), Past::WaitMayFail),
     }
 }
 
@@ -453,7 +460,8 @@ fn conclude(
             _ = read_records(status, on_failure.placement.as_deref_mut());
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             return Err(match gate {
-                Some(_) => not_started(pid, pidfd, cause, kernel, on_failure),
+                // Another thread may have `dup2`'d over the slot: a wait on it may fail.
+                Some(_) => not_started(pid, pidfd, cause, Past::WaitMayFail, kernel, on_failure),
                 None => may_have_started(pid, pidfd, cause, kernel, on_failure),
             });
         }
@@ -468,17 +476,24 @@ fn conclude(
             pid,
             owned: OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation),
         }),
-        Verdict::NotStarted(cause) => Err(not_started(pid, pidfd, cause, kernel, on_failure)),
+        Verdict::NotStarted(cause, past) => Err(not_started(pid, pidfd, cause, past, kernel, on_failure)),
     }
 }
 
 /// The failed spawn of the child `pid` for `cause`, whose program did not start: it is torn down through
-/// the box over `pidfd` as one that never ran.
-fn not_started(pid: u32, pidfd: OwnedFd, cause: Error, kernel: SpawnKernel, on_failure: OnFailure<'_>) -> SpawnFailure {
+/// the box over `pidfd` as one that never ran, `past` saying what is known of the pidfd.
+fn not_started(
+    pid: u32,
+    pidfd: OwnedFd,
+    cause: Error,
+    past: Past,
+    kernel: SpawnKernel,
+    on_failure: OnFailure<'_>,
+) -> SpawnFailure {
     let torn = held_teardown::tear_down_unexecuted(
         OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation),
         None,
-        Past::Unexecuted,
+        past,
         on_failure.policy,
         &mut Diagnosis::default(),
     );

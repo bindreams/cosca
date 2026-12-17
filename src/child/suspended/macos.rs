@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -203,13 +203,13 @@ fn read_refused(errno: i32) -> Error {
 
 /// Continue the child with `SIGCONT`, through its box's exact send. A send that reached no process
 /// (the child had exited or is gone) or failed is the error.
-pub(crate) fn release(child: &Child, _hold: Hold) -> io::Result<ExecWait> {
+pub(crate) fn release(child: &Child, _hold: Hold) -> Result<ExecWait, ResumeFailure> {
     match child.proc.signal(Sig::Graceful(Signal::Cont)) {
         Ok(Sent::Delivered) => Ok(ExecWait),
-        Ok(Sent::Exited | Sent::Gone) => Err(crate::error::io_context(
+        Ok(Sent::Exited | Sent::Gone) => Err(ResumeFailure::Release(crate::error::io_context(
             "SIGCONT reached no process: the child had exited",
             io::Error::from_raw_os_error(libc::ESRCH),
-        )),
-        Err(e) => Err(e.into_io()),
+        ))),
+        Err(e) => Err(ResumeFailure::Release(e.into_io())),
     }
 }

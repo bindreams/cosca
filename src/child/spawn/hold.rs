@@ -346,6 +346,9 @@ pub(crate) enum HeldOutcome {
     /// The gate or the channel could not be read, with this error. The child may be held, or have
     /// ended; it was not released.
     Unknown(io::Error),
+    /// A look at the child's pidfd failed with this error, so a wait on it may fail too. The child
+    /// may be held, or have ended; it was not released.
+    Unlooked(io::Error),
 }
 
 /// Waits, with no timeout, until the child whose pidfd is `child` is held, or shows it never will be,
@@ -362,7 +365,7 @@ pub(crate) fn await_held(gate: BorrowedFd<'_>, status: &mut Status, child: Borro
     loop {
         let exited = match crate::os_process::poll::is_readable(child) {
             Ok(exited) => exited,
-            Err(e) => return HeldOutcome::Unknown(e),
+            Err(e) => return HeldOutcome::Unlooked(e),
         };
         let progress = match status.progress() {
             Ok(progress) => progress,
@@ -399,7 +402,7 @@ pub(crate) fn await_held(gate: BorrowedFd<'_>, status: &mut Status, child: Borro
         #[cfg(test)]
         crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Fd(gate));
         if let Err(e) = crate::wait::poll_ready(&mut wake_set(channel, child, gate_open.then_some(gate))) {
-            return HeldOutcome::Unknown(e.into());
+            return HeldOutcome::Unlooked(e.into());
         }
     }
 }

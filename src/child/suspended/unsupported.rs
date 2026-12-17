@@ -1,6 +1,6 @@
 //! This platform has no frozen spawn yet: every mode is refused.
 
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::SpawnFailure;
 use crate::child::Child;
@@ -45,6 +45,6 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 }
 
 /// There is no `SuspendedChild` to resume here: no [`Hold`] exists.
-pub(crate) fn release(_child: &Child, hold: Hold) -> std::io::Result<ExecWait> {
+pub(crate) fn release(_child: &Child, hold: Hold) -> Result<ExecWait, ResumeFailure> {
     match hold {}
 }

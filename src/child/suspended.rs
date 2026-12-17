@@ -205,6 +205,8 @@ impl Command {
     /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
     /// On Linux, a child that ends before it waits fails the spawn as `spawn`'s child does, with the
     /// same error. So does one whose state could not be read, which is torn down: it never ran. A
+    /// failed identity read or attach of the child is its bare cause, not wrapped in
+    /// [`Error::MayHaveStarted`]: the child, never released, never ran, and is torn down. A
     /// suspended spawn with [`elevate`](Self::elevate) is
     /// [`Error::Unsupported`] on every platform, even for an already-elevated caller.
     ///
@@ -272,7 +274,8 @@ impl SuspendedChild {
     ///
     /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it: the
     /// `execve`'s error (the file removed or made unexecutable since the spawn), or a child that ended
-    /// before its `execve` (killed before or during the call). It is not wrapped in
+    /// before its `execve` (killed before or during the call). A release that could not be sent is
+    /// [`Error::Io`] naming the send: the child never ran. None of these is wrapped in
     /// [`Error::MayHaveStarted`], and the child has been reaped. `Ok` means the `execve` happened, or
     /// the child was killed right before it, which then shows in [`Child::wait`].
     ///
@@ -287,9 +290,8 @@ impl SuspendedChild {
             suspension: _,
             hold,
         } = self;
-        let resumed = platform::release(&child, hold)
-            .map_err(ResumeFailure::Release)
-            .and_then(|mut wait| exec_outcome(drive::run_until_done(&mut wait)));
+        let resumed =
+            platform::release(&child, hold).and_then(|mut wait| exec_outcome(drive::run_until_done(&mut wait)));
         if let Err(failure) = resumed {
             let pid = child.pid();
             let behind_front = child.proc.tracked_kind().front().is_some();
@@ -304,7 +306,15 @@ impl SuspendedChild {
 /// Why a resume failed, sync and async alike.
 #[derive(Debug)]
 pub(crate) enum ResumeFailure {
-    /// The release failed: the program may have started.
+    /// The release failed, and the program may have started: Windows and macOS, whose resume can
+    /// happen in part.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        allow(
+            dead_code,
+            reason = "a Linux release that fails never reached the child: `NotStarted`"
+        )
+    )]
     Release(io::Error),
     /// The release was sent, and the program did not start: the error `spawn` gives for the same
     /// end.

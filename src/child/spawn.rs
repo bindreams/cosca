@@ -639,6 +639,11 @@ trait Start {
     /// What the spawn hands back beside its child.
     type Hold;
 
+    /// Linux: the child waits before its `execve` until its hold is released, which only `resume`
+    /// does, so a failure of the spawn after the start never ran the program.
+    #[cfg(target_os = "linux")]
+    const HOLDS: bool;
+
     /// Linux: starts the child of `program` after `steps`, under `guard`, the spawn's `spawn_lock`. The
     /// child's ends of its descriptors (`steps`) are closed before this returns.
     #[cfg(target_os = "linux")]
@@ -661,6 +666,8 @@ struct Ordinary;
 
 impl Start for Ordinary {
     type Hold = ();
+    #[cfg(target_os = "linux")]
+    const HOLDS: bool = false;
 
     #[cfg(target_os = "linux")]
     fn start(
@@ -958,9 +965,13 @@ fn spawn_reported<S: Start>(
             );
             // A child the leaf's verdict says never ran its program (its hook ended it before
             // `exec`) is the attach's not-started failure, whoever reaped it: its zombie is gone,
-            // but the verdict is not.
+            // but the verdict is not. So is a held child, never released.
             #[cfg(target_os = "linux")]
-            if let Some(failure) = never_ran {
+            if never_ran.is_some() || S::HOLDS {
+                let error = match never_ran {
+                    Some(failure) => failure.cause,
+                    None => spawn_identity_error(other, cause),
+                };
                 drop(prepared);
                 let torn = held_teardown::tear_down_unexecuted(
                     owned,
@@ -969,7 +980,7 @@ fn spawn_reported<S: Start>(
                     policy,
                     &mut why,
                 );
-                return Err(failure::failed_attach(true, failure.cause, None, None, torn));
+                return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
@@ -1039,6 +1050,8 @@ fn spawn_reported<S: Start>(
         Ok(v) => v,
         Err(failure) => {
             log::debug!("attach failed: {report}", report = crate::error::Report(&failure.cause));
+            #[cfg(target_os = "linux")]
+            let failure = if S::HOLDS { unreleased(failure) } else { failure };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -1094,6 +1107,23 @@ fn spawn_reported<S: Start>(
     #[cfg(not(target_os = "linux"))]
     let hold = start.unheld();
     Ok((child, hold))
+}
+
+/// Linux: the attach `failure` of a held child, which was never released, so never ran: not started.
+/// A failure of the attach's cleanup is said at warn: a not-started failure has no place for it.
+#[cfg(target_os = "linux")]
+fn unreleased(failure: crate::containment::dispatch::AttachFailure) -> crate::containment::dispatch::AttachFailure {
+    for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
+        log::warn!(
+            "the failed held spawn's cleanup failed: {report}",
+            report = crate::error::Report(failed.as_ref())
+        );
+    }
+    crate::containment::dispatch::AttachFailure {
+        not_started: true,
+        cleanup: None,
+        ..failure
+    }
 }
 
 /// macOS: an attach given a verified identity reads nothing, so it cannot fail.

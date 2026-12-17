@@ -176,7 +176,8 @@ impl SuspendedChild {
     ///
     /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it, as
     /// for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume): the `execve`'s error,
-    /// or a child that ended before its `execve`, killed before or during the call. It is not wrapped
+    /// or a child that ended before its `execve`, killed before or during the call. A release that
+    /// could not be sent is [`Error::Io`] naming the send: the child never ran. None of these is wrapped
     /// in [`Error::MayHaveStarted`].
     ///
     /// [`ChildFate::Unknown`]: crate::error::ChildFate::Unknown
@@ -190,7 +191,7 @@ impl SuspendedChild {
         let behind_front = child.inner.proc.tracked_kind().front().is_some();
         let resumed = match release(&child.inner, hold) {
             Ok(wait) => program_started(wait).await,
-            Err(e) => Err(ResumeFailure::Release(e)),
+            Err(failure) => Err(failure),
         };
         if let Err(failure) = resumed {
             let pid = child.inner.pid();

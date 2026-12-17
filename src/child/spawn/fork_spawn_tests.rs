@@ -1121,17 +1121,20 @@ fn the_childs_sigpipe_is_the_default() {
 /// The verdict on a spawn's child is what its wait for the hold and its channel show, over every wait
 /// outcome, channel state and refused placement: an ordinary child, or one held or settled before its
 /// hold, by its records, as an ordinary spawn's has always been judged; any other held child did not
-/// start, whatever its channel says.
+/// start, whatever its channel says. One whose pidfd could not be looked at is torn down as one whose
+/// wait may fail.
 ///
 /// Mutants: a child that exited unheld with a channel still pending is started; a held child's
-/// unreadable gate or channel is taken to have started.
+/// unreadable gate or channel is taken to have started; every not-started child is torn down as
+/// `Past::Unexecuted`.
 #[skuld::test]
 fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
 
     use super::fork_exec::{Failure, Progress};
     use super::hold::HeldOutcome;
-    use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNMOVABLE, UNREADABLE};
+    use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
+    use crate::child::owned::teardown::Past;
     use crate::error::{first_os_code, Report};
 
     const PID: u32 = 4_000_001;
@@ -1144,6 +1147,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Truncated,
         Unmovable,
         Unknown,
+        Unlooked,
     }
     impl Wait {
         fn outcome(self) -> Option<HeldOutcome> {
@@ -1155,6 +1159,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 Wait::Truncated => Some(HeldOutcome::Truncated),
                 Wait::Unmovable => Some(HeldOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
                 Wait::Unknown => Some(HeldOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
+                Wait::Unlooked => Some(HeldOutcome::Unlooked(io::Error::from_raw_os_error(libc::ENOMEM))),
             }
         }
     }
@@ -1182,23 +1187,26 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     #[derive(Debug)]
     enum Expected {
         Started,
-        /// Not started, saying this, with this errno if any.
-        NotStarted(&'static str, Option<i32>),
+        /// Not started, saying this, with this errno if any, torn down with this past of its pidfd.
+        NotStarted(&'static str, Option<i32>, Past),
     }
+    let unexecuted = |said, errno| Expected::NotStarted(said, errno, Past::Unexecuted);
     let expected = |held: Wait, channel: Channel, refused: bool| match held {
-        Wait::Truncated => Expected::NotStarted(TRUNCATED, None),
-        Wait::Unmovable => Expected::NotStarted(UNMOVABLE, Some(libc::EMFILE)),
-        Wait::Unknown => Expected::NotStarted(UNREADABLE, Some(libc::EBADF)),
+        Wait::Truncated => unexecuted(TRUNCATED, None),
+        Wait::Unmovable => unexecuted(UNMOVABLE, Some(libc::EMFILE)),
+        Wait::Unknown => unexecuted(UNREADABLE, Some(libc::EBADF)),
+        // The failed look may have left a wait on the pidfd failing too.
+        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM), Past::WaitMayFail),
         Wait::ExitedUnheld => match channel {
-            Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
-            _ => Expected::NotStarted(DIED_BEFORE_EXEC, None),
+            Channel::Failed => unexecuted("", Some(libc::ENOENT)),
+            _ => unexecuted(DIED_BEFORE_EXEC, None),
         },
         Wait::Ordinary | Wait::Holding | Wait::Settled if refused => Expected::Started,
         Wait::Ordinary | Wait::Holding | Wait::Settled => match channel {
-            Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
-            Channel::EndedUnready => Expected::NotStarted(DIED_BEFORE_EXEC, None),
+            Channel::Failed => unexecuted("", Some(libc::ENOENT)),
+            Channel::EndedUnready => unexecuted(DIED_BEFORE_EXEC, None),
             // Nothing after a vfork: the child ended before its ready record.
-            Channel::Pending if matches!(held, Wait::Ordinary) => Expected::NotStarted(DIED_BEFORE_EXEC, None),
+            Channel::Pending if matches!(held, Wait::Ordinary) => unexecuted(DIED_BEFORE_EXEC, None),
             Channel::Pending | Channel::Ready | Channel::EndedReady | Channel::Garbled => Expected::Started,
         },
     };
@@ -1210,6 +1218,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Truncated,
         Wait::Unmovable,
         Wait::Unknown,
+        Wait::Unlooked,
     ];
     let channels = [
         Channel::Pending,
@@ -1231,7 +1240,8 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 let got = verdict(PID, held.outcome(), channel.progress(), kind, refused);
                 match (&want, &got) {
                     (Expected::Started, Verdict::Started) => {}
-                    (Expected::NotStarted(said, errno), Verdict::NotStarted(cause)) => {
+                    (Expected::NotStarted(said, errno, past), Verdict::NotStarted(cause, got_past)) => {
+                        assert_eq!(got_past, past, "{row}");
                         let text = Report(cause).to_string();
                         assert!(text.contains(said), "{row}: {text}");
                         if let Some(errno) = errno {
@@ -1497,4 +1507,79 @@ fn a_held_spawn_whose_pidfd_cannot_be_moved_fails_not_started() {
     let said = crate::error::Report(&cause).to_string();
     assert!(said.contains(super::UNMOVABLE_PIDFD), "{said}");
     assert_cloned_child_reaped();
+}
+
+/// Reaps the child [`CLONED`] names unless something already did. Blocks until it ends: a held child
+/// ends once its gate is closed.
+fn reap_cloned_child() {
+    let pid = CLONED.get().expect("the clone ran") as libc::pid_t;
+    // SAFETY: a `waitpid` of this process's own child, with no status buffer.
+    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    assert!(
+        waited == pid || std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD),
+        "reap the held child: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// The real clone, after which this thread's `poll`s fail with `EPERM`: a seccomp filter the parent arm
+/// installs, which the child, cloned before it, does not have.
+///
+/// # Safety
+///
+/// As `fork_with_pidfd`.
+unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
+    if let Fork::Parent(child) = &forked {
+        CLONED.set(Some(child.pid.unsigned_abs()));
+        #[cfg(target_arch = "x86_64")]
+        let calls = [libc::SYS_ppoll, libc::SYS_poll];
+        #[cfg(not(target_arch = "x86_64"))]
+        let calls = [libc::SYS_ppoll];
+        for call in calls {
+            let mut filter = refusing(call, &[]);
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            // SAFETY: a valid program, which the kernel copies.
+            assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
+        }
+    }
+    Ok(forked)
+}
+
+/// A held spawn that cannot look at its child's pidfd fails not started, naming the look, and its
+/// teardown, whose wait on the pidfd fails too, leaves what it cannot collect: the child, never
+/// released, ends unrun.
+///
+/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+#[skuld::test]
+fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_the_program() {
+    // Its own process: the filter stays on the spawning thread.
+    let Some(_done) = own_process(
+        test_path!(a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_the_program),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let marker_arg = marker.to_str().expect("a UTF-8 temporary path");
+    let (cause, _fate) = match start_held_of(
+        clone_then_refuse_polls,
+        &program_of("/usr/bin/touch", &["touch", marker_arg]),
+    ) {
+        Ok((started, _hold)) => panic!(
+            "a held child whose pidfd cannot be looked at started: pid {}",
+            started.pid
+        ),
+        Err(failure) => failure.expect_not_started_with_child(),
+    };
+    let said = crate::error::Report(&cause).to_string();
+    assert!(said.contains(super::UNLOOKED), "{said}");
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    reap_cloned_child();
+    assert!(!marker.exists(), "the program never ran");
 }
