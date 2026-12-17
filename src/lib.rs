@@ -156,9 +156,14 @@
 //!   needs one fails the spawn.
 //! - `pidfd_send_signal` (5.1) makes every kill and terminate of a child or an open process, and the
 //!   sends a group's `_tree` forms make through a pidfd. A refused kill or terminate is
-//!   [`Error::Io`](error::Error::Io) with the refusing errno; nothing is sent by the process's
-//!   number, so the child keeps running. A filter that answers `EPERM` gives the errno the kernel
-//!   gives for a process the caller may not signal, and cosca cannot tell the two apart.
+//!   [`Error::Io`](error::Error::Io) with the refusing errno (a [`Child`]'s `terminate` returns it
+//!   inside a [`StopError`](stop::StopError)); nothing is sent by the process's number, so the child
+//!   keeps running. A filter that answers `EPERM` gives the errno the kernel gives for a process the
+//!   caller may not signal, and cosca cannot tell the two apart. So for a child that may run as
+//!   another user (`pkexec`, or `sudo` or `doas` that exec the program directly) it is
+//!   [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable), as for a real
+//!   refusal. A live `sudo` or `doas` front in a cgroup is killed through `cgroup.kill`, and is sent
+//!   no `pidfd_send_signal`.
 //! - `waitid(P_PIDFD)` needs 5.4, and is how an owned child is waited for and reaped, by its
 //!   pidfd and not its pid.
 //! - `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS` needs 5.6. The
@@ -171,9 +176,13 @@
 //!   process group or the process table, and a start time (`created_at`), still do.
 //!   [`ProcessId::current`](identity::ProcessId::current) needs only a readable `/proc/self/stat`
 //!   before 6.9, and on 6.9+ no `/proc` at all.
-//! - `ioctl(PIDFD_GET_INFO)` (6.13) reads the cgroup of an elevated command's front to place it. A
-//!   refusal is [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until an
-//!   answer is kept; before 6.13 the front's `/proc/<pid>/cgroup` is read instead.
+//! - `ioctl(PIDFD_GET_INFO)` (6.13) reads the cgroup of a process to place it: an elevated command's
+//!   front, and each process cosca places in a cgroup (a member it lists or signals, one a
+//!   `cgroup.kill` reached). A refusal when an elevated command's front is placed at spawn is
+//!   [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until an answer is
+//!   kept. A refusal when a member is placed is [`Error::Io`](error::Error::Io) with the errno once
+//!   the leaf's cgroup id is known, and a placement by `/proc` before it. Before 6.13 the process's
+//!   `/proc/<pid>/cgroup` is read instead.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
 //!   and does not start the program. Windows has none. It needs `/proc` mounted: it reaches cosca's socket through
 //!   `/proc/thread-self/fd`. Without it the shim refuses, saying so, and the program is not started.
