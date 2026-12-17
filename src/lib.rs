@@ -154,16 +154,23 @@
 //!   `Unsupported`: [`Process::open`] is [`Error::Io`](error::Error::Io) naming `pidfs_ino`, and an
 //!   identity read is unknown, so a spawned child has no [`id`](Child::id) and a containment that
 //!   needs one fails the spawn.
-//! - `pidfd_send_signal` (5.1) makes every kill and terminate of a child or an open process, and the
-//!   sends a group's `_tree` forms make through a pidfd. A refused kill or terminate is
-//!   [`Error::Io`](error::Error::Io) with the refusing errno (a [`Child`]'s `terminate` returns it
-//!   inside a [`StopError`](stop::StopError)); nothing is sent by the process's number, so the child
-//!   keeps running. A filter that answers `EPERM` gives the errno the kernel gives for a process the
-//!   caller may not signal, and cosca cannot tell the two apart. So for a child that may run as
-//!   another user (`pkexec`, or `sudo` or `doas` that exec the program directly) it is
-//!   [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable), as for a real
-//!   refusal. A live `sudo` or `doas` front in a cgroup is killed through `cgroup.kill`, and is sent
-//!   no `pidfd_send_signal`.
+//! - `pidfd_send_signal` (5.1) makes the kill and terminate of a child or an open process, and the
+//!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
+//!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
+//!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
+//!   apart. What is sent, and what a refusal returns (`Io` is [`Error::Io`](error::Error::Io) with
+//!   the errno, a [`Child`]'s `terminate` returning it inside a [`StopError`](stop::StopError);
+//!   `Unkillable` is [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
+//!
+//!   | Call and child | Sent | A refusal returns |
+//!   |---|---|---|
+//!   | `Child::kill`, a plain child (no elevation, or already elevated) | `pidfd_send_signal` | `Io` |
+//!   | `Child::kill`, a `pkexec` child | `pidfd_send_signal` | `EPERM`: `Unkillable`; another errno: `Io` |
+//!   | `Child::kill`, a live `sudo` or `doas` front in a cgroup | `cgroup.kill` only | the write failing, or not reaching the front: `Unkillable` |
+//!   | `Child::kill`, a live `sudo` or `doas` front not in a cgroup | nothing | `Unkillable` |
+//!   | `Child::kill`, a `sudo` or `doas` front that has exited | `pidfd_send_signal` | `EPERM`: `Ok`; another errno: `Io` |
+//!   | `Child::terminate`, any of these children | `pidfd_send_signal` to the child, `SIGTERM` | `Io`, never `Unkillable` |
+//!   | `Process::kill`, `Process::terminate` | `pidfd_send_signal` | `Io` |
 //! - `waitid(P_PIDFD)` needs 5.4, and is how an owned child is waited for and reaped, by its
 //!   pidfd and not its pid.
 //! - `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS` needs 5.6. The
