@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    # A GitHub-hosted label newer than actionlint v1.7.12's built-in list; drop the entry when actionlint knows it.
+    - ubuntu-26.04

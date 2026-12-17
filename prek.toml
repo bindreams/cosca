@@ -107,6 +107,14 @@ hooks = [
   { id = "editorconfig-checker", exclude_types = ["rust", "markdown"] },
 ]
 
+# Lints `run:` blocks with `shellcheck` only if it is on PATH (CI's runner has it); install it locally to match CI.
+[[repos]]
+repo = "https://github.com/rhysd/actionlint"
+rev = "914e7df21a07ef503a81201c76d2b11c789d3fca" # frozen: v1.7.12
+hooks = [
+  { id = "actionlint" },
+]
+
 [[repos]]
 # Prettier (rather than mdformat) so trailing-two-space line breaks are preserved.
 repo = "https://github.com/rbubley/mirrors-prettier"
