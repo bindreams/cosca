@@ -3,6 +3,12 @@
 //! Nothing is written until the owner watch is open. A refusal before hello writes nothing, so
 //! cosca, which answers a connection only after hello, never sees it, and the outcome there is
 //! always "not started, shim not connected".
+//!
+//! The answer's `SCM_CREDENTIALS` are the one check that the peer is cosca: its pid and euid must be
+//! the argv's. The listener is not checked before hello. Only cosca's uid or root can bind in cosca's
+//! `0700` private directory, and same-uid code is trusted. Hello carries nothing the connection has
+//! not already shown the listener. An impostor can answer, which the credentials refuse; close, which
+//! is a refusal; or stay silent, which the owner watch ends.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
