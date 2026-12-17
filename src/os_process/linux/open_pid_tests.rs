@@ -7,7 +7,7 @@ use rustix::io::Errno;
 use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
 
 use crate::error::Error;
-use crate::identity::stat_parse::stat_fixture;
+use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads};
 use crate::identity::{FakeKernel, HostKernel, ProcessId};
 use crate::os_process::OpenFailure;
 use crate::Process;
@@ -290,7 +290,7 @@ fn stat_answer(stat: Stat, hidden: i32) -> Result<Vec<u8>, i32> {
     match stat {
         Stat::Task => Ok(stat_fixture("S", TICKS)),
         Stat::Other => Ok(stat_fixture("S", TICKS + 1)),
-        Stat::Dead => Ok(stat_fixture("Z", TICKS)),
+        Stat::Dead => Ok(stat_fixture_with_threads("Z", TICKS, 2)),
         Stat::Exited => Err(libc::ESRCH),
         Stat::Hidden => Err(hidden),
         Stat::Refused => Err(libc::EPERM),

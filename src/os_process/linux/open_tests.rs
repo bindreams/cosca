@@ -10,7 +10,7 @@ use rustix::process::{getpid, pidfd_open, PidfdFlags};
 
 use super::open_verified_error_with;
 use crate::error::Error;
-use crate::identity::stat_parse::stat_fixture;
+use crate::identity::stat_parse::stat_fixture_with_threads;
 use crate::identity::{Existence, FakeKernel, HostKernel, Key, ProcessId, UNREADABLE_STATUS_REASON};
 
 /// A pid that no live process is expected to hold; only its `pidfd_open` row exists.
@@ -246,48 +246,14 @@ fn open_verified_on_a_dead_non_leader_tid_is_gone() {
 
     let kernel = FakeKernel::over(&HostKernel)
         .on_pidfd_open(id.pid(), Err(Errno::NOENT))
-        .on_read(&format!("{}/stat", id.pid()), Ok(&stat_fixture("Z", id.key().ticks())));
+        .on_read(
+            &format!("{}/stat", id.pid()),
+            Ok(&stat_fixture_with_threads("Z", id.key().ticks(), 2)),
+        );
     let result = open_verified_error_with(&kernel, id);
     assert!(
         matches!(result, Ok(None)),
         "a Present but Dead non-leader tid must be gone (Ok(None)), not {result:?}"
-    );
-}
-
-/// The `INVAL`/`NOENT` arm's liveness check refused: `Unassessable` carrying the errno, never gone.
-/// The existence check reads the `stat` first and finds the process; the liveness check's read, the
-/// second, is refused.
-#[skuld::test]
-fn open_verified_is_unassessable_when_the_einval_arms_liveness_is_unknown() {
-    crate::log_capture::install();
-    let worker = LiveNonLeaderTid::spawn();
-    let id = worker.id;
-    let marker = format!("pid {} identity could not be confirmed", id.pid());
-    let mark = crate::log_capture::mark();
-
-    let stat = format!("{}/stat", id.pid());
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_open(id.pid(), Err(Errno::INVAL))
-        .on_read(&stat, Ok(&stat_fixture("S", id.key().ticks())))
-        .on_read_after(&stat, 1, Err(libc::EACCES));
-    let result = open_verified_error_with(&kernel, id);
-    match result {
-        Err(
-            ref e @ Error::Unassessable {
-                source: Some(ref source),
-                ..
-            },
-        ) => {
-            assert_eq!(crate::error::first_os_code(source), Some(libc::EINVAL));
-            let report = crate::error::said(e);
-            assert!(report.contains("pidfd_open"), "{report}");
-        }
-        other => panic!("Liveness::Unknown on the EINVAL/ENOENT arm must be Unassessable, got {other:?}"),
-    }
-    assert_eq!(
-        crate::log_capture::levels_since(mark, &marker),
-        Vec::<log::Level>::new(),
-        "the open logs nothing: its caller does"
     );
 }
 
@@ -525,6 +491,25 @@ fn open_verified_is_unassessable_when_the_success_paths_exists_is_unknown() {
         UNASSESSABLE,
         mark,
     );
+}
+
+/// The success path's existence read that fails with a cause (`EIO`) carries it: the error's chain
+/// holds the errno, as the `EINVAL` arm's does. Mutant: the cause dropped on the success path.
+#[skuld::test]
+fn open_verified_carries_the_success_paths_existence_cause() {
+    let own = crate::identity::ticks_id(std::process::id());
+    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
+    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(own.pid(), Ok(pidfd))
+        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(own.pid()))))
+        .on_read(&format!("{}/stat", own.pid()), Err(libc::EIO));
+    match open_verified_error_with(&kernel, own) {
+        Err(e @ crate::error::Error::Unassessable { .. }) => {
+            assert_eq!(crate::error::first_os_code(&e), Some(libc::EIO), "{e:?}");
+        }
+        other => panic!("expected Unassessable, got {other:?}"),
+    }
 }
 
 // `pidfd_open` answers =====

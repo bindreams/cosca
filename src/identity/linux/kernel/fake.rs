@@ -34,6 +34,8 @@ pub(crate) struct FakeKernel<'a> {
     /// A pid, the number of earlier listings of its threads before the row answers, and the answer.
     tids: Mutex<Vec<TidsRow>>,
     signal_probes: Vec<(Pid, OpenWait, Result<(), Errno>)>,
+    /// How many times `signal_probe` has been asked, whoever answered.
+    signal_probe_calls: AtomicUsize,
     pidfd_opens: Vec<PidfdOpenRow>,
     pidfs_inos: Vec<PidfsRow>,
     /// The descriptors this kernel has handed out, so that `pidfs_ino` can tell whose they are.
@@ -220,6 +222,7 @@ impl<'a> FakeKernel<'a> {
             pids: Mutex::new(None),
             tids: Mutex::new(Vec::new()),
             signal_probes: Vec::new(),
+            signal_probe_calls: AtomicUsize::new(0),
             pidfd_opens: Vec::new(),
             pidfs_inos: Vec::new(),
             opened: Mutex::new(Vec::new()),
@@ -316,6 +319,17 @@ impl<'a> FakeKernel<'a> {
     /// held pidfd, whose pid no row can name beforehand, asks it.
     pub(crate) fn pidfs_ino_calls(&self) -> usize {
         self.pidfs_ino_calls.load(Ordering::Relaxed)
+    }
+
+    /// How many times `path` has been read, whoever answered.
+    pub(crate) fn reads_of(&self, path: &str) -> usize {
+        let counts = self.read_counts.lock().expect("no panic holds the counts");
+        counts.iter().find(|(p, _)| p == path).map_or(0, |(_, n)| *n)
+    }
+
+    /// How many times `kill(pid, 0)` has been asked, whoever answered.
+    pub(crate) fn signal_probes_made(&self) -> usize {
+        self.signal_probe_calls.load(Ordering::Relaxed)
     }
 
     /// How many pidfds `pidfd_open` has handed out, whoever answered.
@@ -788,6 +802,7 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn signal_probe(&self, target: Pid) -> Result<(), Errno> {
+        self.signal_probe_calls.fetch_add(1, Ordering::Relaxed);
         let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
         let rows = || self.signal_probes.iter().rev().filter(|(p, _, _)| *p == target);
         let row = rows()

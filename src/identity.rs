@@ -789,6 +789,8 @@ pub(crate) use backend::proc_view::{
 };
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::{pidfd_pid_in, PidfdTarget};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::Occupant;
 
 /// Why a by-pid read answered `Unknown`, when the read itself knows: on Linux, the unusable
 /// `/proc` view it went through or the failed pidfd call. Carried out of the failing read, so the
@@ -1077,15 +1079,20 @@ impl ProcessId {
 
     /// [`exists`](Self::exists), reading through the `/proc` at `proc_dir` instead of
     /// re-resolving `/proc` by path. Only meaningful when that `/proc` is known to describe
-    /// this pid's namespace.
-    pub(crate) fn exists_in(&self, kernel: &dyn Kernel, proc_dir: &ProcDir) -> Existence {
-        backend::exists_in(kernel, proc_dir, self.pid, self.key)
+    /// this pid's namespace. `Unknown` carries why, when the read knows.
+    pub(crate) fn exists_in_explained(&self, kernel: &dyn Kernel, proc_dir: &ProcDir) -> (Existence, UnknownCause) {
+        backend::exists_in_explained(kernel, proc_dir, self.pid, self.key)
     }
 
-    /// [`is_alive`](Self::is_alive), reading through the `/proc` at `proc_dir`; see
-    /// [`exists_in`](Self::exists_in).
-    pub(crate) fn is_alive_in(&self, kernel: &dyn Kernel, proc_dir: &ProcDir) -> Liveness {
-        backend::is_running_in(kernel, proc_dir, self.pid, self.key)
+    /// Whether the pid still holds this process and whether it runs, from one read through the
+    /// `/proc` at `proc_dir`, as the `task` it is known to be; see
+    /// [`exists_in_explained`](Self::exists_in_explained). Panics for a `Pidfs` id, which its pidfd
+    /// proves.
+    pub(crate) fn occupant_in(&self, kernel: &dyn Kernel, proc_dir: &ProcDir, task: stat_parse::Task) -> Occupant {
+        let Key::Ticks(ticks) = self.key else {
+            unreachable!("pid {}: a Pidfs id is proved by its pidfd, not read by pid", self.pid)
+        };
+        backend::occupant_in(kernel, proc_dir, self.pid, ticks, task)
     }
 
     /// Whether `kill(pid, 0)` answers `ESRCH`; independent of `/proc`.

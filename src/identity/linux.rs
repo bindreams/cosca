@@ -48,7 +48,7 @@ use self::proc_read::ProcDir;
 use self::prove::Proof;
 use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
-use super::stat_parse::{parse_ppid, parse_starttime_jiffies};
+use super::stat_parse::{parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{Existence, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause};
 use crate::error::Error;
 
@@ -446,7 +446,7 @@ fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
     };
     match unopened_stat(kernel, &dir, pid) {
         Ok((now, stat)) if now == first => OfOpenedOutcome::Unopened {
-            liveness: super::stat_parse::running_from_stat(&stat, now),
+            liveness: running_from_stat(&stat, now, Task::Thread),
         },
         Ok(_) => OfOpenedOutcome::Overtaken,
         Err(answer) => answer,
@@ -573,10 +573,7 @@ pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Ke
 /// Whether the process `key` names still holds `pid`.
 pub(super) fn exists(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Existence, UnknownCause) {
     match key {
-        Key::Ticks(ticks) => {
-            let (stat, cause) = read_stat_explained(kernel, pid);
-            (existence_of_ticks(ticks_from(pid, stat), ticks), cause)
-        }
+        Key::Ticks(ticks) => ticks_existence(read_stat_explained(kernel, pid), pid, ticks),
         Key::Pidfs(ino) => match prove::prove(kernel, pid, ino) {
             Proof::Holds { .. } => (Existence::Present, UnknownCause::default()),
             Proof::Lost => (Existence::Gone, UnknownCause::default()),
@@ -586,11 +583,6 @@ pub(super) fn exists(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Existence, 
 }
 
 /// [`exists`], reading through the `/proc` at `proc_dir`: a `Pidfs` id needs no `/proc`.
-pub(super) fn exists_in(kernel: &dyn Kernel, proc_dir: &ProcDir, pid: RawPid, key: Key) -> Existence {
-    exists_in_explained(kernel, proc_dir, pid, key).0
-}
-
-/// [`exists_in`], and why it was `Unknown` when the read knows.
 pub(super) fn exists_in_explained(
     kernel: &dyn Kernel,
     proc_dir: &ProcDir,
@@ -598,37 +590,84 @@ pub(super) fn exists_in_explained(
     key: Key,
 ) -> (Existence, UnknownCause) {
     match key {
-        Key::Ticks(ticks) => {
-            let (stat, cause) = read_in(kernel, proc_dir, pid);
-            (existence_of_ticks(ticks_from(pid, stat), ticks), cause)
-        }
+        Key::Ticks(ticks) => ticks_existence(read_in(kernel, proc_dir, pid), pid, ticks),
         Key::Pidfs(_) => exists(kernel, pid, key),
     }
 }
 
-/// What `read`, the ticks now at the pid, says about the process that had `ticks`.
-fn existence_of_ticks(read: Resolved<u64>, ticks: u64) -> Existence {
-    match read {
-        Resolved::Found(now) if now == ticks => Existence::Present,
-        Resolved::Found(_) | Resolved::Gone => Existence::Gone,
+/// What `read`, a read of `pid`'s `stat`, says of whether the process with `Ticks` key `ticks`
+/// still holds `pid`.
+fn ticks_existence(read: (Resolved<Vec<u8>>, UnknownCause), pid: RawPid, ticks: u64) -> (Existence, UnknownCause) {
+    let (held, cause) = held_stat(read, pid, ticks);
+    let existence = match held {
+        Resolved::Found(_) => Existence::Present,
+        Resolved::Gone => Existence::Gone,
         Resolved::Unknown => Existence::Unknown,
+    };
+    (existence, cause)
+}
+
+/// What holds a pid that the process with `Ticks` key `ticks` held, from one read of the pid's `stat`.
+#[derive(Debug)]
+pub(crate) enum Occupant {
+    /// The pid holds no process of that key.
+    Gone,
+    /// The pid still holds it, and `Liveness` says whether it runs, from the same `stat`.
+    Present(Liveness),
+    /// The read could not say whether the pid still holds it; the cause is what the read knows.
+    Unknown(UnknownCause),
+}
+
+/// [`Occupant`] of `pid` for the process with `Ticks` key `ticks`, reading through the `/proc` at
+/// `proc_dir`: the one [`held_stat`] read tells whether the pid still holds the process and, by
+/// [`running_from_stat`], whether it runs as `task`.
+pub(super) fn occupant_in(kernel: &dyn Kernel, proc_dir: &ProcDir, pid: RawPid, ticks: u64, task: Task) -> Occupant {
+    match held_stat(read_in(kernel, proc_dir, pid), pid, ticks) {
+        (Resolved::Found(stat), _) => Occupant::Present(running_from_stat(&stat, ticks, task)),
+        (Resolved::Gone, _) => Occupant::Gone,
+        (Resolved::Unknown, cause) => Occupant::Unknown(cause),
+    }
+}
+
+/// `read`, a read of `pid`'s `stat`, when it is the record of the process with `Ticks` key `ticks`:
+/// `Gone` when the pid holds no such process, `Unknown` when the read cannot say. The one place that
+/// decides, from a `stat`, whether a pid still holds a `Ticks` process.
+fn held_stat(
+    (stat, cause): (Resolved<Vec<u8>>, UnknownCause),
+    pid: RawPid,
+    ticks: u64,
+) -> (Resolved<Vec<u8>>, UnknownCause) {
+    let stat = match stat {
+        Resolved::Found(stat) => stat,
+        Resolved::Gone => return (Resolved::Gone, cause),
+        Resolved::Unknown => return (Resolved::Unknown, cause),
+    };
+    match starttime_of(pid, &stat) {
+        Resolved::Found(now) if now == ticks => (Resolved::Found(stat), cause),
+        Resolved::Found(_) | Resolved::Gone => (Resolved::Gone, cause),
+        Resolved::Unknown => (Resolved::Unknown, cause),
     }
 }
 
 /// `pid`'s `starttime` ticks from `stat`: RAW jiffies, NOT converted to wall-clock.
 fn ticks_from(pid: RawPid, stat: Resolved<Vec<u8>>) -> Resolved<u64> {
     match stat {
-        Resolved::Found(stat) => match parse_starttime_jiffies(&stat) {
-            Some(j) => Resolved::Found(j),
-            // Reachable when a task exits mid-read and the kernel hands back a truncated
-            // buffer, so this must not be an assertion.
-            None => {
-                log::debug!("/proc/{pid}/stat has no parseable starttime");
-                Resolved::Unknown
-            }
-        },
+        Resolved::Found(stat) => starttime_of(pid, &stat),
         Resolved::Gone => Resolved::Gone,
         Resolved::Unknown => Resolved::Unknown,
+    }
+}
+
+/// `stat`'s `starttime` ticks; `Unknown` when the record is truncated.
+fn starttime_of(pid: RawPid, stat: &[u8]) -> Resolved<u64> {
+    match parse_starttime_jiffies(stat) {
+        Some(j) => Resolved::Found(j),
+        // Reachable when a task exits mid-read and the kernel hands back a truncated
+        // buffer, so this must not be an assertion.
+        None => {
+            log::debug!("/proc/{pid}/stat has no parseable starttime");
+            Resolved::Unknown
+        }
     }
 }
 
@@ -692,17 +731,11 @@ pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Liveness
     }
 }
 
-/// [`is_running`], read through the `/proc` at `proc_dir`: a `Pidfs` id needs no `/proc`.
-pub(super) fn is_running_in(kernel: &dyn Kernel, proc_dir: &ProcDir, pid: RawPid, key: Key) -> Liveness {
-    match key {
-        Key::Ticks(ticks) => liveness_of(read_in(kernel, proc_dir, pid).0, ticks),
-        Key::Pidfs(_) => is_running(kernel, pid, key),
-    }
-}
-
+/// Whether the process with `Ticks` key `ticks` runs, from `stat`: an id names a group leader, since
+/// opening a thread that leads none is [`Error::NotThreadGroupLeader`].
 fn liveness_of(stat: Resolved<Vec<u8>>, ticks: u64) -> Liveness {
     match stat {
-        Resolved::Found(stat) => super::stat_parse::running_from_stat(&stat, ticks),
+        Resolved::Found(stat) => running_from_stat(&stat, ticks, Task::GroupLeader),
         Resolved::Gone => Liveness::Dead,
         Resolved::Unknown => Liveness::Unknown,
     }

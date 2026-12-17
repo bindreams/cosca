@@ -19,9 +19,10 @@ use std::os::fd::AsFd as _;
 use rustix::process::{Pid, PidfdFlags};
 
 use crate::error::Error;
+use crate::identity::stat_parse::Task;
 use crate::identity::{
-    Existence, FailedCall, Kernel, Liveness, Numbering, OfOpenedOutcome, Opened, ProcView, ProcessId, Proof, RawPid,
-    ViewUnreadable,
+    Existence, FailedCall, Kernel, Liveness, Numbering, Occupant, OfOpenedOutcome, Opened, ProcView, ProcessId, Proof,
+    RawPid, UnknownCause, ViewUnreadable,
 };
 use crate::os_process::poll::{look_readable, PollFailure};
 use crate::os_process::{OpenFailure, OPEN_CONSEQUENCE};
@@ -156,40 +157,56 @@ fn io_or_unsupported(op: &str, call: FailedCall) -> Error {
     })
 }
 
+/// `Unassessable` reason for an existence read that said nothing.
+const EXISTENCE_UNREAD: &str = "the existence query could not be read";
+
 /// `pidfd_open` refused `id`'s pid with `errno`. `Ok` when the process is provably gone;
 /// otherwise an error, since a live target cannot be waited on or signalled through a pidfd.
 ///
-/// - `kill(pid, 0)` answering `ESRCH` is `Gone` whatever `/proc` shows.
-/// - Else the `/proc` view must be [`ProcView::Same`]: `Gone` means the process is gone.
-///   `Present` is a non-leader thread: `Dead` (a ptraced zombie) is exited, `Alive` is
-///   [`Error::NotThreadGroupLeader`]. `Unknown` from either query is `Unassessable`.
-/// - `Diverged`, or a view that could not be established, is `Unassessable` naming the view and
-///   the `pidfd_open` errno. A raw `Io` here would surface as a bare `NotFound` on 6.16+, which
-///   reads as "gone".
-///
-/// No pidfd to cross-check against, so the view comes from [`proc_view_with`](crate::identity::proc_view_with).
+/// - [`ProcView::Same`]: one read of `{pid}/stat` decides. A read that fails asks `kill(pid, 0)`
+///   once: `ESRCH` is gone. A process still there is a non-leader thread, and the same `stat` says
+///   whether it runs: `Dead` (a ptraced zombie) is exited, `Alive` is [`Error::NotThreadGroupLeader`].
+///   `Unknown` is `Unassessable`.
+/// - `Diverged`, or a view that could not be established: `kill(pid, 0)` answering `ESRCH` is `Gone`
+///   whatever `/proc` shows; otherwise `Unassessable` naming the view and the `pidfd_open` errno. A
+///   raw `Io` here would surface as a bare `NotFound` on 6.16+, which reads as "gone".
 fn verify_without_pidfd(kernel: &dyn Kernel, id: ProcessId, errno: rustix::io::Errno) -> Result<(), Error> {
-    if id.signal_says_no_such_process(kernel) {
-        return Ok(());
-    }
     match crate::identity::proc_view_with(kernel) {
-        ProcView::Same(proc_dir) => match id.exists_in(kernel, &proc_dir) {
-            Existence::Gone => Ok(()),
-            Existence::Present => leading_no_group(id.pid(), id.is_alive_in(kernel, &proc_dir), errno),
-            Existence::Unknown => Err(unassessable(
+        ProcView::Same(proc_dir) => match id.occupant_in(kernel, &proc_dir, Task::Thread) {
+            Occupant::Gone => Ok(()),
+            Occupant::Present(liveness) => leading_no_group(id.pid(), liveness, errno),
+            Occupant::Unknown(cause) => Err(existence_unread(id.pid(), cause, Some(errno))),
+        },
+        ProcView::Diverged => gone_by_signal_or(kernel, id, || {
+            unassessable(
                 id.pid(),
-                "the OS refused the existence query",
+                "this process's /proc is an outer pid namespace's",
                 None,
                 Some(errno),
-            )),
-        },
-        ProcView::Diverged => Err(unassessable(
-            id.pid(),
-            "this process's /proc is an outer pid namespace's",
-            None,
-            Some(errno),
-        )),
-        ProcView::Unassessable(why) => Err(view_unreadable(id.pid(), why, Some(errno))),
+            )
+        }),
+        ProcView::Unassessable(why) => gone_by_signal_or(kernel, id, || view_unreadable(id.pid(), why, Some(errno))),
+    }
+}
+
+/// [`Error::Unassessable`] for an existence read of `pid` that said nothing: `cause` is its source,
+/// beside the `pidfd_open` errno when there is one.
+fn existence_unread(pid: RawPid, cause: UnknownCause, pidfd_errno: Option<rustix::io::Errno>) -> Error {
+    unassessable(
+        pid,
+        EXISTENCE_UNREAD,
+        cause.into_error(&format!("pid {pid}")).map(std::sync::Arc::new),
+        pidfd_errno,
+    )
+}
+
+/// `Ok` when `kill(pid, 0)` answers `ESRCH` for `id`'s pid, else `otherwise`, the error of the `/proc`
+/// view that cannot be read through.
+fn gone_by_signal_or(kernel: &dyn Kernel, id: ProcessId, otherwise: impl FnOnce() -> Error) -> Result<(), Error> {
+    if id.signal_says_no_such_process(kernel) {
+        Ok(())
+    } else {
+        Err(otherwise())
     }
 }
 
@@ -205,7 +222,7 @@ fn leading_no_group(pid: RawPid, liveness: Liveness, errno: rustix::io::Errno) -
         }),
         Liveness::Unknown => Err(unassessable(
             pid,
-            "the OS refused the liveness query",
+            "the process's state could not be parsed",
             None,
             Some(errno),
         )),
@@ -235,10 +252,10 @@ fn verify_pidfd_target(
     }
     // A pid recycled before open means the original is already gone. An unassessable pid
     // (hidepid, EPERM) is NOT gone and must not be treated as one.
-    match id.exists_in(kernel, &proc_dir) {
-        Existence::Present => Ok(Some(pidfd)),
-        Existence::Gone => Ok(None),
-        Existence::Unknown => Err(unassessable(id.pid(), "the OS refused the existence query", None, None)),
+    match id.exists_in_explained(kernel, &proc_dir) {
+        (Existence::Present, _) => Ok(Some(pidfd)),
+        (Existence::Gone, _) => Ok(None),
+        (Existence::Unknown, cause) => Err(existence_unread(id.pid(), cause, None)),
     }
 }
 
@@ -247,7 +264,7 @@ fn verify_pidfd_target(
 fn view_unreadable(pid: RawPid, why: ViewUnreadable, pidfd_errno: Option<rustix::io::Errno>) -> Error {
     match why.unsupported(OP_NAME) {
         Some(unsupported) => unsupported,
-        None => unassessable(pid, &why.reason, why.source, pidfd_errno),
+        None => unassessable(pid, &why.reason, why.source.map(Error::io_cause), pidfd_errno),
     }
 }
 
@@ -256,15 +273,15 @@ fn view_unreadable(pid: RawPid, why: ViewUnreadable, pidfd_errno: Option<rustix:
 fn unassessable(
     pid: RawPid,
     why: &str,
-    source: Option<std::io::Error>,
+    source: Option<std::sync::Arc<Error>>,
     pidfd_errno: Option<rustix::io::Errno>,
 ) -> Error {
-    let causes = source
-        .into_iter()
-        .chain(pidfd_errno.map(|errno| crate::error::io_context("pidfd_open", std::io::Error::from(errno))));
+    let causes = source.into_iter().chain(
+        pidfd_errno.map(|errno| Error::io_cause(crate::error::io_context("pidfd_open", std::io::Error::from(errno)))),
+    );
     Error::Unassessable {
         detail: format!("pid {pid} identity could not be confirmed: {why}; {OPEN_CONSEQUENCE}"),
-        source: crate::error::Failures::collect(causes.map(Error::io_cause)).map(crate::error::Failures::into_cause),
+        source: crate::error::Failures::collect(causes).map(crate::error::Failures::into_cause),
     }
 }
 
@@ -283,3 +300,7 @@ mod open_pid_tests;
 #[cfg(test)]
 #[path = "open_pidfs_tests.rs"]
 mod open_pidfs_tests;
+
+#[cfg(test)]
+#[path = "open_without_pidfd_tests.rs"]
+mod open_without_pidfd_tests;

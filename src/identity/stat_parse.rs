@@ -65,29 +65,46 @@ pub(crate) fn parse_num_threads(stat: &[u8]) -> Option<u64> {
     tail(stat)?.split_whitespace().nth(17)?.parse::<u64>().ok()
 }
 
+/// What the caller knows of the task a `stat` is of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Task {
+    /// A thread group's leader: what a `ProcessId` names, and what `pidfd_open` opens.
+    GroupLeader,
+    /// A thread that leads no group, which `pidfd_open` refused. Its `num_threads` is its group's
+    /// count, and an exited thread a tracer has not reaped is counted in it.
+    Thread,
+}
+
 /// Decide whether a process is *running* from its raw `/proc/<pid>/stat` bytes: the
 /// starttime token must match `start` (reject a reused PID) AND the state must not be zombie
-/// ('Z') or dead ('X'/'x'). A zombie that still has other live threads is running: its leader
-/// thread exited (`pthread_exit`) and the process has not, and the kernel hands its children to a
-/// live thread, so their ppid stays the process's pid. An unparseable record, or a zombie's
-/// unreadable thread count, is `Unknown`: we read the file, so the process is there, but not its
-/// state. Pure, so it is host-testable.
-pub(super) fn running_from_stat(stat: &[u8], ticks: u64) -> super::Liveness {
+/// ('Z') or dead ('X'/'x'). A zombie group leader that still has other live threads is running: its
+/// leader thread exited (`pthread_exit`) and the process has not, and the kernel hands its children
+/// to a live thread, so their ppid stays the process's pid. A zombie [`Task::Thread`] has exited
+/// whatever its group's thread count says. An unparseable record, or a zombie leader's unreadable
+/// thread count, is `Unknown`: we read the file, so the process is there, but not its state. Pure,
+/// so it is host-testable.
+pub(super) fn running_from_stat(stat: &[u8], ticks: u64, task: Task) -> super::Liveness {
     use super::Liveness;
     match parse_starttime_jiffies(stat) {
         Some(j) if j == ticks => {}
         Some(_) => return Liveness::Dead, // reused PID
         None => return Liveness::Unknown, // unparseable — not evidence of death
     }
-    match parse_state(stat) {
-        Some(b'Z') => match parse_num_threads(stat) {
+    match (parse_state(stat), task) {
+        (Some(b'Z'), Task::GroupLeader) => match parse_num_threads(stat) {
             Some(threads) if threads > 1 => Liveness::Alive,
             Some(_) => Liveness::Dead,
-            None => Liveness::Unknown,
+            None => {
+                log::debug!("the stat of a zombie has no parseable thread count");
+                Liveness::Unknown
+            }
         },
-        Some(b'X' | b'x') => Liveness::Dead,
-        Some(_) => Liveness::Alive,
-        None => Liveness::Unknown,
+        (Some(b'Z' | b'X' | b'x'), Task::Thread) | (Some(b'X' | b'x'), Task::GroupLeader) => Liveness::Dead,
+        (Some(_), _) => Liveness::Alive,
+        (None, _) => {
+            log::debug!("the stat has no parseable state");
+            Liveness::Unknown
+        }
     }
 }
 
@@ -96,7 +113,15 @@ pub(super) fn running_from_stat(stat: &[u8], ticks: u64) -> super::Liveness {
 /// stime cutime cstime priority nice numthreads itrealvalue starttime ...`.
 #[cfg(test)]
 pub(crate) fn stat_fixture(state: &str, starttime: u64) -> Vec<u8> {
-    format!("1234 (myproc) {state} 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 {starttime} 0 0").into_bytes()
+    stat_fixture_with_threads(state, starttime, 1)
+}
+
+/// [`stat_fixture`] with `num_threads` (field 20) of `threads`. A thread of a group of two or more
+/// shows the group's count, not its own.
+#[cfg(test)]
+pub(crate) fn stat_fixture_with_threads(state: &str, starttime: u64, threads: u64) -> Vec<u8> {
+    format!("1234 (myproc) {state} 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 {threads} 0 {starttime} 0 0")
+        .into_bytes()
 }
 
 #[cfg(test)]

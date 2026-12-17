@@ -1,6 +1,6 @@
 use super::{
     exiting_from_stat, parse_flags, parse_num_threads, parse_pgrp, parse_ppid, parse_starttime_jiffies, parse_state,
-    running_from_stat, stat_fixture, PF_EXITING,
+    running_from_stat, stat_fixture, stat_fixture_with_threads, Task, PF_EXITING,
 };
 use crate::identity::Liveness;
 
@@ -139,27 +139,34 @@ fn rejects_missing_close_paren() {
 #[skuld::test]
 fn running_from_stat_running_state_matching_token() {
     let stat = stat_fixture("R", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Alive);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Alive
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_sleeping_state_matching_token() {
     let stat = stat_fixture("S", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Alive);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Alive
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_zombie_is_dead() {
     let stat = stat_fixture("Z", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Dead
+    );
 }
 
 /// A zombie `stat` whose process still has `threads` live threads: the fixture's `num_threads` (field
 /// 20, the `1` after `priority nice`) changed.
 fn zombie_with_threads(threads: u64) -> Vec<u8> {
-    let stat = String::from_utf8(stat_fixture("Z", 8675309)).expect("a utf-8 fixture");
-    stat.replacen(" 20 0 1 0 ", &format!(" 20 0 {threads} 0 "), 1)
-        .into_bytes()
+    stat_fixture_with_threads("Z", 8675309, threads)
 }
 
 /// A process whose leader thread exited while another still runs shows `Z` and the live threads: it
@@ -168,13 +175,53 @@ fn zombie_with_threads(threads: u64) -> Vec<u8> {
 fn running_from_stat_zombie_leader_with_a_live_thread_is_alive() {
     let stat = zombie_with_threads(2);
     assert_eq!(parse_num_threads(&stat), Some(2));
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Alive);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Alive
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_zombie_with_one_thread_is_dead() {
     assert_eq!(parse_num_threads(&zombie_with_threads(1)), Some(1));
-    assert_eq!(running_from_stat(&zombie_with_threads(1), tok(8675309)), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&zombie_with_threads(1), tok(8675309), Task::GroupLeader),
+        Liveness::Dead
+    );
+}
+
+/// A zombie thread that leads no group has exited whatever its group's count says: a ptraced thread a
+/// tracer has not reaped is counted in it, so the count is 2 or more (Linux 6.8: `Z`, `num_threads`
+/// 2). The count's being unreadable changes nothing. Mutant: a zombie thread read by its thread count.
+#[skuld::test]
+fn running_from_stat_zombie_thread_is_dead_whatever_the_thread_count() {
+    for threads in [1, 2, 5] {
+        assert_eq!(
+            running_from_stat(&zombie_with_threads(threads), tok(8675309), Task::Thread),
+            Liveness::Dead,
+            "{threads} threads"
+        );
+    }
+    let unreadable = String::from_utf8(stat_fixture("Z", 8675309))
+        .expect("a utf-8 fixture")
+        .replacen(" 20 0 1 0 ", " 20 0 many 0 ", 1)
+        .into_bytes();
+    assert_eq!(
+        running_from_stat(&unreadable, tok(8675309), Task::Thread),
+        Liveness::Dead
+    );
+}
+
+/// A thread that runs, or whose process another holds, is read as it is for a leader.
+#[skuld::test]
+fn running_from_stat_thread_that_runs_is_alive_and_one_of_another_start_is_dead() {
+    let stat = stat_fixture_with_threads("S", 8675309, 2);
+    assert_eq!(running_from_stat(&stat, tok(8675309), Task::Thread), Liveness::Alive);
+    assert_eq!(running_from_stat(&stat, tok(9999999), Task::Thread), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&stat_fixture("X", 8675309), tok(8675309), Task::Thread),
+        Liveness::Dead
+    );
 }
 
 /// A `Z` whose thread count cannot be read could be a leader with live threads: not evidence of death.
@@ -186,7 +233,10 @@ fn running_from_stat_zombie_with_an_unreadable_thread_count_is_unknown() {
         .replacen(" 20 0 1 0 ", " 20 0 many 0 ", 1)
         .into_bytes();
     assert_eq!(parse_num_threads(&stat), None);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Unknown);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Unknown
+    );
 }
 
 /// A record cut off before `starttime` is `Unknown`; one cut off before `num_threads` has none.
@@ -195,7 +245,10 @@ fn a_truncated_record_parses_to_nothing_and_is_unknown() {
     let stat = b"1234 (myproc) Z 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 2";
     assert_eq!(parse_num_threads(stat), Some(2));
     assert_eq!(parse_starttime_jiffies(stat), None);
-    assert_eq!(running_from_stat(stat, tok(8675309)), Liveness::Unknown);
+    assert_eq!(
+        running_from_stat(stat, tok(8675309), Task::GroupLeader),
+        Liveness::Unknown
+    );
     assert_eq!(
         parse_num_threads(b"1234 (myproc) Z 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0"),
         None
@@ -205,24 +258,36 @@ fn a_truncated_record_parses_to_nothing_and_is_unknown() {
 #[skuld::test]
 fn running_from_stat_dead_uppercase_is_dead() {
     let stat = stat_fixture("X", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Dead
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_dead_lowercase_is_dead() {
     let stat = stat_fixture("x", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(8675309)), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&stat, tok(8675309), Task::GroupLeader),
+        Liveness::Dead
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_token_mismatch_is_dead() {
     let stat = stat_fixture("R", 8675309);
-    assert_eq!(running_from_stat(&stat, tok(9999999)), Liveness::Dead);
+    assert_eq!(
+        running_from_stat(&stat, tok(9999999), Task::GroupLeader),
+        Liveness::Dead
+    );
 }
 
 #[skuld::test]
 fn running_from_stat_unparseable_record_is_unknown() {
     // We read the file, so the process is there — we just could not read its state.
     // Distinct from a token mismatch, which positively identifies a stranger.
-    assert_eq!(running_from_stat(b"not a stat line at all", tok(1)), Liveness::Unknown);
+    assert_eq!(
+        running_from_stat(b"not a stat line at all", tok(1), Task::GroupLeader),
+        Liveness::Unknown
+    );
 }
