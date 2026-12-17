@@ -15,12 +15,11 @@ use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 /// The child closes every descriptor above 2 but `keep`, the ones `body` uses, first thing: a
 /// concurrent test's pipe end, made outside `spawn_lock`, is in the fork's copy and would stay open
 /// as long as the child. That needs `close_range(2)`, Linux 5.9 (the crate supports 5.6): on an older
-/// kernel the child exits with [`CLOSE_RANGE_FAILED_EXIT`], which [`reap_status`] and [`KillOnDrop`]'s
-/// drop report as a failure.
+/// kernel the child exits with [`CLOSE_RANGE_FAILED_EXIT`], which [`KillOnDrop`]'s drop reports as a
+/// failure.
 #[cfg(target_os = "linux")]
 pub(crate) fn fork_running(keep: &[std::os::fd::RawFd], body: impl FnOnce()) -> KillOnDrop {
-    let guard =
-        crate::child::spawn::spawn_lock_tracked(crate::containment::cgroup::fault::run_fork_running_lock_contended);
+    let guard = crate::child::spawn::spawn_lock();
     fork_running_held(Held::Owned(guard), Some(keep), body)
 }
 
@@ -91,9 +90,6 @@ fn fork_running_held(held: Held<'_>, keep: Option<&[std::os::fd::RawFd]>, body: 
                 pidfd: Some(new.pidfd),
                 closes_fds: keep.is_some(),
             };
-            // Run only once `kod` exists, and only then release the lock: a seam that panics still
-            // unwinds through `kod`'s `Drop`, which kills and reaps the child.
-            crate::containment::cgroup::fault::run_after_fork_still_locked();
             held.release();
             kod
         }
@@ -214,26 +210,6 @@ impl Drop for KillOnDrop {
             }
         }
     }
-}
-
-/// Reap `pid`, a child of this process.
-#[cfg(target_os = "linux")]
-pub(crate) fn reap(pid: u32) {
-    reap_status(pid);
-}
-
-/// [`reap`], returning the raw wait status.
-#[cfg(target_os = "linux")]
-pub(crate) fn reap_status(pid: u32) -> i32 {
-    let mut status = 0;
-    // SAFETY: `pid` is this process's own child; `status` is a valid, writable int.
-    let reaped = unsafe { libc::waitpid(pid as i32, &mut status, 0) };
-    assert_eq!(reaped, pid as i32, "waitpid: {}", std::io::Error::last_os_error());
-    assert!(
-        !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == CLOSE_RANGE_FAILED_EXIT),
-        "{CLOSE_RANGE_FAILED_MESSAGE}"
-    );
-    status
 }
 
 /// A forked child that fails inside [`block_on`] cannot say why — no formatted panic, no

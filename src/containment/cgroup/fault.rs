@@ -2,8 +2,6 @@ use std::cell::Cell;
 
 use super::dir::WalkStep;
 
-type Hook = Box<dyn FnOnce()>;
-
 thread_local! {
     static ON_TAKE_PLACEMENT: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
     static AFTER_PROCS_READ: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
@@ -41,8 +39,6 @@ thread_local! {
     static SUBTREE_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
     static TERMINATE_FAILS: Cell<Option<(TerminateStep, i32, bool)>> = const { Cell::new(None) };
     static RMDIR_HOOK: std::cell::RefCell<Option<RmdirHook>> = std::cell::RefCell::new(None);
-    static AFTER_FORK_STILL_LOCKED: std::cell::RefCell<Option<Hook>> = std::cell::RefCell::new(None);
-    static ON_FORK_RUNNING_LOCK_CONTENDED: std::cell::RefCell<Option<Hook>> = std::cell::RefCell::new(None);
 }
 
 /// Given the leaf's path, answers a leaf's `rmdir` in the production removal's place, or `None`
@@ -512,50 +508,6 @@ pub(crate) fn take_force_occupy_before_unwind() -> bool {
 }
 pub(crate) fn occupy_before_unwind_armed() -> bool {
     FORCE_OCCUPY_BEFORE_UNWIND.with(|f| f.get())
-}
-
-/// RAII: dropping this clears the hook [`set_after_fork_still_locked`] armed, even if
-/// `fork_running` never ran it.
-#[must_use = "dropping this immediately clears the armed hook; bind it for the scope that needs it"]
-pub(crate) struct AfterForkStillLockedGuard(());
-impl Drop for AfterForkStillLockedGuard {
-    fn drop(&mut self) {
-        AFTER_FORK_STILL_LOCKED.with(|h| *h.borrow_mut() = None);
-    }
-}
-
-/// Run `hook` in the NEXT `fork_running` call on this thread, after `fork()` and `KillOnDrop`
-/// construction, still holding `spawn_lock`. Runs on the forking thread, so it may read
-/// [`crate::child::spawn::spawn_lock_held_by_this_thread`].
-pub(crate) fn set_after_fork_still_locked(hook: impl FnOnce() + 'static) -> AfterForkStillLockedGuard {
-    AFTER_FORK_STILL_LOCKED.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    AfterForkStillLockedGuard(())
-}
-pub(crate) fn run_after_fork_still_locked() {
-    if let Some(hook) = AFTER_FORK_STILL_LOCKED.with(|h| h.borrow_mut().take()) {
-        hook();
-    }
-}
-
-/// RAII: dropping this clears the hook [`set_fork_running_lock_contended`] armed.
-#[must_use = "dropping this immediately clears the armed hook; bind it for the scope that needs it"]
-pub(crate) struct ForkRunningLockContendedGuard(());
-impl Drop for ForkRunningLockContendedGuard {
-    fn drop(&mut self) {
-        ON_FORK_RUNNING_LOCK_CONTENDED.with(|h| *h.borrow_mut() = None);
-    }
-}
-
-/// Run `hook` in the NEXT `fork_running` call on this thread if `spawn_lock` is already held when
-/// it goes to take it, just before it blocks on the lock.
-pub(crate) fn set_fork_running_lock_contended(hook: impl FnOnce() + 'static) -> ForkRunningLockContendedGuard {
-    ON_FORK_RUNNING_LOCK_CONTENDED.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    ForkRunningLockContendedGuard(())
-}
-pub(crate) fn run_fork_running_lock_contended() {
-    if let Some(hook) = ON_FORK_RUNNING_LOCK_CONTENDED.with(|h| h.borrow_mut().take()) {
-        hook();
-    }
 }
 
 /// Run `hook` in the NEXT `CgroupLeaf::terminate` on this thread, once it has read `cgroup.procs`
