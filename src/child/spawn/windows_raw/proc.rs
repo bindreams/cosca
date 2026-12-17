@@ -2,6 +2,7 @@
 //! `CreateProcessW` call site.
 
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
@@ -47,8 +48,9 @@ impl Drop for ErrorModeGuard {
 
 /// Proof that the calling thread is inside [`without_error_box`]. Only that function builds one; the
 /// raw route's [`create_process`] and the std route's [`spawn_std`] each take it, so a spawn that
-/// skips the guard does not compile. That is why no runtime test checks the wiring.
-pub(crate) struct ErrorBoxOff(());
+/// skips the guard, or runs on another thread than the guarded one, does not compile (`!Send` and
+/// `!Sync`: a `&ErrorBoxOff` cannot cross into a thread). That is why no runtime test checks the wiring.
+pub(crate) struct ErrorBoxOff(PhantomData<*const ()>);
 
 /// Runs `f` with `SEM_FAILCRITICALERRORS` set on the calling thread and the previous mode restored
 /// afterwards, also when `f` unwinds. Only the thread's mode is touched: the process mode, and so the
@@ -80,7 +82,7 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
             None
         }
     };
-    let out = f(&ErrorBoxOff(()));
+    let out = f(&ErrorBoxOff(PhantomData));
     drop(guard);
     out
 }
