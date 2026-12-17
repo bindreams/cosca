@@ -778,7 +778,7 @@ fn spawn_reported(
             // Classified at the SYSCALL, not around the whole spawn: an access-denied from stdio
             // resolution or the post-spawn attach has nothing to do with a breakaway request.
             #[allow(clippy::disallowed_methods, reason = "spawn_lock is held by `_guard` above")]
-            let spawned = std_cmd.spawn().map_err(Error::Io);
+            let spawned = windows_raw::without_error_box(|| std_cmd.spawn()).map_err(Error::Io);
             let spawned =
                 spawned.map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, *cmd.flags_request()));
             spawned.not_started()?

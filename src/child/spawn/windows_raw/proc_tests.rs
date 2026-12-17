@@ -3,7 +3,50 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE};
 use windows::Win32::System::Threading::{EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW};
 
-use super::create_process;
+use windows::Win32::System::Diagnostics::Debug::{
+    GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, THREAD_ERROR_MODE,
+};
+
+use super::{create_process, without_error_box};
+
+fn set_thread_mode(mode: u32) {
+    // SAFETY: plain thread-state call, no pointers.
+    unsafe { SetThreadErrorMode(THREAD_ERROR_MODE(mode), None) }.expect("set the thread error mode");
+}
+
+fn thread_mode() -> u32 {
+    // SAFETY: plain thread-state call.
+    unsafe { GetThreadErrorMode() }
+}
+
+/// Inside `without_error_box` the thread's mode holds `SEM_FAILCRITICALERRORS` on top of what it had,
+/// and afterwards it is exactly what it was.
+///
+/// Mutants: no set (inside fails); no restore (row 0 fails); restore to `0` (row
+/// `SEM_NOGPFAULTERRORBOX` fails); set without keeping the old bits (row `SEM_NOGPFAULTERRORBOX`
+/// fails inside).
+#[skuld::test]
+fn the_error_box_is_suppressed_inside_and_the_mode_restored_after() {
+    for before in [0, SEM_NOGPFAULTERRORBOX.0, SEM_FAILCRITICALERRORS.0] {
+        set_thread_mode(before);
+        let inside = without_error_box(thread_mode);
+        assert_eq!(inside, before | SEM_FAILCRITICALERRORS.0, "inside, from {before:#x}");
+        assert_eq!(thread_mode(), before, "after, from {before:#x}");
+    }
+    set_thread_mode(0);
+}
+
+/// A panic in the closure restores the mode too.
+///
+/// Mutant: the restore runs after `f` returns instead of in `Drop`.
+#[skuld::test]
+fn the_mode_is_restored_when_f_panics() {
+    set_thread_mode(SEM_NOGPFAULTERRORBOX.0);
+    let caught = std::panic::catch_unwind(|| without_error_box(|| panic!("f panics")));
+    assert!(caught.is_err());
+    assert_eq!(thread_mode(), SEM_NOGPFAULTERRORBOX.0);
+    set_thread_mode(0);
+}
 
 /// A failed `GetExitCodeProcess` reports the plain Win32 code. A null handle is a real
 /// `ERROR_INVALID_HANDLE`.

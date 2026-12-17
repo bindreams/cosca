@@ -59,6 +59,8 @@ mod proc;
 
 // The exit-status reader, which `wait::exit_only` reads a signalled handle's code through too.
 pub(crate) use proc::exit_status;
+// The thread error-mode guard, which the std route's spawn call runs inside too.
+pub(crate) use proc::without_error_box;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

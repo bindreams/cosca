@@ -8,6 +8,9 @@ use std::process::ExitStatus;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Diagnostics::Debug::{
+    GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
+};
 use windows::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
     STARTUPINFOEXW,
@@ -24,6 +27,49 @@ pub(crate) fn exit_status(handle: HANDLE) -> io::Result<ExitStatus> {
     Ok(ExitStatus::from_raw(code))
 }
 
+/// Restores the calling thread's error mode when dropped, also on an unwind.
+struct ErrorModeGuard {
+    before: u32,
+}
+
+impl Drop for ErrorModeGuard {
+    fn drop(&mut self) {
+        // SAFETY: plain thread-state call, no pointers.
+        if let Err(e) = unsafe { SetThreadErrorMode(THREAD_ERROR_MODE(self.before), None) } {
+            log::warn!(
+                "SetThreadErrorMode(restore): {report}",
+                report = crate::error::Report(&e)
+            );
+        }
+    }
+}
+
+/// Runs `f` with `SEM_FAILCRITICALERRORS` set on the calling thread, so a program the loader cannot
+/// start fails the spawn instead of raising a hard-error box nobody answers in an unattended session.
+/// The thread's previous mode is restored afterwards, also when `f` unwinds. Only the thread's mode is
+/// touched: the process mode, and so the mode a child inherits, stays as it was.
+///
+/// A failed `SetThreadErrorMode` is logged at `warn` and `f` runs anyway: the spawn is what the
+/// caller asked for.
+pub(crate) fn without_error_box<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: plain thread-state call.
+    let before = unsafe { GetThreadErrorMode() };
+    // SAFETY: plain thread-state call, no pointers.
+    let guard = match unsafe { SetThreadErrorMode(THREAD_ERROR_MODE(before | SEM_FAILCRITICALERRORS.0), None) } {
+        Ok(()) => Some(ErrorModeGuard { before }),
+        Err(e) => {
+            log::warn!(
+                "SetThreadErrorMode(FAILCRITICALERRORS): {report}",
+                report = crate::error::Report(&e)
+            );
+            None
+        }
+    };
+    let out = f();
+    drop(guard);
+    out
+}
+
 /// The sole `CreateProcessW` call site of the raw backend. The caller
 /// pre-fills `si.StartupInfo` (`dwFlags`/`hStd*`) and `si.lpAttributeList`, and passes a mutable
 /// NUL-terminated `cmdline` (`CreateProcessW` may edit it in place). Sets `si.StartupInfo.cb` here
@@ -36,6 +82,9 @@ pub(crate) fn exit_status(handle: HANDLE) -> io::Result<ExitStatus> {
 /// list whenever it sets the flag. The list scopes the child, not the window: another spawner in
 /// this process that passes `bInheritHandles` TRUE with no list can still take a listed handle
 /// while it is inheritable. See the module doc of `child::spawn::windows_raw`.
+///
+/// The call runs with critical-error boxes off for this thread only ([`without_error_box`]), so the
+/// process mode and the child's inherited mode are untouched.
 ///
 /// [`UpdateProcThreadAttribute`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
 /// [`STARTUPINFOW`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow
@@ -60,7 +109,7 @@ pub(crate) fn create_process(
     // SAFETY: all pointers are valid for the call; `cmdline` is a mutable NUL-terminated buffer
     // `CreateProcessW` may edit in place; `&si.StartupInfo` is backed by the full `STARTUPINFOEXW`
     // (cb set above, EXTENDED_STARTUPINFO_PRESENT in `flags`).
-    unsafe {
+    without_error_box(|| unsafe {
         CreateProcessW(
             app,
             Some(PWSTR(cmdline.as_mut_ptr())),
@@ -73,7 +122,7 @@ pub(crate) fn create_process(
             &si.StartupInfo,
             &mut pi,
         )
-    }
+    })
     .map_err(|e| Error::Io(win32_io_error(e)))?;
     // SAFETY: `CreateProcessW` succeeded, so `hProcess` is a valid handle we now own.
     let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
