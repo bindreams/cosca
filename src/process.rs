@@ -50,8 +50,7 @@ impl Process {
         Self::open_with(crate::identity::HostKernel, id)
     }
 
-    /// [`open`](Self::open), re-verifying `id` through `kernel`. On macOS the handle owns `kernel`,
-    /// so it lives as long as the handle; Linux and Windows drop it once the open is done.
+    /// [`open`](Self::open), re-verifying `id` through `kernel`, which the handle then owns.
     pub(crate) fn open_with<K: crate::identity::Kernel + Send + 'static>(
         kernel: K,
         id: ProcessId,
