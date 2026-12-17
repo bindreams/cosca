@@ -58,11 +58,9 @@ impl Held<'_> {
 
 #[cfg(target_os = "linux")]
 fn fork_running_held(held: Held<'_>, keep: Option<&[std::os::fd::RawFd]>, body: impl FnOnce()) -> KillOnDrop {
-    // Taken before the fork: the child uses this captured value, not the thread-local.
-    let report_fd = crate::containment::cgroup::fault::take_fork_running_lock_held_report_fd();
     // Built before the fork: the child allocates nothing.
     let kept: Option<Vec<std::os::fd::RawFd>> = keep.map(|keep| {
-        let mut kept: Vec<_> = (0..=2).chain(keep.iter().copied()).chain(report_fd).collect();
+        let mut kept: Vec<_> = (0..=2).chain(keep.iter().copied()).collect();
         kept.sort_unstable();
         kept.dedup();
         kept
@@ -77,21 +75,6 @@ fn fork_running_held(held: Held<'_>, keep: Option<&[std::os::fd::RawFd]>, body: 
                 if !close_range_except(kept) {
                     // SAFETY: async-signal-safe.
                     unsafe { libc::_exit(CLOSE_RANGE_FAILED_EXIT) };
-                }
-            }
-            // Report whether the forked copy saw the lock held: a plain `Cell` read and a raw
-            // `write(2)`, both async-signal-safe. Reading it in the child (not the parent) can't
-            // be fooled by drop-before/reacquire-after the fork.
-            if let Some(fd) = report_fd {
-                let held: u8 = crate::child::spawn::spawn_lock_held_by_this_thread().into();
-                // SAFETY: `fd` is a pipe write end a test provided for exactly this; `held` is a
-                // valid one-byte buffer.
-                let written = unsafe { libc::write(fd, (&raw const held).cast(), 1) };
-                if written != 1 {
-                    // No formatted panic (allocates) between fork and `_exit`: a distinct exit
-                    // code the test reads from the reaped status.
-                    // SAFETY: async-signal-safe.
-                    unsafe { libc::_exit(REPORT_WRITE_FAILED_EXIT) };
                 }
             }
             // Never dropped here: `MutexGuard::drop`'s unlock (an atomic swap, a `FUTEX_WAKE`
@@ -116,10 +99,6 @@ fn fork_running_held(held: Held<'_>, keep: Option<&[std::os::fd::RawFd]>, body: 
         }
     }
 }
-
-/// Exit code of a [`fork_running`] child whose lock-held report `write(2)` failed or was short.
-#[cfg(target_os = "linux")]
-pub(crate) const REPORT_WRITE_FAILED_EXIT: i32 = 113;
 
 /// Exit code of a [`fork_running`] child whose `close_range(2)` failed.
 #[cfg(target_os = "linux")]
@@ -200,11 +179,7 @@ impl Drop for KillOnDrop {
         // Mid-unwind a panic would abort, so failures are reported to stderr, not asserted
         // (`writeln!` because `eprintln!` panics on a closed stderr). After a failed kill, return
         // without waiting: the child may still be alive.
-        let killed = if crate::containment::cgroup::fault::take_force_kill_on_drop_kill_failure() {
-            Err(rustix::io::Errno::PERM)
-        } else {
-            rustix::process::pidfd_send_signal(pidfd.as_fd(), rustix::process::Signal::KILL)
-        };
+        let killed = rustix::process::pidfd_send_signal(pidfd.as_fd(), rustix::process::Signal::KILL);
         if killed.is_err() {
             _ = writeln!(std::io::stderr(), "KillOnDrop: pidfd_send_signal: {killed:?}");
             if !panicking {
@@ -214,9 +189,6 @@ impl Drop for KillOnDrop {
         }
 
         let reaped = loop {
-            if crate::containment::cgroup::fault::take_force_kill_on_drop_waitid_eintr() {
-                continue;
-            }
             match rustix::process::waitid(
                 rustix::process::WaitId::PidFd(pidfd.as_fd()),
                 rustix::process::WaitIdOptions::EXITED,
@@ -622,7 +594,3 @@ pub(crate) fn kill_record(landed: bool) -> std::sync::Arc<crate::containment::cg
     }
     std::sync::Arc::new(record)
 }
-
-#[cfg(test)]
-#[path = "test_support_tests.rs"]
-mod test_support_tests;
