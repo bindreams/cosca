@@ -209,11 +209,18 @@
 //! TRUE and no handle list (`std::process::Command`, another crate) can inherit those ends in that
 //! window. Its child then holds a pipe end, so the pipe never reaches EOF while that child lives.
 //!
-//! A cosca spawn on the `std::process::Command` route (unelevated, with neither
-//! [`executable`](Command::executable) nor [`raw_executable`](Command::raw_executable) and no descriptor
-//! >= 3) passes `bInheritHandles` TRUE with no list, so its child inherits every inheritable handle of
-//! this process. Every other unelevated cosca spawn gives its child only the handles it lists, and an
-//! elevated spawn passes it none.
+//! What a child of a cosca spawn inherits from this process, by route. Spawning suspended, and a spawn
+//! from async code, take the same routes.
+//!
+//! | Route | Taken when | The child inherits |
+//! | --- | --- | --- |
+//! | `CreateProcessW` with a handle list | The command has [`executable`](Command::executable) or [`raw_executable`](Command::raw_executable), or a descriptor >= 3, and is not elevated | Only the handles cosca lists: its stdio ends and its descriptors >= 3 |
+//! | `std::process::Command` | The command has neither, no descriptor >= 3, and is not elevated; or it is elevated and the caller is already elevated | Every inheritable handle of this process (`bInheritHandles` TRUE, no list) |
+//! | `ShellExecuteEx(runas)` | The command is elevated and the caller is not | None: the child is created by a system service |
+//!
+//! An `.elevate()` spawn from an already-elevated process takes no UAC prompt: it follows the unelevated
+//! routing, and only the second row can apply, since elevation refuses descriptors >= 3 and the
+//! executable settings.
 //!
 //! cosca does not close the window by creating each child under a helper process that holds the
 //! handles.
