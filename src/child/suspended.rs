@@ -37,8 +37,8 @@ pub(crate) mod platform;
 #[non_exhaustive]
 pub enum SuspendMode {
     /// Whatever this OS offers that keeps the promises every mode keeps: the child's identity and
-    /// containment can be read before the program runs, and the program runs only after `resume`.
-    /// Windows: `StartSuspended`. Linux: `HoldBeforeExec`. Other platforms: [`Error::Unsupported`].
+    /// containment can be read before the program runs, and the program runs only after `resume`. See
+    /// [`Command::spawn_suspended_with`] for what each platform gives.
     #[default]
     Portable,
     /// The program is loaded and stopped before its first instruction. Windows, macOS.
@@ -171,7 +171,11 @@ impl Command {
     ///
     /// The spawn needs `pidfd_open` of this process and `/proc`, which `spawn` does not: a seccomp
     /// profile that refuses `pidfd_open`, or an `openat2` refusal that leaves `/proc` unopened, is
-    /// [`Error::Unsupported`], with no child made.
+    /// [`Error::Unsupported`], with no child made. The held child makes calls `spawn`'s child does not
+    /// (`openat2`, `getdents64`, `fcntl`, `lseek`, `pipe2`, `sendmsg`, `dup3`, `poll`, `recv`), under the
+    /// spawning thread's seccomp filter. A refused `openat2` there is [`Error::Unsupported`] too, and
+    /// another refused call is the spawn's [`Error::Io`], naming the call. A filter that kills the child
+    /// fails the spawn as for a child that died before its `execve`. In each case the program never runs.
     ///
     /// Two limits:
     ///
@@ -200,8 +204,8 @@ impl Command {
     /// with [`Error::MayHaveStarted`]. A kill still in flight at that read may let the spawn return
     /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
     /// On Linux, a child that ends before it waits fails the spawn as `spawn`'s child does, with the
-    /// same error; one whose state could not be read is torn down, and the spawn fails with
-    /// [`Error::MayHaveStarted`]. A suspended spawn with [`elevate`](Self::elevate) is
+    /// same error. So does one whose state could not be read, which is torn down: it never ran. A
+    /// suspended spawn with [`elevate`](Self::elevate) is
     /// [`Error::Unsupported`] on every platform, even for an already-elevated caller.
     ///
     /// [`Strongest`]: crate::ContainMode::Strongest

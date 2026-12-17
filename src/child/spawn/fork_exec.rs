@@ -284,7 +284,6 @@ impl Status {
         garbled.error()
     }
 
-    /// How the child was cloned.
     pub(crate) fn kind(&self) -> CloneKind {
         self.kind
     }
@@ -392,6 +391,15 @@ pub(crate) enum Handlers {
     Reset,
 }
 
+/// Why [`Reporter::move_channel`] failed before its send: the old channel is intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveFailure {
+    /// The `pipe2`, with this errno.
+    Pipe(i32),
+    /// The send, with its errno.
+    Send(i32),
+}
+
 /// The child as its parent sees it.
 #[derive(Debug)]
 pub(crate) struct Spawned {
@@ -427,9 +435,9 @@ impl Reporter {
     /// channel's end says exactly that its `execve` happened or it ended. `send` gets the new read end.
     /// Every record written from then on, the ready record among them, goes to the new pipe.
     ///
-    /// `Err` is the errno of the pipe or of `send`, given before anything was sent: the old channel is
-    /// intact, and the step fails on it. A `dup3` that fails after the send writes a step failure of `kind`
-    /// on the new pipe, which the parent now reads, and the child exits with the core's step code.
+    /// `Err` is the pipe's failure or `send`'s, before anything was sent: the old channel is intact, and
+    /// the step fails on it. A `dup3` that fails after the send writes a step failure of `kind` on the
+    /// new pipe, which the parent now reads, and the child exits with the core's step code.
     ///
     /// # Safety
     ///
@@ -438,20 +446,20 @@ impl Reporter {
         self,
         kind: u8,
         send: &mut dyn FnMut(RawFd) -> Result<(), i32>,
-    ) -> Result<(), i32> {
+    ) -> Result<(), MoveFailure> {
         // SAFETY: raw system calls on descriptors this child owns, and the calling thread's errno.
         unsafe {
             let errno = || *libc::__errno_location();
             let mut ends = [0 as RawFd; 2];
             if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) == -1 {
-                return Err(errno());
+                return Err(MoveFailure::Pipe(errno()));
             }
             let [read, write] = ends;
             let sent = send(read);
             libc::close(read);
             if let Err(e) = sent {
                 libc::close(write);
-                return Err(e);
+                return Err(MoveFailure::Send(e));
             }
             let moved = loop {
                 if libc::dup3(write, self.fd, libc::O_CLOEXEC) != -1 {

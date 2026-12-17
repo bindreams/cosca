@@ -34,7 +34,9 @@ fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (
         None,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         inherited,
+        crate::child::spawn::Ordinary,
     )
+    .map(|(child, ())| child)
     .expect("spawn");
     let containment = child.containment();
     let mut out = String::new();

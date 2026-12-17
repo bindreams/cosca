@@ -32,14 +32,14 @@ use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags};
 
-use super::fork_exec::{Progress, Reporter, Status};
+use super::fork_exec::{MoveFailure, Progress, Reporter, Status};
 use super::fork_spawn;
 use super::program::Program;
 use crate::above_stdio::{above_stdio_avoiding, above_stdio_keeping};
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, ProcDir, ViewUnreadable};
 use crate::os_process::drive::{Step, Waitable};
-use crate::os_process::linux::fd_walk::{close_listed, Closing};
+use crate::os_process::linux::fd_walk::{close_listed, Closing, WalkCall};
 use crate::os_process::WaitFor;
 
 /// What a refusal of this step's needs names: the request that needs them.
@@ -61,13 +61,85 @@ pub(crate) struct HoldStep {
     proc: ProcDir,
     /// The descriptor the program's path names ([`exec_through`]), which the hold leaves open.
     exec_through: Option<RawFd>,
-    /// The step failure kind of a late failure of the channel's move.
-    kind: u8,
+    /// The step failure kind of a `dup3` that fails after the channel's send.
+    dup3_kind: u8,
+}
+
+/// A call the held child makes that `spawn`'s child does not, as a failure of it is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    /// Of its `/proc/self/fd`.
+    Openat2,
+    Getdents64,
+    Lseek,
+    Fcntl,
+    Pipe2,
+    Sendmsg,
+    Dup3,
+    Poll,
+    Recv,
+}
+
+impl Call {
+    pub(crate) const ALL: [Call; 9] = [
+        Call::Openat2,
+        Call::Getdents64,
+        Call::Lseek,
+        Call::Fcntl,
+        Call::Pipe2,
+        Call::Sendmsg,
+        Call::Dup3,
+        Call::Poll,
+        Call::Recv,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Call::Openat2 => "openat2",
+            Call::Getdents64 => "getdents64",
+            Call::Lseek => "lseek",
+            Call::Fcntl => "fcntl",
+            Call::Pipe2 => "pipe2",
+            Call::Sendmsg => "sendmsg",
+            Call::Dup3 => "dup3",
+            Call::Poll => "poll",
+            Call::Recv => "recv",
+        }
+    }
+
+    const fn failed(self, errno: i32) -> HoldFailure {
+        HoldFailure { call: self, errno }
+    }
+
+    /// The held spawn's error for this call failing in its child with `errno`. A refused `openat2` is
+    /// `Unsupported`, as this process's own is ([`open`]); any other failure is [`Error::Io`] naming
+    /// the call.
+    pub(crate) fn error(self, errno: i32) -> Error {
+        let named = || {
+            Error::Io(io_context(
+                format!("the held child's {}", self.name()),
+                io::Error::from_raw_os_error(errno),
+            ))
+        };
+        match self {
+            Call::Openat2 => FailedCall::openat2(Errno::from_raw_os_error(errno))
+                .unsupported(OP)
+                .unwrap_or_else(named),
+            _ => named(),
+        }
+    }
+}
+
+/// A failed call of the hold in the child: the call, and its errno.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoldFailure {
+    pub(crate) call: Call,
+    pub(crate) errno: i32,
 }
 
 /// Opens what the hold of `program`'s spawn needs (module docs), off the numbers in `keep_off` that the
-/// fd map `dup2`s onto, and returns this process's end of the gate beside the step. `kind` is the core's
-/// caller's step failure kind.
+/// fd map `dup2`s onto, and returns this process's end of the gate beside the step. `dup3_kind` is the
+/// step failure kind the child writes for a `dup3` that fails after the channel's send.
 ///
 /// A refused `pidfd_open` or `/proc` is `Unsupported`, naming the request; any other failure is
 /// [`Error::Io`]. No child exists yet.
@@ -75,7 +147,7 @@ pub(crate) fn open(
     kernel: &dyn Kernel,
     keep_off: &[RawFd],
     program: &Program,
-    kind: u8,
+    dup3_kind: u8,
 ) -> Result<(OwnedFd, HoldStep), Error> {
     let exec_through = exec_through(Path::new(OsStr::from_bytes(program.file().to_bytes())));
     let mut keep_off = keep_off.to_vec();
@@ -115,7 +187,7 @@ pub(crate) fn open(
         this_process: moved(this_process, "the pidfd of this process")?,
         proc,
         exec_through,
-        kind,
+        dup3_kind,
     };
     Ok((moved(parent, "this process's end of the gate")?, step))
 }
@@ -147,31 +219,47 @@ fn exec_through(path: &Path) -> Option<RawFd> {
     fd.parse().ok()
 }
 
-/// The hold (module docs): returns once the release byte has come. `Err` is the errno of a failure the
-/// core writes as this step's failure: before the channel's move ended, on the old channel, which is
-/// intact then; after it, on the moved one (a failed `poll`, or a read of the gate that fails). A failure
-/// of the move after its send, an end of this process with no release on the gate, or the end of the
-/// gate ends the child here, with no record.
+/// The hold (module docs): returns once the release byte has come. `Err` is a failed call the core
+/// writes as this step's failure: before the channel's move ended, on the old channel, which is intact
+/// then; after it, on the moved one (a failed `poll`, or a read of the gate that fails). A `dup3` that
+/// fails after the move's send writes its own record, of the step's `dup3_kind`. An end of this process
+/// with no release on the gate, or the end of the gate, ends the child here, with no record.
 ///
 /// # Safety
 ///
 /// Called only in the child of the clone, as the last step: bound by the core's contract (raw system
 /// calls only). `reporter` is the core's.
-pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), i32> {
+pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), HoldFailure> {
     let gate = step.gate.as_raw_fd();
     let this_process = step.this_process.as_raw_fd();
     // SAFETY: raw system calls and async-signal-safe wrappers on descriptors this child holds; nothing
     // allocates.
     unsafe {
         let errno = || *libc::__errno_location();
-        let dir = step.proc.open_own_fd_dir().map_err(Errno::raw_os_error)?;
+        let dir = step
+            .proc
+            .open_own_fd_dir()
+            .map_err(|e| Call::Openat2.failed(e.raw_os_error()))?;
         close_listed(
             std::os::fd::IntoRawFd::into_raw_fd(dir),
             // -1 is no descriptor's number.
             &[gate, this_process, reporter.fd(), step.exec_through.unwrap_or(-1)],
             Closing::CloseOnExec,
-        )?;
-        reporter.move_channel(step.kind, &mut |read| send_channel(gate, read))?;
+        )
+        .map_err(|failed| {
+            match failed.call {
+                WalkCall::Getdents64 => Call::Getdents64,
+                WalkCall::Lseek => Call::Lseek,
+                WalkCall::Fcntl => Call::Fcntl,
+            }
+            .failed(failed.errno)
+        })?;
+        reporter
+            .move_channel(step.dup3_kind, &mut |read| send_channel(gate, read))
+            .map_err(|failed| match failed {
+                MoveFailure::Pipe(errno) => Call::Pipe2.failed(errno),
+                MoveFailure::Send(errno) => Call::Sendmsg.failed(errno),
+            })?;
         loop {
             let mut fds = [
                 libc::pollfd {
@@ -188,7 +276,7 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), i32
             if libc::poll(fds.as_mut_ptr(), 2, -1) == -1 {
                 match errno() {
                     libc::EINTR => continue,
-                    e => return Err(e),
+                    e => return Err(Call::Poll.failed(e)),
                 }
             }
             // The gate first, whatever woke the poll (module docs).
@@ -200,7 +288,7 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), i32
                 _ => match errno() {
                     libc::EINTR => continue,
                     libc::EAGAIN => {}
-                    e => return Err(e),
+                    e => return Err(Call::Recv.failed(e)),
                 },
             }
             if fds[1].revents != 0 {
@@ -255,7 +343,8 @@ pub(crate) enum HeldOutcome {
     Truncated,
     /// The channel came, and could not be moved above stdio, with this error. The child is held.
     Unmovable(io::Error),
-    /// The gate or the channel could not be read, with this error: what the child did is unknown.
+    /// The gate or the channel could not be read, with this error. The child may be held, or have
+    /// ended; it was not released.
     Unknown(io::Error),
 }
 
@@ -421,7 +510,7 @@ impl Waitable for ExecWait {
             Ok(Progress::Ended { ready: false }) => Step::Done(Err(fork_spawn::died_before_exec(self.pid))),
             Ok(Progress::Pending | Progress::Ready) => Step::Wait(WaitFor::Readable(self.status.as_fd())),
             Err(e) => {
-                fork_spawn::warn_garbled(self.pid, &e);
+                fork_spawn::warn_garbled(self.pid, &e, true);
                 Step::Done(Ok(()))
             }
         })

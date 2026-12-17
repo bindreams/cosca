@@ -35,8 +35,8 @@ fn catch(signal: libc::c_int) -> std::io::PipeReader {
     read
 }
 
-/// [`catch`], with the write end of the handler's pipe not close-on-exec, so that a child which runs the
-/// handler writes to it, held or past its `execve`.
+/// [`catch`], with the pipe's write end inheritable, so a child that runs the handler, held or past
+/// `execve`, writes to it.
 pub(crate) fn catch_in_children(signal: libc::c_int) -> std::io::PipeReader {
     let caught = catch(signal);
     // SAFETY: `CAUGHT` is the write end `catch` keeps open for the rest of the process.

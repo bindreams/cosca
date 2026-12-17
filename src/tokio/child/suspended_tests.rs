@@ -1495,14 +1495,12 @@ mod on_linux {
     use crate::tokio::Command;
     use crate::wait::block_probe::on_each_block;
 
-    /// A spawn of `/usr/bin/touch marker`.
     fn touch(marker: &Path) -> Command {
         let mut cmd = crate::test_child::tokio_command(Console::Hidden);
         cmd.args([Path::new("/usr/bin/touch"), marker]);
         cmd
     }
 
-    /// A temporary directory, and the path of the marker [`touch`] makes in it.
     fn marker() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("ran");

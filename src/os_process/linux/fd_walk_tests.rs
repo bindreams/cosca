@@ -127,7 +127,7 @@ fn a_walk_of_a_non_directory_is_its_errno_and_closes_it() {
             Fork::Child => unsafe {
                 let errno = match close_listed(not_dir, &[report_fd], Closing::Every) {
                     Ok(()) => 0,
-                    Err(errno) => errno,
+                    Err(failed) => failed.errno,
                 };
                 let mut report = [0u8; 5];
                 report[..4].copy_from_slice(&errno.to_ne_bytes());

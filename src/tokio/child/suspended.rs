@@ -75,8 +75,7 @@ impl Command {
     /// [`Strongest`](crate::ContainMode::Strongest), [`BestEffort`](crate::ContainMode::BestEffort)
     /// or [`Session`](crate::ContainMode::Session) root whose Job Object assignment fails. On macOS,
     /// [`Error::MayHaveStarted`] also for a child seen exited or continued, or whose state could
-    /// not be read, before it was seen stopped. On Linux, [`Error::MayHaveStarted`] also for a child
-    /// whose state could not be read before it was seen held.
+    /// not be read, before it was seen stopped.
     pub async fn spawn_suspended_with(&mut self, mode: SuspendMode) -> Result<SuspendedChild, Error> {
         spawn_suspended_with_kernel(self, mode, crate::identity::HostKernel).await
     }
@@ -133,11 +132,11 @@ impl SuspendedChild {
     ///
     /// The resume itself is bounded work on the calling thread that waits for no process exit (on
     /// Windows a walk of one snapshot of the system's threads, on macOS one `SIGCONT` send, on Linux
-    /// one send of the release; Linux then waits for the `execve`, see Runtime); so is the commit of
-    /// `kill_on_drop`, which on Windows asks the job to disarm. What can wait runs on the blocking pool, as [`spawn`](Command::spawn)'s
-    /// work does: the teardown of a child whose resume failed or whose disarm was refused (a kill and
-    /// the wait for the child to be reaped). A future dropped during that work leaves it running to
-    /// its end on the pool.
+    /// one send of the release); so is the commit of `kill_on_drop`, which on Windows asks the job to
+    /// disarm. On Linux the resume then waits for the `execve` (see Runtime). What can wait runs on
+    /// the blocking pool, as [`spawn`](Command::spawn)'s work does: the teardown of a child whose
+    /// resume failed or whose disarm was refused (a kill and the wait for the child to be reaped). A
+    /// future dropped during that work leaves it running to its end on the pool.
     ///
     /// # Runtime
     ///

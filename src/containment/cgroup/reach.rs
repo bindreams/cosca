@@ -756,7 +756,7 @@ unsafe fn keep_only_own(proc: Option<&crate::identity::ProcDir>, ends: Ends) -> 
             libc::close(dir);
             return true;
         }
-        match close_listed(dir, &[ends.child], Closing::Every) {
+        match close_listed(dir, &[ends.child], Closing::Every).map_err(|failed| failed.errno) {
             Ok(()) => true,
             Err(errno) => {
                 report_setup_failed(ends.child, SetupStep::Walk, errno);

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use rustix::process::{pidfd_open, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
 
 use super::spawn_suspended_with_kernel;
-use crate::child::spawn::fork_exec::fork_exec_tests::signals::{catch_in_children, ran_in_a_child, set_action};
+use crate::child::spawn::fork_exec::fork_exec_tests::signals::{
+    catch_in_children, install, ran_in_a_child, refusing, set_action,
+};
 use crate::child::spawn::hold::hold_tests::until;
 use crate::error::{Error, Report};
 use crate::identity::{FakeKernel, HostKernel};
@@ -16,21 +18,18 @@ use crate::test_own_process::{own_process, test_path};
 use crate::test_support::descriptors_of;
 use crate::{Command, SuspendMode, SuspendedChild};
 
-/// A spawn of `/usr/bin/touch marker`.
 fn touch(marker: &Path) -> Command {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args([Path::new("/usr/bin/touch"), marker]);
     cmd
 }
 
-/// A temporary directory, and the path of the marker [`touch`] makes in it.
 fn marker() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("ran");
     (dir, marker)
 }
 
-/// A pidfd of the held child, opened while it is unreaped.
 fn pidfd_of(held: &SuspendedChild) -> OwnedFd {
     pidfd_open(
         Pid::from_raw(held.pid() as i32).expect("a positive pid"),
@@ -39,10 +38,28 @@ fn pidfd_of(held: &SuspendedChild) -> OwnedFd {
     .expect("pidfd_open of the held child")
 }
 
-/// Blocks until the process of `pidfd` has exited, reaping nothing.
+/// Waits for exit without reaping.
 fn await_exit(pidfd: &OwnedFd) {
     let mut fds = [rustix::event::PollFd::new(pidfd, rustix::event::PollFlags::IN)];
     crate::wait::poll_ready(&mut fds).expect("poll the held child's pidfd");
+}
+
+/// Panics unless the process of `pidfd` was reaped.
+#[track_caller]
+fn assert_reaped(pidfd: &OwnedFd) {
+    assert!(
+        crate::os_process::poll::is_readable(pidfd.as_fd()).expect("look at the child's pidfd"),
+        "the child has ended"
+    );
+    assert_eq!(
+        waitid(
+            WaitId::PidFd(pidfd.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+        )
+        .err(),
+        Some(rustix::io::Errno::CHILD),
+        "the child was reaped"
+    );
 }
 
 /// The resume of a held child that ended before it: the error `spawn` gives for a child that died
@@ -57,10 +74,12 @@ fn assert_died_before_exec(resumed: Result<crate::Child, Error>) {
 }
 
 /// A held child holds none of this process's close-on-exec descriptors, so another spawn's pipe sees its
-/// end once this process closes its own end, and that spawn's output finishes.
+/// end once this process closes its own end, and that spawn's output finishes. Dropped, the held child
+/// is killed and reaped, unrun.
 ///
-/// Mutant: the hold does not close the close-on-exec descriptors (the held child keeps a copy of `cat`'s
-/// stdin writer).
+/// Mutants: the hold does not close the close-on-exec descriptors (the held child keeps a copy of `cat`'s
+/// stdin writer); the held spawn does not force `kill_on_drop` (the drop leaves the child to end
+/// unreaped).
 #[skuld::test]
 fn another_spawns_output_finishes_while_a_child_is_held() {
     let mut cat = crate::test_child::command(Console::Hidden);
@@ -82,7 +101,9 @@ fn another_spawns_output_finishes_while_a_child_is_held() {
     drop(writer);
     let out = cat.communicate(None).expect("cat's output");
     assert!(out.status.success(), "{:?}", out.status);
+    let pidfd = pidfd_of(&held);
     drop(held);
+    assert_reaped(&pidfd);
     assert!(!marker.exists(), "the dropped held child never ran its program");
 }
 
@@ -195,4 +216,90 @@ fn a_held_spawn_whose_proc_cannot_be_opened_fails_not_started_naming_proc() {
     assert_eq!(err.fate(), None, "{err:?}");
     crate::test_child::assert_no_child_of_this_thread("a held spawn with no /proc");
     assert!(!marker.exists(), "the program never ran");
+}
+
+/// A held child whose program is removed before `resume` fails it as `spawn` fails a removed program:
+/// the `execve`'s `ENOENT`, not started, and the child is reaped.
+///
+/// Mutant: the wait after the release reads a failed `execve` as started.
+#[skuld::test]
+fn resume_of_a_held_child_whose_program_was_removed_fails_not_started() {
+    let (dir, marker) = marker();
+    let tool = dir.path().join("tool");
+    std::fs::copy("/usr/bin/touch", &tool).expect("copy touch");
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args([tool.as_path(), marker.as_path()]);
+    let held = cmd.spawn_suspended().expect("the held spawn");
+    let pidfd = pidfd_of(&held);
+    std::fs::remove_file(&tool).expect("remove the program");
+
+    let err = held.resume().expect_err("a removed program does not start");
+    assert!(matches!(&err, Error::Io(_)), "{err:?}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::ENOENT), "{err:?}");
+    assert_reaped(&pidfd);
+    assert!(!marker.exists(), "the program never ran");
+}
+
+/// A release this process cannot send (a seccomp filter on the resuming thread refuses its `sendto`)
+/// fails `resume` as one whose program may have started; the child is torn down, and, never released,
+/// never ran. No other errno of the send is reachable: the child's end gone is the wait's answer.
+///
+/// Mutant: a send that fails for any reason is taken as the child's end gone.
+#[skuld::test]
+fn resume_whose_release_cannot_be_sent_fails_as_may_have_started() {
+    // Its own process: the filter stays on the resuming thread.
+    let Some(_done) = own_process(
+        test_path!(resume_whose_release_cannot_be_sent_fails_as_may_have_started),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let (_dir, marker) = marker();
+    let held = touch(&marker).spawn_suspended().expect("the held spawn");
+    let pidfd = pidfd_of(&held);
+    let mut filter = refusing(libc::SYS_sendto, &[]);
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: a valid program, which the kernel copies.
+    assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of sendto");
+
+    let err = held.resume().expect_err("an unsent release does not resume");
+    let (cause, _fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    assert_reaped(&pidfd);
+    assert!(!marker.exists(), "the program never ran");
+}
+
+/// `kill_on_drop(false)`, set before the held spawn, is the resumed child's: dropping it leaves the
+/// child running.
+///
+/// Mutant: `resume` leaves the held spawn's forced `kill_on_drop` on.
+#[skuld::test]
+fn a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running() {
+    use std::io::{BufRead as _, Write as _};
+
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["/bin/cat"]).kill_on_drop(false);
+    cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
+    cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
+    let mut child = cmd.spawn_suspended().expect("the held spawn").resume().expect("resume");
+    let pidfd = rustix::process::pidfd_open(
+        Pid::from_raw(child.pid() as i32).expect("a positive pid"),
+        PidfdFlags::empty(),
+    )
+    .expect("pidfd_open of the child");
+    let mut stdin = child.stdin().expect("piped stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout().expect("piped stdout"));
+
+    drop(child);
+
+    // A write to a dead child fails; the read then says so.
+    _ = stdin.write_all(b"alive\n");
+    let mut line = String::new();
+    _ = stdout.read_line(&mut line);
+    assert_eq!(line, "alive\n", "the child runs after the drop");
+    crate::identity::pidfd_send_signal(pidfd.as_fd(), libc::SIGKILL, 0).expect("SIGKILL the child");
+    waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED).expect("reap the child");
 }
