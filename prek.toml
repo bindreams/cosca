@@ -108,6 +108,13 @@ hooks = [
 ]
 
 [[repos]]
+repo = "https://github.com/rhysd/actionlint"
+rev = "914e7df21a07ef503a81201c76d2b11c789d3fca" # frozen: v1.7.12
+hooks = [
+  { id = "actionlint" },
+]
+
+[[repos]]
 # Prettier (rather than mdformat) so trailing-two-space line breaks are preserved.
 repo = "https://github.com/rbubley/mirrors-prettier"
 rev = "c035d5c3fc2ce295b961030061d09de67d9203dc" # frozen: v3.10.1
