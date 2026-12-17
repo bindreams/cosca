@@ -148,6 +148,9 @@ pub(crate) fn tear_down_after_failed_attach(
         cause,
         cleanup,
         not_started,
+        // The caller's `unexecuted` says it.
+        #[cfg(target_os = "linux")]
+            pidfd_unlooked: _,
         // Held across the teardown: the root stays suspended until it is ended.
         #[cfg(windows)]
             proven: _proven,

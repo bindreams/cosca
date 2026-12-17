@@ -14,6 +14,7 @@ use crate::child::spawn::hold::hold_tests::until;
 use crate::error::{Error, Report};
 use crate::identity::{FakeKernel, HostKernel};
 use crate::test_child::Console;
+use crate::test_groups::{cgroup, Group};
 use crate::test_own_process::{own_process, test_path};
 use crate::test_support::descriptors_of;
 use crate::{Command, SuspendMode, SuspendedChild};
@@ -340,4 +341,102 @@ fn a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running() {
     assert_eq!(line, "alive\n", "the child runs after the drop");
     crate::identity::pidfd_send_signal(pidfd.as_fd(), libc::SIGKILL, 0).expect("SIGKILL the child");
     waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED).expect("reap the child");
+}
+
+/// The held `Strongest` spawn of `touch` whose placement report the spawn could not read, so its attach
+/// fails: what the spawn returned.
+fn held_spawn_of_unread_placement(marker: &Path) -> Result<SuspendedChild, Error> {
+    let mut cmd = touch(marker);
+    cmd.contain_with(crate::ContainMode::Strongest);
+    crate::containment::cgroup::fault::set_force_unread_report(libc::EIO);
+    let spawned = cmd.spawn_suspended();
+    assert_eq!(
+        crate::containment::cgroup::fault::take_force_unread_report(),
+        None,
+        "the spawn recorded the unread report"
+    );
+    spawned
+}
+
+/// A held spawn whose attach fails and whose attach's cleanup fails too (its process group's kill is
+/// refused) is not started, and says the cleanup's failure in the spawn's one warn, not a line of its own.
+///
+/// Mutant: the cleanup's failures are logged one warn each, beside the spawn's.
+#[skuld::test]
+fn a_held_spawn_whose_attach_cleanup_fails_says_it_in_its_one_warn(#[fixture(cgroup)] _group: &Group) {
+    crate::log_capture::install();
+    let (_dir, marker) = marker();
+    let mark = crate::log_capture::mark();
+    let refused = crate::containment::unix::fault::refuse_group_sends();
+    let spawned = held_spawn_of_unread_placement(&marker);
+    drop(refused);
+
+    crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "one warn for the failed spawn: {warns:?}");
+    assert!(
+        warns[0].contains("killing the process group") && warns[0].contains("teardown after a failed spawn"),
+        "the spawn's one warn says the refused group kill: {warns:?}"
+    );
+    crate::test_child::assert_no_child_of_this_thread("a held spawn whose attach failed");
+    assert!(!marker.exists(), "the program never ran");
+}
+
+/// A held spawn whose attach fails after a look at the child's pidfd failed (a seccomp filter on the
+/// spawning thread refuses its polls from the placement's check on) is not started, and its teardown,
+/// whose wait on the pidfd may fail too, does not take the failed wait as a broken contract.
+///
+/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+#[skuld::test]
+fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(cgroup)] _group: &Group) {
+    // Its own process: the filter stays on the spawning thread.
+    let Some(_done) = own_process(
+        test_path!(a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let (_dir, marker) = marker();
+    let _refuse = crate::containment::cgroup::fault::set_on_take_placement(|| {
+        #[cfg(target_arch = "x86_64")]
+        let calls = [libc::SYS_ppoll, libc::SYS_poll];
+        #[cfg(not(target_arch = "x86_64"))]
+        let calls = [libc::SYS_ppoll];
+        for call in calls {
+            let mut filter = refusing(call, &[]);
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            // SAFETY: a valid program, which the kernel copies.
+            assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
+        }
+    });
+    let spawned = held_spawn_of_unread_placement(&marker);
+
+    crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
+    // The teardown may have left the killed child uncollected: it ends, killed through its leaf.
+    // SAFETY: a blocking `waitpid` of any child of this process, with no status buffer.
+    let waited = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+    assert!(
+        waited > 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD),
+        "reap the held child: {}",
+        std::io::Error::last_os_error()
+    );
+    crate::test_child::assert_no_child_of_this_thread("a held spawn whose attach failed");
+    assert!(!marker.exists(), "the program never ran");
+    remove_leaves_whose_drain_wait_was_refused();
+}
+
+/// Removes this process's cgroup leaves, now empty: the filter refused the polls of their drain waits, so
+/// their drops left them.
+fn remove_leaves_whose_drain_wait_was_refused() {
+    let own = crate::test_groups::cgroup_leaf::own_cgroup().expect("this process's cgroup");
+    let prefix = format!("cosca-{}-", std::process::id());
+    for entry in std::fs::read_dir(&own).expect("list the own cgroup") {
+        let entry = entry.expect("list the own cgroup");
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            std::fs::remove_dir(entry.path()).expect("remove the drained leaf");
+        }
+    }
 }

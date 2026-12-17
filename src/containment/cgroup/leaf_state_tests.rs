@@ -13,6 +13,7 @@ fn a_live_process_has_a_state_under_the_ordinary_view() {
         &HostKernel,
         handle_of(std::process::id(), &pidfd_of(std::process::id()))
     )
+    .expect("look at the pidfd")
     .is_some());
 }
 
@@ -40,7 +41,7 @@ fn an_unreaped_exited_child_is_a_zombie() {
     }
     assert_eq!(read_proc_state(&HostKernel, child.id()).ok(), Some('Z'));
     assert_eq!(
-        proc_state(&HostKernel, handle_of(child.id(), &pidfd_of(child.id()))),
+        proc_state(&HostKernel, handle_of(child.id(), &pidfd_of(child.id()))).expect("look at the pidfd"),
         Some('Z'),
         "its pidfd says it exited"
     );
@@ -52,7 +53,7 @@ fn an_unreaped_exited_child_is_a_zombie() {
 fn a_nonexistent_pid_has_no_state_under_the_ordinary_view() {
     let pid = u32::MAX - 1;
     assert_eq!(
-        proc_state(&HostKernel, handle_of(pid, &pidfd_of(std::process::id()))),
+        proc_state(&HostKernel, handle_of(pid, &pidfd_of(std::process::id()))).expect("look at the pidfd"),
         None
     );
     let Err(StateUnknown::Skipped(e)) = read_proc_state(&HostKernel, pid) else {
@@ -84,7 +85,10 @@ fn a_refused_stat_read_is_an_unknown_state_that_names_openat2() {
         );
 
         let mark = crate::log_capture::mark();
-        assert_eq!(proc_state(&kernel, handle_of(me, &pidfd_of(me))), None);
+        assert_eq!(
+            proc_state(&kernel, handle_of(me, &pidfd_of(me))).expect("look at the pidfd"),
+            None
+        );
         let records =
             crate::log_capture::records_since_on_current_thread(mark, &format!("pid {me}'s state is unknown"));
         assert!(
@@ -176,7 +180,10 @@ fn the_line_of_an_unknown_state_says_the_os_error_once() {
     let kernel = FakeKernel::over(&HostKernel).open_proc_fails(rustix::io::Errno::MFILE);
     let mark = crate::log_capture::mark();
 
-    assert_eq!(proc_state(&kernel, handle_of(me, &pidfd_of(me))), None);
+    assert_eq!(
+        proc_state(&kernel, handle_of(me, &pidfd_of(me))).expect("look at the pidfd"),
+        None
+    );
 
     let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {me}'s state is unknown"));
     let os_error = std::io::Error::from(rustix::io::Errno::MFILE).to_string();
@@ -219,14 +226,20 @@ fn no_state_is_read_when_the_view_is_diverged_or_unassessable() {
         StateUnknown::View(v) => assert_eq!(v.reason, DIVERGED_REASON),
         other => panic!("{other:?}"),
     }
-    assert_eq!(proc_state(&diverged, handle_of(me, &pidfd_of(me))), None);
+    assert_eq!(
+        proc_state(&diverged, handle_of(me, &pidfd_of(me))).expect("look at the pidfd"),
+        None
+    );
 
     let unreadable = FakeKernel::over(&HostKernel).unreadable_view();
     match read_proc_state(&unreadable, me).expect_err("no state") {
         StateUnknown::View(v) => assert_eq!(v.reason, UNREADABLE_STATUS_REASON),
         other => panic!("{other:?}"),
     }
-    assert_eq!(proc_state(&unreadable, handle_of(me, &pidfd_of(me))), None);
+    assert_eq!(
+        proc_state(&unreadable, handle_of(me, &pidfd_of(me))).expect("look at the pidfd"),
+        None
+    );
 }
 
 /// pid 1 of a new pid namespace whose `/proc` is still the outer one: `/proc/1` is the outer
@@ -255,7 +268,10 @@ fn fixture_state_inner() {
         crate::identity::stat_parse::parse_state(&outer).is_some(),
         "control: read by path, pid 1 has a state: {outer:?}"
     );
-    assert_eq!(proc_state(&HostKernel, handle_of(1, &pidfd_of(1))), None);
+    assert_eq!(
+        proc_state(&HostKernel, handle_of(1, &pidfd_of(1))).expect("look at the pidfd"),
+        None
+    );
 }
 
 /// A file mounted over a child's `stat` is not read.
@@ -274,7 +290,9 @@ fn fixture_state_overmount() {
     crate::test_child::await_member_ready(&mut child);
     let pid = child.id();
     assert!(
-        proc_state(&HostKernel, handle_of(pid, &pidfd_of(pid))).is_some(),
+        proc_state(&HostKernel, handle_of(pid, &pidfd_of(pid)))
+            .expect("look at the pidfd")
+            .is_some(),
         "the member has a state before the mount"
     );
     let scratch = tempfile::tempdir().expect("tempdir");
@@ -282,7 +300,10 @@ fn fixture_state_overmount() {
     let zeros = ["0"; 16].join(" ");
     std::fs::write(&fake, format!("{pid} (fake) Z 1 1 {zeros} 1 0\n")).expect("write the fake stat");
     ns::bind_over(&fake, std::path::Path::new(&format!("/proc/{pid}/stat")));
-    assert_eq!(proc_state(&HostKernel, handle_of(pid, &pidfd_of(pid))), None);
+    assert_eq!(
+        proc_state(&HostKernel, handle_of(pid, &pidfd_of(pid))).expect("look at the pidfd"),
+        None
+    );
 }
 
 /// A closed descriptor breaks the owned-fd contract of the poll, which debug builds assert (release
@@ -305,10 +326,10 @@ fn a_closed_pidfd_breaks_the_polls_contract() {
         pid: std::process::id(),
         pidfd,
     };
-    let _ = proc_state(&HostKernel, child);
+    _ = proc_state(&HostKernel, child);
 }
 
-/// A pidfd that cannot be polled says nothing about the child: no state, not "exited". Here the poll
+/// A pidfd that cannot be polled says nothing about the child: a failed look, not "exited". Here the poll
 /// reports `POLLERR` (a pipe's write end whose reader is closed), which is an error in every
 /// profile and below the debug assertion.
 ///
@@ -323,7 +344,10 @@ fn a_pidfd_that_polls_in_error_gives_no_state() {
         pid: std::process::id(),
         pidfd: writer.as_fd(),
     };
-    assert_eq!(proc_state(&HostKernel, child), None);
+    assert!(
+        proc_state(&HostKernel, child).is_err(),
+        "a failed look at the pidfd is the attach's, which may not wait on it"
+    );
 }
 
 /// A thread-group leader that exits while other threads run reads `Z` in `/proc` with the pidfd
@@ -357,7 +381,10 @@ fn a_thread_group_whose_leader_exited_has_no_state() {
         Some('Z'),
         "control: /proc shows the leader's state"
     );
-    assert_eq!(proc_state(&HostKernel, handle_of(pid, &pidfd)), None);
+    assert_eq!(
+        proc_state(&HostKernel, handle_of(pid, &pidfd)).expect("look at the pidfd"),
+        None
+    );
 }
 
 /// The same group, asked of its identity: `/proc` shows the leader `Z`, but the process has not

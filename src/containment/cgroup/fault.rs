@@ -10,6 +10,7 @@ thread_local! {
     static BEFORE_STATE_READ: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
     static FORCE_KILL_SUPPORTED: Cell<bool> = const { Cell::new(false) };
     static FORCE_PLACEMENT_WRITE_RESULT: Cell<Option<ForcedWrite>> = const { Cell::new(None) };
+    static FORCE_UNREAD_REPORT: Cell<Option<i32>> = const { Cell::new(None) };
     static FORCE_OCCUPY_BEFORE_UNWIND: Cell<bool> = const { Cell::new(false) };
     static DRAIN_ZERO_REMAINING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
     static WAIT_SITE_PARK: std::cell::RefCell<Option<std::sync::mpsc::Sender<WaitSitePark>>> = const { std::cell::RefCell::new(None) };
@@ -491,6 +492,16 @@ pub(crate) fn set_force_placement_write_result(forced: ForcedWrite) {
 }
 pub(crate) fn take_force_placement_write_result() -> Option<ForcedWrite> {
     FORCE_PLACEMENT_WRITE_RESULT.with(|f| f.take())
+}
+
+/// Make the NEXT placement report recorded on this thread one the spawn could not read, with `errno`:
+/// the status channel's read failing after the child reported (a held child's moved channel), which no
+/// test can make fail on demand.
+pub(crate) fn set_force_unread_report(errno: i32) {
+    FORCE_UNREAD_REPORT.with(|f| f.set(Some(errno)));
+}
+pub(crate) fn take_force_unread_report() -> Option<i32> {
+    FORCE_UNREAD_REPORT.with(|f| f.take())
 }
 
 /// Put a directory inside the NEXT leaf whose creation fails, just before its unwind runs, so

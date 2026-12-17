@@ -1051,7 +1051,18 @@ fn spawn_reported<S: Start>(
         Err(failure) => {
             log::debug!("attach failed: {report}", report = crate::error::Report(&failure.cause));
             #[cfg(target_os = "linux")]
-            let failure = if S::HOLDS { unreleased(failure) } else { failure };
+            let failure = if S::HOLDS {
+                unreleased(failure, &mut why)
+            } else {
+                failure
+            };
+            // A failed look at the pidfd may have left the wait on it failing too.
+            #[cfg(target_os = "linux")]
+            let unexecuted = if failure.pidfd_unlooked {
+                crate::child::owned::teardown::Past::WaitMayFail
+            } else {
+                held_teardown::unexecuted_past(id_read)
+            };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -1065,7 +1076,7 @@ fn spawn_reported<S: Start>(
                 id_read,
                 failure,
                 #[cfg(target_os = "linux")]
-                held_teardown::unexecuted_past(id_read),
+                unexecuted,
                 // A macOS attach proves nothing of the program: it is never an unexecuted one.
                 #[cfg(target_os = "macos")]
                 crate::child::owned::teardown::Past::WaitMayFail,
@@ -1110,14 +1121,18 @@ fn spawn_reported<S: Start>(
 }
 
 /// Linux: the attach `failure` of a held child, which was never released, so never ran: not started.
-/// A failure of the attach's cleanup is said at warn: a not-started failure has no place for it.
+/// A not-started failure carries no cleanup: each failure of the attach's cleanup is owed to `why`, so
+/// the spawn's one warn says it.
 #[cfg(target_os = "linux")]
-fn unreleased(failure: crate::containment::dispatch::AttachFailure) -> crate::containment::dispatch::AttachFailure {
+fn unreleased(
+    failure: crate::containment::dispatch::AttachFailure,
+    why: &mut Diagnosis,
+) -> crate::containment::dispatch::AttachFailure {
     for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
-        log::warn!(
-            "the failed held spawn's cleanup failed: {report}",
+        why.add(format_args!(
+            "the attach's cleanup failed: {report}",
             report = crate::error::Report(failed.as_ref())
-        );
+        ));
     }
     crate::containment::dispatch::AttachFailure {
         not_started: true,
