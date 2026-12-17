@@ -43,16 +43,13 @@ pub fn split(s: &[u8]) -> Result<Vec<Vec<u8>>, QuoteError> {
                     quote_open = i;
                     i += 1;
                 } else if c == b'\\' {
-                    if i + 1 >= s.len() {
-                        return Err(QuoteError::new(i, QuoteErrorKind::TrailingBackslash));
-                    }
-                    if let Some(consumed) = line_continuation(s, i) {
-                        i += consumed;
-                    } else {
-                        buf.push(s[i + 1]);
-                        i += 2;
-                        has_token = true;
-                        state = State::Word;
+                    match backslash_unquoted(s, i, &mut buf)? {
+                        Backslash::Continuation(next) => i = next,
+                        Backslash::Escaped(next) => {
+                            i = next;
+                            has_token = true;
+                            state = State::Word;
+                        }
                     }
                 } else {
                     buf.push(c);
@@ -75,7 +72,9 @@ pub fn split(s: &[u8]) -> Result<Vec<Vec<u8>>, QuoteError> {
                     quote_open = i;
                     i += 1;
                 } else if c == b'\\' {
-                    i = backslash_unquoted(s, i, &mut buf)?;
+                    let (Backslash::Continuation(next) | Backslash::Escaped(next)) =
+                        backslash_unquoted(s, i, &mut buf)?;
+                    i = next;
                 } else {
                     buf.push(c);
                     i += 1;
@@ -124,16 +123,24 @@ fn emit(out: &mut Vec<Vec<u8>>, buf: &mut Vec<u8>, has_token: &mut bool) {
     }
 }
 
-/// `i` is at a backslash, outside any quotes. Returns the next index.
-fn backslash_unquoted(s: &[u8], i: usize, buf: &mut Vec<u8>) -> Result<usize, QuoteError> {
+/// What a backslash outside quotes did; each variant holds the next index.
+enum Backslash {
+    /// A line continuation: nothing was pushed, and it starts no token.
+    Continuation(usize),
+    /// `\X`: `X` was pushed, so the word has a token even if it is empty otherwise.
+    Escaped(usize),
+}
+
+/// `i` is at a backslash, outside any quotes.
+fn backslash_unquoted(s: &[u8], i: usize, buf: &mut Vec<u8>) -> Result<Backslash, QuoteError> {
     if i + 1 >= s.len() {
         return Err(QuoteError::new(i, QuoteErrorKind::TrailingBackslash));
     }
     if let Some(consumed) = line_continuation(s, i) {
-        return Ok(i + consumed);
+        return Ok(Backslash::Continuation(i + consumed));
     }
     buf.push(s[i + 1]);
-    Ok(i + 2)
+    Ok(Backslash::Escaped(i + 2))
 }
 
 /// `i` is at a backslash, inside double quotes. Returns the next index.

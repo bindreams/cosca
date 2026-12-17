@@ -483,6 +483,10 @@ fn lf_at_start_only() {
     assert!(split(b"\\\n").unwrap().is_empty());
 }
 #[skuld::test]
+fn lf_at_start_then_word() {
+    assert_eq!(strs("\\\nabc"), ["abc"]);
+}
+#[skuld::test]
 fn lf_split_mid() {
     assert_eq!(strs("a\\\nb c"), ["ab", "c"]);
 }
