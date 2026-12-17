@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use super::{conclude, prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
+use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
@@ -1396,20 +1397,28 @@ fn a_held_spawn_whose_gate_message_comes_truncated_fails_and_leaves_no_child() {
     assert_cloned_child_reaped();
 }
 
-/// The real clone, after which this process's end of the gate ([`GATE`]) is a descriptor of `/dev/null`:
-/// a read of it as a socket fails (`ENOTSOCK`).
+/// The real clone, after which this thread's `recvmsg` of its end of the gate ([`GATE`]) fails with `EPERM`:
+/// a seccomp filter the parent arm installs, which the child, cloned before it, does not have.
 ///
 /// # Safety
 ///
 /// As `fork_with_pidfd`.
-unsafe fn clone_then_spoil_the_gate(kind: CloneKind) -> Result<Fork, i32> {
+unsafe fn clone_then_refuse_the_gate_read(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract.
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
     if let Fork::Parent(child) = &forked {
         CLONED.set(Some(child.pid.unsigned_abs()));
-        let null = File::open("/dev/null").expect("open /dev/null");
-        // SAFETY: `dup2` onto this process's own end of the gate, which the spawn holds open.
-        assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), GATE.get()) }, GATE.get());
+        let mut filter = refusing(libc::SYS_recvmsg, &[(0, GATE.get() as u64)]);
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: a valid program, which the kernel copies.
+        assert_eq!(
+            unsafe { install(&program) },
+            Ok(()),
+            "install the refusal of the gate's read"
+        );
     }
     Ok(forked)
 }
@@ -1420,7 +1429,14 @@ unsafe fn clone_then_spoil_the_gate(kind: CloneKind) -> Result<Fork, i32> {
 /// Mutant: a gate or channel that cannot be read is taken as a held child (the spawn returns it).
 #[skuld::test]
 fn a_held_spawn_whose_gate_cannot_be_read_tears_its_child_down_as_one_that_may_have_started() {
-    let (cause, _fate) = match start_held_over(clone_then_spoil_the_gate) {
+    // Its own process: the filter stays on the spawning thread.
+    let Some(_done) = own_process(
+        test_path!(a_held_spawn_whose_gate_cannot_be_read_tears_its_child_down_as_one_that_may_have_started),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let (cause, _fate) = match start_held_over(clone_then_refuse_the_gate_read) {
         Ok((started, _hold)) => panic!("a held child whose gate cannot be read started: pid {}", started.pid),
         Err(failure) => failure.expect_may_have_started_with(),
     };
@@ -1429,6 +1445,6 @@ fn a_held_spawn_whose_gate_cannot_be_read_tears_its_child_down_as_one_that_may_h
         said.contains("reading the held child's gate or status channel"),
         "{said}"
     );
-    assert_eq!(crate::error::first_os_code(&cause), Some(libc::ENOTSOCK), "{cause:?}");
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     assert_cloned_child_reaped();
 }
