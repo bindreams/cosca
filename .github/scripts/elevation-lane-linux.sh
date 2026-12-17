@@ -8,8 +8,9 @@
 # The lane apt-installs polkitd, pkexec and opendoas (and what they pull in), runs `apt-get update`, and writes
 # /etc/doas.conf. `--record` saves, in $RUNNER_TEMP, every package whose dpkg status is not `not-installed` (so
 # half-installed and `rc` packages count) with its version and status, /var/lib/apt/lists, and the current
-# /etc/doas.conf (or that there is none). A record cut off before it finished (no `done`) is discarded and made anew;
-# a complete one makes `--record` refuse.
+# /etc/doas.conf (or that there is none). It is built in a private directory beside the record and moved into place when
+# complete, so a run cut off midway leaves no partial record and the next `--record` succeeds; an existing record makes
+# `--record` refuse.
 #
 # `--cleanup` puts all of that back:
 # - it purges every package that is new, but first simulates the purge and refuses it if it would remove a package that
@@ -50,24 +51,21 @@ snapshot() {
 
 case "$2" in
 --record)
-    if [[ -e "$state/done" ]]; then
-        echo "$state holds a complete record, so one was already made (a second would save the lane's own changes)" >&2
+    if [[ -e "$state" ]]; then
+        echo "$state exists, so a record was already made (a second would save the lane's own changes)" >&2
         exit 1
     fi
-    # `elevation-lane.sh` records before the lane's first install, so a record cut off before `done` means the lane
-    # changed nothing. `lists` was copied as root, hence sudo.
-    if [[ -e "$state" ]]; then
-        echo "$state holds a record that was cut off before it finished: discarding it and recording anew"
-        sudo rm -rf --one-file-system -- "${state:?}"
-    fi
-    mkdir "$state"
+    # The record is built beside `$state` and moved into place when complete, so `$state` never holds a partial one. A
+    # `$state.XXXXXX` left by a cut-off run is never read.
+    building="$(mktemp -d "$state.XXXXXX")"
     snapshot
-    printf '%s\n' "$now" >"$state/before"
-    sudo cp -a "$apt_lists" "$state/lists"
+    printf '%s\n' "$now" >"$building/before"
+    sudo cp -a "$apt_lists" "$building/lists"
     if [[ -e "$doas_conf" ]]; then
-        sudo cp -p "$doas_conf" "$state/doas.conf"
+        sudo cp -p "$doas_conf" "$building/doas.conf"
     fi
-    : >"$state/done"
+    : >"$building/done"
+    mv -T -- "$building" "$state"
     ;;
 --cleanup)
     if [[ ! -e "$state/done" ]]; then
