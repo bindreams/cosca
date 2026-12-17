@@ -224,10 +224,10 @@ mod roundtrip {
     use super::*;
 
     #[link(name = "shell32")]
-    extern "system" {
+    unsafe extern "system" {
         fn CommandLineToArgvW(lp_cmd_line: *const u16, p_num_args: *mut i32) -> *mut *mut u16;
     }
-    extern "system" {
+    unsafe extern "system" {
         fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 

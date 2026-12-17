@@ -23,14 +23,14 @@ use crate::windows::{Anchor, OsStr};
 use crate::PurePath;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// Classifies a DOS path from its string alone. Undocumented; exported by every ntdll since
     /// Windows NT.
     fn RtlDetermineDosPathNameType_U(path: *const u16) -> u32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn GetFullPathNameW(name: *const u16, len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
 }
 

@@ -28,7 +28,9 @@ repository = "https://github.com/bindreams/cosca"
 skuld = "0.6.0"
 
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+# The edition-2024 rule, on 2021: a foreign block is `unsafe extern`.
+missing_unsafe_on_extern = "deny"
 
 [workspace.lints.clippy]
 # `all` is a group; priority -1 lets the individual entries below override it.

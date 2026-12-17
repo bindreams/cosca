@@ -6,7 +6,7 @@ use crate::test_groups::{path_probes, Group};
 use crate::winapi::{full_path_name, wide};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     /// The device-name check Win32 path conversion uses: `(offset << 16) | length` in bytes of the
     /// device name inside the path, or 0 when the path names no DOS device.
     fn RtlIsDosDeviceName_U(path: *const u16) -> u32;

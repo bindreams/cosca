@@ -55,7 +55,7 @@ fn a_guard_that_cannot_say_answers_unknown() {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" {
+unsafe extern "C" {
     fn sandbox_init(profile: *const libc::c_char, flags: u64, errorbuf: *mut *mut libc::c_char) -> libc::c_int;
 }
 
