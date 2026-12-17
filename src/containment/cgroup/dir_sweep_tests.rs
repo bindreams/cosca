@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::{cgroup_id, find_descendant, LeafDir, Walked};
 use crate::containment::cgroup::dir_walk_tests::{enter_private_mount_ns, id_at, DeepTree, Scratch, TmpfsOver};
-use crate::containment::cgroup::fault::{fail_walk_step, set_before_sweep_remove};
+use crate::containment::cgroup::fault::{fail_walk_step, fail_walk_step_after, set_before_sweep_remove};
 use crate::containment::cgroup::WalkStep;
 use crate::test_groups::{cgroup, Group};
 
@@ -195,14 +195,41 @@ fn cgroup_a_sweep_of_a_gone_root_removes_nothing(#[fixture(cgroup)] _group: &Gro
     let scratch = Scratch::new("sweep-gone-root");
     scratch.make("a");
     let leaf = LeafDir::open_for_test(scratch.path());
-    for step in [WalkStep::Open, WalkStep::List, WalkStep::Entries] {
-        for errno in [libc::ENOENT, libc::ENODEV] {
-            let _failing = fail_walk_step(".", step, errno);
-            let swept = leaf.remove_children();
-            assert!(matches!(swept, Ok(0)), "{step:?} {errno}: {swept:?}");
-        }
+    let gone_at = [
+        (WalkStep::Open, libc::ENOENT),
+        (WalkStep::List, libc::ENOENT),
+        (WalkStep::List, libc::ENODEV),
+        (WalkStep::Entries, libc::ENOENT),
+        (WalkStep::Entries, libc::ENODEV),
+    ];
+    for (step, errno) in gone_at {
+        let _failing = fail_walk_step(".", step, errno);
+        let swept = leaf.remove_children();
+        assert!(matches!(swept, Ok(0)), "{step:?} {errno}: {swept:?}");
     }
     assert!(scratch.path().join("a").exists());
+}
+
+/// `openat2` never answers `ENODEV` for a removal (measured on 6.12), so an `ENODEV` from the
+/// sweep's open of its root, or of a cgroup's parent before the removal, fails the sweep with it:
+/// no removal is taken for one. Mutant: "the sweep's opens count `ENODEV` as gone".
+#[skuld::test]
+fn cgroup_a_sweep_whose_open_answers_enodev_fails(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("sweep-open-enodev");
+    scratch.make("p/x");
+    let leaf = LeafDir::open_for_test(scratch.path());
+    // The root, at the walk's open; then `p`, at the sweep's open of it as `p/x`'s parent, after
+    // the walk opened it once.
+    for (at, passes) in [(".", 0), ("./p", 1)] {
+        let _failing = fail_walk_step_after(at, WalkStep::Open, libc::ENODEV, passes);
+        let swept = leaf.remove_children();
+        assert_eq!(
+            swept.as_ref().map_err(std::io::Error::raw_os_error),
+            Err(Some(libc::ENODEV)),
+            "{at}: {swept:?}"
+        );
+    }
+    assert!(scratch.path().join("p/x").exists(), "nothing was removed");
 }
 
 /// A cgroup whose parent is gone by the time it is removed is skipped, not an error: the sweep

@@ -324,13 +324,48 @@ fn cgroup_a_walk_of_a_root_gone_at_any_step_cannot_tell(#[fixture(cgroup)] _grou
     let scratch = Scratch::new("walk-gone-root-steps");
     scratch.make("under");
     let root = scratch.fd();
-    for step in [WalkStep::Open, WalkStep::List, WalkStep::Entries, WalkStep::Alive] {
-        for errno in [libc::ENOENT, libc::ENODEV] {
-            let _failing = fail_walk_step(".", step, errno);
-            let walked = find_descendant(root.as_fd(), 1);
-            assert!(matches!(walked, Walked::Unknown(_)), "{step:?} {errno}: {walked:?}");
-        }
+    let gone_at = [
+        (WalkStep::Open, libc::ENOENT),
+        (WalkStep::List, libc::ENOENT),
+        (WalkStep::List, libc::ENODEV),
+        (WalkStep::Entries, libc::ENOENT),
+        (WalkStep::Entries, libc::ENODEV),
+        (WalkStep::Alive, libc::ENOENT),
+        (WalkStep::Alive, libc::ENODEV),
+    ];
+    for (step, errno) in gone_at {
+        let _failing = fail_walk_step(".", step, errno);
+        let walked = find_descendant(root.as_fd(), 1);
+        assert!(matches!(walked, Walked::Unknown(_)), "{step:?} {errno}: {walked:?}");
     }
+}
+
+/// `openat2` answers `ENOENT` for a removed cgroup and for any name under a removed one, never
+/// `ENODEV` (measured on 6.12), and its refusal table calls `ENODEV` a refusal. So an `ENODEV` from
+/// the walk's open of a cgroup is no removal: `Unknown`, with its `errno`, where a gone cgroup is
+/// skipped. Mutant: "the open counts `ENODEV` as gone".
+#[skuld::test]
+fn cgroup_a_walk_open_that_answers_enodev_cannot_tell(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("walk-open-enodev");
+    scratch.make("a");
+    let root = scratch.fd();
+    let _failing = fail_walk_step("./a", WalkStep::Open, libc::ENODEV);
+    match find_descendant(root.as_fd(), 1) {
+        Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(libc::ENODEV), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The same at the root of a member listing: an `ENODEV` from its open ends the listing with that
+/// error, where a root that is gone lists nothing and fails nothing. Mutant: "the open counts
+/// `ENODEV` as gone".
+#[skuld::test]
+fn cgroup_a_listing_whose_root_open_answers_enodev_fails(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("procs-open-enodev");
+    let root = scratch.fd();
+    let _failing = fail_walk_step(".", WalkStep::Open, libc::ENODEV);
+    let (_, failure) = procs_under(root.as_fd(), &Swept::default());
+    assert_eq!(failure.and_then(|e| e.raw_os_error()), Some(libc::ENODEV));
 }
 
 /// A refusal the walk cannot get past (`EACCES` from a cgroup this process may not read, or `EIO`)

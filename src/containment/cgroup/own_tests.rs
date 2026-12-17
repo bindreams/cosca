@@ -234,7 +234,7 @@ fn a_failed_leaf_step_other_than_a_missing_cgroup_kill_fails_strongest() {
 fn a_leaf_that_cannot_be_held_fails_strongest_and_leaves_no_leaf() {
     let root = tempfile::tempdir().expect("tempdir");
     let offered = offered_under(root.path());
-    crate::containment::cgroup::fault::set_force_leaf_open_failure(true);
+    crate::containment::cgroup::fault::set_force_leaf_open_failure(libc::EMFILE);
 
     let leaf = leaf_if_offered(
         offered,
@@ -247,4 +247,45 @@ fn a_leaf_that_cannot_be_held_fails_strongest_and_leaves_no_leaf() {
     };
     assert_eq!(crate::error::first_os_code(&error), Some(libc::EMFILE), "{error:?}");
     assert!(left_in(&root.path().join("own")).is_empty(), "the leaf is removed");
+}
+
+/// A host that refuses `openat2` (`ENOSYS` before 5.6 or under a seccomp filter, `EPERM` under
+/// one) offers no cgroup: every step past the leaf's creation, its removal included, goes through
+/// it. The hold of the new leaf is the setup call that finds out: `Strongest` gets a process group,
+/// and the leaf it made is removed. The error a cgroup that was asked for would get is
+/// `Unsupported` naming `openat2`. Mutants: "the leaf is held with plain `openat`" (a leaf is made
+/// and kept); "a refused hold fails the spawn"; "the leaf is left behind".
+#[skuld::test]
+fn a_refused_openat2_offers_no_cgroup_for_strongest_and_leaves_no_leaf() {
+    for errno in [libc::ENOSYS, libc::EPERM] {
+        let root = tempfile::tempdir().expect("tempdir");
+        crate::containment::cgroup::fault::set_force_leaf_open_failure(errno);
+
+        let leaf = leaf_if_offered(
+            offered_under(root.path()),
+            &crate::identity::spawn_kernel(crate::identity::HostKernel),
+            None,
+        );
+
+        assert!(
+            matches!(leaf, Ok(None)),
+            "{errno}: a process group, not an error and not a leaf: {leaf:?}"
+        );
+        let left = left_in(&root.path().join("own"));
+        assert!(left.is_empty(), "{errno}: the refused leaf is removed: {left:?}");
+
+        crate::containment::cgroup::fault::set_force_leaf_open_failure(errno);
+        let Some(own) = offered_under(root.path()).expect("offered") else {
+            panic!("the own cgroup is named");
+        };
+        let refused = create_leaf_in(&own, &crate::identity::spawn_kernel(crate::identity::HostKernel), None)
+            .map(drop)
+            .expect_err("a refused hold makes no leaf");
+        assert!(matches!(refused, LeafError::HoldLeafDir { .. }), "{errno}: {refused:?}");
+        match refused.into_containment() {
+            crate::error::Error::Unsupported { ref detail, .. } if detail.contains("openat2") => {}
+            other => panic!("{errno}: Unsupported naming openat2: {other:?}"),
+        }
+        assert!(left_in(&root.path().join("own")).is_empty(), "{errno}: no leaf is left");
+    }
 }

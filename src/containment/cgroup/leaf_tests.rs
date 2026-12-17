@@ -2413,6 +2413,63 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_parent_still_removes_the_leaf(#[f
     );
 }
 
+/// A seccomp filter that refuses `openat2` on the dropping thread, after the leaf exists: `rmdir`
+/// cannot name the leaf, which says nothing about whether it is gone (`ENODEV` included). `Drop`
+/// kills the real tree through the held leaf, and reports the leaf it cannot remove.
+///
+/// Mutant: `rmdir` returns the refusal's raw errno, so `ENODEV` reads as a removed leaf and the
+/// drop kills nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn cgroup_an_armed_drop_whose_openat2_is_refused_kills_the_tree_and_reports_the_leaf(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    crate::log_capture::install();
+    for (errno, errno_name) in crate::test_seccomp::OPENAT2_REFUSALS {
+        let (leaf, mut member) = entered_real_leaf();
+        let stdin = member.stdin.take().expect("piped stdin");
+        let leaf_path = leaf.leaf_path.clone();
+        let name = leaf_path.file_name().expect("a name").to_string_lossy().into_owned();
+
+        let (levels, records) = std::thread::spawn(move || {
+            crate::test_seccomp::deny_openat2_on_this_thread(errno);
+            // Released after Drop's kill; see `drop_under_a_mount`.
+            let mut stdin = Some(stdin);
+            let _guard = on_each_drain_block(move || {
+                if let Some(mut s) = stdin.take() {
+                    crate::test_child::write_to_possibly_dead_stdin(&mut s, b"x");
+                }
+            });
+            let mark = crate::log_capture::mark();
+            drop(leaf);
+            (
+                crate::log_capture::levels_since(mark, &name),
+                crate::log_capture::records_since(mark, &name),
+            )
+        })
+        .join()
+        .expect("the dropping thread");
+        let status = member.wait().expect("reap the member");
+        // This thread's `openat2` is not filtered.
+        if leaf_path.exists() {
+            crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
+        }
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "{errno_name}: the real tree must be killed"
+        );
+        assert_eq!(
+            levels,
+            vec![log::Level::Warn],
+            "{errno_name}: the leaf left behind is reported, once: {records:?}"
+        );
+    }
+}
+
 /// Without an inotify instance — `fs.inotify.max_user_instances` reached — no leaf is created:
 /// the spawn degrades as for any other failed step, rather than leaving a leaf whose teardown
 /// could not be watched. The half-made leaf is removed.

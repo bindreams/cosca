@@ -62,6 +62,16 @@ pub(crate) fn id_of_handle(handle_type: libc::c_int, handle_bytes: libc::c_uint,
     Ok(u64::from_ne_bytes(bytes))
 }
 
+/// Why [`LeafDir::create`] made no leaf.
+#[derive(Debug)]
+pub(crate) enum CreateError {
+    /// The `mkdir` failed: nothing was made.
+    Mkdir(io::Error),
+    /// The `openat2` that holds the new leaf answered this errno. The leaf is removed, or a warning
+    /// names it.
+    Hold(rustix::io::Errno),
+}
+
 /// A leaf's directory and its parent, each held as an `O_PATH` descriptor.
 pub(crate) struct LeafDir {
     parent: OwnedFd,
@@ -80,17 +90,18 @@ impl LeafDir {
         open_dir(rustix::fs::CWD, path)
     }
 
-    /// Create the leaf `name` under `parent` and hold both.
-    pub(crate) fn create(parent: OwnedFd, name: &str) -> io::Result<LeafDir> {
-        rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o777))?;
+    /// Create the leaf `name` under `parent` and hold both. The leaf is held with [`open_beneath`],
+    /// as every later step reaches it and what is under it: a host that refuses `openat2` refuses
+    /// it here, and the leaf just made is removed.
+    pub(crate) fn create(parent: OwnedFd, name: &str) -> Result<LeafDir, CreateError> {
+        rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o777)).map_err(|e| CreateError::Mkdir(e.into()))?;
         #[cfg(test)]
-        let held = if super::fault::take_force_leaf_open_failure() {
-            Err(io::Error::from_raw_os_error(libc::EMFILE))
-        } else {
-            open_dir(&parent, name)
+        let held = match super::fault::take_force_leaf_open_failure() {
+            Some(errno) => Err(rustix::io::Errno::from_raw_os_error(errno)),
+            None => open_beneath(parent.as_fd(), name),
         };
         #[cfg(not(test))]
-        let held = open_dir(&parent, name);
+        let held = open_beneath(parent.as_fd(), name);
         let dir = match held {
             Ok(dir) => dir,
             Err(e) => {
@@ -104,7 +115,7 @@ impl LeafDir {
                         report = crate::error::Report(&e)
                     );
                 }
-                return Err(e);
+                return Err(CreateError::Hold(e));
             }
         };
         Ok(LeafDir {
@@ -204,7 +215,8 @@ impl LeafDir {
     /// `unlinkat` goes by name, so the name is first looked up on the parent's own mount, and
     /// removed only if it leads to the held leaf. A mount on the name is `EBUSY`, as `rmdir` of a
     /// mount point is. A name leading elsewhere, or nowhere, is `ENOENT` if the held leaf is gone,
-    /// and an error otherwise.
+    /// and an error otherwise. A refused lookup (`openat2`'s refusals) is an `Unsupported` that
+    /// carries no raw errno.
     ///
     /// The lookup and the `unlinkat` are two steps, and nothing removes a directory through a
     /// descriptor. The random part of the leaf's name ([`leaf_name`](super::leaf_name)) keeps the
@@ -223,7 +235,16 @@ impl LeafDir {
             Err(Errno::XDEV) => return Err(io::Error::from_raw_os_error(libc::EBUSY)),
             // Nothing there, a symlink, or not a directory: not the leaf.
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => false,
-            Err(e) => return Err(e.into()),
+            // A refused `openat2` (`ENODEV` among them) says nothing of the leaf, so it carries no
+            // raw errno that [`removed_after_drain`](super::removed_after_drain) could read as gone.
+            Err(e) => {
+                return Err(
+                    match crate::identity::FailedCall::openat2(e).unsupported("removing a cgroup leaf") {
+                        Some(refused) => io::Error::other(refused),
+                        None => e.into(),
+                    },
+                )
+            }
         };
         if !ours {
             return Err(match self.open("cgroup.events", OFlags::PATH) {
@@ -517,12 +538,13 @@ impl Tree {
 /// are held, however large or deep the tree, where holding the cgroups on the way down would hold
 /// one per level.
 ///
-/// A cgroup gone (`ENOENT`, or `ENODEV` from a removed directory's files) is skipped, as is one
-/// behind a mount (`EXDEV`), which cannot be listed and is remembered. `dir` itself gone is
-/// [`Failure::RootGone`], at once. A visitor's error is kept and the cgroup is still listed. Any other
-/// failure passes over what it kept from being listed (the cgroup, or at a listing's entries, the
-/// entries after it) and the walk goes on. A traversal that met a failure visits every cgroup it can
-/// reach, then answers [`Failure::Other`] with the first. `confirm_root` reads a file of `dir` after listing it, which a removed
+/// A cgroup gone (`ENOENT` from its open, or `ENOENT` or `ENODEV` from a removed directory's
+/// files) is skipped, as is one behind a mount (`EXDEV`), which cannot be listed and is remembered.
+/// An `ENODEV` from the open is no removal. `dir` itself gone is [`Failure::RootGone`], at once. A
+/// visitor's error is kept and the cgroup is still listed. Any other failure passes over what it kept
+/// from being listed (the cgroup, or at a listing's entries, the entries after it) and the walk goes
+/// on. A traversal that met a failure visits every cgroup it can reach, then answers
+/// [`Failure::Other`] with the first. `confirm_root` reads a file of `dir` after listing it, which a removed
 /// directory answers `ENODEV` to: it lists as empty, which says nothing of the cgroups that were
 /// under it.
 fn traverse(
@@ -543,9 +565,14 @@ fn traverse(
         super::fault::run_before_walk_open(&tree.path(node));
         let is_root = node == Tree::ROOT;
         let skippable = |e: rustix::io::Errno| gone(e) && !is_root;
+        // `openat2` answers `ENOENT` for a removed cgroup, never `ENODEV`: that is a refusal (see
+        // `FailedCall::requirement`), which is no removal.
         let cgroup = match step_fault(tree, node, WalkStep::Open).and_then(|()| open_cgroup(dir, &tree.names(node))) {
             Ok(cgroup) => cgroup,
-            Err(e) if skippable(e) => continue,
+            Err(rustix::io::Errno::NOENT) if !is_root => continue,
+            Err(e @ rustix::io::Errno::NOENT) => {
+                return Err(Failure::RootGone(at_cgroup(io::Error::from(e), tree, node)))
+            }
             Err(rustix::io::Errno::XDEV) => {
                 log::debug!(
                     "cgroup v2: {} is behind a mount, so the cgroups under it are not listed",
@@ -554,6 +581,8 @@ fn traverse(
                 behind_a_mount = true;
                 continue;
             }
+            // Not through `keep_failure`: at the root it would read `ENODEV` as gone.
+            Err(e) if is_root => return Err(Failure::Other(at_cgroup(io::Error::from(e), tree, node))),
             Err(e) => {
                 keep_failure(&mut first_failure, tree, node, e)?;
                 continue;
@@ -629,7 +658,8 @@ fn traverse(
 /// A step of the walk at one cgroup, as a test makes it fail (see `fault::fail_walk_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkStep {
-    /// The `openat2` of the cgroup's path.
+    /// The `openat2` of the cgroup's path: the walk's, and the sweep's of a cgroup's parent before
+    /// it removes the cgroup.
     Open,
     /// The read of the cgroup's id.
     Id,
@@ -828,9 +858,12 @@ fn remove_children(dir: BorrowedFd<'_>, swept: &Swept) -> io::Result<usize> {
         super::fault::run_before_sweep_remove(&tree.path(node));
         // Never across a mount: a mount on a cgroup shows some other directory, whose contents are
         // not the leaf's to remove. `EXDEV` says the path leads onto one.
-        let parent = match open_cgroup(dir, &tree.names(tree.parent(node))) {
+        // As at the traversal's open, only `ENOENT` says the parent is gone.
+        let parent = match step_fault(&tree, tree.parent(node), WalkStep::Open)
+            .and_then(|()| open_cgroup(dir, &tree.names(tree.parent(node))))
+        {
             Ok(parent) => parent,
-            Err(e) if gone(e) => continue,
+            Err(rustix::io::Errno::NOENT) => continue,
             Err(e @ rustix::io::Errno::XDEV) => {
                 log::debug!(
                     "cgroup v2: {} is under a mount, so it is not removed ({report})",

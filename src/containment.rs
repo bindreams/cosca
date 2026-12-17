@@ -230,8 +230,8 @@ pub enum ContainMode {
     ///   `/proc/self/cgroup`, a cgroup v1 host, or a refusal from the kernel (`EACCES`, `EPERM` or
     ///   `EROFS`) when the own cgroup is opened, the leaf is made, or the leaf's `cgroup.procs` is
     ///   opened, or an own cgroup its mount does not show) gets a process group, with no error; so
-    ///   does a host whose new leaf has no `cgroup.kill` (a kernel before Linux 5.14), and the
-    ///   leaf is removed. Every other failure fails the spawn: a limit such as `cgroup.max.depth`,
+    ///   does a host whose new leaf has no `cgroup.kill` (a kernel before Linux 5.14), or that
+    ///   refuses the `openat2` that holds the new leaf, and the leaf is removed. Every other failure fails the spawn: a limit such as `cgroup.max.depth`,
     ///   the inotify watch, and the child's own placement write, whose failure stops the child
     ///   before `exec`. A child whose placement the spawn cannot learn (its status channel cannot
     ///   be read) is not trusted to be in its leaf: the spawn fails as [`Error::MayHaveStarted`],

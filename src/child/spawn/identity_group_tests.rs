@@ -91,7 +91,7 @@ impl Container {
                 (crate::ContainMode::BestEffort, PlacementForced)
             }
             Container::Leafless => {
-                crate::containment::cgroup::fault::set_force_leaf_open_failure(true);
+                crate::containment::cgroup::fault::set_force_leaf_open_failure(libc::EMFILE);
                 (crate::ContainMode::BestEffort, PlacementForced)
             }
         }

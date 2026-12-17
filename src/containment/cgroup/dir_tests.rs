@@ -1,6 +1,6 @@
 use std::os::fd::AsRawFd;
 
-use super::{fd_path, id_of_handle, LeafDir};
+use super::{fd_path, id_of_handle, CreateError, LeafDir};
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 
@@ -51,17 +51,20 @@ fn cgroup_fd_path_names_the_calling_threads_own_descriptor(#[fixture(cgroup)] _g
 #[skuld::test]
 fn a_leaf_that_cannot_be_held_after_its_mkdir_is_removed() {
     let dir = tempfile::tempdir().expect("tempdir");
-    crate::containment::cgroup::fault::set_force_leaf_open_failure(true);
+    crate::containment::cgroup::fault::set_force_leaf_open_failure(libc::EMFILE);
     let parent = LeafDir::open_parent(dir.path()).expect("hold the parent");
     let err = match LeafDir::create(parent, "cosca-unheld") {
         Err(e) => e,
         Ok(_) => panic!("the forced open failure must fail the creation"),
     };
     assert!(
-        !crate::containment::cgroup::fault::take_force_leaf_open_failure(),
+        crate::containment::cgroup::fault::take_force_leaf_open_failure().is_none(),
         "the seam must be consumed"
     );
-    assert_eq!(err.raw_os_error(), Some(libc::EMFILE), "got {err}");
+    assert!(
+        matches!(err, CreateError::Hold(rustix::io::Errno::MFILE)),
+        "got {err:?}"
+    );
     assert!(
         !dir.path().join("cosca-unheld").exists(),
         "the made directory must be removed"

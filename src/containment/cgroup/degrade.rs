@@ -47,6 +47,15 @@ pub(crate) enum LeafError {
         #[source]
         source: io::Error,
     },
+    /// The new leaf could not be held: the host refuses `openat2`, which every later step on the
+    /// leaf needs, its removal included. Such a host offers no cgroup. The leaf is removed.
+    #[error("could not hold the leaf cgroup {}", path.display())]
+    HoldLeafDir {
+        path: PathBuf,
+        /// [`Error::Unsupported`](crate::error::Error::Unsupported) naming `openat2`.
+        #[source]
+        source: crate::error::Error,
+    },
     /// The leaf exists but exposes no `cgroup.kill`, so there is no atomic, fork-proof kill
     /// and the mechanism would not be what `Containment::CgroupV2` promises.
     #[error(
@@ -82,7 +91,8 @@ pub(crate) enum LeafError {
 
 impl LeafError {
     /// The failure of a spawn that asked for a cgroup and could not have it: [`Error::Containment`]
-    /// naming the failed step and its path, with the OS error that failed it as its source.
+    /// naming the failed step and its path, with the OS error that failed it as its source; for a
+    /// refused `openat2`, the [`Error::Unsupported`](crate::error::Error::Unsupported) naming it.
     ///
     /// [`Error::Containment`]: crate::error::Error::Containment
     #[cfg_attr(
@@ -92,6 +102,7 @@ impl LeafError {
     pub(crate) fn into_containment(self) -> crate::error::Error {
         let detail = format!("cgroup v2: {self}");
         let source = match self {
+            LeafError::HoldLeafDir { source, .. } => return source,
             LeafError::ReadProcSelfCgroup(source)
             | LeafError::OpenOwnCgroup { source, .. }
             | LeafError::CreateLeafDir { source, .. }

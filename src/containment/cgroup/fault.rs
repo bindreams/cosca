@@ -18,7 +18,7 @@ thread_local! {
     static FORCE_INOTIFY_FAILURE: Cell<bool> = const { Cell::new(false) };
     static FORCE_KILL_CHECK_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
     static FORCE_OWN_CGROUP: std::cell::RefCell<Option<(String, std::path::PathBuf)>> = const { std::cell::RefCell::new(None) };
-    static FORCE_LEAF_OPEN_FAILURE: Cell<bool> = const { Cell::new(false) };
+    static FORCE_LEAF_OPEN_FAILURE: Cell<Option<i32>> = const { Cell::new(None) };
     static FAIL_KILL_WRITES: Cell<bool> = const { Cell::new(false) };
     static REFUSED_KILL_WRITES: Cell<u32> = const { Cell::new(0) };
     static FAIL_NEXT_KILL_WRITE: Cell<bool> = const { Cell::new(false) };
@@ -282,13 +282,14 @@ pub(crate) fn run_after_kill_write() {
     crate::oneshot_hook::fire(&AFTER_KILL_WRITE);
 }
 
-/// Make the NEXT leaf directory made on this thread fail to be held after its `mkdir`, with
-/// `EMFILE`, as at `RLIMIT_NOFILE`. Take semantics.
-pub(crate) fn set_force_leaf_open_failure(on: bool) {
-    FORCE_LEAF_OPEN_FAILURE.with(|f| f.set(on));
+/// Make the NEXT leaf directory made on this thread fail to be held after its `mkdir`: its
+/// `openat2` answers `errno` (`EMFILE` as at `RLIMIT_NOFILE`, `ENOSYS` or `EPERM` as under a
+/// seccomp filter). Take semantics.
+pub(crate) fn set_force_leaf_open_failure(errno: i32) {
+    FORCE_LEAF_OPEN_FAILURE.with(|f| f.set(Some(errno)));
 }
-pub(crate) fn take_force_leaf_open_failure() -> bool {
-    FORCE_LEAF_OPEN_FAILURE.with(|f| f.replace(false))
+pub(crate) fn take_force_leaf_open_failure() -> Option<i32> {
+    FORCE_LEAF_OPEN_FAILURE.with(Cell::take)
 }
 
 /// Make the NEXT leaf creation's `cgroup.kill` lookup on this thread fail with `errno`: a lookup

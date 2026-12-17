@@ -1819,9 +1819,23 @@ pub(crate) fn create_leaf_under(
     })?;
     let leaf_path = current.join(&leaf_name);
 
-    let dir = LeafDir::create(parent, &leaf_name).map_err(|source| LeafError::CreateLeafDir {
-        path: leaf_path.clone(),
-        source,
+    let dir = LeafDir::create(parent, &leaf_name).map_err(|e| match e {
+        CreateError::Hold(errno) => {
+            match crate::identity::FailedCall::openat2(errno).unsupported("holding a cgroup leaf") {
+                Some(source) => LeafError::HoldLeafDir {
+                    path: leaf_path.clone(),
+                    source,
+                },
+                None => LeafError::CreateLeafDir {
+                    path: leaf_path.clone(),
+                    source: errno.into(),
+                },
+            }
+        }
+        CreateError::Mkdir(source) => LeafError::CreateLeafDir {
+            path: leaf_path.clone(),
+            source,
+        },
     })?;
 
     // Every failure past this point removes the leaf it just created, and reports one it could

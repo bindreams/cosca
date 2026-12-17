@@ -98,10 +98,15 @@ fn offered_from(found: Result<OwnCgroup, LeafError>) -> Result<Option<OwnCgroup>
 ///    writes too): `EACCES`, `EPERM`, `EROFS` or `ENOENT` (the own cgroup is not visible in this
 ///    mount) mean the host offers no cgroup. Nothing is made yet.
 /// 2. `mkdir` of the leaf: `EACCES`, `EPERM` or `EROFS` mean none; `ENOENT` is an error.
-/// 3. `cgroup.procs` of the new leaf, `O_WRONLY`: `EACCES`, `EPERM` or `EROFS` mean none (a policy
+/// 3. The hold of the new leaf, an `openat2` beneath the own directory, as every later step on the
+///    leaf is (its removal included): an `openat2` refusal (`ENOSYS`, `EPERM` or `ENODEV`, the
+///    table of [`FailedCall::requirement`](crate::identity::FailedCall::requirement)) means none,
+///    and its `debug` line names `openat2`; any other errno is judged as `mkdir`'s is. The leaf is
+///    removed.
+/// 4. `cgroup.procs` of the new leaf, `O_WRONLY`: `EACCES`, `EPERM` or `EROFS` mean none (a policy
 ///    such as Landlock or AppArmor refuses what the mode bits grant the owner); `ENOENT` is an
 ///    error. The leaf is removed.
-/// 4. A new leaf with no `cgroup.kill` (a kernel before 5.14) is a kernel with no cgroup that can
+/// 5. A new leaf with no `cgroup.kill` (a kernel before 5.14) is a kernel with no cgroup that can
 ///    kill a tree: none offered, the leaf removed. It is read on the leaf, as the hierarchy's root
 ///    never shows it.
 ///
@@ -128,7 +133,7 @@ pub(crate) fn leaf_if_offered(
             || (missing_too && source.raw_os_error() == Some(libc::ENOENT))
     };
     let not_offered = match &e {
-        LeafError::KillUnsupported { .. } => true,
+        LeafError::KillUnsupported { .. } | LeafError::HoldLeafDir { .. } => true,
         LeafError::OpenOwnCgroup { source, .. } => refused(source, true),
         LeafError::CreateLeafDir { source, .. } | LeafError::OpenProcs { source, .. } => refused(source, false),
         _ => false,

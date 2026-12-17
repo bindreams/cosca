@@ -40,7 +40,7 @@ enum Step {
 impl Step {
     fn force(self) -> Forced {
         match self {
-            Step::Leaf => fault::set_force_leaf_open_failure(true),
+            Step::Leaf => fault::set_force_leaf_open_failure(libc::EMFILE),
             Step::Placement => fault::set_force_placement_write_result(fault::ForcedWrite::Returns0),
         }
         Forced
@@ -238,7 +238,10 @@ fn a_missing_program_is_not_found_before_any_leaf_is_made(#[fixture(cgroup)] _gr
         matches!(&error, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
         "not found, not a cgroup refusal: {error:?}"
     );
-    assert!(fault::take_force_leaf_open_failure(), "a leaf was made for it");
+    assert!(
+        fault::take_force_leaf_open_failure().is_some(),
+        "a leaf was made for it"
+    );
 }
 
 #[skuld::test]

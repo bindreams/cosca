@@ -174,7 +174,9 @@
 //! - `waitid(P_PIDFD)` needs 5.4, and is how an owned child is waited for and reaped, by its
 //!   pidfd and not its pid.
 //! - `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS` needs 5.6. The
-//!   checked `/proc` view uses it to read a process's start time and to list processes.
+//!   checked `/proc` view uses it to read a process's start time and to list processes, and a
+//!   cgroup leaf to reach the leaf and the cgroups under it: a host that refuses it offers no
+//!   cgroup, so a [`ContainMode::Strongest`] spawn gets a process group there.
 //!   Before Linux 6.9 a refusal (what counts as one is under
 //!   [`Error::Unsupported`](error::Error::Unsupported)) is that error naming `openat2`,
 //!   from a by-pid identity read, wait or kill, and from a spawn inside
