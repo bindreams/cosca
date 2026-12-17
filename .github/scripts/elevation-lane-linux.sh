@@ -8,7 +8,8 @@
 # The lane apt-installs polkitd, pkexec and opendoas (and what they pull in), runs `apt-get update`, and writes
 # /etc/doas.conf. `--record` saves, in $RUNNER_TEMP, every package whose dpkg status is not `not-installed` (so
 # half-installed and `rc` packages count) with its version and status, /var/lib/apt/lists, and the current
-# /etc/doas.conf (or that there is none).
+# /etc/doas.conf (or that there is none). A record cut off before it finished (no `done`) is discarded and made anew;
+# a complete one makes `--record` refuse.
 #
 # `--cleanup` puts all of that back:
 # - it purges every package that is new, but first simulates the purge and refuses it if it would remove a package that
@@ -49,9 +50,15 @@ snapshot() {
 
 case "$2" in
 --record)
-    if [[ -e "$state" ]]; then
-        echo "$state exists, so a record was already made (a second would save the lane's own changes)" >&2
+    if [[ -e "$state/done" ]]; then
+        echo "$state holds a complete record, so one was already made (a second would save the lane's own changes)" >&2
         exit 1
+    fi
+    # `elevation-lane.sh` records before the lane's first install, so a record cut off before `done` means the lane
+    # changed nothing. `lists` was copied as root, hence sudo.
+    if [[ -e "$state" ]]; then
+        echo "$state holds a record that was cut off before it finished: discarding it and recording anew"
+        sudo rm -rf --one-file-system -- "${state:?}"
     fi
     mkdir "$state"
     snapshot
