@@ -10,8 +10,7 @@
 # half-installed and `rc` packages count) with its version and status, /var/lib/apt/lists, and the current
 # /etc/doas.conf (or that there is none). It is built in a private directory beside the record and moved into place when
 # complete, so a run cut off midway leaves no partial record and the next `--record` succeeds; an existing record makes
-# `--record` refuse. `--cleanup` likewise moves the record aside before deleting it, so the record is complete or absent.
-# Leftover `$state.*` directories are never read.
+# `--record` refuse. `--cleanup` likewise moves the record aside before deleting it.
 #
 # `--cleanup` puts all of that back:
 # - it purges every package that is new, but first simulates the purge and refuses it if it would remove a package that
@@ -56,8 +55,7 @@ case "$2" in
         echo "$state exists, so a record was already made (a second would save the lane's own changes)" >&2
         exit 1
     fi
-    # The record is built beside `$state` and moved into place when complete, so `$state` never holds a partial one. A
-    # `$state.XXXXXX` left by a cut-off run is never read.
+    # Built beside `$state` and moved in when complete, so `$state` is never partial. Leftovers are never read.
     building="$(mktemp -d "$state.XXXXXX")"
     snapshot
     printf '%s\n' "$now" >"$building/before"

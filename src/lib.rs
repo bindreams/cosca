@@ -186,8 +186,8 @@
 //! - `ioctl(PIDFD_GET_INFO)` (6.13) reads the cgroup of a process to place it: an elevated command's
 //!   front, and each process cosca places in a cgroup (a member it lists or signals, one a
 //!   `cgroup.kill` reached). A refusal when an elevated command's front is placed at spawn is
-//!   [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until an answer is
-//!   kept. A refusal when a member is placed is [`Error::Io`](error::Error::Io) with the errno once
+//!   [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until this process
+//!   has learned whether the kernel has the ioctl (a refusal teaches nothing). A refusal when a member is placed is [`Error::Io`](error::Error::Io) with the errno once
 //!   the leaf's cgroup id is known, and a placement by `/proc` before it. Before 6.13 the process's
 //!   `/proc/<pid>/cgroup` is read instead.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
@@ -249,9 +249,6 @@
 //! An `.elevate()` spawn from an already-elevated process takes no UAC prompt: it follows the unelevated
 //! routing, and only the second row can apply, since elevation refuses descriptors >= 3 and the
 //! executable settings.
-//!
-//! cosca does not close the window by creating each child under a helper process that holds the
-//! handles.
 //!
 //! # A child under a debugger
 //!
