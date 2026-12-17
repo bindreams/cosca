@@ -209,9 +209,11 @@
 //! TRUE and no handle list (`std::process::Command`, another crate) can inherit those ends in that
 //! window. Its child then holds a pipe end, so the pipe never reaches EOF while that child lives.
 //!
-//! A cosca spawn on the `std::process::Command` route (no [`executable`](Command::executable) and no
-//! descriptor >= 3) passes `bInheritHandles` TRUE with no list, so its child inherits every
-//! inheritable handle of this process. Every other cosca spawn gives its child only the handles it lists.
+//! A cosca spawn on the `std::process::Command` route (unelevated, with neither
+//! [`executable`](Command::executable) nor [`raw_executable`](Command::raw_executable) and no descriptor
+//! >= 3) passes `bInheritHandles` TRUE with no list, so its child inherits every inheritable handle of
+//! this process. Every other unelevated cosca spawn gives its child only the handles it lists, and an
+//! elevated spawn passes it none.
 //!
 //! cosca does not close the window by creating each child under a helper process that holds the
 //! handles.
