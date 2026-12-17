@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::{
     STARTUPINFOEXW,
 };
 
+use crate::child::spawn::SpawnLockGuard;
 use crate::error::{win32_io_error, Error};
 
 /// Read an exited process's status. Only valid after the handle has signaled. `pub(crate)`:
@@ -44,14 +45,28 @@ impl Drop for ErrorModeGuard {
     }
 }
 
-/// Runs `f` with `SEM_FAILCRITICALERRORS` set on the calling thread, so a program the loader cannot
-/// start fails the spawn instead of raising a hard-error box nobody answers in an unattended session.
-/// The thread's previous mode is restored afterwards, also when `f` unwinds. Only the thread's mode is
-/// touched: the process mode, and so the mode a child inherits, stays as it was.
+/// Proof that the calling thread is inside [`without_error_box`]. Only that function builds one; the
+/// raw route's [`create_process`] and the std route's [`spawn_std`] each take it, so a spawn that
+/// skips the guard does not compile. That is why no runtime test checks the wiring.
+pub(crate) struct ErrorBoxOff(());
+
+/// Runs `f` with `SEM_FAILCRITICALERRORS` set on the calling thread and the previous mode restored
+/// afterwards, also when `f` unwinds. Only the thread's mode is touched: the process mode, and so the
+/// mode a child inherits, stays as it was.
+///
+/// The bit stops the system from showing "the critical-error-handler message box" and sends "the
+/// error to the calling thread" instead ([`SetThreadErrorMode`]); [`SetErrorMode`] says the same of
+/// the process mode and adds "This is to prevent error mode dialogs from hanging the application."
+/// In an unattended session (a service, an SSH session) nobody answers such a box, so a spawn that
+/// raises one blocks. No test raises it: neither CI nor a developer host has a trigger, such as a
+/// removable drive with no media, that would make one appear.
 ///
 /// A failed `SetThreadErrorMode` is logged at `warn` and `f` runs anyway: the spawn is what the
 /// caller asked for.
-pub(crate) fn without_error_box<R>(f: impl FnOnce() -> R) -> R {
+///
+/// [`SetThreadErrorMode`]: https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setthreaderrormode
+/// [`SetErrorMode`]: https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-seterrormode
+pub(crate) fn without_error_box<R>(f: impl FnOnce(&ErrorBoxOff) -> R) -> R {
     // SAFETY: plain thread-state call.
     let before = unsafe { GetThreadErrorMode() };
     // SAFETY: plain thread-state call, no pointers.
@@ -65,9 +80,19 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce() -> R) -> R {
             None
         }
     };
-    let out = f();
+    let out = f(&ErrorBoxOff(()));
     drop(guard);
     out
+}
+
+/// The std route's spawn: `cmd.spawn()` under the spawn lock and inside [`without_error_box`].
+pub(crate) fn spawn_std(
+    cmd: &mut std::process::Command,
+    _lock: &SpawnLockGuard,
+    _off: &ErrorBoxOff,
+) -> io::Result<std::process::Child> {
+    #[allow(clippy::disallowed_methods, reason = "spawn_lock is held: `_lock`")]
+    cmd.spawn()
 }
 
 /// The sole `CreateProcessW` call site of the raw backend. The caller
@@ -83,12 +108,12 @@ pub(crate) fn without_error_box<R>(f: impl FnOnce() -> R) -> R {
 /// this process that passes `bInheritHandles` TRUE with no list can still take a listed handle
 /// while it is inheritable. See the module doc of `child::spawn::windows_raw`.
 ///
-/// The call runs with critical-error boxes off for this thread only ([`without_error_box`]), so the
-/// process mode and the child's inherited mode are untouched.
+/// `_off`: the call runs with critical-error boxes off for this thread only ([`without_error_box`]).
 ///
 /// [`UpdateProcThreadAttribute`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
 /// [`STARTUPINFOW`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow
 pub(crate) fn create_process(
+    _off: &ErrorBoxOff,
     app: Option<&[u16]>,
     cmdline: &mut [u16],
     si: &mut STARTUPINFOEXW,
@@ -109,7 +134,7 @@ pub(crate) fn create_process(
     // SAFETY: all pointers are valid for the call; `cmdline` is a mutable NUL-terminated buffer
     // `CreateProcessW` may edit in place; `&si.StartupInfo` is backed by the full `STARTUPINFOEXW`
     // (cb set above, EXTENDED_STARTUPINFO_PRESENT in `flags`).
-    without_error_box(|| unsafe {
+    unsafe {
         CreateProcessW(
             app,
             Some(PWSTR(cmdline.as_mut_ptr())),
@@ -122,7 +147,7 @@ pub(crate) fn create_process(
             &si.StartupInfo,
             &mut pi,
         )
-    })
+    }
     .map_err(|e| Error::Io(win32_io_error(e)))?;
     // SAFETY: `CreateProcessW` succeeded, so `hProcess` is a valid handle we now own.
     let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };

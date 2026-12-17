@@ -23,14 +23,12 @@ fn thread_mode() -> u32 {
 /// Inside `without_error_box` the thread's mode holds `SEM_FAILCRITICALERRORS` on top of what it had,
 /// and afterwards it is exactly what it was.
 ///
-/// Mutants: no set (inside fails); no restore (row 0 fails); restore to `0` (row
-/// `SEM_NOGPFAULTERRORBOX` fails); set without keeping the old bits (row `SEM_NOGPFAULTERRORBOX`
-/// fails inside).
+/// Mutants: no set; no restore; restore to 0; set without keeping the old bits.
 #[skuld::test]
 fn the_error_box_is_suppressed_inside_and_the_mode_restored_after() {
     for before in [0, SEM_NOGPFAULTERRORBOX.0, SEM_FAILCRITICALERRORS.0] {
         set_thread_mode(before);
-        let inside = without_error_box(thread_mode);
+        let inside = without_error_box(|_| thread_mode());
         assert_eq!(inside, before | SEM_FAILCRITICALERRORS.0, "inside, from {before:#x}");
         assert_eq!(thread_mode(), before, "after, from {before:#x}");
     }
@@ -43,7 +41,7 @@ fn the_error_box_is_suppressed_inside_and_the_mode_restored_after() {
 #[skuld::test]
 fn the_mode_is_restored_when_f_panics() {
     set_thread_mode(SEM_NOGPFAULTERRORBOX.0);
-    let caught = std::panic::catch_unwind(|| without_error_box(|| panic!("f panics")));
+    let caught = std::panic::catch_unwind(|| without_error_box(|_| panic!("f panics")));
     assert!(caught.is_err());
     assert_eq!(thread_mode(), SEM_NOGPFAULTERRORBOX.0);
     set_thread_mode(0);
@@ -60,8 +58,7 @@ fn a_child_starts_with_the_error_mode_a_plain_spawn_gives_it() {
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let testbin = crate::test_child::testbin("cosca_testbin");
-    // The process's own mode is set to 0 for the test (each test runs in its own process under nextest),
-    // so a child's mode can show whether the spawn added the bit to what the child derives.
+    // Each test runs in its own process under nextest, so setting the mode to 0 is safe.
     // SAFETY: plain process-state call.
     let process_before = unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
     set_thread_mode(0);
@@ -123,14 +120,17 @@ fn a_refused_cwd_is_reported_as_its_win32_code() {
         .collect();
     let mut cmdline: Vec<u16> = "cmd /c exit 0\0".encode_utf16().collect();
     let mut si = STARTUPINFOEXW::default();
-    let err = create_process(
-        None,
-        &mut cmdline,
-        &mut si,
-        None,
-        &Some(missing),
-        EXTENDED_STARTUPINFO_PRESENT.0,
-    )
+    let err = without_error_box(|off| {
+        create_process(
+            off,
+            None,
+            &mut cmdline,
+            &mut si,
+            None,
+            &Some(missing),
+            EXTENDED_STARTUPINFO_PRESENT.0,
+        )
+    })
     .expect_err("a missing cwd must be refused");
     let crate::error::Error::Io(err) = err else {
         panic!("expected Error::Io, got {err:?}");
