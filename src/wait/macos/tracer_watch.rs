@@ -102,10 +102,11 @@ impl TracerWatch {
                     return Ok(self.gone());
                 }
                 Link::Refused(errno) => return Err(refused(at, errno)),
-                Link::Unreadable => {
-                    return Err(WalkError::Identity(std::io::Error::other(format!(
-                        "tracer {at}: who holds it could not be read (kinfo_proc refused)"
-                    ))))
+                Link::Unreadable(failure) => {
+                    return Err(WalkError::Identity(crate::error::io_context(
+                        format!("tracer {at}: who holds it could not be read (kinfo_proc)"),
+                        failure,
+                    )))
                 }
             };
             if !self.armed.contains(&(at, unique)) {

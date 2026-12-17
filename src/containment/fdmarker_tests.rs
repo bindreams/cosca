@@ -1115,10 +1115,9 @@ fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
 /// is never used there either).
 ///
 /// `ProcessId::of(1)` is asserted to resolve (not skipped if it doesn't): `identity/macos.rs`
-/// falls back to the `sysctl(KERN_PROC_PID)` reader specifically because `proc_pidinfo` denies
-/// pid 1 to an unprivileged caller, and that fallback is documented to succeed for exactly this
-/// case — a `Resolved::Unknown` here would mean that documented fallback regressed, which this
-/// test must fail loudly on, not quietly skip past.
+/// reads identities through the `proc_pidinfo` flavors that answer for another user's process —
+/// a `Resolved::Unknown` here would mean that read regressed, which this test must fail loudly
+/// on, not quietly skip past.
 #[skuld::test]
 fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     let _serialize = test_spawn_lock();
@@ -1128,10 +1127,7 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
 
     let id = match crate::identity::ProcessId::of(1) {
         crate::identity::Resolved::Found(id) => id,
-        other => panic!(
-            "pid 1 must resolve via the documented sysctl fallback for this test's oracle to \
-             hold; got {other:?}"
-        ),
+        other => panic!("pid 1 must resolve for this test's oracle to hold; got {other:?}"),
     };
 
     crate::log_capture::install();
@@ -1386,6 +1382,38 @@ fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
     assert_eq!(warned.len(), 1, "{warned:?}");
 }
 
+/// A pass whose snapshot is denied a pid's parent (its kernel refuses that pid's record, as a sandbox
+/// can) is `incomplete`: that pid's subtree is missing from the walk. The pid is a live process outside
+/// the tree, and the root is already in `seen`, so nothing else in the pass is a gap.
+///
+/// Mutant: the snapshot's denial count is left out of `incomplete`.
+#[skuld::test]
+fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
+    let bystander = crate::test_child::blocker();
+    let _serialize = test_spawn_lock();
+    let mut cmd = std::process::Command::new("/usr/bin/true");
+    let prepared = install_on(&mut cmd, &[]).expect("install");
+    drop(cmd);
+    let root = inert_root();
+    let marker = super::Marker::new(refusing_reads_of(prepared, bystander.id()), root, None);
+
+    let mut reached = crate::containment::unix::KillReach::default();
+    let mut state = super::SweepState::new(&mut reached);
+    state.seen.insert(root);
+    let found = marker.sweep_pass(
+        crate::signal::Sig::Kill,
+        &mut state,
+        true,
+        super::Scope::Full(Some(&crate::test_support::stated_root::StatedRoot::unreaped())),
+    );
+
+    assert!(
+        state.incomplete,
+        "a pid denied its parent is a subtree the walk could not see"
+    );
+    assert_eq!(found, 0, "nothing was found or signalled");
+}
+
 /// A pass whose walk cannot read a live child of its live root (its kernel refuses the child's
 /// record after the snapshot has read it, as the OS can) does not signal it and is `incomplete`: not
 /// observed is not observed absent. The root is already in `seen`, so the child is the only candidate
@@ -1514,12 +1542,11 @@ fn a_holder_its_kernel_cannot_read_is_not_signalled_and_the_sweep_is_incomplete(
 }
 
 /// A sweep's kill of a member its walk found reads the member's identity through the marker's kernel:
-/// a kernel that refuses that read leaves the member running and the sweep `incomplete`. The root is
-/// the member, and the walk's reads of it are records, so the unique-id row is the kill's. The row is
-/// asserted taken.
+/// a kernel that refuses every unique-id read of the member leaves it unsignalled and the sweep
+/// `incomplete`. The root is the member; the walk's reads of it are refused too, which the sweep also
+/// counts as `incomplete`, so what pins the kill is that the member was not signalled.
 ///
-/// Mutant: the sweep's kill reads through `HostKernel`: the host finds the member, which is killed, and
-/// the row is left.
+/// Mutant: the sweep's kill reads through `HostKernel`: the host finds the member, which is killed.
 #[skuld::test]
 fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kernel() {
     use crate::identity::{FakeKernel, HostKernel};
@@ -1531,7 +1558,8 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
         .found()
         .expect("the live member resolves");
     let kernel = std::sync::Arc::new(
-        FakeKernel::over(&HostKernel).on_unique_info(pid, crate::child::spawn::identity_macos_tests::REFUSED_KILL_READ),
+        FakeKernel::over(&HostKernel)
+            .on_every_unique_info(pid, || crate::child::spawn::identity_macos_tests::REFUSED_KILL_READ),
     );
     let marker = super::Marker::new(reading_through(prepared, std::sync::Arc::clone(&kernel)), root, None);
 
@@ -1544,10 +1572,6 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
         super::Scope::Full(Some(&crate::test_support::stated_root::StatedRoot::unreaped())),
     );
 
-    assert!(
-        kernel.all_rows_taken(),
-        "the kill read the member's identity through the marker's kernel"
-    );
     assert!(
         state.incomplete,
         "a member whose kill was refused is not a complete sweep"

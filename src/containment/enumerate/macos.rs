@@ -1,17 +1,10 @@
 //! macOS `(pid, ppid)` snapshot: the pid set from `Kernel::pids`, then
-//! `identity::macos_ppid_of` per pid (the same `proc_pidinfo`-primary,
-//! sysctl-fallback resolver `identity` uses for its own start token / liveness checks).
+//! `identity::macos_ppid_of` per pid (the identity read's own, which answers for any user's
+//! process).
 //!
-//! Two things worth knowing (an EPERM gap — an unprivileged caller getting no edge for
-//! another user's process — is CLOSED: `identity::macos_ppid_of` falls back to
-//! `sysctl(KERN_PROC_PID)` on a `proc_pidinfo` miss, the same fallback `identity` itself uses
-//! for zombies and EPERM-hidden cross-user processes):
-//!
-//! - Even with the fallback, an edge can still be dropped: the target pid genuinely exited
-//!   between the snapshot and the query, or a sandbox denies the fallback's own sysctl
-//!   (EPERM/EACCES there is a DESIGNED, persistent `Unknown`, not a second EPERM gap). An
-//!   `e_ppid == 0` mid fork() on both reads is transient and never surfaces: `ppid_of` re-reads
-//!   it until it resolves (pids 0 and 1 excepted — see `identity::macos::trusted_ppid`'s doc).
+//! - An edge is dropped when the pid exited between the snapshot and the read, and is denied when
+//!   a sandbox refuses the read (a persistent `Unknown`). A pid that changed holder is read as its
+//!   new holder.
 //! - A failed snapshot, or a pid denied its ppid read, is `Error::Unassessable` from
 //!   `process_parents`, never an empty or partial list: a tree walk over one skips the subtree.
 //!   [`snapshot`] is the other consumer (the fd-marker sweep): it reports a failure as an empty
@@ -25,16 +18,10 @@ use crate::identity::{Kernel, RawPid, Resolved};
 /// session from, not so many that a snapshot with hundreds of denials floods the log.
 const DENIED_SAMPLE_CAP: usize = 5;
 
-/// Read the parent pid of `pid` via `identity::macos_ppid_of` — `proc_pidinfo` primary,
-/// sysctl fallback on a miss, and the shared zero-ppid guard, all owned by `identity::macos`
-/// (see that module's `ppid_of` doc for why: this backend reuses it whole rather than
-/// keeping a second `proc_pidinfo` call and a second copy of the guard here). The tri-state is
-/// forwarded whole, not collapsed to `Option`: [`join_edges`] needs to tell a genuine absence
-/// (`Gone` — the pid exited, a legitimate exclusion) apart from a refused query (`Unknown` —
-/// a persistent sandboxed sysctl refusal, a real gap in the ppid-walk channel, not a
-/// legitimate one; the transient fork-in-progress window is resolved inside `ppid_of`). Silent
-/// per-call either way: a dropped edge drops the pid's whole subtree in
-/// `treewalk::descendants_with`, and [`snapshot`] is what surfaces the aggregate.
+/// Read the parent pid of `pid` via `identity::macos_ppid_of`. The tri-state is forwarded whole,
+/// not collapsed to `Option`: [`join_edges`] needs to tell a genuine absence (`Gone` — the pid
+/// exited, a legitimate exclusion) apart from a refused query (`Unknown` — a persistent sandbox
+/// refusal, a real gap in the ppid-walk channel, not a legitimate one).
 fn ppid_of(kernel: &dyn Kernel, pid: libc::c_int) -> Resolved<RawPid> {
     crate::identity::macos_ppid_of(kernel, pid as RawPid)
 }
@@ -134,7 +121,7 @@ fn log_denied(denied: usize, total: usize, sample: &[libc::c_int]) {
 /// A denied pid's subtree is a real gap in the ppid-walk channel — e.g. after a
 /// credential-changing `exec`, the same scenario the marker channel already names — not a
 /// legitimate absence like a pid that simply exited. `snapshot` logs the count (at `debug`) and
-/// returns it; `Marker::sweep` does not fold it into `incomplete`, and its doc says why.
+/// returns it; `Marker::sweep` folds a nonzero count into its `incomplete`.
 pub(crate) fn snapshot(kernel: &dyn Kernel) -> (Vec<RawPid>, Vec<(RawPid, RawPid)>, usize) {
     let raw = all_pids_or_empty(kernel.pids());
     let (edges, denied, sample) = join_edges(kernel, &raw);

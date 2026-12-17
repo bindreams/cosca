@@ -1,21 +1,11 @@
-//! macOS process-identity backend: `proc_pidinfo` (Apple's stable public libproc API) is
-//! the PRIMARY source; `sysctl(KERN_PROC_PID)` (the `kinfo` module) is the FALLBACK for
-//! what libproc cannot see — EPERM-hidden cross-user processes — while the common live path
-//! stays on the stable ABI. libproc's `PROC_PIDTBSDINFO` is read with `arg = 1`, which sees a
-//! ZOMBIE as well, so identity resolution is zombie-inclusive like Linux procfs on either source.
-//! Both sources report the process start time in µs (cross-source
-//! equality pinned by the kinfo_tests oracle), so a layout drift in the undocumented
-//! kinfo_proc ABI degrades only cross-user resolution (a token mismatch — the
-//! pre-fix behavior), never live same-uid identity.
+//! macOS process-identity backend. A process's key is its unique id (`p_uniqueid`, flavor 17,
+//! `PROC_PIDUNIQIDENTIFIERINFO`): never reused within a boot, kept across `exec`. Its parent and state
+//! come from flavor 13 (`PROC_PIDT_SHORTBSDINFO`), read between two unique-id reads ([`read_short`]).
+//! Both flavors answer for any user's process and for a zombie (`arg = 1`), and neither waits on an
+//! exec in transit (see [`pidinfo`]). `sysctl(KERN_PROC_PID)` (the `kinfo` module) is read only for
+//! what flavors 13 and 17 do not have: `p_oppid`, by [`origin`] and [`link`].
 //!
-//! [`ppid_of`] resolves a pid's parent the same primary/fallback way — `proc_pidinfo` first,
-//! the sysctl fallback on a miss — and is reused whole by `containment::enumerate::macos`,
-//! rather than that module keeping a second `proc_pidinfo` call and a second copy of the
-//! zero-ppid guard ([`trusted_ppid`]) next to a duplicated `kinfo_proc` layout.
-//!
-//! Every call goes through the [`Kernel`]. The calls are Darwin's: `proc_pidinfo`,
-//! `sysctl` and `waitid` are the same on its other OSes, but the platform cosca supports is macOS
-//! (`target_os = "macos"`), the only Darwin OS on which an application may spawn processes.
+//! Every call goes through the [`Kernel`].
 
 use std::time::{Duration, SystemTime};
 
@@ -28,26 +18,6 @@ pub(crate) mod kernel;
 pub(crate) mod kinfo;
 #[path = "macos/pids.rs"]
 mod pids;
-
-/// The shared contract-violation disposition for BOTH identity sources, libproc ([`libproc_record`],
-/// for an errno it does not expect or a partial record) and the sysctl (`kinfo`): trace FIRST (so
-/// the warn executes in every build mode), then the debug tripwire.
-pub(super) fn contract_violation(what: std::fmt::Arguments<'_>) {
-    log::warn!("{what}");
-    debug_assert!(false, "{what}");
-}
-
-fn token_of_bsd(info: &libc::proc_bsdinfo) -> Key {
-    Key::from_raw(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-
-fn token_of_kinfo(info: &kinfo::kinfo_proc) -> Key {
-    // SAFETY: the kernel's KERN_PROC copy always fills `p_starttime` (XNU
-    // fill_externproc); the union's other arm is kernel-internal queue pointers never
-    // exported here. Both arms are plain old data, so the read is defined.
-    let start = unsafe { info.kp_proc.p_un.p_starttime };
-    Key::from_raw(start.tv_sec as u64 * 1_000_000 + start.tv_usec as u64)
-}
 
 /// The pid launchd runs as, the parent of every orphan.
 pub(crate) const LAUNCHD: RawPid = 1;
@@ -129,8 +99,7 @@ fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, buf: &mut T) -> Result<(), ReadE
     })
 }
 
-/// The warn a flavor-17 or flavor-13 read gives a partial record ([`ReadErr::Partial`]); the
-/// `PROC_PIDTBSDINFO` read reports it in [`libproc_record`] instead.
+/// The warn a `proc_pidinfo` read gives a partial record ([`ReadErr::Partial`]).
 fn warn_partial(pid: RawPid, flavor: libc::c_int, err: &ReadErr) {
     if let ReadErr::Partial { wrote, expected } = err {
         log::warn!("proc_pidinfo({pid}, {flavor}) wrote {wrote} bytes, expected {expected}");
@@ -162,16 +131,25 @@ pub(crate) fn own_unique_id() -> Result<u64, i32> {
     }
 }
 
+/// How far a process's exit has gone, as `PROC_PIDT_SHORTBSDINFO` shows it. `P_LEXIT` shows before the
+/// process's children are reparented (measured on macOS 15 and 26), so a read that finds it clear met
+/// a process none of whose children its exit had moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitState {
+    /// `P_LEXIT` is clear and the process is not a zombie.
+    Running,
+    /// `P_LEXIT` is set (`PROC_FLAG_INEXIT`) and the process is not yet a zombie.
+    Exiting,
+    /// The state is `SZOMB`: exited and not reaped.
+    Zombie,
+}
+
 /// What [`held_by`] saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Held {
     /// The process still has the expected unique id. `ppid` holds it now; `traced` is whether a
     /// tracer holds it ([`PROC_FLAG_TRACED`]); `exit` is how far its exit has gone.
-    Parent {
-        ppid: u32,
-        traced: bool,
-        exit: kinfo::ExitState,
-    },
+    Parent { ppid: u32, traced: bool, exit: ExitState },
     /// The pid names another process now.
     Other,
     /// Reaped.
@@ -180,58 +158,205 @@ pub(crate) enum Held {
     Refused(i32),
 }
 
-/// Who holds the process whose unique id is `expected`, and how far its exit has gone, from one
-/// `PROC_PIDT_SHORTBSDINFO` read between two unique-id reads: the same id before and after proves the
-/// read was of that process, because a unique id is never reused. The read never waits on an exec in
-/// transit (see [`pidinfo`]).
-pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
-    let mismatch = |read: UniqRead| match read {
-        UniqRead::Found(info) if info.unique_id == expected => None,
-        UniqRead::Found(_) => Some(Held::Other),
-        UniqRead::Gone => Some(Held::Gone),
-        UniqRead::Refused(errno) => Some(Held::Refused(errno)),
-    };
-    if let Some(held) = mismatch(kernel.unique_info(pid)) {
-        return held;
-    }
-    let read = kernel.short_bsd(pid);
-    if let Some(held) = mismatch(kernel.unique_info(pid)) {
-        return held;
-    }
-    match read {
-        Ok(info) => Held::Parent {
-            ppid: info.pbsi_ppid,
-            traced: info.pbsi_flags & PROC_FLAG_TRACED != 0,
-            exit: short_exit_state(&info),
-        },
-        // The id matched before and after this read, so the process was in the pid hash at both
-        // ends and cannot have been reaped in between. Flavors 13 and 17 share one lookup
-        // (`proc_find`, then `proc_find_zombref`) and one `NO_CHECK_SAME_USER` policy, both in
-        // `proc_pidinfo`, so xnu cannot answer `ESRCH` here.
-        Err(ReadErr::Gone) => {
-            debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
-            Held::Gone
+/// How a read of a pid between two unique-id reads ([`bracketed`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bracketed<T> {
+    /// The process `unique_id` held the pid at both unique-id reads, so `read` is of it: a unique id
+    /// is never reused.
+    Held { unique_id: u64, read: T },
+    /// The pid named another process: at the first unique-id read, than the one expected, or at the
+    /// second, than at the first.
+    Other,
+    /// No process had the pid.
+    Gone,
+    /// A read failed with this errno (`EIO` for a partial record).
+    Refused(i32),
+}
+
+impl<T> Bracketed<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Bracketed<U> {
+        match self {
+            Bracketed::Held { unique_id, read } => Bracketed::Held {
+                unique_id,
+                read: f(read),
+            },
+            Bracketed::Other => Bracketed::Other,
+            Bracketed::Gone => Bracketed::Gone,
+            Bracketed::Refused(errno) => Bracketed::Refused(errno),
         }
-        Err(ReadErr::Refused(errno)) => Held::Refused(errno),
-        Err(ReadErr::Partial { .. }) => Held::Refused(libc::EIO),
     }
 }
 
-/// The [`ExitState`](kinfo::ExitState) a flavor-13 record shows. `PROC_FLAG_INEXIT` is `P_LEXIT`,
-/// the bit `kinfo_proc`'s `P_WEXIT` is made from (`proc_pidshortbsdinfo` in `proc_info.c` and
-/// `fill_user64_externproc` in `kern_sysctl.c`, xnu-12377.121.6).
-fn short_exit_state(info: &libc::proc_bsdshortinfo) -> kinfo::ExitState {
+/// `read` of `pid`, between two unique-id reads. `expected`: the unique id of the process meant, if
+/// the caller has one; a first read of another ends the read there, as [`Bracketed::Other`].
+fn bracketed<T>(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    expected: Option<u64>,
+    read: impl FnOnce() -> Result<T, ReadErr>,
+) -> Bracketed<T> {
+    let unique_id = match kernel.unique_info(pid) {
+        UniqRead::Found(info) if expected.is_none_or(|expected| expected == info.unique_id) => info.unique_id,
+        UniqRead::Found(_) => return Bracketed::Other,
+        UniqRead::Gone => return Bracketed::Gone,
+        UniqRead::Refused(errno) => return Bracketed::Refused(errno),
+    };
+    let read = read();
+    match kernel.unique_info(pid) {
+        UniqRead::Found(again) if again.unique_id == unique_id => {}
+        UniqRead::Found(_) => return Bracketed::Other,
+        UniqRead::Gone => return Bracketed::Gone,
+        UniqRead::Refused(errno) => return Bracketed::Refused(errno),
+    }
+    match read {
+        Ok(read) => Bracketed::Held { unique_id, read },
+        // A process whose id matched before and after is in the pid hash throughout, and
+        // `proc_find` or `proc_find_zombref` finds every such process (xnu-12377.121.6 `kern_proc.c`).
+        Err(ReadErr::Gone) => {
+            debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
+            Bracketed::Gone
+        }
+        Err(ReadErr::Refused(errno)) => Bracketed::Refused(errno),
+        Err(ReadErr::Partial { .. }) => Bracketed::Refused(libc::EIO),
+    }
+}
+
+/// What a flavor-13 record says of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Short {
+    ppid: RawPid,
+    /// A tracer holds it ([`PROC_FLAG_TRACED`]).
+    traced: bool,
+    exit: ExitState,
+}
+
+/// The one by-pid read of a process: its flavor-13 record between two unique-id reads
+/// ([`bracketed`]). It never waits on an exec in transit (see [`pidinfo`]) and answers for any user's
+/// process. Every identity read by pid, [`held_by`] and [`parents`] are this read.
+fn read_short(kernel: &dyn Kernel, pid: RawPid, expected: Option<u64>) -> Bracketed<Short> {
+    read_short_with(kernel, pid, expected, || ()).map(|(short, ())| short)
+}
+
+/// [`read_short`], with `also` read between the same two unique-id reads, after the record.
+fn read_short_with<E>(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    expected: Option<u64>,
+    also: impl FnOnce() -> E,
+) -> Bracketed<(Short, E)> {
+    bracketed(kernel, pid, expected, || {
+        kernel.short_bsd(pid).map(|info| (info, also()))
+    })
+    .map(|(info, also)| {
+        (
+            Short {
+                ppid: info.pbsi_ppid,
+                traced: info.pbsi_flags & PROC_FLAG_TRACED != 0,
+                exit: short_exit_state(&info),
+            },
+            also,
+        )
+    })
+}
+
+/// [`read_short`] as an identity read: the key and the record, and `Unknown` with the refused errno
+/// as its cause.
+///
+/// With an `expected` key, a pid that names another process is `Gone` (the process asked for is
+/// gone). With none, the read is of whoever holds the pid: a holder that changed between the two
+/// unique-id reads leaves a process holding it, so the read goes on until two unique-id reads agree.
+fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Resolved<(Key, Short)>, UnknownCause) {
+    loop {
+        match read_short(kernel, pid, expected.map(Key::raw)) {
+            Bracketed::Held { unique_id, read } => {
+                return (
+                    Resolved::Found((Key::from_raw(unique_id), read)),
+                    UnknownCause::default(),
+                );
+            }
+            Bracketed::Other if expected.is_none() => {}
+            Bracketed::Other | Bracketed::Gone => return (Resolved::Gone, UnknownCause::default()),
+            Bracketed::Refused(errno) => return (Resolved::Unknown, UnknownCause::of_pidinfo(errno)),
+        }
+    }
+}
+
+/// Who holds the process whose unique id is `expected`, and how far its exit has gone ([`read_short`]).
+pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
+    match read_short(kernel, pid, Some(expected)) {
+        Bracketed::Held { read, .. } => Held::Parent {
+            ppid: read.ppid,
+            traced: read.traced,
+            exit: read.exit,
+        },
+        Bracketed::Other => Held::Other,
+        Bracketed::Gone => Held::Gone,
+        Bracketed::Refused(errno) => Held::Refused(errno),
+    }
+}
+
+/// The [`ExitState`] a flavor-13 record shows. `PROC_FLAG_INEXIT` is `P_LEXIT`
+/// (`proc_pidshortbsdinfo` in `proc_info.c`, xnu-12377.121.6).
+fn short_exit_state(info: &libc::proc_bsdshortinfo) -> ExitState {
     if info.pbsi_status == libc::SZOMB {
-        kinfo::ExitState::Zombie
+        ExitState::Zombie
     } else if info.pbsi_flags & PROC_FLAG_INEXIT != 0 {
-        kinfo::ExitState::Exiting
+        ExitState::Exiting
     } else {
-        kinfo::ExitState::Running
+        ExitState::Running
+    }
+}
+
+/// What [`parents`] read.
+enum Parents {
+    /// The process `unique`: `now` holds it, and `at_attach` held it when a tracer attached (0 when
+    /// none did).
+    Held {
+        unique: u64,
+        now: RawPid,
+        at_attach: RawPid,
+    },
+    /// Another process took the pid between the unique-id reads.
+    Other,
+    /// No process has the pid.
+    Gone,
+    /// A unique-id or flavor-13 read failed with this errno.
+    Refused(i32),
+    /// The `kinfo_proc` read failed with this error.
+    Unreadable(std::io::Error),
+}
+
+/// `pid`'s parent now, from its flavor-13 record, and at a tracer's attach, `p_oppid` from its
+/// `kinfo_proc`, both read between the same two unique-id reads ([`read_short_with`]).
+fn parents(kernel: &dyn Kernel, pid: RawPid) -> Parents {
+    match read_short_with(kernel, pid, None, || kernel.kinfo(pid)) {
+        Bracketed::Held {
+            unique_id,
+            read: (short, (Resolved::Found(info), _)),
+        } => Parents::Held {
+            unique: unique_id,
+            now: short.ppid,
+            at_attach: info.kp_proc.p_oppid as RawPid,
+        },
+        Bracketed::Held {
+            read: (_, (Resolved::Gone, _)),
+            ..
+        }
+        | Bracketed::Gone => Parents::Gone,
+        Bracketed::Held {
+            read: (_, (Resolved::Unknown, failure)),
+            ..
+        } => Parents::Unreadable(failure.unwrap_or_else(|| {
+            debug_assert!(false, "pid {pid}: an Unknown kinfo_proc read carries its failure");
+            std::io::Error::other("the kinfo_proc read failed")
+        })),
+        Bracketed::Other => Parents::Other,
+        Bracketed::Refused(errno) => Parents::Refused(errno),
     }
 }
 
 /// What [`origin`] saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Origin {
     /// This process forked it: its parent is this process, or was when a tracer attached.
     /// `parent` holds it now: this process, a tracer, or launchd (a child whose tracer exited while
@@ -241,10 +366,10 @@ pub(crate) enum Origin {
     NotOurs,
     /// No process has the pid.
     Gone,
-    /// A unique-id read failed with this errno.
+    /// A unique-id or flavor-13 read failed with this errno.
     Refused(i32),
-    /// The `kinfo_proc` read was refused.
-    Unreadable,
+    /// The `kinfo_proc` read failed with this error.
+    Unreadable(std::io::Error),
 }
 
 /// Whether the process `pid` names was forked by this process, for a pid whose unique id is not
@@ -253,41 +378,30 @@ pub(crate) enum Origin {
 /// So the child is ours when either names this process and its unique id is above this process's
 /// own, which excludes a stale `p_oppid` left by an earlier holder of this process's pid: ids are
 /// allocated in increasing order and never reused, so only a process created after this one has a
-/// higher one.
-/// The `kinfo_proc` read is between two unique-id reads, as in [`held_by`].
+/// higher one. The parents are [`parents`]'.
 pub(crate) fn origin(kernel: &dyn Kernel, pid: RawPid) -> Origin {
     let own = match own_unique_id() {
         Ok(own) => own,
         Err(errno) => return Origin::Refused(errno),
     };
-    let unique = match kernel.unique_info(pid) {
-        UniqRead::Found(info) => info.unique_id,
-        UniqRead::Gone => return Origin::Gone,
-        UniqRead::Refused(errno) => return Origin::Refused(errno),
-    };
-    let info = match kernel.kinfo(pid).0 {
-        Resolved::Found(info) => info,
-        Resolved::Gone => return Origin::Gone,
-        Resolved::Unknown => return Origin::Unreadable,
-    };
-    match kernel.unique_info(pid) {
-        UniqRead::Found(again) if again.unique_id == unique => {}
-        UniqRead::Found(_) => return Origin::NotOurs,
-        UniqRead::Gone => return Origin::Gone,
-        UniqRead::Refused(errno) => return Origin::Refused(errno),
-    }
-    let me = std::process::id() as libc::pid_t;
-    if unique > own && (info.kp_proc.p_oppid == me || info.e_ppid() == me) {
-        Origin::Ours {
-            parent: info.e_ppid() as RawPid,
+    match parents(kernel, pid) {
+        Parents::Held { unique, now, at_attach } => {
+            let me = std::process::id();
+            if unique > own && (at_attach == me || now == me) {
+                Origin::Ours { parent: now }
+            } else {
+                Origin::NotOurs
+            }
         }
-    } else {
-        Origin::NotOurs
+        Parents::Other => Origin::NotOurs,
+        Parents::Gone => Origin::Gone,
+        Parents::Refused(errno) => Origin::Refused(errno),
+        Parents::Unreadable(failure) => Origin::Unreadable(failure),
     }
 }
 
 /// What [`link`] saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Link {
     /// The process with unique id `unique`. `parent` holds it now; `at_attach` is its parent when a
     /// tracer attached, or 0 when none did.
@@ -298,34 +412,24 @@ pub(crate) enum Link {
     },
     /// No process has the pid, or another took it between the reads.
     Gone,
-    /// A unique-id read failed with this errno.
+    /// A unique-id or flavor-13 read failed with this errno.
     Refused(i32),
-    /// The `kinfo_proc` read was refused.
-    Unreadable,
+    /// The `kinfo_proc` read failed with this error.
+    Unreadable(std::io::Error),
 }
 
-/// The process `pid` names on a chain of tracers, and its parents: who holds it now, and who held
-/// it when a tracer attached. The `kinfo_proc` read is between two unique-id reads, as in
-/// [`held_by`].
+/// The process `pid` names on a chain of tracers, and its [`parents`]: who holds it now, and who
+/// held it when a tracer attached.
 pub(crate) fn link(kernel: &dyn Kernel, pid: RawPid) -> Link {
-    let unique = match kernel.unique_info(pid) {
-        UniqRead::Found(info) => info.unique_id,
-        UniqRead::Gone => return Link::Gone,
-        UniqRead::Refused(errno) => return Link::Refused(errno),
-    };
-    let info = match kernel.kinfo(pid).0 {
-        Resolved::Found(info) => info,
-        Resolved::Gone => return Link::Gone,
-        Resolved::Unknown => return Link::Unreadable,
-    };
-    match kernel.unique_info(pid) {
-        UniqRead::Found(again) if again.unique_id == unique => Link::Found {
+    match parents(kernel, pid) {
+        Parents::Held { unique, now, at_attach } => Link::Found {
             unique,
-            parent: info.e_ppid() as RawPid,
-            at_attach: info.kp_proc.p_oppid as RawPid,
+            parent: now,
+            at_attach,
         },
-        UniqRead::Found(_) | UniqRead::Gone => Link::Gone,
-        UniqRead::Refused(errno) => Link::Refused(errno),
+        Parents::Other | Parents::Gone => Link::Gone,
+        Parents::Refused(errno) => Link::Refused(errno),
+        Parents::Unreadable(failure) => Link::Unreadable(failure),
     }
 }
 
@@ -341,257 +445,129 @@ pub(crate) enum ReadErr {
     },
 }
 
-/// What one read of a process's record says: its start key, and its parent pid as the record has
-/// it, not yet judged ([`Record::ppid`]).
-struct Record {
-    key: Key,
-    raw_ppid: RawPid,
+/// `pid`'s key ([`read_identity`]).
+pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
+    let (read, cause) = read_identity(kernel, pid, None);
+    (read.map(|(key, _)| key), cause)
 }
 
-impl Record {
-    /// The record's parent pid of `pid`, when [`trusted_ppid`] trusts it; `None` is a `fork()` still
-    /// filling it in.
-    fn ppid(&self, pid: RawPid) -> Option<RawPid> {
-        trusted_ppid(pid, self.raw_ppid)
-    }
-}
-
-/// `pid`'s `proc_bsdinfo` through the kernel, when libproc has it. `None` sends the caller to the
-/// sysctl: `ESRCH` (gone) and `EPERM` (an unprivileged cross-user query) are the expected misses and
-/// pass quietly; any other errno, and a partial record, break the libproc contract and are a
-/// [`contract_violation`] first, each reported once with its own cause.
-fn libproc_record(kernel: &dyn Kernel, pid: RawPid) -> Option<libc::proc_bsdinfo> {
-    match kernel.bsd_info(pid) {
-        Ok(info) => Some(info),
-        Err(ReadErr::Gone | ReadErr::Refused(libc::EPERM)) => None,
-        Err(ReadErr::Partial { wrote, expected }) => {
-            contract_violation(format_args!(
-                "proc_pidinfo({pid}) wrote {wrote} bytes, expected {expected}"
-            ));
-            None
-        }
-        Err(ReadErr::Refused(errno)) => {
-            contract_violation(format_args!(
-                "proc_pidinfo({pid}) failed: {report}",
-                report = crate::error::Report(&std::io::Error::from_raw_os_error(errno))
-            ));
-            None
-        }
-    }
-}
-
-/// One read of `pid`'s record, the one read behind the by-pid start key and the parent pid:
-/// `proc_pidinfo` first (`arg = 1`, which reads a zombie too), and when it misses (gone, or
-/// EPERM-hidden) the sysctl, which alone resolves the latter and distinguishes an empty reply (gone)
-/// from a failure (unknown). The key and the parent pid are of the one record.
-fn read_record(kernel: &dyn Kernel, pid: RawPid) -> Resolved<Record> {
-    if let Some(info) = libproc_record(kernel, pid) {
-        return Resolved::Found(Record {
-            key: token_of_bsd(&info),
-            raw_ppid: info.pbi_ppid,
-        });
-    }
-    kernel.kinfo(pid).0.map(|info| Record {
-        key: token_of_kinfo(&info),
-        raw_ppid: info.e_ppid() as RawPid,
-    })
-}
-
-pub(super) fn start_token(kernel: &dyn Kernel, pid: RawPid) -> Resolved<Key> {
-    read_record(kernel, pid).map(|record| record.key)
-}
-
-/// The key, with no order key, and, when `ask_parent`, the parent pid of `pid`, from one record.
-/// With `ask_parent`, waits out a parent pid that `fork()` is still filling in ([`ppid_of`]);
-/// without, reads the record once. `expected`: see
-/// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with).
+/// The key, with no order key, and, when `ask_parent`, the parent pid of `pid`, from one
+/// [`read_identity`]. `expected`: see [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with).
 pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
-    let read = if ask_parent {
-        ppid_and_key(kernel, pid).map(|(ppid, key)| (key, ParentRead::Is(ppid)))
-    } else {
-        read_record(kernel, pid).map(|record| (record.key, ParentRead::NotAsked))
-    };
-    match read {
-        Resolved::Found((key, parent)) => OrderedRead {
+    match read_identity(kernel, pid, None) {
+        (Resolved::Found((key, short)), cause) => OrderedRead {
             read: Resolved::Found((key, None)),
-            parent,
-            cause: UnknownCause::default(),
+            parent: if ask_parent {
+                ParentRead::Is(short.ppid)
+            } else {
+                ParentRead::NotAsked
+            },
+            cause,
         }
         .against(expected),
-        Resolved::Gone => OrderedRead::missing(Resolved::Gone, UnknownCause::default(), ask_parent),
-        Resolved::Unknown => OrderedRead::missing(Resolved::Unknown, UnknownCause::default(), ask_parent),
+        (Resolved::Gone, cause) => OrderedRead::missing(Resolved::Gone, cause, ask_parent),
+        (Resolved::Unknown, cause) => OrderedRead::missing(Resolved::Unknown, cause, ask_parent),
     }
 }
 
-/// Whether a raw ppid value read from the kernel for `pid` is trustworthy - shared by BOTH
-/// [`ppid_of`]'s primary read (`proc_bsdinfo.pbi_ppid`, via `proc_pidinfo`) and its sysctl
-/// fallback (`kinfo_proc.kp_eproc.e_ppid`), which read the same underlying kernel field,
-/// `p->p_ppid` (confirmed live, across the whole process table, by
-/// `sysctl_e_ppid_matches_libproc_across_the_live_process_table`, which also calls this
-/// function rather than re-deriving the rule) - a single function so production's two call
-/// sites and that oracle test cannot silently drift apart on what counts as trustworthy.
+/// `pid`'s parent pid ([`read_identity`]), of the process that holds the pid when the read ends.
 ///
-/// `0` is legitimate ONLY for pid 0 (`kernel_task`, the kernel itself: never forked, and its own
-/// parent number) and pid 1 (launchd, the one real process whose parent is the kernel). Neither is
-/// ever mid-`fork()`, so waiting on a `0` there would never end. For any
-/// other pid, a `0` here means XNU served this pid's process-info record
-/// before `fork()` finished filling in its parent field. This IS a real, live race, not a
-/// theoretical one: measured directly on a busy host during this crate's own test runs (a
-/// live, non-pid-1, freshly-forked process's sysctl record read `e_ppid == 0` while
-/// `proc_pidinfo` already reported the true value moments earlier), diagnosed against
-/// `ps -eo pid,ppid,comm` to confirm genuine process churn rather than an offset bug. A
-/// separate synthetic stress harness (two threads, 30k `fork()`+`_exit` and 4k
-/// `posix_spawn` iterations, ~2.3M records) did NOT reproduce it - which sharpens rather
-/// than clears the finding, since a targeted fork-storm and ordinary host churn during a
-/// parallel test run are different windows onto the same kernel-internal, userspace-
-/// invisible race, the same class already documented for `proc_listallpids`'s walk cap.
-/// Never trusted as a real ppid: [`ppid_of`] re-reads it until the fork finishes. The record
-/// itself is otherwise valid (correctly sized, no sysctl/libproc error) - this is not
-/// `contract_violation`'s "layout drifted or the kernel misbehaved" case, only a narrow timing
-/// window - so an excluded `0` is a DESIGNED `None`, `debug`-logged like every other per-pid probe.
-fn trusted_ppid(pid: RawPid, raw: RawPid) -> Option<RawPid> {
-    if raw == 0 && pid > 1 {
-        log::debug!(
-            "pid {pid}'s process-info record reported ppid == 0 for a process other than pid 0 and 1 - a \
-             fork()-in-progress record, not a resolvable ppid"
-        );
-        None
-    } else {
-        Some(raw)
-    }
-}
-
-/// One attempt at `pid`'s parent pid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PpidRead {
-    /// The parent pid and the start key, both from the one record the parent pid was read from.
-    Found(RawPid, Key),
-    /// The record reported an untrusted `e_ppid == 0` ([`trusted_ppid`]): `fork()` has not
-    /// finished. Transient.
-    Forking,
-    /// The fallback positively confirmed the pid does not exist.
-    Gone,
-    /// The sysctl fallback was refused (`EPERM`/`EACCES`, a sandbox) or answered outside its
-    /// contract. Persistent.
-    Refused,
-}
-
-/// One attempt: [`read_record`], whose parent pid is trusted or the attempt is `Forking`.
-fn read_ppid_once(kernel: &dyn Kernel, pid: RawPid) -> PpidRead {
-    match read_record(kernel, pid) {
-        Resolved::Found(record) => match record.ppid(pid) {
-            Some(ppid) => PpidRead::Found(ppid, record.key),
-            None => PpidRead::Forking,
-        },
-        Resolved::Gone => PpidRead::Gone,
-        Resolved::Unknown => PpidRead::Refused,
-    }
-}
-
-/// Drive `read` to an answer. `Forking` is re-read after `pause(attempt)`; nothing else is.
-fn resolve_ppid(mut read: impl FnMut() -> PpidRead, mut pause: impl FnMut(u32)) -> Resolved<(RawPid, Key)> {
-    let mut attempt = 0;
-    loop {
-        match read() {
-            PpidRead::Found(ppid, key) => return Resolved::Found((ppid, key)),
-            PpidRead::Gone => return Resolved::Gone,
-            PpidRead::Refused => return Resolved::Unknown,
-            PpidRead::Forking => {
-                pause(attempt);
-                attempt = attempt.saturating_add(1);
-            }
-        }
-    }
-}
-
-/// `pid`'s parent pid.
-///
-/// `Unknown` is only a PERSISTENT refusal: the sysctl fallback answering `EPERM`/`EACCES` (a
-/// sandbox), which a re-read would not change. The other cause is transient, so it is not
-/// `Unknown`: a record reporting the untrusted `e_ppid == 0` of a `fork()` in progress
-/// ([`trusted_ppid`]) is re-read, with a growing pause, until it resolves. That re-checks a
-/// deterministic condition - a fork always finishes - so it has neither a count cap nor a
-/// deadline; the pid exiting meanwhile ends it as `Gone`. `Gone` is only returned when the
-/// fallback itself positively confirms the pid no longer exists.
+/// The kernel's `p_ppid`, never a placeholder for a fork in progress (a flavor-13 lookup does not see
+/// a proc before `pinsertchild` sets it); `0` means the parent is the kernel.
 pub(crate) fn ppid_of(kernel: &dyn Kernel, pid: RawPid) -> Resolved<RawPid> {
-    ppid_and_key(kernel, pid).map(|(ppid, _)| ppid)
+    read_identity(kernel, pid, None).0.map(|(_, short)| short.ppid)
 }
 
-/// [`ppid_of`], with the start key of the record the parent pid was read from: the parent and the
-/// identity of the process it was read for come from one read, so they describe the same process.
-pub(super) fn ppid_and_key(kernel: &dyn Kernel, pid: RawPid) -> Resolved<(RawPid, Key)> {
-    resolve_ppid(|| read_ppid_once(kernel, pid), fork_pause)
-}
-
-/// The pause before re-reading a pid whose `fork()` is still filling in its parent: yield first,
-/// then sleep for `2^attempt` microseconds, growing to 1 ms.
-fn fork_pause(attempt: u32) {
-    if attempt == 0 {
-        std::thread::yield_now();
-    } else {
-        std::thread::sleep(Duration::from_micros(1 << attempt.min(10)));
-    }
-}
-
-/// `proc_pidinfo` on self is always permitted, so the by-pid path cannot be denied here.
+/// This process's own key.
 pub(super) fn current_token() -> Resolved<Key> {
-    start_token(&kernel::HostKernel, std::process::id())
+    start_token(&kernel::HostKernel, std::process::id()).0
 }
 
-pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, start: Key) -> Liveness {
-    if let Some(info) = libproc_record(kernel, pid) {
-        if token_of_bsd(&info) != start {
-            return Liveness::Dead; // reused PID
-        }
-        // SZOMB == zombie (exited, unreaped). Anything else is a live process.
-        return if info.pbi_status == libc::SZOMB {
-            Liveness::Dead
-        } else {
-            Liveness::Alive
-        };
-    }
-    // libproc-invisible: gone, or an EPERM-hidden LIVE process (an unprivileged cross-user
-    // query — pid 1 on darwin CI proved a miss is NOT always gone). A zombie is not a miss: libproc
-    // reads it with `arg = 1`, and the check above answers `Dead` for it.
-    // The fallback keeps the same shape — token-guarded, zombie-EXCLUSIVE via `p_stat` —
-    // and a kinfo layout drift fails safe to the pre-fix answer (token mismatch => false).
-    match kernel.kinfo(pid).0 {
-        Resolved::Found(info) => {
-            // A reused PID names a different process; SZOMB is exited-but-unreaped. Both
-            // are "not running", and neither is an unassessable read.
-            if token_of_kinfo(&info) != start || info.kp_proc.p_stat as u32 == libc::SZOMB {
-                Liveness::Dead
-            } else {
-                Liveness::Alive
-            }
-        }
+/// Whether the process `key` names is running: not a zombie, and still holding `pid`.
+pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Liveness {
+    match read_identity(kernel, pid, Some(key)).0 {
+        Resolved::Found((_, short)) if short.exit == ExitState::Zombie => Liveness::Dead,
+        Resolved::Found(_) => Liveness::Alive,
         Resolved::Gone => Liveness::Dead,
         Resolved::Unknown => Liveness::Unknown,
     }
 }
 
-/// [`ProcessId::exit_begun_with`](super::ProcessId::exit_begun_with): `P_WEXIT` in the process's
-/// `kinfo_proc` (a zombie included), token-guarded as [`is_running`] is. A pid that holds another
-/// process, or none, is `Gone`.
-pub(super) fn exit_begun(kernel: &dyn Kernel, pid: RawPid, start: Key) -> (Resolved<bool>, super::UnknownCause) {
-    let (read, failure) = kernel.kinfo(pid);
-    let begun = match read {
-        Resolved::Found(info) if token_of_kinfo(&info) != start => Resolved::Gone,
-        Resolved::Found(info) => Resolved::Found(kinfo::exit_begun(info.kp_proc.p_stat, info.kp_proc.p_flag)),
-        Resolved::Gone => Resolved::Gone,
-        Resolved::Unknown => Resolved::Unknown,
-    };
-    (begun, super::UnknownCause::of_kinfo(failure))
+/// [`ProcessId::exit_begun_with`](super::ProcessId::exit_begun_with): `PROC_FLAG_INEXIT` or a
+/// zombie's state in the process's flavor-13 record. A pid that holds another process, or none, is
+/// `Gone`.
+pub(super) fn exit_begun(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Resolved<bool>, UnknownCause) {
+    let (read, cause) = read_identity(kernel, pid, Some(key));
+    (read.map(|(_, short)| short.exit != ExitState::Running), cause)
 }
 
-pub(super) fn created_at(start: Key) -> Option<SystemTime> {
-    Some(SystemTime::UNIX_EPOCH + Duration::from_micros(start.raw()))
+/// The start time in the process's `proc_bsdinfo` (flavor 3), read between two unique-id reads equal
+/// to `key`. `None` when the process is gone or another holds `pid`, and when flavor 3 is refused,
+/// as it is for another user's process (`CHECK_SAME_USER`, `proc_pidinfo` in `proc_info.c`). Any other
+/// failed read is `None` too, and logged at debug.
+pub(super) fn created_at(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Option<SystemTime> {
+    match bracketed(kernel, pid, Some(key.raw()), || kernel.bsd_info(pid)) {
+        Bracketed::Held { read, .. } => Some(
+            SystemTime::UNIX_EPOCH
+                + Duration::from_secs(read.pbi_start_tvsec)
+                + Duration::from_micros(read.pbi_start_tvusec),
+        ),
+        Bracketed::Refused(errno) if errno != libc::EPERM => {
+            log::debug!(
+                "pid {pid}: its start time could not be read: {}",
+                std::io::Error::from_raw_os_error(errno)
+            );
+            None
+        }
+        Bracketed::Other | Bracketed::Gone | Bracketed::Refused(_) => None,
+    }
 }
 
-/// The `kinfo_proc` / `proc_bsdinfo` start time is absolute µs since the Unix epoch,
-/// recorded once at creation, so it survives a reboot unchanged and needs no scope.
+/// The boot the key is counted in, named by `kern.bootsessionuuid`, a UUID that `launchd` sets once
+/// per boot: the unique-id counter restarts at every boot (`forkproc` in `kern_fork.c` increments
+/// `nextuniqueid`).
 pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::ScopeReadError> {
-    Ok(super::persist::Scope::none())
+    const BOOT_SESSION_SYSCTL: &std::ffi::CStr = c"kern.bootsessionuuid";
+    let failed = |source| super::persist::ScopeReadError {
+        path: format!("sysctl {}", BOOT_SESSION_SYSCTL.to_string_lossy()),
+        source,
+    };
+    // A UUID's 36 characters and the NUL, with room; a longer value is `ENOMEM`, reported as such.
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `buf` holds `len` writable bytes; the name is NUL-terminated.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            BOOT_SESSION_SYSCTL.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    let boot_id = boot_id_of(&buf[..len.min(buf.len())])
+        .map_err(|what| failed(std::io::Error::new(std::io::ErrorKind::InvalidData, what)))?;
+    Ok(super::persist::Scope {
+        boot_id: Some(boot_id.to_owned()),
+        pid_ns: None,
+    })
+}
+
+/// The boot id in `written`, the bytes the boot-session sysctl wrote: its text up to the first NUL,
+/// which must be UTF-8 and not empty. `Err` says what is wrong with it.
+fn boot_id_of(written: &[u8]) -> Result<&str, &'static str> {
+    let value = std::ffi::CStr::from_bytes_until_nul(written)
+        .map_err(|_| "the value is not NUL-terminated")?
+        .to_str()
+        .map_err(|_| "the value is not UTF-8")?;
+    // An empty id would make every record of every boot match, the aliasing the scope exists to prevent.
+    if value.is_empty() {
+        return Err("the value is empty");
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -599,5 +575,13 @@ pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::S
 mod ppid_tests;
 
 #[cfg(test)]
+#[path = "macos/read_tests.rs"]
+mod read_tests;
+
+#[cfg(test)]
 #[path = "macos/origin_tests.rs"]
 mod origin_tests;
+
+#[cfg(test)]
+#[path = "macos/session_tests.rs"]
+mod session_tests;

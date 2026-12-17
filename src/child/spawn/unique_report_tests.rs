@@ -9,7 +9,7 @@ use super::{
 };
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{FakeKernel, HostKernel};
+use crate::identity::{short_info, short_info_held_by, FakeKernel, HostKernel};
 use crate::test_child::blocker;
 use crate::wait::block_probe::{self, on_blocking, on_each_block};
 
@@ -471,16 +471,27 @@ fn awaiting_a_reaped_pid_answers_missing_without_blocking() {
     assert!(matches!(report, Report::Missing), "{report:?}");
 }
 
-/// The `kinfo_proc` of the live child `pid` this process forked, held by `parent`.
-fn forked_by_us_held_by(pid: u32, parent: u32) -> kinfo_proc {
-    kinfo_proc::of_host_held_by(pid, std::process::id() as libc::pid_t, parent as libc::pid_t)
+/// `kernel`, stating that the live child `pid` this process forked is held by whom `parent` says at
+/// each read: its `kinfo_proc` (this process at the attach) and its flavor-13 record (the parent now).
+fn forked_by_us_held_by(
+    kernel: FakeKernel<'static>,
+    pid: u32,
+    parent: impl Fn() -> u32 + Send + Sync + 'static,
+) -> FakeKernel<'static> {
+    kernel
+        .on_every_kinfo(pid, move || {
+            kinfo_proc::of_host_attached(pid, std::process::id() as libc::pid_t)
+        })
+        .on_every_short_bsd(pid, move || Ok(short_info_held_by(pid, parent(), 0)))
 }
 
 /// A kernel that reads the live child `pid` as forked by this process and held by whom `holder`
 /// says at each read, and is the host's otherwise.
 fn held_by_whom(pid: u32, holder: &Arc<AtomicU32>) -> FakeKernel<'static> {
     let holder = Arc::clone(holder);
-    FakeKernel::over(&HostKernel).on_every_kinfo(pid, move || forked_by_us_held_by(pid, holder.load(Ordering::SeqCst)))
+    forked_by_us_held_by(FakeKernel::over(&HostKernel), pid, move || {
+        holder.load(Ordering::SeqCst)
+    })
 }
 
 /// A child that launchd holds, whose parent at a tracer's attach is this process: its tracer died
@@ -493,9 +504,11 @@ fn awaiting_a_child_launchd_holds_after_its_tracer_died_answers_missing_without_
     let child = blocker();
     let pid = child.id();
     let (r, copy) = pipe();
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_peek(pid, Err(crate::child::lifecycle::echild()))
-        .on_every_kinfo(pid, move || forked_by_us_held_by(pid, crate::identity::LAUNCHD));
+    let kernel = forked_by_us_held_by(
+        FakeKernel::over(&HostKernel).on_peek(pid, Err(crate::child::lifecycle::echild())),
+        pid,
+        || crate::identity::LAUNCHD,
+    );
     let _release = release_on_block(copy);
     block_probe::take();
     let report = await_report(&kernel, &r, pid);
@@ -665,9 +678,11 @@ fn await_held(
     use crate::identity::UniqRead;
     let (r, copy) = pipe();
     let kernel = (0..gone_walks).fold(
-        FakeKernel::over(&HostKernel)
-            .on_every_peek(child, || Err(crate::child::lifecycle::echild()))
-            .on_every_kinfo(child, move || forked_by_us_held_by(child, tracer)),
+        forked_by_us_held_by(
+            FakeKernel::over(&HostKernel).on_every_peek(child, || Err(crate::child::lifecycle::echild())),
+            child,
+            move || tracer,
+        ),
         |kernel, _| kernel.on_unique_info(tracer, UniqRead::Gone),
     );
     let _warn = seams::warn_after(say_after);
@@ -794,11 +809,13 @@ fn a_wait_on_a_traced_child_asks_the_kernel_it_was_given_for_the_child_and_its_t
         .on_peek(pid, Ok(Some(exit_record(0))))
         // `origin`: the child was forked by this process and is held by the tracer.
         .on_unique_info(pid, found(child_unique))
-        .on_kinfo(pid, kinfo_proc::of_host_held_by(pid, me, TRACER as libc::pid_t))
+        .on_short_bsd(pid, Ok(short_info_held_by(pid, TRACER, 0)))
+        .on_kinfo(pid, kinfo_proc::of_host_attached(pid, me))
         .on_unique_info(pid, found(child_unique))
         // `held_by`: the tracer is a process whose registration is refused, so it is gone.
         .on_unique_info(TRACER, found(tracer_unique))
-        .on_kinfo(TRACER, kinfo_proc::of_host_held_by(pid, 0, 1))
+        .on_short_bsd(TRACER, Ok(short_info(1, libc::SRUN)))
+        .on_kinfo(TRACER, kinfo_proc::of_host_attached(pid, 0))
         .on_unique_info(TRACER, found(tracer_unique))
         .on_subscribe_refused(
             Subscription::Process {

@@ -40,9 +40,8 @@
 //! ppid-walk cannot place — a double-fork-reparented-to-launchd orphan, this module's primary
 //! scenario — a denial leaves no channel able to catch it: `holders()` folds it into the same
 //! aggregate, never-escalated denial count as ordinary host noise, so `sweep` can return
-//! `Ok(())` while that pid is a real, un-swept member. Not escalated to `incomplete`, for the
-//! same reason `enumerate::snapshot()`'s ppid-denial count is excluded: folding in bulk
-//! per-scan denials (hundreds of unrelated pids on a real host) would make `Ok(())`
+//! `Ok(())` while that pid is a real, un-swept member. Not escalated to `incomplete`: folding in
+//! bulk per-scan denials (hundreds of unrelated pids on a real host) would make `Ok(())`
 //! unreachable in practice.
 //!
 //! **The marker fd is inherited-only, not an IPC channel — do not write to it.** Every
@@ -1336,15 +1335,9 @@ impl Marker {
     /// `seen` membership is why the root itself is never retried on any later pass, blind or
     /// not: pass 1 already inserted it.
     ///
-    /// **Deliberately NOT in `incomplete`: `snapshot()`'s bulk denied-ppid-read count.**
-    /// `PROC_PIDTBSDINFO` denies for every process this caller does not own — measured on this
-    /// host, 327 of 1022 live pids, from an ordinary unprivileged shell, right now. Escalating
-    /// that bulk count would make `Ok(())` unreachable on any real multi-user host;
-    /// `snapshot()` logs it in aggregate for visibility (matching `holders()`'s own aggregate
-    /// `debug!` for the identical class of mostly-irrelevant host-wide denials), and this
-    /// function escalates a ppid-read denial only insofar as it prevents a SPECIFIC candidate
-    /// from being resolved — which the `Resolved::Unknown`/`Denied`/`NotAttempted` arms above
-    /// already cover at the granularity where a denial is actually diagnostic.
+    /// A pid `snapshot()` was denied a ppid read for is in `incomplete` too: the ppid is read through
+    /// flavors that answer for any user's process, so a denial is a refusal, and that pid's subtree is
+    /// missing from the walk, as `process_parents` reports it.
     ///
     /// Each channel covers a gap the others have: a member that lost the marker but kept its
     /// ppid chain is caught by the walk; a member that left the group and was reparented is
@@ -1408,8 +1401,9 @@ impl Marker {
         };
         // Snapshot FIRST, always — the group-signal-ordering invariant below depends on this
         // pass's snapshot (when one is obtained) predating any signal sent this pass.
-        // `_ppid_denied` is intentionally NOT folded into `incomplete` — see this fn's doc.
-        let (pids, parents, _ppid_denied) = crate::containment::enumerate::snapshot(&*self.kernel);
+        let (pids, parents, ppid_denied) = crate::containment::enumerate::snapshot(&*self.kernel);
+        // `snapshot` logs the denials.
+        *incomplete |= ppid_denied > 0;
         let blind = pids.is_empty();
         if blind {
             *incomplete = true;

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Kernel;
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{RawPid, ReadErr, Record, Resolved, UniqRead};
+use crate::identity::{RawPid, ReadErr, Record, Resolved, UniqInfo, UniqRead};
 use crate::os_process::macos::kqueue::{Kqueue, Subscription};
 
 /// The rows of one call kind: what each answers for, and the answer. A row answers once; an
@@ -94,8 +94,8 @@ pub(crate) struct FakeKernel<'a> {
     kinfo_reads: Mutex<Vec<(RawPid, usize)>>,
     /// How many unique-id reads each pid has had, whoever answered them.
     unique_info_reads: Mutex<Vec<(RawPid, usize)>>,
-    /// How many BSD-info reads each pid has had, whoever answered them.
-    bsd_info_reads: Mutex<Vec<(RawPid, usize)>>,
+    /// How many short BSD-info reads each pid has had, whoever answered them.
+    short_bsd_reads: Mutex<Vec<(RawPid, usize)>>,
 }
 
 /// Counts one more read of `pid` in `counts`.
@@ -130,7 +130,7 @@ impl<'a> FakeKernel<'a> {
             peek_reads: Mutex::new(Vec::new()),
             kinfo_reads: Mutex::new(Vec::new()),
             unique_info_reads: Mutex::new(Vec::new()),
-            bsd_info_reads: Mutex::new(Vec::new()),
+            short_bsd_reads: Mutex::new(Vec::new()),
         }
     }
 
@@ -226,6 +226,17 @@ impl<'a> FakeKernel<'a> {
         self.short_bsds.push_every(pid, answer);
     }
 
+    /// The next record read of `pid` finds `unique_id` holding it, with short BSD info `info`.
+    pub(crate) fn on_record(self, pid: RawPid, unique_id: u64, info: libc::proc_bsdshortinfo) -> Self {
+        let found = UniqRead::Found(UniqInfo {
+            unique_id,
+            id_version: 1,
+        });
+        self.on_unique_info(pid, found)
+            .on_short_bsd(pid, Ok(info))
+            .on_unique_info(pid, found)
+    }
+
     /// The next BSD-info read of `pid` answers `answer`.
     pub(crate) fn on_bsd_info(self, pid: RawPid, answer: Result<libc::proc_bsdinfo, ReadErr>) -> Self {
         self.bsd_infos.push(pid, answer);
@@ -252,14 +263,6 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
-    /// The next record read of `pid` finds no process: its `proc_pidinfo` says gone, and so does the
-    /// sysctl it falls back to.
-    pub(crate) fn on_record_gone(self, pid: RawPid) -> Self {
-        let kernel = self.on_bsd_info(pid, Err(ReadErr::Gone));
-        kernel.kinfos.push(pid, (Resolved::Gone, None));
-        kernel
-    }
-
     /// Every unique-id read of `pid` that no row answers answers what `answer` says at that read, so
     /// a test that reads from two threads states what each sees, not an order of reads.
     pub(crate) fn on_every_unique_info(
@@ -283,21 +286,9 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
-    /// Every `kinfo_proc` read of `pid` that no row answers is refused with `errno`.
-    pub(crate) fn on_every_kinfo_refused(self, pid: RawPid, errno: i32) -> Self {
-        self.kinfos.push_every(pid, move || {
-            (Resolved::Unknown, Some(io::Error::from_raw_os_error(errno)))
-        });
-        self
-    }
-
-    /// The next record read of `pid` is refused on both paths, as for a cross-user process in a
-    /// sandbox: its `proc_pidinfo` is refused (`EPERM`) and so is the sysctl it falls back to, which
-    /// leaves the record `Unknown`. The record is the one behind a pid's parent and its identity. Every
-    /// such read, not the next only, is [`unreadable`](crate::identity::unreadable)'s.
+    /// The next record read of `pid` is refused (`EPERM`, its short BSD-info read).
     pub(crate) fn on_record_refused(self, pid: RawPid) -> Self {
-        self.on_bsd_info(pid, Err(ReadErr::Refused(libc::EPERM)))
-            .on_kinfo_refused(pid, libc::EPERM)
+        self.on_short_bsd(pid, Err(ReadErr::Refused(libc::EPERM)))
     }
 
     /// The next registration `what` is made and never fires.
@@ -340,24 +331,16 @@ impl<'a> FakeKernel<'a> {
         reads_of(&self.unique_info_reads, pid)
     }
 
-    /// How many BSD-info reads of `pid` the kernel has been asked for.
-    pub(crate) fn bsd_info_reads(&self, pid: RawPid) -> usize {
-        reads_of(&self.bsd_info_reads, pid)
-    }
-
-    /// How many times the kernel has been asked for the record of `pid`: by pid, whichever way an
-    /// identity is read (BSD info, else `kinfo_proc`).
+    /// How many times the kernel has been asked for the record of `pid`: its short BSD info, which
+    /// every read of a process by pid takes once.
     pub(crate) fn record_reads(&self, pid: RawPid) -> usize {
-        self.bsd_info_reads(pid) + self.kinfo_reads(pid)
+        reads_of(&self.short_bsd_reads, pid)
     }
 
     /// [`record_reads`](Self::record_reads) of every pid together.
     pub(crate) fn all_record_reads(&self) -> usize {
-        let total = |counts: &Mutex<Vec<(RawPid, usize)>>| {
-            let counts = counts.lock().expect("no panic holds the counts");
-            counts.iter().map(|(_, n)| n).sum::<usize>()
-        };
-        total(&self.bsd_info_reads) + total(&self.kinfo_reads)
+        let counts = self.short_bsd_reads.lock().expect("no panic holds the counts");
+        counts.iter().map(|(_, n)| n).sum()
     }
 
     /// Whether every row stated for one call has answered it, `on_every_*` rows aside. A row left
@@ -403,6 +386,7 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr> {
+        count_read(&self.short_bsd_reads, pid);
         self.short_bsds.take(&pid).unwrap_or_else(|| {
             self.real(format_args!("a short BSD-info read of pid {pid}"))
                 .short_bsd(pid)
@@ -410,7 +394,6 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr> {
-        count_read(&self.bsd_info_reads, pid);
         self.bsd_infos
             .take(&pid)
             .unwrap_or_else(|| self.real(format_args!("a BSD-info read of pid {pid}")).bsd_info(pid))

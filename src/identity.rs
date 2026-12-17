@@ -5,9 +5,9 @@
 //! kernel *key* — a per-process value fixed at creation — so equality
 //! distinguishes "the same process" from "a reused PID".
 //!
-//! The key is the RAW kernel value (Windows creation `FILETIME`, macOS `sysctl KERN_PROC`
-//! (`kinfo_proc`) start µs, Linux the inode of the process's pidfd on pidfs, 6.9+, else the `/proc`
-//! `starttime` jiffies), compared exactly. A Linux id holds one of the two kinds, and ids of
+//! The key is the RAW kernel value (Windows creation `FILETIME`, macOS the unique id `p_uniqueid`,
+//! Linux the inode of the process's pidfd on pidfs, 6.9+, else the `/proc` `starttime` jiffies),
+//! compared exactly. A Linux id holds one of the two kinds, and ids of
 //! different kinds never compare equal. It is deliberately NOT a wall-clock time: deriving
 //! wall-clock from boot time drifts under NTP and would silently break
 //! `Eq`/`Hash`. The human-facing wall-clock lives in `created_at()`,
@@ -520,10 +520,8 @@ impl ProcessId {
         }
     }
 
-    /// Build a `ProcessId` from an already-known `(pid, start time)` pair, without a live read.
-    /// The macOS group listing reads a member's start time in the very sysctl record it reads the
-    /// pid from, and a second, separate read to re-derive it would itself race against the
-    /// pid-reuse hazard this type exists to catch.
+    /// Build a `ProcessId` from `pid` and the unique id `token` of the process a read found holding
+    /// it, without a second read.
     #[cfg(target_os = "macos")]
     pub(crate) fn from_parts(pid: RawPid, token: u64) -> ProcessId {
         ProcessId {
@@ -591,8 +589,8 @@ impl ProcessId {
 
     /// Whether a process with this exact identity is still *resolvable* (the
     /// zombie-inclusive sense, matching psutil's `is_running`). [`Existence::Present`] for a
-    /// not-yet-reaped zombie on every platform: Linux (`/proc` persists), macOS (`sysctl
-    /// KERN_PROC` resolves zombies), and Windows (during the post-exit handle window).
+    /// not-yet-reaped zombie on every platform: Linux (`/proc` persists), macOS (`proc_pidinfo`
+    /// reads zombies), and Windows (during the post-exit handle window).
     /// [`Existence::Unknown`] when the OS refuses the query — never `Gone`. For "is it still
     /// running?", use [`ProcessId::is_alive`].
     pub fn exists(&self) -> Existence {
@@ -669,10 +667,10 @@ impl ProcessId {
     /// The flag shows before the kernel reparents the process's children, so a walk of the tree from
     /// this pid that is followed by a `Found(false)` read met no child the exit moved. Linux: every
     /// thread of the group shows `PF_EXITING` (the leader alone does not tell: `pthread_exit` sets it
-    /// while the process runs), read through the checked `/proc`. macOS: `P_WEXIT` in `kinfo_proc`'s
-    /// `p_flag`. Where macOS 14's order differs the read does not see the exit, which is the window a
-    /// walk always had, never a false answer. Unlike [`is_alive`](Self::is_alive), it answers `true`
-    /// before the process is a zombie.
+    /// while the process runs), read through the checked `/proc`. macOS: `PROC_FLAG_INEXIT` (`P_LEXIT`)
+    /// in the flavor-13 record. Where macOS 14's order differs the read does not see the exit, which
+    /// is the window a walk always had, never a false answer. Unlike [`is_alive`](Self::is_alive), it
+    /// answers `true` before the process is a zombie.
     #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn exit_begun_with(&self, kernel: &dyn Kernel) -> (Resolved<bool>, UnknownCause) {
         backend::exit_begun(kernel, self.pid, self.key)
@@ -686,20 +684,21 @@ impl ProcessId {
     }
 
     /// Best-effort wall-clock creation time. Lazy and allowed to drift (NTP);
-    /// NEVER used for identity. `None` if the process is gone or unavailable. On Linux 6.9+ the
-    /// time is read from `/proc` when asked, so a reaped process has none.
+    /// NEVER used for identity. `None` if the process is gone or unavailable. On Linux 6.9+ and on
+    /// macOS the time is read when asked, so a reaped process has none. On macOS another user's
+    /// process has none either: the kernel shows its start time to its own user and to root only.
     pub fn created_at(&self) -> Option<std::time::SystemTime> {
         self.created_at_with(&HostKernel)
     }
 
     /// [`created_at`](Self::created_at) through `kernel`: on Linux a `pidfs` id reads the start
-    /// time from `/proc`.
+    /// time from `/proc`, and macOS reads it by pid.
     pub(crate) fn created_at_with(&self, kernel: &dyn Kernel) -> Option<std::time::SystemTime> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             backend::created_at(kernel, self.pid, self.key)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
             let _ = kernel;
             backend::created_at(self.key)
@@ -810,9 +809,10 @@ pub(crate) struct UnknownCause {
     /// The `stat` read that failed, beyond absence and refusal, and left the read `Unknown`.
     #[cfg(target_os = "linux")]
     unreadable: Option<Box<backend::pid_file::Unreadable>>,
-    /// The failed `kinfo_proc` read (a refused or mis-sized `sysctl`) that left the read `Unknown`.
+    /// The errno of the failed `proc_pidinfo` read that left the read `Unknown` (`EIO` for a partial
+    /// record).
     #[cfg(target_os = "macos")]
-    kinfo: Option<std::io::Error>,
+    pidinfo: Option<i32>,
     /// The parent whose proof left an ordered read `Unknown`, when that and not the read's own pid
     /// is why.
     parent: Option<RawPid>,
@@ -896,11 +896,11 @@ impl UnknownCause {
         }
     }
 
-    /// The cause of a read that the failed `kinfo_proc` read `failure`, when there is one, left `Unknown`.
+    /// The cause of a read that a `proc_pidinfo` read failing with `errno` left `Unknown`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn of_kinfo(failure: Option<std::io::Error>) -> UnknownCause {
+    pub(crate) fn of_pidinfo(errno: i32) -> UnknownCause {
         UnknownCause {
-            kinfo: failure,
+            pidinfo: Some(errno),
             ..UnknownCause::default()
         }
     }
@@ -950,9 +950,9 @@ impl UnknownCause {
     /// reason or the errno that failed; on Windows, `Error::Unassessable` naming the failed creation-time
     /// read of a held handle, with its Win32 error as the source, else the refused sequence-number
     /// query, else the refused creator-pid query, with the query's `NTSTATUS` as its source as a Win32
-    /// error ([`nt_io_error`](crate::error::nt_io_error)). `None` when nothing
-    /// is known (macOS knows only a failed `kinfo_proc` read): `hidepid`, a racing exit, an access
-    /// denial.
+    /// error ([`nt_io_error`](crate::error::nt_io_error)); on macOS, `Error::Unassessable` with the
+    /// failed `proc_pidinfo` read's errno as its source. `None` when nothing is known: `hidepid`, a
+    /// racing exit, an access denial.
     pub(crate) fn into_error(self, subject: &str) -> Option<crate::error::Error> {
         #[cfg(target_os = "linux")]
         {
@@ -986,9 +986,11 @@ impl UnknownCause {
         }
         #[cfg(target_os = "macos")]
         {
-            self.kinfo.map(|failure| crate::error::Error::Unassessable {
-                detail: format!("{subject} exists but its kinfo_proc could not be read"),
-                source: Some(crate::error::Error::io_cause(failure)),
+            // `proc_pidinfo` finds the process before it applies its policy, so a refusal is of a
+            // process that exists (`proc_pidinfo` in `proc_info.c`).
+            self.pidinfo.map(|errno| crate::error::Error::Unassessable {
+                detail: format!("{subject} exists but could not be queried"),
+                source: Some(crate::error::Error::io_cause(std::io::Error::from_raw_os_error(errno))),
             })
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -1002,13 +1004,14 @@ impl UnknownCause {
 #[cfg(not(target_os = "linux"))]
 fn start_token_explained(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
     #[cfg(target_os = "macos")]
-    let token = backend::start_token(kernel, pid);
+    {
+        backend::start_token(kernel, pid)
+    }
     #[cfg(windows)]
-    let token = {
+    {
         let _ = kernel;
-        backend::start_token(pid)
-    };
-    (token, UnknownCause::default())
+        (backend::start_token(pid), UnknownCause::default())
+    }
 }
 
 #[cfg(windows)]
@@ -1112,10 +1115,10 @@ pub(crate) use backend::kinfo;
 /// (`hidepid` on Linux, a sandbox on macOS) for a live pid.
 ///
 /// Linux: a `stat` row for `pid` answering `EACCES`, which fails for every read through the kernel,
-/// a table scan's too. macOS: rows refusing every `proc_pidinfo` and `sysctl` read of the record,
-/// so `ppid_of`, `is_running`, `exit_begun` and a process snapshot fail for `pid` too, not only
-/// the identity read. A snapshot therefore fails for `pid` first on macOS: a walk or sweep that
-/// reads `pid` after its snapshot takes [`unreadable_anchor`].
+/// a table scan's too. macOS: a row refusing every unique-id read of `pid`, so `ppid_of`,
+/// `is_running`, `exit_begun` and a process snapshot fail for `pid` too, not only the identity read.
+/// A snapshot therefore fails for `pid` first on macOS: a walk or sweep that reads `pid` after its
+/// snapshot takes [`unreadable_anchor`].
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn unreadable(pid: RawPid) -> impl Kernel {
     ticks_host(pid).on_read(&format!("{pid}/stat"), Err(libc::EACCES))
@@ -1161,13 +1164,11 @@ pub(crate) fn ticks_id(pid: RawPid) -> ProcessId {
         .expect("a live pid has a starttime")
 }
 
-/// [`unreadable`] on macOS: every record read `EPERM`s on both paths, as a sandbox refuses it (a
-/// cross-user read is refused by `proc_pidinfo` only).
+/// [`unreadable`] on macOS: every unique-id read of `pid` is refused (`EPERM`), as a sandbox refuses
+/// it, so every read of `pid` that starts with one is too.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn unreadable(pid: RawPid) -> FakeKernel<'static> {
-    FakeKernel::over(&HostKernel)
-        .on_every_bsd_info_failing(pid, ReadErr::Refused(libc::EPERM))
-        .on_every_kinfo_refused(pid, libc::EPERM)
+    FakeKernel::over(&HostKernel).on_every_unique_info(pid, || UniqRead::Refused(libc::EPERM))
 }
 
 /// [`unreadable_anchor`] on macOS: the snapshot reads every pid's parent, `pid`'s too, before the
@@ -1176,10 +1177,10 @@ pub(crate) fn unreadable(pid: RawPid) -> FakeKernel<'static> {
 /// or the sweep's and not the snapshot's. `pid` must be live.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn unreadable_anchor(pid: RawPid) -> FakeKernel<'static> {
-    let Ok(record) = HostKernel.bsd_info(pid) else {
+    let (UniqRead::Found(unique), Ok(record)) = (HostKernel.unique_info(pid), HostKernel.short_bsd(pid)) else {
         panic!("pid {pid} is live and has a record");
     };
-    unreadable(pid).on_bsd_info(pid, Ok(record))
+    unreadable(pid).on_record(pid, unique.unique_id, record)
 }
 
 /// [`unreadable_opened`] on macOS: [`unreadable`], since an open by pid holds no descriptor there.
@@ -1190,17 +1191,16 @@ pub(crate) fn unreadable_opened(pid: RawPid) -> FakeKernel<'static> {
 
 /// The assert-free identity reads every `exit_only` check uses.
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{held_by, link, origin, own_unique_id, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD};
+pub(crate) use backend::{
+    held_by, link, origin, own_unique_id, ExitState, Held, Link, Origin, UniqInfo, UniqRead, LAUNCHD,
+};
 
 /// What a `proc_pidinfo` read by pid answers when it fails, the error of a [`Kernel`]'s short and BSD
 /// info reads.
 #[cfg(target_os = "macos")]
 pub(crate) use backend::ReadErr;
 
-/// `containment::enumerate::macos`'s parent-pid resolver, reused whole (primary
-/// `proc_pidinfo` read, sysctl fallback, and the shared zero-ppid guard) — see
-/// `identity::macos::ppid_of`'s doc for why it lives here instead of a second copy of either
-/// the guard or `kinfo_proc`'s layout.
+/// `containment::enumerate::macos`'s parent-pid read: the identity read's own.
 #[cfg(target_os = "macos")]
 pub(crate) use backend::ppid_of as macos_ppid_of;
 

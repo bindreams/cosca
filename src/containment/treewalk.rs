@@ -46,7 +46,7 @@
 //! ([`Table`]). The flag shows before the exit reparents the children and never clears, so a root that
 //! shows it clear after the walk's last read had no child moved by its exit. Linux: every thread of the
 //! group shows `PF_EXITING` (the leader alone is no sign, for `pthread_exit` sets it while the process
-//! runs). macOS: `P_WEXIT` in `kinfo_proc`'s `p_flag`; where macOS 14's order differs the exit goes
+//! runs). macOS: `PROC_FLAG_INEXIT` in the short BSD info; where macOS 14's order differs the exit goes
 //! unseen, which is the race of any parent below the root (see the parent read below). Windows never
 //! reparents; nothing changes there.
 //!

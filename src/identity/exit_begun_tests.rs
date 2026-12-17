@@ -1,6 +1,6 @@
 //! The read of a process's exit over real processes, on every Unix: a running process has not begun to
-//! exit, a zombie has (Linux: its threads show `PF_EXITING`, which a zombie keeps; macOS: `P_WEXIT`, or
-//! `SZOMB`), and a reaped one is gone. The held exit is the Linux module's rows.
+//! exit, a zombie has (Linux: its threads show `PF_EXITING`, which a zombie keeps; macOS:
+//! `PROC_FLAG_INEXIT`, or `SZOMB`), and a reaped one is gone. The held exit is the Linux module's rows.
 
 use crate::identity::{HostKernel, ProcessId, Resolved};
 use crate::test_child::live_exiting_member;

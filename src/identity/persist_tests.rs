@@ -506,7 +506,18 @@ fn a_record_from_this_host_carries_exactly_this_hosts_scope() {
         let ino = std::fs::metadata("/proc/self/ns/pid").expect("ns/pid").ino();
         assert_eq!(record.pid_ns, Some(ino));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Expected value read by the `sysctl` tool, not by the code under test.
+        let mut cmd = std::process::Command::new("/usr/sbin/sysctl");
+        cmd.args(["-n", "kern.bootsessionuuid"]);
+        let out = crate::test_spawn::output_captured(&mut cmd).expect("run /usr/sbin/sysctl");
+        assert!(out.status.success(), "sysctl -n kern.bootsessionuuid: {out:?}");
+        let boot_id = String::from_utf8(out.stdout).expect("the boot session is UTF-8");
+        assert_eq!(record.boot_id.as_deref(), Some(boot_id.trim()));
+        assert_eq!(record.pid_ns, None, "no pid namespaces on macOS");
+    }
+    #[cfg(windows)]
     {
         assert_eq!(record.boot_id, None, "an absolute token needs no boot session");
         assert_eq!(record.pid_ns, None, "no pid namespaces on this platform");
@@ -546,12 +557,15 @@ fn a_pid_above_i32_max_is_refused_through_the_live_path() {
     assert_refused(&record, RecordErrorKind::InvalidPid);
 }
 
-// These four run only on Linux because only Linux has a non-empty scope. They are what
-// pins `session_scope()` to the shape `validate` compares against: without them a scope
-// left empty, or a boot_id read with a trailing newline, would pass every other test while
-// silently disabling the boot check (or rejecting every real restore).
+// These run only where the scope is not empty: the boot on Linux and macOS, the pid namespace on
+// Linux. They are what pins `session_scope()` to the shape `validate` compares against: without
+// them a scope left empty, or a boot_id read with a trailing newline, would pass every other test
+// while silently disabling the boot check (or rejecting every real restore).
 
-#[cfg(target_os = "linux")]
+/// A record from another boot is refused: on macOS its unique id was counted from another boot.
+///
+/// Mutant: the live scope has no boot id (the record restores).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[skuld::test]
 fn a_record_from_a_different_boot_is_refused_through_the_live_path() {
     let mut record = ProcessId::current().to_record().expect("to_record");
@@ -559,7 +573,7 @@ fn a_record_from_a_different_boot_is_refused_through_the_live_path() {
     assert_refused(&record, RecordErrorKind::ForeignBootSession);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[skuld::test]
 fn a_record_without_a_boot_id_is_refused_through_the_live_path() {
     let mut record = ProcessId::current().to_record().expect("to_record");

@@ -416,10 +416,11 @@ fn check(kernel: &dyn crate::identity::Kernel, pid: u32) -> io::Result<Check> {
                     io::Error::from_raw_os_error(errno),
                 ))
             }
-            Origin::Unreadable => {
-                return Err(io::Error::other(format!(
-                    "pid {pid}: whether it is this process's child could not be read (kinfo_proc refused)"
-                )))
+            Origin::Unreadable(failure) => {
+                return Err(crate::error::io_context(
+                    format!("pid {pid}: whether it is this process's child could not be read (kinfo_proc)"),
+                    failure,
+                ))
             }
         },
     })

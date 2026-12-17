@@ -27,12 +27,14 @@ pub(crate) trait Kernel: Sync {
     /// `proc_pidinfo(PROC_PIDT_SHORTBSDINFO, 1)`.
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
 
-    /// `proc_pidinfo(PROC_PIDTBSDINFO, 1)`.
+    /// `proc_pidinfo(PROC_PIDTBSDINFO, 1)`: refused (`EPERM`) for another user's process. Read only
+    /// for the start time.
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr>;
 
-    /// `sysctl(KERN_PROC_PID)`. `Unknown` folds `EPERM`/`EACCES`, `ENOMEM`/`EINVAL` and a wrong-sized
-    /// record; the second element is the failure that left it so (the errno, or the size written), and
-    /// `None` for every other answer.
+    /// `sysctl(KERN_PROC_PID)`. It waits, uninterruptibly, on a process whose `exec` is in transit.
+    /// `Unknown` folds `EPERM`/`EACCES`, `ENOMEM`/`EINVAL` and a wrong-sized record; the second
+    /// element is the failure that left it so (the errno, or the size written), and `None` for every
+    /// other answer.
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>);
 
     /// The registration [`Kqueue::subscribe`] makes, through the kernel: every registration (exit
@@ -86,7 +88,9 @@ impl Kernel for HostKernel {
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdinfo`.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info).map(|()| info)
+        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info)
+            .inspect_err(|e| warn_partial(pid, libc::PROC_PIDTBSDINFO, e))
+            .map(|()| info)
     }
 
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>) {

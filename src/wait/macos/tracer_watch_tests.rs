@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::{watched, OnTracer, TracerWatch, WalkError};
 use crate::child::spawn::identity_macos_tests::{other_unique_id, std_blocker_with_unique};
 use crate::identity::kinfo::kinfo_proc;
-use crate::identity::{FakeKernel, HostKernel, Kernel, UniqRead};
+use crate::identity::{short_info, short_info_held_by, FakeKernel, HostKernel, Kernel, UniqRead};
 use crate::os_process::macos::kqueue::test_hooks::send_signal;
 use crate::os_process::macos::kqueue::{Event, Kqueue};
 use crate::wait::exit_only::macos_tests::found;
@@ -33,10 +33,15 @@ impl Live {
         found(self.unique)
     }
 
-    /// Its `kinfo_proc` while `tracer` holds it: the parent now is `tracer`, and the parent when a
-    /// tracer attached is this process.
-    fn traced_by(&self, tracer: u32) -> kinfo_proc {
-        kinfo_proc::of_host_held_by(self.pid(), std::process::id() as libc::pid_t, tracer as libc::pid_t)
+    /// `kernel`, stating its next parents read while `tracer` holds it: the parent now (its flavor-13
+    /// record) is `tracer`, and the parent when a tracer attached (its `kinfo_proc`) is this process.
+    fn traced_by(&self, kernel: FakeKernel<'static>, tracer: u32) -> FakeKernel<'static> {
+        kernel
+            .on_short_bsd(self.pid(), Ok(short_info_held_by(self.pid(), tracer, 0)))
+            .on_kinfo(
+                self.pid(),
+                kinfo_proc::of_host_attached(self.pid(), std::process::id() as libc::pid_t),
+            )
     }
 }
 
@@ -186,11 +191,9 @@ fn a_chain_that_meets_itself_is_walked_once() {
     let mut kernel = FakeKernel::over(&HostKernel);
     for (held, holder) in [(&a, &b), (&b, &a)] {
         let unique = held.unique;
-        kernel = kernel
-            .on_every_unique_info(held.pid(), move || found(unique))
-            .on_kinfo(held.pid(), held.traced_by(holder.pid()))
-            .on_kinfo(held.pid(), held.traced_by(holder.pid()))
-            .on_subscribe(watched(held.pid()));
+        kernel = kernel.on_every_unique_info(held.pid(), move || found(unique));
+        kernel = held.traced_by(held.traced_by(kernel, holder.pid()), holder.pid());
+        kernel = kernel.on_subscribe(watched(held.pid()));
     }
     assert_eq!(
         walk(&mut watch, &kq, a.pid(), &kernel),
@@ -233,9 +236,11 @@ fn a_tracer_launchd_holds_is_checked_again_on_the_backoff() {
     let tracer = Live::new();
     let kq = Kqueue::new().expect("kqueue");
     let mut watch = TracerWatch::default();
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_kinfo(tracer.pid(), tracer.traced_by(crate::identity::LAUNCHD))
-        .on_kinfo(tracer.pid(), tracer.traced_by(crate::identity::LAUNCHD));
+    let kernel = FakeKernel::over(&HostKernel);
+    let kernel = tracer.traced_by(
+        tracer.traced_by(kernel, crate::identity::LAUNCHD),
+        crate::identity::LAUNCHD,
+    );
     assert_eq!(
         walk(&mut watch, &kq, tracer.pid(), &kernel),
         OnTracer::Recheck(Duration::ZERO)
@@ -278,9 +283,9 @@ fn a_refused_read_of_a_tracer_is_an_error() {
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err}");
 }
 
-/// A refused `kinfo_proc` read of a tracer is an error.
+/// A refused `kinfo_proc` read of a tracer is an error carrying its errno.
 ///
-/// Mutant: the refusal is taken for a tracer gone.
+/// Mutants: the refusal is taken for a tracer gone; its errno is dropped.
 #[skuld::test]
 fn an_unreadable_tracer_is_an_error() {
     let kq = Kqueue::new().expect("kqueue");
@@ -288,9 +293,12 @@ fn an_unreadable_tracer_is_an_error() {
     const NO_PROCESS: u32 = u32::MAX - 1;
     let kernel = FakeKernel::new()
         .on_unique_info(NO_PROCESS, found(1))
-        .on_kinfo_refused(NO_PROCESS, libc::EPERM);
+        .on_short_bsd(NO_PROCESS, Ok(short_info(1, libc::SRUN)))
+        .on_kinfo_refused(NO_PROCESS, libc::EPERM)
+        .on_unique_info(NO_PROCESS, found(1));
     let err = identity_error(watch.held_by(&kernel, &kq, NO_PROCESS));
-    assert!(err.to_string().contains("kinfo_proc refused"), "{err}");
+    assert!(err.to_string().contains("kinfo_proc"), "{err}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EPERM), "{err}");
 }
 
 /// A refused re-read after the registration is an error carrying its errno.

@@ -6,11 +6,11 @@
 //! | Platform | Token | Survives a reboot? |
 //! |---|---|---|
 //! | Windows | creation `FILETIME` | yes — absolute 100 ns ticks since 1601 |
-//! | macOS | `kinfo_proc` start µs | yes — absolute µs since 1970 |
+//! | macOS | `p_uniqueid` | **no** — the counter restarts each boot |
 //! | Linux, `"pidfs"` | the pidfd's inode (Linux 6.9+) | **no** — the counter restarts each boot |
 //! | Linux, `"ticks"` | `/proc` `starttime` jiffies | **no** — counted from boot |
 //!
-//! A naively-serialized Linux token therefore aliases onto whichever process occupies that
+//! A naively-serialized Linux or macOS token therefore aliases onto whichever process occupies that
 //! pid after a reboot, reintroducing exactly the pid-reuse hazard `ProcessId` exists to
 //! remove — and doing it silently, because the holder believes they have a strong identity.
 //! The two Linux kinds are not comparable with each other either, so a record names its kind.
@@ -25,9 +25,9 @@
 //! [`ProcessId::is_alive`](super::ProcessId::is_alive) for that.
 //!
 //! A record is meaningful only on the machine, boot session, and pid namespace that
-//! produced it. Nothing stops you copying one elsewhere; on Linux it is rejected by the
-//! boot identifier, and on Windows/macOS it would have to collide on both the pid and an
-//! absolute sub-microsecond creation timestamp to be accepted at all.
+//! produced it. Nothing stops you copying one elsewhere; on Linux and macOS it is rejected by
+//! the boot identifier, and on Windows it would have to collide on both the pid and an
+//! absolute creation timestamp to be accepted at all.
 
 use crate::error::{Error, RecordErrorKind};
 
@@ -36,7 +36,7 @@ use super::{backend, Key, ProcessId, RawPid};
 /// The record format this build writes. A reader rejects any version it does not know,
 /// so a future bump can change the fields' meaning safely. Within a version, changes are
 /// additive only: a reader ignores fields it does not recognise.
-pub const RECORD_VERSION: u32 = 2;
+pub const RECORD_VERSION: u32 = 3;
 
 /// The OS a persisted identity was produced on. Start tokens are not comparable across
 /// platforms, so this tag is checked before anything else about the token.
@@ -216,8 +216,8 @@ pub struct ProcessIdRecord {
     /// represent, and a silently-rounded token is exactly the aliasing this type prevents.
     #[cfg_attr(feature = "serde", serde(with = "token_str"))]
     pub token: u64,
-    /// Linux: `/proc/sys/kernel/random/boot_id`, the boot the token is counted from.
-    /// `None` on Windows and macOS, whose tokens are absolute.
+    /// The boot the token is counted from: on Linux `/proc/sys/kernel/random/boot_id`, on macOS
+    /// the `kern.bootsessionuuid` sysctl. `None` on Windows, whose tokens are absolute.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub boot_id: Option<String>,
     /// Linux: the inode of `/proc/self/ns/pid`, naming the pid namespace `pid` is in.
@@ -235,8 +235,8 @@ pub struct ProcessIdRecord {
     pub token_kind: Option<TokenKind>,
 }
 
-/// The live session a token has to belong to, as read from THIS host. Empty on platforms
-/// whose token is an absolute timestamp and therefore self-scoping.
+/// The live session a token has to belong to, as read from THIS host. Empty on Windows, whose
+/// token is an absolute timestamp and therefore self-scoping.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Scope {
     pub(crate) boot_id: Option<String>,
@@ -244,14 +244,13 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    /// Consumed only by the Windows and macOS backends, whose tokens are absolute and so
-    /// need no scope; the Linux backend builds a populated `Scope` directly. Dead on a
-    /// Linux build, which is the platform the `-D warnings` lint job runs on.
+    /// Consumed only by the Windows backend, whose tokens are absolute and so need no scope;
+    /// the Linux and macOS backends build a populated `Scope` directly.
     #[cfg_attr(
-        target_os = "linux",
+        not(windows),
         allow(
             dead_code,
-            reason = "only the Windows/macOS backends call this; the Linux backend builds a populated Scope directly"
+            reason = "only the Windows backend calls this; the Linux and macOS backends build a populated Scope"
         )
     )]
     pub(crate) fn none() -> Scope {
@@ -397,8 +396,8 @@ impl ProcessId {
     /// This identity in persistable form. Restore it with `ProcessId::try_from`.
     ///
     /// `Err` only when this host cannot describe its own boot session — on Linux, `/proc`
-    /// not being mounted. Emitting a record that could never be validated would be worse
-    /// than failing here.
+    /// not being mounted; on macOS, the `kern.bootsessionuuid` sysctl failing. Emitting a record
+    /// that could never be validated would be worse than failing here.
     pub fn to_record(&self) -> Result<ProcessIdRecord, Error> {
         record_from(self, backend::session_scope())
     }

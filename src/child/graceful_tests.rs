@@ -90,7 +90,7 @@ fn cleanup(child: &mut crate::Child) {
 
 // A watch failure must not strand the tree between the soft signal and the hard sweep: the
 // sweep and reap still run, then the watch error surfaces. The reap is proven by identity on
-// all Unix — procfs and `sysctl KERN_PROC` are both zombie-inclusive, so a swept-but-unreaped
+// all Unix — procfs and `proc_pidinfo` (`arg = 1`) are both zombie-inclusive, so a swept-but-unreaped
 // root would still be exists()-visible. (Windows runs the same body but skips that assert:
 // exists() stays true there while `child` still holds the process handle.)
 #[skuld::test]
@@ -118,7 +118,7 @@ fn graceful_tree_watch_error_still_sweeps_and_reaps() {
 // The LONE-path twin of the same invariant (Unix-gated: graceful_shutdown is Unsupported on
 // Windows before the watch runs). With the old `wait_timeout(grace)?` shape the child would
 // die by our SIGTERM but stay a zombie — `exists()` catches exactly that on all Unix
-// (procfs / `sysctl KERN_PROC` are both zombie-inclusive).
+// (procfs / `proc_pidinfo` with `arg = 1` are both zombie-inclusive).
 #[cfg(unix)]
 #[skuld::test]
 fn graceful_lone_watch_error_still_escalates_and_reaps() {

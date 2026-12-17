@@ -72,8 +72,8 @@ fn push_denied_sample_caps_at_the_limit() {
 /// This is the only edge that can be asserted unconditionally: `proc_pidinfo` on SELF is
 /// always permitted, so `ppid_of(getpid())` cannot be denied. A broader assertion — every
 /// same-uid pid in the listing has an edge — would be flaky, because a same-uid process
-/// that exits between the two calls is a legitimate ESRCH drop. The EPERM gap that bounds
-/// this layer is pinned separately, in `ppid_of_resolves_a_different_users_process_via_the_sysctl_fallback`.
+/// that exits between the two calls is a legitimate ESRCH drop. Another user's process is
+/// `ppid_of_reads_a_different_users_process`.
 ///
 /// `parent_id()` is read both before and after `process_parents()`, and either is accepted:
 /// nothing holds this process's real parent fixed across the call, so a single read compared
@@ -93,33 +93,24 @@ fn parents_contains_this_process_edge() {
     );
 }
 
-/// The EPERM gap the module docs traced is now CLOSED for this case: pid 1 (launchd) is
-/// guaranteed to exist and, outside a root process, guaranteed to be owned by a different
-/// (root) user - a deterministic trigger for the sysctl fallback without spawning a
-/// cross-uid process. Its real ppid is 0 (the kernel) on every macOS version - a case
-/// `identity::macos::trusted_ppid`'s "`e_ppid == 0` is never trusted" rule exempts by pid
-/// (with pid 0's) rather than discards (see that function's doc).
+/// pid 1 (launchd) is guaranteed to exist and, outside a root process, to be owned by another
+/// (root) user, whose flavor-3 record the kernel refuses: its parent is read from flavor 13, which
+/// answers for any user. Its real ppid is 0 (the kernel) on every macOS version.
 ///
-/// The precondition assertion is load-bearing, not decoration: the whole point of this test
-/// is that the FALLBACK resolves pid 1, but whether the fallback is even reached depends
-/// entirely on the runner's privilege - root's `proc_pidinfo(1, ..)` succeeds outright, so a
-/// privileged run (a root run on a dev VM, or a root CI container — this file only ever builds
-/// for macOS, so never the Linux cgroup lane) would satisfy `Found(0)` via the PRIMARY path alone
-/// and never exercise the fallback at all, leaving this test green while silently testing
-/// nothing. Asserting non-root up front makes that case fail loudly instead.
+/// The precondition assertion is load-bearing: a root run reads every process as its own user's,
+/// and would pass without reading another user's process.
 #[skuld::test]
-fn ppid_of_resolves_a_different_users_process_via_the_sysctl_fallback() {
+fn ppid_of_reads_a_different_users_process() {
     // SAFETY: geteuid takes no arguments and cannot fail.
     assert_ne!(
         unsafe { libc::geteuid() },
         0,
-        "this test's claim only holds if proc_pidinfo(1, ..) is actually denied, forcing the \
-         sysctl fallback - re-run as a non-root user"
+        "this test reads another user's process only without root - re-run as a non-root user"
     );
     assert_eq!(
         ppid_of(&HostKernel, 1),
         Resolved::Found(0),
-        "pid 1 (launchd)'s parent is the kernel (ppid 0), resolvable via the sysctl fallback"
+        "pid 1 (launchd)'s parent is the kernel (ppid 0)"
     );
 }
 
@@ -195,22 +186,13 @@ fn snapshot_is_an_empty_blind_pass_when_the_listing_fails() {
 /// left, and the host's pids have no rows); a non-positive pid is joined.
 #[skuld::test]
 fn the_snapshot_joins_the_list_the_kernel_states() {
-    use crate::identity::Kernel;
-    let me = std::process::id() as libc::c_int;
-    let Ok(record) = HostKernel.bsd_info(me as u32) else {
-        panic!("this process has a record");
-    };
-    let with_parent = |ppid| {
-        let mut record = record;
-        record.pbi_ppid = ppid;
-        Ok(record)
-    };
+    use crate::identity::short_info;
     let listing = [0, -1, 100, 200];
     let stated = || {
         FakeKernel::new()
             .on_pids(Ok(&listing))
-            .on_bsd_info(100, with_parent(7))
-            .on_bsd_info(200, with_parent(100))
+            .on_record(100, 1_000, short_info(7, libc::SRUN))
+            .on_record(200, 2_000, short_info(100, libc::SRUN))
     };
 
     let kernel = stated();
@@ -223,29 +205,4 @@ fn the_snapshot_joins_the_list_the_kernel_states() {
     let kernel = stated();
     assert_eq!(snapshot(&kernel), (vec![100, 200], vec![(100, 7), (200, 100)], 0));
     assert!(kernel.all_rows_taken());
-}
-
-/// `fork()` in progress is transient: it resolves inside the read, so it is neither a denial nor
-/// an error. Mutant: "transient counted as denied".
-#[skuld::test]
-fn a_fork_in_progress_resolves_and_is_not_counted_as_denied() {
-    use crate::identity::Kernel;
-    let me = std::process::id() as libc::c_int;
-    let Ok(record) = HostKernel.bsd_info(me as u32) else {
-        panic!("this process has a record");
-    };
-    let with_parent = |ppid| {
-        let mut record = record;
-        record.pbi_ppid = ppid;
-        Ok(record)
-    };
-    // The record states parent `0` twice, then `1`, and the kernel has no other row: a fourth read
-    // would panic.
-    let kernel = FakeKernel::new()
-        .on_bsd_info(me as u32, with_parent(0))
-        .on_bsd_info(me as u32, with_parent(0))
-        .on_bsd_info(me as u32, with_parent(1));
-    let (edges, denied, _) = join_edges(&kernel, &[me]);
-    assert_eq!(denied, 0);
-    assert_eq!(edges, [(me as u32, 1)]);
 }

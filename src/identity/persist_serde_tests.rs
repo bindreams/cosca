@@ -8,7 +8,7 @@ use super::{Platform, ProcessIdRecord, TokenKind, RECORD_VERSION};
 
 fn windows_record() -> ProcessIdRecord {
     ProcessIdRecord {
-        version: 2,
+        version: 3,
         platform: Platform::Windows,
         pid: 4242,
         // A real measured creation FILETIME, larger than 2^53.
@@ -21,7 +21,7 @@ fn windows_record() -> ProcessIdRecord {
 
 fn linux_record() -> ProcessIdRecord {
     ProcessIdRecord {
-        version: 2,
+        version: 3,
         platform: Platform::Linux,
         pid: 4242,
         token: 162_431_157,
@@ -31,10 +31,22 @@ fn linux_record() -> ProcessIdRecord {
     }
 }
 
+fn macos_record() -> ProcessIdRecord {
+    ProcessIdRecord {
+        version: 3,
+        platform: Platform::MacOs,
+        pid: 4242,
+        token: 1_830_442,
+        boot_id: Some("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into()),
+        pid_ns: None,
+        token_kind: None,
+    }
+}
+
 #[skuld::test]
-fn the_version_is_two() {
-    // The wire literals below hard-code v2; a bump must come with a format decision.
-    assert_eq!(RECORD_VERSION, 2);
+fn the_version_is_three() {
+    // The wire literals below hard-code v3; a bump must come with a format decision.
+    assert_eq!(RECORD_VERSION, 3);
 }
 
 #[skuld::test]
@@ -42,7 +54,7 @@ fn a_windows_record_serializes_to_the_documented_json() {
     let json = serde_json::to_string(&windows_record()).expect("serialize");
     assert_eq!(
         json,
-        r#"{"v":2,"platform":"windows","pid":4242,"token":"134301578477907396"}"#
+        r#"{"v":3,"platform":"windows","pid":4242,"token":"134301578477907396"}"#
     );
 }
 
@@ -51,25 +63,37 @@ fn a_linux_record_serializes_to_the_documented_json() {
     let json = serde_json::to_string(&linux_record()).expect("serialize");
     assert_eq!(
         json,
-        r#"{"v":2,"platform":"linux","pid":4242,"token":"162431157","boot_id":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"token_kind":"pidfs"}"#
+        r#"{"v":3,"platform":"linux","pid":4242,"token":"162431157","boot_id":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"token_kind":"pidfs"}"#
     );
 }
 
-/// A record the previous format wrote names no kind of token, and its token may be of either:
-/// it is refused as an unknown version, not guessed at.
+/// A macOS record carries the boot its unique id was counted in.
 #[skuld::test]
-fn a_version_one_record_is_refused() {
-    use crate::identity::ProcessId;
-    let json = format!(
-        r#"{{"v":1,"platform":"{}","pid":4242,"token":"162431157"}}"#,
-        Platform::current().as_str()
+fn a_macos_record_serializes_to_the_documented_json() {
+    let json = serde_json::to_string(&macos_record()).expect("serialize");
+    assert_eq!(
+        json,
+        r#"{"v":3,"platform":"macos","pid":4242,"token":"1830442","boot_id":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#
     );
-    let decoded: ProcessIdRecord = serde_json::from_str(&json).expect("a v1 record still decodes");
-    match ProcessId::try_from(&decoded) {
-        Err(crate::error::Error::IdentityRecord { kind, .. }) => {
-            assert_eq!(kind, crate::error::RecordErrorKind::UnknownVersion)
+}
+
+/// A record an earlier format wrote is refused as an unknown version, not guessed at: a v1 record
+/// names no kind of token, and a v2 macOS record's token is a start time, not a unique id.
+#[skuld::test]
+fn a_record_of_an_earlier_format_is_refused() {
+    use crate::identity::ProcessId;
+    for version in [1, 2] {
+        let json = format!(
+            r#"{{"v":{version},"platform":"{}","pid":4242,"token":"162431157"}}"#,
+            Platform::current().as_str()
+        );
+        let decoded: ProcessIdRecord = serde_json::from_str(&json).expect("an earlier record still decodes");
+        match ProcessId::try_from(&decoded) {
+            Err(crate::error::Error::IdentityRecord { kind, .. }) => {
+                assert_eq!(kind, crate::error::RecordErrorKind::UnknownVersion, "v{version}")
+            }
+            other => panic!("v{version}: expected UnknownVersion, got {other:?}"),
         }
-        other => panic!("expected UnknownVersion, got {other:?}"),
     }
 }
 
@@ -86,7 +110,7 @@ fn the_token_survives_json_without_precision_loss() {
 
 #[skuld::test]
 fn records_round_trip_through_json() {
-    for r in [windows_record(), linux_record()] {
+    for r in [windows_record(), linux_record(), macos_record()] {
         let json = serde_json::to_string(&r).expect("serialize");
         let back: ProcessIdRecord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, r);
@@ -105,7 +129,7 @@ fn an_unknown_platform_tag_decodes_rather_than_failing() {
 #[skuld::test]
 fn an_unknown_token_kind_decodes_rather_than_failing_and_round_trips() {
     // As the platform tag: a kind from a newer cosca must reach VALIDATION, which refuses it.
-    let json = r#"{"v":2,"platform":"linux","pid":7,"token":"99","token_kind":"tsc"}"#;
+    let json = r#"{"v":3,"platform":"linux","pid":7,"token":"99","token_kind":"tsc"}"#;
     let r: ProcessIdRecord = serde_json::from_str(json).expect("an unknown kind must still decode");
     assert_eq!(r.token_kind, Some(TokenKind::Other("tsc".into())));
     assert_eq!(serde_json::to_string(&r).expect("serialize"), json);

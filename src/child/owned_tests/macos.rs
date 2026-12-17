@@ -458,9 +458,14 @@ fn a_wait_on_a_child_a_tracer_attaches_to_late_is_woken_by_the_attach() {
     assert_eq!(outcome.expect("wait"), ChildWaitOutcome::Foreign(Foreign::Orphaned));
 }
 
-/// The `kinfo_proc` of the live process `pid`, which this process started and `tracer` holds.
-fn started_by_us_traced_by(pid: u32, tracer: u32) -> kinfo_proc {
-    kinfo_proc::of_host_held_by(pid, std::process::id() as libc::pid_t, tracer as libc::pid_t)
+/// `kernel`, stating that the live process `pid`, which this process started, is held by `tracer`:
+/// its `kinfo_proc` (the parent at the attach) and its flavor-13 record (the parent now).
+fn started_by_us_traced_by(kernel: FakeKernel<'static>, pid: u32, tracer: u32) -> FakeKernel<'static> {
+    kernel
+        .on_every_kinfo(pid, move || {
+            kinfo_proc::of_host_attached(pid, std::process::id() as libc::pid_t)
+        })
+        .on_every_short_bsd(pid, move || Ok(short_info_held_by(pid, tracer, 0)))
 }
 
 /// A tracer that is itself traced: XNU sends its `NOTE_EXIT` only to its own tracer, and its exit
@@ -483,8 +488,7 @@ fn a_wait_on_a_child_whose_tracer_is_traced_is_woken_by_that_tracers_exit() {
     let outer = blocker();
     let (tracer_pid, outer_pid) = (tracer.id(), outer.id());
     let holder = Arc::new(AtomicU32::new(tracer_pid));
-    let kernel =
-        held_by_whom(pid, &holder).on_every_kinfo(tracer_pid, move || started_by_us_traced_by(tracer_pid, outer_pid));
+    let kernel = started_by_us_traced_by(held_by_whom(pid, &holder), tracer_pid, outer_pid);
     let owned = watch(kernel, pid, unique);
     let (_rounds, looks) = on_rounds(move |round| {
         if round != 0 {
@@ -520,8 +524,7 @@ fn a_wait_on_a_child_whose_tracer_is_exiting_at_launchd_peeks_again_on_a_backoff
     let tracer = blocker();
     let tracer_pid = tracer.id();
     let holder = Arc::new(AtomicU32::new(tracer_pid));
-    let kernel =
-        held_by_whom(pid, &holder).on_every_kinfo(tracer_pid, move || started_by_us_traced_by(tracer_pid, LAUNCHD));
+    let kernel = started_by_us_traced_by(held_by_whom(pid, &holder), tracer_pid, LAUNCHD);
     let owned = watch(kernel, pid, unique);
     // The first pause is the wait's own backoff: the child's parent read answers launchd after it.
     let _pause = crate::wait::block_probe::on_pause({

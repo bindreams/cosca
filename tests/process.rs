@@ -272,7 +272,7 @@ fn foreign_kill_terminates_the_process() {
     p.kill().expect("second kill on a dead process must be Ok");
 }
 
-// pid 1 is root-owned, resolvable on Linux (procfs) and macOS (sysctl), and a non-root `SIGKILL`
+// pid 1 is root-owned, resolvable on Linux (procfs) and macOS (`proc_pidinfo`), and a non-root `SIGKILL`
 // to it is refused with `EPERM`, which `Process::kill` must surface as `Err`, not swallow into
 // `Ok`. The precondition keeps this off root, where the signal could land.
 #[cfg(unix)]
@@ -323,7 +323,7 @@ fn is_alive_is_false_for_a_real_zombie() {
         "an exited-but-unreaped child is a zombie => not alive"
     );
     // exists() is zombie-inclusive on ALL Unixes: Linux `/proc` persists, and macOS
-    // resolves zombies via `sysctl KERN_PROC` (identity.rs).
+    // resolves zombies via `proc_pidinfo` with `arg = 1` (identity.rs).
     assert_eq!(
         p.id().exists(),
         cosca::identity::Existence::Present,

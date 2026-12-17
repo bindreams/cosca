@@ -1,45 +1,26 @@
-//! `sysctl(KERN_PROC_PID)` / `kinfo_proc` — the BSD interface that resolves EPERM-hidden
-//! cross-user processes (libproc's `PROC_PIDTBSDINFO` does not), and reads a zombie's `p_stat`
-//! and `p_flag`. libc has no apple
-//! definition for these structs, so this is a minimal faithful local one. Only
-//! `p_un.p_starttime`, `p_flag`, `p_stat`, `p_oppid` and `eproc.e_ppid` are read, and in tests `eproc.e_jobc`;
-//! everything else is layout.
-//! Layout is triple-checked: the compile-time size tripwires below, the kernel-size oracle,
-//! and the token-vs-libproc / ppid-vs-libproc oracles (kinfo_tests.rs).
+//! `sysctl(KERN_PROC_PID)` / `kinfo_proc`: the one interface with `p_oppid`, the parent a process had
+//! when a tracer attached. libc has no apple definition for these structs, so this is a minimal
+//! faithful local one. Only `p_un.p_starttime` and `p_flag` (by the process-group listing) and
+//! `p_oppid` are read, and in tests `p_stat` and `eproc.e_jobc`; everything else is layout. Layout is
+//! checked by the compile-time size tripwires below, the kernel-size oracle (kinfo_tests.rs), and the
+//! `origin` and `link` tests, which read `p_oppid` of real processes.
 
 use super::super::{RawPid, Resolved};
 #[cfg(test)]
 use super::kernel::Kernel;
+
+/// The sysctl's contract-violation disposition, for an errno it does not expect or a record of
+/// another size: trace FIRST (so the warn executes in every build mode), then the debug tripwire.
+fn contract_violation(what: std::fmt::Arguments<'_>) {
+    log::warn!("{what}");
+    debug_assert!(false, "{what}");
+}
 
 /// `struct kinfo_proc` (LP64): `extern_proc` head + opaque `eproc` tail.
 #[repr(C)]
 pub(crate) struct kinfo_proc {
     pub(crate) kp_proc: extern_proc,
     kp_eproc: [u8; 352],
-}
-
-impl kinfo_proc {
-    /// Byte offset of `eproc.e_ppid` within the opaque `kp_eproc` tail (`struct eproc`:
-    /// `e_paddr` + `e_sess` pointers, then `struct _pcred e_pcred`, `struct _ucred e_ucred`,
-    /// `struct vmspace e_vm`, then `e_ppid`). Determined two ways before landing here — an
-    /// `offsetof` probe compiled against Apple's real `sys/sysctl.h`, and a live `sysctl`
-    /// call compared against `getppid()` — and re-checked on every test run by
-    /// `sysctl_e_ppid_matches_libproc_across_the_live_process_table` (kinfo_tests.rs), the
-    /// permanent oracle: a future SDK layout drift fails that test rather than silently
-    /// misreading ppids.
-    const E_PPID_OFFSET: usize = 264;
-
-    /// `eproc.e_ppid` — the parent pid the kernel recorded in this snapshot. A checked-offset
-    /// read rather than fielding the rest of `eproc`: nothing else in it is needed, and every
-    /// additional fielded sub-struct (`_pcred`, `_ucred`, `vmspace`, ...) would be more
-    /// hand-copied kernel ABI to keep in sync for zero benefit (see the module doc).
-    pub(super) fn e_ppid(&self) -> libc::pid_t {
-        const LEN: usize = std::mem::size_of::<libc::pid_t>();
-        let bytes: [u8; LEN] = self.kp_eproc[kinfo_proc::E_PPID_OFFSET..kinfo_proc::E_PPID_OFFSET + LEN]
-            .try_into()
-            .expect("kp_eproc is 352 bytes; E_PPID_OFFSET + LEN fits with room to spare (see the tripwire below)");
-        libc::pid_t::from_ne_bytes(bytes)
-    }
 }
 
 /// `e_jobc` is read by the tracer helper's tests (`test_support::tracer_tests`) for their
@@ -57,26 +38,16 @@ impl kinfo_proc {
         i16::from_ne_bytes(self.kp_eproc[at..at + 2].try_into().expect("2 bytes"))
     }
 
-    fn set_e_ppid(&mut self, ppid: libc::pid_t) {
-        let at = kinfo_proc::E_PPID_OFFSET;
-        self.kp_eproc[at..at + std::mem::size_of::<libc::pid_t>()].copy_from_slice(&ppid.to_ne_bytes());
-    }
-
     /// The host's record of the live process `pid`, stating the parent it had when a tracer attached
-    /// (`oppid`) and the parent it has now (`ppid`).
-    pub(crate) fn of_host_held_by(pid: RawPid, oppid: libc::pid_t, ppid: libc::pid_t) -> kinfo_proc {
+    /// (`oppid`).
+    pub(crate) fn of_host_attached(pid: RawPid, oppid: libc::pid_t) -> kinfo_proc {
         let (Resolved::Found(mut record), _) = super::kernel::HostKernel.kinfo(pid) else {
             panic!("pid {pid} is live and has a kinfo_proc");
         };
         record.kp_proc.p_oppid = oppid;
-        record.set_e_ppid(ppid);
         record
     }
 }
-
-// E_PPID_OFFSET must stay inside the opaque tail it reads from - a compile-time companion to
-// the two size tripwires below, same reasoning.
-const _: () = assert!(kinfo_proc::E_PPID_OFFSET + std::mem::size_of::<libc::pid_t>() <= 352);
 
 /// `struct extern_proc` (LP64 user copy, from XNU's proc.h). Kernel pointers are
 /// represented as `u64` (they are opaque user_addr_t values in the sysctl copy).
@@ -156,45 +127,14 @@ const _: () = assert!(std::mem::size_of::<extern_proc>() == 296);
 /// it from a process-group signal alongside — but independently of — `initproc` (pid 1),
 /// confirmed against xnu's own `bsd/kern/kern_sig.c`. `containment::unix::group` restates
 /// both exclusions (`excluded_from_sigkill_resend`). `kinfo_tests.rs` cross-checks this bit's
-/// value against a second, independently-issued sysctl query and, where a live process allows
-/// it, `proc_pidinfo`'s own `PROC_FLAG_SYSTEM` bit.
+/// value against a second, independently-issued sysctl query.
 pub(crate) const P_SYSTEM: libc::c_int = 0x00000200;
 
 /// `kinfo_proc`'s `p_flag` bit for a process that has begun to exit: `#define P_WEXIT
 /// 0x00002000` in the SDK's `usr/include/sys/proc.h`. XNU sets it from `P_LEXIT`, which is never
-/// cleared. It shows before the process's children are reparented (measured on macOS 15.7.9, 15.8.2 and
-/// 26.7.2; 14, the floor, is not measurable on CI), so a read that finds it clear met a process none of
-/// whose children its exit had moved.
+/// cleared. Read by the tracer helper's tests.
+#[cfg(test)]
 pub(crate) const P_WEXIT: libc::c_int = 0x0000_2000;
-
-/// How far a process's exit has gone, as `kinfo_proc` or `PROC_PIDT_SHORTBSDINFO` shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExitState {
-    /// `P_LEXIT` is clear and the process is not a zombie.
-    Running,
-    /// `P_LEXIT` is set (`P_WEXIT`, `PROC_FLAG_INEXIT`) and the process is not yet a zombie.
-    Exiting,
-    /// `p_stat` is `SZOMB`: exited and not reaped.
-    Zombie,
-}
-
-/// The [`ExitState`] of a process that `kinfo_proc` shows with `p_stat` and `p_flag`. A zombie is
-/// a zombie whether or not `P_WEXIT` shows (XNU sets `P_LEXIT` first, but the state is the stronger
-/// fact).
-pub(crate) fn exit_state(p_stat: libc::c_char, p_flag: libc::c_int) -> ExitState {
-    if p_stat as u32 == libc::SZOMB {
-        ExitState::Zombie
-    } else if p_flag & P_WEXIT != 0 {
-        ExitState::Exiting
-    } else {
-        ExitState::Running
-    }
-}
-
-/// Whether the exit has begun: [`ExitState::Exiting`] or [`ExitState::Zombie`].
-pub(crate) fn exit_begun(p_stat: libc::c_char, p_flag: libc::c_int) -> bool {
-    exit_state(p_stat, p_flag) != ExitState::Running
-}
 
 /// [`Kernel::kinfo`] as the host kernel answers it: the `sysctl` itself, with the failure that left
 /// the read `Unknown`.
@@ -230,7 +170,7 @@ pub(super) fn host_kinfo(pid: RawPid) -> (Resolved<kinfo_proc>, Option<std::io::
                 (Resolved::Unknown, Some(e))
             }
             SysctlOutcome::Violation { message, error } => {
-                super::contract_violation(format_args!("{message}"));
+                contract_violation(format_args!("{message}"));
                 (Resolved::Unknown, Some(error))
             }
             SysctlOutcome::Record => (Resolved::Found(info), None),
