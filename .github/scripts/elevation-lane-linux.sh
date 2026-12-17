@@ -8,7 +8,10 @@
 # The lane apt-installs polkitd, pkexec and opendoas (and what they pull in), runs `apt-get update`, and writes
 # /etc/doas.conf. `--record` saves, in $RUNNER_TEMP, every package whose dpkg status is not `not-installed` (so
 # half-installed and `rc` packages count) with its version and status, /var/lib/apt/lists, and the current
-# /etc/doas.conf (or that there is none).
+# /etc/doas.conf (or that there is none). It is built in a private directory beside the record and moved into place when
+# complete, so a run cut off midway leaves no partial record and the next `--record` succeeds; an existing record makes
+# `--record` refuse. `--cleanup` likewise moves the record aside before deleting it, so the record is complete or absent.
+# Leftover `$state.*` directories are never read.
 #
 # `--cleanup` puts all of that back:
 # - it purges every package that is new, but first simulates the purge and refuses it if it would remove a package that
@@ -53,14 +56,17 @@ case "$2" in
         echo "$state exists, so a record was already made (a second would save the lane's own changes)" >&2
         exit 1
     fi
-    mkdir "$state"
+    # The record is built beside `$state` and moved into place when complete, so `$state` never holds a partial one. A
+    # `$state.XXXXXX` left by a cut-off run is never read.
+    building="$(mktemp -d "$state.XXXXXX")"
     snapshot
-    printf '%s\n' "$now" >"$state/before"
-    sudo cp -a "$apt_lists" "$state/lists"
+    printf '%s\n' "$now" >"$building/before"
+    sudo cp -a "$apt_lists" "$building/lists"
     if [[ -e "$doas_conf" ]]; then
-        sudo cp -p "$doas_conf" "$state/doas.conf"
+        sudo cp -p "$doas_conf" "$building/doas.conf"
     fi
-    : >"$state/done"
+    : >"$building/done"
+    mv -T -- "$building" "$state"
     ;;
 --cleanup)
     if [[ ! -e "$state/done" ]]; then
@@ -129,7 +135,10 @@ case "$2" in
     if ((failed)); then
         exit 1
     fi
-    sudo rm -r --one-file-system -- "${state:?}"
+    # Moved aside first, so a run cut off while deleting leaves `$state` absent, not half-deleted and without `done`.
+    gone="$(mktemp -d "$state.gone.XXXXXX")"
+    mv -T -- "$state" "$gone"
+    sudo rm -r --one-file-system -- "${gone:?}"
     ;;
 *)
     echo "usage: $0 --this-machine-is-disposable (--record | --cleanup)" >&2
