@@ -766,7 +766,7 @@ fn members_an_earlier_kill_left_are_killed_again_by_identity_or_reported_again()
         descendant.pid(),
         &["identity could not be read: pidfd_open"],
     );
-    assert_eq!(sends.by_identity(), [], "nothing was sent to it");
+    assert_eq!(sends.entries(), [], "nothing was sent to it");
 
     let unread = Left::Unread {
         pid: descendant.pid(),
@@ -783,7 +783,7 @@ fn members_an_earlier_kill_left_are_killed_again_by_identity_or_reported_again()
         descendant.pid(),
         &["its identity could not be read"],
     );
-    assert_eq!(sends.by_identity(), [], "nothing is sent by a bare pid");
+    assert_eq!(sends.entries(), [], "nothing is sent by a bare pid");
     release(child);
 }
 

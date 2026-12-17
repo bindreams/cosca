@@ -66,7 +66,7 @@ fn assert_each_send_follows_its_check(steps: &[OrderedStep]) {
         let needs_check = matches!(
             step,
             OrderedStep::Group(GroupStep::Group(Route::Number, _) | GroupStep::Leader(Route::Number, _))
-                | OrderedStep::Identity(_, libc::SIGKILL)
+                | OrderedStep::Process(_, libc::SIGKILL)
         );
         if needs_check {
             assert!(
@@ -103,10 +103,10 @@ fn each_send_by_the_group_number_has_its_own_check_right_before_it() {
     // The leader is resent too when it had not yet exited from its own kill at the listing. A
     // resend is a send through the member's handle, which notes itself by identity.
     let resent: Vec<u32> = capture
-        .by_identity()
+        .entries()
         .into_iter()
-        .filter(|&(_, signo)| signo == libc::SIGKILL)
-        .map(|(pid, _)| pid)
+        .filter(|&(_, sig, _)| sig == crate::signal::Sig::Kill)
+        .map(|(pid, _, _)| pid)
         .collect();
     for member in members {
         assert_eq!(

@@ -200,7 +200,7 @@ pub(crate) fn send_pidfd(
         None => rustix::process::pidfd_send_signal(pidfd, sig.as_rustix()),
     };
     #[cfg(test)]
-    crate::send_log::record(pid.unwrap_or(0), sig, crate::send_log::Via::Pidfd);
+    crate::send_log::record(pid.unwrap_or(0), sig, crate::send_log::Via::Pidfd, 1);
     match sent {
         Ok(()) => Ok(Sent::Delivered),
         Err(rustix::io::Errno::SRCH) => {
@@ -258,11 +258,16 @@ pub(crate) fn via_audit_token(
         log::debug!("child {pid} is gone or its pid names another process; {sig} not sent");
         return Ok(Sent::Gone);
     };
-    let sent = signal_by_token(kernel, pid, unique, &mut idversion, sig);
-    // Every return of `signal_by_token` follows a send attempt, whatever it answered.
-    #[cfg(test)]
-    crate::send_log::record(pid, sig, crate::send_log::Via::Identity);
-    Ok(match sent? {
+    let sent = signal_by_token(
+        kernel,
+        pid,
+        unique,
+        &mut idversion,
+        sig,
+        #[cfg(test)]
+        crate::send_log::Via::Handle,
+    )?;
+    Ok(match sent {
         SignalByTokenOutcome::Delivered => Sent::Delivered,
         SignalByTokenOutcome::ExitedUnreaped | SignalByTokenOutcome::Exiting => Sent::Exited,
         SignalByTokenOutcome::Gone => Sent::Gone,

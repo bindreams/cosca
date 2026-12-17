@@ -290,11 +290,11 @@ fn kill_tree_leaves_alone_a_group_that_took_the_number_of_its_emptied_group(
     let root = child.pid();
     let capture = Capture::start();
     let result = child.kill_tree();
-    let sent = capture.by_identity();
+    let sent = capture.entries();
     armed.finish();
     result.expect("the tree is gone");
     assert!(
-        sent.iter().all(|&(pid, _)| pid == root),
+        sent.iter().all(|&(pid, _, _)| pid == root),
         "nothing was resent to a member: {sent:?}"
     );
 }

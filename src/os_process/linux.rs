@@ -45,11 +45,7 @@ impl<K: Kernel + Send> LinuxProcess<K> {
 
 impl<K: Kernel + Send> OsProcess for LinuxProcess<K> {
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
-        let sent = send_pidfd(self.pidfd.as_fd(), self.pid, sig);
-        // After the syscall, whatever it answered, as macOS's `send_with_token` records.
-        #[cfg(test)]
-        crate::send_log::record_by_identity(self.pid.unwrap_or(0), sig.as_libc());
-        sent.map_err(|e| Error::Io(std::io::Error::from(e)))
+        send_pidfd(self.pidfd.as_fd(), self.pid, sig).map_err(|e| Error::Io(std::io::Error::from(e)))
     }
 
     fn exited(&self) -> Result<Exit<'_>, Error> {

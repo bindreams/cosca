@@ -167,7 +167,7 @@ fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
     let seam = crate::signal::seams::kills_refused();
     #[cfg(not(test))]
     let seam: Option<i32> = None;
-    let sent = match seam {
+    match seam {
         Some(errno) => Err(errno),
         None => {
             let mut token = audit_token(pid, id_version);
@@ -177,10 +177,7 @@ fn send_with_token(pid: u32, id_version: i32, sig: Sig) -> Result<(), i32> {
                 errno => Err(errno),
             }
         }
-    };
-    #[cfg(test)]
-    crate::send_log::record_by_identity(pid, sig.as_libc());
-    sent
+    }
 }
 
 /// How [`signal_by_token`] ended.
@@ -237,8 +234,33 @@ pub(crate) fn signal_by_token(
     unique: u64,
     idversion: &mut i32,
     sig: Sig,
+    #[cfg(test)] via: crate::send_log::Via,
+) -> io::Result<SignalByTokenOutcome> {
+    #[cfg(test)]
+    {
+        let mut attempts = 0;
+        let outcome = send_until_settled(kernel, pid, unique, idversion, sig, &mut attempts);
+        crate::send_log::record(pid, sig, via, attempts);
+        outcome
+    }
+    #[cfg(not(test))]
+    send_until_settled(kernel, pid, unique, idversion, sig)
+}
+
+/// The loop of [`signal_by_token`]: sends until the process answers. A test counts the sends in `attempts`.
+fn send_until_settled(
+    kernel: &dyn Kernel,
+    pid: u32,
+    unique: u64,
+    idversion: &mut i32,
+    sig: Sig,
+    #[cfg(test)] attempts: &mut u32,
 ) -> io::Result<SignalByTokenOutcome> {
     loop {
+        #[cfg(test)]
+        {
+            *attempts += 1;
+        }
         match send_with_token(pid, *idversion, sig) {
             Ok(()) => return Ok(SignalByTokenOutcome::Delivered),
             Err(libc::ESRCH) => {}
@@ -305,7 +327,15 @@ impl<K: Kernel + Send> OsProcess for MacosProcess<K> {
             });
         }
         let mut idversion = self.idversion.load(Ordering::Relaxed);
-        let outcome = signal_by_token(&self.kernel, pid, self.unique, &mut idversion, sig);
+        let outcome = signal_by_token(
+            &self.kernel,
+            pid,
+            self.unique,
+            &mut idversion,
+            sig,
+            #[cfg(test)]
+            crate::send_log::Via::Identity,
+        );
         self.idversion.store(idversion, Ordering::Relaxed);
         match outcome.map_err(Error::Io)? {
             SignalByTokenOutcome::Delivered => Ok(Sent::Delivered),
