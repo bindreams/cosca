@@ -77,5 +77,8 @@ fn a_line_to_a_working_stderr_is_written() {
     drop(writer);
     let mut text = String::new();
     std::io::Read::read_to_string(&mut &reader, &mut text).expect("the line");
-    assert_eq!(text, "cosca-elevation-shim: exit 7\n");
+    assert_eq!(
+        text,
+        "cosca-elevation-shim: started with __COSCA_HELPER=elevation-shim: exit 7\n"
+    );
 }

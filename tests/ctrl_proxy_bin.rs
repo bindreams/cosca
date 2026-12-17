@@ -35,6 +35,8 @@ fn started_without_a_proxy_invocation_it_answers_usage() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.lines().count(), 1, "one line says why: {stderr:?}");
     assert!(stderr.starts_with("cosca-ctrl-proxy: "), "{stderr:?}");
+    // The variable is unset: nothing started this process as a helper, and the line does not say so.
+    assert!(!stderr.contains("started with"), "{stderr:?}");
 }
 
 /// A target that has no process: the executable runs `cosca::init_helpers()`, which answers for it, and

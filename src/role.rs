@@ -5,6 +5,8 @@
 //! Neutral on purpose: the roles' protocol modules import it, and [`init_helpers`](crate::init_helpers),
 //! which exits the process, is not for them to import.
 
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::io::Write;
 
@@ -29,18 +31,39 @@ pub(crate) const ROLES: &[&str] = &[CTRL_PROXY];
 /// as an answer.
 pub(crate) const UNKNOWN_HELPER_ROLE: i32 = 100;
 
-/// The name the elevation shim's stderr lines carry.
-#[cfg(unix)]
-pub(crate) const SHIM: &str = "cosca-elevation-shim";
-/// The name the console-event proxy's stderr lines carry.
-pub(crate) const PROXY: &str = "cosca-ctrl-proxy";
 /// The name a stderr line carries when the role is not known.
 pub(crate) const HELPER: &str = "cosca-helper";
 
-/// How a refusal says what made the process a helper: `started with __COSCA_HELPER=<value>`. Every refusal
-/// line begins with it. The value is escaped (a newline is `\n`), so a refusal is always one line.
-pub(crate) fn started_with(value: &std::ffi::OsStr) -> String {
-    format!("started with {HELPER_ENV}={}", value.to_string_lossy().escape_debug())
+/// A role a process was started in: the name its stderr lines carry, and the value of [`HELPER_ENV`] that
+/// started it. [`line`] writes both, so every line a helper writes while playing its role says what made it
+/// one.
+pub(crate) struct Role<'a> {
+    /// The name the role's stderr lines carry.
+    pub(crate) name: &'static str,
+    /// The value of [`HELPER_ENV`] that started the process.
+    value: Cow<'a, str>,
+}
+
+/// The elevation shim (Unix).
+#[cfg(unix)]
+pub(crate) const SHIM: Role<'static> = Role {
+    name: "cosca-elevation-shim",
+    value: Cow::Borrowed(ELEVATION_SHIM),
+};
+/// The console-event proxy.
+pub(crate) const PROXY: Role<'static> = Role {
+    name: "cosca-ctrl-proxy",
+    value: Cow::Borrowed(CTRL_PROXY),
+};
+
+impl<'a> Role<'a> {
+    /// The role `value` names when this build has none: its lines carry the name [`HELPER`].
+    pub(crate) fn unknown(value: &'a OsStr) -> Self {
+        Role {
+            name: HELPER,
+            value: value.to_string_lossy(),
+        }
+    }
 }
 
 /// Decimal digits only: no sign, no whitespace, no leading zero, so a number has one encoding. The
@@ -52,8 +75,25 @@ pub(crate) fn decimal<T: std::str::FromStr>(a: &[u8]) -> Option<T> {
     std::str::from_utf8(a).ok()?.parse().ok()
 }
 
-/// Writes `<role>: <args>` and a newline to stderr, `role` being [`SHIM`], [`PROXY`] or [`HELPER`]. A failure
-/// is ignored: whether the caller's stderr still exists is not the role's to decide.
+/// Writes `<name>: started with __COSCA_HELPER=<value>: <args>` and a newline to stderr. The value is escaped
+/// (a newline is `\n`), so a line is always one line. Every line a process writes while playing `role` goes
+/// through here, whatever step of its run wrote it; the one that does not is [`unstarted_line`].
+pub(crate) fn line(role: Role<'_>, args: Arguments<'_>) {
+    write_line(
+        role.name,
+        format_args!("started with {HELPER_ENV}={}: {args}", role.value.escape_debug()),
+    );
+}
+
+/// Writes `<name>: <args>` and a newline to stderr, for a process that was *not* started in `role`: the
+/// `cosca-ctrl-proxy` executable run by hand, where the variable is unset and a line saying it started the
+/// process would be false.
+pub(crate) fn unstarted_line(role: Role<'_>, args: Arguments<'_>) {
+    write_line(role.name, args);
+}
+
+/// Writes `<name>: <args>` and a newline to stderr. A failure is ignored: whether the caller's stderr
+/// still exists is not the role's to decide.
 ///
 /// On Unix a closed pipe must not raise `SIGPIPE`: the shim catches the signals that would end it,
 /// and a caught one stops the program. `SIGPIPE` is blocked in this thread for the write. Linux
@@ -61,7 +101,7 @@ pub(crate) fn decimal<T: std::str::FromStr>(a: &[u8]) -> Option<T> {
 /// that way, and it is taken off the queue here, whatever the signal's disposition. Windows has no
 /// such signal.
 #[cfg(unix)]
-pub(crate) fn line(role: &str, args: Arguments<'_>) {
+fn write_line(name: &str, args: Arguments<'_>) {
     // SAFETY: all-zero sets are valid out-parameters; `sigemptyset` and `sigaddset` initialise `pipe`.
     let (pipe, previous) = unsafe {
         let mut pipe: libc::sigset_t = std::mem::zeroed();
@@ -72,7 +112,7 @@ pub(crate) fn line(role: &str, args: Arguments<'_>) {
         debug_assert_eq!(blocked, 0, "pthread_sigmask(SIG_BLOCK)");
         (pipe, previous)
     };
-    let written = writeln!(std::io::stderr(), "{role}: {args}");
+    let written = writeln!(std::io::stderr(), "{name}: {args}");
     if written.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
         take_pending_sigpipe(&pipe);
     }
@@ -82,8 +122,8 @@ pub(crate) fn line(role: &str, args: Arguments<'_>) {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn line(role: &str, args: Arguments<'_>) {
-    _ = writeln!(std::io::stderr(), "{role}: {args}");
+fn write_line(name: &str, args: Arguments<'_>) {
+    _ = writeln!(std::io::stderr(), "{name}: {args}");
 }
 
 /// Removes the `SIGPIPE` the failed write raised at this thread. It is pending already, and `SIGPIPE`

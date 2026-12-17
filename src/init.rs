@@ -26,9 +26,9 @@ static HELPERS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// By the environment variable `__COSCA_HELPER`, which names the role: `ctrl-proxy`, or, on Unix,
 /// `elevation-shim`. Cosca sets it on the helper's command; it is not for setting by hand. A process that
 /// is started with it set never runs as the program: it plays the role the value names, or, for a role
-/// this build does not have or arguments the role cannot use, writes one line to stderr (it names
-/// `__COSCA_HELPER=<value>`, so a person who finds a program exiting learns why) and exits
-/// with an error code. Its arguments are the role's data and are read only once the variable has said so.
+/// this build does not have or arguments the role cannot use, writes one line to stderr and exits
+/// with an error code. Every line a helper writes while it plays its role begins `<name>: started with
+/// __COSCA_HELPER=<value>: `, so a person who finds a program exiting learns why. Its arguments are the role's data and are read only once the variable has said so.
 ///
 /// A program's own arguments never decide it: a program whose first argument is `--cosca-ctrl-proxy` or
 /// `--cosca-elevation-shim=1` runs as itself.
@@ -58,7 +58,7 @@ pub fn init_helpers() {
 #[doc(hidden)]
 pub fn ctrl_proxy_main() -> ! {
     init_helpers();
-    role::line(
+    role::unstarted_line(
         role::PROXY,
         format_args!(
             "this is a helper that cosca starts, with {}={} set; run by hand it does nothing",
@@ -115,10 +115,9 @@ fn play(
     if helper != role::CTRL_PROXY {
         let answer = role::UNKNOWN_HELPER_ROLE;
         role::line(
-            role::HELPER,
+            role::Role::unknown(helper),
             format_args!(
-                "{}: no such helper role in this build (it has {:?}); the program was not started (exit {answer})",
-                role::started_with(helper),
+                "no such helper role in this build (it has {:?}); the program was not started (exit {answer})",
                 role::ROLES
             ),
         );
@@ -136,8 +135,7 @@ fn run_proxy(argv: &[OsString]) -> i32 {
             role::line(
                 role::PROXY,
                 format_args!(
-                    "{}: {}; nothing was sent (exit {})",
-                    role::started_with(OsStr::new(role::CTRL_PROXY)),
+                    "{}; nothing was sent (exit {})",
                     crate::error::Report(&e),
                     answer.code()
                 ),
@@ -163,8 +161,7 @@ fn serve(_: &ProxyArgs) -> i32 {
     role::line(
         role::PROXY,
         format_args!(
-            "{}: this platform has no console-event proxy; nothing was sent (exit {})",
-            role::started_with(OsStr::new(role::CTRL_PROXY)),
+            "this platform has no console-event proxy; nothing was sent (exit {})",
             answer.code()
         ),
     );

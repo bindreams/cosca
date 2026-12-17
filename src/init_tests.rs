@@ -118,7 +118,7 @@ fn the_old_proxy_flag_without_the_variable_is_the_programs_own_argument() {
         assert_eq!(out.status.code(), Some(PROGRAM_RAN_EXIT), "{args:?}: {out:?}");
         assert!(stderr.starts_with(PROGRAM_RAN_LINE), "{args:?}: {stderr}");
         assert!(
-            !stderr.contains(&format!("{PROXY}: ")),
+            !stderr.contains(&format!("{}: ", PROXY.name)),
             "{args:?}: the proxy role did not run: {stderr}"
         );
     }
@@ -132,13 +132,15 @@ fn the_proxy_role_runs_the_proxy_where_there_is_one() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if cfg!(windows) {
         assert_eq!(out.status.code(), Some(ProxyAnswer::TargetGone.code()), "{out:?}");
+        // The answer's line is written while the process plays the role, so it says what started it too.
+        assert_names_the_variable(&stderr, PROXY.name, CTRL_PROXY);
     } else {
         assert_eq!(out.status.code(), Some(ProxyAnswer::NoProxyHere.code()), "{out:?}");
         assert!(
             stderr.contains("this platform has no console-event proxy"),
             "the refusal says why: {stderr}"
         );
-        assert_names_the_variable(&stderr, PROXY, CTRL_PROXY);
+        assert_names_the_variable(&stderr, PROXY.name, CTRL_PROXY);
     }
     assert_program_did_not_run(&out);
 }
@@ -153,7 +155,7 @@ fn the_variable_decides_whatever_the_arguments_are() {
     assert_eq!(out.status.code(), Some(ProxyAnswer::Usage.code()), "{out:?}");
     assert_program_did_not_run(&out);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_names_the_variable(&stderr, PROXY, CTRL_PROXY);
+    assert_names_the_variable(&stderr, PROXY.name, CTRL_PROXY);
 }
 
 /// Mutant: a malformed invocation is run, taken for a program's own arguments and ignored, or lets the
@@ -174,7 +176,7 @@ fn a_malformed_proxy_invocation_is_answered_usage_and_the_program_does_not_run()
         assert_eq!(out.status.code(), Some(ProxyAnswer::Usage.code()), "{args:?}: {out:?}");
         assert_program_did_not_run(&out);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_names_the_variable(&stderr, PROXY, CTRL_PROXY);
+        assert_names_the_variable(&stderr, PROXY.name, CTRL_PROXY);
     }
 }
 
@@ -186,7 +188,7 @@ fn another_protocol_version_is_answered_before_anything_runs() {
     let out = reexec(Some(CTRL_PROXY), &[&other, "1", "1", "break", "1"]);
     assert_eq!(out.status.code(), Some(ProxyAnswer::VersionMismatch.code()), "{out:?}");
     assert_program_did_not_run(&out);
-    assert_names_the_variable(&String::from_utf8_lossy(&out.stderr), PROXY, CTRL_PROXY);
+    assert_names_the_variable(&String::from_utf8_lossy(&out.stderr), PROXY.name, CTRL_PROXY);
 }
 
 /// A role this build does not have is refused with one line and a code that is no answer of either
@@ -281,13 +283,13 @@ fn the_shim_role_with_valid_arguments_is_the_shim() {
         INVOCATION
     };
     assert_eq!(out.status.code(), Some(want), "{out:?}");
-    assert!(stderr.starts_with(&format!("{SHIM}: ")), "{stderr}");
+    assert!(stderr.starts_with(&format!("{}: ", SHIM.name)), "{stderr}");
     if !cfg!(target_os = "linux") {
         // A platform without a shim names the variable, as the role's argument refusals do.
-        assert_names_the_variable(&stderr, SHIM, ELEVATION_SHIM);
+        assert_names_the_variable(&stderr, SHIM.name, ELEVATION_SHIM);
     }
     assert!(!stderr.contains("no such helper role"), "{stderr}");
-    assert!(!stderr.contains(&format!("{PROXY}: ")), "{stderr}");
+    assert!(!stderr.contains(&format!("{}: ", PROXY.name)), "{stderr}");
     assert_program_did_not_run(&out);
 }
 
@@ -314,7 +316,7 @@ fn the_shim_role_with_unusable_arguments_is_refused_and_the_program_does_not_run
         assert_eq!(out.status.code(), Some(INVOCATION), "{args:?}: {out:?}");
         assert_program_did_not_run(&out);
         assert_eq!(stderr.lines().count(), 1, "{args:?}: one line says why: {stderr:?}");
-        assert_names_the_variable(&stderr, SHIM, ELEVATION_SHIM);
+        assert_names_the_variable(&stderr, SHIM.name, ELEVATION_SHIM);
     }
 }
 
@@ -333,18 +335,18 @@ fn the_variable_names_the_one_role_that_runs() {
     let shim = reexec(Some(ELEVATION_SHIM), &shim_flag);
     let stderr = String::from_utf8_lossy(&shim.stderr);
     assert_eq!(shim.status.code(), Some(INVOCATION), "{shim:?}");
-    assert!(stderr.starts_with(&format!("{SHIM}: ")), "{stderr}");
+    assert!(stderr.starts_with(&format!("{}: ", SHIM.name)), "{stderr}");
     assert!(
-        !stderr.contains(&format!("{PROXY}: ")),
+        !stderr.contains(&format!("{}: ", PROXY.name)),
         "the proxy role did not run: {stderr}"
     );
 
     let proxy = reexec(Some(CTRL_PROXY), &shim_flag);
     let stderr = String::from_utf8_lossy(&proxy.stderr);
     assert_eq!(proxy.status.code(), Some(ProxyAnswer::Usage.code()), "{proxy:?}");
-    assert!(stderr.starts_with(&format!("{PROXY}: ")), "{stderr}");
+    assert!(stderr.starts_with(&format!("{}: ", PROXY.name)), "{stderr}");
     assert!(
-        !stderr.contains(&format!("{SHIM}: ")),
+        !stderr.contains(&format!("{}: ", SHIM.name)),
         "the shim role did not run: {stderr}"
     );
 }

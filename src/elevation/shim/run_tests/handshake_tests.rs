@@ -94,6 +94,12 @@ fn refusal_codes_and_stderr_lines() {
         if line {
             assert_eq!(lines.len(), 1, "code {code}: {}", done.stderr);
             assert!(lines[0].contains(&format!("(exit {code})")), "{}", done.stderr);
+            // Every line says what made the process a shim, wherever in its run it was written.
+            assert!(
+                lines[0].starts_with("cosca-elevation-shim: started with __COSCA_HELPER=elevation-shim: "),
+                "{}",
+                done.stderr
+            );
         } else {
             assert!(lines.is_empty(), "code {code}: {}", done.stderr);
         }
