@@ -888,12 +888,21 @@ impl Fixture {
 }
 
 /// The cgroup leaf of the child `pid` of a row that makes one, removed when dropped: the parent that
-/// made it is killed before its handle could remove it.
+/// made it is killed before its handle could remove it. The guard kills what is in the leaf, so a
+/// child that stayed in this process's cgroup, or one above it, fails the test instead: its guard
+/// would kill the whole run.
 #[cfg(target_os = "linux")]
 fn leaf_of(row: Row, pid: u32) -> Option<common::cgroup::LeafGuard> {
     match row.mode() {
         Some(ContainMode::Strongest | ContainMode::BestEffort) => {
-            Some(common::cgroup::LeafGuard::new(common::cgroup::cgroup_of(pid)))
+            let leaf = common::cgroup::cgroup_of(pid);
+            let own = common::cgroup::own_cgroup().expect("this process's cgroup");
+            assert!(
+                !own.starts_with(&leaf),
+                "{row:?}: the child's cgroup {leaf:?} is this process's own {own:?}, or one above it, \
+                 so its containment placed it in no leaf of its own"
+            );
+            Some(common::cgroup::LeafGuard::new(leaf))
         }
         _ => None,
     }

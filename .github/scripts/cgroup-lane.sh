@@ -15,8 +15,8 @@
 # apply and a cgroup may hold BOTH the test process and a child leaf. We move this shell into it and run the labelled
 # tests there (as root, in parallel) across the `--lib` unit-test binary (which carries the white-box
 # CgroupLeaf::wait_drained coverage in src/containment/cgroup/leaf_tests.rs, and with `tokio` the async spawn's
-# post-fork failure path), `spawn_io` and `tokio_io`. The tests assert CgroupV2/build a real leaf and FAIL LOUDLY if it
-# is unusable, never a silent skip.
+# post-fork failure path), `spawn_io`, `suspended` (its `linux_cgroup_*` tests) and `tokio_io`. The tests assert
+# CgroupV2/build a real leaf and FAIL LOUDLY if it is unusable, never a silent skip.
 #
 # The labels: `cgroup` (the CGROUP group, every test of `containment::cgroup`, and the tests labelled `cgroup`
 # explicitly; most use fake leaves and also run in the main lanes) and `namespaces` (the NAMESPACES group, which also
@@ -66,7 +66,7 @@ export COSCA_TEST_NAMESPACES=1 COSCA_TEST_NAMESPACES_CONSENT=1
 # For the namespace tests that also attach a foreign tracer; no other test here takes it.
 export COSCA_TEST_TRACER=1 COSCA_TEST_TRACER_CONSENT=1
 status=0
-SKULD_LABELS="(cgroup | namespaces) & !setuid" "$1" nextest run --archive-file "$2" --workspace-remap "$PWD" --profile ci-cgroup --no-capture --no-tests=fail -E "binary(cosca) | binary(spawn_io) | binary(tokio_io)" || status=1
+SKULD_LABELS="(cgroup | namespaces) & !setuid" "$1" nextest run --archive-file "$2" --workspace-remap "$PWD" --profile ci-cgroup --no-capture --no-tests=fail -E "binary(cosca) | binary(spawn_io) | binary(suspended) | binary(tokio_io)" || status=1
 # Hand the target dir back so later steps can write to it.
 chown -R "$3" "$PWD/target" || status=1
 exit "$status"
