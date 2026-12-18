@@ -43,38 +43,13 @@ pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32
 /// The descriptors open in the process `pid`, each with its kind (`proc_fdtype`'s name).
 #[cfg(target_os = "macos")]
 pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
-    const ENTRY: usize = std::mem::size_of::<libc::proc_fdinfo>();
-    let list = |buf: &mut Vec<libc::proc_fdinfo>| {
-        let size = libc::c_int::try_from(buf.len() * ENTRY).expect("the buffer's size fits a c_int");
-        // SAFETY: `buf` holds `size` bytes of `proc_fdinfo`; a null buffer of size 0 asks for the size.
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                if buf.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    buf.as_mut_ptr().cast()
-                },
-                size,
-            )
-        };
-        let n = usize::try_from(n)
-            .unwrap_or_else(|_| panic!("list the descriptors of {pid}: {}", std::io::Error::last_os_error()));
-        n / ENTRY
+    use crate::identity::DescriptorsOutcome;
+
+    let entries = match crate::identity::descriptors(pid as crate::identity::RawPid) {
+        DescriptorsOutcome::Found(entries) => entries,
+        DescriptorsOutcome::Gone => panic!("list the descriptors of {pid}: the process is gone"),
+        DescriptorsOutcome::Denied => panic!("list the descriptors of {pid}: the OS refused"),
     };
-    // The process is held by the test, so its table does not change between the two calls.
-    let wanted = list(&mut Vec::new());
-    let mut entries = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0
-        };
-        wanted
-    ];
-    let got = list(&mut entries);
-    entries.truncate(got);
     entries
         .into_iter()
         .map(|entry| {
