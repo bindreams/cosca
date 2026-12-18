@@ -140,8 +140,8 @@ pub(super) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {
         PeekOutcome::Foreign(f) => return Ok(Reap::Foreign(f)),
     }
     // Our own zombie's unique id, read before the first reap: the first reap does not change it
-    // (`proc_reparentlocked` in `kern_exit.c` returns early when the parent is unchanged),
-    // and the second peek checks it.
+    // (`proc_reparentlocked` in xnu-12377.121.6 `kern_exit.c` returns early when the parent is
+    // unchanged), and the second peek checks it.
     let second_unique = unique.or_else(|| match kernel.unique_info(pid) {
         UniqRead::Found(now) => Some(now.unique_id),
         UniqRead::Gone | UniqRead::Refused(_) => None,
@@ -162,9 +162,9 @@ pub(super) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {
 
 /// The second peek-and-consume every first reap is followed by. When this process traces its own
 /// child, `p_oppid == p_ppid`: the first consuming reap only reparents the zombie to this same
-/// process, re-sends `NOTE_EXIT` and returns before it reaps (`reap_child_locked`, `kern_exit.c`),
-/// so the zombie is still there. Not gated on a tracer: for an untraced child the peek answers
-/// `ECHILD` and this is a no-op.
+/// process, re-sends `NOTE_EXIT` and returns before it reaps (`reap_child_locked`, xnu-12377.121.6
+/// `kern_exit.c`), so the zombie is still there. Not gated on a tracer: for an untraced child the
+/// peek answers `ECHILD` and this is a no-op.
 ///
 /// The first status is already in hand, so nothing here panics: every outcome is a quiet skip
 /// or a `warn`.

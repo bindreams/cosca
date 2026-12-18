@@ -374,12 +374,12 @@ impl SpawnAttributes {
 
     /// `posix_spawn` of `program` and these attributes: returns only if it failed, with its errno.
     ///
-    /// It is safe between fork and exec. In xnu f6217f891ac0bb64f3d375211650a4c1ff8ca1ea,
-    /// `libsyscall/wrappers/spawn/posix_spawn.c`, `posix_spawn` (lines 3013-3113), given attributes and
-    /// no file actions, fills a descriptor on its stack from the attributes' fields and calls
-    /// `__posix_spawn`: it takes no lock and allocates nothing. Its one hook, `posix_spawn_with_filter`,
-    /// is "Always NULL on customer installs". The only allocation is `posix_spawnattr_init`'s, which
-    /// [`start_suspended`](Self::start_suspended) makes before the fork.
+    /// It is safe between fork and exec. `posix_spawn` in `libsyscall/wrappers/spawn/posix_spawn.c`,
+    /// xnu-12377.121.6, given attributes and no file actions, fills a descriptor on its stack from the
+    /// attributes' fields and calls `__posix_spawn`: it takes no lock and allocates nothing. Its one
+    /// hook, `posix_spawn_with_filter`, is "Always NULL on customer installs". The only allocation is
+    /// `posix_spawnattr_init`'s, which [`start_suspended`](Self::start_suspended) makes before the
+    /// fork.
     ///
     /// # Safety
     ///

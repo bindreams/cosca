@@ -446,15 +446,17 @@ impl ExitWatch {
     /// XNU withholds `NOTE_EXIT` from this process while `p_oppid` is set and `p_ppid` is not this
     /// process (`filt_procevent` in xnu-12377.121.6 `kern_event.c`): a tracer holds it, or launchd
     /// does after its tracer died. The read has no `p_oppid`, but in that tag `p_oppid != 0` implies
-    /// `P_LTRACED` or `P_LEXIT`, which it has (`PROC_FLAG_TRACED`, `PROC_FLAG_INEXIT`):
+    /// `P_LTRACED` or `P_LEXIT`, which it has (`PROC_FLAG_TRACED`, `PROC_FLAG_INEXIT`). The sources
+    /// below are all in xnu-12377.121.6:
     ///
     /// - `PT_TRACE_ME` and `PT_ATTACH` in `ptrace` (`mach_process.c`) set `P_LTRACED` and `p_oppid`
     ///   together, and `proc_exec_switch_task` (`kern_exec.c`) copies both;
     /// - `PT_DETACH` in `ptrace` and a tracer's `proc_exit` (`kern_exit.c`) clear both, `p_oppid`
     ///   first;
     /// - the process's own exit clears `P_LTRACED` (`proc_prepareexit`, `kern_exit.c`) and keeps
-    ///   `p_oppid` until the reap (`reap_child_locked`), after `exit_with_reason` sets `P_LEXIT`, which
-    ///   is never cleared.
+    ///   `p_oppid` until the reap (`reap_child_locked`). `P_LEXIT` is set before `proc_prepareexit`
+    ///   runs, by `exit_with_reason`, or by `proc_exit` for a process whose last thread was terminated,
+    ///   and is never cleared.
     ///
     /// The test's only excess is an untraced process mid-exit that another process holds: `Recheck`
     /// until it is a zombie, which the driver's backoff re-reads.

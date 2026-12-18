@@ -13,7 +13,7 @@
 //! rather than that module keeping a second `proc_pidinfo` call and a second copy of the
 //! zero-ppid guard ([`trusted_ppid`]) next to a duplicated `kinfo_proc` layout.
 //!
-//! Every call goes through the [`Kernel`](kernel::Kernel). The calls are Darwin's: `proc_pidinfo`,
+//! Every call goes through the [`Kernel`]. The calls are Darwin's: `proc_pidinfo`,
 //! `sysctl` and `waitid` are the same on its other OSes, but the platform cosca supports is macOS
 //! (`target_os = "macos"`), the only Darwin OS on which an application may spawn processes.
 
@@ -53,7 +53,7 @@ fn token_of_kinfo(info: &kinfo::kinfo_proc) -> Key {
 pub(crate) const LAUNCHD: RawPid = 1;
 
 /// `PROC_PIDUNIQIDENTIFIERINFO`, `proc_info_private.h`. Private, and read unprivileged: the kernel
-/// answers it for any user's process (`NO_CHECK_SAME_USER`, `proc_info.c`).
+/// answers it for any user's process (`NO_CHECK_SAME_USER`, xnu-12377.121.6 `proc_info.c`).
 const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 
 // `libc::PROC_PIDT_SHORTBSDINFO` is also `NO_CHECK_SAME_USER`, unlike `PROC_PIDTBSDINFO`, which is
@@ -95,18 +95,18 @@ pub(crate) struct UniqInfo {
 pub(crate) enum UniqRead {
     Found(UniqInfo),
     /// `ESRCH`. With `arg = 1` a process is resolved from `P_REF_DEAD` until its reap
-    /// (`proc_pidinfo` falls back to `proc_find_zombref`, whose `proc_find_zombref_locked` accepts
-    /// what `proc_list_exited` says is `P_REF_DEAD`: xnu-12377.121.6 `proc_info.c` and
-    /// `kern_proc.c`), so this means reaped.
+    /// (`proc_pidinfo` falls back to `proc_find_zombref`, which finds a process that is `P_REF_DEAD`
+    /// but not yet reaped: xnu-12377.121.6 `proc_info.c`, `kern_proc.c`), so this means reaped.
     Gone,
     /// Any other errno (`EPERM` from a MACF denial, ...): the read failed.
     Refused(i32),
 }
 
 /// Runs `proc_pidinfo(pid, flavor, arg = 1, ...)` into `buf`. `arg = 1` sees zombies. It never
-/// waits on `P_LINTRANSIT` (xnu-12377.121.6 and xnu-10063.101.15: `proc_info.c` has no
-/// `proc_transwait`; `proc_find` waits only for the brief `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch
-/// after exec's point of no return, as `kill(2)` does). `n <= 0` is classified by errno.
+/// waits on `P_LINTRANSIT` (`proc_info.c` has no `proc_transwait` at xnu-12377.121.6 or at
+/// xnu-10063.101.15, macOS 14.4, the floor; `proc_find` waits only for the brief
+/// `P_REF_WILL_EXEC | P_REF_IN_EXEC` switch after exec's point of no return, as `kill(2)` does).
+/// `n <= 0` is classified by errno.
 fn pidinfo<T>(pid: RawPid, flavor: libc::c_int, buf: &mut T) -> Result<(), ReadErr> {
     let size = std::mem::size_of::<T>() as libc::c_int;
     // SAFETY: proc_pidinfo writes up to `size` bytes into `buf`; pointer and size match.
@@ -206,8 +206,8 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
         },
         // The id matched before and after this read, so the process was in the pid hash at both
         // ends and cannot have been reaped in between. Flavors 13 and 17 share one lookup
-        // (`proc_find`, then `proc_find_zombref`, in `proc_pidinfo`) and one `NO_CHECK_SAME_USER`
-        // policy (the flavor switch there), so xnu cannot answer `ESRCH` here.
+        // (`proc_find`, then `proc_find_zombref`) and one `NO_CHECK_SAME_USER` policy, both in
+        // `proc_pidinfo`, so xnu cannot answer `ESRCH` here.
         Err(ReadErr::Gone) => {
             debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
             Held::Gone
@@ -249,10 +249,11 @@ pub(crate) enum Origin {
 
 /// Whether the process `pid` names was forked by this process, for a pid whose unique id is not
 /// known yet. A tracer takes a child from its parent: the child's `p_ppid` names the tracer, and
-/// `p_oppid` keeps the parent it had at the attach (xnu `mach_process.c`, `PT_ATTACH`). So the child
-/// is ours when either names this process and its unique id is above this process's own, which
-/// excludes a stale `p_oppid` left by an earlier holder of this process's pid: ids are allocated in
-/// increasing order and never reused, so only a process created after this one has a higher one.
+/// `p_oppid` keeps the parent it had at the attach (xnu-12377.121.6 `mach_process.c`, `PT_ATTACH`).
+/// So the child is ours when either names this process and its unique id is above this process's
+/// own, which excludes a stale `p_oppid` left by an earlier holder of this process's pid: ids are
+/// allocated in increasing order and never reused, so only a process created after this one has a
+/// higher one.
 /// The `kinfo_proc` read is between two unique-id reads, as in [`held_by`].
 pub(crate) fn origin(kernel: &dyn Kernel, pid: RawPid) -> Origin {
     let own = match own_unique_id() {
