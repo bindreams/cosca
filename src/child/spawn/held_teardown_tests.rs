@@ -11,7 +11,7 @@ use crate::child::owned::owned_tests::teardown::{
     held_owned_blocker as held_blocker, held_owned_blocker_reporting, slow_warns_during,
 };
 use crate::child::owned::owned_tests::teardown_lines::{self, Found, Kill};
-use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Past};
+use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Past, TeardownOutcome};
 use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{fault, PlacedAtRemoval, Subtree, Swept};
 use crate::elevation::front::Front;
@@ -546,6 +546,26 @@ fn a_clean_teardown_with_a_diagnosis_owed_is_one_labelled_warn() {
             "teardown after a failed spawn: the identity check failed; {clause}"
         )]
     );
+}
+
+/// A teardown with no clause (it found the child collected) and a diagnosis owed says the diagnosis
+/// alone as the event's one warn, under the failed spawn's name; with nothing owed it says nothing.
+///
+/// Mutant: `failed_spawn_line` returns no line for an outcome with no clause.
+#[skuld::test]
+fn a_teardown_with_no_clause_says_an_owed_diagnosis_alone_and_nothing_otherwise() {
+    let mut why = Diagnosis::default();
+    why.add("the attach's cleanup failed: a refused kill");
+    let (line, remains) = TeardownOutcome::collected(ChildFate::Reaped).failed_spawn_line(&mut why);
+    assert_eq!(
+        line.as_deref(),
+        Some("teardown after a failed spawn: the attach's cleanup failed: a refused kill")
+    );
+    assert!(!remains.uncollected);
+    assert!(!why.is_owed(), "what the line said is no longer owed");
+
+    let (line, _) = TeardownOutcome::collected(ChildFate::Reaped).failed_spawn_line(&mut Diagnosis::default());
+    assert_eq!(line, None);
 }
 
 // The spawn's policy -----
