@@ -237,7 +237,7 @@ fn refusal(program: &OsStr, windows: bool) -> Option<Error> {
         )))
     };
     if program.as_encoded_bytes().contains(&0) {
-        return invalid("nul byte found in provided data".into());
+        return invalid("the program path contains an embedded NUL, so it names no file".into());
     }
     // A name with no stem does not merely fail to resolve, it INVENTS one: the `.exe` rule turned
     // `""` into the candidate `.exe`, `.` into `..exe`, and `C:\t\.` into `C:\t\..exe` — each a
