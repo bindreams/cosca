@@ -134,20 +134,18 @@ impl Command {
     /// reaches the exec. The spawn fails when it sees the program running; a program continued and
     /// stopped again before that read looks frozen and is returned as one.
     ///
-    /// If this process dies while the child is frozen, the child's process group decides its fate:
+    /// If this process dies while the child is frozen, the kernel may send the child `SIGHUP` and
+    /// `SIGCONT`. The child then dies of the `SIGHUP` before its program runs. **A child that inherited
+    /// `SIGHUP` ignored is only continued: its program runs.** The program's `SIGHUP` disposition is
+    /// this process's, as for `spawn`. A child sent nothing **stays frozen until someone kills or
+    /// continues it**; its recorded [`id`](SuspendedChild::id) names it. Its process group decides:
     ///
-    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): the kernel sends it `SIGHUP`
-    ///   and `SIGCONT`, and the child dies of the `SIGHUP` before its program runs. **A child that
-    ///   inherited `SIGHUP` ignored is only continued: its program runs.** The program's `SIGHUP`
-    ///   disposition is this process's, as for `spawn`.
-    /// - **A session of its own** ([`Session`]): it is sent nothing and stays frozen.
+    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): it is sent both signals, if this
+    ///   process has not called `setsid` since the spawn.
+    /// - **A session of its own** ([`Session`]): it is sent nothing.
     /// - **A group it shares with this process** (a [`TreeWalk`] root, no containment, any other member
-    ///   of an enclosing cosca tree): either can happen, depending on the group's other members, its
-    ///   session and its terminal. While the child is frozen, the kernel can also send both signals to
-    ///   the whole group, this process included, when another member exits or leaves the group.
-    ///
-    /// A child left frozen **stays so until someone kills or continues it**; its recorded
-    /// [`id`](SuspendedChild::id) names it.
+    ///   of an enclosing cosca tree): do not rely on either. It depends on other processes and on the
+    ///   terminal. The signals can also come while this process is alive, and then it is sent them too.
     ///
     /// # Linux
     ///
@@ -169,18 +167,17 @@ impl Command {
     /// holds `spawn_suspended_with`, or `resume`, until it is continued.
     ///
     /// A held child stopped when this process dies sees that death only once continued, and then exits
-    /// without running its program. Its process group decides whether the kernel continues it:
+    /// without running its program. The kernel may send it `SIGHUP` and `SIGCONT`, which end it. A child
+    /// sent nothing **stays stopped until someone continues or kills it**; its recorded
+    /// [`id`](SuspendedChild::id) names it. Its process group decides:
     ///
-    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): the kernel sends it `SIGHUP`
-    ///   and `SIGCONT`, and it ends, unless the process that adopts it is in its session (a subreaper,
-    ///   or a container's init in that session); then it stays stopped.
-    /// - **A session of its own** ([`Session`]): it is sent nothing and stays stopped.
+    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): it is sent both signals, if this
+    ///   process has not called `setsid` since the spawn and the process that adopts the child is not in
+    ///   the child's session (as a subreaper, or a container's init, can be).
+    /// - **A session of its own** ([`Session`]): it is sent nothing.
     /// - **A group it shares with this process** (a [`TreeWalk`] root, no containment, any other member
-    ///   of an enclosing cosca tree): either can happen, depending on the group's other members, its
-    ///   session and its terminal.
-    ///
-    /// A child left stopped **stays so until someone continues or kills it**; its recorded
-    /// [`id`](SuspendedChild::id) names it.
+    ///   of an enclosing cosca tree): do not rely on either. It depends on other processes and on the
+    ///   terminal.
     ///
     /// A held child is a copy-on-write image of this process: its memory grows with every page this
     /// process writes while it is held.
