@@ -10,7 +10,7 @@ use super::spawn_suspended_with_kernel;
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{
     catch_in_children, install, ran_in_a_child, refusing, set_action,
 };
-use crate::child::spawn::hold::hold_tests::until;
+use crate::child::spawn::hold::hold_tests::{require_syscall_readable, until, POLLS};
 use crate::error::{Error, Report};
 use crate::identity::{FakeKernel, HostKernel};
 use crate::test_child::Console;
@@ -83,6 +83,7 @@ fn assert_died_before_exec(resumed: Result<crate::Child, Error>) {
 /// unreaped).
 #[skuld::test]
 fn another_spawns_output_finishes_while_a_child_is_held() {
+    require_syscall_readable();
     let mut cat = crate::test_child::command(Console::Hidden);
     cat.args(["/bin/cat"]);
     cat.stdin(crate::Stdio::pipe()).expect("stdin pipe");
@@ -94,6 +95,22 @@ fn another_spawns_output_finishes_while_a_child_is_held() {
     let (_dir, marker) = marker();
     let held = touch(&marker).spawn_suspended().expect("the held spawn");
 
+    // The child closes its copy of the channel it sent only after its "held" message: list its
+    // descriptors once it waits in the hold's `poll`.
+    let pidfd = pidfd_of(&held);
+    let polling = until(|| {
+        if crate::os_process::poll::is_readable(pidfd.as_fd()).expect("look at the held child's pidfd") {
+            return Some(false);
+        }
+        match crate::test_support::blocked_in(&format!("/proc/{}", held.pid()), POLLS) {
+            Ok(true) => Some(true),
+            Ok(false) => None,
+            // A child that began to exit after the look: the next look sees its pidfd readable.
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => None,
+            Err(e) => panic!("read the held child's syscall: {e}"),
+        }
+    });
+    assert!(polling, "the held child ended before its hold");
     let named = descriptors_of(held.pid() as libc::pid_t);
     assert!(
         !named.values().any(|name| *name == writer_pipe),
@@ -102,7 +119,6 @@ fn another_spawns_output_finishes_while_a_child_is_held() {
     drop(writer);
     let out = cat.communicate(None).expect("cat's output");
     assert!(out.status.success(), "{:?}", out.status);
-    let pidfd = pidfd_of(&held);
     drop(held);
     assert_reaped(&pidfd);
     assert!(!marker.exists(), "the dropped held child never ran its program");
