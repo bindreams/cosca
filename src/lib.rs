@@ -199,7 +199,9 @@
 //!   `sendmsg`, `dup3`, `poll` and `recv`. A refused `openat2` there is
 //!   [`Error::Unsupported`](error::Error::Unsupported) too, any other refused call is
 //!   [`Error::Io`](error::Error::Io) naming the call, and a filter that kills the child fails the
-//!   spawn as for a child that died before its `execve`: not started, the program never run.
+//!   spawn as for a child that died before its `execve`: not started, the program never run. The
+//!   child calls `poll` and `recv` after it reports itself held: a refusal or a kill at `recv` fails
+//!   [`SuspendedChild::resume`] instead, and one at `poll` fails the spawn or `resume`.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
 //!   and does not start the program. Windows has none. It needs `/proc` mounted: it reaches cosca's socket through
 //!   `/proc/thread-self/fd`. Without it the shim refuses, saying so, and the program is not started.

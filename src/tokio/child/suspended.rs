@@ -30,10 +30,8 @@ mod platform;
 /// [`kill_on_drop`](Command::kill_on_drop) says: a frozen child nobody can resume is a leak. That
 /// opt-out applies to the [`Child`] `resume` returns. The drop is the async [`Child`]'s.
 ///
-/// If this process dies while the child is frozen, what happens to the child is what the child's
-/// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
-/// Linux the held child exits without running its program; one stopped at that moment is left to its
-/// process group, as on macOS, and never runs its program either.
+/// If this process dies while the child is frozen, the child fares as the sync
+/// [`SuspendedChild`](crate::SuspendedChild) says.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,

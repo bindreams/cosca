@@ -9,8 +9,8 @@
 //! who reaps the orphan: the kernel sends an orphaned process group `SIGHUP` and `SIGCONT` only when
 //! no member is left whose parent is in another group of the same session, and every possible reaper
 //! (an ancestor that is a subreaper, a container's init, the system's init) is outside that session.
-//! The orphans are what an interactive shell's job leaves. A child left suspended is killed by the
-//! test, through a handle it opened while the parent held the child.
+//! A child left suspended is killed by the test, through a handle it opened while the parent held the
+//! child.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{BufRead, BufReader, Read};
@@ -170,8 +170,8 @@ fn suspended_resume_right_after_spawn_runs() {
 const SHOW: &str =
     "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\npwd -P\n/usr/bin/env | /usr/bin/sort\n/bin/ls /dev/fd\necho mapped >&5\n";
 
-/// The containments the parity test spawns under: macOS `Strongest`, and `TreeWalk`, whose only
-/// mechanism there is the inherited fd marker; Linux the two that need no cgroup.
+/// Containments the parity test spawns under: those that need no cgroup on Linux; on macOS, `Strongest` and
+/// `TreeWalk` (fd marker only). The cgroup lane's test takes `Strongest` and `BestEffort` on Linux.
 #[cfg(target_os = "macos")]
 const PARITY_MODES: [ContainMode; 2] = [ContainMode::Strongest, ContainMode::TreeWalk];
 #[cfg(target_os = "linux")]
@@ -196,12 +196,11 @@ fn show(dir: &Path, mode: ContainMode, mapped: &Path) -> cosca::Command {
 
 /// What the program reads of its argv, environment, directory and open descriptors is what
 /// [`spawn`] gives it, for a relative program found against `current_dir`, a cleared environment
-/// with one variable, the nesting marker and a mapped descriptor, under each of [`PARITY_MODES`].
+/// with one variable, the nesting marker and a mapped descriptor, under each of `modes`.
 ///
 /// [`spawn`]: cosca::Command::spawn
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[skuld::test]
-fn suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives() {
+fn assert_parity(modes: &[ContainMode]) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -210,7 +209,7 @@ fn suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives() 
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mapped = dir.path().join("mapped");
 
-    for mode in PARITY_MODES {
+    for &mode in modes {
         let spawned = show(dir.path(), mode, &mapped).output().expect("spawn");
         assert!(spawned.status.success(), "{mode:?}: {spawned:?}");
         assert_eq!(
@@ -245,6 +244,25 @@ fn suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives() 
             "{mode:?}: suspended against spawn"
         );
     }
+}
+
+/// [`assert_parity`] under [`PARITY_MODES`]: on macOS `Strongest` and `TreeWalk`, on Linux `Session`
+/// and `TreeWalk`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[skuld::test]
+fn suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives() {
+    assert_parity(&PARITY_MODES);
+}
+
+/// [`assert_parity`] under the containments that make a cgroup on Linux.
+///
+/// Mutant: the held child closes a mapped descriptor before its `execve`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn linux_cgroup_suspended_gives_the_argv_environment_directory_and_descriptors_spawn_gives(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    assert_parity(&[ContainMode::Strongest, ContainMode::BestEffort]);
 }
 
 /// A file with no `#!` and no Mach-O header, which `exec` refuses with `ENOEXEC`, runs through
@@ -530,8 +548,7 @@ fn linux_cgroup_unresumed_drop_kills_and_reaps(#[fixture(cgroup)] _group: &Group
 }
 
 /// A resumed child whose command had `kill_on_drop(false)` is left running by its drop, under
-/// every containment: it still echoes what it is sent. The test then kills and reaps it. Linux's is
-/// `suspended_linux_tests::a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running`.
+/// every containment: it still echoes what it is sent. The test then kills and reaps it.
 ///
 /// Mutant: `resume` leaves the frozen spawn's forced `kill_on_drop` on.
 #[cfg(target_os = "macos")]
@@ -590,10 +607,16 @@ enum Row {
     StrongestHupIgnored,
     Session,
     TreeWalk,
+    /// `TreeWalk`, from a parent that leads its own process group, which the child shares.
+    TreeWalkFromGroupLeader,
     Uncontained,
     /// No containment, from a parent that leads its own process group, which the child shares: as
     /// a job an interactive shell starts.
     UncontainedFromGroupLeader,
+    /// No containment, in a group the parent shares with another process (the tie), whose parent,
+    /// the session leader, is in another group of the same session: the tie keeps the group tied to
+    /// its session after the parent's death.
+    UncontainedInTiedGroup,
 }
 
 /// What becomes of a suspended child after its parent's death.
@@ -614,14 +637,16 @@ enum Fate {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Row {
-    const ALL: [Row; 7] = [
+    const ALL: [Row; 9] = [
         Row::Strongest,
         Row::BestEffort,
         Row::StrongestHupIgnored,
         Row::Session,
         Row::TreeWalk,
+        Row::TreeWalkFromGroupLeader,
         Row::Uncontained,
         Row::UncontainedFromGroupLeader,
+        Row::UncontainedInTiedGroup,
     ];
 
     fn name(self) -> &'static str {
@@ -631,8 +656,10 @@ impl Row {
             Row::StrongestHupIgnored => "strongest-hup-ignored",
             Row::Session => "session",
             Row::TreeWalk => "tree-walk",
+            Row::TreeWalkFromGroupLeader => "tree-walk-from-group-leader",
             Row::Uncontained => "uncontained",
             Row::UncontainedFromGroupLeader => "uncontained-from-group-leader",
+            Row::UncontainedInTiedGroup => "uncontained-in-tied-group",
         }
     }
 
@@ -641,8 +668,8 @@ impl Row {
             Row::Strongest | Row::StrongestHupIgnored => Some(ContainMode::Strongest),
             Row::BestEffort => Some(ContainMode::BestEffort),
             Row::Session => Some(ContainMode::Session),
-            Row::TreeWalk => Some(ContainMode::TreeWalk),
-            Row::Uncontained | Row::UncontainedFromGroupLeader => None,
+            Row::TreeWalk | Row::TreeWalkFromGroupLeader => Some(ContainMode::TreeWalk),
+            Row::Uncontained | Row::UncontainedFromGroupLeader | Row::UncontainedInTiedGroup => None,
         }
     }
 
@@ -653,28 +680,48 @@ impl Row {
             | Row::BestEffort
             | Row::Session
             | Row::TreeWalk
+            | Row::TreeWalkFromGroupLeader
             | Row::Uncontained
-            | Row::UncontainedFromGroupLeader => false,
+            | Row::UncontainedFromGroupLeader
+            | Row::UncontainedInTiedGroup => false,
         }
     }
 
     fn leads_group(self) -> bool {
         match self {
-            Row::UncontainedFromGroupLeader => true,
+            Row::TreeWalkFromGroupLeader | Row::UncontainedFromGroupLeader => true,
             Row::Strongest
             | Row::BestEffort
             | Row::StrongestHupIgnored
             | Row::Session
             | Row::TreeWalk
-            | Row::Uncontained => false,
+            | Row::Uncontained
+            | Row::UncontainedInTiedGroup => false,
         }
     }
 
-    /// The leader of the child's process group, for a row whose group the parent's death orphans.
-    fn orphaned_group_leader(self, child: u32, parent: u32) -> Option<u32> {
+    /// Whether the session leader starts the tie and the parent in the tie's group.
+    fn tied(self) -> bool {
+        match self {
+            Row::UncontainedInTiedGroup => true,
+            Row::Strongest
+            | Row::BestEffort
+            | Row::StrongestHupIgnored
+            | Row::Session
+            | Row::TreeWalk
+            | Row::TreeWalkFromGroupLeader
+            | Row::Uncontained
+            | Row::UncontainedFromGroupLeader => false,
+        }
+    }
+
+    /// The leader of the child's process group, for a row whose fate rests on that group: one the
+    /// parent's death orphans, or the tied one.
+    fn group_leader(self, child: u32, parent: u32, tie: Option<u32>) -> Option<u32> {
         match self {
             Row::Strongest | Row::BestEffort | Row::StrongestHupIgnored => Some(child),
-            Row::UncontainedFromGroupLeader => Some(parent),
+            Row::TreeWalkFromGroupLeader | Row::UncontainedFromGroupLeader => Some(parent),
+            Row::UncontainedInTiedGroup => tie,
             Row::Session | Row::TreeWalk | Row::Uncontained => None,
         }
     }
@@ -684,13 +731,17 @@ impl Row {
     #[cfg(target_os = "macos")]
     fn after_parent_death(self) -> Fate {
         match self {
-            Row::Strongest | Row::BestEffort | Row::UncontainedFromGroupLeader => Fate::Ended,
+            Row::Strongest | Row::BestEffort | Row::TreeWalkFromGroupLeader | Row::UncontainedFromGroupLeader => {
+                Fate::Ended
+            }
             Row::StrongestHupIgnored => Fate::Ran,
-            Row::Session | Row::TreeWalk | Row::Uncontained => Fate::LeftStopped,
+            Row::Session | Row::TreeWalk | Row::Uncontained | Row::UncontainedInTiedGroup => Fate::LeftStopped,
         }
     }
 
     /// Linux: the held child sees its parent's end and exits before `exec`.
+    ///
+    /// Mutant: the hold execs when it sees its parent's end.
     #[cfg(target_os = "linux")]
     fn after_parent_death(self) -> Fate {
         match self {
@@ -699,21 +750,25 @@ impl Row {
             | Row::StrongestHupIgnored
             | Row::Session
             | Row::TreeWalk
+            | Row::TreeWalkFromGroupLeader
             | Row::Uncontained
-            | Row::UncontainedFromGroupLeader => Fate::Ended,
+            | Row::UncontainedFromGroupLeader
+            | Row::UncontainedInTiedGroup => Fate::Ended,
         }
     }
 
-    /// Linux, a held child stopped (`SIGSTOP`) when its parent dies, measured on 6.12: a group the
+    /// Linux, a held child stopped (`SIGSTOP`) when its parent dies: a group the
     /// death orphans is sent `SIGHUP` and `SIGCONT`, and the child dies of the `SIGHUP`, or, ignoring
     /// it, is continued and exits before `exec`. Any other is sent nothing and stays stopped.
     #[cfg(target_os = "linux")]
     fn stopped_fate(self) -> Fate {
         match self {
-            Row::Strongest | Row::BestEffort | Row::StrongestHupIgnored | Row::UncontainedFromGroupLeader => {
-                Fate::Ended
-            }
-            Row::Session | Row::TreeWalk | Row::Uncontained => Fate::LeftStopped,
+            Row::Strongest
+            | Row::BestEffort
+            | Row::StrongestHupIgnored
+            | Row::TreeWalkFromGroupLeader
+            | Row::UncontainedFromGroupLeader => Fate::Ended,
+            Row::Session | Row::TreeWalk | Row::Uncontained | Row::UncontainedInTiedGroup => Fate::LeftStopped,
         }
     }
 
@@ -765,9 +820,10 @@ impl Action {
     }
 }
 
-/// A suspended child of a parent that dies. Killed when dropped, so no test leaves it.
+/// A process of the fixture the test opened by its pid: the parent, or a suspended child. Killed when
+/// dropped, so no test leaves it, even one that panics.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-struct Orphan {
+struct Opened {
     process: cosca::Process,
     pid: u32,
     /// For the signals the test sends, and for reading its end.
@@ -776,10 +832,25 @@ struct Orphan {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl Drop for Orphan {
+impl Opened {
+    /// Opens the live process `pid`, which the test names `what`.
+    fn open(pid: u32, what: &str) -> Opened {
+        Opened {
+            process: cosca::Process::open_pid(pid)
+                .unwrap_or_else(|e| panic!("open {what} {pid}: {e}"))
+                .unwrap_or_else(|| panic!("{what} {pid} exists")),
+            pid,
+            #[cfg(target_os = "linux")]
+            pidfd: pidfd_of(pid),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for Opened {
     fn drop(&mut self) {
         if let Err(e) = self.process.kill() {
-            eprintln!("could not kill the suspended child {}: {e}", self.pid);
+            eprintln!("could not kill {}: {e}", self.pid);
         }
     }
 }
@@ -800,8 +871,8 @@ impl Drop for Killed {
 /// while the parent held them. Dropped in that field order: the children first.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Fixture {
-    children: Vec<Orphan>,
-    parent: cosca::Process,
+    children: Vec<Opened>,
+    parent: Opened,
     /// The parent's stdin, which its children inherit, for [`Action::ResumeAndExit`].
     #[cfg_attr(
         target_os = "macos",
@@ -814,8 +885,8 @@ struct Fixture {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Fixture {
     /// Re-execs this binary as a session leader whose child, the parent, spawns as `row` says and
-    /// does `action` with `marker`. A row whose group the parent's death orphans is checked to have
-    /// that group's leader: a child left in a group that is not orphaned would not end.
+    /// does `action` with `marker`. A row whose fate rests on the child's group is checked to have
+    /// that group's leader ([`Row::group_leader`]): in another group, the row would measure that one.
     fn start(row: Row, action: Action, marker: &Path) -> Fixture {
         let mut cmd = common::test_reexec::command(std::env::current_exe().expect("this test binary"));
         cmd.env(
@@ -836,32 +907,22 @@ impl Fixture {
         let mut field = |key: &str| -> u32 {
             let line = lines
                 .next()
-                .expect("a line from the parent")
-                .expect("read the parent's report");
+                .expect("a line from the session leader or the parent")
+                .expect("read the report");
             line.strip_prefix(key)
                 .and_then(|pid| pid.parse().ok())
-                .unwrap_or_else(|| panic!("{row:?}: the parent reported {line:?}, not {key}<pid>"))
+                .unwrap_or_else(|| panic!("{row:?}: the report is {line:?}, not {key}<pid>"))
         };
-        let parent_pid = field("parent=");
-        let children: Vec<u32> = (0..action.children()).map(|_| field("pid=")).collect();
-
-        // The parent is the session leader's child, which never reaps it: its pid stays its own.
-        let parent = cosca::Process::open_pid(parent_pid)
-            .expect("open the parent")
-            .expect("the parent exists");
-        let children = children
-            .into_iter()
-            .map(|pid| Orphan {
-                process: cosca::Process::open_pid(pid)
-                    .expect("open the suspended child")
-                    .expect("the suspended child exists"),
-                pid,
-                #[cfg(target_os = "linux")]
-                pidfd: pidfd_of(pid),
-            })
+        let tie = row.tied().then(|| field("tie="));
+        // The parent is the session leader's child, which never reaps it: its pid stays its own. Each
+        // process is opened as soon as its pid is read, so a later panic kills it; the children drop
+        // first.
+        let parent = Opened::open(field("parent="), "the parent");
+        let children = (0..action.children())
+            .map(|_| Opened::open(field("pid="), "the suspended child"))
             .collect::<Vec<_>>();
         for child in &children {
-            if let Some(leader) = row.orphaned_group_leader(child.pid, parent_pid) {
+            if let Some(leader) = row.group_leader(child.pid, parent.pid, tie) {
                 // SAFETY: `getpgid` has no preconditions.
                 let group = unsafe { libc::getpgid(libc::pid_t::try_from(child.pid).expect("a pid fits")) };
                 assert_eq!(
@@ -882,15 +943,14 @@ impl Fixture {
     /// `SIGKILL`s the parent and waits for its end, after which the kernel has sent an orphaned
     /// group its signals.
     fn kill_parent(&self) {
-        self.parent.kill().expect("kill the parent");
-        self.parent.wait().expect("wait for the parent's end");
+        self.parent.process.kill().expect("kill the parent");
+        self.parent.process.wait().expect("wait for the parent's end");
     }
 }
 
 /// The cgroup leaf of the child `pid` of a row that makes one, removed when dropped: the parent that
-/// made it is killed before its handle could remove it. The guard kills what is in the leaf, so a
-/// child that stayed in this process's cgroup, or one above it, fails the test instead: its guard
-/// would kill the whole run.
+/// made it is killed before its handle could remove it. The guard kills the leaf's members, so a
+/// child still in this process's cgroup or above it fails the test instead of killing the run.
 #[cfg(target_os = "linux")]
 fn leaf_of(row: Row, pid: u32) -> Option<common::cgroup::LeafGuard> {
     match row.mode() {
@@ -911,7 +971,7 @@ fn leaf_of(row: Row, pid: u32) -> Option<common::cgroup::LeafGuard> {
 /// Asserts that `child`'s fate after its parent's death is `fate`, and that its program ran only if
 /// that fate says so.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn assert_fate(row: Row, child: &Orphan, marker: &Path, fate: Fate) {
+fn assert_fate(row: Row, child: &Opened, marker: &Path, fate: Fate) {
     match fate {
         Fate::Ended => {
             child.process.wait().expect("wait for the child's end");
@@ -962,7 +1022,6 @@ fn parent_death_while_suspended_strongest_hup_ignored() {
     assert_parent_death_while_suspended(Row::StrongestHupIgnored);
 }
 
-/// Mutant (Linux): the hold execs when it sees its parent's end.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn linux_cgroup_parent_death_while_suspended_strongest(#[fixture(cgroup)] _group: &Group) {
@@ -982,7 +1041,6 @@ fn linux_cgroup_parent_death_while_suspended_strongest_hup_ignored(#[fixture(cgr
     assert_parent_death_while_suspended(Row::StrongestHupIgnored);
 }
 
-/// Mutant (Linux): the hold execs when it sees its parent's end.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[skuld::test]
 fn parent_death_while_suspended_session() {
@@ -1009,9 +1067,21 @@ fn parent_death_while_suspended_uncontained_from_group_leader() {
     assert_parent_death_while_suspended(Row::UncontainedFromGroupLeader);
 }
 
+/// A `TreeWalk` root shares its parent's group, which the death of a parent that leads it orphans.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[skuld::test]
+fn parent_death_while_suspended_tree_walk_from_group_leader() {
+    assert_parent_death_while_suspended(Row::TreeWalkFromGroupLeader);
+}
+
+/// The child's group keeps another member tied to its session, so the death orphans nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[skuld::test]
+fn parent_death_while_suspended_uncontained_in_tied_group() {
+    assert_parent_death_while_suspended(Row::UncontainedInTiedGroup);
+}
+
 /// Both held children of a parent that dies end, and neither program runs.
-///
-/// Mutant: the hold execs when it sees its parent's end.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn parent_death_ends_two_held_children() {
@@ -1038,7 +1108,7 @@ fn a_released_child_runs_on_after_its_parent_exits() {
     let (_dir, marker) = marker();
     let mut fixture = Fixture::start(Row::Uncontained, Action::ResumeAndExit, &marker);
 
-    fixture.parent.wait().expect("wait for the parent's exit");
+    fixture.parent.process.wait().expect("wait for the parent's exit");
     let child = &fixture.children[0];
     assert_ne!(state(child), State::Ended, "the released child outlives its parent");
     drop(fixture.stdin.take());
@@ -1058,7 +1128,7 @@ fn assert_parent_death_while_stopped(row: Row) {
     let child = &fixture.children[0];
     let _leaf = leaf_of(row, child.pid);
     pidfd_send_signal(&child.pidfd, Signal::STOP).expect("SIGSTOP the held child");
-    // The stop lands when the child next runs; re-checked until it shows.
+    // The stop lands when the child next runs.
     loop {
         match state(child) {
             State::Stopped => break,
@@ -1085,7 +1155,6 @@ fn assert_parent_death_while_stopped(row: Row) {
     }
 }
 
-/// Mutant: the hold execs when it sees its parent's end (once continued, the child runs its program).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn parent_death_while_stopped_session() {
@@ -1110,6 +1179,19 @@ fn parent_death_while_stopped_uncontained_from_group_leader() {
     assert_parent_death_while_stopped(Row::UncontainedFromGroupLeader);
 }
 
+/// Mutant: a `TreeWalk` root leads its own process group.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn parent_death_while_stopped_tree_walk_from_group_leader() {
+    assert_parent_death_while_stopped(Row::TreeWalkFromGroupLeader);
+}
+
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn parent_death_while_stopped_uncontained_in_tied_group() {
+    assert_parent_death_while_stopped(Row::UncontainedInTiedGroup);
+}
+
 /// Mutant: the root of a cgroup does not lead its own process group, which the death would not
 /// orphan.
 #[cfg(target_os = "linux")]
@@ -1125,23 +1207,19 @@ fn linux_cgroup_parent_death_while_stopped_best_effort(#[fixture(cgroup)] _group
 }
 
 /// The orphaned group's `SIGCONT` continues a child that ignores `SIGHUP`, and it exits before `exec`.
-///
-/// Mutant: the hold execs when it sees its parent's end.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn linux_cgroup_parent_death_while_stopped_strongest_hup_ignored(#[fixture(cgroup)] _group: &Group) {
     assert_parent_death_while_stopped(Row::StrongestHupIgnored);
 }
 
-/// Whether `child` is stopped.
 #[cfg(target_os = "macos")]
-fn stopped(child: &Orphan) -> bool {
+fn stopped(child: &Opened) -> bool {
     is_stopped(child.pid)
 }
 
-/// Whether `child` is stopped.
 #[cfg(target_os = "linux")]
-fn stopped(child: &Orphan) -> bool {
+fn stopped(child: &Opened) -> bool {
     state(child) == State::Stopped
 }
 
@@ -1158,7 +1236,7 @@ enum State {
 /// `child`'s state: its `/proc/<pid>/stat`, read while its pidfd shows it has not exited, so the pid
 /// was still its own.
 #[cfg(target_os = "linux")]
-fn state(child: &Orphan) -> State {
+fn state(child: &Opened) -> State {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.pid));
     let mut fds = [rustix::event::PollFd::new(&child.pidfd, rustix::event::PollFlags::IN)];
     let zero = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
@@ -1191,13 +1269,34 @@ fn pidfd_of(pid: u32) -> std::os::fd::OwnedFd {
 
 /// The re-exec'd session leader: a session of its own, and in it the parent, which reports to this
 /// process's stdout and takes its stdin. It never reaps the parent, and blocks until it is killed.
+/// For a [`Row::tied`] row it first starts the tie, a `cat` leading its own group that ends with this
+/// process (its stdin is a pipe only this process writes), reports `tie=<pid>`, and starts the parent
+/// in the tie's group.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn session_main(rest: &str) -> ! {
+    use std::io::Write as _;
+    use std::os::unix::process::CommandExt as _;
+
     // SAFETY: `setsid` has no preconditions; this process, a fresh re-exec, leads no group.
     assert_ne!(unsafe { libc::setsid() }, -1, "{}", std::io::Error::last_os_error());
+    let (row, _, _) = parent_role(rest);
     let mut cmd = common::test_reexec::command(std::env::current_exe().expect("this test binary"));
     cmd.env_remove(FROZEN_SESSION_ENV)
         .env(FROZEN_PARENT_ENV, format!("{}:{rest}", std::process::id()));
+    // Kept until this process is killed: the tie reads it until then.
+    #[allow(clippy::zombie_processes, reason = "the tie ends with this process, which is killed")]
+    let _tie = row.tied().then(|| {
+        let mut tie = std::process::Command::new("/bin/cat");
+        tie.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .process_group(0);
+        let tie = common::spawn_locked(&mut tie).expect("spawn the tie");
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "tie={}", tie.id()).expect("report");
+        stdout.flush().expect("flush");
+        cmd.process_group(i32::try_from(tie.id()).expect("a pid fits"));
+        tie
+    });
     // Never waited for: the parent's pid stays its own until this process ends.
     #[allow(clippy::zombie_processes, reason = "the unreaped parent keeps its pid for the test")]
     let _parent = common::spawn_locked(&mut cmd).expect("spawn the parent");

@@ -66,8 +66,8 @@ pub enum Suspension {
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
 /// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
-/// Linux the held child exits without running its program; one stopped at that moment is left to its
-/// process group, as on macOS, and never runs its program either.
+/// Linux the held child never runs its program: it exits, or, if it is stopped then, is left to its
+/// process group, as on macOS, and exits once continued.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -134,18 +134,19 @@ impl Command {
     /// reaches the exec. The spawn fails when it sees the program running; a program continued and
     /// stopped again before that read looks frozen and is returned as one.
     ///
-    /// If this process dies while the child is frozen, the child's process group decides:
+    /// If this process dies while the child is frozen, the kernel sends the child `SIGHUP` and
+    /// `SIGCONT` only if the death orphans its process group: no member is left whose parent is in
+    /// another group of the same session. launchd, which adopts the child, counts as its parent.
     ///
-    /// - **A group this death orphans** (no member is left whose parent is in another group of the
-    ///   same session) is sent `SIGHUP` and `SIGCONT` by the kernel, and the child dies of the
-    ///   `SIGHUP` before its program runs. That is the child's own group (a [`Strongest`] or
-    ///   [`BestEffort`] root), or the group it shares with this process (a [`TreeWalk`] root, no
-    ///   containment, a member of an enclosing cosca tree) when this process was what tied that
-    ///   group to its session, as the lone process of a job an interactive shell started is.
-    ///   **A child that inherited `SIGHUP` ignored is only continued: its program runs.** The
-    ///   program's `SIGHUP` disposition is this process's, as for `spawn`.
-    /// - **A session of its own** (a [`Session`] root) is sent nothing.
-    /// - **A shared group that another member still ties to its session** is sent nothing.
+    /// - **Orphaned:** the child's own group (a [`Strongest`] or [`BestEffort`] root), or a group it
+    ///   shares with this process (a [`TreeWalk`] root, no containment, a member of an enclosing cosca
+    ///   tree) that only this process tied to its session, as it ties the lone job an interactive shell
+    ///   started. The child dies of the `SIGHUP` before its program runs. **A child that inherited
+    ///   `SIGHUP` ignored is only continued: its program runs.** The program's `SIGHUP` disposition is
+    ///   this process's, as for `spawn`.
+    /// - **Sent nothing:** a [`Session`] root; a shared group that was already orphaned before the
+    ///   death (as a service manager's or a container's main program leaves its group); a shared group
+    ///   that another member still ties to its session.
     ///
     /// A child sent nothing **stays frozen until someone kills or continues it**;
     /// its recorded [`id`](SuspendedChild::id) names it.
@@ -160,26 +161,31 @@ impl Command {
     /// environment, directory, descriptors and signal dispositions, mask and pending signals that
     /// `spawn` gives it.
     ///
-    /// **If this process dies while the child is held, the child exits before its `execve`, under
-    /// every containment and whatever its `SIGHUP` disposition: its program never runs.**
+    /// **If this process dies while the child is held, the child exits before its `execve` (or, if it
+    /// is stopped then, once it is continued), under every containment and whatever its `SIGHUP`
+    /// disposition: its program never runs.**
     ///
     /// A signal sent to a held child acts as it would on the program at its first instruction: one
     /// whose default ends a process ends it, even if this process catches it. A held child that ends
     /// so fails `resume`. A held child that something stops (`SIGSTOP`, or `SIGTSTP` from a terminal)
     /// holds `spawn_suspended_with`, or `resume`, until it is continued.
     ///
-    /// A held child stopped when this process dies sees that death only once continued. Its process
-    /// group decides, as on macOS:
+    /// A held child stopped when this process dies sees that death only once continued. The kernel
+    /// sends it `SIGHUP` and `SIGCONT` only if the death orphans its process group: no member is left
+    /// whose parent is in another group of the same session. The process that adopts the child counts
+    /// as its parent.
     ///
-    /// - **A group this death orphans** is sent `SIGHUP` and `SIGCONT` by the kernel: the child dies
-    ///   of the `SIGHUP`, or, ignoring it, is continued and exits. That is the child's own group (a
-    ///   [`Strongest`] or [`BestEffort`] root), or the group it shares with this process (a
-    ///   [`TreeWalk`] root, no containment) when this process was what tied that group to its
-    ///   session.
-    /// - **A session of its own** (a [`Session`] root), or **a shared group that another member still
-    ///   ties to its session**, is sent nothing. The child **stays stopped until someone continues or
-    ///   kills it**; continued, it exits without running its program. Its recorded
-    ///   [`id`](SuspendedChild::id) names it.
+    /// - **Orphaned, so it ends:** the child's own group (a [`Strongest`] or [`BestEffort`] root), or a
+    ///   group it shares with this process (a [`TreeWalk`] root, no containment, a member of an
+    ///   enclosing cosca tree) that only this process tied to its session, as it ties the lone job an
+    ///   interactive shell started; in either case when the process that adopts the child is outside
+    ///   the session. The child dies of the `SIGHUP`, or, ignoring it, is continued and exits.
+    /// - **Sent nothing:** a [`Session`] root; a child adopted by a process in its session (a
+    ///   subreaper, or a container's init in that session); a shared group that was already orphaned
+    ///   before the death (as a service manager's or a container's main program leaves its group); a
+    ///   shared group that another member still ties to its session. The child **stays stopped until
+    ///   someone continues or kills it**; continued, it exits without running its program. Its
+    ///   recorded [`id`](SuspendedChild::id) names it.
     ///
     /// A held child is a copy-on-write image of this process: its memory grows with every page this
     /// process writes while it is held.
@@ -190,7 +196,11 @@ impl Command {
     /// (`openat2`, `getdents64`, `fcntl`, `lseek`, `pipe2`, `sendmsg`, `dup3`, `poll`, `recv`), under the
     /// spawning thread's seccomp filter. A refused `openat2` there is [`Error::Unsupported`] too, and
     /// another refused call is the spawn's [`Error::Io`], naming the call. A filter that kills the child
-    /// fails the spawn as for a child that died before its `execve`. In each case the program never runs.
+    /// fails the spawn as for a child that died before its `execve`. The child calls `poll` and `recv`
+    /// after it reports itself held, so the spawn may already have returned: a refusal or a kill at
+    /// `recv` fails [`resume`](SuspendedChild::resume), and one at `poll` fails the spawn or `resume`,
+    /// depending on whether the spawn's last read of the child's status shows it. In each case the
+    /// program never runs.
     ///
     /// Two limits:
     ///
