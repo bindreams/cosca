@@ -126,7 +126,7 @@ pub(crate) fn until<T>(look: impl FnMut() -> Option<T>) -> T {
 }
 
 /// Panics unless this process may read its children's `/proc/<pid>/syscall`.
-fn require_syscall_readable() {
+pub(crate) fn require_syscall_readable() {
     let cat = crate::test_child::blocker();
     if let Err(e) = blocked_in(&format!("/proc/{}", cat.id()), POLLS) {
         panic!(
