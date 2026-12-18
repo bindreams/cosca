@@ -116,7 +116,7 @@ fn catchable_terminating_signal_to_the_shim_kills_the_program_and_reports_its_st
         let rig = ShimRig::new();
         let run = blocked(&rig);
         // Caught: an uncaught one would leave the program running and the wait below unending.
-        let caught = run.signal_mask("SigCgt");
+        let caught = run.signal_mask("SigCgt:");
         assert_ne!(caught & bit(signal), 0, "signal {signal} is not caught: {caught:#x}");
         // SAFETY: the shim is this test's unreaped child, signalled through its pidfd.
         let signal = unsafe { rustix::process::Signal::from_raw_unchecked(signal) };
@@ -135,7 +135,7 @@ fn stop_signals_leave_the_shim_serving_control() {
     let rig = ShimRig::new();
     let mut run = blocked(&rig);
     // Caught, so that the default action (stopping the shim) never happens.
-    let caught = run.signal_mask("SigCgt");
+    let caught = run.signal_mask("SigCgt:");
     for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
         assert_ne!(caught & bit(signal), 0, "signal {signal} is not caught: {caught:#x}");
     }
@@ -154,8 +154,16 @@ fn signal_ignored_by_the_caller_stays_ignored_by_the_shim() {
     let rig = ShimRig::new();
     let mut run = rig.spawn(Spec::new("cat", &[]).stdin_held().ignoring(libc::SIGHUP));
     run.wait_for("status pipe: EOF");
-    assert_ne!(run.signal_mask("SigIgn") & bit(libc::SIGHUP), 0, "SIGHUP stays ignored");
-    assert_eq!(run.signal_mask("SigCgt") & bit(libc::SIGHUP), 0, "SIGHUP is not caught");
+    assert_ne!(
+        run.signal_mask("SigIgn:") & bit(libc::SIGHUP),
+        0,
+        "SIGHUP stays ignored"
+    );
+    assert_eq!(
+        run.signal_mask("SigCgt:") & bit(libc::SIGHUP),
+        0,
+        "SIGHUP is not caught"
+    );
     run.signal(Signal::HUP);
     rig.link.link.send_control(b'P').unwrap();
     run.wait_for("pong");

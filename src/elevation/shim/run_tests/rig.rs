@@ -535,14 +535,10 @@ impl Run {
             .any(|(pipe, _)| shim_ends.iter().any(|(p, w)| p == pipe && *w))
     }
 
-    /// The hex mask of `/proc/<shim>/status`'s `field` (`SigCgt`, `SigIgn`).
+    /// The mask `field` (`SigCgt:`, `SigIgn:`) of the shim's `/proc/<pid>/status`.
     pub(super) fn signal_mask(&self, field: &str) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid())).expect("the shim's status");
-        let value = status
-            .lines()
-            .find_map(|l| l.strip_prefix(field).and_then(|r| r.strip_prefix(':')))
-            .expect("the field");
-        u64::from_str_radix(value.trim(), 16).expect("a hex mask")
+        crate::child::spawn::fork_exec::fork_exec_tests::signal_mask(&status, field)
     }
 
     /// How the shim ended, if it has, and what it wrote to stderr meanwhile: for a failure message.

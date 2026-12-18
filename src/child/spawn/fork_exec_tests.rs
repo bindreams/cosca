@@ -599,26 +599,20 @@ fn after_a_plain_clone_an_empty_channel_could_still_start() {
 /// `SIGPIPE`'s bit in the masks of `/proc/<pid>/status`.
 const SIGPIPE_BIT: u64 = 1 << (libc::SIGPIPE - 1);
 
-/// A program that writes its own `/proc/<pid>/status` to its stdout, which shows the signals pending
-/// for it and blocked in it as the child left them at its `execve`. It is the shell reading the file
-/// with its `read` builtin, not `cat`: where `/bin/cat` is a Rust program (uutils, the default on
-/// Ubuntu 26.04) its runtime sets `SIGPIPE` to ignored at startup, and that discards a blocked
-/// `SIGPIPE` pending for it, which is the very signal these tests look for. The shell reads its own
-/// status through `$$`, because a child process would be a different process.
+/// The `sh -c` script of a program that prints its own `/proc/<pid>/status`: the signal state its starter left
+/// at `execve`. It is the shell's `read` builtin, not `cat`: a Rust `cat` (uutils, the default on Ubuntu 26.04)
+/// ignores `SIGPIPE` and installs handlers at startup, which discards a blocked pending `SIGPIPE` and fills
+/// `SigCgt`. The shell reads `$$` because a child would be another process.
+pub(crate) const STATUS_DUMP_SCRIPT: &str =
+    "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/$$/status";
+
+/// A program that runs [`STATUS_DUMP_SCRIPT`].
 fn status_dump() -> Program {
-    program(
-        "/bin/sh",
-        &[
-            "sh",
-            "-c",
-            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/$$/status",
-        ],
-        &[],
-    )
+    program("/bin/sh", &["sh", "-c", STATUS_DUMP_SCRIPT], &[])
 }
 
-/// The mask `field` (`SigPnd:`, `SigBlk:` or `SigIgn:`) of a `/proc/<pid>/status` dump.
-fn signal_mask(dump: &str, field: &str) -> u64 {
+/// The mask `field` (such as `SigBlk:`) of a `/proc/<pid>/status` dump.
+pub(crate) fn signal_mask(dump: &str, field: &str) -> u64 {
     let hex = dump
         .lines()
         .find_map(|line| line.strip_prefix(field))

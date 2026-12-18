@@ -4,7 +4,9 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::child::spawn::fork_exec::fork_exec_tests::{signal_mask, STATUS_DUMP_SCRIPT};
 use crate::elevation::shim::protocol::{Errno, NotExecuted};
+use crate::lookup::posix::posix_tests::looping_entry;
 
 fn not_executed(cause: NotExecuted) -> LinkOutcome {
     LinkOutcome::NotStarted(NotStarted {
@@ -120,13 +122,6 @@ fn a_program_that_names_no_file_is_einval() {
     }
 }
 
-/// A `PATH` entry no search can examine, whoever runs it (`ELOOP`): a symlink to itself.
-fn looping_entry(root: &Path) -> PathBuf {
-    let entry = root.join("loop");
-    std::os::unix::fs::symlink("loop", &entry).unwrap();
-    entry
-}
-
 /// A `PATH` entry the lookup cannot examine ends the search with the OS code on the wire and the
 /// entry and the candidate in what the shim writes: its stderr line and its log.
 ///
@@ -181,7 +176,13 @@ fn the_shim_searches_under_the_lookup_policy_it_is_told() {
     assert!(marker.exists(), "the program after the entry did not run");
 }
 
-/// The signal masks of a program that prints `/proc/self/status`.
+/// The program's own `/proc/<pid>/status` is its stdout: the shell of [`STATUS_DUMP_SCRIPT`], never `cat`,
+/// whose runtime changes the signal state the tests read.
+fn status_dump() -> Spec {
+    Spec::new("/bin/sh", &["-c", STATUS_DUMP_SCRIPT])
+}
+
+/// The signal masks `(SigIgn, SigCgt)` of a program that prints `/proc/self/status`.
 fn program_signal_masks(spec: Spec) -> (u64, u64) {
     let rig = ShimRig::new();
     let mut run = rig.spawn(spec);
@@ -191,11 +192,29 @@ fn program_signal_masks(spec: Spec) -> (u64, u64) {
     stdout.read_to_string(&mut text).unwrap();
     assert_eq!(rig.link.link.wait().unwrap(), LinkOutcome::Exited(0));
     run.finish();
-    let field = |name: &str| {
-        let value = text.lines().find_map(|l| l.strip_prefix(name)).expect("the field");
-        u64::from_str_radix(value.trim_start_matches(':').trim(), 16).unwrap()
-    };
-    (field("SigIgn"), field("SigCgt"))
+    (signal_mask(&text, "SigIgn:"), signal_mask(&text, "SigCgt:"))
+}
+
+/// The `SigCgt` of the same shell and script started by the test itself with `ignored` ignored, which is
+/// what a shell catches for itself on this host before the shim has touched anything.
+fn plain_caught(ignored: &[i32]) -> u64 {
+    use std::os::unix::process::CommandExt;
+
+    let ignored = ignored.to_vec();
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", STATUS_DUMP_SCRIPT]);
+    // SAFETY: the closure calls only `signal`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in &ignored {
+                libc::signal(*signal, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+    let output = crate::test_spawn::output_captured(&mut command).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    signal_mask(&String::from_utf8(output.stdout).unwrap(), "SigCgt:")
 }
 
 fn bit(signal: i32) -> u64 {
@@ -205,17 +224,7 @@ fn bit(signal: i32) -> u64 {
 #[skuld::test]
 fn elevated_program_sees_sigpipe_at_sig_dfl() {
     // The caller ignores SIGPIPE before spawning, as a Rust runtime does for itself.
-    let rig = ShimRig::new();
-    let mut run = rig.spawn(Spec::new("cat", &["/proc/self/status"]).ignoring(libc::SIGPIPE));
-    let mut stdout = run.take_stdout();
-    let mut text = String::new();
-    stdout.read_to_string(&mut text).unwrap();
-    run.finish();
-    let ignored = text
-        .lines()
-        .find_map(|l| l.strip_prefix("SigIgn:"))
-        .map(|v| u64::from_str_radix(v.trim(), 16).unwrap())
-        .expect("SigIgn");
+    let (ignored, _) = program_signal_masks(status_dump().ignoring(libc::SIGPIPE));
     assert_eq!(
         ignored & bit(libc::SIGPIPE),
         0,
@@ -225,13 +234,16 @@ fn elevated_program_sees_sigpipe_at_sig_dfl() {
 
 #[skuld::test]
 fn program_keeps_the_callers_other_ignored_signals() {
-    let spec = Spec::new("cat", &["/proc/self/status"])
-        .ignoring(libc::SIGHUP)
-        .ignoring(libc::SIGUSR1);
+    let spec = status_dump().ignoring(libc::SIGHUP).ignoring(libc::SIGUSR1);
     let (ignored, caught) = program_signal_masks(spec);
     assert_ne!(ignored & bit(libc::SIGHUP), 0, "SIGHUP: {ignored:#x}");
     assert_ne!(ignored & bit(libc::SIGUSR1), 0, "SIGUSR1: {ignored:#x}");
-    assert_eq!(caught, 0, "exec resets every handler");
+    // The shell catches some signals for itself; the shim adds none beside them.
+    assert_eq!(
+        caught,
+        plain_caught(&[libc::SIGHUP, libc::SIGUSR1]),
+        "the shim changed what the shell catches"
+    );
 }
 
 /// The program gets the shim's environment without the helper variable: a program that calls
