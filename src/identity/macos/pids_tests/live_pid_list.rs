@@ -120,8 +120,7 @@ fn collect_pids_grows_against_the_live_kernel() {
 ///
 /// A buffer of every size from 1 up to past the table cuts the list at every place. Wherever pid 0 is in
 /// such a list, a process that runs for the whole test must be in it too: the blocker, this process and
-/// launchd. No counts are compared, so processes that start and end meanwhile cannot fail it. The list
-/// cut at one pid is a sure cut: it must not hold pid 0.
+/// launchd. No counts are compared, so processes that start and end meanwhile cannot fail it.
 #[skuld::test]
 fn pid_0_is_listed_only_with_every_running_process() {
     let blocker = crate::test_child::blocker();

@@ -2,6 +2,8 @@
 //! `identity::macos_ppid_of` per pid (the identity read's own, which answers for any user's
 //! process).
 //!
+//! - The list is taken again while a listed process names a parent that is not in it ([`listing`]), so a
+//!   list the kernel cut does not hide a running process from a walk.
 //! - An edge is dropped when the pid exited between the snapshot and the read, and is denied when
 //!   a sandbox refuses the read (a persistent `Unknown`). A pid that changed holder is read as its
 //!   new holder.
@@ -10,6 +12,8 @@
 //!   [`snapshot`] is the other consumer (the fd-marker sweep): it reports a failure as an empty
 //!   pid list, which that sweep treats as a blind pass, and a denial as a count it returns beside
 //!   the edges it could read.
+
+use std::collections::HashSet;
 
 use crate::error::Error;
 use crate::identity::{Kernel, RawPid, Resolved};
@@ -26,15 +30,18 @@ fn ppid_of(kernel: &dyn Kernel, pid: libc::c_int) -> Resolved<RawPid> {
     crate::identity::macos_ppid_of(kernel, pid as RawPid)
 }
 
-/// A failure reported as an empty list (logged): [`snapshot`]'s contract.
-fn all_pids_or_empty(pids: std::io::Result<Vec<libc::c_int>>) -> Vec<libc::c_int> {
-    pids.unwrap_or_else(|e| {
+/// A pid list and its join.
+type Listing = (Vec<libc::c_int>, Joined);
+
+/// A failure reported as an empty listing (logged): [`snapshot`]'s contract.
+fn listing_or_empty(listing: std::io::Result<Listing>) -> Listing {
+    listing.unwrap_or_else(|e| {
         log::warn!(
             "enumerate: pid snapshot failed ({report}) - callers see an EMPTY process table, \
              so a tree walk over it finds no descendants",
             report = crate::error::Report(&e)
         );
-        Vec::new()
+        Listing::default()
     })
 }
 
@@ -76,12 +83,29 @@ fn join_edges(kernel: &dyn Kernel, pids: &[libc::c_int]) -> Joined {
     (edges, denied, sample)
 }
 
+/// The kernel's pids and their edges, taken again while a listed process names a parent the list lacks:
+/// the kernel cut the list and dropped that parent, whose exit has begun ([`Kernel::pids`]), or the
+/// parent is newer than the list. A walk could not reach the process. In a list that was not cut every
+/// process's parent is listed, for an exiting process hands its children over before it can be reaped,
+/// so this ends.
+fn listing(kernel: &dyn Kernel) -> std::io::Result<Listing> {
+    loop {
+        let raw = kernel.pids()?;
+        let joined = join_edges(kernel, &raw);
+        let listed: HashSet<RawPid> = raw.iter().filter_map(|&pid| RawPid::try_from(pid).ok()).collect();
+        let Some((pid, ppid)) = joined.0.iter().find(|(_, ppid)| !listed.contains(ppid)) else {
+            return Ok((raw, joined));
+        };
+        log::debug!("pid {pid} names parent {ppid}, which is not in the pid list; listing again");
+    }
+}
+
 /// [`Error::Unassessable`] naming the `proc_listallpids` failure when no pid list can be taken,
 /// or the count and a sample of the pids denied a ppid read: each leaves its subtree out of the
 /// edges, and a walk over them would skip it. [`snapshot`] applies its own policy to the same denial.
 /// The pids are listed, and each parent read, through `kernel`.
 pub(crate) fn process_parents(kernel: &dyn Kernel) -> Result<Vec<(RawPid, RawPid)>, Error> {
-    let raw = kernel.pids().map_err(|e| {
+    let (raw, (edges, denied, sample)) = listing(kernel).map_err(|e| {
         let error = Error::Unassessable {
             detail: "the process snapshot could not be taken: proc_listallpids failed".to_owned(),
             source: Some(Error::io_cause(e)),
@@ -89,7 +113,6 @@ pub(crate) fn process_parents(kernel: &dyn Kernel) -> Result<Vec<(RawPid, RawPid
         log::warn!("enumerate::process_parents: {}", crate::error::Report(&error));
         error
     })?;
-    let (edges, denied, sample) = join_edges(kernel, &raw);
     if denied > 0 {
         let detail = format!(
             "the process snapshot could not be taken: {denied} of {} pids denied a ppid read, so their \
@@ -123,8 +146,7 @@ fn log_denied(denied: usize, total: usize, sample: &[libc::c_int]) {
 /// legitimate absence like a pid that simply exited. `snapshot` logs the count (at `debug`) and
 /// returns it; `Marker::sweep` folds a nonzero count into its `incomplete`.
 pub(crate) fn snapshot(kernel: &dyn Kernel) -> (Vec<RawPid>, Vec<(RawPid, RawPid)>, usize) {
-    let raw = all_pids_or_empty(kernel.pids());
-    let (edges, denied, sample) = join_edges(kernel, &raw);
+    let (raw, (edges, denied, sample)) = listing_or_empty(listing(kernel));
     log_denied(denied, raw.len(), &sample);
     let pids = raw.into_iter().filter(|&p| p > 0).map(|p| p as RawPid).collect();
     (pids, edges, denied)

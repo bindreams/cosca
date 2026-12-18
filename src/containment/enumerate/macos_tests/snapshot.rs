@@ -44,10 +44,10 @@ fn the_pid_list_contains_launchd_and_this_process() {
 }
 
 /// `ps` is an independent implementation of "list every pid". Every pid it reports whose process
-/// has not begun to exit when the snapshot is taken must be in ours. A process that exited in
-/// between is legitimately absent, and so is one whose number was reused, and so is a zombie or one
-/// exiting (`Kernel::pids`): the identity read before the snapshot is read again after it, and only
-/// the SAME process, its exit not begun, is a pid the listing missed.
+/// has not begun to exit when the snapshot is taken must be in ours. Legitimately absent: a process
+/// that exited in between, one whose number was reused, a zombie or one exiting (`Kernel::pids`). The
+/// identity read before the snapshot is read again after it, and only the SAME process, its exit not
+/// begun, is a pid the listing missed.
 ///
 /// `.output()` forks+execs `/bin/ps`, so it takes production's `spawn_lock()` for the same
 /// reason every fdmarker test that spawns does: an unlocked fork here is a bystander that could

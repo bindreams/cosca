@@ -4,15 +4,14 @@
 //!
 //! The kernel can cut the list of every pid without saying so. It reads the number of processes, adds 20,
 //! and only then takes the list lock; if more processes than that start in between, it stops at the
-//! number (`proc_listpids`, xnu `bsd/kern/proc_info.c`; seen in 76 of 2,000,000 listings under fork bursts
-//! on macOS 26, #75). It lists the processes whose exit has not begun first, newest first, and after them
-//! the exiting ones and the zombies. Its own process, pid 0, is the oldest of the first kind. So
-//! `fill_all` lists again until pid 0 is in the answer, and then every process whose exit had not begun is
-//! in it. This order is not documented; `pids_tests/live_pid_list.rs` pins it.
+//! number (`proc_listpids`, xnu `bsd/kern/proc_info.c`). It lists the processes whose exit has not begun
+//! first, newest first, and after them the exiting ones and the zombies. Its own process, pid 0, is the
+//! oldest of the first kind. So `fill_all` lists again until pid 0 is in the answer, and then every
+//! process whose exit had not begun is in it. This order is not documented; `pids_tests/live_pid_list.rs`
+//! pins it.
 //!
-//! A list with pid 0 can still lack zombies and processes whose exit has begun. They leave no new child
-//! running, so there is nothing to kill. A walk does not wait for one it did not see, and does not reach
-//! the children still under it, as for any parent that exits during a walk.
+//! A list with pid 0 can still lack zombies and processes whose exit has begun. They need no kill.
+//! `containment::enumerate` lists again when a listed process names one of them as its parent.
 //!
 //! `proc_listpids(PROC_PGRP_ONLY)` has the same cap, but counts the group's members alone: a cut needs the
 //! group to gain more members in that moment than there are other processes, plus 20. A cut answer is
@@ -178,12 +177,12 @@ fn allocate_pids(cap: usize) -> std::io::Result<PidBuffer> {
     Ok(PidBuffer { pids, size_argument })
 }
 
-/// The kernel's own process. It never exits and is the oldest, so it is the last process listed whose exit
-/// has not begun.
+/// The kernel's own process, which the kernel always lists. It never exits and is the oldest, so it is the
+/// last process listed whose exit has not begun.
 const KERNEL_PID: libc::c_int = 0;
 
 /// Takes `list` again until its answer holds [`KERNEL_PID`]: then every process whose exit had not begun
-/// is in it (see the module doc). The contract: the kernel always lists its own process.
+/// is in it (see the module doc).
 fn list_until_uncut(mut list: impl FnMut() -> std::io::Result<Filled>) -> std::io::Result<Filled> {
     loop {
         let listed = list()?;

@@ -62,13 +62,16 @@ fn children_over_a_failed_listing_are_unassessable() {
 }
 
 /// A pid denied its ppid read leaves its subtree out of any walk, so the snapshot is
-/// `Unassessable` naming the count and the pid, and no walk signals. Mutant: "`denied > 0` still
-/// returns `Ok`".
+/// `Unassessable` naming the count and the pid, and no walk signals. The list is stated (pid 0 and the
+/// denied pid), so no edge names an absent parent and the list is not taken again. Mutant: "`denied >
+/// 0` still returns `Ok`".
 #[skuld::test]
 fn every_walk_over_a_snapshot_with_a_denied_ppid_errors_and_signals_nothing() {
     for (name, walk) in walks() {
         let (child, id) = live_member();
-        let kernel = FakeKernel::over(&HostKernel).on_record_refused(id.pid());
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_pids(Ok(&[0, id.pid() as libc::c_int]))
+            .on_record_refused(id.pid());
         let result = walk(&kernel, id);
         assert!(
             matches!(&result, Err(Error::Unassessable { detail, .. }) if detail.contains(&format!("sample: [{}]", id.pid()))),
@@ -84,7 +87,10 @@ fn children_over_a_snapshot_with_a_denied_ppid_are_unassessable() {
     let (child, id) = live_member();
     let me = ProcessId::current();
     for (_, query) in children_queries() {
-        let result = query(&me, &FakeKernel::over(&HostKernel).on_record_refused(id.pid()));
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_pids(Ok(&[0, id.pid() as libc::c_int]))
+            .on_record_refused(id.pid());
+        let result = query(&me, &kernel);
         assert_unassessable_naming(result, &format!("sample: [{}]", id.pid()));
     }
     release(child);
