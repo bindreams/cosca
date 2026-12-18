@@ -29,9 +29,15 @@ fn the_other_processes_are_each_listed_once_in_order_without_the_caller() {
     assert_eq!(others(vec![9, 4, 9, own, 7], own), [4, 7, 9]);
 }
 
-fn report(holders: Vec<Holder>, refused: usize) -> String {
+fn report(holders: Vec<Holder>, refused: usize, changed: usize) -> String {
     let path = PathBuf::from("/t/f");
-    HolderReport { path, holders, refused }.to_string()
+    HolderReport {
+        path,
+        holders,
+        refused,
+        changed,
+    }
+    .to_string()
 }
 
 fn holder(pid: u32, image: Option<&str>) -> Holder {
@@ -42,19 +48,32 @@ fn holder(pid: u32, image: Option<&str>) -> Holder {
     }
 }
 
-/// Mutants: the refused clause is missing; it is missing beside a holder; a holder's image is left out.
+/// Mutants: a clause is missing; it is missing beside a holder or beside the other clause; a holder's image is
+/// left out.
 #[skuld::test]
 fn a_report_prints_one_line() {
     let two = || vec![holder(41, Some("/usr/bin/a")), holder(57, None)];
 
-    assert_eq!(report(vec![], 0), "no process was found using /t/f");
-    assert_eq!(report(two(), 0), "/t/f is used by 41 (/usr/bin/a), 57");
+    assert_eq!(report(vec![], 0, 0), "no process was found using /t/f");
+    assert_eq!(report(two(), 0, 0), "/t/f is used by 41 (/usr/bin/a), 57");
     assert_eq!(
-        report(vec![], 3),
+        report(vec![], 3, 0),
         "no process was found using /t/f; 3 processes could not be looked at completely"
     );
     assert_eq!(
-        report(two(), 1),
+        report(two(), 1, 0),
         "/t/f is used by 41 (/usr/bin/a), 57; 1 process could not be looked at completely"
+    );
+    assert_eq!(
+        report(vec![], 0, 1),
+        "no process was found using /t/f; 1 process changed while it was looked at"
+    );
+    assert_eq!(
+        report(vec![], 0, 3),
+        "no process was found using /t/f; 3 processes changed while they were looked at"
+    );
+    assert_eq!(
+        report(two(), 2, 1),
+        "/t/f is used by 41 (/usr/bin/a), 57; 2 processes could not be looked at completely; 1 process changed while it was looked at"
     );
 }

@@ -26,7 +26,7 @@ use self::shown::{Mounts, Shown};
 use super::{proved, Holder, Look};
 use crate::error::{Error, Report};
 use crate::identity::pid_file::{self, ReadOutcome};
-use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_state, PF_KTHREAD};
+use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_status_number, PF_KTHREAD};
 use crate::identity::{read_own, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId};
 use crate::identity::{RawPid, ReadFailure, Resolved};
 
@@ -44,15 +44,26 @@ pub(super) struct Question<'k> {
     target: Target,
 }
 
-/// What a search of descriptor tables found.
-#[derive(Debug, PartialEq, Eq)]
+/// What a search of descriptor tables found. A later one outweighs an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SearchOutcome {
-    /// This thread has the file open.
-    Found(RawPid),
     /// Every descriptor listed was looked at, and none is the file.
     Absent,
-    /// None of those looked at is the file, and some could not be.
-    Incomplete,
+    /// None of those looked at is the file, and a thread or a descriptor listed was gone.
+    Changed,
+    /// None of those looked at is the file, and the OS did not answer for some.
+    Refused,
+    /// This thread has the file open.
+    Found(RawPid),
+}
+
+/// What a read that failed says of the search.
+fn unread(failure: &ReadFailure) -> SearchOutcome {
+    let (ReadFailure::Open(e) | ReadFailure::Read(e)) = failure;
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ESRCH) => SearchOutcome::Changed,
+        _ => SearchOutcome::Refused,
+    }
 }
 
 impl<'k> Question<'k> {
@@ -93,9 +104,11 @@ impl<'k> Question<'k> {
                 })
             }
             SearchOutcome::Absent => Look::NotUsing,
-            SearchOutcome::Incomplete => match (before, self.identity(pid)) {
+            unfinished @ (SearchOutcome::Changed | SearchOutcome::Refused) => match (before, self.identity(pid)) {
                 (_, Resolved::Gone) => Look::NotUsing,
                 (Some(before), Resolved::Found(after)) if before != after => Look::NotUsing,
+                _ if self.has_ended(pid) => Look::NotUsing,
+                _ if unfinished == SearchOutcome::Changed => Look::Changed,
                 _ => Look::Refused,
             },
         }
@@ -110,38 +123,29 @@ impl<'k> Question<'k> {
         let tids = match pid_file::read_tasks(self.kernel, &self.dir, pid) {
             Ok(ReadOutcome::Read(tids)) => tids,
             Ok(ReadOutcome::Exited(_) | ReadOutcome::Hidden(_)) => return SearchOutcome::Absent,
-            Ok(ReadOutcome::Refused(_)) | Err(_) => return SearchOutcome::Incomplete,
+            Ok(ReadOutcome::Refused(_)) | Err(_) => return SearchOutcome::Refused,
         };
         // The kernel's listing can skip a live thread when another ends meanwhile. It did not where the
         // count read after it agrees and every thread listed is still there to be looked at.
-        let mut complete = self.thread_count(pid) == Some(tids.len() as u64);
+        let mut outcome = match self.thread_count(pid) {
+            Some(count) if count == tids.len() as u64 => SearchOutcome::Absent,
+            Some(_) => SearchOutcome::Changed,
+            None => SearchOutcome::Refused,
+        };
         // The main thread's first: a thread is skipped only for sharing a table already read.
-        match self.search_table(pid, pid) {
-            SearchOutcome::Absent => {}
-            SearchOutcome::Incomplete => complete = false,
-            found => return found,
-        }
+        outcome = outcome.max(self.search_table(pid, pid));
         for tid in tids.into_iter().filter(|tid| *tid != pid) {
-            match self.kernel.share_descriptors(pid, tid) {
+            if let SearchOutcome::Found(_) = outcome {
+                break;
+            }
+            outcome = outcome.max(match self.kernel.share_descriptors(pid, tid) {
                 Ok(true) => continue,
-                Err(Errno::SRCH) => {
-                    complete = false;
-                    continue;
-                }
+                Err(Errno::SRCH) => SearchOutcome::Changed,
                 // Two tables, or no answer: the skip only saves time.
-                Ok(false) | Err(_) => {}
-            }
-            match self.search_table(pid, tid) {
-                SearchOutcome::Absent => {}
-                SearchOutcome::Incomplete => complete = false,
-                found => return found,
-            }
+                Ok(false) | Err(_) => self.search_table(pid, tid),
+            });
         }
-        if complete {
-            SearchOutcome::Absent
-        } else {
-            SearchOutcome::Incomplete
-        }
+        outcome
     }
 
     fn thread_count(&self, pid: RawPid) -> Option<u64> {
@@ -151,14 +155,22 @@ impl<'k> Question<'k> {
         }
     }
 
-    /// Searches the descriptor table of the thread `tid` of `pid`.
+    /// Searches the descriptor table of the thread `tid` of `pid`. One that has none holds nothing, whatever
+    /// failed on the way: the kernel refuses the table of an ended thread even to its own user, and one that
+    /// ends meanwhile loses all its descriptors at once.
     fn search_table(&self, pid: RawPid, tid: RawPid) -> SearchOutcome {
+        match self.read_table(pid, tid) {
+            SearchOutcome::Changed | SearchOutcome::Refused if self.has_no_table(pid, tid) => SearchOutcome::Absent,
+            outcome => outcome,
+        }
+    }
+
+    fn read_table(&self, pid: RawPid, tid: RawPid) -> SearchOutcome {
         let thread = format!("{pid}/task/{tid}");
         let table = format!("{thread}/fd");
         let fds = match self.kernel.descriptors(&self.dir, &table) {
             Ok(fds) => fds,
-            Err(failure) if !is_gone(&failure) && self.has_no_table(pid, tid) => return SearchOutcome::Absent,
-            Err(_) => return SearchOutcome::Incomplete,
+            Err(failure) => return unread(&failure),
         };
         let mounts = OnceCell::new();
         let mut outcome = SearchOutcome::Absent;
@@ -183,7 +195,7 @@ impl<'k> Question<'k> {
                 Ok(id) if id == self.target.id => return SearchOutcome::Found(tid),
                 Ok(_) => {}
                 // Also one that is gone since the listing: closed, or moved to a number already passed.
-                Err(_) => outcome = SearchOutcome::Incomplete,
+                Err(failure) => outcome = outcome.max(unread(&failure)),
             }
         }
         outcome
@@ -197,17 +209,30 @@ impl<'k> Question<'k> {
         }
     }
 
-    /// Whether the thread `tid` of `pid`, whose table cannot be listed, has none: the kernel refuses that of
-    /// an ended thread even to its own user. The files are closed before the state shows the end, and
-    /// after `PF_EXITING` is set, so the flag proves nothing.
+    /// Whether the thread `tid` of `pid` has no descriptor table (`FDSize` is 0), or is the kernel's, which opens
+    /// no file for a user. The state is no test: it shows the end only after the files are closed.
     fn has_no_table(&self, pid: RawPid, tid: RawPid) -> bool {
-        let Ok(ReadOutcome::Read(stat)) = pid_file::read_task_stat(self.kernel, &self.dir, pid, tid) else {
-            return false;
+        let read = |file| match pid_file::read_task(self.kernel, &self.dir, pid, tid, file) {
+            Ok(ReadOutcome::Read(bytes)) => Some(bytes),
+            _ => None,
         };
-        let ended = matches!(parse_state(&stat), Some(b'Z' | b'X' | b'x'));
-        // A kernel thread opens no file for a user.
-        let of_the_kernel = parse_flags(&stat).is_some_and(|flags| flags & PF_KTHREAD != 0);
-        ended || of_the_kernel
+        read("status").and_then(|status| parse_status_number(&status, "FDSize:")) == Some(0)
+            || read("stat")
+                .and_then(|stat| parse_flags(&stat))
+                .is_some_and(|flags| flags & PF_KTHREAD != 0)
+    }
+
+    /// Whether `pid` has exited, reaped or not: its main thread has no table, and no other thread is left. The
+    /// kernel prints `FDSize` first, and neither can change back.
+    fn has_ended(&self, pid: RawPid) -> bool {
+        match pid_file::read(self.kernel, &self.dir, pid, "status") {
+            Ok(ReadOutcome::Read(status)) => {
+                let number = |name| parse_status_number(&status, name);
+                number("FDSize:") == Some(0) && number("Threads:") == Some(1)
+            }
+            Ok(ReadOutcome::Exited(_) | ReadOutcome::Hidden(_)) => true,
+            Ok(ReadOutcome::Refused(_)) | Err(_) => false,
+        }
     }
 
     /// The program `pid` runs, read from its thread `tid`, which has not ended as the main thread may have.
@@ -223,12 +248,6 @@ impl<'k> Question<'k> {
             }
         }
     }
-}
-
-/// Whether the thread or the descriptor that was read is gone.
-fn is_gone(failure: &ReadFailure) -> bool {
-    let (ReadFailure::Open(e) | ReadFailure::Read(e)) = failure;
-    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
 /// The file asked about. `_file` keeps its inode and its mount from being reused during the question.

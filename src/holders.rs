@@ -5,9 +5,9 @@
 //!
 //! # What the answer promises
 //!
-//! - Every process named was using the file while the question was asked, except in the one case the Linux
-//!   section names. A process that has it open throughout is named, except as the sections below say and
-//!   unless cosca could not look at all of that process; those are counted in [`HolderReport::refused`].
+//! - Every process named was using the file while the question was asked. A process that has it open
+//!   throughout is named, except as the sections below say and unless cosca could not look at all of that
+//!   process; those are counted in [`HolderReport::refused`] and [`HolderReport::changed`].
 //! - **An empty answer never means nobody holds the file.**
 //! - The calling process is never named, even when it holds the file.
 //! - Windows also names a process that runs the file, loaded it as a library or has it mapped, and the
@@ -37,18 +37,15 @@
 //! [`HolderReport::refused`]. Those that `/proc` hides (`hidepid`) are not counted either. Neither is a
 //! process in a pid namespace other than the caller's and those below it.
 //!
-//! A file is open in a process when one of its descriptors is of it. One opened with `O_PATH` does not
-//! count: it can neither read nor write the file, though it does keep the file system from being unmounted.
-//! One that is on its way over a socket, or registered with io_uring and closed, is not seen.
+//! A process uses a file when one of its descriptors is of it. One opened with `O_PATH` can neither read nor
+//! write the file, though it does keep the file system from being unmounted. A process that has only such a
+//! descriptor throughout is not named. One that opens it while cosca looks at the process can be. A
+//! descriptor that is on its way over a socket, or registered with io_uring and closed, is not seen.
 //!
 //! The descriptors of a process are read one after another. A process that keeps the file on one descriptor
 //! throughout is named or counted. One that moves it to another descriptor meanwhile (`dup2`, then `close`)
-//! can be missing. It is counted when cosca finds the old descriptor gone, and so is a process that only
-//! closed some other file.
-//!
-//! Before Linux 5.14 a process can be named without using the file: a descriptor of another file on the same
-//! file system is closed after its flags are read, and its number goes to an `O_PATH` descriptor of this
-//! file before the descriptor's file is read.
+//! can be missing. It is counted in [`HolderReport::changed`] when cosca finds the old descriptor gone, and so
+//! is a process that only closed some other file. One that exited is not counted.
 //!
 //! A mount whose server does not answer holds up only questions about its own files, with two exceptions:
 //! a mount that was detached while in use (`umount --lazy`) or lies outside the holder's root directory,
@@ -111,6 +108,7 @@ pub struct HolderReport {
     path: PathBuf,
     holders: Vec<Holder>,
     refused: usize,
+    changed: usize,
 }
 
 impl HolderReport {
@@ -124,11 +122,17 @@ impl HolderReport {
         &self.holders
     }
 
-    /// How many processes cosca could not look at completely, because the OS refused or they changed
-    /// meanwhile; any of them may use the file. Always 0 on Windows, which is asked about the file and not
-    /// about each process.
+    /// How many processes cosca could not look at completely because the OS refused or failed a read; any of
+    /// them may use the file. More rights can help. Always 0 on Windows, which is asked about the file and
+    /// not about each process.
     pub fn refused(&self) -> usize {
         self.refused
+    }
+
+    /// How many processes changed while cosca looked at them, so that it may have missed the file; any of
+    /// them may use it. Asking again can help. Always 0 on Windows.
+    pub fn changed(&self) -> usize {
+        self.changed
     }
 }
 
@@ -148,9 +152,14 @@ impl fmt::Display for HolderReport {
             }
         }
         match self.refused {
+            0 => {}
+            1 => write!(f, "; 1 process could not be looked at completely")?,
+            refused => write!(f, "; {refused} processes could not be looked at completely")?,
+        }
+        match self.changed {
             0 => Ok(()),
-            1 => write!(f, "; 1 process could not be looked at completely"),
-            refused => write!(f, "; {refused} processes could not be looked at completely"),
+            1 => write!(f, "; 1 process changed while it was looked at"),
+            changed => write!(f, "; {changed} processes changed while they were looked at"),
         }
     }
 }
@@ -189,6 +198,7 @@ fn of_with(kernel: &dyn Kernel, path: &Path) -> Result<HolderReport, Error> {
         path: path.to_owned(),
         holders: Vec::new(),
         refused: 0,
+        changed: 0,
     };
     for pid in others(question.candidates(), std::process::id()) {
         report.add(question.look(pid));
@@ -209,7 +219,9 @@ enum Look {
     Uses(Holder),
     /// Linux: the process does not have the file open.
     NotUsing,
-    /// Linux: cosca could not look at all of the process.
+    /// Linux: a thread or a descriptor of the process was gone when cosca came to it.
+    Changed,
+    /// Linux: the OS did not let cosca look at all of the process.
     Refused,
 }
 
@@ -225,6 +237,7 @@ impl HolderReport {
         match look.into() {
             Look::Uses(holder) => self.holders.push(holder),
             Look::NotUsing => {}
+            Look::Changed => self.changed += 1,
             Look::Refused => self.refused += 1,
         }
     }

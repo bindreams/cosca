@@ -1,4 +1,4 @@
-//! Pure parsers for `/proc/<pid>/stat` fields.
+//! Pure parsers for `/proc/<pid>/stat` fields, and for lines of `/proc/<pid>/status`.
 //!
 //! The comm field (field 2) is paren-wrapped and may contain spaces and ')', so
 //! the parsers anchor on the LAST ')': index 0 of the whitespace-split tail is
@@ -66,6 +66,15 @@ pub(crate) fn parse_pgrp(stat: &[u8]) -> Option<u32> {
 /// Field 20 (`num_threads`, index 17 of the tail) — the live threads of the process.
 pub(crate) fn parse_num_threads(stat: &[u8]) -> Option<u64> {
     tail(stat)?.split_whitespace().nth(17)?.parse::<u64>().ok()
+}
+
+/// The number on the line of a `/proc/<pid>/status` that starts with `name` (`FDSize:`, `Threads:`). A process
+/// cannot forge a line: the kernel escapes a newline in `Name:`.
+pub(crate) fn parse_status_number(status: &[u8], name: &str) -> Option<u64> {
+    // `Name:` holds the program's own bytes, which need not be UTF-8.
+    let status = String::from_utf8_lossy(status);
+    let value = status.lines().find_map(|line| line.strip_prefix(name))?;
+    value.trim().parse().ok()
 }
 
 /// What the caller knows of the task a `stat` is of.
