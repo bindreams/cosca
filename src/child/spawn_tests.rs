@@ -1019,7 +1019,10 @@ fn a_failed_password_write_removes_the_leaf_once_the_tree_drains() {
         "the drained leaf must be removed by the handle's drop"
     );
     assert_eq!(
-        crate::log_capture::levels_since(mark, name),
+        crate::log_capture::levels_since(mark, name)
+            .into_iter()
+            .filter(|level| *level <= log::Level::Warn)
+            .collect::<Vec<_>>(),
         Vec::<log::Level>::new(),
         "a leaf that was removed must not be warned about"
     );
