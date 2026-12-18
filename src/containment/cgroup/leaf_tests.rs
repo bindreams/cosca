@@ -2,6 +2,8 @@
 use std::os::fd::AsFd as _;
 
 use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, pidfd_of};
+#[cfg(target_os = "linux")]
+use crate::containment::cgroup::test_support::{entered_real_leaf, entered_real_leaf_of};
 use crate::containment::cgroup::{DrainStep, LeafError, NotEntered, NotPlaced, PlacementReport};
 #[cfg(target_os = "linux")]
 use crate::test_child::{blocker, blocker_with, StdChild};
@@ -2190,49 +2192,6 @@ fn sweeping_a_leaf_that_is_already_gone_removes_nothing() {
             .expect("sweep"),
         0
     );
-}
-
-/// A real leaf whose one member, a `cat` blocked on a piped stdin, entered it. For the lane tests.
-///
-/// The member's stdin is its `Child`'s own: its only job is to keep the leaf populated until a
-/// signal under test ends it. `member.wait()` closes a piped stdin before waiting, an EOF that ends
-/// the member without any signal, so every caller either releases it from a seam that fires after
-/// the signal under test ([`drop_under_a_mount`], which takes the stdin out), or asserts the exit
-/// status carries the signal it expects, or asserts none. Declare the member after the leaf, so it
-/// is killed and reaped before the leaf is removed.
-#[cfg(target_os = "linux")]
-fn entered_real_leaf() -> (crate::containment::cgroup::CgroupLeaf, StdChild) {
-    entered_real_leaf_of(None)
-}
-
-/// [`entered_real_leaf`] with `command` as the member (it must have a piped stdin) when given.
-#[cfg(target_os = "linux")]
-fn entered_real_leaf_of(command: Option<std::process::Command>) -> (crate::containment::cgroup::CgroupLeaf, StdChild) {
-    use std::os::unix::process::CommandExt;
-
-    let mut leaf =
-        crate::containment::cgroup::try_create_leaf(&crate::identity::spawn_kernel(crate::identity::HostKernel), None)
-            .expect("create a real leaf");
-    let procs_fd = leaf.procs_fd();
-    let place = move |cmd: &mut std::process::Command| {
-        // SAFETY: as `cgroup_wait_drained_tracks_two_real_members_through_exit`'s member spawn: the
-        // closure runs between fork and exec, and `leaf` outlives the spawn.
-        unsafe {
-            cmd.pre_exec(move || crate::containment::cgroup::test_support::place_in_pre_exec(procs_fd));
-        }
-    };
-    let member = match command {
-        None => blocker_with(place),
-        Some(mut cmd) => {
-            place(&mut cmd);
-            StdChild::spawn(&mut cmd)
-        }
-    };
-    // std's spawn returned after the `exec`: the member placed itself.
-    leaf.record_placement(PlacementReport::Placed);
-    leaf.take_placement(handle_of(member.id(), &pidfd_of(member.id())))
-        .expect("the member entered the leaf");
-    (leaf, member)
 }
 
 /// Give the calling thread alone a mount namespace, private, so that every mount it makes stays in

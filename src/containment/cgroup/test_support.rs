@@ -254,6 +254,119 @@ pub(crate) unsafe fn place_in_pre_exec(procs_fd: std::os::fd::RawFd) -> std::io:
     }
 }
 
+/// A real leaf whose one member, a `cat` blocked on a piped stdin, entered it. For the lane tests.
+///
+/// The member's stdin is its `Child`'s own: its only job is to keep the leaf populated until a
+/// signal under test ends it. `member.wait()` closes a piped stdin before waiting, an EOF that ends
+/// the member without any signal, so every caller either releases it from a seam that fires after
+/// the signal under test (`leaf_tests::drop_under_a_mount`, which takes the stdin out), or asserts the exit
+/// status carries the signal it expects, or asserts none. Declare the member after the leaf, so it
+/// is killed and reaped before the leaf is removed.
+#[cfg(target_os = "linux")]
+pub(crate) fn entered_real_leaf() -> (crate::containment::cgroup::CgroupLeaf, crate::test_child::StdChild) {
+    entered_real_leaf_of(None)
+}
+
+/// [`entered_real_leaf`] with `command` as the member (it must have a piped stdin) when given.
+#[cfg(target_os = "linux")]
+pub(crate) fn entered_real_leaf_of(
+    command: Option<std::process::Command>,
+) -> (crate::containment::cgroup::CgroupLeaf, crate::test_child::StdChild) {
+    use std::os::unix::process::CommandExt;
+
+    let mut leaf =
+        crate::containment::cgroup::try_create_leaf(&crate::identity::spawn_kernel(crate::identity::HostKernel), None)
+            .expect("create a real leaf");
+    let procs_fd = leaf.procs_fd();
+    let place = move |cmd: &mut std::process::Command| {
+        // SAFETY: as `cgroup_wait_drained_tracks_two_real_members_through_exit`'s member spawn: the
+        // closure runs between fork and exec, and `leaf` outlives the spawn.
+        unsafe {
+            cmd.pre_exec(move || crate::containment::cgroup::test_support::place_in_pre_exec(procs_fd));
+        }
+    };
+    let member = match command {
+        None => crate::test_child::blocker_with(place),
+        Some(mut cmd) => {
+            place(&mut cmd);
+            crate::test_child::StdChild::spawn(&mut cmd)
+        }
+    };
+    // std's spawn returned after the `exec`: the member placed itself.
+    leaf.record_placement(crate::containment::cgroup::PlacementReport::Placed);
+    leaf.take_placement(handle_of(member.id(), &pidfd_of(member.id())))
+        .expect("the member entered the leaf");
+    (leaf, member)
+}
+
+/// A running [`fuse_server`](crate::test_child::fuse_server) with its mount point: a FUSE file system
+/// whose writes wait until [`answer_writes`](Self::answer_writes). Killed and reaped when dropped,
+/// which fails every write still waiting; drop it before a leaf whose member waits on it.
+#[cfg(target_os = "linux")]
+pub(crate) struct FuseServer {
+    server: crate::test_child::StdChild,
+    notes: std::process::ChildStdout,
+    mount_point: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl FuseServer {
+    /// Start the server and return once its file system is mounted and answers.
+    pub(crate) fn start() -> FuseServer {
+        let mount_point = tempfile::tempdir().expect("make the mount point");
+        let mut command = crate::test_child::fuse_server::ROLE.command(&[mount_point.path().as_os_str()]);
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut server = crate::test_child::StdChild::spawn(&mut command);
+        let notes = server.stdout.take().expect("piped stdout");
+        let mut started = FuseServer {
+            server,
+            notes,
+            mount_point,
+        };
+        started.await_note(b'R');
+        started
+    }
+
+    /// A command that appends a line to the file system's one file, its write held by the server,
+    /// then waits on its stdin, which is piped.
+    pub(crate) fn writer(&self) -> std::process::Command {
+        let mut command = std::process::Command::new("nsenter");
+        command
+            .arg(format!("--mount=/proc/{}/ns/mnt", self.server.id()))
+            .args(["--", "sh", "-c", r#"echo x >> "$0/f"; exec cat"#])
+            .arg(self.mount_point.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null());
+        command
+    }
+
+    /// Wait until the server has taken in a write: its writer now waits for the answer.
+    pub(crate) fn await_write(&mut self) {
+        self.await_note(b'W');
+    }
+
+    /// Answer every write held, and every later one.
+    pub(crate) fn answer_writes(&mut self) {
+        use std::io::Write as _;
+        let stdin = self.server.stdin.as_mut().expect("piped stdin");
+        stdin.write_all(b"r").expect("tell the server to answer");
+        stdin.flush().expect("tell the server to answer");
+    }
+
+    fn await_note(&mut self, want: u8) {
+        use std::io::Read as _;
+        let mut note = [0u8];
+        loop {
+            self.notes.read_exact(&mut note).expect("the server's next note");
+            if note[0] == want {
+                return;
+            }
+        }
+    }
+}
+
 /// Run the test `name` (its full path) alone, in a copy of this test binary, and assert it passed.
 /// `true` in the copy, which runs the test's body; `false` in the caller, which returns.
 ///

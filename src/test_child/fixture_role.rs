@@ -56,6 +56,8 @@ static ROLES: &[&FixtureRole] = &[
     &super::zombie_leader_root::ROLE,
     #[cfg(target_os = "linux")]
     &super::held_parent::ROLE,
+    #[cfg(target_os = "linux")]
+    &super::fuse_server::ROLE,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]

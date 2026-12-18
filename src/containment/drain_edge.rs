@@ -306,27 +306,39 @@ async fn wait_tree_drained_inner(
 }
 
 /// Resolve when every process in the cgroup v2 leaf has EXITED (not reaped), or until `deadline`.
-/// The async twin of `CgroupLeaf::wait_drained`, taking the same `CgroupLeaf::drain_step`s and
-/// awaiting each broadcast where the sync wait blocks on it. It never touches the watch itself, so
-/// a future dropped, or never polled again, holds nothing another wait needs. Each round awaits
-/// for exactly the caller's own remaining time; no interval anywhere.
+/// The async twin of `CgroupLeaf::wait_drained`, taking the same `CgroupLeaf::drain_step`s
+/// through [`await_leaf_steps`].
 #[cfg(all(feature = "tokio", target_os = "linux"))]
 pub(crate) async fn cgroup_wait_tree_drained(
     leaf: &crate::containment::cgroup::CgroupLeaf,
     deadline: Option<Instant>,
 ) -> Result<TreeDrain, Error> {
-    use crate::containment::cgroup::DrainStep;
-    use crate::tokio::wait::{arm_at, tokio_now};
+    await_leaf_steps(|| leaf.drain_step_on(deadline, crate::tokio::wait::tokio_now)).await
+}
+
+/// Await the steps `step` takes until one answers: the async twin of
+/// [`block_on_steps`](crate::containment::cgroup::block_on_steps), awaiting each broadcast where it
+/// blocks. It never touches the leaf's watch itself, so a future dropped, or never polled again,
+/// holds nothing another wait needs. Each round awaits for exactly the step's own remaining time;
+/// no interval anywhere.
+#[cfg(all(feature = "tokio", target_os = "linux"))]
+pub(crate) async fn await_leaf_steps<T: crate::containment::cgroup::LeafWaitAnswer>(
+    mut step: impl FnMut() -> Result<crate::containment::cgroup::LeafStep<T>, Error>,
+) -> Result<T, Error> {
+    use crate::containment::cgroup::LeafStep;
+    use crate::tokio::wait::arm_at;
+    #[cfg(test)]
+    use crate::tokio::wait::tokio_now;
 
     loop {
-        match leaf.drain_step_on(deadline, tokio_now)? {
-            DrainStep::Done(drain) => return Ok(drain),
-            DrainStep::Block {
+        match step()? {
+            LeafStep::Done(answer) => return Ok(answer),
+            LeafStep::Block {
                 listener,
                 deadline: None,
             } => {
                 #[cfg(test)]
-                crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::DrainAwait);
+                crate::wait::block_probe::blocking(None, T::AWAIT);
                 #[cfg(test)]
                 crate::tokio::wait::armed_deadline_seam::notify(
                     crate::tokio::wait::armed_deadline_seam::Armed::Unbounded,
@@ -334,15 +346,12 @@ pub(crate) async fn cgroup_wait_tree_drained(
                 listener.await
             }
             // The timeout is looked at by the next step, which reads the leaf once more.
-            DrainStep::Block {
+            LeafStep::Block {
                 listener,
                 deadline: Some(at),
             } => {
                 #[cfg(test)]
-                crate::wait::block_probe::blocking(
-                    Some(at.saturating_duration_since(tokio_now())),
-                    crate::wait::block_probe::WaitObject::DrainAwait,
-                );
+                crate::wait::block_probe::blocking(Some(at.saturating_duration_since(tokio_now())), T::AWAIT);
                 let _ = arm_at(at, listener).await;
             }
         }

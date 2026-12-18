@@ -124,6 +124,25 @@ fn populated_no_trailing_newline() {
     assert_eq!(parse_populated("frozen 0\npopulated 0"), Some(false));
 }
 
+// parse_frozen tests =====
+
+/// `frozen` is the kernel's report that every member is frozen, read wherever it stands; a file
+/// without it, or with a value that is neither, is no answer.
+#[skuld::test]
+fn parse_frozen_reads_the_frozen_key() {
+    use crate::containment::cgroup::parse_frozen;
+    for (contents, expected) in [
+        ("populated 1\nfrozen 1\n", Some(true)),
+        ("populated 1\nfrozen 0\n", Some(false)),
+        ("frozen 1\npopulated 0", Some(true)),
+        ("populated 1\n", None),
+        ("populated 1\nfrozen 2\n", None),
+        ("", None),
+    ] {
+        assert_eq!(parse_frozen(contents), expected, "{contents:?}");
+    }
+}
+
 /// A child is in a leaf when its cgroup is the leaf's own path or nested under it — not when some
 /// other cgroup merely shares the leaf's name or a prefix of it.
 #[skuld::test]

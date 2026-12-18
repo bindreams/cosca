@@ -582,7 +582,7 @@ pub(crate) mod block_probe {
     /// What one wait waits on.
     #[allow(
         dead_code,
-        reason = "`Fd` is read only by `Block::ready`, which only macOS tests call; `Drain` and `DrainAwait` are built on Linux only"
+        reason = "`Fd` is read only by `Block::ready`, which only macOS tests call; `Drain`, `DrainAwait`, `Freeze` and `FreezeAwait` are built on Linux only"
     )]
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum WaitObject<'a> {
@@ -600,16 +600,27 @@ pub(crate) mod block_probe {
         Drain,
         /// A task awaiting a cgroup leaf's drain: nothing blocks, and there is nothing to look at.
         DrainAwait,
+        /// A thread blocking until a cgroup leaf it froze reports `frozen 1`, on the pump's broadcast.
+        Freeze,
+        /// A task awaiting a cgroup leaf's `frozen 1`: nothing blocks, as [`DrainAwait`](Self::DrainAwait).
+        FreezeAwait,
         /// Another waiter's reap: nothing to look at.
         Condvar,
+    }
+
+    impl WaitObject<'_> {
+        /// Whether this is a task's await, which blocks no thread.
+        pub(crate) fn is_await(&self) -> bool {
+            matches!(self, WaitObject::DrainAwait | WaitObject::FreezeAwait)
+        }
     }
 
     /// One block, as the hook of [`on_each_block`] sees it.
     #[derive(Debug)]
     pub(crate) struct Block<'a> {
         /// `Some(1)` for the first block of a wait this hook sees. `None` at a block that is no
-        /// round of a thread's wait: a `Condvar` block (another waiter's reap) and a
-        /// [`WaitObject::DrainAwait`] (a task's await blocks no thread).
+        /// round of a thread's wait: a `Condvar` block (another waiter's reap) and a task's await
+        /// ([`WaitObject::is_await`]), which blocks no thread.
         #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS tests read it"))]
         pub(crate) n: Option<u32>,
         /// What the call is armed for; `None` is unbounded.
@@ -619,7 +630,7 @@ pub(crate) mod block_probe {
 
     impl Block<'_> {
         /// Whether this is a round of a thread's wait: not another waiter's `Condvar` block, and not
-        /// a task's [`WaitObject::DrainAwait`].
+        /// a task's await ([`WaitObject::is_await`]).
         pub(crate) fn is_round(&self) -> bool {
             self.n.is_some()
         }
@@ -645,14 +656,14 @@ pub(crate) mod block_probe {
 
     /// The one call a block site makes, just before the blocking call: records what the block is
     /// armed for (`None`: no timeout) and runs the hooks [`on_each_block`] armed. Every lock the
-    /// wait took is released, except a `Condvar` block's: it holds the child's lock. A
-    /// [`WaitObject::DrainAwait`] blocks no thread: the hooks run at it, but it is not recorded
-    /// for [`take`] and is not counted as a block by any hook.
+    /// wait took is released, except a `Condvar` block's: it holds the child's lock. A task's await
+    /// ([`WaitObject::DrainAwait`], [`WaitObject::FreezeAwait`]) blocks no thread: the hooks run at
+    /// it, but it is not recorded for [`take`] and is not counted as a block by any hook.
     pub(crate) fn blocking(armed: Option<Duration>, on: WaitObject<'_>) {
-        if !matches!(on, WaitObject::DrainAwait) {
+        if !on.is_await() {
             record(armed);
         }
-        let is_round = !matches!(on, WaitObject::Condvar | WaitObject::DrainAwait);
+        let is_round = !matches!(on, WaitObject::Condvar) && !on.is_await();
         // A hook another hook disarmed meanwhile does not run.
         let ids: Vec<u64> = ON_BLOCK.with(|hooks| hooks.borrow().iter().map(|a| a.id).collect());
         for id in ids {
