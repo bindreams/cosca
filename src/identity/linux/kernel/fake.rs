@@ -584,6 +584,18 @@ impl<'a> FakeKernel<'a> {
         self.pidfd_open_row(pid, None, OpenWait::Read(path.to_owned(), reads), answer)
     }
 
+    /// [`on_pidfd_open_flags`](Self::on_pidfd_open_flags) for the opens of `pid` after `earlier_opens`
+    /// opens of it: from then on this row answers in place of the plain one.
+    pub(crate) fn on_pidfd_open_flags_after_opens(
+        self,
+        pid: u32,
+        flags: PidfdFlags,
+        earlier_opens: usize,
+        answer: Result<OwnedFd, Errno>,
+    ) -> Self {
+        self.pidfd_open_row(pid, Some(flags), OpenWait::Opens(earlier_opens), answer)
+    }
+
     fn pidfd_open_row(
         mut self,
         pid: u32,

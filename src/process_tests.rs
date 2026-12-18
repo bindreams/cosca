@@ -55,10 +55,9 @@ fn open_pid_of_a_pid_that_cannot_be_queried_is_unassessable() {
     crate::test_child::release_unsignalled(child);
 }
 
-/// The open that follows the identity read goes through the same kernel: a kernel whose pidfd for
-/// the pid has an inode of its own (not the real process's) opens a handle, which the real kernel
-/// would find to be another process. Mutant: "`open_pid_with` opens through `HostKernel`": the
-/// proof fails and the pid is `Ok(None)`.
+/// The open reads the pid through the kernel it is given: a kernel whose pidfd for the pid has
+/// inode 77 opens a process with that id, not the real process's. Mutant: "`open_pid_with` opens
+/// through `HostKernel`": the id is the real process's, whose inode is not 77.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn open_pid_with_opens_through_its_kernel() {
@@ -69,8 +68,10 @@ fn open_pid_with_opens_through_its_kernel() {
     let kernel = FakeKernel::over(&HostKernel)
         .on_pidfd_open(id.pid(), Ok(stand_in.into()))
         .on_pidfs_ino(id.pid(), Ok(Some(77)));
-    let opened = Process::open_pid_with(kernel, id.pid()).expect("the open is not an error");
-    assert!(opened.is_some(), "the kernel's pidfd is the process");
+    let opened = Process::open_pid_with(kernel, id.pid())
+        .expect("the open is not an error")
+        .expect("a process holds the pid");
+    assert_eq!(opened.id().pidfs_ino(), Some(77));
     crate::test_child::release_unsignalled(child);
 }
 

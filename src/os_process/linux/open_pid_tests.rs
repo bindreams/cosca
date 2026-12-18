@@ -87,6 +87,133 @@ fn open_pid_answers_the_pidfd_its_identity_read_opened() {
     assert_eq!(kernel.pidfds_opened(), 1, "the open takes one pidfd of the pid");
 }
 
+/// A pidfd that only `PIDFD_THREAD` opens names a thread, which is no answer for the pid once a group
+/// leader holds it (the thread's number freed and reused between the two opens): the open asks the pid
+/// again, and a plain open that takes it has another inode, so the read is made again and opens the
+/// leader. Mutant: "the thread route's pidfd is the answer without the second open": the open is
+/// `NotThreadGroupLeader` while a process holds the pid.
+#[skuld::test]
+fn open_pid_opens_the_leader_that_took_the_pid_after_its_thread_route() {
+    let (thread, _thread_writer) = std::io::pipe().expect("a pipe");
+    let (leader, _leader_writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::new()
+        .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+        .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(thread.into()))
+        .on_pidfs_ino(PID, Ok(Some(77)))
+        .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Ok(leader.into()))
+        .on_pidfs_ino_after_opens(PID, 1, Ok(Some(88)));
+    let opened = open_pid(&kernel, PID)
+        .expect("the open is not an error")
+        .expect("a process holds the pid");
+    assert_eq!(opened.pidfs_ino(), Some(88));
+}
+
+/// A group leader that took the pid after the plain open refused it as a thread is opened by the
+/// `PIDFD_THREAD` retry, and the plain open that settles it takes the same process: the open answers
+/// that process, a leader, whether it runs or has exited, through the pidfd of the plain open. The two
+/// opens' pidfds are two pipes (a pipe reads as a pidfd does once its writer is gone), and the answer
+/// is the plain open's. Mutants: "the thread route's errno stays the answer after the plain open took
+/// the pid": `NotThreadGroupLeader` for the running leader, `None` for the exited one; "the answer is
+/// built from the retry's pidfd": its pipe, not the plain open's.
+#[skuld::test]
+fn open_pid_opens_the_leader_the_thread_route_opened() {
+    for exited in [false, true] {
+        let (retry, retry_writer) = std::io::pipe().expect("a pipe");
+        let (plain, plain_writer) = std::io::pipe().expect("a pipe");
+        let _writers = if exited {
+            drop((retry_writer, plain_writer));
+            None
+        } else {
+            Some((retry_writer, plain_writer))
+        };
+        let (retry, plain): (OwnedFd, OwnedFd) = (retry.into(), plain.into());
+        let plain_pipe = rustix::fs::fstat(&plain).expect("fstat of a pipe").st_ino;
+        let kernel = FakeKernel::new()
+            .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+            .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(retry))
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Ok(plain))
+            .on_pidfs_ino(PID, Ok(Some(77)));
+        let opened = super::open_pid_with(&kernel, PID).map_err(OpenFailure::into_open_error);
+        match opened {
+            Ok(Some((id, fd))) => {
+                assert_eq!(id.pidfs_ino(), Some(77), "exited {exited}");
+                let answered = rustix::fs::fstat(&fd).expect("fstat of a pipe").st_ino;
+                assert_eq!(answered, plain_pipe, "exited {exited}: the plain open's pidfd answers");
+            }
+            other => panic!("exited {exited}: {other:?}"),
+        }
+    }
+}
+
+/// A thread whose pidfd the thread route opened may exit and leave its number to another thread that
+/// leads no group, which the plain open refuses as a thread too: the pid's inode is no longer the
+/// first pidfd's, so the read is made again and answers the thread that holds the pid, which runs.
+/// Mutant: "a refusal as a thread keeps the first thread's pidfd": the exited first thread's pidfd
+/// answers `Ok(None)` while a thread that leads no group holds the pid.
+#[skuld::test]
+fn open_pid_reads_again_when_another_thread_took_the_pid_from_the_first() {
+    let (exited, exited_writer) = std::io::pipe().expect("a pipe");
+    drop(exited_writer);
+    let (running, _running_writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::new()
+        .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+        .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(exited.into()))
+        .on_pidfs_ino(PID, Ok(Some(77)))
+        .on_pidfd_open_flags_after_opens(PID, crate::identity::PIDFD_THREAD, 1, Ok(running.into()))
+        .on_pidfs_ino_after_opens(PID, 1, Ok(Some(99)));
+    let result = open_pid(&kernel, PID);
+    assert!(
+        matches!(result, Err(Error::NotThreadGroupLeader { .. })),
+        "got {result:?}"
+    );
+}
+
+/// What the pid opened again answers after the thread route opened it, and the pid's answer: the same
+/// thread refused as a thread again keeps its answer (`NotThreadGroupLeader` while it runs, `Ok(None)`
+/// once it has exited, a ptraced zombie that still holds the pid), a pid no one holds is read again,
+/// and a failure of the call is its own. Mutants: "a refusal as a thread is the holder changing"
+/// (`Restart` for the first three rows); "an exited thread is the holder changing" (`Restart` for the
+/// third row); "the open's failure is dropped" (`NotLeader` for the last row).
+#[skuld::test]
+fn open_pid_keeps_the_thread_answer_when_the_plain_open_refuses_it_again() {
+    let rows = [
+        (Errno::INVAL, false, Answer::NotLeader),
+        (Errno::NOENT, false, Answer::NotLeader),
+        (Errno::INVAL, true, Answer::Gone),
+        (Errno::SRCH, true, Answer::Restart),
+        (Errno::MFILE, false, Answer::Io),
+    ];
+    for (again, exited, expected) in rows {
+        let (thread, writer) = std::io::pipe().expect("a pipe");
+        if exited {
+            drop(writer);
+        }
+        let kernel = FakeKernel::new()
+            .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+            .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(thread.into()))
+            .on_pidfs_ino(PID, Ok(Some(77)))
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Err(again));
+        assert_eq!(one_read(&kernel), expected, "the plain open answers {again}");
+    }
+}
+
+/// A pid that the plain open takes after the thread route opened it, whose pidfd's inode cannot be
+/// read, is that call's failure (`EIO`: not a refusal, so `Io`), not another holder and not the
+/// thread's answer. Mutants: "an unreadable inode is the holder changing" (`Restart`); "it keeps the
+/// thread's answer" (`NotLeader`).
+#[skuld::test]
+fn open_pid_answers_the_failed_inode_read_of_the_pid_opened_again_after_the_thread_route() {
+    let (thread, _thread_writer) = std::io::pipe().expect("a pipe");
+    let (again, _again_writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::new()
+        .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+        .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(thread.into()))
+        .on_pidfs_ino(PID, Ok(Some(77)))
+        .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Ok(again.into()))
+        .on_pidfs_ino_after_opens(PID, 1, Err(Errno::IO));
+    assert_eq!(one_read(&kernel), Answer::Io);
+}
+
 /// Before Linux 6.9 the `stat` the open reads the start time from is the process its pidfd names: a
 /// pid whose later `stat` reads show another start time (its holder was reaped and the number
 /// reused) opens as the holder whose `stat` came first. Mutant: "`open_pid` reads the `stat` again to

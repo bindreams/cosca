@@ -270,27 +270,17 @@ impl From<NoPidfd> for Look {
     }
 }
 
-/// What opening a pid found.
-enum Opening {
-    /// The open took the pid: its pidfd.
-    Took(prove::Opened),
-    /// The open did not take the pid, and what that says about it.
-    Refused(NoPidfd),
-}
-
-/// Opens `pid`.
-///
 /// A pid that neither open takes with `EINVAL` is a reaped group leader whose number lives on as a
 /// process-group id (6.12), or a kernel with no `PIDFD_THREAD` (before 6.9). Which one is whether
 /// this host's pidfds are pidfs ([`host_is_pidfs`]). On pidfs the pid is no task (`Gone`, and
 /// `/proc` is not read, so a process that takes the number meanwhile is not misread as ticks);
 /// elsewhere `/proc` says.
-fn open(kernel: &dyn Kernel, pid: RawPid) -> Opening {
+fn open(kernel: &dyn Kernel, pid: RawPid) -> Result<prove::Opened, NoPidfd> {
     let Some(target) = prove::target(pid) else {
-        return Opening::Refused(NoPidfd::Gone);
+        return Err(NoPidfd::Gone);
     };
-    Opening::Refused(match prove::open(kernel, target) {
-        Ok(opened) => return Opening::Took(opened),
+    Err(match prove::open(kernel, target) {
+        Ok(opened) => return Ok(opened),
         // `ENOENT` is the retry's: `open` retries only after `INVAL` or `ENOENT`, and `prove` takes
         // it as `Lost` too.
         Err(Errno::SRCH | Errno::NOENT) => NoPidfd::Gone,
@@ -315,8 +305,8 @@ fn host_is_pidfs(kernel: &dyn Kernel) -> Result<bool, FailedCall> {
 /// Opens `pid` and asks its pidfd which kind of key the process has.
 fn look(kernel: &dyn Kernel, pid: RawPid) -> Look {
     match open(kernel, pid) {
-        Opening::Took(opened) => look_at(kernel, opened.fd.as_fd()),
-        Opening::Refused(refused) => refused.into(),
+        Ok(opened) => look_at(kernel, opened.fd.as_fd()),
+        Err(refused) => refused.into(),
     }
 }
 
@@ -348,7 +338,8 @@ pub(crate) enum OfOpenedOutcome<H> {
     /// The read could not tell, for this cause.
     Unknown(UnknownCause),
     /// The read saw the pid change holder: the pidfd it opened shows its target reaped, a
-    /// `pidfd_open` took the pid after refusing it, a `stat` read failed with `ESRCH` while
+    /// `pidfd_open` took the pid after refusing it, a `PIDFD_THREAD`-only pidfd's pid opens again as
+    /// another holder or none (see [`held_pidfs`]), a `stat` read failed with `ESRCH` while
     /// `kill(pid, 0)` finds a task, or two `stat` reads show two start times. It says nothing of who
     /// holds the pid now.
     Overtaken,
@@ -371,18 +362,38 @@ impl<H> OfOpenedOutcome<H> {
 /// [`of`], keeping the pidfd the read opened.
 pub(super) fn of_opened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
     match open(kernel, pid) {
-        Opening::Took(opened) => match look_at(kernel, opened.fd.as_fd()) {
-            Look::Pidfs(ino) => OfOpenedOutcome::Held {
-                id: Key::Pidfs(ino),
-                opened,
-            },
+        Ok(opened) => match look_at(kernel, opened.fd.as_fd()) {
+            Look::Pidfs(ino) => held_pidfs(kernel, pid, ino, opened),
             Look::Ticks => held_ticks(kernel, pid, opened),
             Look::Gone => OfOpenedOutcome::Gone,
             Look::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
         },
-        Opening::Refused(NoPidfd::Ticks) => unopened(kernel, pid),
-        Opening::Refused(NoPidfd::Gone) => OfOpenedOutcome::Gone,
-        Opening::Refused(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
+        Err(NoPidfd::Ticks) => unopened(kernel, pid),
+        Err(NoPidfd::Gone) => OfOpenedOutcome::Gone,
+        Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
+    }
+}
+
+/// The `Pidfs` key `ino` of the process `opened` names, which was opened by `pid`. A pidfd that only
+/// `PIDFD_THREAD` opened (`opened.thread`) names a thread, after the open that refused it: the thread's
+/// number may have been freed and taken by a group leader, or by another thread, between the two. The
+/// pid is opened again and its inode compared with `ino` ([`prove::prove`]): another holder (or none)
+/// is [`OfOpenedOutcome::Overtaken`], and a failed open is the answer. The same holder is answered
+/// from that open's own fd and thread mark, so a leader the `PIDFD_THREAD` open took is a process and
+/// a thread (a ptraced zombie included) stays one.
+fn held_pidfs(kernel: &dyn Kernel, pid: RawPid, ino: u64, opened: prove::Opened) -> OfOpenedOutcome<Key> {
+    let opened = if opened.thread.is_some() {
+        match prove::prove(kernel, pid, ino) {
+            Proof::Holds { fd, thread } => prove::Opened { fd, thread },
+            Proof::Lost => return OfOpenedOutcome::Overtaken,
+            Proof::Unknown(call) => return OfOpenedOutcome::Unknown(UnknownCause::of_call(call)),
+        }
+    } else {
+        opened
+    };
+    OfOpenedOutcome::Held {
+        id: Key::Pidfs(ino),
+        opened,
     }
 }
 
@@ -435,10 +446,10 @@ fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
         return answer;
     }
     match open(kernel, pid) {
-        Opening::Took(_) => return OfOpenedOutcome::Overtaken,
-        Opening::Refused(NoPidfd::Ticks) => {}
-        Opening::Refused(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
-        Opening::Refused(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
+        Ok(_) => return OfOpenedOutcome::Overtaken,
+        Err(NoPidfd::Ticks) => {}
+        Err(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
+        Err(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
     }
     let (dir, (first, _)) = match first {
         Ok(first) => first,
