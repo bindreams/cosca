@@ -434,7 +434,7 @@ fn a_failed_elevated_spawns_cleanup_drops_its_handle_silently() {
     let (err, fate) = super::spawn::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
-            kind: crate::error::ElevationErrorKind::AuthFailed,
+            kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
             detail: "no password".into(),
             source: None,
         }),

@@ -537,9 +537,9 @@ fn wait_writable(writer: &std::io::PipeWriter) -> Result<bool, std::io::Error> {
 }
 
 /// The password delivery failed as `detail` says.
-fn auth_failed(detail: impl Into<String>, cause: Option<std::io::Error>) -> Error {
+fn password_not_delivered(detail: impl Into<String>, cause: Option<std::io::Error>) -> Error {
     Error::Elevation {
-        kind: ElevationErrorKind::AuthFailed,
+        kind: ElevationErrorKind::PasswordNotDelivered,
         detail: detail.into(),
         source: cause.map(Error::io_cause),
     }
@@ -549,7 +549,7 @@ fn auth_failed(detail: impl Into<String>, cause: Option<std::io::Error>) -> Erro
 /// which can return `WouldBlock` AFTER a partial write and truncate the password). A
 /// WouldBlock/BrokenPipe with ZERO bytes written means the backend never read fd0
 /// (cached credentials) → success; the SAME error after a partial write is a real
-/// truncation → `AuthFailed`.
+/// truncation → `PasswordNotDelivered`.
 fn write_password_bytes(writer: &mut std::io::PipeWriter, bytes: &[u8]) -> Result<(), Error> {
     use std::io::Write;
     let mut written = 0usize;
@@ -560,7 +560,7 @@ fn write_password_bytes(writer: &mut std::io::PipeWriter, bytes: &[u8]) -> Resul
                     log::debug!("elevation backend did not consume the password (fd0 accepted nothing)");
                     Ok(())
                 } else {
-                    Err(auth_failed(
+                    Err(password_not_delivered(
                         "elevation backend closed the password channel after a partial write",
                         None,
                     ))
@@ -579,12 +579,17 @@ fn write_password_bytes(writer: &mut std::io::PipeWriter, bytes: &[u8]) -> Resul
                 match wait_writable(writer) {
                     Ok(true) => continue,
                     Ok(false) => {
-                        return Err(auth_failed(
+                        return Err(password_not_delivered(
                             "elevation backend closed fd0 after a partial password write",
                             None,
                         ))
                     }
-                    Err(pe) => return Err(auth_failed("waiting to deliver the sudo -S password failed", Some(pe))),
+                    Err(pe) => {
+                        return Err(password_not_delivered(
+                            "waiting to deliver the sudo -S password failed",
+                            Some(pe),
+                        ))
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
@@ -595,12 +600,17 @@ fn write_password_bytes(writer: &mut std::io::PipeWriter, bytes: &[u8]) -> Resul
                     );
                     return Ok(());
                 }
-                return Err(auth_failed(
+                return Err(password_not_delivered(
                     "elevation backend closed fd0 after a partial password write",
                     Some(e),
                 ));
             }
-            Err(e) => return Err(auth_failed("could not deliver the sudo -S password", Some(e))),
+            Err(e) => {
+                return Err(password_not_delivered(
+                    "could not deliver the sudo -S password",
+                    Some(e),
+                ))
+            }
         }
     }
     Ok(())
@@ -610,7 +620,7 @@ impl PendingPassword {
     /// Deliver the password + newline, then EOF. RACE-HARDENED: a cached-credential /
     /// NOPASSWD sudo never reads fd0, so the writer is non-blocking and a `BrokenPipe`
     /// (`EPIPE`) or `WouldBlock` with nothing yet written means "the backend did not need
-    /// the password" → `log::debug!` + `Ok`, NOT `AuthFailed`. The buffer is zeroized and
+    /// the password" → `log::debug!` + `Ok`, NOT `PasswordNotDelivered`. The buffer is zeroized and
     /// the writer dropped (EOF) on EVERY path. On a genuine failure the CALLER (the spawn
     /// arm) kills and reaps the running child.
     pub(crate) fn write_after_spawn(mut self) -> Result<(), Error> {

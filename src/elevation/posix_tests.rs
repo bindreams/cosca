@@ -584,7 +584,7 @@ mod rewrite_tests {
 
     #[skuld::test]
     fn write_after_spawn_is_ok_when_the_backend_never_reads_fd0() {
-        // A cached-credential / NOPASSWD sudo closes fd0 without reading: not an AuthFailed.
+        // A cached-credential / NOPASSWD sudo closes fd0 without reading: not a PasswordNotDelivered.
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let pp = PendingPassword {
@@ -621,21 +621,32 @@ mod rewrite_tests {
         assert_eq!(got[secret_bytes.len()], b'\n');
     }
 
-    /// The BrokenPipe-after-a-partial-write and poll-failure sites hand `auth_failed` the OS error;
+    /// The BrokenPipe-after-a-partial-write and poll-failure sites hand `password_not_delivered` the OS error;
     /// neither can be made to happen on demand (the first needs the reader to close between two
     /// `write(2)` calls, the second a failing `poll(2)`), so the shared constructor is the row.
     #[skuld::test]
-    fn an_auth_failure_from_a_broken_pipe_or_a_failed_poll_has_the_error_as_its_cause() {
+    fn a_password_not_delivered_by_a_broken_pipe_or_a_failed_poll_has_the_error_as_its_cause() {
+        use crate::error::ElevationErrorKind;
         for code in [libc::EPIPE, libc::EINVAL] {
-            let error = super::super::auth_failed(
+            let error = super::super::password_not_delivered(
                 "password delivery failed",
                 Some(std::io::Error::from_raw_os_error(code)),
             );
             assert_eq!(crate::error::first_os_code(&error), Some(code), "{error:?}");
+            assert!(
+                matches!(
+                    error,
+                    Error::Elevation {
+                        kind: ElevationErrorKind::PasswordNotDelivered,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
         }
     }
 
-    /// A password write the OS refuses is an `AuthFailed` with the refusal as its source.
+    /// A password write the OS refuses is a `PasswordNotDelivered` with the refusal as its source.
     #[skuld::test]
     fn a_refused_password_write_has_the_refusal_as_its_cause() {
         use crate::error::ElevationErrorKind;
@@ -646,11 +657,11 @@ mod rewrite_tests {
         assert_eq!(crate::error::first_os_code(&error), Some(libc::EBADF), "{error:?}");
         match error {
             Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::PasswordNotDelivered,
                 detail,
                 ..
             } => assert_eq!(detail, "could not deliver the sudo -S password"),
-            other => panic!("expected AuthFailed, got {other:?}"),
+            other => panic!("expected PasswordNotDelivered, got {other:?}"),
         }
     }
 

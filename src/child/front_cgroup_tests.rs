@@ -869,7 +869,7 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
     let err = crate::child::spawn::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
-            kind: crate::error::ElevationErrorKind::AuthFailed,
+            kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
             detail: "forced password-write failure".into(),
             source: None,
         }),
@@ -914,7 +914,7 @@ fn cgroup_a_failed_password_write_whose_cgroup_kill_fails_refuses_as_kill_does(#
         crate::child::spawn::finish_elevated(
             child,
             Err(crate::error::Error::Elevation {
-                kind: crate::error::ElevationErrorKind::AuthFailed,
+                kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
                 detail: "forced password-write failure".into(),
                 source: None,
             }),
@@ -1077,7 +1077,7 @@ fn cgroup_a_failed_password_write_kills_a_front_through_its_cgroup(#[fixture(cgr
     let err = crate::child::spawn::finish_elevated(
         child,
         Err(crate::error::Error::Elevation {
-            kind: crate::error::ElevationErrorKind::AuthFailed,
+            kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
             detail: "forced password-write failure".into(),
             source: None,
         }),

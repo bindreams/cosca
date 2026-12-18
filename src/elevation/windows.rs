@@ -275,7 +275,7 @@ pub(crate) fn shell_execute_failure(code: windows::core::HRESULT, inst_app: isiz
     use super::runas_failure::{classify, RunasFailure};
 
     let failed = || Error::Elevation {
-        kind: ElevationErrorKind::AuthFailed,
+        kind: ElevationErrorKind::LaunchFailed,
         detail: "ShellExecuteEx(runas) failed".into(),
         source: Some(hresult_cause(code)),
     };
@@ -337,14 +337,20 @@ impl ComInit {
             // Already initialized in a different apartment model; we did NOT increment.
             Ok(ComInit { uninit: false })
         } else {
-            Err(Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
-                detail: "CoInitializeEx failed before ShellExecuteEx".into(),
-                source: Some(hresult_cause(hr)),
-            })
+            Err(com_init_failure(hr))
         }
     }
 }
+
+/// The failure of a `CoInitializeEx` that returned `hr`.
+fn com_init_failure(hr: windows::core::HRESULT) -> Error {
+    Error::Elevation {
+        kind: ElevationErrorKind::LaunchFailed,
+        detail: "CoInitializeEx failed before ShellExecuteEx".into(),
+        source: Some(hresult_cause(hr)),
+    }
+}
+
 impl Drop for ComInit {
     fn drop(&mut self) {
         if self.uninit {
@@ -594,21 +600,26 @@ pub(crate) fn launch_runas_with_host(
         }
         // `ShellExecuteEx` succeeded, and a handle that names no process does not show none started.
         if info.hProcess.is_invalid() {
-            return Err(SpawnFailure::started(
-                Error::Elevation {
-                    kind: ElevationErrorKind::AuthFailed,
-                    detail: "ShellExecuteEx(runas) returned no process handle".into(),
-                    source: None,
-                },
-                ChildFate::Unknown,
-                None,
-            ));
+            return Err(no_process_handle());
         }
         OwnedHandle::from_raw_handle(info.hProcess.0 as std::os::windows::io::RawHandle)
     };
     drop(com);
 
     adopt_launched(proc, policy, kernel)
+}
+
+/// The failure of a `ShellExecuteEx(runas)` that returned no process handle.
+fn no_process_handle() -> SpawnFailure {
+    SpawnFailure::started(
+        Error::Elevation {
+            kind: ElevationErrorKind::Untracked,
+            detail: "ShellExecuteEx(runas) returned no process handle".into(),
+            source: None,
+        },
+        ChildFate::Unknown,
+        None,
+    )
 }
 
 /// The child a UAC launch started, taken from the process handle `ShellExecuteEx` returned: its pid

@@ -949,7 +949,7 @@ fn a_failed_password_write_kills_the_contained_tree() {
     child.tree.disarm().expect("disarm");
 
     let written = Err(Error::Elevation {
-        kind: crate::error::ElevationErrorKind::AuthFailed,
+        kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
         detail: "forced password-write failure".into(),
         source: None,
     });
@@ -964,7 +964,7 @@ fn a_failed_password_write_kills_the_contained_tree() {
         matches!(
             err,
             Error::Elevation {
-                kind: crate::error::ElevationErrorKind::AuthFailed,
+                kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
                 ..
             }
         ),
@@ -1062,7 +1062,7 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
         matches!(
             err,
             Error::Elevation {
-                kind: crate::error::ElevationErrorKind::AuthFailed,
+                kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
                 ..
             }
         ),
@@ -1283,11 +1283,11 @@ fn reaped(pid: u32) -> bool {
     r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
 }
 
-/// The error a failed password write returns: `AuthFailed`, caused by the pipe's `EPIPE`.
+/// The error a failed password write returns: `PasswordNotDelivered`, caused by the pipe's `EPIPE`.
 #[cfg(unix)]
 fn failed_write() -> Result<(), Error> {
     Err(Error::Elevation {
-        kind: crate::error::ElevationErrorKind::AuthFailed,
+        kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
         detail: "forced password-write failure".into(),
         source: Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EPIPE))),
     })
@@ -1650,7 +1650,7 @@ fn finish_elevated_detail_and_fate(child: crate::Child) -> (String, ChildFate) {
         super::finish_elevated(
             child,
             Err(Error::Elevation {
-                kind: crate::error::ElevationErrorKind::AuthFailed,
+                kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
                 detail: "forced password-write failure".into(),
                 source: None,
             }),

@@ -1191,7 +1191,7 @@ fn a_shell_execute_failure_takes_its_answer_from_the_classification() {
     assert!(matches!(
         super::shell_execute_failure(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0), 2),
         SpawnFailure::NotStarted(Error::Elevation {
-            kind: ElevationErrorKind::AuthFailed,
+            kind: ElevationErrorKind::LaunchFailed,
             ..
         })
     ));
@@ -1205,7 +1205,54 @@ fn a_shell_execute_failure_takes_its_answer_from_the_classification() {
         } if matches!(
             **cause,
             Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::LaunchFailed,
+                ..
+            }
+        )
+    ));
+}
+
+/// A `CoInitializeEx` the OS refused is a `LaunchFailed` with the HRESULT as its cause.
+///
+/// Mutant: the failure takes another kind, or drops the HRESULT.
+#[skuld::test]
+fn a_refused_com_init_is_a_failed_launch_with_the_hresult_as_its_cause() {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+    use crate::error::{ElevationErrorKind, Error};
+
+    let error = super::com_init_failure(E_OUTOFMEMORY);
+    // `E_OUTOFMEMORY` is the HRESULT of Win32 `ERROR_OUTOFMEMORY` (14).
+    assert_eq!(crate::error::first_os_code(&error), Some(14), "{error:?}");
+    match error {
+        Error::Elevation {
+            kind: ElevationErrorKind::LaunchFailed,
+            detail,
+            ..
+        } => assert_eq!(detail, "CoInitializeEx failed before ShellExecuteEx"),
+        other => panic!("expected LaunchFailed, got {other:?}"),
+    }
+}
+
+/// A launch that returned no process handle is `Untracked`, not a failed launch.
+///
+/// Mutant: the no-handle failure keeps `LaunchFailed`.
+#[skuld::test]
+fn a_launch_with_no_process_handle_is_untracked() {
+    use crate::child::spawn::SpawnFailure;
+    use crate::error::{ChildFate, ElevationErrorKind, Error};
+
+    assert!(matches!(
+        super::no_process_handle(),
+        SpawnFailure::MayHaveStarted {
+            ref cause,
+            fate: ChildFate::Unknown,
+            unreaped: None,
+            ..
+        } if matches!(
+            **cause,
+            Error::Elevation {
+                kind: ElevationErrorKind::Untracked,
                 ..
             }
         )
@@ -1229,11 +1276,11 @@ fn a_failed_shell_execute_has_the_windows_error_as_its_cause() {
         assert_eq!(crate::error::first_os_code(&error), Some(code as i32), "{error:?}");
         match error {
             Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::LaunchFailed,
                 detail,
                 ..
             } => assert_eq!(detail, "ShellExecuteEx(runas) failed"),
-            other => panic!("expected AuthFailed, got {other:?}"),
+            other => panic!("expected LaunchFailed, got {other:?}"),
         }
     }
 }

@@ -45,20 +45,23 @@ pub enum ElevationErrorKind {
     /// leave a request open for every caller.
     #[error("no usable elevation backend is available")]
     BackendUnavailable,
-    /// POSIX: the [`Auth::Stdin`](crate::elevation::Auth::Stdin) password could not be written
-    /// to `sudo -S` in full. Windows, one of:
-    ///
-    /// - COM could not be initialised, before the `runas` launch;
-    /// - `ShellExecuteEx(runas)` failed. Where the launch may have happened, a spawn returns this
-    ///   inside [`Error::MayHaveStarted`];
-    /// - `ShellExecuteEx(runas)` succeeded but returned no process handle. A spawn returns this
-    ///   inside [`Error::MayHaveStarted`]: the program may be running, and nothing tracks it.
+    /// POSIX: the [`Auth::Stdin`](crate::elevation::Auth::Stdin) password could not be written to
+    /// `sudo -S` in full.
     ///
     /// A tool that refuses the credentials (a wrong password, `sudo -n` with no cached credential,
     /// no terminal to prompt on) is not this: the tool reports it, on its stderr and in its exit
     /// status.
-    #[error("elevation authentication failed")]
-    AuthFailed,
+    #[error("the elevation password could not be delivered")]
+    PasswordNotDelivered,
+    /// Windows: the `runas` launch could not be made. One of:
+    ///
+    /// - COM could not be initialised, before the launch;
+    /// - `ShellExecuteEx(runas)` failed. Where the launch may have happened, a spawn returns this
+    ///   inside [`Error::MayHaveStarted`].
+    ///
+    /// A launch that succeeded and returned no process handle is [`Untracked`](Self::Untracked).
+    #[error("the elevation launch failed")]
+    LaunchFailed,
     /// The UAC / GUI prompt was cancelled by the user (Windows `ERROR_CANCELLED`).
     #[error("elevation prompt was declined")]
     AuthDeclined,
@@ -68,18 +71,24 @@ pub enum ElevationErrorKind {
     /// the child is still running.
     #[error("could not signal or stop an elevated child")]
     Unkillable,
-    /// The elevated child launched, but the parent could not read its process id
-    /// (`GetProcessId`), which a [`Child`](crate::Child) needs. Whether it was terminated is
-    /// reported in the error `detail`. A spawn returns it inside [`Error::MayHaveStarted`]. A child
-    /// whose identity cannot be read is not this: it is returned with no
-    /// [`id`](crate::Child::id).
+    /// The elevation launch succeeded, but cosca has no [`Child`](crate::Child) to return for it.
+    /// Windows, one of:
     ///
-    /// The spawn terminates the child and waits for it. A UAC handle may be granted no right to
-    /// terminate: the refused kill hands the child back in the error's `unreaped`
-    /// ([`Unreaped`](crate::Unreaped)), and dropping the error from a sync spawn then blocks until
-    /// the elevated program exits (a tokio spawn's lets it go). [`wait`](crate::Unreaped::wait) or
-    /// [`leak`](crate::Unreaped::leak) settles it first.
-    #[error("elevated child launched but could not be tracked")]
+    /// - the child launched and the parent holds its handle, but could not read its process id
+    ///   (`GetProcessId`), which a [`Child`](crate::Child) needs. Whether it was terminated is
+    ///   reported in the error `detail`;
+    /// - `ShellExecuteEx(runas)` succeeded and returned no process handle. The program may be
+    ///   running, and nothing can end it.
+    ///
+    /// A spawn returns it inside [`Error::MayHaveStarted`]. A child whose identity cannot be read
+    /// is not this: it is returned with no [`id`](crate::Child::id).
+    ///
+    /// For the first case the spawn terminates the child and waits for it. A UAC handle may be
+    /// granted no right to terminate: the refused kill hands the child back in the error's
+    /// `unreaped` ([`Unreaped`](crate::Unreaped)), and dropping the error from a sync spawn then
+    /// blocks until the elevated program exits (a tokio spawn's lets it go).
+    /// [`wait`](crate::Unreaped::wait) or [`leak`](crate::Unreaped::leak) settles it first.
+    #[error("the elevation launch could not be tracked")]
     Untracked,
     /// The composed elevation command exceeded this host's exec argument budget
     /// (`kern.argmax` on macOS). A property of THIS command on THIS host, not of

@@ -110,7 +110,8 @@ fn elevation_error_kinds_have_distinct_messages() {
     use crate::error::ElevationErrorKind::*;
     let all = [
         BackendUnavailable,
-        AuthFailed,
+        PasswordNotDelivered,
+        LaunchFailed,
         AuthDeclined,
         Unkillable,
         Untracked,
@@ -363,7 +364,7 @@ fn first_os_code_walks_the_chain_of_any_variant() {
     };
     assert_eq!(first_os_code(&unsupported), Some(code), "Unsupported");
     let elevation = Error::Elevation {
-        kind: crate::error::ElevationErrorKind::AuthFailed,
+        kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
         detail: "d".into(),
         source: Some(os()),
     };
@@ -577,14 +578,14 @@ fn with_note_keeps_each_variant_and_appends() {
     let e = Error::NoConsole { detail: "d".into() }.with_note(note);
     assert!(matches!(&e, Error::NoConsole { detail } if detail == "d; left running"));
     let e = Error::Elevation {
-        kind: ElevationErrorKind::AuthFailed,
+        kind: ElevationErrorKind::PasswordNotDelivered,
         detail: "d".into(),
         source: Some(cause()),
     }
     .with_note(note);
     assert!(matches!(
         &e,
-        Error::Elevation { kind: ElevationErrorKind::AuthFailed, detail, .. } if detail == "d; left running"
+        Error::Elevation { kind: ElevationErrorKind::PasswordNotDelivered, detail, .. } if detail == "d; left running"
     ));
     assert_eq!(first_os_code(&e), Some(libc::EACCES));
     let e = Error::Unassessable {

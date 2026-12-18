@@ -43,7 +43,7 @@ fn bare_blocker() -> (crate::Child, crate::PipeWriter) {
 
 fn failed_write() -> Result<(), crate::error::Error> {
     Err(crate::error::Error::Elevation {
-        kind: crate::error::ElevationErrorKind::AuthFailed,
+        kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
         detail: "w".into(),
         source: None,
     })

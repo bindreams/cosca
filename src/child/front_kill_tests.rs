@@ -277,7 +277,7 @@ pub(crate) fn failed_password_write_detail<R>(
         crate::child::spawn::finish_elevated(
             child,
             Err(Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::PasswordNotDelivered,
                 detail: "forced password-write failure".into(),
                 source: None,
             }),
@@ -541,7 +541,7 @@ fn failed_password_write_fate<R>(
     let (_, fate, handed_back) = crate::child::spawn::finish_elevated(
         child,
         Err(Error::Elevation {
-            kind: ElevationErrorKind::AuthFailed,
+            kind: ElevationErrorKind::PasswordNotDelivered,
             detail: "forced password-write failure".into(),
             source: None,
         }),
@@ -579,7 +579,7 @@ fn a_failed_password_write_flags_a_front_and_no_other_child() {
             crate::child::spawn::finish_elevated(
                 child,
                 Err(Error::Elevation {
-                    kind: ElevationErrorKind::AuthFailed,
+                    kind: ElevationErrorKind::PasswordNotDelivered,
                     detail: "forced password-write failure".into(),
                     source: None,
                 }),
@@ -634,7 +634,7 @@ fn a_failed_password_write_to_a_front_that_had_exited_says_so() {
         crate::child::spawn::finish_elevated(
             child,
             Err(Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::PasswordNotDelivered,
                 detail: "forced password-write failure".into(),
                 source: None,
             }),
@@ -669,7 +669,7 @@ fn a_failed_password_write_whose_exited_front_cannot_be_reaped_says_it_had_exite
         crate::child::spawn::finish_elevated(
             child,
             Err(Error::Elevation {
-                kind: ElevationErrorKind::AuthFailed,
+                kind: ElevationErrorKind::PasswordNotDelivered,
                 detail: "forced password-write failure".into(),
                 source: None,
             }),
