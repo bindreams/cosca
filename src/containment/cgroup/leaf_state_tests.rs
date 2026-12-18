@@ -21,24 +21,7 @@ fn a_live_process_has_a_state_under_the_ordinary_view() {
 #[skuld::test]
 fn an_unreaped_exited_child_is_a_zombie() {
     let mut child = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn true");
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    loop {
-        // SAFETY: a well-formed `waitid`; `info` is an owned, zeroed `siginfo_t`. WNOWAIT leaves
-        // the child unreaped.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id() as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        assert_eq!(err.raw_os_error(), Some(libc::EINTR), "waitid: {err}");
-    }
+    crate::test_child::wait_until_zombie(child.id());
     assert_eq!(read_proc_state(&HostKernel, child.id()).ok(), Some('Z'));
     assert_eq!(
         proc_state(&HostKernel, handle_of(child.id(), &pidfd_of(child.id()))).expect("look at the pidfd"),
