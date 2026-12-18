@@ -1414,6 +1414,36 @@ fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
     assert_eq!(found, 0, "nothing was found or signalled");
 }
 
+/// A holders-only pass runs no ppid walk, so a parent the snapshot was denied (a live bystander's, which
+/// holds no marker) is no gap in it: the pass reached every holder and is complete.
+///
+/// Mutant: the snapshot's denial count is left in `incomplete` whatever the scope.
+#[skuld::test]
+fn a_holders_only_pass_is_complete_though_the_snapshot_is_denied_a_parent() {
+    let bystander = crate::test_child::blocker();
+    let _serialize = test_spawn_lock();
+    let mut cmd = std::process::Command::new("/usr/bin/true");
+    let prepared = install_on(&mut cmd, &[]).expect("install");
+    drop(cmd);
+    let root = inert_root();
+    let marker = super::Marker::new(refusing_reads_of(prepared, bystander.id()), root, None);
+
+    let mut reached = crate::containment::unix::KillReach::default();
+    let mut state = super::SweepState::new(&mut reached);
+    let found = marker.sweep_pass(
+        crate::signal::Sig::Kill,
+        &mut state,
+        true,
+        super::Scope::HoldersOnly { except: None },
+    );
+
+    assert!(
+        !state.incomplete,
+        "a parent the pass never walks is not a gap in a holders-only pass"
+    );
+    assert_eq!(found, 0, "nothing was found or signalled");
+}
+
 /// A pass whose walk cannot read a live child of its live root (its kernel refuses the child's
 /// record after the snapshot has read it, as the OS can) does not signal it and is `incomplete`: not
 /// observed is not observed absent. The root is already in `seen`, so the child is the only candidate

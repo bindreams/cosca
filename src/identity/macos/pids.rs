@@ -1,5 +1,6 @@
-//! The macOS pid listing: `proc_listallpids` sized, filled and grown until the kernel reports
-//! fewer pids than the buffer holds. [`host_pids`] is `HostKernel`'s read.
+//! The macOS pid listings: `proc_listallpids` (every pid) and `proc_listpids(PROC_PGRP_ONLY)` (one
+//! process group's), each sized, filled and grown until the kernel reports fewer pids than the buffer
+//! holds. [`host_pids`] and [`host_group_pids`] are `HostKernel`'s reads.
 //!
 //! One thing worth knowing:
 //!
@@ -195,6 +196,66 @@ fn fill_all() -> std::io::Result<Filled> {
 /// Every pid the real kernel will list, or why it would not: [`HostKernel::pids`](crate::identity::HostKernel)'s read.
 pub(super) fn host_pids() -> std::io::Result<Vec<libc::c_int>> {
     fill_all().map(|filled| filled.pids)
+}
+
+/// `proc_listpids`' type for the members of one process group (`PROC_PGRP_ONLY`, `proc_info.h`). Not
+/// in `libc`.
+const PROC_PGRP_ONLY: u32 = 2;
+
+/// Every pid the real kernel lists in process group `pgid`: [`HostKernel::group_pids`](crate::identity::HostKernel)'s
+/// read.
+///
+/// The kernel's `proc_listpids` (`proc_info.c`) answers in BYTES, unlike `proc_listallpids`. Its sizing
+/// answer is the whole table's (`(nprocs + 20) * sizeof(int)`), so the first fill has room for any
+/// group. It waits on no exec in transit, and it answers for any user's group (`NO_CHECK_SAME_USER`).
+/// Each call's answer is read by [`group_listing_count`].
+pub(super) fn host_group_pids(pgid: libc::pid_t) -> std::io::Result<Vec<libc::c_int>> {
+    // SAFETY: the sizing form takes a null buffer and a zero size.
+    let needed = super::clear_errno_and_call(|| unsafe {
+        libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, std::ptr::null_mut(), 0)
+    });
+    let needed = group_listing_count(needed, last_errno())?;
+    debug_assert!(needed > 0, "proc_listpids sized the table at no process");
+    let fill = |buf: &mut PidBuffer| {
+        // SAFETY: as `fill_from_kernel`'s: `buf.pids` owns `buf.size_argument` writable bytes, and
+        // proc_listpids writes c_ints into it and never past that size.
+        let written = super::clear_errno_and_call(|| unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                pgid as u32,
+                buf.pids.as_mut_ptr().cast(),
+                buf.size_argument,
+            )
+        });
+        group_listing_count(written, last_errno())
+    };
+    collect_pids(capacity_for(needed), fill, allocate_pids).map(|filled| filled.pids)
+}
+
+/// This thread's `errno`, `0` when none is set.
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// How many pids a `proc_listpids` call answered, from the bytes it `written` and the `errno` it left
+/// (cleared before the call). libproc's `proc_listpids` (`libproc.c`) answers `0` for a failed call and
+/// for a group with no member alike, so `errno` tells them apart. A negative answer is a failure.
+fn group_listing_count(written: libc::c_int, errno: i32) -> std::io::Result<usize> {
+    let pid_size = std::mem::size_of::<libc::c_int>();
+    match (written, errno) {
+        (0, 0) => Ok(0),
+        (1.., _) => {
+            debug_assert!(
+                (written as usize).is_multiple_of(pid_size),
+                "proc_listpids answered {written} bytes"
+            );
+            Ok(written as usize / pid_size)
+        }
+        (_, 0) => Err(std::io::Error::other(format!(
+            "proc_listpids answered {written} and set no errno"
+        ))),
+        (_, errno) => Err(std::io::Error::from_raw_os_error(errno)),
+    }
 }
 
 #[cfg(test)]

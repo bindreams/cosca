@@ -123,8 +123,8 @@ pub(super) struct ProcState {
 pub(super) fn proc_state(pid: u32) -> ProcState {
     match crate::identity::Kernel::kinfo(&crate::identity::HostKernel, pid as _).0 {
         crate::identity::Resolved::Found(info) => ProcState {
-            p_stat: info.kp_proc.p_stat as u32,
-            p_flag: info.kp_proc.p_flag,
+            p_stat: info.p_stat() as u32,
+            p_flag: info.p_flag(),
         },
         crate::identity::Resolved::Gone => panic!("the unreaped tracee {pid} is gone"),
         crate::identity::Resolved::Unknown => panic!("kinfo refused to read the tracee {pid}"),

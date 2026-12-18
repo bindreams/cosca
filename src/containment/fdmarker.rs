@@ -58,7 +58,7 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::Instant;
 
-use crate::identity::RawPid;
+use crate::identity::{clear_errno_and_call, RawPid};
 
 // FFI: sys/proc_info.h =====
 //
@@ -436,18 +436,6 @@ pub(crate) fn pipe_fds_of(pid: RawPid) -> PipeQuery {
                 .collect(),
         );
     }
-}
-
-/// Clears this thread's `errno` immediately before calling `f`, so a `0` return can be told
-/// apart from a same-shaped `0`-meaning-EPERM failure (see `pipe_fds_of`'s doc comment for the
-/// measurement). `errno` is thread-local on every platform this crate targets, so this is
-/// race-free against other threads.
-fn clear_errno_and_call(f: impl FnOnce() -> libc::c_int) -> libc::c_int {
-    // SAFETY: `__error()` returns this thread's own errno cell; writing to it is always defined.
-    unsafe {
-        *libc::__error() = 0;
-    }
-    f()
 }
 
 /// Classifies a `<= 0` `PROC_PIDLISTFDS` return, following a call made through
@@ -1402,8 +1390,8 @@ impl Marker {
         // Snapshot FIRST, always — the group-signal-ordering invariant below depends on this
         // pass's snapshot (when one is obtained) predating any signal sent this pass.
         let (pids, parents, ppid_denied) = crate::containment::enumerate::snapshot(&*self.kernel);
-        // `snapshot` logs the denials.
-        *incomplete |= ppid_denied > 0;
+        // `snapshot` logs the denials. A denied parent is a gap only in the ppid walk.
+        *incomplete |= walk && ppid_denied > 0;
         let blind = pids.is_empty();
         if blind {
             *incomplete = true;

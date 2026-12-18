@@ -11,7 +11,7 @@
 //! unsignalable group exactly as it does for an all-zombie one (measured, macOS 26.5.2).
 //!
 //! So the group's actual membership decides (see `converge` below), and this module owns the
-//! listing: sysctl `KERN_PROC_PGRP` on macOS, `/proc` on Linux.
+//! listing: `proc_listpids(PROC_PGRP_ONLY)` on macOS, `/proc` on Linux.
 
 use nix::sys::signal::Signal;
 
@@ -23,11 +23,10 @@ use crate::identity::{ProcessId, RawPid};
 /// same record that named the pid) needed to re-verify later that a check still lands on the
 /// SAME process (`converge`, below) rather than a zombie or a pid recycled onto someone else.
 ///
-/// `system`: xnu's own `P_SYSTEM` flag (see `identity::kinfo::P_SYSTEM`), read directly from
-/// the same `kinfo_proc` record the listing already fetched — no second syscall. Always
-/// `false` on Linux and other Unix: their listings carry no equivalent flag, and `killpg`'s
-/// own kernel-side exclusion this crate must mirror (see `excluded_from_sigkill_resend`) is
-/// specifically xnu's `killpg1` behavior.
+/// `system`: xnu's own `P_SYSTEM` flag (`identity::PROC_FLAG_SYSTEM`), from the same record as the
+/// member's key and group. Always `false` on Linux and other Unix: their listings carry no
+/// equivalent flag, and `killpg`'s own kernel-side exclusion this crate must mirror (see
+/// `excluded_from_sigkill_resend`) is specifically xnu's `killpg1` behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Member {
     pub(crate) id: ProcessId,
@@ -38,131 +37,89 @@ pub(crate) struct Member {
 #[derive(Debug)]
 pub(crate) enum ListingFailure {
     /// The listing can never work here: a [`Refusal`](crate::identity::Refusal) of `openat2`, or of the
-    /// `pidfd_open` of a member, as the [`Error::Unsupported`] built where it was met
-    /// ([`refused_error`]). The caller answers with it, not with an unassessable group.
+    /// `pidfd_open` of a member ([`refused_error`]). The caller answers with an [`Error::Unsupported`] of
+    /// it, not with an unassessable group.
     #[cfg_attr(target_os = "macos", allow(dead_code, reason = "only Linux's listing is refused"))]
-    Unsupported(Error),
+    Unsupported(RefusedListing),
     /// The listing failed this time, or nothing can be said of the group; the failure says why.
     Failed(std::io::Error),
 }
 
-/// The `Error::Unsupported` of a listing of process group `pgid` that `refusal` ended, met at `pid` when
-/// it was a member's.
+/// A refused listing, as the fields of the [`Error::Unsupported`] its caller answers with.
+#[derive(Debug)]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "only Linux's listing is refused"))]
+pub(crate) struct RefusedListing {
+    pub(crate) op: String,
+    pub(crate) platform: &'static str,
+    /// The requirement the refusal names.
+    pub(crate) detail: String,
+    pub(crate) source: Option<std::sync::Arc<Error>>,
+}
+
+/// The refused listing of process group `pgid` that `refusal` ended, met at `pid` when it was a member's.
 #[cfg(target_os = "linux")]
-fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawPid>) -> Error {
+fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawPid>) -> RefusedListing {
     let at = pid.map_or(String::new(), |pid| format!(" at pid {pid}"));
-    refusal.unsupported(format!("listing process group {pgid}{at}"))
+    RefusedListing {
+        op: format!("listing process group {pgid}{at}"),
+        platform: "linux",
+        detail: refusal.requirement().to_owned(),
+        source: Some(std::sync::Arc::new(refusal.cause())),
+    }
+}
+
+/// A process group's listing: the members it found, and the pids it listed whose read failed, each with
+/// the error that says why.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    pub(crate) members: Vec<Member>,
+    /// Always empty on Linux, whose listing fails whole on such a pid.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only macOS lists a pid it cannot read")
+    )]
+    pub(crate) unreadable: Vec<(RawPid, Error)>,
 }
 
 /// Every process the kernel currently lists in process group `pgid`. An empty result means
 /// the group holds nothing — not an error.
 ///
-/// macOS: `sysctl(KERN_PROC_PGRP)`, which lists a group belonging to another user
-/// unprivileged (verified, this file's Background) and reports each member's start time in
-/// the same record as its pid. libproc's `proc_listpgrppids` is deliberately NOT used: it
-/// returns a COUNT where its siblings return bytes, and it carries no start time.
-///
-/// Every `sysctl` failure is [`ListingFailure::Failed`], whatever its errno: macOS has no refusal table.
+/// macOS: the kernel's listing of the group, then one [`group_member`](crate::identity::group_member)
+/// read per pid. A pid whose holder left the group since the listing, or is gone, is no member. A pid
+/// whose read failed is [`unreadable`](Listing::unreadable): it may be a live member. A failed listing
+/// is [`ListingFailure::Failed`]; macOS has no refusal table.
 #[cfg(target_os = "macos")]
-pub(crate) fn members(_kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Vec<Member>, ListingFailure> {
-    use crate::identity::kinfo::kinfo_proc;
+pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
+    use crate::identity::GroupRead;
 
-    const RECORD: usize = std::mem::size_of::<kinfo_proc>();
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PGRP, pgid];
-    // Extra headroom beyond the (padded) sizing query's own answer, doubled on every genuine
-    // ENOMEM retry below — NOT a retry cap (the loop itself stays uncapped; only the buffer
-    // grows). A single fixed slack, re-derived fresh from a new sizing query on every retry,
-    // has no termination argument against a group that keeps growing faster than that
-    // one-record margin between the sizing and fetch calls (the sizing-to-fetch gap here is
-    // two syscalls back to back, narrower than a full signal-and-relist pass but still real).
-    // Doubling `slack` on each ENOMEM guarantees it eventually exceeds any BOUNDED
-    // per-iteration growth rate (forking still takes non-zero wall-clock time even in a tight
-    // loop), giving a genuine, finite termination argument, not a probability one.
-    let mut slack: usize = 1;
-    loop {
-        let mut len: libc::size_t = 0;
-        // SAFETY: a size query — null buffer, `len` receives the byte count.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
+    let pids = kernel.group_pids(pgid).map_err(|e| {
+        failed_listing(
+            format!("containment::unix::group::members: process group {pgid} could not be listed"),
+            Some(Box::new(e)),
+        )
+    })?;
+    let mut out = Listing::default();
+    for pid in pids {
+        debug_assert!(pid > 0, "the kernel listed pid {pid} in process group {pgid}");
+        let pid = pid as RawPid;
+        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+            GroupRead::Member { id, system } => out.members.push(Member { id, system }),
+            GroupRead::Elsewhere => {
+                log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
             }
-            return Err(ListingFailure::Failed(e));
-        }
-        // No `len == 0` early return here: measured directly (Background), the sizing query
-        // is always padded by xnu's `KERN_PROCSLOP` and so is never literally 0, even for a
-        // genuinely empty group — the real "empty" signal is `got == 0` from the FETCH call
-        // below, already handled correctly (an empty `buf` after `set_len(0)`, `Ok(vec![])`).
-        // A `len == 0` branch here would be dead code, not a safety net.
-        let mut buf: Vec<kinfo_proc> = Vec::with_capacity(len / RECORD + slack);
-        let mut got = buf.capacity() * RECORD;
-        // SAFETY: `buf` has room for `got` bytes of records; sysctl writes at
-        // most `got` and updates it to what it actually wrote.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut got,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            let e = std::io::Error::last_os_error();
-            // ENOMEM: the group grew between sizing and fetching. Size it again, with the
-            // slack doubled (see this function's opening comment) so the margin outruns any
-            // bounded growth rate rather than staying fixed. EINTR: no growth implied, retry
-            // with the same slack. There is no retry CAP either way: the loop ends when
-            // sysctl succeeds, which the growing margin guarantees in finite iterations.
-            if e.raw_os_error() == Some(libc::ENOMEM) {
-                slack = slack.saturating_mul(2);
-                continue;
+            GroupRead::Gone => log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it"),
+            GroupRead::Unknown(cause) => {
+                let why = cause
+                    .into_error(&format!("pid {pid}"))
+                    .unwrap_or_else(|| Error::Unassessable {
+                        detail: format!("pid {pid} could not be read"),
+                        source: None,
+                    });
+                out.unreadable.push((pid, why));
             }
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(ListingFailure::Failed(e));
         }
-        // A partial trailing record means the kernel's `kinfo_proc` no longer matches this
-        // crate's 648-byte definition — the same ENOMEM-is-the-only-runtime-detector situation
-        // `identity/macos/kinfo.rs`'s single-pid reader already guards, via its own
-        // size-mismatch `contract_violation`. Reject rather than reinterpret at the wrong
-        // stride, which would silently produce garbage `p_pid` values that `converge` would
-        // then send a real signal to.
-        if !got.is_multiple_of(RECORD) {
-            return Err(ListingFailure::Failed(std::io::Error::other(format!(
-                "sysctl(KERN_PROC_PGRP, {pgid}) returned {got} bytes, not a whole multiple of \
-                 the {RECORD}-byte kinfo_proc record — kernel ABI drift, refusing to reinterpret"
-            ))));
-        }
-        // SAFETY: sysctl initialised exactly `got / RECORD` whole records (checked above).
-        unsafe { buf.set_len(got / RECORD) };
-        return Ok(buf
-            .iter()
-            .map(|k| Member {
-                id: ProcessId::from_parts(
-                    k.kp_proc.p_pid as RawPid,
-                    // SAFETY: the kernel's KERN_PROC copy always fills `p_starttime`
-                    // (see `identity::macos::token_of_kinfo`, the same formula).
-                    unsafe {
-                        k.kp_proc.p_un.p_starttime.tv_sec as u64 * 1_000_000 + k.kp_proc.p_un.p_starttime.tv_usec as u64
-                    },
-                ),
-                system: k.kp_proc.p_flag & crate::identity::kinfo::P_SYSTEM != 0,
-            })
-            .collect());
     }
+    Ok(out)
 }
 
 /// Linux: scan the checked `/proc` (`identity::linux::proc_view_with`) and keep the entries whose
@@ -172,14 +129,13 @@ pub(crate) fn members(_kernel: &dyn crate::identity::Kernel, pgid: i32) -> Resul
 /// membership.
 ///
 /// A `/proc` from another pid namespace is an error naming the view, not an empty group. A
-/// [`Refusal`](crate::identity::Refusal), wherever in the listing it is met, is [`ListingFailure::Unsupported`],
-/// warned about once here.
+/// [`Refusal`](crate::identity::Refusal), wherever in the listing it is met, is [`ListingFailure::Unsupported`].
 /// A `stat` read fails the listing unless the pid exited (`ENOENT`/`ESRCH`) or `hidepid` hides it
 /// (`EACCES`, or `EPERM` while the checked directory still answers). A member whose own identity
 /// read fails for a cause (a pidfd that cannot be opened, an unreadable `stat`) fails the listing
 /// too, as [`ListingFailure::Failed`] unless it is a refusal: leaving it out could clear a live group.
 #[cfg(target_os = "linux")]
-pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Vec<Member>, ListingFailure> {
+pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
     use crate::identity::stat_parse::parse_pgrp;
     use crate::identity::Resolved;
 
@@ -284,26 +240,26 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
         }
         out.push(Member { id, system: false });
     }
-    Ok(out)
+    Ok(Listing {
+        members: out,
+        unreadable: Vec::new(),
+    })
 }
 
-/// Wraps a refusal as [`ListingFailure::Unsupported`], warning once here: `signal_group` does not log it.
+/// Wraps a refusal as [`ListingFailure::Unsupported`]. Not logged here: the listing's error is its
+/// caller's answer, as a [`ListingFailure::Failed`] is, and a drop, which has no caller to answer, logs
+/// it in its one teardown warn.
 #[cfg(target_os = "linux")]
 fn refused_listing(pgid: i32, pid: Option<RawPid>, refusal: &crate::identity::Refusal) -> ListingFailure {
-    ListingFailure::Unsupported(crate::identity::warn_refused(
-        "containment::unix::group::members",
-        refused_error(refusal, pgid, pid),
-    ))
+    ListingFailure::Unsupported(refused_error(refusal, pgid, pid))
 }
 
-#[cfg(target_os = "linux")]
 fn failed_listing(message: String, cause: Option<Box<dyn std::error::Error + Send + Sync>>) -> ListingFailure {
     ListingFailure::Failed(listing_error(message, cause))
 }
 
 /// A listing error that says `message` and keeps `cause`, the failed call's errno, as its
 /// [`source`](std::error::Error::source).
-#[cfg(target_os = "linux")]
 fn listing_error(message: String, cause: Option<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
     #[derive(Debug)]
     struct Listing {
@@ -688,11 +644,13 @@ pub(crate) fn converge(
     let listing_pgid = fault::listed(pgid);
     #[cfg(not(test))]
     let listing_pgid = pgid;
-    let listed = members(kernel, listing_pgid)?;
+    let Listing {
+        members: listed,
+        unreadable: mut unassessable,
+    } = members(kernel, listing_pgid)?;
     #[cfg(test)]
     fault::run_after_listing();
     let mut refused = Vec::new();
-    let mut unassessable = Vec::new();
     for m in &listed {
         let id = m.id;
         let mut delivered = false;

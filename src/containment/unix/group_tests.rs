@@ -1,8 +1,6 @@
 // Unit tests for process-group membership listing and the identity it carries.
 
-#[cfg(target_os = "linux")]
-use super::ListingFailure;
-use super::{members, state, GroupState, Member};
+use super::{members, state, GroupState, ListingFailure, Member};
 use crate::error::first_os_code;
 #[cfg(target_os = "linux")]
 use crate::identity::{FakeKernel, UNREADABLE_STATUS_REASON};
@@ -15,19 +13,23 @@ fn is_alive(m: &Member) -> bool {
 }
 
 /// The error of a listing that failed and is no refusal; `why` says what the row expected.
-#[cfg(target_os = "linux")]
-pub(super) fn failed(listed: Result<Vec<Member>, ListingFailure>, why: &str) -> std::io::Error {
+pub(super) fn failed(listed: Result<super::Listing, ListingFailure>, why: &str) -> std::io::Error {
     match listed {
         Err(ListingFailure::Failed(error)) => error,
         other => panic!("{why}: expected a failure that is no refusal, got {other:?}"),
     }
 }
 
-/// The public error of a listing that was refused; `why` says what the row expected.
+/// The `Unsupported` a refused listing's fields make; `why` says what the row expected.
 #[cfg(target_os = "linux")]
-fn refused(listed: Result<Vec<Member>, ListingFailure>, why: &str) -> crate::error::Error {
+fn refused(listed: Result<super::Listing, ListingFailure>, why: &str) -> crate::error::Error {
     match listed {
-        Err(ListingFailure::Unsupported(error)) => error,
+        Err(ListingFailure::Unsupported(refused)) => crate::error::Error::Unsupported {
+            op: refused.op,
+            platform: refused.platform,
+            detail: refused.detail,
+            source: refused.source,
+        },
         other => panic!("{why}: expected a refusal, got {other:?}"),
     }
 }
@@ -66,7 +68,7 @@ fn members_lists_a_live_owned_group() {
     await_member_ready(&mut child);
     let pgid = child.id() as i32;
 
-    let listed = members(&HostKernel, pgid).expect("list the group");
+    let listed = members(&HostKernel, pgid).expect("list the group").members;
     let leader = listed
         .iter()
         .find(|m| m.id.pid() == child.id())
@@ -85,7 +87,7 @@ fn members_marks_an_unreaped_leader_as_dead() {
     let pid = child.id();
     await_zombie(pid);
 
-    let listed = members(&HostKernel, pid as i32).expect("list the group");
+    let listed = members(&HostKernel, pid as i32).expect("list the group").members;
     let leader = listed
         .iter()
         .find(|m| m.id.pid() == pid)
@@ -105,15 +107,15 @@ fn members_marks_an_unreaped_leader_as_dead() {
 /// what the loop condition already established — AND a genuine (if narrow) check-then-act
 /// gap, since the scanned range is exactly where the kernel's allocator is likely to hand out
 /// a NEW pid next, including to this crate's own sibling tests, several of which spawn
-/// `process_group(0)` children whose pgid == their pid. `i32::MAX` cannot collide: measured
-/// directly on this host,
-/// `sysctl(KERN_PROC_PGRP, i32::MAX)` returns `rc=0` with zero actual records (confirming no
-/// real pid/pgid is ever allocated anywhere near it — `kern.maxproc`/`pid_max` stay far
-/// below `2^31` on every real system), so this is a fixed value, not a scan, and the
-/// assertion is a genuine independent check rather than a restatement of the fixture.
+/// `process_group(0)` children whose pgid == their pid. `i32::MAX` cannot collide: no real
+/// pid/pgid is ever allocated anywhere near it (`kern.maxproc`/`pid_max` stay far below `2^31` on
+/// every real system).
 #[skuld::test]
 fn members_of_an_absent_group_is_empty() {
-    assert_eq!(members(&HostKernel, i32::MAX).expect("list an absent group"), vec![]);
+    assert_eq!(
+        members(&HostKernel, i32::MAX).expect("list an absent group").members,
+        vec![]
+    );
 }
 
 /// The id the listing carries equals `ProcessId::of`'s live read of the pid, so a later re-check compares like with like.
@@ -124,7 +126,7 @@ fn members_id_matches_a_live_read_of_the_same_pid() {
     await_member_ready(&mut child);
     let pgid = child.id() as i32;
 
-    let listed = members(&HostKernel, pgid).expect("list the group");
+    let listed = members(&HostKernel, pgid).expect("list the group").members;
     let leader = listed.iter().find(|m| m.id.pid() == child.id()).expect("leader listed");
     let live = ProcessId::of(child.id()).found().expect("resolve the live leader");
     assert_eq!(leader.id, live, "listing id must match a fresh live read");
@@ -592,6 +594,7 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
 /// macOS: the `SIGKILL` resend to a member whose exit has begun (`killpg` just killed it) can be
 /// answered `EPERM` by the token send, while the member is not yet a zombie. The member is not a
 /// survivor: the group is `Cleared`, and the member is one the kill's wait goes on to wait for.
+/// `P_LEXIT` is never cleared, so every flavor-13 read of the member, the listing's too, shows the exit.
 ///
 /// Mutant: the `EPERM` is surfaced raw, so the member is a confirmed survivor and the group `Refused`.
 #[cfg(target_os = "macos")]
@@ -602,7 +605,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     let pid = child.id();
 
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
-        .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, true)));
+        .on_every_short_bsd(pid, move || Ok(crate::identity::short_info_with_exit(pid, true)));
     let refused = crate::signal::seams::refuse_kills();
     let mut killed = crate::containment::unix::KillReach::default();
     let state = super::converge(
@@ -616,12 +619,12 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     assert_eq!(killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
-    assert!(kernel.all_rows_taken(), "the exit was read");
 }
 
-/// The same refusal from a member whose exit has not begun is a live refuser: the group is `Refused`.
+/// The same refusal from a member whose exit has not begun is a live refuser: the group is `Refused`,
+/// after a read of the member's record that found the exit not begun.
 ///
-/// Mutant: any `EPERM` from the resend is read as an exit.
+/// Mutants: any `EPERM` from the resend is read as an exit; the `EPERM` is surfaced without the read.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
@@ -630,7 +633,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
     let pid = child.id();
 
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
-        .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, false)));
+        .on_every_short_bsd(pid, move || Ok(crate::identity::short_info_with_exit(pid, false)));
     let refused = crate::signal::seams::refuse_kills();
     let mut killed = crate::containment::unix::KillReach::default();
     let state = super::converge(
@@ -647,7 +650,12 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
         "got {state:?}"
     );
     assert!(killed.members.is_empty(), "nothing was delivered: {killed:?}");
-    assert!(kernel.all_rows_taken(), "the exit was read, and found running");
+    // The listing's read, the liveness read, the read after the refused resend, and the survivor's recheck.
+    assert_eq!(
+        kernel.record_reads(pid),
+        4,
+        "the refused resend is followed by a read of the exit"
+    );
 }
 
 /// A member that is a live non-leader thread is `Unknown`, with a warn naming that cause, and is
@@ -769,7 +777,9 @@ const PID: u32 = 4242;
 #[skuld::test]
 fn members_excludes_a_pid_whose_stat_read_says_it_is_gone_or_hidden() {
     let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, PID, libc::ENOENT);
-    let listed = members(&kernel, i32::MAX).unwrap_or_else(|e| panic!("an exclusion: {e:?}"));
+    let listed = members(&kernel, i32::MAX)
+        .unwrap_or_else(|e| panic!("an exclusion: {e:?}"))
+        .members;
     assert!(listed.is_empty(), "{listed:?}");
 }
 
@@ -822,10 +832,10 @@ fn members_keeps_the_pids_eperm_when_the_checked_directory_fails_without_refusin
 /// condition as a refused view-open: a [`ListingFailure::Unsupported`] naming `openat2`, with the refusing
 /// errno as the source and the pid's own failure, which names the pid, as a second cause when the
 /// refusal is the directory's. The refusal shows as the pid's `stat` answering `ENOSYS`/`ENODEV`, or
-/// as `EPERM` beside a checked directory that refuses `self/stat` too. It is warned about once, as
-/// the process snapshot's is. Mutant: "a refusal mid-scan is `Other`"; "the pid's `EPERM` is the
-/// source of a refusal the directory made"; "the pid's `EPERM` is dropped"; "the refusal is not
-/// warned about".
+/// as `EPERM` beside a checked directory that refuses `self/stat` too. The listing does not warn of
+/// it: the error is its caller's answer, and a drop's teardown warn is its one log. Mutant: "a refusal
+/// mid-scan is `Other`"; "the pid's `EPERM` is the source of a refusal the directory made"; "the pid's
+/// `EPERM` is dropped"; "the listing warns of the refusal" (a drop then logs it twice).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn members_is_unsupported_when_the_scan_meets_a_refused_openat2() {
@@ -856,9 +866,8 @@ fn members_is_unsupported_when_the_scan_meets_a_refused_openat2() {
             (None, second) => assert!(second.is_none(), "{stat}/{recheck:?}: a lone refusal: {text}"),
         }
         let warned = crate::log_capture::records_since_on_current_thread(mark, "containment::unix::group::members");
-        assert_eq!(
-            warned.iter().filter(|(level, _)| *level == log::Level::Warn).count(),
-            1,
+        assert!(
+            warned.iter().all(|(level, _)| *level != log::Level::Warn),
             "{stat}/{recheck:?}: {warned:?}"
         );
     }
@@ -904,9 +913,9 @@ fn members_is_unsupported_when_the_members_own_stat_read_is_refused() {
             (None, second) => assert!(second.is_none(), "{stat}/{recheck:?}: a lone refusal: {text}"),
         }
         assert_eq!(
-            crate::log_capture::warns_since(mark, "").len(),
-            1,
-            "{stat}/{recheck:?}: warned once"
+            crate::log_capture::warns_since(mark, ""),
+            Vec::<String>::new(),
+            "{stat}/{recheck:?}: the listing does not warn; its caller answers with the error"
         );
     }
 }
@@ -964,6 +973,7 @@ fn members_excludes_a_pid_whose_own_stat_read_is_an_absence() {
         assert!(
             members(&kernel, 1234)
                 .unwrap_or_else(|e| panic!("{stat}: an exclusion, not an error: {e:?}"))
+                .members
                 .is_empty(),
             "{stat}"
         );
@@ -972,7 +982,7 @@ fn members_excludes_a_pid_whose_own_stat_read_is_an_absence() {
 
 /// An `openat2` refused where the listing begins is the same refusal: the `/proc` listing and the read
 /// of `self/status` that establishes the view, one row each (the errno table is `ReadFailure::refusal`'s).
-/// Each is warned about once. Any other listing failure stays an error with its own errno. Mutant:
+/// Neither is warned about here. Any other listing failure stays an error with its own errno. Mutant:
 /// "an `openat2` refused before any pid is read is a failure".
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -988,9 +998,9 @@ fn members_is_unsupported_when_the_listing_or_the_view_read_is_refused() {
         assert!(text.contains("requires openat2"), "{what}: {text}");
         assert_eq!(first_os_code(&err), Some(errno), "{what}: {text}");
         assert_eq!(
-            crate::log_capture::warns_since(mark, "").len(),
-            1,
-            "{what}: warned once"
+            crate::log_capture::warns_since(mark, ""),
+            Vec::<String>::new(),
+            "{what}: the listing does not warn; its caller answers with the error"
         );
     }
     let kernel = FakeKernel::over(&HostKernel).same_view().on_pids(Err(libc::EIO));
@@ -1022,7 +1032,7 @@ fn scan_shows_group_1234() -> (FakeKernel<'static>, std::io::PipeWriter) {
     use crate::identity::stat_parse::stat_fixture;
 
     let (reader, writer) = std::io::pipe().expect("a pipe");
-    let kernel = FakeKernel::over(&HostKernel)
+    let kernel = crate::identity::FakeKernel::over(&HostKernel)
         .same_view()
         .on_pids(Ok(&[PID]))
         .on_read(&format!("{PID}/stat"), Ok(&stat_fixture("S", 777)))
@@ -1043,7 +1053,10 @@ fn members_excludes_a_pid_whose_own_stat_shows_another_group() {
         .expect("a fixture is text")
         .replacen(" S 1 1234 1234 ", " S 1 99 99 ", 1);
     let kernel = kernel.on_read_after(&format!("{PID}/stat"), 1, Ok(moved.as_bytes()));
-    assert!(members(&kernel, 1234).expect("an exclusion, not an error").is_empty());
+    assert!(members(&kernel, 1234)
+        .expect("an exclusion, not an error")
+        .members
+        .is_empty());
 }
 
 /// A pid that is gone by the identity read is no member. Mutant: "a gone member fails the listing".
@@ -1052,7 +1065,10 @@ fn members_excludes_a_pid_whose_own_stat_shows_another_group() {
 fn members_excludes_a_pid_whose_identity_read_finds_it_gone() {
     let (kernel, _writer) = scan_shows_group_1234();
     let kernel = kernel.on_pidfd_open(PID, Err(rustix::io::Errno::SRCH));
-    assert!(members(&kernel, 1234).expect("an exclusion, not an error").is_empty());
+    assert!(members(&kernel, 1234)
+        .expect("an exclusion, not an error")
+        .members
+        .is_empty());
 }
 
 /// An identity read that fails with no cause the read knows (on a host whose pidfds have no inode:
@@ -1066,7 +1082,10 @@ fn members_excludes_a_pid_whose_identity_read_is_unknown_with_no_cause() {
         kernel
             .on_pidfs_ino(PID, Ok(None))
             .on_read_after(&format!("{PID}/stat"), 1, Ok(b"4242 (x) S 1 1234 1234"));
-    assert!(members(&kernel, 1234).expect("an exclusion, not an error").is_empty());
+    assert!(members(&kernel, 1234)
+        .expect("an exclusion, not an error")
+        .members
+        .is_empty());
 }
 
 /// The same table lists the member when nothing moves. Mutant: "the listing excludes every pid".
@@ -1074,7 +1093,7 @@ fn members_excludes_a_pid_whose_identity_read_is_unknown_with_no_cause() {
 #[skuld::test]
 fn members_lists_a_pid_whose_scan_and_identity_read_agree() {
     let (kernel, _writer) = scan_shows_group_1234();
-    let listed = members(&kernel, 1234).expect("a readable table");
+    let listed = members(&kernel, 1234).expect("a readable table").members;
     assert_eq!(
         listed,
         vec![Member {
@@ -1117,4 +1136,133 @@ fn members_fails_for_a_member_whose_pidfd_cannot_be_opened_and_keeps_a_refusal_u
             assert!(err.to_string().contains(&format!("pid {PID}")), "{errno}: {err}");
         }
     }
+}
+
+// macOS: the group's listing and each member's read, as the kernel states them =====
+
+/// A flavor-13 record of a process in group `pgid` with `pbsi_flags` `flags`.
+#[cfg(target_os = "macos")]
+fn in_group(pgid: u32, flags: u32) -> libc::proc_bsdshortinfo {
+    let mut info = crate::identity::short_info(1, libc::SRUN);
+    info.pbsi_pgid = pgid;
+    info.pbsi_flags = flags;
+    info
+}
+
+/// The members are the pids the kernel lists in the group whose own read (unique id, flavor 13, unique
+/// id) still finds them in it, keyed by that read's unique id, with `PROC_FLAG_SYSTEM` from the same
+/// record. A pid whose holder left the group, or is gone, is no member.
+///
+/// Mutants: `members` does not ask its kernel for the group (it lists nothing here, and the rows stay);
+/// the key is not the read's unique id; a pid that left the group is kept; `system` is not the
+/// record's flag.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn members_are_the_listed_pids_whose_own_read_finds_them_in_the_group() {
+    use crate::identity::{FakeKernel, UniqRead, PROC_FLAG_SYSTEM};
+
+    const GROUP: i32 = 4100;
+    let kernel = FakeKernel::new()
+        .on_group_pids(GROUP, Ok(&[4101, 4102, 4103, 4104]))
+        .on_record(4101, 9101, in_group(GROUP as u32, PROC_FLAG_SYSTEM))
+        .on_record(4102, 9102, in_group(4200, 0))
+        .on_unique_info(4103, UniqRead::Gone)
+        .on_record(4104, 9104, in_group(GROUP as u32, 0));
+
+    let listed = members(&kernel, GROUP)
+        .unwrap_or_else(|e| panic!("a readable group: {e:?}"))
+        .members;
+
+    assert_eq!(
+        listed,
+        [
+            Member {
+                id: ProcessId::from_parts(4101, 9101),
+                system: true
+            },
+            Member {
+                id: ProcessId::from_parts(4104, 9104),
+                system: false
+            },
+        ]
+    );
+    assert!(kernel.all_rows_taken(), "each listed pid is read once");
+}
+
+/// A listed pid whose read is refused is unreadable, with the errno, beside the members that were read:
+/// it may be a live member. A listing the kernel refuses fails with its errno.
+///
+/// Mutants: a refused member is left out; it fails the whole listing; the errno is dropped.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_refused_member_read_is_unreadable_and_a_refused_group_listing_fails_with_its_errno() {
+    use crate::identity::{FakeKernel, UniqRead};
+
+    const GROUP: i32 = 4300;
+    let member_refused = FakeKernel::new()
+        .on_group_pids(GROUP, Ok(&[4301, 4302]))
+        .on_unique_info(4301, UniqRead::Refused(libc::EPERM))
+        .on_record(4302, 9302, in_group(GROUP as u32, 0));
+    let listed = members(&member_refused, GROUP).unwrap_or_else(|e| panic!("a listed group: {e:?}"));
+    assert_eq!(
+        listed.members,
+        [Member {
+            id: ProcessId::from_parts(4302, 9302),
+            system: false
+        }]
+    );
+    let [(pid, why)] = &listed.unreadable[..] else {
+        panic!("one unreadable pid: {listed:?}");
+    };
+    assert_eq!(*pid, 4301);
+    assert_eq!(first_os_code(why), Some(libc::EPERM), "{why:?}");
+    assert!(member_refused.all_rows_taken());
+
+    let listing_refused = FakeKernel::new().on_group_pids(GROUP, Err(libc::EPERM));
+    let err = failed(members(&listing_refused, GROUP), "a refused listing lists nothing");
+    assert_eq!(first_os_code(&err), Some(libc::EPERM), "{err:?}");
+}
+
+/// A group with a pid whose read is refused is never cleared: the kill still reaches every member that
+/// was read, and the group is `Unassessed`, naming the unreadable pid with its errno.
+///
+/// Mutants: the unreadable pid fails the listing, so no member is resent the kill; it is dropped, so the
+/// group is `Cleared`.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_group_with_an_unreadable_pid_is_unassessed_after_the_kill_reaches_the_rest() {
+    use crate::identity::UniqRead;
+
+    /// A pid no process holds here; the kernel's listing names it, and its read is refused.
+    const UNREADABLE: i32 = 2_000_000_000;
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+
+    let kernel = crate::identity::FakeKernel::over(&HostKernel)
+        .on_group_pids(pid as i32, Ok(&[pid as i32, UNREADABLE]))
+        .on_unique_info(UNREADABLE as u32, UniqRead::Refused(libc::EPERM));
+    let mut killed = crate::containment::unix::KillReach::default();
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGKILL,
+        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+        &mut killed,
+    );
+
+    let Ok(GroupState::Unassessed { members }) = &state else {
+        panic!("expected Unassessed, got {state:?}");
+    };
+    let [(unassessed, why)] = &members[..] else {
+        panic!("one unassessed pid: {members:?}");
+    };
+    assert_eq!(*unassessed, UNREADABLE as u32);
+    assert_eq!(first_os_code(why), Some(libc::EPERM), "{why:?}");
+    assert_eq!(
+        killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(),
+        [pid],
+        "the readable member was resent the kill"
+    );
+    assert!(kernel.all_rows_taken());
 }

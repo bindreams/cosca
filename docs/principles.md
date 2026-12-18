@@ -155,10 +155,11 @@ A leaf whose `cgroup.kill` fails, and on which no earlier kill landed, is given 
 though the drop still reaps a root its kill reached.
 Bounded work is work that terminates, not work of a fixed size (owner, 2026-10-05, on the walk of a
 cgroup leaf's sub-cgroups, #595). `members()` is one pass over the host's process table on Linux and
-one `KERN_PROC_PGRP` listing of the group on macOS; a tree walk reads one snapshot; the fd marker's
-sweep ends at a pass that found nothing, or at a count of new identities that stops falling
-([`after_pass`](../src/containment/sweep_passes.rs)). A count that must fall cannot do so forever,
-so all three are bounded, and the same reading holds for principle 2's "sweep of unbounded length".
+one `proc_listpids(PROC_PGRP_ONLY)` listing of the group, and a read of each pid it names, on
+macOS; a tree walk reads one snapshot; the fd marker's sweep ends at a pass that found nothing, or
+at a count of new identities that stops falling ([`after_pass`](../src/containment/sweep_passes.rs)).
+A count that must fall cannot do so forever, so all three are bounded, and the same reading holds for
+principle 2's "sweep of unbounded length".
 The sweep's one stated limit: it cannot tell a long finite fork chain from an endless one, so some
 finite trees stop early. The processes forked during the last pass may then be left running, and the
 error says so. A wait on an external event (an exit, a drain, a human) is not bounded work and stays

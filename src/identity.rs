@@ -726,6 +726,9 @@ pub(crate) use backend::pid_file;
 
 pub(crate) use backend::kernel::{HostKernel, Kernel};
 
+#[cfg(target_os = "macos")]
+pub(crate) use backend::{clear_errno_and_call, group_member, GroupRead};
+
 /// One `waitid` record: the `si_code` and `si_status` of the `siginfo_t`. What `waitid` answers on
 /// Linux and macOS, so it is the kernel's answer, beside [`Kernel`].
 #[cfg(unix)]
@@ -773,7 +776,7 @@ pub(crate) use backend::kernel::fake::refusing_the_next_terminate;
 pub(crate) use backend::kernel::fake::{exit_record, short_info, short_info_held_by, short_info_with_exit};
 
 #[cfg(all(target_os = "macos", test))]
-pub(crate) use backend::{PROC_FLAG_INEXIT, PROC_FLAG_TRACED};
+pub(crate) use backend::{PROC_FLAG_INEXIT, PROC_FLAG_SYSTEM, PROC_FLAG_TRACED};
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_view::UNREADABLE_STATUS_REASON;
@@ -1106,9 +1109,9 @@ impl ProcessId {
     }
 }
 
-/// The `kinfo_proc` ABI is defined once, here, behind the size tripwires in
-/// `macos/kinfo.rs`. Containment's process-group listing reads it too.
-#[cfg(target_os = "macos")]
+/// The `kinfo_proc` ABI, defined once behind the size tripwires in `macos/kinfo.rs`, for the tests
+/// that state or read a record.
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use backend::kinfo;
 
 /// A kernel under which every by-pid identity read of `pid` answers `Unknown`: an access refusal

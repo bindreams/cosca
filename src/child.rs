@@ -607,7 +607,9 @@ impl Child {
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait: the tree is killed, and the call
     /// returns once the kill is sent, with the same errors for a kill that could not be sent. `Ok`
-    /// says every member was reached, not that any has exited. A caller that needs the members gone
+    /// says every member was reached, not that any has exited. A process group's kill is sent, then
+    /// the group is listed for each member's resend: a listing that is refused or fails is an `Err`,
+    /// though the group's `SIGKILL` may have gone out (the error's detail says what it reached). A caller that needs the members gone
     /// uses [`kill_tree`](Self::kill_tree), or [`wait_tree`](Child::wait_tree) after a send-only
     /// kill, which waits for the tree's drain and the root's exit report (on Windows, for each job
     /// member a system process snapshot still names; the limits are stated at

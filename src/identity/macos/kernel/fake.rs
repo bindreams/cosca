@@ -89,6 +89,8 @@ pub(crate) struct FakeKernel<'a> {
     subscribes: Rows<Subscription, Result<(), i32>>,
     /// `Err`: the listing fails with this errno. `Ok`: the pids it lists.
     pids: Rows<(), Result<Vec<libc::c_int>, i32>>,
+    /// The same, for one process group's listing, by its number.
+    group_pids: Rows<libc::pid_t, Result<Vec<libc::c_int>, i32>>,
     peek_reads: Mutex<Vec<(RawPid, usize)>>,
     /// How many `kinfo_proc` reads each pid has had, whoever answered them.
     kinfo_reads: Mutex<Vec<(RawPid, usize)>>,
@@ -127,6 +129,7 @@ impl<'a> FakeKernel<'a> {
             kinfos: Rows::new(),
             subscribes: Rows::new(),
             pids: Rows::new(),
+            group_pids: Rows::new(),
             peek_reads: Mutex::new(Vec::new()),
             kinfo_reads: Mutex::new(Vec::new()),
             unique_info_reads: Mutex::new(Vec::new()),
@@ -316,6 +319,13 @@ impl<'a> FakeKernel<'a> {
         self.pids.push((), answer.map(<[libc::c_int]>::to_vec));
     }
 
+    /// The next listing of process group `pgid` answers `answer`: its members' pids, or the errno it
+    /// fails with.
+    pub(crate) fn on_group_pids(self, pgid: libc::pid_t, answer: Result<&[libc::c_int], i32>) -> Self {
+        self.group_pids.push(pgid, answer.map(<[libc::c_int]>::to_vec));
+        self
+    }
+
     /// How many peeks of `pid` the kernel has been asked for, whoever answered them.
     pub(crate) fn peek_reads(&self, pid: u32) -> usize {
         reads_of(&self.peek_reads, pid)
@@ -354,6 +364,7 @@ impl<'a> FakeKernel<'a> {
             && self.kinfos.spent()
             && self.subscribes.spent()
             && self.pids.spent()
+            && self.group_pids.spent()
     }
 
     /// The kernel that answers a call no row answers; `asked` says what the call was.
@@ -418,6 +429,15 @@ impl Kernel for FakeKernel<'_> {
         match self.pids.take(&()) {
             Some(answer) => answer.map_err(io::Error::from_raw_os_error),
             None => self.real(format_args!("a pid listing")).pids(),
+        }
+    }
+
+    fn group_pids(&self, pgid: libc::pid_t) -> io::Result<Vec<libc::c_int>> {
+        match self.group_pids.take(&pgid) {
+            Some(answer) => answer.map_err(io::Error::from_raw_os_error),
+            None => self
+                .real(format_args!("a listing of process group {pgid}"))
+                .group_pids(pgid),
         }
     }
 }

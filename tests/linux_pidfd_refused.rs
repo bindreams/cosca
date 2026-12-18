@@ -218,10 +218,14 @@ fn a_root_only_graceful_shutdown_needs_no_pidfd_open_to_see_the_root_exit() {
             panic!("{name}: expected the group sweep to be Unsupported, got {err:?}");
         };
         assert!(op.starts_with("listing process group"), "{name}: {op}");
-        assert_eq!(
-            detail,
-            &format!("cosca requires pidfd_open (Linux \u{2265} 5.3), refused here: pidfd_open answered {name}"),
-            "{name}"
+        let requirement =
+            format!("cosca requires pidfd_open (Linux \u{2265} 5.3), refused here: pidfd_open answered {name}");
+        assert!(
+            detail.starts_with(&format!("{requirement}; "))
+                && detail.ends_with(
+                    " was sent to the group, and the check of its members, any resend to them and the wait for them could not be made"
+                ),
+            "{name}: {detail}"
         );
         assert_eq!(
             cosca::error::first_os_code(&err),
@@ -361,12 +365,14 @@ fn a_refused_pidfd_open_fails_the_async_graceful_shutdown_trees_group_sweep_nami
                     unreachable!("matched above")
                 };
                 assert!(op.starts_with("listing process group"), "{name}: {op}");
-                assert_eq!(
-                    detail,
-                    &format!(
-                        "cosca requires pidfd_open (Linux \u{2265} 5.3), refused here: pidfd_open answered {name}"
-                    ),
-                    "{name}"
+                let requirement =
+                    format!("cosca requires pidfd_open (Linux \u{2265} 5.3), refused here: pidfd_open answered {name}");
+                assert!(
+                    detail.starts_with(&format!("{requirement}; "))
+                        && detail.ends_with(
+                            " was sent to the group, and the check of its members, any resend to them and the wait for them could not be made"
+                        ),
+                    "{name}: {detail}"
                 );
             }
             other => panic!("{name}: expected Unsupported, got {other:?}"),

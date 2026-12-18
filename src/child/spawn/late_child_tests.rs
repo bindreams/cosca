@@ -600,6 +600,8 @@ fn abandon_as(elevation: Option<ElevationReport>, fake: &FakeProcess, pid: u32) 
         failure = Some(abandon_boxed_late_child(
             box_,
             pid,
+            // Uncontained (`mode: None`): no identity is checked, so the unique id is not read.
+            0,
             error,
             prepared,
             SpawnPolicy::WARNS_AT_ONCE,

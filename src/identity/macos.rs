@@ -29,6 +29,10 @@ const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 // `libc::PROC_PIDT_SHORTBSDINFO` is also `NO_CHECK_SAME_USER`, unlike `PROC_PIDTBSDINFO`, which is
 // refused for any process whose effective uid is not ours.
 
+/// `pbsi_flags` bit, `proc_info.h`: `P_SYSTEM`, a system process, which `killpg` does not signal
+/// (`kern_sig.c`, `killpg1`). Not in `libc`.
+pub(crate) const PROC_FLAG_SYSTEM: u32 = 1;
+
 /// `pbsi_flags` bit, `proc_info.h`: `P_LTRACED`, a tracer holds the process. Not in `libc`.
 pub(crate) const PROC_FLAG_TRACED: u32 = 2;
 
@@ -225,8 +229,12 @@ fn bracketed<T>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Short {
     ppid: RawPid,
+    /// Its process group.
+    pgid: RawPid,
     /// A tracer holds it ([`PROC_FLAG_TRACED`]).
     traced: bool,
+    /// A system process ([`PROC_FLAG_SYSTEM`]).
+    system: bool,
     exit: ExitState,
 }
 
@@ -251,7 +259,9 @@ fn read_short_with<E>(
         (
             Short {
                 ppid: info.pbsi_ppid,
+                pgid: info.pbsi_pgid,
                 traced: info.pbsi_flags & PROC_FLAG_TRACED != 0,
+                system: info.pbsi_flags & PROC_FLAG_SYSTEM != 0,
                 exit: short_exit_state(&info),
             },
             also,
@@ -293,6 +303,44 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
         Bracketed::Gone => Held::Gone,
         Bracketed::Refused(errno) => Held::Refused(errno),
     }
+}
+
+/// What [`group_member`] found of a pid its process group's listing named.
+#[derive(Debug)]
+pub(crate) enum GroupRead {
+    /// The process `id` is in the group; `system` is [`PROC_FLAG_SYSTEM`], from the same record.
+    Member { id: super::ProcessId, system: bool },
+    /// The process that holds the pid is in another group now.
+    Elsewhere,
+    /// No process holds the pid.
+    Gone,
+    /// The read failed, as the cause says.
+    Unknown(UnknownCause),
+}
+
+/// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`
+/// from one [`read_identity`], so the membership and the key are of the same process.
+pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
+    match read_identity(kernel, pid, None) {
+        (Resolved::Found((key, short)), _) if short.pgid == pgid => GroupRead::Member {
+            id: super::ProcessId { pid, key },
+            system: short.system,
+        },
+        (Resolved::Found(_), _) => GroupRead::Elsewhere,
+        (Resolved::Gone, _) => GroupRead::Gone,
+        (Resolved::Unknown, cause) => GroupRead::Unknown(cause),
+    }
+}
+
+/// Clears this thread's `errno`, then calls `f`: a libproc call that answers `0` both for an empty
+/// answer and for a failure (`proc_listpids` in `libproc.c`; `PROC_PIDLISTFDS`, measured in
+/// `fdmarker::pipe_fds_of`) is told apart by whether `errno` was set. `errno` is thread-local.
+pub(crate) fn clear_errno_and_call(f: impl FnOnce() -> libc::c_int) -> libc::c_int {
+    // SAFETY: `__error()` returns this thread's own errno cell; writing to it is always defined.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    f()
 }
 
 /// The [`ExitState`] a flavor-13 record shows. `PROC_FLAG_INEXIT` is `P_LEXIT`

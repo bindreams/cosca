@@ -1,5 +1,5 @@
-//! The macOS spawn's identity check. macOS has no handle to pin a pid, so the identity read is
-//! checked by `peek_verified`, which re-reads the child's unique id, after the read.
+//! The macOS spawn's identity check. macOS has no handle to pin a pid, so the identity, the unique id
+//! the child reported, is checked by `peek_verified`, which reads the pid's unique id.
 
 use std::cell::{Cell, RefCell};
 
@@ -411,6 +411,49 @@ fn macos_sync_spawn_takes_the_childs_own_unique_id_and_reads_its_unique_id_by_pi
     );
     drop(writer);
     drop(child);
+}
+
+/// The identity a spawn takes is the child's report: its key is the unique id the child reported, and
+/// nothing is read by pid beyond the check that the pid still names the child (its peek).
+///
+/// Mutant: the identity is read by pid (`ProcessId::of_with`), one record read more than the peek makes.
+#[skuld::test]
+fn macos_resolve_identity_keys_the_child_by_its_report_and_reads_only_its_peek() {
+    let (child, unique) = std_blocker_with_unique();
+    let (child, stdin) = child.into_parts();
+    let pid = child.id();
+    let mut shared = None;
+    let owned = crate::child::owned::OwnedChild::adopt_over(
+        |_, _| {
+            let kernel = Arc::new(FakeKernel::over(&HostKernel));
+            shared = Some(Arc::clone(&kernel));
+            kernel
+        },
+        child,
+        crate::identity::ProcessId::from_parts(pid, unique),
+        None,
+    )
+    .unwrap_or_else(|(e, _)| panic!("adopt: {e}"));
+    let kernel = shared.expect("adopt_over builds the kernel");
+    let reads = || (kernel.unique_info_reads(pid), kernel.record_reads(pid));
+
+    owned.peek().expect("peek the running child");
+    let peek = reads();
+    let (read, _, _) = crate::child::spawn::resolve_identity(pid, &owned, unique);
+    let after = reads();
+
+    assert!(
+        matches!(read, crate::identity::Resolved::Found(id) if id == crate::identity::ProcessId::from_parts(pid, unique)),
+        "{read:?}"
+    );
+    assert_eq!(
+        (after.0 - peek.0, after.1 - peek.1),
+        peek,
+        "the identity reads by pid only what its peek reads"
+    );
+    drop(stdin);
+    _ = owned.signal(crate::signal::Sig::Kill);
+    _ = owned.wait(None);
 }
 
 /// The child's own read is refused (forced inside the child): the hook fails before `exec`, so the

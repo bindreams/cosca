@@ -294,7 +294,10 @@ pub enum Error {
     /// - [`Process::open`](crate::Process::open) below Linux 6.9;
     /// - `parent` and `children` of a [`ProcessId`](crate::identity::ProcessId);
     /// - the group listing of a [`ProcessGroup`](crate::Containment::ProcessGroup) or
-    ///   [`Session`](crate::Containment::Session) child's `kill_tree`;
+    ///   [`Session`](crate::Containment::Session) child's `kill_tree` (and `send_kill_tree`,
+    ///   `terminate_tree`). The group's signal was sent before the listing, and the `detail` says what
+    ///   it reached: the group, its leader alone, or no member. Either way the check of the members,
+    ///   any `SIGKILL` resend to them and the wait for them were not made;
     /// - the process-table walk behind a [`TreeWalk`](crate::Containment::TreeWalk) containment's
     ///   `kill_tree` and `hard_kill`;
     /// - a spawn, where the identity is read through the view;

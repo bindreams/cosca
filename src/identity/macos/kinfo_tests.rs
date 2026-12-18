@@ -1,7 +1,6 @@
 //! Layout/value oracles for the local kinfo_proc definition. macOS-only at runtime.
 
 use super::*;
-use crate::identity::HostKernel;
 
 // The kernel must agree with our struct size exactly: for a real one-record fetch, XNU
 // sets the written size to sizeof(struct kinfo_proc). (A NULL-buffer probe is NOT usable
@@ -49,84 +48,6 @@ fn contract_violation_traces_then_trips() {
         crate::log_capture::contains_since(mark, "synthetic contract violation (test)"),
         "the warn must have fired before the (compiled-out) tripwire"
     );
-}
-
-// Value oracle for `P_SYSTEM`. On this host (and every recent Darwin release checked, up to
-// 26.5.2), `kernproc` (pid 0) is the ONLY process carrying the flag — not `launchd`/`initproc`
-// (pid 1), which xnu's `killpg1` excludes from a process-group signal by a direct `p ==
-// initproc` pointer check, entirely separate from its `P_SYSTEM` test (confirmed against
-// xnu's own `bsd/kern/kern_sig.c`). The positive case (pid 0) is cross-checked against a second,
-// independently-issued sysctl call reading the WHOLE process table (`KERN_PROC_ALL`, a different
-// selector/code path from `Kernel::kinfo`'s own `KERN_PROC_PID`) rather than trusting one query
-// alone. The negative case is checked for pid 1 and for this test's own process.
-#[skuld::test]
-fn p_flag_system_bit_matches_a_second_sysctl_query() {
-    // Positive: kernproc (pid 0), read via `Kernel::kinfo` (production code path, KERN_PROC_PID).
-    let (crate::identity::Resolved::Found(k), _) = HostKernel.kinfo(0) else {
-        panic!("pid 0 (kernproc) resolves via sysctl KERN_PROC_PID");
-    };
-    assert!(
-        k.kp_proc.p_flag & P_SYSTEM != 0,
-        "kernproc (pid 0) must be P_SYSTEM-flagged via KERN_PROC_PID"
-    );
-
-    // Cross-check: an independently-issued KERN_PROC_ALL scan must agree pid 0 carries the
-    // same bit — a different selector/code path from the KERN_PROC_PID query above.
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
-    let mut len: libc::size_t = 0;
-    // SAFETY: a size query — null buffer, `len` receives the byte count.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    assert_eq!(
-        rc,
-        0,
-        "KERN_PROC_ALL sizing query failed: {}",
-        std::io::Error::last_os_error()
-    );
-    let record = std::mem::size_of::<kinfo_proc>();
-    let mut buf: Vec<kinfo_proc> = Vec::with_capacity(len / record + 8);
-    let mut got = buf.capacity() * record;
-    // SAFETY: `buf` has room for `got` bytes of records; sysctl writes at most `got`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast(),
-            &mut got,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    assert_eq!(rc, 0, "KERN_PROC_ALL fetch failed: {}", std::io::Error::last_os_error());
-    // SAFETY: sysctl initialised exactly `got / record` whole records.
-    unsafe { buf.set_len(got / record) };
-    let kernproc = buf
-        .iter()
-        .find(|k| k.kp_proc.p_pid == 0)
-        .expect("pid 0 (kernproc) present in a KERN_PROC_ALL scan");
-    assert!(
-        kernproc.kp_proc.p_flag & P_SYSTEM != 0,
-        "kernproc (pid 0) must be P_SYSTEM-flagged via the independent KERN_PROC_ALL scan too"
-    );
-
-    // Negative: neither pid 1 (launchd, root-owned) nor this test process is P_SYSTEM-flagged.
-    for pid in [1, std::process::id() as libc::c_int] {
-        let (crate::identity::Resolved::Found(k), _) = HostKernel.kinfo(pid as super::super::RawPid) else {
-            panic!("pid {pid} resolves via sysctl");
-        };
-        assert!(
-            k.kp_proc.p_flag & P_SYSTEM == 0,
-            "pid {pid} must not be P_SYSTEM-flagged via sysctl"
-        );
-    }
 }
 
 // What one sysctl call's result means. Mutants: `EINTR` is not retried; a refusal is a contract

@@ -920,7 +920,7 @@ fn spawn_reported<S: Start>(
     // names it by, and the identity is checked against. The report decides first: a child that died
     // before `exec` is that, whatever an attach would find of its pid.
     #[cfg(target_os = "macos")]
-    let (pid, owned) = {
+    let (pid, owned, unique) = {
         let pid = child.id();
         #[cfg(test)]
         fault::run_at(fault::SpawnPoint::BeforeAdopt, pid);
@@ -932,7 +932,7 @@ fn spawn_reported<S: Start>(
         match crate::os_process::macos::child::MacosChild::new(std::sync::Arc::clone(&kernel), pid, unique) {
             Ok(os) => {
                 drop(child);
-                (pid, OwnedChild::new(Box::new(os), elevation))
+                (pid, OwnedChild::new(Box::new(os), elevation), unique)
             }
             Err(refusal) => {
                 return Err(leave_unwatched_child(
@@ -955,8 +955,9 @@ fn spawn_reported<S: Start>(
         prepared.watch_front(pid);
     }
     // Read the identity while the child is still unreaped, and check the read against what the spawn
-    // holds of the child: the box's pidfd on Linux, its unique id on macOS (the pid alone does not say
-    // whom it names once something else has reaped the child); on Windows the process handle pins
+    // holds of the child: the box's pidfd on Linux; on macOS the identity is the child's reported unique
+    // id, checked against what the pid holds now (the pid alone does not say whom it names once
+    // something else has reaped the child); on Windows the process handle pins
     // the pid, so the read stands. The attach takes
     // this identity and does not re-read the root's, so a reap and reuse after the check cannot
     // make the containment name a stranger. Nothing here reaps the child, so this is also the
@@ -968,7 +969,14 @@ fn spawn_reported<S: Start>(
         pid,
         pidfd: owned.os_handle(),
     };
-    let (resolved, cause, mut why) = resolve_identity(owned.kernel(), pid, &owned);
+    let (resolved, cause, mut why) = resolve_identity(
+        #[cfg(any(target_os = "linux", windows))]
+        owned.kernel(),
+        pid,
+        &owned,
+        #[cfg(target_os = "macos")]
+        unique,
+    );
     #[cfg(windows)]
     let id = windows_identity_or_keep(pid, resolved, cause, &mut why);
     #[cfg(unix)]
@@ -2011,8 +2019,9 @@ pub(crate) fn spawn_identity_error(
 ///   kept without an identity ([`kept_without_identity`]): the check is logged at debug, and warned
 ///   only if a failing attach's teardown folds it into its warn. On pidfs the pidfd, not the pid,
 ///   named the read, so the peek does not check it: it shows whether another party reaped the child.
-/// - **macOS:** the same, but the peek compares the pid's current unique id with the one the box
-///   carries; a mismatch is `Foreign`, an unreadable id is an error (`Unknown`), and `Orphaned`
+/// - **macOS:** the key is `unique`, the unique id the child reported before `exec`, which the box
+///   carries too; nothing is read by pid for it. The peek then compares the pid's current unique id
+///   with it: a mismatch is `Foreign`, an unreadable id is an error (`Unknown`), and `Orphaned`
 ///   (held by launchd after its tracer died) is `Gone`, as every foreign verdict is.
 /// - **Windows:** the read is of the process handle the box holds, not a second open of the pid (an
 ///   elevated child's can be refused), and the handle pins the pid, so the read stands and there is no
@@ -2022,10 +2031,13 @@ pub(crate) fn spawn_identity_error(
 /// [`Diagnosis`]: the failed spawn's teardown carries it in its one `warn`, unless the child is kept
 /// (see the `Diagnosis` keep rule). The
 /// [`UnknownCause`](crate::identity::UnknownCause) is the read's own, for [`spawn_identity_error`].
+///
+/// A test-only fault seam (`fault`) can force the vanished or unreadable branch in place of the read.
 pub(crate) fn resolve_identity(
-    kernel: &dyn crate::identity::Kernel,
+    #[cfg(any(target_os = "linux", windows))] kernel: &dyn crate::identity::Kernel,
     pid: u32,
     through: &OwnedChild,
+    #[cfg(target_os = "macos")] unique: u64,
 ) -> (
     crate::identity::Resolved<ProcessId>,
     crate::identity::UnknownCause,
@@ -2033,10 +2045,34 @@ pub(crate) fn resolve_identity(
 ) {
     use crate::identity::Resolved;
 
-    #[cfg(any(target_os = "linux", windows))]
-    let (read, cause) = resolve_identity_unchecked(kernel, pid, through.os_handle());
-    #[cfg(target_os = "macos")]
-    let (read, cause) = resolve_identity_unchecked(kernel, pid);
+    #[cfg_attr(not(test), allow(unused_labels, reason = "only a test's seam breaks out"))]
+    let (read, cause) = 'read: {
+        #[cfg(test)]
+        {
+            if fault::force_identity_unknown() {
+                fault::capture(ProcessId::of(pid));
+                break 'read (Resolved::Unknown, Default::default());
+            }
+            #[cfg(unix)]
+            if fault::force_identity_vanished() {
+                // Capture the child's real identity for the test to check what became of the child,
+                // then simulate a vanish (not a refusal) so `spawn` takes the identity-failure arm.
+                fault::capture(ProcessId::of(pid));
+                break 'read (Resolved::Gone, Default::default());
+            }
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            ProcessId::of_held_with(kernel, pid, through.os_handle())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (
+                Resolved::Found(ProcessId::from_parts(pid, unique)),
+                crate::identity::UnknownCause::default(),
+            )
+        }
+    };
     let Resolved::Found(_) = read else {
         return (read, cause, Diagnosis::default());
     };
@@ -2210,42 +2246,6 @@ pub(crate) fn windows_identity_or_keep(
             debug_assert!(false, "the read of a Windows process handle never says `Gone`");
             Err(kept_without_identity(pid, cause, why))
         }
-    }
-}
-
-/// The unchecked half of [`resolve_identity`]: the read, which nothing has yet shown to name our
-/// child, and why it was `Unknown` when the read itself knows. Only `resolve_identity` and tests
-/// call it. A test-only fault seam (`fault`) can force the vanished or unreadable branch.
-///
-/// On Linux the read is of the held pidfd `held`, and on Windows of the held process handle, not a
-/// second open of `pid`. On macOS it is by pid.
-pub(crate) fn resolve_identity_unchecked(
-    kernel: &dyn crate::identity::Kernel,
-    pid: u32,
-    #[cfg(any(target_os = "linux", windows))] held: crate::os_process::child::OsHandle<'_>,
-) -> (crate::identity::Resolved<ProcessId>, crate::identity::UnknownCause) {
-    #[cfg(test)]
-    {
-        if fault::force_identity_unknown() {
-            fault::capture(ProcessId::of(pid));
-            return (crate::identity::Resolved::Unknown, Default::default());
-        }
-        #[cfg(unix)]
-        if fault::force_identity_vanished() {
-            // Capture the child's real identity for the test to check what became of the child,
-            // then simulate a vanish so `spawn` takes the identity-failure arm.
-            fault::capture(ProcessId::of(pid));
-            // The seam simulates a VANISH, not a refusal.
-            return (crate::identity::Resolved::Gone, Default::default());
-        }
-    }
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        ProcessId::of_held_with(kernel, pid, held)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        ProcessId::of_with(kernel, pid)
     }
 }
 

@@ -549,6 +549,7 @@ fn a_group_with_refusers_answers_containment_with_every_members_cause() {
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
+        super::Reach::Group,
     )
     .expect_err("the group was not cleared");
 
@@ -582,6 +583,7 @@ fn a_group_with_one_refuser_has_that_member_as_its_cause() {
         },
         42,
         nix::sys::signal::Signal::SIGTERM,
+        super::Reach::Group,
     )
     .expect_err("the group was not cleared");
 
@@ -605,6 +607,7 @@ fn a_group_with_only_unassessable_members_answers_unassessable_with_every_cause(
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
+        super::Reach::Group,
     )
     .expect_err("the group was not cleared");
 
@@ -619,34 +622,97 @@ fn a_group_with_only_unassessable_members_answers_unassessable_with_every_cause(
     assert_eq!(codes, [Some(libc::EIO), Some(libc::EACCES)]);
 }
 
+/// What each send state is said as, after a listing that failed: the words after the listing's own detail.
+const SAID: [(super::Reach, &str); 3] = [
+    (super::Reach::Group, "SIGKILL was sent to the group"),
+    (
+        super::Reach::LeaderAlone,
+        "SIGKILL was refused for the group and reached its leader alone",
+    ),
+    (super::Reach::Nobody, "SIGKILL reached no member of the group"),
+];
+
 /// A group whose listing is refused answers `Unsupported` naming the listing and the requirement, as a
-/// wait, a spawn or the process snapshot does. Mutant: "a refused listing is an unassessable group".
+/// wait, a spawn or the process snapshot does, and says what the kill reached before it (the group, its
+/// leader alone, or nobody) and what the listing would have served.
+///
+/// Mutants: a refused listing is an unassessable group; the detail says "sent" whatever the send reached.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_group_whose_listing_is_refused_answers_unsupported() {
+fn a_group_whose_listing_is_refused_says_what_the_send_reached() {
     use rustix::io::Errno;
 
-    use super::group::{GroupState, ListingFailure};
+    use super::group::{GroupState, ListingFailure, RefusedListing};
     use crate::error::Error;
 
     let refusal = crate::identity::FailedCall::openat2(Errno::PERM)
         .refusal()
         .expect("an openat2 answering EPERM is a refusal");
-    let answer = super::answer_of(
-        GroupState::Unlistable {
-            detail: "process group 42 could not be listed".to_owned(),
-            source: ListingFailure::Unsupported(refusal.unsupported("listing process group 42")),
-        },
-        42,
-        nix::sys::signal::Signal::SIGKILL,
-    )
-    .expect_err("the group was not cleared");
-    let Error::Unsupported { op, detail, .. } = &answer else {
-        panic!("{answer:?}");
-    };
-    assert_eq!(op, "listing process group 42");
-    assert!(detail.contains("requires openat2"), "{detail}");
-    assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM));
+    for (reach, said) in SAID {
+        let answer = super::answer_of(
+            GroupState::Unlistable {
+                detail: "process group 42 could not be listed".to_owned(),
+                source: ListingFailure::Unsupported(RefusedListing {
+                    op: "listing process group 42".to_owned(),
+                    platform: "linux",
+                    detail: refusal.requirement().to_owned(),
+                    source: Some(std::sync::Arc::new(refusal.cause())),
+                }),
+            },
+            42,
+            nix::sys::signal::Signal::SIGKILL,
+            reach,
+        )
+        .expect_err("the group was not cleared");
+        let Error::Unsupported { op, detail, .. } = &answer else {
+            panic!("{reach:?}: {answer:?}");
+        };
+        assert_eq!(op, "listing process group 42");
+        assert_eq!(
+            detail,
+            &format!(
+                "{}; {said}, and the check of its members, any resend to them and the wait for them could not be made",
+                refusal.requirement()
+            ),
+            "{reach:?}"
+        );
+        assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM), "{reach:?}");
+    }
+}
+
+/// A group whose listing failed answers `Unassessable` with the failure as its source, and says what the
+/// kill reached before it, as a refused listing does.
+///
+/// Mutant: the failed listing's detail says nothing of the send.
+#[skuld::test]
+fn a_group_whose_listing_failed_says_what_the_send_reached() {
+    use super::group::{GroupState, ListingFailure};
+    use crate::error::Error;
+
+    for (reach, said) in SAID {
+        let answer = super::answer_of(
+            GroupState::Unlistable {
+                detail: "process group 42 could not be listed".to_owned(),
+                source: ListingFailure::Failed(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
+            42,
+            nix::sys::signal::Signal::SIGKILL,
+            reach,
+        )
+        .expect_err("the group was not cleared");
+        let Error::Unassessable { detail, .. } = &answer else {
+            panic!("{reach:?}: {answer:?}");
+        };
+        assert_eq!(
+            detail,
+            &format!(
+                "process group 42 could not be listed; {said}, and the check of its members, any resend to them \
+                 and the wait for them could not be made"
+            ),
+            "{reach:?}"
+        );
+        assert_eq!(crate::error::first_os_code(&answer), Some(libc::EIO), "{reach:?}");
+    }
 }
 
 /// A listing that failed is no refusal, whatever its error's kind: std maps `ENOSYS` to `Unsupported`,
@@ -670,6 +736,7 @@ fn a_group_whose_listing_failed_with_an_enosys_of_its_own_answers_unassessable()
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
+        super::Reach::Group,
     )
     .expect_err("the group was not cleared");
     assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
@@ -692,8 +759,43 @@ fn a_listing_that_fails_after_its_open_with_enosys_answers_unassessable() {
         super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
         42,
         signal,
+        super::Reach::Group,
     )
     .expect_err("a group that cannot be listed is not cleared");
     assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
     assert_eq!(crate::error::first_os_code(&answer), Some(libc::ENOSYS), "{answer:?}");
+}
+
+/// End to end on macOS, from the kernel's group listing: a refused listing is `Unassessable` carrying the
+/// errno, and says what the kill reached before it.
+///
+/// Mutant: the failed listing's detail says nothing of the send.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_refused_macos_group_listing_says_what_the_send_reached() {
+    use crate::error::Error;
+    use crate::identity::FakeKernel;
+
+    let signal = nix::sys::signal::Signal::SIGKILL;
+    for (reach, said) in SAID {
+        let kernel = FakeKernel::new().on_group_pids(42, Err(libc::EPERM));
+        let answer = super::answer_of(
+            super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
+            42,
+            signal,
+            reach,
+        )
+        .expect_err("a group that cannot be listed is not cleared");
+        let Error::Unassessable { detail, .. } = &answer else {
+            panic!("{reach:?}: {answer:?}");
+        };
+        assert!(
+            detail.ends_with(&format!(
+                "; {said}, and the check of its members, any resend to them and the wait for them could not be made"
+            )),
+            "{reach:?}: {detail}"
+        );
+        assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM), "{reach:?}");
+        assert!(kernel.all_rows_taken(), "{reach:?}");
+    }
 }

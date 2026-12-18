@@ -1,9 +1,9 @@
 //! `sysctl(KERN_PROC_PID)` / `kinfo_proc`: the one interface with `p_oppid`, the parent a process had
 //! when a tracer attached. libc has no apple definition for these structs, so this is a minimal
-//! faithful local one. Only `p_un.p_starttime` and `p_flag` (by the process-group listing) and
-//! `p_oppid` are read, and in tests `p_stat` and `eproc.e_jobc`; everything else is layout. Layout is
-//! checked by the compile-time size tripwires below, the kernel-size oracle (kinfo_tests.rs), and the
-//! `origin` and `link` tests, which read `p_oppid` of real processes.
+//! faithful local one. Only `p_oppid` is read in production; tests read `p_stat`, `p_flag` and
+//! `eproc.e_jobc` too. Everything else is layout, checked by the compile-time size tripwires below,
+//! the kernel-size oracle (kinfo_tests.rs), and the `origin` and `link` tests, which read `p_oppid`
+//! of real processes.
 
 use super::super::{RawPid, Resolved};
 #[cfg(test)]
@@ -23,8 +23,7 @@ pub(crate) struct kinfo_proc {
     kp_eproc: [u8; 352],
 }
 
-/// `e_jobc` is read by the tracer helper's tests (`test_support::tracer_tests`) for their
-/// preconditions.
+/// The fields the tracer helper and its tests read (`test_support::tracer`), and a stated record.
 #[cfg(test)]
 impl kinfo_proc {
     /// Byte offset of `eproc.e_jobc` within `kp_eproc`: after `e_ppid` and `e_pgid`
@@ -47,18 +46,28 @@ impl kinfo_proc {
         record.kp_proc.p_oppid = oppid;
         record
     }
+
+    /// `p_stat`, the process's state (`SRUN`, `SSTOP`, `SZOMB`, ...).
+    pub(crate) fn p_stat(&self) -> libc::c_char {
+        self.kp_proc.p_stat
+    }
+
+    /// `p_flag`, the process's flags ([`P_WEXIT`] among them).
+    pub(crate) fn p_flag(&self) -> libc::c_int {
+        self.kp_proc.p_flag
+    }
 }
 
 /// `struct extern_proc` (LP64 user copy, from XNU's proc.h). Kernel pointers are
 /// represented as `u64` (they are opaque user_addr_t values in the sysctl copy).
 #[repr(C)]
 pub(crate) struct extern_proc {
-    pub(crate) p_un: p_un,
+    p_un: p_un,
     p_vmspace: u64,
     p_sigacts: u64,
-    pub(crate) p_flag: libc::c_int,
-    pub(crate) p_stat: libc::c_char,
-    pub(crate) p_pid: libc::pid_t,
+    p_flag: libc::c_int,
+    p_stat: libc::c_char,
+    p_pid: libc::pid_t,
     /// The parent at a tracer's attach, which the tracer's detach restores (xnu `mach_process.c`).
     pub(crate) p_oppid: libc::pid_t,
     p_dupfd: libc::c_int,
@@ -98,9 +107,9 @@ pub(crate) struct extern_proc {
 }
 
 #[repr(C)]
-pub(crate) union p_un {
+union p_un {
     p_st1: run_sleep_queue,
-    pub(crate) p_starttime: libc::timeval,
+    p_starttime: libc::timeval,
 }
 
 #[repr(C)]
@@ -121,14 +130,6 @@ struct itimerval {
 // against the running kernel.
 const _: () = assert!(std::mem::size_of::<kinfo_proc>() == 648);
 const _: () = assert!(std::mem::size_of::<extern_proc>() == 296);
-
-/// `p_flag`'s "system process" bit, source-verified against the Xcode Command Line Tools
-/// SDK: `#define P_SYSTEM 0x00000200` in `usr/include/sys/proc.h`. xnu's `killpg1` excludes
-/// it from a process-group signal alongside — but independently of — `initproc` (pid 1),
-/// confirmed against xnu's own `bsd/kern/kern_sig.c`. `containment::unix::group` restates
-/// both exclusions (`excluded_from_sigkill_resend`). `kinfo_tests.rs` cross-checks this bit's
-/// value against a second, independently-issued sysctl query.
-pub(crate) const P_SYSTEM: libc::c_int = 0x00000200;
 
 /// `kinfo_proc`'s `p_flag` bit for a process that has begun to exit: `#define P_WEXIT
 /// 0x00002000` in the SDK's `usr/include/sys/proc.h`. XNU sets it from `P_LEXIT`, which is never

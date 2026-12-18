@@ -79,13 +79,14 @@ pub(super) fn abandon_late_child(
             )
         }
     };
-    abandon_boxed_late_child(owned, pid, error, prepared, policy)
+    abandon_boxed_late_child(owned, pid, unique, error, prepared, policy)
 }
 
 /// [`abandon_late_child`] once the child has its box `owned`.
 fn abandon_boxed_late_child(
     owned: OwnedChild,
     pid: u32,
+    unique: u64,
     error: Error,
     prepared: crate::containment::Prepared,
     policy: SpawnPolicy,
@@ -114,7 +115,7 @@ fn abandon_boxed_late_child(
     }
     #[cfg(test)]
     super::fault::run_at(super::fault::SpawnPoint::BeforeLateTeardown, pid);
-    let sweeps = LateSweeps::attach(&owned, pid, prepared);
+    let sweeps = LateSweeps::attach(&owned, pid, unique, prepared);
     sweep_and_tear_down(owned, pid, sweeps, error, policy)
 }
 
@@ -283,10 +284,10 @@ struct LateSweeps {
 }
 
 impl LateSweeps {
-    /// Reads the identity of `pid` through `owned` and attaches `prepared` to it. A root that is gone
-    /// or not shown ours keeps only its marker's holders, when it has a marker. A foreign reap after
-    /// the check is the gap `Child::drop`'s tree kill accepts too.
-    fn attach(owned: &OwnedChild, pid: u32, prepared: crate::containment::Prepared) -> LateSweeps {
+    /// Checks the identity of `pid`, the child that reported `unique`, through `owned` and attaches
+    /// `prepared` to it. A root that is gone or not shown ours keeps only its marker's holders, when it
+    /// has a marker. A foreign reap after the check is the gap `Child::drop`'s tree kill accepts too.
+    fn attach(owned: &OwnedChild, pid: u32, unique: u64, prepared: crate::containment::Prepared) -> LateSweeps {
         let mut late = LateSweeps {
             tree: None,
             id: None,
@@ -297,7 +298,7 @@ impl LateSweeps {
         if prepared.mode.is_none() || !prepared.is_root {
             return late;
         }
-        let (resolved, _, mut why) = resolve_identity(owned.kernel(), pid, owned);
+        let (resolved, _, mut why) = resolve_identity(pid, owned, unique);
         let unshown = match resolved {
             Resolved::Found(id) => {
                 late.id = Some(id);

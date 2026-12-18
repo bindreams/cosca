@@ -1,6 +1,6 @@
 //! What cosca asks Darwin about a process, and nothing else: the counterpart of
 //! `identity::linux::kernel`. [`HostKernel`] makes the calls (`waitid`, `proc_pidinfo`,
-//! `sysctl(KERN_PROC_PID)`, `proc_listallpids` and the kqueue registration); the test `FakeKernel`
+//! `sysctl(KERN_PROC_PID)`, `proc_listallpids`, `proc_listpids` and the kqueue registration); the test `FakeKernel`
 //! answers from a table of stated answers and models no kernel.
 //!
 //! Every decision stays in a function above the trait, over a `&dyn Kernel` or a kernel the
@@ -46,6 +46,11 @@ pub(crate) trait Kernel: Sync {
     /// kernel's read, behind this one. The list holds the pids as the kernel gave them, the kernel
     /// process's (not positive) included.
     fn pids(&self) -> io::Result<Vec<libc::c_int>>;
+
+    /// `proc_listpids(PROC_PGRP_ONLY, pgid)`: every pid the kernel lists in process group `pgid`, a
+    /// zombie's included, in one answer, grown as [`pids`](Kernel::pids)' is. Empty for a group with
+    /// no member.
+    fn group_pids(&self, pgid: libc::pid_t) -> io::Result<Vec<libc::c_int>>;
 }
 
 /// The real kernel.
@@ -104,6 +109,10 @@ impl Kernel for HostKernel {
     fn pids(&self) -> io::Result<Vec<libc::c_int>> {
         super::pids::host_pids()
     }
+
+    fn group_pids(&self, pgid: libc::pid_t) -> io::Result<Vec<libc::c_int>> {
+        super::pids::host_group_pids(pgid)
+    }
 }
 
 /// One `waitid(P_PID, pid, options)`. `Ok(None)` when nothing matched: XNU leaves a `siginfo_t`
@@ -149,6 +158,7 @@ forward_kernel! {
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>);
     fn subscribe(&self, kq: &Kqueue, what: Subscription) -> io::Result<()>;
     fn pids(&self) -> io::Result<Vec<libc::c_int>>;
+    fn group_pids(&self, pgid: libc::pid_t) -> io::Result<Vec<libc::c_int>>;
 }
 
 #[cfg(test)]

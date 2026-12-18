@@ -517,22 +517,25 @@ fn signal_group_sent(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed:
         Ok(sent) => sent,
         Err(unchecked) => return SendAnswer::NotSent(unchecked, UnsentKind::NotSent),
     };
-    // Whether the group's own send, or the leader's fallback, went out to at least one process. A `SIGKILL`
-    // member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
-    let mut reached = false;
-    match sent {
-        Ok(()) => reached = true,
+    // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
+    let reach = match sent {
+        Ok(()) => Reach::Group,
         // NOT trusted as "definitely empty": Linux's __kill_pgrp_info returns the LAST
         // per-member error once none succeed, so ESRCH can mean "empty" or "a departed member
         // processed after a live refuser" indistinguishably. `verify` below re-lists and
-        // settles it either way. Either way the group's send reached no process.
-        Err(nix::errno::Errno::ESRCH) => {}
+        // settles it either way.
+        Err(nix::errno::Errno::ESRCH) => Reach::Nobody,
         // Preserved exactly as before this fix: the pgid == pid direct-to-leader fallback
         // for the sudo-wrapper case (sibling #54 territory — do not remove or reshape).
         Err(nix::errno::Errno::EPERM) => {
-            reached = matches!(signal_direct(pgid, signal, root), Ok(crate::signal::Sent::Delivered));
+            let delivered = matches!(signal_direct(pgid, signal, root), Ok(crate::signal::Sent::Delivered));
             // The leader is the root: its own kill reached it wherever its group now is.
-            killed.root |= reached && signal == Signal::SIGKILL;
+            killed.root |= delivered && signal == Signal::SIGKILL;
+            if delivered {
+                Reach::LeaderAlone
+            } else {
+                Reach::Nobody
+            }
         }
         Err(e) => {
             return SendAnswer::NotSent(
@@ -543,12 +546,32 @@ fn signal_group_sent(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed:
                 UnsentKind::NotSent,
             )
         }
+    };
+    let checked = verify(pgid, signal, root, killed, reach);
+    match reach {
+        Reach::Group | Reach::LeaderAlone => SendAnswer::Sent(checked),
+        Reach::Nobody => SendAnswer::NoneReached(checked),
     }
-    let checked = verify(pgid, signal, root, killed);
-    if reached {
-        SendAnswer::Sent(checked)
-    } else {
-        SendAnswer::NoneReached(checked)
+}
+
+/// What a group's signal reached before its listing: [`Group`](Self::Group), a process of the group
+/// (`killpg`'s success); [`LeaderAlone`](Self::LeaderAlone), the leader by its own send after the group's
+/// was refused; [`Nobody`](Self::Nobody), no process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Group,
+    LeaderAlone,
+    Nobody,
+}
+
+impl Reach {
+    /// What `signal`'s send did, in the words an answer whose listing failed says it with.
+    fn said(self, signal: Signal) -> String {
+        match self {
+            Reach::Group => format!("{signal} was sent to the group"),
+            Reach::LeaderAlone => format!("{signal} was refused for the group and reached its leader alone"),
+            Reach::Nobody => format!("{signal} reached no member of the group"),
+        }
     }
 }
 
@@ -696,18 +719,27 @@ pub(crate) fn group_send(
 /// Turn the group's actual membership into a contract answer — the single source of truth
 /// regardless of what `killpg` reported. See `group`'s module docs for the listing and
 /// signal-delivery design (one pass; `SIGKILL` resends for real, `SIGTERM` only probes).
-fn verify(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
+fn verify(
+    pgid: i32,
+    signal: Signal,
+    root: Option<&dyn Root>,
+    killed: &mut KillReach,
+    reach: Reach,
+) -> Result<(), Error> {
     answer_of(
         group::state(&crate::identity::HostKernel, pgid, signal, root, killed),
         pgid,
         signal,
+        reach,
     )
 }
 
 /// The contract answer for `state`, what `signal` left of the group `pgid`. Each member that refused
 /// or could not be assessed is held as an error of its own, naming its pid, with its cause: the refusers
-/// first, as the `source` of the answer ([`Error::Several`] when there are two or more).
-fn answer_of(state: group::GroupState, pgid: i32, signal: Signal) -> Result<(), Error> {
+/// first, as the `source` of the answer ([`Error::Several`] when there are two or more). A group that could
+/// not be listed says what the send reached (`reach`), and that what only the listing serves (each
+/// member's check and resend, and the wait for them) was not done.
+fn answer_of(state: group::GroupState, pgid: i32, signal: Signal, reach: Reach) -> Result<(), Error> {
     let member = |pid: u32, words: &str, cause: Error, unassessed: bool| {
         Arc::new(Error::of_member(pid, words, cause, unassessed))
     };
@@ -755,15 +787,28 @@ fn answer_of(state: group::GroupState, pgid: i32, signal: Signal) -> Result<(), 
         group::GroupState::Unlistable {
             source: group::ListingFailure::Unsupported(refused),
             ..
-        } => Err(refused),
+        } => Err(Error::Unsupported {
+            op: refused.op,
+            platform: refused.platform,
+            detail: unlisted(&refused.detail, signal, reach),
+            source: refused.source,
+        }),
         group::GroupState::Unlistable {
             detail,
             source: group::ListingFailure::Failed(source),
         } => Err(Error::Unassessable {
-            detail,
+            detail: unlisted(&detail, signal, reach),
             source: Some(Error::io_cause(source)),
         }),
     }
+}
+
+/// `detail`, the failed listing's, then what `signal`'s send reached and what the listing would have served.
+fn unlisted(detail: &str, signal: Signal, reach: Reach) -> String {
+    format!(
+        "{detail}; {sent}, and the check of its members, any resend to them and the wait for them could not be made",
+        sent = reach.said(signal)
+    )
 }
 
 /// Signal `pid` directly. Already-gone is success ([`Sent::Gone`](crate::signal::Sent::Gone), where a delivered

@@ -204,3 +204,18 @@ fn a_start_time_refused_for_another_cause_is_logged_at_debug() {
         assert_eq!(levels, logged, "errno {errno}");
     }
 }
+
+/// The kernel process's flavor-13 record carries `PROC_FLAG_SYSTEM`, which a process group's member read
+/// takes for xnu's `P_SYSTEM`; launchd's and this process's do not.
+///
+/// Mutant: `PROC_FLAG_SYSTEM` is another bit (pid 0 reads clear, or launchd set).
+#[skuld::test]
+fn the_kernel_process_alone_is_a_system_process_in_its_flavor_13_record() {
+    use crate::identity::{Kernel as _, PROC_FLAG_SYSTEM};
+    for (pid, system) in [(0, true), (1, false), (std::process::id(), false)] {
+        let info = HostKernel
+            .short_bsd(pid)
+            .unwrap_or_else(|e| panic!("pid {pid} has a flavor-13 record: {e:?}"));
+        assert_eq!(info.pbsi_flags & PROC_FLAG_SYSTEM != 0, system, "pid {pid}");
+    }
+}

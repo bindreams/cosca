@@ -123,12 +123,23 @@ fn refused_detail(errno: &str) -> String {
 /// source, for the call `what`. Returns its `op`.
 #[cfg(target_os = "linux")]
 fn assert_unsupported_naming(result: Result<(), cosca::error::Error>, refusal: (i32, &str), what: &str) -> String {
+    assert_unsupported_saying(result, refusal, what, &refused_detail(refusal.1))
+}
+
+/// [`assert_unsupported_naming`] for an `Unsupported` whose `detail` is `expected`.
+#[cfg(target_os = "linux")]
+fn assert_unsupported_saying(
+    result: Result<(), cosca::error::Error>,
+    refusal: (i32, &str),
+    what: &str,
+    expected: &str,
+) -> String {
     let (errno, name) = refusal;
     let err = result.expect_err(&format!("{what} under an openat2 answering {name} must fail"));
     let cosca::error::Error::Unsupported { op, detail, .. } = &err else {
         panic!("{what} under an openat2 answering {name} must be Unsupported, got {err:?}");
     };
-    assert_eq!(detail, &refused_detail(name), "{what} under {name}");
+    assert_eq!(detail, expected, "{what} under {name}");
     assert_eq!(
         cosca::error::first_os_code(&err),
         Some(errno),
@@ -246,7 +257,10 @@ fn a_seccomp_refused_openat2_makes_process_kill_tree_and_terminate_tree_unsuppor
 }
 
 /// A `Session` child lists its group through `/proc`: `kill_tree` and `terminate_tree` say the
-/// refusal, as a wait or a spawn does, and not `Unassessable` with the kind buried in `source`.
+/// refusal, as a wait or a spawn does, and not `Unassessable` with the kind buried in `source`. The
+/// group's signal went out before the listing, and the detail says so.
+///
+/// Mutant: the detail claims nothing of the signal, as if nothing had been sent.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_seccomp_refused_openat2_makes_kill_tree_and_terminate_tree_of_a_session_unsupported_naming_openat2() {
@@ -256,19 +270,95 @@ fn a_seccomp_refused_openat2_makes_kill_tree_and_terminate_tree_of_a_session_uns
         let pgid = child.pid();
         let results = with_openat2_refused(errno, || {
             [
-                ("kill_tree", child.kill_tree()),
+                ("kill_tree", "SIGKILL", child.kill_tree()),
                 (
                     "terminate_tree",
+                    "SIGTERM",
                     child.terminate_tree().map_err(cosca::error::Error::from),
                 ),
             ]
         });
-        for (call, result) in results {
-            // The shape the snapshot's refusal has: the requirement is the detail, the errno the source.
-            let op = assert_unsupported_naming(result, (errno, name), call);
+        for (call, signal, result) in results {
+            let detail = format!(
+                "{}; {signal} was sent to the group, and the check of its members, any resend to them and the wait for \
+                 them could not be made",
+                refused_detail(name)
+            );
+            let op = assert_unsupported_saying(result, (errno, name), call, &detail);
             assert_eq!(op, format!("listing process group {pgid}"), "{call} under {name}");
         }
         common::kill_tree_release_reap(&child, control);
+    }
+}
+
+/// A `Session` child's `kill_tree` and `terminate_tree`, each of a fresh child, on a thread where `openat2`
+/// is refused and the group's own send (`pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP`) answers
+/// `group_errno`: the call's answer, by call and signal name.
+#[cfg(target_os = "linux")]
+fn tree_calls_with_group_send_answering(
+    group_errno: i32,
+) -> Vec<(&'static str, &'static str, Result<(), cosca::error::Error>)> {
+    let (errno, _) = REFUSALS[0];
+    let calls: [(&str, &str); 2] = [("kill_tree", "SIGKILL"), ("terminate_tree", "SIGTERM")];
+    calls
+        .into_iter()
+        .map(|(call, signal)| {
+            let (child, control) = common::spawn_control("control-block", &["R"], true);
+            let result = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        common::seccomp::deny_openat2_on_this_thread(errno);
+                        common::seccomp::deny_group_signal_on_this_thread(None, group_errno);
+                        match call {
+                            "kill_tree" => child.kill_tree(),
+                            _ => child.terminate_tree().map_err(cosca::error::Error::from),
+                        }
+                    })
+                    .join()
+                    .expect("the filtered thread")
+            });
+            // The leader's own send may have ended it already (`SIGTERM`), so how it ended is not asserted.
+            child.kill_tree().expect("kill_tree");
+            drop(control);
+            child.wait().expect("reap the child");
+            (call, signal, result)
+        })
+        .collect()
+}
+
+/// A group's send that reached no process (`ESRCH`), then a refused listing: the `Unsupported` says the
+/// signal reached no member, not that it was sent.
+///
+/// Mutant: the group's `ESRCH` is read as a send that reached the group.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_refused_listing_after_a_group_send_that_reached_nobody_says_so(#[fixture(pidfd_group_signal)] _group: &Group) {
+    let (errno, name) = REFUSALS[0];
+    for (call, signal, result) in tree_calls_with_group_send_answering(libc::ESRCH) {
+        let detail = format!(
+            "{}; {signal} reached no member of the group, and the check of its members, any resend to them and \
+             the wait for them could not be made",
+            refused_detail(name)
+        );
+        assert_unsupported_saying(result, (errno, name), call, &detail);
+    }
+}
+
+/// A group's send refused whole (`EPERM`) whose leader took the signal by its own send, then a refused
+/// listing: the `Unsupported` says the signal reached the leader alone.
+///
+/// Mutant: the leader's fallback is read as a send that reached the group.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_refused_listing_after_a_send_that_reached_the_leader_alone_says_so(#[fixture(pidfd_group_signal)] _group: &Group) {
+    let (errno, name) = REFUSALS[0];
+    for (call, signal, result) in tree_calls_with_group_send_answering(libc::EPERM) {
+        let detail = format!(
+            "{}; {signal} was refused for the group and reached its leader alone, and the check of its members, \
+             any resend to them and the wait for them could not be made",
+            refused_detail(name)
+        );
+        assert_unsupported_saying(result, (errno, name), call, &detail);
     }
 }
 
@@ -393,6 +483,23 @@ fn a_refused_openat2_fails_a_held_spawn_before_any_child() {
         assert_eq!(op, "spawn_suspended_with(SuspendMode::HoldBeforeExec)", "{name}");
         assert_eq!(waited, (-1, Some(libc::ECHILD)), "{name}: no child, not even a zombie");
         assert!(!marker.exists(), "{name}: the program never ran");
+    }
+}
+
+/// A drop whose group listing is refused logs the refusal once, in its teardown warn: the listing does
+/// not warn of it too.
+///
+/// Mutant: the listing warns of the refusal as well (two records name it).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_seccomp_refused_openat2_is_logged_once_by_a_session_childs_drop() {
+    for (errno, name) in REFUSALS {
+        let (child, control) = common::spawn_control("control-block", &["R"], true);
+        let mark = common::log_mark();
+        with_openat2_refused(errno, move || drop(child));
+        let logged = common::levels_since(mark, &refused_detail(name));
+        assert_eq!(logged, [log::Level::Warn], "{name}: one warn names the refusal");
+        drop(control);
     }
 }
 
