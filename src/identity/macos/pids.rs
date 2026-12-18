@@ -11,7 +11,7 @@
 //! pins it.
 //!
 //! A list with pid 0 can still lack zombies and processes whose exit has begun. They need no kill.
-//! `containment::enumerate` lists again when a listed process names one of them as its parent.
+//! `containment::enumerate` reads such a process by its pid when a listed process names it as its parent.
 //!
 //! `proc_listpids(PROC_PGRP_ONLY)` has the same cap, but counts the group's members alone: a cut needs the
 //! group to gain more members in that moment than there are other processes, plus 20. A cut answer is

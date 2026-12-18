@@ -143,19 +143,15 @@ fn a_failed_pid_listing_is_unassessable_not_an_empty_snapshot() {
 }
 
 /// A pid denied its ppid read leaves its subtree out of the edges, and a walk over them would skip
-/// it: `process_parents` is `Unassessable` naming the denied count and a sample. The list is stated
-/// (pid 0 and the denied pid), so the refusal is the only row read, and no edge names an absent
-/// parent. Mutants: "`denied > 0` still returns `Ok`"; "a persistent refusal is retried" (a second
-/// read reaches the host's, which resolves it).
+/// it: `process_parents` is `Unassessable` naming the denied count and a sample. Mutants: "`denied >
+/// 0` still returns `Ok`"; "a persistent refusal is retried" (a second read reaches the host's,
+/// which resolves it).
 #[skuld::test]
 fn a_denied_ppid_read_is_unassessable_naming_the_count_and_a_sample() {
     let me = std::process::id() as libc::c_int;
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pids(Ok(&[0, me]))
-        .on_record_refused(me as u32);
-    match process_parents(&kernel) {
+    match process_parents(&FakeKernel::over(&HostKernel).on_record_refused(me as u32)) {
         Err(crate::error::Error::Unassessable { detail, source }) => {
-            assert!(detail.contains("1 of 2 pids"), "{detail}");
+            assert!(detail.contains("1 of "), "{detail}");
             assert!(detail.contains(&format!("sample: [{me}]")), "{detail}");
             assert!(source.is_none());
         }
@@ -164,15 +160,14 @@ fn a_denied_ppid_read_is_unassessable_naming_the_count_and_a_sample() {
 }
 
 /// `snapshot` keeps its own policy for the same denial: it returns the edges it could read and the
-/// count, over the stated list of pid 0 and the denied pid. Mutant: "`snapshot` fails like
-/// `process_parents`".
+/// count. Mutant: "`snapshot` fails like `process_parents`".
 #[skuld::test]
 fn snapshot_reports_a_denied_ppid_read_as_a_count_not_an_error() {
     let me = std::process::id() as libc::c_int;
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pids(Ok(&[0, me]))
-        .on_record_refused(me as u32);
-    assert_eq!(snapshot(&kernel), (vec![me as u32], Vec::new(), 1));
+    let (pids, edges, denied) = snapshot(&FakeKernel::over(&HostKernel).on_record_refused(me as u32));
+    assert_eq!(denied, 1);
+    assert!(pids.contains(&(me as u32)));
+    assert!(!edges.iter().any(|&(pid, _)| pid == me as u32));
 }
 
 /// A failed listing is an empty table and a zero count, which the fd-marker sweep reads as an
@@ -187,11 +182,9 @@ fn snapshot_is_an_empty_blind_pass_when_the_listing_fails() {
 
 /// `process_parents` and `snapshot` join the pids the kernel lists, and only those: a non-positive pid
 /// is dropped, and each edge is the parent that a stated row gives a listed pid. The kernel has no
-/// other row, so a read of any other pid panics. Pid 100's parent is 0, which the list holds: the
-/// kernel's own process is a listed parent like any. Mutants: the listing is read from the host (the
-/// row is left, and the host's pids have no rows); a non-positive pid is joined; pid 0 is left out
-/// of the listed parents (100 then names an absent parent, a second list is asked for, and the fake
-/// panics).
+/// other row, so a read of any other pid panics. Pid 100's parent is 0, which the list holds, so no
+/// parent is read by its pid. Mutants: the listing is read from the host (the row is left, and the
+/// host's pids have no rows); a non-positive pid is joined.
 #[skuld::test]
 fn the_snapshot_joins_the_list_the_kernel_states() {
     use crate::identity::short_info;
@@ -215,42 +208,44 @@ fn the_snapshot_joins_the_list_the_kernel_states() {
     assert!(kernel.all_rows_taken());
 }
 
-/// A list that lacks a parent some listed process names is a list the kernel cut, or one older than
-/// the process: both are taken again, so a walk is not blind to a running process under the missing
-/// parent. The first list lacks pid 100, which 200 names; the second holds it. Both consumers answer
-/// from the second list, over a kernel stated the same way. Mutants: the list is not taken again
-/// (the first list's one edge comes back, and rows are left); `process_parents` or `snapshot` lists
-/// without the check.
+/// A list that lacks a parent some listed process names is a list the kernel cut, or one older than the
+/// process. The parent is read by its pid, and so is its parent when that is missing too, so a walk
+/// reaches a running process under the missing parent. One list is stated, so a second panics. The list
+/// lacks pid 100, which 200 names, and pid 50, which 100 names. Both consumers give the same edges, and
+/// `snapshot` lists the added pids. Mutants: the parent is not read; only one level is read; the list is
+/// taken again; the added pids are left out of the pids.
 #[skuld::test]
-fn a_process_whose_parent_is_not_listed_is_listed_again() {
+fn a_parent_the_list_lacks_is_read_by_its_pid() {
     use crate::identity::short_info;
     let stated = || {
         FakeKernel::new()
             .on_pids(Ok(&[0, 200]))
             .on_record(200, 2_000, short_info(100, libc::SRUN))
-            .on_pids(Ok(&[0, 200, 100]))
-            .on_record(200, 2_000, short_info(100, libc::SRUN))
-            .on_record(100, 1_000, short_info(0, libc::SRUN))
+            .on_record(100, 1_000, short_info(50, libc::SRUN))
+            .on_record(50, 500, short_info(0, libc::SRUN))
     };
 
     let kernel = stated();
     assert_eq!(
-        process_parents(&kernel).expect("the second list"),
-        [(200, 100), (100, 0)]
+        process_parents(&kernel).expect("the stated list"),
+        [(200, 100), (100, 50), (50, 0)]
     );
     assert!(kernel.all_rows_taken());
 
     let kernel = stated();
-    assert_eq!(snapshot(&kernel), (vec![200, 100], vec![(200, 100), (100, 0)], 0));
+    assert_eq!(
+        snapshot(&kernel),
+        (vec![200, 100, 50], vec![(200, 100), (100, 50), (50, 0)], 0)
+    );
     assert!(kernel.all_rows_taken());
 }
 
-/// A parent the list holds is not missing because its own read says it has gone: it was there, and
-/// that is the exit race of any list, not a cut. One list is taken: pid 200 names 100, which the list
-/// holds and whose unique-id read says `Gone`. Mutant: the parent is looked for in the edges, which
-/// lack a process that has gone (a second list is asked for, and the fake panics).
+/// A parent the list holds is not read again because its own read says it has gone: it was there, and
+/// that is the exit race of any list, not a cut. Pid 200 names 100, which the list holds and whose
+/// unique-id read says `Gone`. Mutant: the parent is looked for in the edges, which lack a process
+/// that has gone (100 is read a second time, and the fake panics).
 #[skuld::test]
-fn a_listed_parent_that_has_gone_does_not_list_again() {
+fn a_listed_parent_that_has_gone_is_not_read_again() {
     use crate::identity::{short_info, UniqRead};
     let kernel = FakeKernel::new()
         .on_pids(Ok(&[0, 200, 100]))
@@ -258,4 +253,70 @@ fn a_listed_parent_that_has_gone_does_not_list_again() {
         .on_unique_info(100, UniqRead::Gone);
     assert_eq!(process_parents(&kernel).expect("the one list"), [(200, 100)]);
     assert!(kernel.all_rows_taken());
+}
+
+/// A parent the list lacks and that is gone when it is read gets no edge, and is read once. Pid 200
+/// names 100, which the list lacks and whose unique-id read says `Gone`. Mutant: the parent is looked
+/// for again until it has an edge (100 is read a second time, and the fake panics).
+#[skuld::test]
+fn an_absent_parent_that_has_gone_is_read_once() {
+    use crate::identity::{short_info, UniqRead};
+    let kernel = FakeKernel::new()
+        .on_pids(Ok(&[0, 200]))
+        .on_record(200, 2_000, short_info(100, libc::SRUN))
+        .on_unique_info(100, UniqRead::Gone);
+    assert_eq!(process_parents(&kernel).expect("the one list"), [(200, 100)]);
+    assert!(kernel.all_rows_taken());
+}
+
+/// An absent parent denied its read is counted like a listed pid denied one: the added pids are in the
+/// total. Pid 200 names 100, which the list lacks and whose unique-id read is refused. `process_parents`
+/// is `Unassessable` naming "1 of 3 pids" and the sample `[100]`; `snapshot` counts 1. Mutant: the added
+/// reads' denials are dropped.
+#[skuld::test]
+fn an_absent_parent_denied_its_read_is_counted() {
+    use crate::identity::{short_info, UniqRead};
+    let stated = || {
+        FakeKernel::new()
+            .on_pids(Ok(&[0, 200]))
+            .on_record(200, 2_000, short_info(100, libc::SRUN))
+            .on_unique_info(100, UniqRead::Refused(libc::EPERM))
+    };
+
+    let kernel = stated();
+    match process_parents(&kernel) {
+        Err(crate::error::Error::Unassessable { detail, source }) => {
+            assert!(detail.contains("1 of 3 pids"), "{detail}");
+            assert!(detail.contains("sample: [100]"), "{detail}");
+            assert!(source.is_none());
+        }
+        other => panic!("expected Unassessable, got {other:?}"),
+    }
+    assert!(kernel.all_rows_taken());
+
+    let kernel = stated();
+    assert_eq!(snapshot(&kernel), (vec![200, 100], vec![(200, 100)], 1));
+    assert!(kernel.all_rows_taken());
+}
+
+/// A walk reaches a running process through a parent the list lacks. The list is `[0, member]`: it
+/// lacks this process, which the member names, and this process's parent, which names this process. The
+/// walk from that parent finds this process, then the member. It only reads. Mutant: the parent is not
+/// read (nothing names the root, and the answer is empty).
+#[skuld::test]
+fn a_walk_reaches_a_process_through_a_parent_the_list_lacks() {
+    use crate::identity::ProcessId;
+    use crate::test_child::{live_exiting_member, release_unsignalled};
+    let (child, member) = live_exiting_member();
+    let me = ProcessId::current();
+    let root = ProcessId::of(std::os::unix::process::parent_id())
+        .found()
+        .expect("this process's parent is live");
+    let kernel = FakeKernel::over(&HostKernel).on_pids(Ok(&[0, member.pid() as libc::c_int]));
+    let found = root
+        .children_with(&kernel, crate::Recursive::Yes)
+        .expect("the walk over the stated list");
+    assert_eq!(found, [me, member]);
+    assert!(kernel.all_rows_taken());
+    release_unsignalled(child);
 }

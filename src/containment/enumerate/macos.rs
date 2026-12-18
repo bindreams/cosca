@@ -2,8 +2,8 @@
 //! `identity::macos_ppid_of` per pid (the identity read's own, which answers for any user's
 //! process).
 //!
-//! - The list is taken again while a listed process names a parent that is not in it ([`listing`]), so a
-//!   list the kernel cut does not hide a running process from a walk.
+//! - A parent that a listed process names and the list lacks is read by its pid and added ([`listing`]),
+//!   so a list the kernel cut does not hide a running process from a walk.
 //! - An edge is dropped when the pid exited between the snapshot and the read, and is denied when
 //!   a sandbox refuses the read (a persistent `Unknown`). A pid that changed holder is read as its
 //!   new holder.
@@ -83,20 +83,33 @@ fn join_edges(kernel: &dyn Kernel, pids: &[libc::c_int]) -> Joined {
     (edges, denied, sample)
 }
 
-/// The kernel's pids and their edges, taken again while a listed process names a parent the list lacks:
-/// the kernel cut the list and dropped that parent, whose exit has begun ([`Kernel::pids`]), or the
-/// parent is newer than the list. A walk could not reach the process. In a list that was not cut every
-/// process's parent is listed, for an exiting process hands its children over before it can be reaped,
-/// so this ends.
+/// The kernel's pids and their edges, and the same of each parent that a listed process names and the list
+/// lacks: the kernel cut the list and dropped that parent, whose exit has begun ([`Kernel::pids`]), or the
+/// parent is newer than the list. Without its row a walk could not reach the process. The parent is read
+/// by its pid, which answers until it is reaped. The list is not taken again: meanwhile an exiting parent
+/// could hand over the children that the first edges still name.
 fn listing(kernel: &dyn Kernel) -> std::io::Result<Listing> {
+    let mut pids = kernel.pids()?;
+    let (mut edges, mut denied, mut sample) = join_edges(kernel, &pids);
+    let mut listed: HashSet<libc::c_int> = pids.iter().copied().collect();
+    // Each round adds the parents the last one named; each pid is added once.
     loop {
-        let raw = kernel.pids()?;
-        let joined = join_edges(kernel, &raw);
-        let listed: HashSet<RawPid> = raw.iter().filter_map(|&pid| RawPid::try_from(pid).ok()).collect();
-        let Some((pid, ppid)) = joined.0.iter().find(|(_, ppid)| !listed.contains(ppid)) else {
-            return Ok((raw, joined));
-        };
-        log::debug!("pid {pid} names parent {ppid}, which is not in the pid list; listing again");
+        let absent: Vec<libc::c_int> = edges
+            .iter()
+            .map(|&(_, ppid)| ppid as libc::c_int)
+            .filter(|&ppid| listed.insert(ppid))
+            .collect();
+        if absent.is_empty() {
+            return Ok((pids, (edges, denied, sample)));
+        }
+        log::debug!("the pid list lacks {absent:?}, parents of listed processes; reading them by pid");
+        let (more, more_denied, more_sample) = join_edges(kernel, &absent);
+        edges.extend(more);
+        denied += more_denied;
+        for pid in more_sample {
+            push_denied_sample(&mut sample, pid);
+        }
+        pids.extend(absent);
     }
 }
 
