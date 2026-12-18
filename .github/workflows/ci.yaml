@@ -33,6 +33,6 @@ jobs:
         env: { COSCA_TEST_CTRL_PROXY: "1", COSCA_TEST_CTRL_PROXY_CONSENT: "1", SKULD_LABELS: ctrl_proxy }
         run: |
           sed -i 's/!console.own_console_flags && console.caller_had_console/(!console.own_console_flags || console.group) \&\& console.caller_had_console/' src/stop/target.rs
-          git diff --exit-code src/stop/target.rs && { echo "NOT APPLIED"; exit 1; }
-          cargo nextest run --locked --features tokio --lib --no-tests=fail -E "test($T)" > m.log 2>&1; r=$?
+          if git diff --exit-code src/stop/target.rs; then echo "NOT APPLIED"; exit 1; fi
+          cargo nextest run --locked --features tokio --lib --no-tests=fail -E "test($T)" > m.log 2>&1 && r=0 || r=$?
           tail -70 m.log; echo "MUTANT rc=$r"; [ $r -eq 100 ]
