@@ -360,7 +360,6 @@ mod roundtrip {
         let lines = [
             "prog a\"\"\"b",
             "prog \"a\"\" b\"",
-            "prog \"\"\"",
             "prog a\"\"\"\"b",
             "prog \"\"\"x",
             "prog \"abc",
@@ -372,6 +371,36 @@ mod roundtrip {
             let our_result = split_wide(&cmd).unwrap();
             assert_eq!(our_result, os_result, "split_wide disagrees with OS for {line:?}");
         }
+    }
+
+    #[skuld::test]
+    fn split_wide_matches_os_parse_for_every_short_line_over_blanks_quotes_and_backslashes() {
+        // Every string of up to 6 characters over these five, after `prog ` (the prefix keeps argv[0]
+        // plain: leading blanks differ from the OS on purpose, pinned by the test below).
+        const ALPHABET: [char; 5] = [' ', '\t', '"', '\\', 'a'];
+        const MAX_LEN: u32 = 6;
+
+        let shown = |argv: &[Vec<u16>]| -> Vec<String> { argv.iter().map(|a| String::from_utf16_lossy(a)).collect() };
+        let mut checked = 0usize;
+        for len in 0..=MAX_LEN {
+            for n in 0..ALPHABET.len().pow(len) {
+                let tail: String = (0..len)
+                    .map(|i| ALPHABET[n / ALPHABET.len().pow(i) % ALPHABET.len()])
+                    .collect();
+                let line = format!("prog {tail}");
+                let cmd = w(&line);
+                let os_result = os_parse(&cmd);
+                let our_result = split_wide(&cmd).unwrap();
+                assert!(
+                    our_result == os_result,
+                    "split_wide disagrees with the OS for the line {line:?}\n  split_wide: {:?}\n  OS:         {:?}",
+                    shown(&our_result),
+                    shown(&os_result),
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 19_531, "the sweep must cover all 5^0 + .. + 5^6 lines");
     }
 
     #[skuld::test]
