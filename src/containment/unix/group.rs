@@ -108,18 +108,21 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
             }
             GroupRead::Gone => log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it"),
-            GroupRead::Unknown(cause) => {
-                let why = cause
-                    .into_error(&format!("pid {pid}"))
-                    .unwrap_or_else(|| Error::Unassessable {
-                        detail: format!("pid {pid} could not be read"),
-                        source: None,
-                    });
-                out.unreadable.push((pid, why));
-            }
+            GroupRead::Unknown(cause) => out.unreadable.push((pid, unread(pid, cause))),
         }
     }
     Ok(out)
+}
+
+/// The error of `pid`, whose read failed for `cause`.
+#[cfg(target_os = "macos")]
+fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
+    cause
+        .into_error(&format!("pid {pid}"))
+        .unwrap_or_else(|| Error::Unassessable {
+            detail: format!("pid {pid} could not be read"),
+            source: None,
+        })
 }
 
 /// Linux: scan the checked `/proc` (`identity::linux::proc_view_with`) and keep the entries whose
@@ -304,8 +307,30 @@ pub(crate) enum GroupState {
     /// left it unassessed.
     Unassessed { members: Vec<(RawPid, Error)> },
     /// The group's membership could not be listed: nothing can be said about whether the group is
-    /// down.
-    Unlistable { detail: String, source: ListingFailure },
+    /// down. `root` is what the kill left of its root, which no listing finds ([`settle_root`]).
+    Unlistable {
+        detail: String,
+        source: ListingFailure,
+        root: MemberOutcome,
+    },
+}
+
+impl GroupState {
+    /// This verdict over the listed members, with what the kill left of its root.
+    fn with_root(self, root: MemberOutcome) -> GroupState {
+        let (mut refused, mut unassessable) = match self {
+            GroupState::Cleared => (Vec::new(), Vec::new()),
+            GroupState::Refused { refused, unassessable } => (refused, unassessable),
+            GroupState::Unassessed { members } => (Vec::new(), members),
+            GroupState::Unlistable { detail, source, .. } => return GroupState::Unlistable { detail, source, root },
+        };
+        match root {
+            MemberOutcome::NotASurvivor => {}
+            MemberOutcome::Survivor(pid, cause) => refused.push((pid, cause)),
+            MemberOutcome::Unassessable(pid, cause) => unassessable.push((pid, cause)),
+        }
+        decide(refused, unassessable)
+    }
 }
 
 /// Whether a live-confirmed member was actually reached by the signal/probe. A THIRD
@@ -315,7 +340,7 @@ pub(crate) enum GroupState {
 /// re-narrow the `Liveness::Unknown` handling `classify_member` otherwise protects.
 #[derive(Debug)]
 enum Reached {
-    /// Not a survivor, by any evidence: already gone, or not in the group any more.
+    /// Not a survivor: already gone, or not in the group any more, which the root's check shows empty.
     Yes,
     /// The `SIGKILL` resend was delivered to it: it is not a survivor, and the kill's wait goes on to
     /// wait for its exit.
@@ -340,7 +365,8 @@ enum Reached {
 /// answered the real question. Only a POSITIVE `Liveness::Dead` skips the attempt entirely
 /// — there is nothing left to prove for a zombie, a departed pid, or a pid recycled onto an
 /// unrelated process, however a signal/probe of the raw pid might answer.
-enum MemberOutcome {
+#[derive(Debug)]
+pub(crate) enum MemberOutcome {
     NotASurvivor,
     Survivor(RawPid, Error),
     Unassessable(RawPid, Error),
@@ -508,32 +534,12 @@ fn resend_sigkill(
     id: crate::identity::ProcessId,
     root: Option<&dyn Root>,
 ) -> Reached {
-    use crate::containment::treewalk::KillOutcome;
     use crate::signal::Sig;
     match crate::os_process::open_with(kernel, id).map_err(crate::os_process::OpenFailure::into_open_error) {
         Ok(None) => Reached::Yes, // already gone
         Ok(Some(os)) => match root_check_before_send(root, id.pid(), Some(Signal::SIGKILL)) {
             Err(reached) => reached,
-            Ok(()) => {
-                match KillOutcome::of(os.signal(Sig::Kill)) {
-                    KillOutcome::Terminated | KillOutcome::Exited => Reached::Killed,
-                    // Exited between the open and the send.
-                    KillOutcome::AlreadyGone => Reached::Yes,
-                    KillOutcome::NotAttempted(refused) if matches!(&refused, Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)) =>
-                    {
-                        log::debug!("containment::unix::group: SIGKILL to pid {} refused: EPERM", id.pid());
-                        Reached::No(refused)
-                    }
-                    KillOutcome::NotAttempted(e) => {
-                        log::warn!(
-                            "containment::unix::group: SIGKILL to pid {} answered {report}, neither EPERM nor ESRCH",
-                            id.pid(),
-                            report = crate::error::Report(&e)
-                        );
-                        Reached::Unknown(e)
-                    }
-                }
-            }
+            Ok(()) => resent(id.pid(), os.signal(Sig::Kill)),
         },
         Err(e @ Error::NotThreadGroupLeader { .. }) => {
             log::warn!(
@@ -555,6 +561,157 @@ fn resend_sigkill(
             Reached::Unknown(e)
         }
     }
+}
+
+/// What `sent`, the answer of the `SIGKILL` resend to `pid` through a handle, says of it.
+fn resent(pid: RawPid, sent: Result<crate::signal::Sent, Error>) -> Reached {
+    use crate::containment::treewalk::KillOutcome;
+    match KillOutcome::of(sent) {
+        KillOutcome::Terminated | KillOutcome::Exited => Reached::Killed,
+        // Exited before the send.
+        KillOutcome::AlreadyGone => Reached::Yes,
+        KillOutcome::NotAttempted(refused) if crate::containment::root::is_refusal(&refused) => {
+            log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
+            Reached::No(refused)
+        }
+        KillOutcome::NotAttempted(e) => {
+            log::warn!(
+                "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
+                report = crate::error::Report(&e)
+            );
+            Reached::Unknown(e)
+        }
+    }
+}
+
+/// Where the root of a `SIGKILL` to a group is.
+pub(super) enum RootPlace {
+    /// Not seen to have exited, and in the group.
+    Inside,
+    /// In another group.
+    Elsewhere,
+    Exited,
+    /// Its group could not be read, or not be proved to be the root's, for this cause.
+    Unreadable(Error),
+}
+
+/// Where `root` is, for a kill of group `pgid`. A root whose exit was seen is not read.
+pub(super) fn root_place(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+    use crate::signal::RootState;
+    if root.exit_seen() {
+        return RootPlace::Exited;
+    }
+    match root.state() {
+        RootState::Reaped | RootState::Unpinned => RootPlace::Exited,
+        RootState::Unreaped | RootState::Unknown(_) => root_group(kernel, pgid, root),
+    }
+}
+
+/// [`root_place`] by the group of `root`'s pid, which named the root if signal 0 through its pidfd finds it
+/// unreaped after the read. `EPERM` finds it too: the kernel looks up the process before it checks the permission.
+#[cfg(target_os = "linux")]
+fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+    use nix::errno::Errno;
+    let pid = root.pid();
+    let group = match kernel.process_group(pid) {
+        Ok(group) => group,
+        Err(Errno::ESRCH) => return RootPlace::Exited,
+        Err(e) => return RootPlace::Unreadable(Error::Io(e.into())),
+    };
+    let Some(pidfd) = root.pidfd() else {
+        return RootPlace::Unreadable(Error::Unassessable {
+            detail: "it has no pidfd to prove its process group by".to_owned(),
+            source: None,
+        });
+    };
+    match super::probe_signal(super::Target::Leader, super::Sys::Pidfd(pidfd.fd, 0)) {
+        Ok(()) | Err(Errno::EPERM) => {}
+        Err(Errno::ESRCH) => return RootPlace::Exited,
+        Err(e) => return RootPlace::Unreadable(Error::Io(e.into())),
+    }
+    if group != pgid {
+        return RootPlace::Elsewhere;
+    }
+    match crate::os_process::poll::is_readable(pidfd.fd) {
+        Ok(true) => RootPlace::Exited,
+        Ok(false) => RootPlace::Inside,
+        // The answer of the send to it then decides.
+        Err(e) => {
+            log::debug!(
+                "containment::unix::group: the pidfd of the root (pid {pid}) could not be polled for its exit: {report}",
+                report = crate::error::Report(&e)
+            );
+            RootPlace::Inside
+        }
+    }
+}
+
+/// [`root_place`] by the group of `root`'s pid, read with its identity in one call. Not `getpgid`, which answers
+/// `ESRCH` for a zombie on macOS.
+#[cfg(target_os = "macos")]
+fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+    use crate::identity::{GroupRead, Liveness};
+    let pid = root.pid();
+    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        GroupRead::Member { id, .. } if id.is_alive_with(kernel) == Liveness::Dead => RootPlace::Exited,
+        GroupRead::Member { .. } => RootPlace::Inside,
+        GroupRead::Elsewhere => RootPlace::Elsewhere,
+        GroupRead::Gone => RootPlace::Exited,
+        GroupRead::Unknown(cause) => RootPlace::Unreadable(unread(pid, cause)),
+    }
+}
+
+/// Settles the root of a `SIGKILL` to group `pgid`, by the handle that holds it and never by the group's listing,
+/// which can fail, or leave the root out (`hidepid`). `before` is its place right before the group's send: a root in
+/// another group then was not reached, one that had exited was, and neither is read again or sent anything. Any
+/// other is read again. One still in the group is sent the one resend every member gets, and the send's answer says
+/// whether the kill reached it; one that has exited was reached; of one in another group by now, nothing shows
+/// whether the signal took it. `reach` gets what was found; a root it already says was reached (the leader's own
+/// `SIGKILL`) is sent nothing more.
+fn settle_root(
+    kernel: &dyn crate::identity::Kernel,
+    pgid: i32,
+    root: &dyn Root,
+    before: RootPlace,
+    reach: &mut super::RootReach,
+) -> MemberOutcome {
+    use super::RootReach;
+    use crate::identity::Liveness;
+    if *reach == RootReach::Reached {
+        return MemberOutcome::NotASurvivor;
+    }
+    let pid = root.pid();
+    let after = match before {
+        RootPlace::Elsewhere => {
+            log::debug!("containment::unix::group: the root (pid {pid}) was not in pgid {pgid}; it is sent nothing");
+            return MemberOutcome::NotASurvivor;
+        }
+        RootPlace::Exited => RootPlace::Exited,
+        RootPlace::Inside | RootPlace::Unreadable(_) => root_place(kernel, pgid, root),
+    };
+    let outcome = match after {
+        RootPlace::Inside => classify_member(pid, Liveness::Unknown, || {
+            resent(pid, crate::containment::root::kill_root(root, false))
+        }),
+        RootPlace::Elsewhere => MemberOutcome::Unassessable(
+            pid,
+            Error::Unassessable {
+                detail: format!(
+                    "it was found outside process group {pgid} after the send, and nothing shows whether the signal \
+                     took it first"
+                ),
+                source: None,
+            },
+        ),
+        RootPlace::Exited => MemberOutcome::NotASurvivor,
+        RootPlace::Unreadable(cause) => MemberOutcome::Unassessable(pid, cause),
+    };
+    *reach = reach.and(match &outcome {
+        MemberOutcome::NotASurvivor => RootReach::Reached,
+        MemberOutcome::Survivor(..) => RootReach::NotReached,
+        MemberOutcome::Unassessable(..) => RootReach::Unknown,
+    });
+    outcome
 }
 
 /// "Ask forgiveness, one more time": re-confirm a `Survivor` verdict with a SECOND liveness
@@ -631,8 +788,13 @@ fn reconfirm_survivor(outcome: MemberOutcome, recheck: impl FnOnce() -> crate::i
 /// documents.
 ///
 /// A `SIGKILL` resend that was delivered adds its member to `killed`: the kill's wait goes on to wait
-/// for it by identity. The root is not added: its owner waits for it, when this listing found it and
-/// it is not left among the refused or the unassessed ([`KillReach::root`](super::KillReach)).
+/// for it by identity.
+///
+/// **The root** of a `SIGKILL` is passed over here, listed or not: [`settle_root`] reads its group and resends
+/// to it through its own handle. The window above covers it too: a root that moves itself to another group
+/// between that read and the send is still killed. One that moves between the read right before the group's send
+/// and the read after it may have taken the signal or not, so its reach is
+/// [`Unknown`](super::RootReach::Unknown), and it is sent nothing more.
 pub(crate) fn converge(
     kernel: &dyn crate::identity::Kernel,
     pgid: i32,
@@ -645,11 +807,15 @@ pub(crate) fn converge(
     #[cfg(not(test))]
     let listing_pgid = pgid;
     let Listing {
-        members: listed,
+        members: mut listed,
         unreadable: mut unassessable,
     } = members(kernel, listing_pgid)?;
     #[cfg(test)]
     fault::run_after_listing();
+    if let (Signal::SIGKILL, Some(root)) = (signal, root.map(Root::pid)) {
+        listed.retain(|member| member.id.pid() != root);
+        unassessable.retain(|(pid, _)| *pid != root);
+    }
     let mut refused = Vec::new();
     for m in &listed {
         let id = m.id;
@@ -679,13 +845,11 @@ pub(crate) fn converge(
                 probe_member(kernel, id.pid(), id, root)
             }
         });
-        // The root is waited for through its owner, which holds its handle.
-        let is_root = Some(id.pid()) == root.map(Root::pid);
-        if delivered && !is_root {
+        if delivered {
             killed.members.push(id);
         }
         match reconfirm_survivor(outcome, || id.is_alive_with(kernel)) {
-            MemberOutcome::NotASurvivor => killed.root |= is_root && signal == Signal::SIGKILL,
+            MemberOutcome::NotASurvivor => {}
             MemberOutcome::Survivor(pid, cause) => refused.push((pid, cause)),
             MemberOutcome::Unassessable(pid, cause) => unassessable.push((pid, cause)),
         }
@@ -724,8 +888,9 @@ fn decide(refused: Vec<(RawPid, Error)>, unassessable: Vec<(RawPid, Error)>) -> 
     GroupState::Cleared
 }
 
-/// The friendly wrapper `unix.rs` calls: list `pgid`, converge on delivering `signal`, and
-/// turn a listing failure into the same `Unlistable` shape a per-member `Unknown` produces.
+/// The friendly wrapper `unix.rs` calls: list `pgid`, converge on delivering `signal`, settle the
+/// root of a `SIGKILL` by its place `before` the send ([`settle_root`]), and turn a listing failure into
+/// the same `Unlistable` shape a per-member `Unknown` produces.
 ///
 /// `pgid <= 0` is a `debug_assert!`, not a runtime guard, here: it documents this module's own
 /// contract (never called with an unaddressable group id) rather than pretending to be a
@@ -736,6 +901,7 @@ pub(crate) fn state(
     pgid: i32,
     signal: Signal,
     root: Option<&dyn Root>,
+    before: Option<RootPlace>,
     killed: &mut super::KillReach,
 ) -> GroupState {
     debug_assert!(
@@ -743,11 +909,17 @@ pub(crate) fn state(
         "group::state called with a non-positive pgid ({pgid}); the real guard belongs in the \
          caller, before any signal is sent — see unix.rs::signal_group"
     );
-    match converge(kernel, pgid, signal, root, killed) {
-        Ok(gs) => gs,
-        Err(e) => GroupState::Unlistable {
+    let listed = converge(kernel, pgid, signal, root, killed);
+    let root = match (root, before) {
+        (Some(root), Some(before)) => settle_root(kernel, pgid, root, before, &mut killed.root),
+        _ => MemberOutcome::NotASurvivor,
+    };
+    match listed {
+        Ok(state) => state.with_root(root),
+        Err(source) => GroupState::Unlistable {
             detail: format!("process group {pgid} could not be listed after {signal}"),
-            source: e,
+            source,
+            root,
         },
     }
 }
@@ -805,6 +977,10 @@ pub(crate) mod fault {
 #[cfg(test)]
 #[path = "group_tests.rs"]
 mod group_tests;
+
+#[cfg(test)]
+#[path = "group_root_tests.rs"]
+mod group_root_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "group_namespace_tests.rs"]

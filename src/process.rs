@@ -160,6 +160,10 @@ impl crate::containment::Root for Process {
         self.os.signal(sig)
     }
 
+    fn exited(&self) -> Result<bool, Error> {
+        crate::os_process::has_exited(&*self.os)
+    }
+
     #[cfg(unix)]
     fn state(&self) -> crate::signal::RootState {
         crate::signal::RootState::unheld()

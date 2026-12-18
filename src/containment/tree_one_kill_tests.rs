@@ -343,11 +343,12 @@ fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_del
 
 /// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
 /// zombie keeps its credentials), as `outcome` sends the kill to the root alone. The refusal is the exit's
-/// own: the root's record is written, and `kill_tree` waits for the front.
+/// own: the root's record is written with no further look, and `kill_tree` waits for the front.
 fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment, outcome: TreeKillOutcome) {
     use crate::os_process::child::{ExitRecord, PeekOutcome};
 
     let exited = Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default())));
+    // `kill_tree`'s wait.
     let root = root_looking([Answer::Exited])
         .peeks([exited])
         .signals([Err(std::io::ErrorKind::PermissionDenied.into())]);
@@ -362,7 +363,7 @@ fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment
         "the root was killed through its handle"
     );
     assert!(child.tree.root_ended(), "the root's record");
-    assert!(root.looks() > 0, "kill_tree waited for the front");
+    assert_eq!(root.looks(), 1, "kill_tree waited for the front");
 }
 
 /// Over a walk that found no root.
@@ -392,6 +393,108 @@ fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_skip_that_kills_the
         holders: None,
     };
     kill_tree_over_an_exited_front_whose_kill_is_refused(Containment::ProcessGroup, TreeKillOutcome::Skipped(skip));
+}
+
+/// The rule saw a front exited, the walk's kill of it is refused, and any further look would fail. The exit that was
+/// seen stays true: the tree's kill is `Ok`, the root is recorded ended, and the tree is vouched for.
+///
+/// Mutant: the root of the tree's kill reads its exit again, though the rule saw it.
+#[cfg(unix)]
+#[skuld::test]
+fn a_tree_kill_of_a_front_the_rule_saw_exited_does_not_look_again_when_its_kill_is_refused() {
+    use crate::child::front_kill_tests::{cat, spawn_as};
+    use crate::containment::dispatch::TreeStatus;
+    use crate::elevation::{Backend, ElevatedVia};
+    use crate::os_process::child::{ExitRecord, PeekOutcome};
+
+    let mut cmd = cat();
+    cmd.contain_with(crate::ContainMode::TreeWalk);
+    // The marker would kill the root by its identity, not through the handle the script is over.
+    #[cfg(target_os = "macos")]
+    cmd.suppress_fd_marker();
+    let (mut child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+    let fake = child.proc.script_over(|f| {
+        f.peeks_always(|| Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default()))))
+            .signals([crate::os_process::fake::failed_signal(libc::EPERM)])
+            .exits([Answer::Err(std::io::ErrorKind::InvalidData)])
+    });
+
+    let killed = child.send_kill_tree();
+
+    assert_eq!(fake.signal_calls(), [Sig::Kill], "the walk sent the root its one kill");
+    assert!(killed.is_ok(), "{killed:?}");
+    assert!(child.tree.root_ended(), "the root's record");
+    assert_eq!(child.tree.state(), TreeStatus::Killed);
+    drop(stdin);
+}
+
+/// The rule saw a front exited, the tree's walk is not made, and any further look would fail. No walk from an exited
+/// root can follow, so the front is killed through its handle now, and is recorded ended.
+///
+/// Mutant: whether a walk follows is read again, though the rule saw the exit.
+#[cfg(unix)]
+#[skuld::test]
+fn a_walk_not_made_over_a_front_the_rule_saw_exited_is_not_left_for_a_later_walk() {
+    use crate::os_process::child::{ExitRecord, PeekOutcome};
+
+    let unwalked = TreeKillOutcome::Unwalked(Error::Unassessable {
+        detail: "the process table could not be read".into(),
+        source: None,
+    });
+    let root = root_looking([Answer::Err(std::io::ErrorKind::InvalidData)])
+        .peeks([Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default())))])
+        .signals([Ok(crate::signal::Sent::Exited)]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = front_with(&root, fake.answering_kills([unwalked]));
+
+    _ = child.send_kill_tree();
+
+    assert_eq!(root.signal_calls(), [Sig::Kill], "the root's own kill");
+    assert!(child.tree.root_ended(), "the root's record");
+}
+
+/// A skip leaves the root to its own kill, which is refused, and the look whether it has exited fails. The tree's
+/// kill answers the skip's `Unassessable`, with the refusal alone below it; the look's error is one debug line.
+///
+/// Mutants: the look's error is dropped without a line; a look that failed is taken as an exit.
+#[cfg(unix)]
+#[skuld::test]
+fn a_skip_whose_root_refuses_its_kill_and_cannot_be_looked_at_answers_the_skip_over_the_refusal_alone() {
+    use crate::containment::{Refusal, Skip, Why};
+
+    let skip = Skip {
+        action: format!("signal its process group (pgid {ABSENT_PID})"),
+        why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+        root_alone: true,
+        no_holder_reached: false,
+        holders: None,
+    };
+    crate::log_capture::install();
+    let root = root_looking([Answer::Err(std::io::ErrorKind::InvalidData)])
+        .signals([crate::os_process::fake::failed_signal(libc::EPERM)]);
+    let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+    let child = child_with(&root, fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
+
+    let mark = crate::log_capture::mark();
+    let error = child.send_kill_tree().expect_err("the root refused its kill");
+
+    assert!(
+        matches!(&error, Error::Unassessable { detail, .. } if detail.contains("signal its process group")),
+        "{error:?}"
+    );
+    let below: Vec<_> = error
+        .failures_below()
+        .into_iter()
+        .map(|e| crate::error::said(e))
+        .collect();
+    let refusal = crate::error::io_said(std::io::Error::from_raw_os_error(libc::EPERM));
+    assert_eq!(below, std::slice::from_ref(&refusal), "{error:?}");
+    let look = crate::error::io_said(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    let lines = crate::log_capture::records_since_on_current_thread(mark, "could not be looked at");
+    assert!(
+        matches!(lines.as_slice(), [(log::Level::Debug, line)] if line.contains(&look) && line.contains(&refusal)),
+        "{lines:?}"
+    );
 }
 
 /// A second `kill_tree` over a killed tree whose drain edge proves no exit (a macOS marker's EOF, which an

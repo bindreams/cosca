@@ -3258,7 +3258,7 @@ fn a_refused_disarm_is_returned_with_the_win32_code() {
     use super::JobHandle;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-    let job = JobHandle::create_without_set_access_for_test();
+    let job = JobHandle::create_without_set_access_for_test(&[]);
 
     let err = job
         .disarm()

@@ -376,6 +376,8 @@ struct Sent {
     pidfd: bool,
     /// The root was killed through its pidfd twice.
     second_root_kill: bool,
+    /// The `SIGKILL`s the root got through the holders channel and by pid, together.
+    root_kills: usize,
     /// A cgroup member's `SIGTERM` through its pidfd.
     member_term: bool,
     cgroup_kill: bool,
@@ -412,11 +414,38 @@ struct Expected {
     pidfd: Want,
     /// The root killed through its pidfd a second time.
     second_root_kill: Want,
+    /// [`Sent::root_kills`]. `None`: not checked.
+    root_kills: Option<usize>,
     /// A cgroup member's `SIGTERM` through its pidfd.
     member_term: Want,
     cgroup_kill: Want,
     /// A cgroup's kill ends the forked `cat` before stdin closes.
     survivor_ended_alone: Want,
+}
+
+/// macOS: whether the sweep of a graceful shutdown runs over a root that its `SIGTERM` has ended
+/// ([`end_the_root_after_the_term`]), and whose handle cannot say whether it was reaped. The root is then no marker
+/// holder, so the sweep's one kill of it goes through its handle, which sees the exit.
+fn sweeps_an_exited_root(mechanism: Mechanism, reap: Reap, op: Op) -> bool {
+    mechanism.is_marker() && reap == Reap::Unanswered && op == Op::GracefulShutdown
+}
+
+/// Holds the sweep of such a cell until the root has exited on the `SIGTERM`: which channel the kill of the root goes
+/// through depends on it. A root that got no `SIGTERM` is not waited for.
+#[cfg(target_os = "macos")]
+fn end_the_root_after_the_term(
+    mechanism: Mechanism,
+    reap: Reap,
+    op: Op,
+    root: u32,
+) -> Option<crate::oneshot_hook::Armed> {
+    sweeps_an_exited_root(mechanism, reap, op).then(|| {
+        crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+            if crate::containment::fdmarker::fault::holder_kills_so_far().contains(&root) {
+                crate::test_child::reaped_elsewhere::wait_for_exit_unreaped(root);
+            }
+        })
+    })
 }
 
 fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
@@ -447,10 +476,17 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         // The handle has recorded the exit, so a signal to the root is `Sent::Gone` before any send,
         // and nothing else is sent by a bare pid.
         Want::No
-    } else if cfg!(target_os = "macos") && op.tears_down() && reap == Reap::Unanswered {
-        // A teardown kills the root through its handle, as `kill` does: on macOS by pid, after a
-        // check of its unique id.
-        Want::Yes
+    } else if cfg!(target_os = "macos") && reap == Reap::Unanswered {
+        // Through the root's handle: on macOS by pid, after a check of its unique id.
+        match op {
+            // The cleanup kills the root through its handle after its tree's kill.
+            Op::FinishElevated => Want::Yes,
+            // A drop's one kill skips what it would send by the root's number. A marker's holders are still killed, the
+            // root among them, so only a root no holder kill reached is killed through its handle.
+            Op::Drop if !mechanism.is_marker() => Want::Yes,
+            _ if sweeps_an_exited_root(mechanism, reap, op) => Want::Yes,
+            Op::Kill | Op::Terminate | Op::GracefulShutdown | Op::Drop => Want::No,
+        }
     } else if reaped || !reap.pins_its_number() {
         Want::No
     } else {
@@ -471,8 +507,8 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         (false, _) => Some(&[]),
     };
     // A macOS root the handle cannot vouch for: launchd's zombie is left alone, and an unanswered
-    // root is signalled with the other holders. A graceful shutdown's `SIGTERM` may end it before
-    // the sweep looks for holders.
+    // root is signalled with the other holders, unless it has exited, as it has when a graceful
+    // shutdown's sweep looks for them.
     let root_holder: Option<&'static [nix::sys::signal::Signal]> = if !(cfg!(target_os = "macos") && reap.untrusted()) {
         None
     } else if !mechanism.is_marker() || reap.unpinned() {
@@ -480,15 +516,25 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     } else {
         match op {
             Op::Kill | Op::Drop | Op::FinishElevated => Some(&[SIGKILL]),
-            Op::Terminate => Some(&[SIGTERM]),
-            Op::GracefulShutdown => None,
+            Op::Terminate | Op::GracefulShutdown => Some(&[SIGTERM]),
         }
+    };
+    // Whichever of the two channels the one kill goes through, there is one.
+    let root_kills = if mechanism.is_marker() && reap == Reap::Unanswered {
+        match op {
+            Op::Kill | Op::GracefulShutdown | Op::Drop => Some(1),
+            Op::Terminate => Some(0),
+            // Its tree's kill, then the root's own.
+            Op::FinishElevated => None,
+        }
+    } else {
+        None
     };
     // A root kill through the pidfd; after a reap it has nothing to reach. A root whose
     // handle cannot answer is signalled through it by every entry point: it names the root exactly.
     // A walk sends its root's `SIGTERM` and its kill through the root's handle too. A group's or a
-    // cgroup's kill reaches the root itself, so a tree call sends the root nothing after it; a
-    // teardown still kills the root through its handle.
+    // cgroup's kill reaches the root itself, so a tree call or a drop sends the root nothing after it;
+    // a failed spawn's cleanup still kills the root through its handle.
     let pidfd = match (cfg!(target_os = "linux"), reaped, op) {
         (false, _, _) => Want::No,
         (true, true, _) => Want::Any,
@@ -496,8 +542,8 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         (true, false, _) if reap == Reap::Waited => Want::No,
         (true, false, _) if reap != Reap::None => Want::Yes,
         (true, false, _) if mechanism.walks() => Want::Yes,
-        (true, false, Op::Drop | Op::FinishElevated) => Want::Yes,
-        (true, false, Op::Kill | Op::Terminate | Op::GracefulShutdown) => Want::No,
+        (true, false, Op::FinishElevated) => Want::Yes,
+        (true, false, Op::Kill | Op::Terminate | Op::GracefulShutdown | Op::Drop) => Want::No,
     };
     // A tree's kill is its mechanism's alone: `kill_tree` sends the root nothing after it.
     let second_root_kill = if op == Op::Kill {
@@ -528,6 +574,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         root_holder,
         pidfd,
         second_root_kill,
+        root_kills,
         member_term,
         cgroup_kill,
         survivor_ended_alone: if cgroup_kill == Want::Yes { Want::No } else { Want::Any },
@@ -558,6 +605,12 @@ fn mismatches(want: &Expected, sent: &Sent) -> Vec<String> {
         if sent.holder != holder {
             wrong.push(format!("holder: want {holder:?}, sent {:?}", sent.holder));
         }
+    }
+    if want.root_kills.is_some_and(|kills| kills != sent.root_kills) {
+        wrong.push(format!(
+            "root kills: want {:?}, sent {}",
+            want.root_kills, sent.root_kills
+        ));
     }
     if let Some(root) = want.root_holder {
         if sent.root_holder != root {
@@ -611,6 +664,16 @@ impl Recorders {
         );
         #[cfg(not(target_os = "linux"))]
         let (cgroup_kill, member_terms): (bool, Vec<(Option<u32>, Via, i32)>) = (false, Vec::new());
+        #[cfg(target_os = "macos")]
+        let root_holder = self.holders.signals_to(root);
+        #[cfg(not(target_os = "macos"))]
+        let root_holder: Vec<nix::sys::signal::Signal> = Vec::new();
+        let kills_to_root = |by: Via| {
+            entries
+                .iter()
+                .filter(|(pid, sig, via)| *pid == root && *sig == crate::signal::Sig::Kill && *via == by)
+                .count()
+        };
         Sent {
             killpg: !self.groups.killed().is_empty() || !self.terms.termed().is_empty(),
             walk: !self.walks.walked().is_empty(),
@@ -621,16 +684,14 @@ impl Recorders {
             holder: self.holders.signals_to(cat),
             #[cfg(not(target_os = "macos"))]
             holder: Vec::new(),
-            #[cfg(target_os = "macos")]
-            root_holder: self.holders.signals_to(root),
-            #[cfg(not(target_os = "macos"))]
-            root_holder: Vec::new(),
+            root_kills: kills_to_root(Via::Handle)
+                + root_holder
+                    .iter()
+                    .filter(|sig| **sig == nix::sys::signal::Signal::SIGKILL)
+                    .count(),
+            root_holder,
             pidfd: entries.iter().any(|(pid, _, via)| *pid == root && *via == Via::Pidfd),
-            second_root_kill: entries
-                .iter()
-                .filter(|(pid, sig, via)| *pid == root && *sig == crate::signal::Sig::Kill && *via == Via::Pidfd)
-                .count()
-                >= 2,
+            second_root_kill: kills_to_root(Via::Pidfd) >= 2,
             cgroup_kill,
             survivor_ended_alone: false,
         }
@@ -689,6 +750,8 @@ fn run_sync(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool
     #[cfg(target_os = "linux")]
     let _released_at_the_root_wait = crate::child::spawn::fault::release_when_a_teardown_waits(&stdin);
     let recorders = Recorders::start();
+    #[cfg(target_os = "macos")]
+    let _ended = end_the_root_after_the_term(mechanism, reap, op, root);
     // The cell checks what was sent, not what the call answered.
     _ = match op {
         Op::Kill => child.kill_tree(),
@@ -823,6 +886,8 @@ async fn run_tokio(mechanism: Mechanism, reap: Reap, op: Op, without_group_signa
     #[cfg(target_os = "linux")]
     let _released_at_the_root_wait = crate::child::spawn::fault::release_when_a_teardown_waits(&stdin);
     let recorders = Recorders::start();
+    #[cfg(target_os = "macos")]
+    let _ended = end_the_root_after_the_term(mechanism, reap, op, root);
     // The cell checks what was sent, not what the call answered.
     _ = match op {
         Op::Terminate => child.terminate_tree().await.map_err(crate::error::Error::from),

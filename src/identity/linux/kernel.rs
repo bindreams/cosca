@@ -62,6 +62,9 @@ pub(crate) trait Kernel: Sync {
     /// kernel is asked only about one.
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
 
+    /// `getpgid(pid)`. `pid` is a process's: `0` would name the caller.
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno>;
+
     /// `waitid(P_PIDFD, pidfd, WEXITED | WNOHANG | WNOWAIT)`: the record a peek of our own child
     /// sees, without consuming it. `Ok(None)`: no record (the child has not exited). Answers only
     /// `ECHILD` (a foreign reap), or `EBADF`/`EINVAL` for a non-pidfd; a sandbox policy may answer
@@ -231,6 +234,11 @@ impl Kernel for HostKernel {
         test_kill_process(target)
     }
 
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno> {
+        debug_assert!(pid != 0, "0 names the caller");
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))).map(nix::unistd::Pid::as_raw)
+    }
+
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno> {
         waitid_record(
             pidfd,
@@ -296,6 +304,7 @@ forward_kernel! {
     fn pids(&self, dir: &ProcDir) -> Result<Vec<u32>, ReadFailure>;
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure>;
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno>;
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn consume(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support;

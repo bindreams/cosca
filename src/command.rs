@@ -650,11 +650,15 @@ impl Command {
     /// every child of this command, or [`Child::detach`](crate::Child::detach) to opt one out
     /// after the fact.
     ///
-    /// What "tear down" means, on both handles: hard-kill the contained tree (a no-op for an
-    /// uncontained child — see [`contain`](Command::contain)), then kill the ROOT. There is no
-    /// cooperative signal first; use
+    /// What "tear down" means, on both handles: one hard kill, then the root's reap. For a contained
+    /// child ([`contain`](Command::contain)) the kill is its tree's, the root included; for any other
+    /// it is the root's alone. There is no cooperative signal first; use
     /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) before dropping if the
     /// child needs one.
+    ///
+    /// The mechanism that contains the tree bounds the kill. A root that left its cgroup or process
+    /// group is outside it: the drop does not kill or wait for it, and logs a `warn` with its pid if it
+    /// still runs. To kill it too, call [`kill`](crate::Child::kill) before the drop.
     ///
     /// **Under [`CgroupV2`](crate::Containment::CgroupV2) the drop waits for the tree to be
     /// gone** before it removes the tree's leaf: it waits while any process remains in the leaf.
@@ -666,7 +670,7 @@ impl Command {
     /// [`kill_tree`](crate::Child::kill_tree) then [`wait_tree`](crate::Child::wait_tree).
     ///
     /// **The drop is where the root is reaped**, armed or not; see [`Child::wait`](crate::Child::wait)
-    /// for what the zombie costs until then. A root that still runs is killed (armed) or left
+    /// for what the zombie costs until then. A root that still runs is killed as above (armed) or left
     /// (`kill_on_drop(false)`). On Linux a root that has exited without a `wait` is reaped by the
     /// drop too, armed or not. On macOS the consume is by the root's number, so the handle consumes
     /// only an exit its own wait saw: an armed drop's teardown waits for the root, so it consumes
@@ -714,10 +718,10 @@ impl Command {
     ///
     /// **Both handles block until the root is reaped and a cgroup leaf has drained**; only the async
     /// drop warns, once past 1 s. The async `tokio::Child` blocks on the dropping
-    /// thread, which may be a tokio worker: a destructor cannot be awaited. Its root's kill bounds
-    /// the wait, as does the tree's `cgroup.kill`, unless a process stays stuck in uninterruptible
-    /// I/O (D state) or a foreign tracer holds the root's zombie. See that `Drop`'s rustdoc. On
-    /// Windows both terminate the root and the tree, and wait for the root.
+    /// thread, which may be a tokio worker: a destructor cannot be awaited. The kill
+    /// bounds the wait, unless a process stays stuck in uninterruptible I/O (D state) or a foreign
+    /// tracer holds the root's zombie. See that `Drop`'s rustdoc. On Windows both terminate the
+    /// tree, or the root of an uncontained child, and wait for a root the kill reached.
     ///
     /// An elevated child this process cannot signal is the one case neither handle blocks on: the
     /// teardown gives up rather than wait forever, and the child is left running. So is an elevated

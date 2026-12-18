@@ -1857,10 +1857,11 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
     }
 }
 
-/// The root's own kill by identity, delivered or under way, reports the root reached, which its owner
-/// waits for, whether or not it still holds the marker; one the OS refused does not.
+/// The root's own kill by identity, delivered, under way or finding the root already gone, reports the root
+/// reached, which its owner waits for, whether or not it still holds the marker; one the OS refused does not.
 ///
-/// Mutant: the marker reports the root reached for every kill that completed, or never.
+/// Mutants: the marker reports the root reached for every kill that completed, or never; a root found
+/// already gone is not reached.
 #[skuld::test]
 fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     use super::KillOutcome;
@@ -1871,14 +1872,18 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     for (outcome, reached_root) in [
         (KillOutcome::Terminated, true),
         (KillOutcome::Exited, true),
-        (KillOutcome::AlreadyGone, false),
+        (KillOutcome::AlreadyGone, true),
         (refused(), false),
     ] {
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
         state.record(id, Sig::Kill, &outcome, true);
         drop(state);
-        assert_eq!(reached.root, reached_root, "{outcome:?}");
+        assert_eq!(
+            reached.root == crate::containment::RootReach::Reached,
+            reached_root,
+            "{outcome:?}"
+        );
         assert!(reached.members.is_empty(), "the root is no member: {outcome:?}");
     }
 }
@@ -1896,7 +1901,8 @@ fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
         let skipped = kill
             .skipped()
             .expect("the reaped root's kill by its number is skipped")
-            .to_owned();
+            .action
+            .clone();
         kill.into_result().expect("the holders-only sweep");
         skipped
     };

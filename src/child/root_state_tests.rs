@@ -30,7 +30,7 @@ fn state_after_own_wait_is_unreaped_without_a_warn() {
 mod linux {
     use super::*;
     use crate::containment::unix::fault::record_kill_group;
-    use crate::send_log::{Capture, Via};
+    use crate::send_log::{Capture, GroupStep, Route, Via};
     use crate::signal::Sig;
     use crate::test_child::pid_reuse::{in_fresh_pid_ns, reap_behind_and_reuse, sigusr1_and_wait};
     use crate::test_groups::namespaces;
@@ -180,6 +180,37 @@ mod linux {
         assert!(read[0].1.starts_with("finish_elevated:"), "{read:?}");
     }
 
+    /// The cleanup's records are worded from the read that stopped the tree's kill: the look and the
+    /// read of its group saw the root unreaped, and the check right before the group's send could not say.
+    ///
+    /// Mutant: the note is worded from the look, which trusts the number.
+    #[skuld::test]
+    fn a_cleanup_whose_check_before_the_send_fails_is_worded_from_the_check() {
+        crate::log_capture::install();
+        let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
+        let blocker = crate::child::spawn::fault::release_between_kill_and_wait(writer);
+        let mark = crate::log_capture::mark();
+        let fake = child.proc.script_over(|f| {
+            f.peeks([
+                Ok(crate::os_process::child::PeekOutcome::Running),
+                Ok(crate::os_process::child::PeekOutcome::Running),
+                Err(std::io::Error::other("forced peek failure")),
+            ])
+        });
+
+        let err = crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
+            .expect_err("the spawn fails");
+
+        fake.assert_peeks_exhausted();
+        blocker.assert_killed();
+        let warns = warns_since(mark, "");
+        assert_eq!(warns.len(), 1, "{warns:?} ({err:?})");
+        assert!(
+            warns[0].starts_with("finish_elevated: RootState::Unknown") && warns[0].contains("forced peek failure"),
+            "{warns:?}"
+        );
+    }
+
     /// An unknown root behind a live elevation front the drop leaves running is one event, so one
     /// warn: it names the unknown state and the front.
     ///
@@ -219,13 +250,13 @@ mod linux {
     }
 
     /// With the root's number unreadable too, the debug line does not claim the root is treated as
-    /// not reaped: its handle could not say, and the number-named kills are skipped.
+    /// not reaped: its handle could not say, and the number-named kills are skipped. The root is killed and
+    /// reaped with nothing sent by its group's number: from 6.9 with its group through its pidfd, below it alone.
     ///
-    /// Mutant: the line keeps its "treating the root as not reaped" text.
+    /// Mutants: the line keeps its "treating the root as not reaped" text; the group is killed by its number.
     #[skuld::test]
     fn an_unknown_root_with_an_unreadable_number_does_not_claim_not_reaped() {
         crate::log_capture::install();
-        let _recorder = record_kill_group();
         let (mut child, writer) = session_blocker();
         let blocker = crate::child::spawn::fault::release_at_drop_kill(writer);
         let mark = crate::log_capture::mark();
@@ -236,12 +267,20 @@ mod linux {
                     crate::identity::UnknownCause::default(),
                 )])
         });
+        let pid = child.pid();
+        let sends = Capture::start();
 
         drop(child);
 
         fake.assert_peeks_exhausted();
         fake.assert_number_reads_exhausted();
+        let steps = sends.group_steps();
+        assert!(
+            !steps.iter().any(|s| matches!(s, GroupStep::Group(Route::Number, _))),
+            "nothing went by the group's number: {steps:?}"
+        );
         blocker.assert_killed();
+        assert!(!crate::test_child::is_unreaped_child(pid), "the drop reaped the root");
         assert!(
             !crate::log_capture::contains_since(mark, "treating the root as not reaped"),
             "{:?}",
@@ -327,7 +366,7 @@ mod macos {
     use crate::signal::Sig;
     use crate::ContainMode;
 
-    /// A tree-walk child: the walk names no marker holder, so the only sends are the root's own.
+    /// A child contained with no process group, by its marker, whose one holder is the root.
     fn walked_blocker() -> (crate::Child, crate::PipeWriter) {
         walked_blocker_reporting(None)
     }
@@ -420,11 +459,12 @@ mod macos {
     }
 
     /// Any other root we cannot get an answer for is still our unreaped child, pinned by us: the
-    /// drop still kills it through its handle (the pid, checked against its unique id).
+    /// drop still kills it, once. Its marker's sweep does, by identity, as a holder.
     ///
-    /// Mutant: every `Unknown` leaves the root alone.
+    /// Mutants: every `Unknown` leaves the root alone; the root the sweep reached gets a second kill,
+    /// through its handle.
     #[skuld::test]
-    fn an_unknown_root_we_pin_is_still_killed_through_its_handle() {
+    fn an_unknown_root_we_pin_is_still_killed_once() {
         crate::log_capture::install();
         let (mut child, writer) = walked_blocker();
         let pid = child.pid();
@@ -437,7 +477,7 @@ mod macos {
         drop(writer);
 
         fake.assert_peeks_exhausted();
-        assert_eq!(sends.via(Via::Handle), vec![(pid, Sig::Kill, Via::Handle)]);
+        assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Identity)]);
     }
 
     /// A Session (fd-marker) tree: its holders-only sweep must not signal the root, which holds the

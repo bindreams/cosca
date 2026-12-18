@@ -11,7 +11,7 @@ use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::tree_kill::Unnamed;
 use crate::containment::treewalk::Listing;
-use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
 impl std::fmt::Debug for CgroupLeaf {
@@ -70,11 +70,12 @@ impl Contains for CgroupLeaf {
     /// cannot be placed is an error saying its exit cannot be observed.
     ///
     /// The root is not a listed member: its owner waits for it. It is reported killed when the kill
-    /// reached it ([`TreeKill::root_killed`]), as its place after the kill says
+    /// reached it ([`TreeKill::root_reach`]), as its place after the kill says
     /// ([`root_reached_by_kill`](CgroupLeaf::root_reached_by_kill)), not as the listing does. A root moved
     /// out of the leaf before the kill is not reached, and not waited for: its status is its handle's, so
-    /// it is no error here. A root whose place `/proc` hides is taken as reached and waited for. One whose
-    /// place otherwise cannot be read is not reached, and the call is `Unassessable` naming it.
+    /// it is no error here. A root whose place `/proc` hides is taken as reached and waited for. Whether
+    /// the kill reached one whose place otherwise cannot be read is not known, and the call is `Unassessable`
+    /// naming it.
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let root_pid = root.map(Root::pid);
         let (mut listed, mut unobserved) = self.list_members();
@@ -89,13 +90,15 @@ impl Contains for CgroupLeaf {
             }
             _ => listed.into_iter().map(|member| member.id).collect(),
         };
-        let root_reached = root.is_some_and(|root| {
-            self.root_reached_by_kill(&sent, root).unwrap_or_else(|why| {
+        let reach = match root.map(|root| (root, self.root_reached_by_kill(&sent, root))) {
+            Some((_, Ok(true))) => RootReach::Reached,
+            None | Some((_, Ok(false))) => RootReach::NotReached,
+            Some((root, Err(why))) => {
                 unobserved.push(Unnamed::member(root.pid(), why));
-                false
-            })
-        });
-        TreeKill::listed(sent, members, unobserved, DrainEdge::Cgroup(self), &*self.kernel).root_killed(root_reached)
+                RootReach::Unknown
+            }
+        };
+        TreeKill::listed(sent, members, unobserved, DrainEdge::Cgroup(self), &*self.kernel).root_reach(reach)
     }
 
     /// The bare `cgroup.kill`: no member is listed, for a caller that waits for none. It reached the root
@@ -103,16 +106,18 @@ impl Contains for CgroupLeaf {
     fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let sent = self.bare_kill();
         // A send waits for nothing, so a place that cannot be read is no answer of its own.
-        let root_reached = root.is_some_and(|root| {
-            self.root_reached_by_kill(&sent, root).unwrap_or_else(|why| {
+        let reach = match root.map(|root| self.root_reached_by_kill(&sent, root)) {
+            Some(Ok(true)) => RootReach::Reached,
+            None | Some(Ok(false)) => RootReach::NotReached,
+            Some(Err(why)) => {
                 log::debug!(
-                    "cgroup kill: the root's place could not be read, so the send does not say it reached it: {report}",
+                    "cgroup kill: the root's place could not be read, so whether the send reached it is not known: {report}",
                     report = crate::error::Report(&why)
                 );
-                false
-            })
-        });
-        TreeKill::of(sent, &*self.kernel).root_killed(root_reached)
+                RootReach::Unknown
+            }
+        };
+        TreeKill::of(sent, &*self.kernel).root_reach(reach)
     }
 
     fn send_terminate(

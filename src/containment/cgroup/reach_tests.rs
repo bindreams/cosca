@@ -1589,6 +1589,10 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
         HostKernel.signal_probe(target)
     }
 
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno> {
+        HostKernel.process_group(pid)
+    }
+
     fn peek(&self, pidfd: std::os::fd::BorrowedFd<'_>) -> Result<Option<crate::identity::Record>, rustix::io::Errno> {
         HostKernel.peek(pidfd)
     }

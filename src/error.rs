@@ -701,6 +701,7 @@ pub enum ChildFate {
 impl ChildFate {
     /// Whether the child is not running: killed, reaped, or already gone. The one meaning of "the
     /// root is dead" that settles a tree kill's report.
+    #[cfg(unix)]
     pub(crate) fn not_running(&self) -> bool {
         matches!(self, ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone)
     }

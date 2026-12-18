@@ -228,6 +228,10 @@ impl Kernel for PauseKernel<'_> {
         self.inner.signal_probe(target)
     }
 
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno> {
+        self.inner.process_group(pid)
+    }
+
     fn peek(&self, pidfd: std::os::fd::BorrowedFd<'_>) -> Result<Option<crate::identity::Record>, Errno> {
         self.inner.peek(pidfd)
     }

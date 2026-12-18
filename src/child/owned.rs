@@ -493,17 +493,18 @@ impl OwnedChild {
 
     /// The root `pid` of a tree call, which reads this handle's evidence and sends through it.
     pub(crate) fn hold(&self, pid: u32) -> RootHandle<'_> {
-        RootHandle { child: self, pid }
+        RootHandle {
+            child: self,
+            pid,
+            exit_seen: false,
+        }
     }
 
     /// [`hold`](Self::hold) for a contained tree's forced kill, which the rule let through
     /// ([`kill_contained`](OwnedChild::kill_contained)): the root's kill through it is the rule's, a
-    /// refusal mapped as the tracked kind says, and an `exited_front`'s refusal `Ok`.
-    pub(crate) fn hold_for_kill(&self, pid: u32, exited_front: bool) -> ForcedRoot<'_> {
-        ForcedRoot {
-            root: self.hold(pid),
-            exited_front,
-        }
+    /// refusal mapped as the tracked kind says. `need` is as for [`gated`](RootHandle::gated).
+    pub(crate) fn hold_for_kill(&self, pid: u32, need: crate::elevation::front::KillNeed) -> ForcedRoot<'_> {
+        ForcedRoot(self.hold(pid).gated(need))
     }
 
     /// A contract breach: the drop's consume handed back a record that is not an exit. A look
@@ -568,6 +569,15 @@ impl Drop for OwnedChild {
 pub(crate) struct RootHandle<'a> {
     child: &'a OwnedChild,
     pid: u32,
+    exit_seen: bool,
+}
+
+impl RootHandle<'_> {
+    /// One the rule saw exited (`need`) has exited, with no further look.
+    pub(crate) fn gated(mut self, need: crate::elevation::front::KillNeed) -> Self {
+        self.exit_seen = need == crate::elevation::front::KillNeed::Exited;
+        self
+    }
 }
 
 impl crate::containment::Root for RootHandle<'_> {
@@ -578,6 +588,18 @@ impl crate::containment::Root for RootHandle<'_> {
     /// [`OwnedChild::signal`].
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.child.signal(sig)
+    }
+
+    fn exited(&self) -> Result<bool, Error> {
+        if self.exit_seen {
+            return Ok(true);
+        }
+        crate::os_process::has_exited(&*self.child.os)
+    }
+
+    #[cfg(unix)]
+    fn exit_seen(&self) -> bool {
+        self.exit_seen
     }
 
     /// [`OwnedChild::state`].
@@ -598,33 +620,38 @@ impl crate::containment::Root for RootHandle<'_> {
 /// [`OwnedChild::hold_for_kill`]: the root of a contained tree's kill that the rule let through. It is
 /// a [`RootHandle`] whose kill is the rule's ([`OwnedChild::send_kill`]); every other signal and read
 /// is the handle's.
-pub(crate) struct ForcedRoot<'a> {
-    root: RootHandle<'a>,
-    /// The root is a front the rule found exited.
-    exited_front: bool,
-}
+pub(crate) struct ForcedRoot<'a>(RootHandle<'a>);
 
 impl crate::containment::Root for ForcedRoot<'_> {
     fn pid(&self) -> u32 {
-        self.root.pid
+        self.0.pid
     }
 
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         match sig {
-            Sig::Kill => self.root.child.send_kill(self.exited_front),
+            Sig::Kill => self.0.child.send_kill(false),
             #[cfg(unix)]
-            _ => crate::containment::Root::signal(&self.root, sig),
+            _ => crate::containment::Root::signal(&self.0, sig),
         }
+    }
+
+    fn exited(&self) -> Result<bool, Error> {
+        crate::containment::Root::exited(&self.0)
+    }
+
+    #[cfg(unix)]
+    fn exit_seen(&self) -> bool {
+        self.0.exit_seen
     }
 
     #[cfg(unix)]
     fn state(&self) -> crate::signal::RootState {
-        crate::containment::Root::state(&self.root)
+        crate::containment::Root::state(&self.0)
     }
 
     #[cfg(target_os = "linux")]
     fn pidfd(&self) -> Option<crate::containment::RootPidfd<'_>> {
-        crate::containment::Root::pidfd(&self.root)
+        crate::containment::Root::pidfd(&self.0)
     }
 }
 

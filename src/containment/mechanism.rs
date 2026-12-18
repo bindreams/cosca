@@ -75,7 +75,7 @@ pub(crate) trait Contains: fmt::Debug {
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_>;
 
     /// [`kill`](Self::kill) for a caller that waits for nothing: the kill is sent, and what it reached is
-    /// returned as `kill` names it, the root included ([`TreeKill::root_killed`]). Never waits. Only a
+    /// returned as `kill` names it, the root included ([`TreeKill::root_reach`]). Never waits. Only a
     /// cgroup leaf and a Job Object, whose `kill` reads the tree before the kill, override it: they send
     /// the bare kill their `kill` then sends, name no member, and say whether it reached the root.
     fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {

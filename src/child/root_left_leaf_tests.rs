@@ -1,5 +1,5 @@
 //! A cgroup root that another process moved out of its leaf before the call: the leaf drains with the
-//! root still running, and `graceful_shutdown_tree` answers that the kill's listing did not find the
+//! root still running, and `graceful_shutdown_tree` answers that the kill did not find the
 //! root, which runs on with the handle, instead of reaping it; `wait_tree_timeout` reads where the root is
 //! on each call.
 
@@ -22,7 +22,7 @@ fn spawn_moved_root() -> (crate::Child, crate::PipeWriter) {
 }
 
 /// `graceful_shutdown_tree` over a leaf that drained because its root was moved out answers at once
-/// that the kill's listing did not find the root, which runs on with the handle; with a timeout too,
+/// that the kill did not find the root, which runs on with the handle; with a timeout too,
 /// instead of waiting it out. The timed call runs first: a call that reaps the root answers `TimedOut`
 /// there, by assertion, before the untimed call, which would wait for ever.
 ///
@@ -45,7 +45,7 @@ fn graceful_shutdown_tree_answers_at_once_for_a_root_moved_out_of_its_drained_le
 
         assert!(
             matches!(&error, crate::error::Error::Containment { detail, .. }
-                if detail.contains("the kill's listing did not find the root in the tree; its status is on the handle")),
+                if detail.contains("the kill did not find the root in the tree; its status is on the handle")),
             "{name}: {error:?}"
         );
         let exited = child

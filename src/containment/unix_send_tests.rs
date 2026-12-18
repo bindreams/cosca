@@ -85,7 +85,7 @@ fn assert_each_send_follows_its_check(steps: &[OrderedStep]) {
 fn each_send_by_the_group_number_has_its_own_check_right_before_it() {
     let (mut child, stdin, members) = group_of_three();
     let pgid = child.id() as i32;
-    let root = StatedRoot::unreaped();
+    let root = StatedRoot::unreaped_leading(child.id());
     let capture = crate::send_log::Capture::start();
     let refused = super::fault::refuse_group_sends();
     kill_group(pgid, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
@@ -178,7 +178,8 @@ fn kill_group_signals_through_the_root_pidfd(#[fixture(pidfd_group_signal)] _gro
     use std::os::fd::AsFd as _;
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+    let root = StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped)
+        .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let capture = crate::send_log::Capture::start();
     kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
     let steps = capture.group_steps();
@@ -216,7 +217,8 @@ fn kill_group_sends_by_the_number_on_a_kernel_without_the_group_flag() {
     let kernel = crate::test_child::without_group_signal();
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
+    let root =
+        StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped).with_pidfd(pidfd.as_fd(), &kernel);
     let capture = crate::send_log::Capture::start();
     kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
     let steps = capture.group_steps();
@@ -251,7 +253,8 @@ fn a_group_kill_whose_first_send_went_by_the_number_sends_its_next_send_through_
         .on_first_pidfd_group_signal(false);
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
+    let root =
+        StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped).with_pidfd(pidfd.as_fd(), &kernel);
     let capture = crate::send_log::Capture::start();
     kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
     let steps = capture.group_steps_with_probes();
@@ -290,7 +293,8 @@ fn kill_a_group_on_a_filtered_thread(
         scope
             .spawn(|| {
                 deny();
-                let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+                let root = StatedRoot::with_state(pgid as u32, || crate::signal::RootState::Unreaped)
+                    .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
                 let capture = crate::send_log::Capture::start();
                 let killed = kill_group(pgid, Some(&root), &mut super::KillReach::default());
                 (killed, capture.group_steps())
@@ -478,7 +482,8 @@ fn the_leader_signal_goes_through_the_root_pidfd() {
     use std::os::fd::AsFd as _;
     let (mut child, stdin, _) = group_of_three();
     let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
-    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
+    let root = StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped)
+        .with_pidfd(pidfd.as_fd(), &crate::identity::HostKernel);
     let capture = crate::send_log::Capture::start();
     let refused = super::fault::refuse_group_sends();
     kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
@@ -632,5 +637,71 @@ fn a_member_probe_is_a_recorded_send() {
             );
         }
         other => panic!("the refused probes leave the members refused, got {other:?}"),
+    }
+}
+
+/// A group's kill reads where the root is right before its send, and what it finds then holds: a root in another
+/// group is not reached, is not read again, and is sent nothing, the leader's own signal after the group's refusal
+/// included; one in the group then and in another after the send is not known to be reached. The kernel is stated to
+/// answer the two reads of the root's group; the group is real.
+///
+/// Mutants: the place is read only after the send; the refused group's leader is signalled wherever it was.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_kill_reads_the_roots_place_before_its_send() {
+    use std::os::fd::AsFd as _;
+
+    use crate::containment::RootReach;
+    use crate::identity::{FakeKernel, HostKernel};
+
+    const ELSEWHERE: i32 = 2_000_000_000;
+    // Whether the root is in the group before and after the send, whether the group's send is refused, the root's
+    // reach, and the reads not made.
+    let rows = [
+        (true, false, false, RootReach::Unknown, 0),
+        (false, true, false, RootReach::NotReached, 1),
+        (false, true, true, RootReach::NotReached, 1),
+    ];
+    for (before, after, refused, want, unread) in rows {
+        let row = (before, after, refused);
+        let (mut child, stdin, _) = group_of_three();
+        let pid = child.id();
+        let place = |inside: bool| if inside { pid as i32 } else { ELSEWHERE };
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_process_group(pid, place(before))
+            .on_process_group(pid, place(after));
+        let pidfd = crate::containment::cgroup::test_support::pidfd_of(pid);
+        let root =
+            StatedRoot::with_state(pid, || crate::signal::RootState::Unreaped).with_pidfd(pidfd.as_fd(), &HostKernel);
+        let refusing = refused.then(super::fault::refuse_group_sends);
+        let capture = crate::send_log::Capture::start();
+
+        let (_, wait) = super::kill_group_tree(&kernel, pid as i32, Some(&root)).split();
+
+        let steps = capture.group_steps();
+        let probed = capture.group_steps_with_probes();
+        drop((capture, refusing));
+        // The signal 0 that proves whose group was read.
+        let read = probed
+            .iter()
+            .position(|step| matches!(step, GroupStep::Leader(Route::Pidfd, 0)));
+        let sent = probed
+            .iter()
+            .position(|step| matches!(step, GroupStep::Group(_, libc::SIGKILL)));
+        assert!(read.is_some() && sent.is_some() && read < sent, "{row:?}: {probed:?}");
+        assert_eq!(wait.root_reach(), want, "{row:?}");
+        assert_eq!(kernel.process_groups_left(), unread, "{row:?}");
+        assert_eq!(root.signal_calls(), [], "{row:?}: no resend to the root");
+        assert!(
+            !steps.iter().any(|step| matches!(step, GroupStep::Leader(..))),
+            "{row:?}: {steps:?}"
+        );
+        drop(stdin);
+        let status = child.wait().expect("reap the leader");
+        assert_eq!(
+            status.signal(),
+            (!refused).then_some(libc::SIGKILL),
+            "{row:?}: {status:?}"
+        );
     }
 }

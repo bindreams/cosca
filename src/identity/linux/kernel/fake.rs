@@ -42,6 +42,8 @@ pub(crate) struct FakeKernel<'a> {
     opened: Mutex<Vec<Opened>>,
     /// How many times `pidfs_ino` has been asked, whoever answered.
     pidfs_ino_calls: AtomicUsize,
+    /// What the next reads of a pid's process group answer, in the order they were stated.
+    process_groups: Mutex<Vec<(u32, i32)>>,
     peeks: Mutex<WaitRows>,
     consumes: Mutex<WaitRows>,
     host_pidfs: Capability<Result<bool, Errno>>,
@@ -226,6 +228,7 @@ impl<'a> FakeKernel<'a> {
             pidfs_inos: Vec::new(),
             opened: Mutex::new(Vec::new()),
             pidfs_ino_calls: AtomicUsize::new(0),
+            process_groups: Mutex::new(Vec::new()),
             peeks: Mutex::new(Vec::new()),
             consumes: Mutex::new(Vec::new()),
             host_pidfs: Mutex::new(None),
@@ -302,6 +305,20 @@ impl<'a> FakeKernel<'a> {
     /// How many stated peek rows have not answered yet.
     pub(crate) fn peeks_left(&self) -> usize {
         self.peeks.lock().expect("no panic holds the rows").len()
+    }
+
+    /// The next read of `pid`'s process group answers `pgid`.
+    pub(crate) fn on_process_group(self, pid: u32, pgid: i32) -> Self {
+        self.process_groups
+            .lock()
+            .expect("no panic holds the rows")
+            .push((pid, pgid));
+        self
+    }
+
+    /// How many stated process-group rows have not answered.
+    pub(crate) fn process_groups_left(&self) -> usize {
+        self.process_groups.lock().expect("no panic holds the rows").len()
     }
 
     /// Whether every stated peek and consume row has answered.
@@ -817,6 +834,14 @@ impl Kernel for FakeKernel<'_> {
         match row {
             Some((_, _, answer)) => *answer,
             None => self.real(&format!("signal_probe of {target:?}")).signal_probe(target),
+        }
+    }
+
+    fn process_group(&self, pid: u32) -> Result<i32, nix::errno::Errno> {
+        let mut rows = self.process_groups.lock().expect("no panic holds the rows");
+        match rows.iter().position(|(row, _)| *row == pid) {
+            Some(at) => Ok(rows.remove(at).1),
+            None => self.real("a process group's read").process_group(pid),
         }
     }
 

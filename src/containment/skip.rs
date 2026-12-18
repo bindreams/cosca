@@ -49,6 +49,13 @@ impl Skip {
         tree.is_killed() && self.moot_after_kill()
     }
 
+    /// Whether the root's handle still reaches the root exactly: a root whose state could not be read
+    /// (`Unknown`) is still this process's unreaped child, as far as anything shows. A reaped or an
+    /// `Unpinned` root is not this handle's to signal.
+    pub(crate) fn root_pinned(&self) -> bool {
+        matches!(self.why.root_state(), crate::signal::RootState::Unknown(_))
+    }
+
     /// Whether the reason is one a kill of the tree does not outlive: the root's number cannot be
     /// trusted (macOS). A root reaped by another leaves descendants a kill by number may still owe.
     pub(crate) fn moot_after_kill(&self) -> bool {
@@ -84,13 +91,13 @@ impl Skip {
 )]
 pub(crate) enum Why {
     /// macOS: the root is `Unpinned` or `Unknown`; `why` says which, and `cause` is the error of an
-    /// `Unknown`, shared with the state it came from.
+    /// `Unknown`, shared with the state it came from: present exactly for an `Unknown`.
     Untrusted {
         why: String,
         cause: Option<std::sync::Arc<std::io::Error>>,
     },
-    /// The pid may name another process, for this reason. The second is the error of the group probe
-    /// that failed after it, if one did ([`Refusal::cause_after`]).
+    /// The pid may name another process, for this reason. The second is its cause joined with the error
+    /// of the group probe that failed after it, if one did ([`Refusal::cause_after`]).
     MayNameAnother(Refusal, Option<std::sync::Arc<Error>>),
 }
 
@@ -111,7 +118,17 @@ impl Why {
     pub(crate) fn cause(&self) -> Option<std::sync::Arc<Error>> {
         match self {
             Why::Untrusted { cause, .. } => cause.as_ref().map(crate::error::shared_io_cause),
-            Why::MayNameAnother(refusal, probe) => refusal.cause_after(probe.as_ref()),
+            Why::MayNameAnother(refusal, causes) => causes.clone().or_else(|| refusal.cause()),
+        }
+    }
+
+    /// The root's state as the read that stopped the send found it.
+    pub(crate) fn root_state(&self) -> crate::signal::RootState {
+        use crate::signal::RootState;
+        match self {
+            Why::Untrusted { cause: Some(e), .. } => RootState::Unknown(std::sync::Arc::clone(e)),
+            Why::Untrusted { cause: None, .. } => RootState::Unpinned,
+            Why::MayNameAnother(refusal, _) => refusal.state(),
         }
     }
 
@@ -380,7 +397,7 @@ pub(crate) fn earlier_of(name: &str) -> String {
 mod skip_tests;
 
 #[cfg(unix)]
-pub(crate) use call::SkipCall;
+pub(crate) use call::{SkipCall, SkippedKill};
 
 #[cfg(unix)]
 mod call {
@@ -390,6 +407,9 @@ mod call {
     use crate::error::Error;
     use crate::signal::{Sent, Sig};
     use std::sync::Arc;
+
+    /// What names the root exactly, in the words of a signal sent through it.
+    pub(super) const ROOT_HANDLE: &str = if cfg!(target_os = "linux") { "pidfd" } else { "handle" };
 
     /// What a skipped call sent, as the warn (each failure in full) and the error (only that it
     /// failed) word it.
@@ -430,35 +450,89 @@ mod call {
         pub(crate) earlier: Option<&'a str>,
     }
 
+    /// A call that skipped what the root's number names, settled ([`SkippedKill::settle`]): what its
+    /// caller words ([`SkipCall::word`]). The settlement's answer is the caller's, beside it.
+    pub(crate) struct SkippedKill {
+        /// Its holders' sweep is taken into the settlement.
+        skip: Skip,
+        /// Whether the mechanism swept the holders by identity.
+        swept: bool,
+        went: Went,
+        /// The failure of the signal to the root through its handle.
+        root: Option<Error>,
+        killed_again: Vec<crate::identity::ProcessId>,
+        /// The tree was already killed when settled.
+        over_killed: bool,
+    }
+
+    impl SkippedKill {
+        /// Settles `skip`, the skip of a call sending `signal`: a `Kill` into `tree`'s state through
+        /// [`Tree::settle`], the only writer of it, and a `Graceful` never. Nothing was sent by the
+        /// root's number, and what names the tree by identity (a macOS fd marker's holders) was signalled
+        /// by the mechanism. `root`: the signal to the root through its handle, if the caller sent one
+        /// ([`Skip::root_alone`], [`Skip::root_pinned`]). Logs nothing.
+        pub(crate) fn settle(
+            tree: &Tree,
+            signal: Sig,
+            mut skip: Skip,
+            root: Option<Result<Sent, Error>>,
+        ) -> (Settled<Result<(), Error>>, SkippedKill) {
+            let swept = skip.holders.is_some();
+            let went = SkipCall::went(signal, &skip.holders, skip.no_holder_reached, &root);
+            let (settled, over_killed) = SkipCall::settle_skip(tree, signal, skip.holders.take());
+            let skipped = SkippedKill {
+                skip,
+                swept,
+                went,
+                root: root.and_then(Result::err),
+                killed_again: settled.killed_again.clone(),
+                over_killed,
+            };
+            (settled, skipped)
+        }
+
+        pub(crate) fn skip(&self) -> &Skip {
+            &self.skip
+        }
+
+        /// The failure of the signal to the root through its handle, if one was sent and failed.
+        pub(crate) fn into_root_failure(self) -> Option<Error> {
+            self.root
+        }
+    }
+
     impl SkipCall<'_> {
-        /// The call's answer to `skip`: its kill, or its terminate that ended there. A `Kill` is
-        /// settled into the handle's state through [`Tree::settle`], the only writer of it, and a
-        /// `Graceful` never is.
-        ///
-        /// Nothing was sent by the root's number, and what names the tree by identity (a macOS fd
-        /// marker's holders) was signalled by the mechanism. `root`: the signal to the root through
-        /// its handle, if the caller sent one ([`Skip::root_alone`]). One `warn` names what was
-        /// skipped and what was sent (a skip over an untrusted root, which never warns, words it in
-        /// the error only). The error is the settlement's when it left members (the holders' sweep
-        /// that failed, a member an earlier kill refused), else the root signal's, or `Unassessable`
-        /// naming the members the settlement killed by identity. The skip's own `Unassessable` and each
-        /// other failure of the call, with the error behind the skip's reason below that, join it
-        /// ([`Error::with_peers`]); a root signal that failed with an [`Error::Io`], a leaf with no
-        /// slot, goes below the `Unassessable`, after the reason. `Ok` only for a skip that is moot
-        /// ([`Skip::is_moot`]): the settlement found the tree already killed.
+        /// The call's answer to `skip`: its kill, or its terminate that ended there, settled
+        /// ([`SkippedKill::settle`]) and worded ([`word`](Self::word)).
         pub(crate) fn answer(
             &self,
             tree: &Tree,
-            mut skip: Skip,
+            skip: Skip,
             root: Option<Result<Sent, Error>>,
         ) -> Settled<Result<(), Error>> {
-            let swept = skip.holders.is_some();
-            let went = self.went(&skip.holders, skip.no_holder_reached, &root);
-            let root = root.and_then(Result::err);
-            let (Settled { answer, killed_again }, over_killed) = self.settle_skip(tree, skip.holders.take());
+            let (Settled { answer, killed_again }, skipped) = SkippedKill::settle(tree, self.signal, skip, root);
+            Settled {
+                answer: self.word(answer, skipped),
+                killed_again,
+            }
+        }
+
+        /// The call's answer to a settled skip, whose settlement answered `answer`. One `warn` names what
+        /// was skipped and what was sent (a skip over an untrusted root never warns: its error says it).
+        /// The error is the settlement's if it left members, else the root signal's, else `Unassessable`;
+        /// the call's other failures join it. `Ok` only for a moot skip ([`Skip::is_moot`]).
+        pub(crate) fn word(&self, answer: Result<(), Error>, skipped: SkippedKill) -> Result<(), Error> {
+            let SkippedKill {
+                skip,
+                swept,
+                went,
+                root,
+                killed_again,
+                over_killed,
+            } = skipped;
             if over_killed && skip.moot_after_kill() {
                 self.log_moot(&skip, root.as_ref());
-                return Settled { answer, killed_again };
+                return answer;
             }
             let held = (!killed_again.is_empty()).then(|| {
                 let pids: Vec<String> = killed_again.iter().map(|id| id.pid().to_string()).collect();
@@ -492,19 +566,21 @@ mod call {
                 (Ok(()), Some(root)) if !swept => root.with_peers_or_unassessable(|| detail, cause, []),
                 (Ok(()), root) => Error::Unassessable { detail, source: cause }.with_peers(root.map(Arc::new)),
             };
-            Settled {
-                answer: Err(answer),
-                killed_again,
-            }
+            Err(answer)
         }
 
-        /// The one settlement of a skip, whatever its kind; `holders` is the sweep by identity of the
-        /// marker holders. `Kill` settles as a drop does: the error holds every member the tree is left
-        /// with (a failed holders' sweep, a member an earlier kill refused), and the members killed
-        /// again by identity come back with it. `Graceful` settles nothing and answers the holders' sweep.
-        /// The `bool`: the tree was already killed when settled, read under the settlement's lock.
-        fn settle_skip(&self, tree: &Tree, holders: Option<Result<(), Error>>) -> (Settled<Result<(), Error>>, bool) {
-            match self.signal {
+        /// The one settlement of a skip of a call sending `signal`, whatever its kind; `holders` is the
+        /// sweep by identity of the marker holders. `Kill` settles as a drop does: the error holds every
+        /// member the tree is left with (a failed holders' sweep, a member an earlier kill refused), and
+        /// the members killed again by identity come back with it. `Graceful` settles nothing and answers
+        /// the holders' sweep. The `bool`: the tree was already killed when settled, read under the
+        /// settlement's lock.
+        fn settle_skip(
+            tree: &Tree,
+            signal: Sig,
+            holders: Option<Result<(), Error>>,
+        ) -> (Settled<Result<(), Error>>, bool) {
+            match signal {
                 Sig::Kill => {
                     let Settled { answer, killed_again } = tree.settle(TreeKillOutcome::SkippedHolders(holders), false);
                     let over_killed = matches!(answer, Ok(SettleOutcome::Skipped { over_killed: true }));
@@ -537,68 +613,66 @@ mod call {
             }
         }
 
-        /// What this call sent: the holders' sweep by identity, or the root through its pidfd, if
-        /// anything.
+        /// What a call sending `signal` sent: the holders' sweep by identity, and the signal to the root
+        /// through its handle.
         fn went(
-            &self,
+            signal: Sig,
             holders: &Option<Result<(), Error>>,
             no_holder_reached: bool,
             root: &Option<Result<Sent, Error>>,
         ) -> Went {
-            let (sent_root, failed_root) = match self.signal {
-                Sig::Kill => (
-                    "killed the root through its pidfd, which names it exactly".to_owned(),
-                    "the kill of the root".to_owned(),
-                ),
+            let (sent_root, failed_root) = match signal {
+                Sig::Kill => ("killed the root".to_owned(), "the kill of the root".to_owned()),
                 Sig::Graceful(signal) => (
-                    format!(
-                        "sent the {} to the root through its pidfd, which names it exactly",
-                        signal.name()
-                    ),
+                    format!("sent the {} to the root", signal.name()),
                     format!("the {} to the root", signal.name()),
                 ),
             };
             // Every row says only what went to the root or the holders, so it stays true beside the
             // members the settlement killed by identity.
-            let same = |text: &str| Went::of(text.to_owned(), text.to_owned());
-            match (holders, root) {
-                // The pass reached no holder: nothing was delivered, whatever its check found.
-                (Some(swept), _) if no_holder_reached => Went {
+            let same = |text: String| Went::of(text.clone(), text);
+            let delivered = matches!(root, Some(Ok(Sent::Delivered)));
+            let root = root.as_ref().map(|sent| match sent {
+                Ok(Sent::Delivered) => same(format!("{sent_root} through its {ROOT_HANDLE}, which names it exactly")),
+                Ok(Sent::Gone | Sent::Exited) => {
+                    same(format!("sent nothing to the root: its {ROOT_HANDLE} shows it is gone"))
+                }
+                Err(e) => {
+                    let plain = format!("sent nothing to the root: {failed_root} through its {ROOT_HANDLE} failed");
+                    let full = format!("{plain} ({})", crate::error::Report(e));
+                    Went::of(plain, full)
+                }
+            });
+            let Some(swept) = holders else {
+                return root.unwrap_or_else(|| Went {
                     nothing: true,
-                    ..Went::of(
-                        format!(
-                            "sent nothing: {}",
-                            Self::no_holder_signalled(swept.as_ref().err(), false)
-                        ),
-                        format!(
-                            "sent nothing: {}",
-                            Self::no_holder_signalled(swept.as_ref().err(), true)
-                        ),
-                    )
-                },
-                (Some(Ok(())), _) => same("signalled the marker holders"),
-                (Some(Err(e)), _) => Went::of(
-                    "signalled the marker holders, which failed".to_owned(),
-                    format!(
+                    ..same("sent nothing".to_owned())
+                });
+            };
+            let said = |in_full: bool| {
+                let root = root.as_ref().map(|root| root.said(None, in_full));
+                // The pass reached no holder: nothing was delivered to one, whatever its check found.
+                if no_holder_reached {
+                    let none = Self::no_holder_signalled(swept.as_ref().err(), in_full);
+                    return match root {
+                        None => format!("sent nothing: {none}"),
+                        Some(root) if delivered => format!("{root}, and {none}"),
+                        Some(root) => format!("sent nothing: {none}, and {root}"),
+                    };
+                }
+                let holders = match swept {
+                    Ok(()) => "signalled the marker holders".to_owned(),
+                    Err(e) if in_full => format!(
                         "signalled the marker holders, which failed ({})",
                         crate::error::Report(e)
                     ),
-                ),
-                (None, None) => Went {
-                    nothing: true,
-                    ..same("sent nothing")
-                },
-                (None, Some(Ok(Sent::Delivered))) => same(&sent_root),
-                (None, Some(Ok(Sent::Gone | Sent::Exited))) => {
-                    same("sent nothing to the root: its pidfd shows it is gone")
-                }
-                (None, Some(Err(e))) => Went::of(
-                    format!("sent nothing to the root: {failed_root} through its pidfd failed"),
-                    format!(
-                        "sent nothing to the root: {failed_root} through its pidfd failed ({})",
-                        crate::error::Report(e)
-                    ),
-                ),
+                    Err(_) => "signalled the marker holders, which failed".to_owned(),
+                };
+                root.map_or(holders.clone(), |root| format!("{holders}, and {root}"))
+            };
+            Went {
+                nothing: no_holder_reached && root.is_none(),
+                ..Went::of(said(false), said(true))
             }
         }
 

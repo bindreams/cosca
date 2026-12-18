@@ -220,22 +220,24 @@ pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> R
             &child.tree,
         )
     };
-    let kill_tree = |view: &crate::containment::DropView| {
-        let root_handle = child.proc.hold(child.pid());
+    let kill_tree = |view: &mut crate::containment::DropView, need: KillNeed| {
+        let root_handle = child.proc.hold(child.pid()).gated(need);
         // The cleanup sends only: its waits are the root's and the leaf's own.
         let kill = {
             let seen = crate::containment::Seen::new(&root_handle, view.look());
             child.tree.send_kill(Some(&seen))
         };
-        kill.log_skip(view);
+        if let Some(skip) = kill.skipped() {
+            view.take_skip(skip);
+        }
         kill
     };
-    let kill_tree_once = || {
+    let kill_tree_once = |need: KillNeed| {
         // One look, shared by both tree kills.
-        let view = read_view();
+        let mut view = read_view();
         let mut skipped = None;
         let tree = child.containment().can_teardown().then(|| {
-            let kill = kill_tree(&view);
+            let kill = kill_tree(&mut view, need);
             skipped = kill.skip_note(&view);
             kill
         });
@@ -244,7 +246,7 @@ pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> R
     let killed = child.proc.kill_root(
         Some(&child.tree),
         |_| {
-            let torn = kill_tree_once();
+            let torn = kill_tree_once(KillNeed::ThenRoot);
             if torn.1.as_ref().is_some_and(TreeKillOutcome::completed) {
                 AloneStep::Killed {
                     result: Ok(()),
@@ -255,7 +257,7 @@ pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> R
             }
         },
         |need| {
-            let (view, tree, skipped) = kill_tree_once();
+            let (view, tree, skipped) = kill_tree_once(need);
             // A root launchd holds is sent nothing.
             if view.unpinned_root() {
                 RootStep::Answered((view, tree, skipped))
@@ -366,7 +368,13 @@ pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> R
     // A handed-back root takes the drop, which makes the tree kill, with it: that kill is made here,
     // early. The one warn and the error's note say how it went.
     if hands_back && !tree_settled {
-        let early = kill_tree(&view);
+        // A copy: the report is worded from the first attempt's view.
+        let need = if exited_front {
+            KillNeed::Exited
+        } else {
+            KillNeed::ThenRoot
+        };
+        let early = kill_tree(&mut view.clone(), need);
         // What the early tree kill adds to the first attempt's report, and the outcome that report is
         // built from.
         let more = match child.tree.settle(early, fate.not_running()).answer.map_err(Arc::new) {

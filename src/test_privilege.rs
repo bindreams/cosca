@@ -66,8 +66,16 @@ pub(crate) fn setuid_blocker_for_a_failing_spawn() -> (crate::Command, crate::Pi
 /// # Panics
 /// As [`setuid::setuid_helper`] does, and when the spawn or the ready byte fails.
 pub(crate) fn spawn_setuid_blocker() -> (crate::Child, crate::PipeWriter) {
+    spawn_setuid_blocker_in(|_| {})
+}
+
+/// [`spawn_setuid_blocker`], whose command `configure` sets up further (its containment, say).
+pub(crate) fn spawn_setuid_blocker_in(
+    configure: impl FnOnce(&mut crate::Command),
+) -> (crate::Child, crate::PipeWriter) {
     use std::io::Read as _;
     let mut cmd = setuid_blocker_command();
+    configure(&mut cmd);
     cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
     cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
     cmd.stderr(crate::Stdio::null()).expect("stderr null");

@@ -448,13 +448,13 @@ pub(crate) use root::{check_number, NotItsGroup};
 pub(crate) use skip::earlier_of;
 pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
 #[cfg(unix)]
-pub(crate) use skip::{SkipCall, Why};
-pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow};
+pub(crate) use skip::{SkipCall, SkippedKill, Why};
+pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow, UnwalkedKill};
 #[allow(
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"
 )]
-pub(crate) use tree_kill::{KillWait, TreeKill};
+pub(crate) use tree_kill::{KillWait, RootReach, TreeKill};
 
 #[cfg(target_os = "macos")]
 #[path = "containment/marker_eof.rs"]

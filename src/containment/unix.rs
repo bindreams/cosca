@@ -19,10 +19,11 @@
 //!
 //! **The tree is the group.** A process that moves itself to another group or
 //! session (`setpgid`, `setsid`) is outside it, a `ProcessGroup` root
-//! included: the kill does not reach it and does not wait for it. The kill
-//! reports the root reached only when its listing after the send finds the root
-//! in the group, or the leader's own `SIGKILL` was delivered ([`KillReach`]).
-//! Not a sandbox.
+//! included: the kill does not reach it and does not wait for it. After the
+//! send, the kill reads the root's group by the root's own handle: a root in the
+//! group gets the resend every member gets, and that send's answer says whether
+//! the kill reached it ([`KillReach`]). The group's listing decides nothing about
+//! the root. Not a sandbox.
 //!
 //! Parent-side signals use `nix` (not hand-rolled `libc`).
 //!
@@ -54,10 +55,10 @@ use nix::sys::signal::Signal;
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
-use crate::containment::root::NumberLook;
+use crate::containment::root::{NotItsGroup, NumberLook, Refusal};
 use crate::containment::treewalk::Listing;
 use crate::containment::{
-    check_number, Containment, Root, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
+    check_number, Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
 };
 use crate::error::{Error, Failures};
 use crate::identity::{Kernel, SpawnKernel};
@@ -180,17 +181,18 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 }
 
 /// What a group's `SIGKILL` reached: the members its listing after the send found in the group, and
-/// whether the root was one of them.
+/// the root.
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
     /// The listed members, the root left out, whose `SIGKILL` resend was delivered: the kill's wait
     /// waits for them. Not a member that was already gone.
     pub(crate) members: Vec<crate::identity::ProcessId>,
-    /// Whether the kill reached the root: the listing found it in the group and it was not left among
-    /// the refused or the unassessed, or the leader's own `SIGKILL` after the group's refusal was
-    /// delivered. The root's owner waits for it then ([`TreeKill::root_killed`]); a root that moved to
-    /// another group is in no listing of this one, and is neither killed nor waited for.
-    pub(crate) root: bool,
+    /// Whether the kill reached the root, as what it sent shows: [`Reached`](RootReach::Reached) when a
+    /// `SIGKILL` to the root alone was delivered (its resend, or the leader's own after the group's refusal), or
+    /// it had exited; [`Unknown`](RootReach::Unknown) when its state or its group could not be read, or its
+    /// resend failed with an error that is no refusal. The root's owner waits for it only when reached
+    /// ([`TreeKill::root_reach`]); a root that moved to another group is neither killed nor waited for.
+    pub(crate) root: RootReach,
 }
 
 /// Hard-kill the whole process group, then confirm the group actually came
@@ -202,12 +204,34 @@ pub(crate) struct KillReach {
 /// mechanism structurally cannot be; prefer it when that atomicity matters.
 ///
 /// `killed` gets what the kill reached ([`KillReach`]).
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn kill_group(pgid: i32, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
+    kill_group_checked(&crate::identity::HostKernel, pgid, root, killed)
+        .unwrap_or_else(|why| Err(unchecked(pgid, Signal::SIGKILL, &why)))
+}
+
+/// [`kill_group`], with the root's check that stopped the send as the outer `Err`: nothing was sent.
+fn kill_group_checked(
+    kernel: &dyn Kernel,
+    pgid: i32,
+    root: Option<&dyn Root>,
+    killed: &mut KillReach,
+) -> Result<Result<(), Error>, NotItsGroup> {
     #[cfg(test)]
     if let Some(outcome) = fault::intercept_kill_group(pgid) {
-        return outcome;
+        return Ok(outcome);
     }
-    signal_group(pgid, Signal::SIGKILL, root, killed)
+    signal_group(kernel, pgid, Signal::SIGKILL, root, killed).map(SendAnswer::into_tree_result)
+}
+
+/// The error of `signal` that the root's failed check `why` kept from the group `pgid`.
+fn unchecked(pgid: i32, signal: Signal, why: &NotItsGroup) -> Error {
+    Error::Unassessable {
+        detail: format!(
+            "process group {pgid}: {why}, so its number may name another group, and {signal} was not sent by it"
+        ),
+        source: why.cause(),
+    }
 }
 
 /// Test seam for [`kill_group`]. Thread-local, with an RAII reset.
@@ -276,9 +300,7 @@ pub(crate) mod fault {
         GROUP_PROBE_ERRNO.with(Cell::get)
     }
 
-    /// From now on `kill_group` on THIS thread records its group and sends nothing, so a test can
-    /// assert a kill was not issued without a real `killpg` ever reaching a recyclable number: a
-    /// mutant that sends by a reaped root's number reaches no process. Only that `killpg` is
+    /// From now on `kill_group` on THIS thread records its group and sends nothing. Only that `killpg` is
     /// stopped, not a `term_group`, a send by pid or a walk.
     pub(crate) fn record_kill_group() -> KillGroupRecorder {
         KILLED.with(|k| *k.borrow_mut() = Some(Vec::new()));
@@ -379,7 +401,14 @@ pub(crate) fn term_group_sent(pgid: i32, root: Option<&dyn Root>, signal: crate:
         return SendAnswer::Sent(Ok(()));
     }
     // A cooperative signal is only probed, never resent: no member is reached by a handle of its own.
-    signal_group_sent(pgid, signal.as_nix(), root, &mut KillReach::default())
+    signal_group(
+        &crate::identity::HostKernel,
+        pgid,
+        signal.as_nix(),
+        root,
+        &mut KillReach::default(),
+    )
+    .unwrap_or_else(|why| SendAnswer::NotSent(unchecked(pgid, signal.as_nix(), &why), UnsentKind::NotSent))
 }
 
 /// What a process group's kill or terminate sends by the root's number, from one look at `root`
@@ -398,11 +427,10 @@ fn group_look(root: &dyn Root) -> NumberLook {
 fn skipped_group(pgid: i32, verb: &str, look: NumberLook) -> Skip {
     let (why, root_alone) = match look {
         NumberLook::Untrusted(state) => (Why::untrusted(&state), false),
-        NumberLook::MayNameAnother {
-            refusal,
-            exact_root,
-            probe,
-        } => (Why::MayNameAnother(refusal, probe), exact_root),
+        NumberLook::MayNameAnother { refusal, causes } => {
+            let exact = cfg!(target_os = "linux") && matches!(refusal, Refusal::Unsure(..));
+            (Why::MayNameAnother(refusal, causes), exact)
+        }
         NumberLook::Trusted | NumberLook::GroupGone => {
             unreachable!("a send to a group that is not skipped has no skip to say")
         }
@@ -419,35 +447,38 @@ fn skipped_group(pgid: i32, verb: &str, look: NumberLook) -> Skip {
 /// What a group sends once empty: nothing.
 fn log_empty_group(pgid: i32) {
     log::debug!(
-        "containment::unix: the root is reaped, and its pidfd shows process group {pgid} has no member left, so nothing is sent"
+        "containment::unix: the root's pidfd shows process group {pgid} has no member left, so nothing is sent"
     );
 }
 
 /// [`kill_group`], decided on one look at `root`: the group is killed as usual while the root's number
 /// names it; sent nothing when it is empty ([`TreeKillOutcome::Answered`]); and skipped, nothing sent
 /// by the number, when the number may name another process ([`TreeKillOutcome::Skipped`]: on Linux the
-/// caller kills the root alone through its handle when [`Skip::root_alone`]). A group kill is given
-/// its `root`, as [`check_number`] needs it.
+/// caller kills the root alone through its handle when [`Skip::root_alone`]). A check right before the send
+/// that stops it is the same outcome as a look that does. A group kill is given its `root`, as
+/// [`check_number`] needs it.
 pub(crate) fn kill_group_tree<'a>(kernel: &'a dyn Kernel, pgid: i32, root: Option<&dyn Root>) -> TreeKill<'a> {
     let mut killed = KillReach::default();
     let ran = |sent: Result<(), Error>| TreeKillOutcome::Ran(sent.map_err(Unkilled::from));
-    let outcome = match root {
-        None => {
-            debug_assert!(false, "a group kill was given no root to look at");
-            ran(kill_group(pgid, None, &mut killed))
+    let unsent = |look| match look {
+        NumberLook::GroupGone => {
+            log_empty_group(pgid);
+            TreeKillOutcome::Answered(Ok(()))
         }
-        Some(root) => match group_look(root) {
-            NumberLook::Trusted => ran(kill_group(pgid, Some(root), &mut killed)),
-            NumberLook::GroupGone => {
-                log_empty_group(pgid);
-                TreeKillOutcome::Answered(Ok(()))
-            }
-            look => TreeKillOutcome::Skipped(skipped_group(pgid, "kill", look)),
+        look => TreeKillOutcome::Skipped(skipped_group(pgid, "kill", look)),
+    };
+    let outcome = match root.map_or(NumberLook::Trusted, group_look) {
+        NumberLook::Trusted => match kill_group_checked(kernel, pgid, root, &mut killed) {
+            Ok(sent) => ran(sent),
+            Err(NotItsGroup::Empty) => unsent(NumberLook::GroupGone),
+            Err(NotItsGroup::Unproven(refusal, causes)) => unsent(NumberLook::refused(refusal, causes)),
+            Err(why @ NotItsGroup::NoRoot) => ran(Err(unchecked(pgid, Signal::SIGKILL, &why))),
         },
+        look => unsent(look),
     };
     TreeKill::of(outcome, kernel)
         .reaching(killed.members)
-        .root_killed(killed.root)
+        .root_reach(killed.root)
 }
 
 /// [`term_group`] as a tree call decides it, on one look at `root` ([`kill_group_tree`]). A skip ends
@@ -479,15 +510,12 @@ pub(crate) fn term_group_tree(pgid: i32, root: Option<&dyn Root>, how: TreeStop)
 }
 
 /// Signal the group and report what was actually achieved. `killpg`'s return value is a
-/// best-effort first delivery attempt, never the final verdict — see the module docs and
-/// `verify` for why none of `Ok`/`ESRCH`/`EPERM` can be trusted alone on either platform.
-fn signal_group(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
-    signal_group_sent(pgid, signal, root, killed).into_tree_result()
-}
-
-/// [`signal_group`], saying whether the signal went out: [`NotSent`](SendAnswer::NotSent) is a send that
-/// did not happen (an invalid `pgid`, a failed check of the root, a failed `killpg`),
-/// [`Sent`](SendAnswer::Sent) what `verify` found after a signal that reached at least one process, and
+/// best-effort first delivery attempt, never the final verdict — see the module docs
+/// for why none of `Ok`/`ESRCH`/`EPERM` can be trusted alone on either platform.
+///
+/// `Err` is the failed check of the root, with nothing sent. The answer says whether the signal went out:
+/// [`NotSent`](SendAnswer::NotSent) is a send that did not happen (an invalid `pgid`, a failed `killpg`),
+/// [`Sent`](SendAnswer::Sent) what [`group::state`] found after a signal that reached at least one process, and
 /// [`NoneReached`](SendAnswer::NoneReached) what it found after a send that reached none (the group had no
 /// member, or the kernel refused it whole and the leader's fallback found nobody). Never
 /// [`RootExited`](SendAnswer::RootExited): a group's send looks at no walk.
@@ -496,13 +524,19 @@ fn signal_group(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut
 /// A `pgid` of `0` signals the CALLER's own process group (per POSIX); a negative one risks
 /// the broadcast/double-negation hazard this file's Background measures. A check placed after
 /// the dangerous syscall it claims to guard is not a guard.
-fn signal_group_sent(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> SendAnswer {
+fn signal_group(
+    kernel: &dyn Kernel,
+    pgid: i32,
+    signal: Signal,
+    root: Option<&dyn Root>,
+    killed: &mut KillReach,
+) -> Result<SendAnswer, NotItsGroup> {
     // NOT a debug_assert!: an invalid `pgid` reaching this function is a directly and deliberately
     // TESTED, ordinary input-validation outcome, not a "should never happen" internal contract —
     // `kill_group_and_term_group_reject_non_positive_pgid` (this file) calls this path with
     // `0`/`-1`/`i32::MIN` on purpose and asserts a plain `Err`, not a panic.
     if pgid <= 0 {
-        return SendAnswer::NotSent(
+        return Ok(SendAnswer::NotSent(
             Error::Unassessable {
                 detail: format!(
                     "process group {pgid} is not a valid group id to signal (0 addresses this \
@@ -511,47 +545,58 @@ fn signal_group_sent(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed:
                 source: None,
             },
             UnsentKind::NotSent,
-        );
+        ));
     }
-    let sent = match send_to_group(pgid, signal, root) {
-        Ok(sent) => sent,
-        Err(unchecked) => return SendAnswer::NotSent(unchecked, UnsentKind::NotSent),
-    };
+    // Ahead of the send's own check, which stays right before a send by the number.
+    let place = root
+        .filter(|_| signal == Signal::SIGKILL)
+        .map(|root| group::root_place(kernel, pgid, root));
+    let sent = send_to_group(pgid, signal, root)?;
     // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
     let reach = match sent {
         Ok(()) => Reach::Group,
         // NOT trusted as "definitely empty": Linux's __kill_pgrp_info returns the LAST
         // per-member error once none succeed, so ESRCH can mean "empty" or "a departed member
-        // processed after a live refuser" indistinguishably. `verify` below re-lists and
+        // processed after a live refuser" indistinguishably. `group::state` below re-lists and
         // settles it either way.
         Err(nix::errno::Errno::ESRCH) => Reach::Nobody,
+        // A root that was in another group is sent nothing.
+        Err(nix::errno::Errno::EPERM) if matches!(place, Some(group::RootPlace::Elsewhere)) => Reach::Nobody,
         // Preserved exactly as before this fix: the pgid == pid direct-to-leader fallback
         // for the sudo-wrapper case (sibling #54 territory — do not remove or reshape).
         Err(nix::errno::Errno::EPERM) => {
             let delivered = matches!(signal_direct(pgid, signal, root), Ok(crate::signal::Sent::Delivered));
-            // The leader is the root: its own kill reached it wherever its group now is.
-            killed.root |= delivered && signal == Signal::SIGKILL;
+            // The leader is the root: its own kill reached it, whatever group it is in by now.
             if delivered {
+                if signal == Signal::SIGKILL {
+                    killed.root = RootReach::Reached;
+                }
                 Reach::LeaderAlone
             } else {
                 Reach::Nobody
             }
         }
         Err(e) => {
-            return SendAnswer::NotSent(
+            return Ok(SendAnswer::NotSent(
                 Error::Containment {
                     detail: format!("{signal} could not be sent to process group {pgid}"),
                     source: Some(Error::io_cause(io::Error::from(e))),
                 },
                 UnsentKind::NotSent,
-            )
+            ))
         }
     };
-    let checked = verify(pgid, signal, root, killed, reach);
-    match reach {
+    // The group's actual membership, not `killpg`'s answer, decides.
+    let checked = answer_of(
+        group::state(kernel, pgid, signal, root, place, killed),
+        pgid,
+        signal,
+        reach,
+    );
+    Ok(match reach {
         Reach::Group | Reach::LeaderAlone => SendAnswer::Sent(checked),
         Reach::Nobody => SendAnswer::NoneReached(checked),
-    }
+    })
 }
 
 /// What a group's signal reached before its listing: [`Group`](Self::Group), a process of the group
@@ -579,17 +624,13 @@ impl Reach {
 /// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) it goes through the root's pidfd with the flag. Without
 /// the flag, for a root with no pidfd, and always
 /// on macOS, it goes by the group's number, right after the root's check. A failed check sends
-/// nothing and is the call's error.
+/// nothing and is the `Err`.
 ///
 /// The check and the `killpg` are two syscalls: a reaper elsewhere in the process can reap the root
 /// between them, and the number can then name another group. That window is a standing property of
 /// process-group containment without the flag; a program with such a reaper should use cgroup
 /// containment, whose kill names no pid.
-pub(crate) fn send_to_group(
-    pgid: i32,
-    signal: Signal,
-    root: Option<&dyn Root>,
-) -> Result<Result<(), nix::errno::Errno>, Error> {
+fn send_to_group(pgid: i32, signal: Signal, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
     #[cfg(target_os = "linux")]
     if let Some(sent) = root
         .and_then(Root::pidfd)
@@ -597,12 +638,7 @@ pub(crate) fn send_to_group(
     {
         return Ok(sent);
     }
-    check_number(root).map_err(|why| Error::Unassessable {
-        detail: format!(
-            "process group {pgid}: {why}, so its number may name another group, and {signal} was not sent by it"
-        ),
-        source: why.cause(),
-    })?;
+    check_number(root)?;
     Ok(send_signal(Target::Group, Sys::Group(pgid), signal))
 }
 
@@ -716,29 +752,12 @@ pub(crate) fn group_send(
     })
 }
 
-/// Turn the group's actual membership into a contract answer — the single source of truth
-/// regardless of what `killpg` reported. See `group`'s module docs for the listing and
-/// signal-delivery design (one pass; `SIGKILL` resends for real, `SIGTERM` only probes).
-fn verify(
-    pgid: i32,
-    signal: Signal,
-    root: Option<&dyn Root>,
-    killed: &mut KillReach,
-    reach: Reach,
-) -> Result<(), Error> {
-    answer_of(
-        group::state(&crate::identity::HostKernel, pgid, signal, root, killed),
-        pgid,
-        signal,
-        reach,
-    )
-}
-
 /// The contract answer for `state`, what `signal` left of the group `pgid`. Each member that refused
 /// or could not be assessed is held as an error of its own, naming its pid, with its cause: the refusers
 /// first, as the `source` of the answer ([`Error::Several`] when there are two or more). A group that could
 /// not be listed says what the send reached (`reach`), and that what only the listing serves (each
-/// member's check and resend, and the wait for them) was not done.
+/// member's check and resend, and the wait for them) was not done. A root that refused its kill is the answer
+/// then too, with the failed listing beside it; one that could not be assessed is a cause beside the listing's.
 fn answer_of(state: group::GroupState, pgid: i32, signal: Signal, reach: Reach) -> Result<(), Error> {
     let member = |pid: u32, words: &str, cause: Error, unassessed: bool| {
         Arc::new(Error::of_member(pid, words, cause, unassessed))
@@ -783,23 +802,35 @@ fn answer_of(state: group::GroupState, pgid: i32, signal: Signal, reach: Reach) 
                 source: Failures::collect(members).map(Failures::into_cause),
             })
         }
-        // A refused listing is the platform's `Unsupported`, like a wait's or spawn's, not an unassessable group.
-        group::GroupState::Unlistable {
-            source: group::ListingFailure::Unsupported(refused),
-            ..
-        } => Err(Error::Unsupported {
-            op: refused.op,
-            platform: refused.platform,
-            detail: unlisted(&refused.detail, signal, reach),
-            source: refused.source,
-        }),
-        group::GroupState::Unlistable {
-            detail,
-            source: group::ListingFailure::Failed(source),
-        } => Err(Error::Unassessable {
-            detail: unlisted(&detail, signal, reach),
-            source: Some(Error::io_cause(source)),
-        }),
+        group::GroupState::Unlistable { detail, source, root } => {
+            let listing = match source {
+                // A refused listing is the platform's `Unsupported`, like a wait's or spawn's, not an unassessable
+                // group.
+                group::ListingFailure::Unsupported(refused) => Error::Unsupported {
+                    op: refused.op,
+                    platform: refused.platform,
+                    detail: unlisted(&refused.detail, signal, reach),
+                    source: refused.source,
+                },
+                group::ListingFailure::Failed(source) => Error::Unassessable {
+                    detail: unlisted(&detail, signal, reach),
+                    source: Some(Error::io_cause(source)),
+                },
+            };
+            match root {
+                group::MemberOutcome::NotASurvivor => Err(listing),
+                group::MemberOutcome::Survivor(pid, cause) => {
+                    let refused = group::GroupState::Refused {
+                        refused: vec![(pid, cause)],
+                        unassessable: Vec::new(),
+                    };
+                    answer_of(refused, pgid, signal, reach).map_err(|refused| refused.with_peers([Arc::new(listing)]))
+                }
+                group::MemberOutcome::Unassessable(pid, cause) => {
+                    Err(listing.with_peers([member(pid, "could not be assessed", cause, true)]))
+                }
+            }
+        }
     }
 }
 
@@ -830,7 +861,7 @@ fn unlisted(detail: &str, signal: Signal, reach: Reach) -> String {
 ///   delivery attempt to the leader after `killpg` reports `EPERM`. Do not remove or reframe
 ///   this arm as optional for the graceful path.
 ///
-/// Its failure is intentionally NOT propagated (best-effort; `verify`'s listing decides the
+/// Its failure is intentionally NOT propagated (best-effort; `group::state`'s listing decides the
 /// contract answer either way), but is now logged rather than silently discarded, so a
 /// genuine `SIGTERM` delivery failure here — the one case that matters — leaves a trace.
 ///

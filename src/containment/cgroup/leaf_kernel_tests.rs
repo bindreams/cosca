@@ -85,7 +85,11 @@ fn a_root_the_kills_listing_could_not_pin_is_not_reached_and_not_unobserved() {
         matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
         "the kill landed: {sent:?}"
     );
-    assert!(!wait.root_killed(), "a root the listing could not pin is not reached");
+    assert_eq!(
+        wait.root_reach(),
+        crate::containment::RootReach::NotReached,
+        "a root the listing could not pin is not reached"
+    );
     let unobserved: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
     assert_eq!(unobserved, [Some(member)], "only the member is unobserved");
 }
@@ -115,7 +119,7 @@ fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf(
             "the kill landed: {sent:?}"
         );
         assert_eq!(
-            wait.root_killed(),
+            wait.root_reach() == crate::containment::RootReach::Reached,
             reached,
             "a root placed at {:?} after the kill",
             String::from_utf8_lossy(place)
@@ -125,18 +129,20 @@ fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf(
 
 /// The leaf's kill reached a root `/proc` hides (`ENOENT` under `hidepid=2`, `EACCES` under
 /// `hidepid=1`): its handle holds it unreaped, so it is counted in the leaf and its exit is waited for.
-/// A root whose place cannot be read otherwise is not reached, and the kill's wait names it among the
-/// processes whose exit cannot be observed. Each row states an empty `cgroup.procs` and the root's
+/// Whether it reached a root whose place cannot be read otherwise is not known, and the kill's wait names the
+/// root among the processes whose exit cannot be observed. A send-only kill reaches the root alike, with no error
+/// of its own. Each row states an empty `cgroup.procs` and the root's
 /// `/proc/<pid>/cgroup`.
 ///
 /// Mutants: a hidden root is not reached (the hidden rows); a read error is dropped, so nothing is
-/// unobserved (the `EIO` row).
+/// unobserved, or it reads as a root not reached (the `EIO` row).
 #[skuld::test]
 fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
-    for (errno, reached, unobserved) in [
-        (libc::ENOENT, true, &[][..]),
-        (libc::EACCES, true, &[][..]),
-        (libc::EIO, false, &[Some(STATED)][..]),
+    use crate::containment::RootReach;
+    for (errno, reach, unobserved) in [
+        (libc::ENOENT, RootReach::Reached, &[][..]),
+        (libc::EACCES, RootReach::Reached, &[][..]),
+        (libc::EIO, RootReach::Unknown, &[Some(STATED)][..]),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
@@ -153,9 +159,16 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
             matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
             "the kill landed: {sent:?}"
         );
-        assert_eq!(wait.root_killed(), reached, "errno {errno}");
+        assert_eq!(wait.root_reach(), reach, "errno {errno}");
         let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
         assert_eq!(named, unobserved, "errno {errno}");
+
+        let (sent, wait) = Contains::send_kill(&leaf, Some(&root)).split();
+        assert!(
+            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            "the send landed: {sent:?}"
+        );
+        assert_eq!(wait.root_reach(), reach, "send only, errno {errno}");
     }
 }
 
@@ -184,7 +197,11 @@ fn the_leafs_kill_reached_a_root_reaped_by_another() {
         matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
         "the kill landed: {sent:?}"
     );
-    assert!(wait.root_killed(), "a reaped root was in the tree");
+    assert_eq!(
+        wait.root_reach(),
+        crate::containment::RootReach::Reached,
+        "a reaped root was in the tree"
+    );
     let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
     assert!(named.is_empty(), "nothing is unobserved: {named:?}");
 }

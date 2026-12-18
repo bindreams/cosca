@@ -104,12 +104,7 @@ pub(super) fn confirm_exit(owned: &OwnedChild, pid: u32) {
     // Windows waits on the handle, macOS reads the exit by pid.
     let _ = (owned, pid);
     #[cfg(target_os = "macos")]
-    {
-        // SAFETY: an all-zero `siginfo_t` is a valid value, and `waitid` writes only into it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
-        assert_eq!(r, 0, "waitid(WNOWAIT): {}", std::io::Error::last_os_error());
-    }
+    crate::test_child::reaped_elsewhere::wait_for_exit_unreaped(pid);
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;

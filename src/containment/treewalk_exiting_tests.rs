@@ -67,6 +67,28 @@ fn a_kill_of_a_root_that_has_begun_to_exit_kills_its_members_and_is_unassessable
     }
 }
 
+/// The walk saw the root's exit begin, and the root then refuses its kill (an exiting process of another user's keeps
+/// its credentials). The exit that was seen stays true: the walk did not leave the root, though a look finds it short
+/// of a zombie.
+///
+/// Mutant: the root is looked at again after its refusal.
+#[skuld::test]
+fn a_kill_refused_by_a_root_that_has_begun_to_exit_does_not_leave_the_root() {
+    let (child, root, descendant) = live_member_with_descendant();
+    let kernel = exiting_root(root);
+    let refusing = crate::signal::seams::refuse_kills();
+
+    let left = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
+        .outcome()
+        .into_result()
+        .expect_err("the descendant refused its kill");
+
+    drop(refusing);
+    assert!(left.root.is_none(), "{:?}", left.root);
+    assert_eq!(left.resolved, [descendant]);
+    release(child);
+}
+
 /// The `SIGTERM` walk signals the root and its members, and its listing says it cannot vouch for the
 /// tree, so the sweep that follows does not take the members for the whole of it. Mutant: the listing
 /// is `complete`.

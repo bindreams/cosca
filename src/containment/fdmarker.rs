@@ -740,19 +740,24 @@ impl<'k> SweepState<'k> {
     /// that was resolved: a known member left running, not a gap in discovery, so the sweep is
     /// `incomplete`, and it is not retried (see [`Marker::sweep_pass`]). Any delivered signal is
     /// `delivered`; only a delivered `SIGKILL` adds `id` to `killed`: to the members the kill's wait
-    /// waits for, or, for the `root`'s own kill, as the root reached, which its owner waits for.
+    /// waits for, or, for the `root`'s own kill, as the root reached, which its owner waits for. A root whose
+    /// `SIGKILL` found it already gone has exited, so it was reached too: an unreaped zombie, or one reaped
+    /// elsewhere whose pid may name another process by now. Its owner's wait ends in each.
     fn record(&mut self, id: ProcessId, signal: Sig, outcome: &KillOutcome, root: bool) {
         match outcome {
             KillOutcome::Terminated | KillOutcome::Exited => {
                 // A member whose exit had begun took no signal, but a kill waits for its exit.
                 self.delivered |= matches!(outcome, KillOutcome::Terminated);
                 match (signal == Sig::Kill, root) {
-                    (true, true) => self.killed.root = true,
+                    (true, true) => self.killed.root = crate::containment::RootReach::Reached,
                     (true, false) => self.killed.members.push(id),
                     (false, _) => {}
                 }
             }
             KillOutcome::NotAttempted(_) => self.incomplete = true,
+            KillOutcome::AlreadyGone if root && signal == Sig::Kill => {
+                self.killed.root = crate::containment::RootReach::Reached
+            }
             KillOutcome::AlreadyGone => {}
         }
     }
@@ -1023,7 +1028,7 @@ impl Marker {
     fn skip(&self, verb: &str, root_pid: u32, look: NumberLook, holders: Result<(), Error>, none: bool) -> Skip {
         let why = match look {
             NumberLook::Untrusted(state) => Why::untrusted(&state),
-            NumberLook::MayNameAnother { refusal, probe, .. } => Why::MayNameAnother(refusal, probe),
+            NumberLook::MayNameAnother { refusal, causes } => Why::MayNameAnother(refusal, causes),
             NumberLook::Trusted | NumberLook::GroupGone => {
                 unreachable!("a send that is not skipped has no skip to say")
             }
@@ -1071,7 +1076,7 @@ impl Marker {
         };
         TreeKill::of(outcome, &*self.kernel)
             .reaching(killed.members)
-            .root_killed(killed.root)
+            .root_reach(killed.root)
     }
 
     fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut KillReach) -> Result<(), Error> {
@@ -1513,7 +1518,8 @@ impl Marker {
         }
         for id in new_holders {
             if let Some(outcome) = self.kill_holder(id, signal) {
-                state.record(id, signal, &outcome, false);
+                // Outside `Scope::Full` no walk named the root first, so its marker finds it as a holder.
+                state.record(id, signal, &outcome, Some(id) == self.root);
             }
         }
         found

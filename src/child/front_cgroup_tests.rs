@@ -397,7 +397,12 @@ fn cgroup_a_failed_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)] _gr
     assert_ends_unsignalled(&child, stdin);
 }
 
-/// The drop, too, leaves a front alone when its cgroup kill fails.
+/// The drop, too, leaves a front alone when its cgroup kill fails. Its one warn says the failure once, as the tree's,
+/// and then that the front, by its pid, is left running, its cgroup not killed, and that a kill of the front would
+/// orphan the elevated program.
+///
+/// Mutants: the drop kills or reaps the front; the warn words the whole refusal in place of its reason; the front's
+/// clause repeats the failure.
 #[skuld::test]
 fn cgroup_a_failed_drop_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)] _group: &Group) {
     crate::log_capture::install();
@@ -417,9 +422,17 @@ fn cgroup_a_failed_drop_kill_of_a_front_leaves_the_front_alone(#[fixture(cgroup)
     let stdin = stdin.take().expect("released only before a failure");
     let warns = crate::log_capture::warns_since(mark, "Child::drop");
     assert_eq!(warns.len(), 1, "one warn for the one event: {warns:?}");
+    let front = format!(
+        "; elevation front pid {pid} is left running and unreaped: its cgroup was not killed, and a kill of the front \
+         would orphan the elevated program"
+    );
+    let tree = warns[0]
+        .strip_suffix(&front)
+        .unwrap_or_else(|| panic!("the warn ends with the front's clause: {warns:?}"));
     assert!(
-        warns[0].contains("contained-tree teardown did not fully succeed") && warns[0].contains("elevation front pid"),
-        "the failed kill and the front are in it: {warns:?}"
+        tree.starts_with("Child::drop: contained-tree teardown did not fully succeed: ")
+            && tree.matches("cgroup.kill").count() == 1,
+        "the failure is the tree's, said once: {warns:?}"
     );
     assert_eq!(teardowns.count(), 0, "the drop must not kill or reap the front");
     drop(stdin);
@@ -1563,10 +1576,8 @@ fn cgroup_a_front_reaped_by_a_concurrent_wait_after_its_kill_was_reached(#[fixtu
                     .kill(
                         None,
                         crate::containment::Call {
-                            op: "kill",
-                            earlier: None,
                             walk: None,
-                            root_exited: &|| false,
+                            walk_follows: &|| true,
                         },
                         crate::containment::KillTree::SendOnly,
                     )

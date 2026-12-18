@@ -845,7 +845,8 @@ mod on_windows {
     /// containment: the uncontained and `TreeWalk` shapes have no job to end it, so the teardown's
     /// own kill is all that does. It is released and resumed after the teardown's kill (see
     /// `release_at_teardown_kill`), so a drop that does not kill fails the exit-code assertion. The
-    /// teardown count shows the drop ran the `Child` teardown, not the job's asynchronous close.
+    /// teardown count shows which kill that was: the root's own for an uncontained child, and the
+    /// tree's, which sends the root nothing after it, for a contained one.
     #[skuld::test]
     fn death_watch_dropping_a_frozen_child_kills_it_whatever_kill_on_drop_says() {
         for (shape, contain) in [
@@ -868,7 +869,8 @@ mod on_windows {
                 drop(frozen);
 
                 remote.wait_for_death();
-                assert_eq!(teardowns.count(), 1, "{shape}, kill_on_drop({kill_on_drop})");
+                let root_kills = u32::from(contain.is_none());
+                assert_eq!(teardowns.count(), root_kills, "{shape}, kill_on_drop({kill_on_drop})");
                 teardown.assert_reaps_killed();
             }
         }
@@ -985,9 +987,11 @@ mod on_windows {
     fn frozen_with_a_refusing_job() -> (crate::child::SuspendedChild, crate::PipeWriter) {
         let (mut cmd, writer) = held_blocker(false);
         let mut frozen = cmd.spawn_suspended().expect("spawn suspended");
-        frozen.child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
-            crate::containment::windows::JobHandle::create_without_set_access_for_test(),
-        ));
+        // The job holds its root, as every job a spawn makes does.
+        let job = crate::containment::windows::JobHandle::create_without_set_access_for_test(&[frozen
+            .child
+            .process_handle()]);
+        frozen.child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(job));
         frozen.wanted_kill_on_drop = false;
         (frozen, writer)
     }
@@ -1024,12 +1028,19 @@ mod on_windows {
     /// Mutant: `resume` hands nothing back after a successful release.
     #[skuld::test]
     fn resume_whose_disarm_and_kill_are_refused_hands_the_child_back() {
-        let (mut frozen, writer) = frozen_with_a_refusing_job();
+        use windows::Win32::System::SystemServices::JOB_OBJECT_QUERY;
+
+        let (mut cmd, writer) = held_blocker(false);
+        let mut frozen = cmd.spawn_suspended().expect("spawn suspended");
+        // A job that holds its root and refuses both the disarm and the kill.
+        let job = crate::containment::windows::JobHandle::create_empty_for_test();
+        job.assign_for_test(frozen.child.process_handle())
+            .expect("assign the root to the job");
+        frozen.child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
+            job.duplicate_with_access_for_test(JOB_OBJECT_QUERY),
+        ));
+        frozen.wanted_kill_on_drop = false;
         let id = frozen.id().expect(crate::test_child::IDENTITY_READ);
-        frozen
-            .child
-            .proc
-            .script_over(|f| f.signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]));
 
         let err = frozen.resume().expect_err("the disarm was refused");
 

@@ -228,7 +228,6 @@ impl FakeProcess {
 
     /// Answer `exits` to successive [`OsProcess::exited`] looks; a look past them goes to the real
     /// child of a fake made [`over`](Self::over) one.
-    #[cfg(not(target_os = "macos"))]
     pub(crate) fn exits(self, exits: impl IntoIterator<Item = Answer>) -> Self {
         self.script().exits = exits.into_iter().collect();
         self

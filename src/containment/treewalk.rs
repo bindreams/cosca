@@ -127,7 +127,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(target_os = "macos")]
 use crate::containment::Why;
-use crate::containment::{Containment, Root, Skip, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, Root, RootReach, Skip, TerminateOutcome, TreeKill, TreeStop};
 #[cfg(not(windows))]
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::Error;
@@ -837,9 +837,9 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 ///
 /// [`TreeKillOutcome::Unwalked`], an [`Error::Unassessable`], when the process snapshot cannot be
 /// taken, or `root` cannot be proved to hold its pid after it (a root that exists but cannot be
-/// queried). Nothing is killed, the root included: killing the root first would reparent its
-/// descendants out of the ppid walk, so a retry could no longer find them. A root that no longer
-/// holds its pid is [`TreeKillOutcome::NoRoot`], with nothing killed.
+/// queried). Nothing is killed here, the root included: killing the root first would reparent its
+/// descendants out of the ppid walk, so a retry could no longer find them. A
+/// root that no longer holds its pid is [`TreeKillOutcome::NoRoot`], with nothing killed.
 ///
 /// [`Error::MemberNotKilled`] when the walk ran but left a member behind: a candidate whose identity
 /// could not be read (so it and its subtree were not walked), or an identity it resolved whose kill
@@ -848,7 +848,7 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 /// whose kill sent nothing, in the order they were tried. It reports none of them: the caller does,
 /// once, after the root's death by its handle has had its say (`Tree::settle`).
 ///
-/// The root's kill goes through [`Root::signal`] of `held`, which must name `root`
+/// The root's kill goes through `held` ([`kill_root`](crate::containment::root::kill_root)), which must name `root`
 /// ([`ByIdentity`] where the caller holds no handle on it). Each descendant is killed through a
 /// handle opened by its identity. The [`TreeKill`] names every descendant whose kill was sent
 /// (each re-opened by identity, through `kernel`, when a caller waits), and whether the root's landed.
@@ -916,13 +916,16 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     let mut resolved = Vec::new();
     let mut killed = Vec::new();
     #[cfg(not(any(unix, windows)))]
-    let root_killed = false;
+    let root_reach = RootReach::NotReached;
     #[cfg(any(unix, windows))]
-    let root_killed = {
-        let outcome = KillOutcome::of(held.signal(Sig::Kill));
-        let root_killed = !matches!(outcome, KillOutcome::NotAttempted(_));
+    let root_reach = {
+        let outcome = KillOutcome::of(crate::containment::root::kill_root(held, begun));
+        let reach = match outcome {
+            KillOutcome::NotAttempted(_) => RootReach::NotReached,
+            KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => RootReach::Reached,
+        };
         root_left = left_behind(root, outcome).or(root_left);
-        root_killed
+        reach
     };
     #[cfg(any(unix, windows))]
     {
@@ -964,7 +967,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
             resolved,
         }))
     };
-    TreeKill::of(outcome, kernel).reaching(killed).root_killed(root_killed)
+    TreeKill::of(outcome, kernel).reaching(killed).root_reach(root_reach)
 }
 
 /// `id`'s SIGKILL by identity (`TerminateProcess` on Windows).
@@ -1178,6 +1181,10 @@ impl Root for ByIdentity<'_> {
             Some(os) => os.signal(sig),
             None => Ok(Sent::Gone),
         }
+    }
+
+    fn exited(&self) -> Result<bool, Error> {
+        open_by_identity(self.kernel, self.id)?.map_or(Ok(true), |os| crate::os_process::has_exited(&*os))
     }
 
     /// No handle is held, so none says whether the root was reaped.

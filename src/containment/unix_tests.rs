@@ -101,7 +101,12 @@ fn kill_group_on_owned_group_succeeds() {
     let stdin = child.stdin.take().expect("piped stdin");
     let pgid = child.id() as i32;
     assert!(
-        kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default()).is_ok(),
+        kill_group(
+            pgid,
+            Some(&StatedRoot::unreaped_leading(child.id())),
+            &mut super::KillReach::default()
+        )
+        .is_ok(),
         "kill_group on owned group must succeed"
     );
     drop(stdin);
@@ -134,7 +139,7 @@ fn a_groups_kill_waits_through_the_kernel_its_spawn_started_with() {
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(STATED, Err(rustix::io::Errno::MFILE));
     let group = super::Group::process_group(child.id() as i32, spawn_kernel(kernel));
 
-    let (sent, mut wait) = group.kill(Some(&StatedRoot::unreaped())).split();
+    let (sent, mut wait) = group.kill(Some(&StatedRoot::unreaped_leading(child.id()))).split();
     sent.into_result().expect("the group's kill");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
@@ -189,8 +194,12 @@ fn kill_group_dooms_the_group_before_it_is_listed() {
         stdout.read_line(&mut line).expect("read to a line or EOF");
         *record.borrow_mut() = Some(line);
     });
-    kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default())
-        .expect("kill_group on an owned group");
+    kill_group(
+        pgid,
+        Some(&StatedRoot::unreaped_leading(child.id())),
+        &mut super::KillReach::default(),
+    )
+    .expect("kill_group on an owned group");
 
     let status = child.wait().expect("reap the leader");
     let line = seen.borrow_mut().take().expect("the hook ran in converge");
@@ -261,7 +270,7 @@ fn kill_group_on_an_all_zombie_group_is_ok() {
     assert!(
         kill_group(
             pid as i32,
-            Some(&StatedRoot::unreaped()),
+            Some(&StatedRoot::unreaped_leading(pid)),
             &mut super::KillReach::default()
         )
         .is_ok(),
@@ -379,6 +388,40 @@ mod group_kill_and_terminate {
         }
     }
 
+    /// A kill whose check right before its send fails is the skip of a look that read the same, whichever of the
+    /// two reads failed.
+    ///
+    /// Mutant: a failed check is a failed kill ([`TreeKillOutcome::Ran`]).
+    #[skuld::test]
+    fn a_group_kill_whose_check_fails_is_the_skip_of_a_look_that_fails() {
+        for root in [Root::ReapedElsewhere, Root::Unknown] {
+            for reads_before in [0, 1] {
+                let left = std::cell::Cell::new(reads_before);
+                let late = StatedRoot::with_state(PGID as u32, || match left.get() {
+                    0 => crate::containment::Root::state(&stated(root)),
+                    n => {
+                        left.set(n - 1);
+                        RootState::Unreaped
+                    }
+                });
+                let sends = crate::send_log::Capture::start();
+
+                let outcome = kill_group_tree(&crate::identity::HostKernel, PGID, Some(&late)).outcome();
+
+                let sent = sends
+                    .group_steps()
+                    .into_iter()
+                    .filter(|step| !matches!(step, crate::send_log::GroupStep::Check))
+                    .count();
+                assert_eq!(sent, 0, "{root:?} after {reads_before}");
+                let TreeKillOutcome::Skipped(skip) = outcome else {
+                    panic!("{root:?} after {reads_before} was answered {outcome:?}");
+                };
+                assert_skip(&skip, "kill", root);
+            }
+        }
+    }
+
     /// The terminate: the same decisions, with a skip ending the call, and on Linux, for a root its
     /// handle cannot answer for, leaving the root alone to the caller through its handle.
     #[skuld::test]
@@ -418,7 +461,7 @@ mod group_kill_and_terminate {
 /// Mutant: the error is folded into the text and no source is kept.
 #[skuld::test]
 fn a_send_refused_for_an_unsure_root_has_the_handles_error_as_its_source() {
-    use super::send_to_group;
+    use super::term_group;
     use crate::error::Error;
     use crate::signal::RootState;
 
@@ -427,8 +470,7 @@ fn a_send_refused_for_an_unsure_root_has_the_handles_error_as_its_source() {
         RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EPERM)))
     });
 
-    let refused = send_to_group(999_999, nix::sys::signal::Signal::SIGTERM, Some(&root))
-        .expect_err("a root that cannot say is no check that passes");
+    let refused = term_group(999_999, Some(&root)).expect_err("a root that cannot say is no check that passes");
 
     let Error::Unassessable { detail, .. } = &refused else {
         panic!("got {refused:?}");
@@ -658,6 +700,7 @@ fn a_group_whose_listing_is_refused_says_what_the_send_reached() {
                     detail: refusal.requirement().to_owned(),
                     source: Some(std::sync::Arc::new(refusal.cause())),
                 }),
+                root: super::group::MemberOutcome::NotASurvivor,
             },
             42,
             nix::sys::signal::Signal::SIGKILL,
@@ -694,6 +737,7 @@ fn a_group_whose_listing_failed_says_what_the_send_reached() {
             GroupState::Unlistable {
                 detail: "process group 42 could not be listed".to_owned(),
                 source: ListingFailure::Failed(std::io::Error::from_raw_os_error(libc::EIO)),
+                root: super::group::MemberOutcome::NotASurvivor,
             },
             42,
             nix::sys::signal::Signal::SIGKILL,
@@ -733,6 +777,7 @@ fn a_group_whose_listing_failed_with_an_enosys_of_its_own_answers_unassessable()
         GroupState::Unlistable {
             detail: "process group 42 could not be listed".to_owned(),
             source: ListingFailure::Failed(source),
+            root: super::group::MemberOutcome::NotASurvivor,
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
@@ -756,7 +801,7 @@ fn a_listing_that_fails_after_its_open_with_enosys_answers_unassessable() {
         .on_pids_failing_after_open(libc::ENOSYS);
     let signal = nix::sys::signal::Signal::SIGKILL;
     let answer = super::answer_of(
-        super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
+        super::group::state(&kernel, 42, signal, None, None, &mut super::KillReach::default()),
         42,
         signal,
         super::Reach::Group,
@@ -780,7 +825,7 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
     for (reach, said) in SAID {
         let kernel = FakeKernel::new().on_group_pids(42, Err(libc::EPERM));
         let answer = super::answer_of(
-            super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
+            super::group::state(&kernel, 42, signal, None, None, &mut super::KillReach::default()),
             42,
             signal,
             reach,

@@ -10,9 +10,9 @@ use crate::command::Command;
 use crate::containment::dispatch::{Swept, TeardownCaller};
 use crate::containment::treewalk::WalkToken;
 use crate::containment::{Call, Containment, KillTree, TreeKilledNow};
-use crate::elevation::front::Gated;
 #[cfg(unix)]
 use crate::elevation::front::{AloneStep, KillRootOutcome, RootStep};
+use crate::elevation::front::{Gated, KillNeed};
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::stdio::Fd;
@@ -28,8 +28,6 @@ pub(crate) mod spawn;
 pub(crate) mod drop_report;
 #[path = "child/drop_teardown.rs"]
 pub(crate) mod drop_teardown;
-#[cfg(unix)]
-use drop_teardown::word_front;
 #[path = "child/owned.rs"]
 pub(crate) mod owned;
 use owned::slot::ChildSlot;
@@ -401,10 +399,8 @@ impl Child {
                     );
                     // A cgroup kill names no group by the root's pid, so no root is given.
                     let call = Call {
-                        op: "kill",
-                        earlier: None,
                         walk: None,
-                        root_exited: &|| false,
+                        walk_follows: &|| true,
                     };
                     AloneStep::<(), std::convert::Infallible>::Killed {
                         result: self.tree.kill(None, call, KillTree::SendOnly).answer,
@@ -683,6 +679,7 @@ impl Child {
     /// which ends the root with the rest. The root is waited for through this handle when the tree's record says
     /// it ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), unless launchd adopted it during the
     /// sweep: it is then an exited zombie that is not this process's to wait on.
+    #[cfg_attr(not(unix), allow(unused_variables, reason = "only a Unix skip words its call"))]
     fn sweep(&self, op: &'static str, earlier: Option<&str>, walk: Option<&WalkToken>, kind: KillTree) -> Swept<'_> {
         debug_assert!(
             self.require_contained().is_ok(),
@@ -690,32 +687,50 @@ impl Child {
         );
         let reach = self.reach();
         let kernel = self.proc.kernel();
-        // One look, no wait, no reap: a look that cannot say keeps the held members for a walk.
-        let root_exited = || {
-            matches!(
-                self.proc
-                    .exited_by(crate::wait::deadline_from(std::time::Duration::ZERO)),
-                Ok(true)
-            )
-        };
-        let call = Call {
-            op,
-            earlier,
-            walk,
-            root_exited: &root_exited,
-        };
         // The rule decides once, before the tree is killed: a front that may not be signalled is
         // refused whatever the root's number names, and its tree is not killed.
-        let gated = self.proc.kill_contained(reach, |exited_front| {
-            let root = self.proc.hold_for_kill(self.pid(), exited_front);
+        let gated = self.proc.kill_contained(reach, |need| {
+            // A walk from the root follows unless the root has exited: the rule saw it, or one look does, with no
+            // wait and no reap. A look that cannot say leaves the walk to follow.
+            let walk_follows = || {
+                need != KillNeed::Exited
+                    && !matches!(
+                        self.proc
+                            .exited_by(crate::wait::deadline_from(std::time::Duration::ZERO)),
+                        Ok(true)
+                    )
+            };
+            let call = Call {
+                walk,
+                walk_follows: &walk_follows,
+            };
+            let root = self.proc.hold_for_kill(self.pid(), need);
             self.tree.kill(Some(&root), call, kind)
         });
         match gated {
             Gated::Refused(refusal) => Swept::unwaited(op, Err(refusal), kernel),
             // Nothing is sent after a front's cgroup kill, and nothing waits for the front: the rule read
             // after it whether the kill may be said to have reached it.
-            Gated::FrontInCgroup { reached, wait } => Swept::new(op, reached, wait),
-            Gated::Killed(TreeKilledNow { answer, wait }) => {
+            Gated::FrontInCgroup { killed, reached, wait } => {
+                let answer = reached.map_err(|unreached| unreached.into_refusal(killed.err()));
+                Swept::new(op, answer, wait)
+            }
+            Gated::Killed(TreeKilledNow {
+                answer,
+                wait,
+                #[cfg(unix)]
+                skipped,
+                // A tree call's walk can follow, so it orphans nothing.
+                unwalked: _,
+            }) => {
+                // The kill words nothing: what it skipped is this call's to word.
+                #[cfg(unix)]
+                let answer = match skipped {
+                    Some(skipped) => self
+                        .skip_call(op, crate::signal::Sig::Kill, earlier)
+                        .word(answer, *skipped),
+                    None => answer,
+                };
                 // Read again: the sweep can be long, and a root orphaned meanwhile is a zombie launchd holds.
                 let waited = self.tree.root_ended() && !self.root_is_unpinned();
                 Swept::new(

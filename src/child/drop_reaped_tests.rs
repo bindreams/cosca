@@ -17,6 +17,7 @@ use crate::child::spawn::fault::{release_at_drop_kill, release_between_kill_and_
 use crate::command::Command;
 use crate::containment::treewalk::fault::record_walks;
 use crate::containment::unix::fault::record_kill_group;
+use crate::send_log::{Capture, GroupStep};
 #[cfg(target_os = "linux")]
 use crate::test_groups::cgroup;
 use crate::test_groups::{stray_signal, Group};
@@ -176,23 +177,30 @@ fn tearing_down_a_foreign_reaped_process_group_child_after_a_failed_run_does_not
     );
 }
 
-/// The warn is for the skip only. Mutant: the reaped test is inverted or dropped, so a running
-/// root is skipped too.
+/// The warn is for the skip only, and the group's kill ends the root. Mutants: the reaped test is
+/// inverted or dropped, so a running root is skipped too; the root is killed again after the group.
 #[skuld::test]
 fn dropping_a_running_process_group_child_still_kills_the_group_and_does_not_warn() {
     crate::log_capture::install();
-    let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
     let (child, stdin) = session_blocker(Command::spawn);
     let blocker = release_at_drop_kill(stdin);
-    let pid = child.pid();
+    let sends = Capture::start();
 
     let mark = crate::log_capture::mark();
     drop(child);
 
-    recorder.assert_killed_only(pid as i32);
+    let steps = sends.group_steps();
+    assert!(
+        steps.iter().any(|s| matches!(s, GroupStep::Group(_, libc::SIGKILL))),
+        "the drop killed the group: {steps:?}"
+    );
     blocker.assert_killed();
-    assert_eq!(teardowns.count(), 1, "an unreaped root is killed and reaped");
+    assert_eq!(
+        teardowns.count(),
+        0,
+        "the group's kill is the one kill: the root gets none of its own"
+    );
     assert_eq!(drop_warns_since(mark), []);
 }
 
@@ -340,11 +348,11 @@ fn dropping_a_tree_walk_child_whose_handle_cannot_say_still_walks_from_its_pid()
 }
 
 /// An `Unknown` read of the root's number means the root is not known to be reaped: the drop kills as
-/// for any unreaped root, and says the read failed. Mutant: `Unknown` is treated as reaped.
+/// for any unreaped root, and says the read failed. Mutants: `Unknown` is treated as reaped; the root
+/// is killed again after the group.
 #[skuld::test]
 fn dropping_an_unreaped_child_whose_number_reads_unknown_kills_and_logs_the_failed_read() {
     crate::log_capture::install();
-    let recorder = record_kill_group();
     let teardowns = record_root_teardowns();
     let (mut child, stdin) = session_blocker(Command::spawn);
     let blocker = release_at_drop_kill(stdin);
@@ -355,14 +363,23 @@ fn dropping_an_unreaped_child_whose_number_reads_unknown_kills_and_logs_the_fail
             crate::identity::UnknownCause::default(),
         )])
     });
+    let sends = Capture::start();
 
     let mark = crate::log_capture::mark();
     drop(child);
 
     fake.assert_number_reads_exhausted();
-    recorder.assert_killed_only(pid as i32);
+    let steps = sends.group_steps();
+    assert!(
+        steps.iter().any(|s| matches!(s, GroupStep::Group(_, libc::SIGKILL))),
+        "the drop killed the group: {steps:?}"
+    );
     blocker.assert_killed();
-    assert_eq!(teardowns.count(), 1);
+    assert_eq!(
+        teardowns.count(),
+        0,
+        "the group's kill is the one kill: the root gets none of its own"
+    );
     assert_eq!(drop_warns_since(mark), []);
     let reads = crate::log_capture::records_since_on_current_thread(mark, "could not be read");
     assert_eq!(reads.len(), 1, "{reads:?}");

@@ -1,6 +1,8 @@
+use super::call::ROOT_HANDLE;
 use super::{SendAnswer, Skip, Why};
 use crate::containment::dispatch::TreeKillOutcome;
 use crate::containment::{Refusal, Tree};
+use crate::test_child::over_fake::left_by_a_drop;
 
 const PID: u32 = 999_999;
 
@@ -12,6 +14,11 @@ fn skip(why: Why) -> Skip {
         no_holder_reached: false,
         holders: None,
     }
+}
+
+/// A fresh tree whose kill skips as `skip` says.
+fn skipping(skip: Skip) -> Tree {
+    crate::test_child::over_fake::tree_answering([TreeKillOutcome::Skipped(skip)])
 }
 
 /// A tree a completed kill settled, and a fresh one.
@@ -57,7 +64,7 @@ fn a_skip_over_an_unsure_handle_answers_with_its_error_as_the_source() {
         assert!(!detail.contains(&os_error), "{detail}");
         assert_names_only(detail, name);
         assert!(
-            detail.contains(&format!("sent the {name} to the root through its pidfd")),
+            detail.contains(&format!("sent the {name} to the root through its {ROOT_HANDLE}")),
             "{detail}"
         );
         let warns = crate::log_capture::warns_since(mark, "skip_cause_probe_7e1");
@@ -174,20 +181,18 @@ fn a_tree_call_that_skipped_an_untrusted_root_leaves_the_drop_what_a_drop_alone_
         earlier: None,
     };
     for swept in [false, true] {
-        let alone = killed(false);
+        let alone = skipping(untrusted(swept));
         assert!(
-            alone
-                .settle_for_drop(TreeKillOutcome::Skipped(untrusted(swept)), false)
-                .is_none(),
+            left_by_a_drop(&alone).is_none(),
             "swept {swept}: a drop alone has nothing to warn of"
         );
 
-        let called = killed(false);
+        let called = skipping(untrusted(swept));
         call.answer(&called, untrusted(swept), None)
             .answer
             .expect_err("a skipped kill is no success");
         assert!(!called.is_killed(), "swept {swept}: a skip kills nothing");
-        let left = called.settle_for_drop(TreeKillOutcome::Skipped(untrusted(swept)), false);
+        let left = left_by_a_drop(&called);
         assert!(
             left.is_none(),
             "swept {swept}: the drop after a skipped tree call warns as a drop alone does: {:?}",
@@ -215,6 +220,87 @@ fn kill_call(op: &'static str) -> super::SkipCall<'static> {
         pid: PID,
         signal: crate::signal::Sig::Kill,
         earlier: None,
+    }
+}
+
+/// A kill that swept the marker holders and also sent the root its own signal through its handle says both, in the
+/// error and, each failure in full, in the warn.
+///
+/// Mutants: the signal to the root goes unsaid beside the holders; a sweep that reached no holder says that
+/// nothing was sent beside a root that was killed.
+#[skuld::test]
+fn a_skipped_kill_that_swept_the_holders_and_signalled_the_root_says_both() {
+    use crate::error::Error;
+    use crate::signal::Sent;
+    crate::log_capture::install();
+    let failure = |words: &str| Error::Containment {
+        detail: words.into(),
+        source: None,
+    };
+    type Row = (bool, bool, bool, String, String);
+    let root = format!("killed the root through its {ROOT_HANDLE}, which names it exactly");
+    let no_root = format!("sent nothing to the root: the kill of the root through its {ROOT_HANDLE} failed");
+    let full_root = format!("{no_root} (process containment failed: root refused)");
+    let full_sweep = "which failed (process containment failed: sweep failed)";
+    // Whether the sweep reached no holder, whether it failed, whether the root's kill was delivered, and the words
+    // of the error and of the warn.
+    let rows: [Row; 6] = [
+        (false, false, true, format!("signalled the marker holders, and {root}"), format!("signalled the marker holders, and {root}")),
+        (false, false, false, format!("signalled the marker holders, and {no_root}"), format!("signalled the marker holders, and {full_root}")),
+        (
+            false,
+            true,
+            true,
+            format!("signalled the marker holders, which failed, and {root}"),
+            format!("signalled the marker holders, {full_sweep}, and {root}"),
+        ),
+        (true, false, true, format!("{root}, and no marker holder was signalled"), format!("{root}, and no marker holder was signalled")),
+        (
+            true,
+            false,
+            false,
+            format!("sent nothing: no marker holder was signalled, and {no_root}"),
+            format!("sent nothing: no marker holder was signalled, and {full_root}"),
+        ),
+        (
+            true,
+            true,
+            true,
+            format!("{root}, and no marker holder was signalled, and the sweep of the holders failed"),
+            format!("{root}, and no marker holder was signalled, and the sweep of the holders failed (process containment failed: sweep failed)"),
+        ),
+    ];
+    for (no_holder_reached, sweep_failed, delivered, plain, full) in rows {
+        let row = (no_holder_reached, sweep_failed, delivered);
+        let holders = if sweep_failed {
+            Err(failure("sweep failed"))
+        } else {
+            Ok(())
+        };
+        let sent = if delivered {
+            Ok(Sent::Delivered)
+        } else {
+            Err(failure("root refused"))
+        };
+        let skip = Skip {
+            no_holder_reached,
+            holders: Some(holders),
+            ..skip(Why::MayNameAnother(Refusal::ReapedElsewhere(PID), None))
+        };
+        let mark = crate::log_capture::mark();
+
+        let answer = kill_call("skip_both_probe_r9")
+            .answer(&killed(false), skip, Some(sent))
+            .answer
+            .expect_err("a skipped kill is no success");
+
+        let error = format!("{answer:?}");
+        assert!(error.contains(&format!("and {plain}\"")), "{row:?}: {plain}: {error}");
+        let warns = crate::log_capture::warns_since(mark, "skip_both_probe_r9");
+        assert!(
+            matches!(warns.as_slice(), [warn] if warn.contains(&format!("and {full}"))),
+            "{row:?}: {full}: {warns:?}"
+        );
     }
 }
 
@@ -362,13 +448,14 @@ fn a_skipped_kill_that_signalled_the_root_and_killed_a_held_member_says_both() {
     use crate::signal::Sent;
     crate::log_capture::install();
     // What the call sent the root, and the words that say it.
+    let gone = &format!("sent nothing to the root: its {ROOT_HANDLE} shows it is gone");
     let rows = [
         (
             Sent::Delivered,
-            "killed the root through its pidfd, which names it exactly",
+            &format!("killed the root through its {ROOT_HANDLE}, which names it exactly"),
         ),
-        (Sent::Gone, "sent nothing to the root: its pidfd shows it is gone"),
-        (Sent::Exited, "sent nothing to the root: its pidfd shows it is gone"),
+        (Sent::Gone, gone),
+        (Sent::Exited, gone),
     ];
     for (kind, why) in kinds() {
         for (sent, said_of_root) in rows {
@@ -430,20 +517,16 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
             );
         };
 
-        let called_first = killed(false);
+        let called_first = skipping(failing());
         says(
             call.answer(&called_first, failing(), None)
                 .answer
                 .expect_err("a failed sweep is no success"),
         );
-        let after = called_first
-            .settle_for_drop(TreeKillOutcome::Skipped(failing()), false)
-            .unwrap_or_else(|| panic!("{kind}: the drop after the call warns"));
+        let after = left_by_a_drop(&called_first).unwrap_or_else(|| panic!("{kind}: the drop after the call warns"));
 
-        let dropped_first = killed(false);
-        let before = dropped_first
-            .settle_for_drop(TreeKillOutcome::Skipped(failing()), false)
-            .unwrap_or_else(|| panic!("{kind}: the drop alone warns"));
+        let dropped_first = skipping(failing());
+        let before = left_by_a_drop(&dropped_first).unwrap_or_else(|| panic!("{kind}: the drop alone warns"));
         says(
             call.answer(&dropped_first, failing(), None)
                 .answer
@@ -684,7 +767,7 @@ fn a_skipped_calls_io_failure_goes_below_the_unassessable_after_the_reason() {
         };
         assert_names_only(detail, name);
         assert!(
-            detail.contains(&format!("the {name} to the root through its pidfd failed")),
+            detail.contains(&format!("the {name} to the root through its {ROOT_HANDLE} failed")),
             "{detail}"
         );
         assert_eq!(codes_below(&answer), [Some(libc::EACCES), Some(libc::EPERM)]);
@@ -747,7 +830,10 @@ fn a_reason_with_two_causes_joins_the_failed_holders_sweep_flat() {
                 PID,
                 std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)),
             ),
-            Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EMFILE))),
+            Some(Error::joined_cause(
+                Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EACCES))),
+                [Error::io_cause(std::io::Error::from_raw_os_error(libc::EMFILE))],
+            )),
         )
     };
     let holders = || Error::Containment {
@@ -936,7 +1022,7 @@ fn a_pidfd_shutdown_that_failed_takes_the_reason_as_a_peer() {
         };
         assert_names_only(detail, name);
         assert!(
-            detail.contains(&format!("the {name} to the root through its pidfd failed")),
+            detail.contains(&format!("the {name} to the root through its {ROOT_HANDLE} failed")),
             "{detail}"
         );
         assert_eq!(codes_below(&answer), [Some(libc::EACCES), Some(libc::EPERM)]);

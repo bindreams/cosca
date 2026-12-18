@@ -561,6 +561,44 @@ fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
     assert!(status.success(), "the helper exits on EOF: {status:?}");
 }
 
+/// Windows: a run-to-completion helper that fails after its spawn, and whose job's kill is refused, hands the
+/// child back in the error, running. The job closes with the helper's handle and ends the child, so a wait on
+/// what was handed back returns.
+///
+/// Mutants: the child is dropped with its error; the job stays open, so the child runs to its end once its stdin
+/// closes.
+#[cfg(windows)]
+#[skuld::test]
+fn a_failure_after_the_spawn_whose_job_kill_is_refused_hands_back_a_child_the_jobs_close_ends() {
+    use crate::containment::{Mechanism, Tree};
+    use crate::test_frozen::{assert_not_released, RELEASED_EXIT_CODE};
+    use windows::Win32::System::SystemServices::JOB_OBJECT_QUERY;
+
+    crate::log_capture::install();
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["cmd.exe", "/d", "/c", &format!("more >nul & exit {RELEASED_EXIT_CODE}")]);
+    cmd.stdin(stdin).expect("set stdin");
+    cmd.stdout(crate::Stdio::null()).expect("set stdout");
+    cmd.contain();
+    let mut child = cmd.spawn().expect("spawn");
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    // The child's own job, through a handle the OS refuses `TerminateJobObject` on.
+    let refusing = child
+        .tree
+        .job_for_test()
+        .expect("a job")
+        .duplicate_with_access_for_test(JOB_OBJECT_QUERY);
+    child.tree = Tree::contained(Mechanism::Job(refusing));
+
+    let error = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), child);
+
+    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
+    assert_eq!(fate, crate::error::ChildFate::Running { id: Some(id) });
+    assert_eq!(handed_back.unreaped().pid(), Some(id.pid()));
+    assert_not_released("the handed-back child", handed_back.wait());
+}
+
 // A run-to-completion helper that fails after its spawn =====
 
 /// The answer of a run-to-completion helper that failed after its spawn: the program may have

@@ -7,9 +7,11 @@ use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, Mechanism};
+use crate::containment::root::kill_root;
 use crate::containment::treewalk::{Listing, WalkToken};
 use crate::containment::{Containment, KillWait, Root, TerminateOutcome, TreeStop};
 use crate::error::Error;
+#[cfg(unix)]
 use crate::signal::Sig;
 
 /// Whether a tree kill reads the members its kill will reach, for the wait that follows it.
@@ -19,28 +21,41 @@ pub(crate) enum KillTree {
     SendOnly,
 }
 
-/// The call a [`Tree::kill`] is a step of: what its words and its settlement read.
+/// The call a [`Tree::kill`] is a step of: what its settlement reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
-    /// The call, as what it reports names it.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix skip words its call"))]
-    pub(crate) op: &'static str,
-    /// What the same operation sent before this kill, so an error never says it sent nothing.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix skip words its call"))]
-    pub(crate) earlier: Option<&'a str>,
     /// The `graceful_shutdown_tree` call whose complete `SIGTERM` walk the kill may stand on
     /// ([`TreeKillOutcome::in_call`]); `None` for every other caller.
     pub(crate) walk: Option<&'a WalkToken>,
-    /// The handle's one look, without waiting, at whether the root has exited: asked only over a walk
-    /// not made while the tree holds members ([`Keeping`]). A look that cannot say is `false`.
-    pub(crate) root_exited: &'a dyn Fn() -> bool,
+    /// Whether a walk from the root can follow this kill: asked only over a walk not made
+    /// ([`Keeping`]) and a skip that leaves a root its handle pins ([`Skip::root_pinned`](crate::containment::Skip::root_pinned)).
+    /// A call over a root the handle sees running, or cannot say has exited, answers yes; a drop, which
+    /// nothing follows, answers no.
+    pub(crate) walk_follows: &'a dyn Fn() -> bool,
 }
 
 /// What one [`Tree::kill`] came to: its answer, which holds what it left, and the wait for what it
 /// reached.
 pub(crate) struct TreeKilledNow<'a> {
+    /// What the kill left. A skip's is its settlement's alone: the caller words the skip
+    /// ([`skipped`](Self::skipped)).
     pub(crate) answer: Result<(), Error>,
     pub(crate) wait: KillWait<'a>,
+    /// What the kill skipped because the root's number may not name the root, settled: the facts the
+    /// caller words ([`SkippedKill`](crate::containment::SkippedKill)).
+    #[cfg(unix)]
+    pub(crate) skipped: Option<Box<crate::containment::SkippedKill>>,
+    /// What was killed without a walk, where the walk was not made and no walk follows the call.
+    pub(crate) unwalked: Option<UnwalkedKill>,
+}
+
+/// What a tree's kill killed in place of a walk that was not made.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnwalkedKill {
+    /// The members the tree held, killed by identity.
+    pub(crate) members: Vec<crate::identity::ProcessId>,
+    /// The root's kill through its handle was delivered, so its other descendants may be orphaned.
+    pub(crate) root: bool,
 }
 
 /// Owns the OS containment resource for a spawned child. `killed` is where the tree stands after the
@@ -186,10 +201,15 @@ impl Tree {
     /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). `wait` says
     /// whether the members the kill reaches are read for a wait. The wait is never for the root: its owner
     /// waits for it when the tree's record says it ended ([`root_ended`](Self::root_ended)), which the
-    /// kill writes when the mechanism reports the root reached
-    /// ([`TreeKill::root_killed`](crate::containment::TreeKill::root_killed)), and a kill through `root`
+    /// kill writes from the reach the mechanism reports
+    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root`
     /// at its own send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the
     /// root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.
+    ///
+    /// The root is killed through `root` where the mechanism names it by nothing else: a walk that found
+    /// no root, a walk not made in a call no walk follows ([`Call::walk_follows`]), a skip that leaves
+    /// the root to its handle, and, in a call no walk follows, a skip over a root its handle pins that the
+    /// mechanism's own kill did not reach. It logs nothing: the caller words what it answers.
     ///
     /// The caller has checked [`require_contained`](Self::require_contained): a tree with no mechanism
     /// panics in every build, and a released tree is the caller's contract, asserted in debug.
@@ -211,7 +231,13 @@ impl Tree {
                     ),
                     KillTree::SendOnly => KillWait::none(mechanism.kernel()),
                 };
-                return TreeKilledNow { answer: Ok(()), wait };
+                return TreeKilledNow {
+                    answer: Ok(()),
+                    wait,
+                    #[cfg(unix)]
+                    skipped: None,
+                    unwalked: None,
+                };
             }
         };
         let (outcome, mut killed) = match wait {
@@ -225,58 +251,86 @@ impl Tree {
             self.killed.record_reached(killed.members());
         }
         let outcome = outcome.in_call(call.walk);
+        // A walk not made keeps what it would reach for a walk from the root, where one can follow.
+        let unwalked = matches!(outcome, TreeKillOutcome::Unwalked(_));
+        let keeping = if unwalked && (call.walk_follows)() {
+            Keeping::ForWalkFromRunningRoot
+        } else {
+            Keeping::Nothing
+        };
+        let landed = killed.root_reach() == crate::containment::RootReach::Reached;
+        let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));
         let root_kill = match &outcome {
+            // A skip leaves the root to its handle where the handle reaches it exactly: always when the
+            // skip says so, else only where no walk follows and the mechanism did not reach the root.
             #[cfg(unix)]
-            TreeKillOutcome::Skipped(skip) if skip.root_alone => root.map(|root| root.signal(Sig::Kill)),
-            TreeKillOutcome::NoRoot(..) => root.map(|root| root.signal(Sig::Kill)),
+            TreeKillOutcome::Skipped(skip)
+                if skip.root_alone || (skip.root_pinned() && !landed && !(call.walk_follows)()) =>
+            {
+                send(false)
+            }
+            TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_) if keeping == Keeping::Nothing => {
+                // A walk that found no root saw its exit.
+                send(matches!(outcome, TreeKillOutcome::NoRoot(..)))
+            }
             _ => None,
         };
-        let landed = killed.root_killed();
-        if landed {
+        // A kill the root's handle delivered is the handle's to record.
+        if landed || matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited)))) {
             self.killed.record_root_ended();
         }
+        let root_killed = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Delivered))));
+        #[cfg(unix)]
+        let mut skipped = None;
         let settled = match (outcome, root_kill) {
             #[cfg(unix)]
-            (TreeKillOutcome::Skipped(skip), root_kill) => crate::containment::SkipCall {
-                op: call.op,
-                pid: root.map_or(0, Root::pid),
-                signal: Sig::Kill,
-                earlier: call.earlier,
+            (TreeKillOutcome::Skipped(skip), root_kill) => {
+                let root_kill = root_kill.map(|(_, sent)| sent);
+                let (settled, skip) = crate::containment::SkippedKill::settle(self, Sig::Kill, skip, root_kill);
+                skipped = Some(Box::new(skip));
+                settled
             }
-            .answer(self, skip, root_kill),
             (outcome, root_kill) => {
-                // Over a walk not made, the held members are kept for a walk from the root while it
-                // runs, or while the look cannot say; once it has exited no walk reaches anything.
-                let exited =
-                    matches!(outcome, TreeKillOutcome::Unwalked(_)) && self.holds_members() && (call.root_exited)();
-                let keeping = if exited {
-                    Keeping::Nothing
-                } else {
-                    Keeping::ForWalkFromRunningRoot
-                };
                 // The root's own kill failed: it is left, and the settlement takes it as its own fact.
-                let root_left = root_kill.and_then(Result::err).map(|error| Error::MemberNotKilled {
-                    pid: root.map_or(0, Root::pid),
-                    source: std::sync::Arc::new(error),
+                let root_left = root_kill.and_then(|(pid, sent)| {
+                    let source = std::sync::Arc::new(sent.err()?);
+                    Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
                     .settle_for_kill_tree(self.named_by(), outcome, landed, keeping, root_left)
             }
         };
+        let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
+            members: settled.killed_again.clone(),
+            root: root_killed,
+        });
         killed.reaching(settled.killed_again);
         TreeKilledNow {
             answer: settled.answer,
             wait: killed,
+            #[cfg(unix)]
+            skipped,
+            unwalked,
         }
     }
 
     /// What this handle knows of the tree now, without sending anything ([`TreeStatus`]).
     #[cfg_attr(
         not(unix),
-        allow(dead_code, reason = "only the Unix drop reads the state outside a kill")
+        allow(dead_code, reason = "only a Unix skip reads the state outside a kill")
     )]
     pub(crate) fn state(&self) -> TreeStatus {
         self.killed.status()
+    }
+
+    /// What a drop says of the tree once its kill answered `answer` and `unwalked` says what it killed over a walk not made
+    /// ([`TreeKilled::left_for_drop`]).
+    pub(crate) fn left_for_drop(
+        &self,
+        answer: Result<(), Error>,
+        unwalked: Option<&UnwalkedKill>,
+    ) -> Option<crate::containment::dispatch::TreeLeft> {
+        self.killed.left_for_drop(answer, unwalked)
     }
 
     /// Whether the tree's record says the root does not run ([`TreeKilled::root_ended`]): a `SIGKILL`
@@ -318,8 +372,9 @@ impl Tree {
 
     /// [`kill_unsettled`](Self::kill_unsettled) for a caller that waits for nothing: it names no member
     /// first, which a cgroup leaf and a Job Object otherwise do ([`Contains::send_kill`]). A tree that
-    /// is none or delegated has nothing to kill and answers `Ok`: a dropped child with no tree of its
-    /// own sends here.
+    /// is none or delegated has nothing to kill and answers `Ok`: a failed spawn's cleanup of a child
+    /// with no tree of its own sends here.
+    #[cfg(unix)]
     pub(crate) fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
         match &self.holder {
             Holder::None | Holder::Delegated => {
@@ -365,11 +420,6 @@ impl Tree {
         };
         debug_assert!(!self.released, "a listing of a released tree");
         mechanism.member_ids(root)
-    }
-
-    /// Whether the tree holds members ([`TreeKilled::holds_members`]).
-    pub(crate) fn holds_members(&self) -> bool {
-        self.killed.holds_members()
     }
 
     /// Holds the members a `SIGTERM` walk reached ([`TreeKilled::hold`]) and returns `call`'s token if
@@ -502,8 +552,8 @@ impl Tree {
     }
 
     /// What a tree kill's `outcome` comes to once the root's own handle has had its say
-    /// ([`TreeKilled::settle`]). Only a Unix cleanup reads the answer itself.
-    #[cfg(unix)]
+    /// ([`TreeKilled::settle`]).
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
     pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>, root_ended: bool) -> Settled {
         self.killed.settle(self.named_by(), outcome, root_ended)
     }
@@ -520,16 +570,6 @@ impl Tree {
     ) -> Settled<Result<(), Error>> {
         self.killed
             .settle_for_kill_tree(self.named_by(), outcome, root_ended, keeping, None)
-    }
-
-    /// [`settle`](Self::settle) for a drop: what is left when the tree is not settled, worded here and
-    /// only when it will be logged ([`TreeKilled::settle_for_drop`]).
-    pub(crate) fn settle_for_drop(
-        &self,
-        outcome: impl Into<TreeKillOutcome>,
-        root_ended: bool,
-    ) -> Option<crate::containment::dispatch::TreeLeft> {
-        self.killed.settle_for_drop(self.named_by(), outcome, root_ended)
     }
 }
 
@@ -673,3 +713,7 @@ mod tree_tests;
 #[cfg(test)]
 #[path = "tree_one_kill_tests.rs"]
 mod tree_one_kill_tests;
+
+#[cfg(test)]
+#[path = "tree_drop_kill_tests.rs"]
+mod tree_drop_kill_tests;

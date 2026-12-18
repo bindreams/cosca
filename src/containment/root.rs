@@ -20,6 +20,16 @@ pub(crate) trait Root {
     /// longer the process held.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
+    /// Whether the root has exited, reaped or not: one look, with no wait, unless the call that holds this root
+    /// already saw the exit.
+    fn exited(&self) -> Result<bool, Error>;
+
+    /// Whether the call that holds this root already saw it exited, which stays true. No read.
+    #[cfg(unix)]
+    fn exit_seen(&self) -> bool {
+        false
+    }
+
     /// What the root's own handle shows now ([`RootState`]), read live: right before each send by
     /// the root's pid.
     #[cfg(unix)]
@@ -38,6 +48,48 @@ pub(crate) trait Root {
     /// pidfd's process, never from a number.
     #[cfg(target_os = "linux")]
     fn pidfd(&self) -> Option<RootPidfd<'_>>;
+}
+
+/// Sends the root of a tree's kill its own `SIGKILL` through its handle, and settles the answer: the one way such a
+/// kill sends it. An exiting root of another user keeps its credentials until it is reaped, so its refusal is no
+/// failed kill: it is [`Sent::Exited`]. `exit_seen`: the caller saw the exit begin, so a refusal needs no look. A look
+/// that fails leaves the refusal as the answer, and is logged at debug.
+pub(crate) fn kill_root(root: &dyn Root, exit_seen: bool) -> Result<Sent, Error> {
+    let refused = match root.signal(Sig::Kill) {
+        Err(refused) if is_refusal(&refused) => refused,
+        answer => return answer,
+    };
+    match if exit_seen { Ok(true) } else { root.exited() } {
+        Ok(true) => {
+            log::debug!(
+                "the root (pid {pid}) refused its kill and is exiting or has exited ({report})",
+                pid = root.pid(),
+                report = crate::error::Report(&refused)
+            );
+            Ok(Sent::Exited)
+        }
+        Ok(false) => Err(refused),
+        Err(look) => {
+            log::debug!(
+                "the root (pid {pid}) refused its kill ({refusal}) and could not be looked at after it: {look}",
+                pid = root.pid(),
+                refusal = crate::error::Report(&refused),
+                look = crate::error::Report(&look)
+            );
+            Err(refused)
+        }
+    }
+}
+
+/// Whether `error`, of a signal sent through a handle, is the OS's refusal, or the
+/// [`Unkillable`](crate::error::ElevationErrorKind::Unkillable) that a root's handle words it as when the root runs
+/// as another user ([`kill_root`]).
+pub(crate) fn is_refusal(error: &Error) -> bool {
+    match error {
+        Error::Io(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        Error::Elevation { kind, .. } => *kind == crate::error::ElevationErrorKind::Unkillable,
+        _ => false,
+    }
 }
 
 /// Linux: a root's pidfd, and the kernel its handle asks, which makes a send through the pidfd to the
@@ -74,6 +126,18 @@ impl Root for Seen<'_> {
 
     fn signal(&self, sig: Sig) -> Result<Sent, Error> {
         self.root.signal(sig)
+    }
+
+    fn exited(&self) -> Result<bool, Error> {
+        if self.exit_seen() {
+            return Ok(true);
+        }
+        self.root.exited()
+    }
+
+    /// A root the caller saw reaped, or saw as a zombie launchd holds, has exited.
+    fn exit_seen(&self) -> bool {
+        matches!(self.look, RootState::Reaped | RootState::Unpinned) || self.root.exit_seen()
     }
 
     fn state(&self) -> RootState {
@@ -207,11 +271,17 @@ impl Refusal {
     /// it has any, then the probe's error, as an [`Error::Several`] when that is two or more. The
     /// carriers of a failed probe ([`NumberLook::MayNameAnother`],
     /// [`Why::MayNameAnother`](crate::containment::skip::Why::MayNameAnother),
-    /// [`NotItsGroup::Unproven`]) hold the refusal and that error, and their `cause` is this.
-    pub(crate) fn cause_after(&self, probe: Option<&std::sync::Arc<Error>>) -> Option<std::sync::Arc<Error>> {
-        match probe {
-            None => self.cause(),
-            Some(probe) => Some(Error::joined_cause(self.cause(), [std::sync::Arc::clone(probe)])),
+    /// [`NotItsGroup::Unproven`]) hold it beside the refusal, whose own cause stands where no probe failed.
+    fn cause_after(&self, probe: std::sync::Arc<Error>) -> std::sync::Arc<Error> {
+        Error::joined_cause(self.cause(), [probe])
+    }
+
+    /// The state of the root this refusal was made from ([`number_holds`]).
+    pub(crate) fn state(&self) -> RootState {
+        match self {
+            Refusal::ReapedElsewhere(_) => RootState::Reaped,
+            Refusal::Unsure(_, e) => RootState::Unknown(std::sync::Arc::clone(e)),
+            Refusal::Unpinned(_) => RootState::Unpinned,
         }
     }
 }
@@ -238,14 +308,13 @@ pub(crate) enum NumberLook {
     /// macOS: the root is `Unpinned` or `Unknown`, so only what names the tree by identity is sent.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS reports it"))]
     Untrusted(RootState),
-    /// The pid may name another process, for `refusal`'s reason. `exact_root` (Linux): the root's
-    /// handle still reaches the root exactly, if it reaches it at all. `probe` (Linux 6.9+): the error
-    /// of the group probe that failed and left the look to the refusal, a cause beside the refusal's
-    /// own ([`Refusal::cause_after`]).
+    /// The pid may name another process, for `refusal`'s reason; an [`Unsure`](Refusal::Unsure) root's
+    /// handle still reaches the root exactly, if it reaches it at all. `causes` (Linux 6.9+): the refusal's
+    /// cause joined with the error of the group probe that failed and left the look to the refusal
+    /// ([`Refusal::cause_after`]).
     MayNameAnother {
         refusal: Refusal,
-        exact_root: bool,
-        probe: Option<std::sync::Arc<Error>>,
+        causes: Option<std::sync::Arc<Error>>,
     },
     /// Linux 6.9+: the root is reaped, and its pidfd shows its group has no member left, so there is
     /// no tree to signal and nothing is sent.
@@ -253,28 +322,29 @@ pub(crate) enum NumberLook {
     GroupGone,
 }
 
+#[cfg(unix)]
+impl NumberLook {
+    /// The look of a root whose number `refusal` stops, whichever read of it did: the one look of a call
+    /// ([`look`]), or the check right before a send ([`check_number`]).
+    pub(crate) fn refused(refusal: Refusal, causes: Option<std::sync::Arc<Error>>) -> NumberLook {
+        #[cfg(target_os = "macos")]
+        if !matches!(refusal, Refusal::ReapedElsewhere(_)) {
+            return NumberLook::Untrusted(refusal.state());
+        }
+        debug_assert!(
+            !matches!(refusal, Refusal::Unpinned(_)),
+            "only macOS reports an unpinned root, and it is answered above"
+        );
+        NumberLook::MayNameAnother { refusal, causes }
+    }
+}
+
 /// [`NumberLook`] from one read of `root`'s state; see [`through_the_pidfd`].
 #[cfg(unix)]
 pub(crate) fn look(root: &dyn Root) -> NumberLook {
-    let state = root.look_state();
-    #[cfg(target_os = "macos")]
-    if matches!(state, RootState::Unpinned | RootState::Unknown(_)) {
-        return NumberLook::Untrusted(state);
-    }
-    let handle_unsure = matches!(state, RootState::Unknown(_));
-    match number_holds(root, state) {
+    match number_holds(root, root.look_state()) {
         Ok(()) => NumberLook::Trusted,
-        Err(refusal) => {
-            debug_assert!(
-                cfg!(target_os = "macos") || !matches!(refusal, Refusal::Unpinned(_)),
-                "only macOS reports an unpinned root, and it is answered above"
-            );
-            NumberLook::MayNameAnother {
-                refusal,
-                exact_root: handle_unsure && cfg!(target_os = "linux"),
-                probe: None,
-            }
-        }
+        Err(refusal) => NumberLook::refused(refusal, None),
     }
 }
 
@@ -288,16 +358,11 @@ pub(crate) fn look(root: &dyn Root) -> NumberLook {
 /// failed is kept beside the refusal.
 #[cfg(target_os = "linux")]
 pub(crate) fn through_the_pidfd(look: NumberLook, root: &dyn Root) -> NumberLook {
-    let NumberLook::MayNameAnother {
-        refusal,
-        exact_root,
-        probe,
-    } = look
-    else {
+    let NumberLook::MayNameAnother { refusal, causes } = look else {
         return look;
     };
-    debug_assert!(probe.is_none(), "a look at the root's state probes nothing");
-    let probe = match probe_group(root) {
+    debug_assert!(causes.is_none(), "a look at the root's state probes nothing");
+    let causes = match probe_group(root) {
         Ok(Some(true)) => {
             log::debug!(
                 "{refusal}, but its pidfd names its process group exactly, which still has a member: it is signalled",
@@ -305,7 +370,7 @@ pub(crate) fn through_the_pidfd(look: NumberLook, root: &dyn Root) -> NumberLook
             );
             return NumberLook::Trusted;
         }
-        Ok(Some(false)) if !exact_root => return NumberLook::GroupGone,
+        Ok(Some(false)) if !matches!(refusal, Refusal::Unsure(..)) => return NumberLook::GroupGone,
         Ok(_) => None,
         Err(cause) => {
             log::debug!(
@@ -313,14 +378,10 @@ pub(crate) fn through_the_pidfd(look: NumberLook, root: &dyn Root) -> NumberLook
                 refusal = crate::error::Report(&refusal),
                 report = crate::error::Report(&*cause)
             );
-            Some(cause)
+            Some(refusal.cause_after(cause))
         }
     };
-    NumberLook::MayNameAnother {
-        refusal,
-        exact_root,
-        probe,
-    }
+    NumberLook::MayNameAnother { refusal, causes }
 }
 
 /// Why [`check_number`] refused a send by the group's number.
@@ -367,7 +428,7 @@ impl NotItsGroup {
     /// [`Unproven`](NotItsGroup::Unproven) for `refusal`, after the group probe that failed with
     /// `probe`, if one did.
     pub(crate) fn unproven(refusal: Refusal, probe: Option<std::sync::Arc<Error>>) -> NotItsGroup {
-        let joined = probe.and_then(|probe| refusal.cause_after(Some(&probe)));
+        let joined = probe.map(|probe| refusal.cause_after(probe));
         NotItsGroup::Unproven(refusal, joined)
     }
 

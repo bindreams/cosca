@@ -5,10 +5,10 @@
 use crate::containment::unix::fault::{record_kill_group, record_term_group};
 use crate::log_capture::warns_since;
 #[cfg(target_os = "linux")]
-use crate::test_child::reaped_elsewhere::ROOT_KILLED_BY_PIDFD;
-use crate::test_child::reaped_elsewhere::{assert_one_reaped_elsewhere_warn, foreign_reaped_group_root};
+use crate::test_child::reaped_elsewhere::assert_one_untrusted_number_warn;
 #[cfg(target_os = "linux")]
-use crate::test_child::reaped_elsewhere::{assert_one_untrusted_number_warn, session_cat};
+use crate::test_child::reaped_elsewhere::ROOT_KILLED_BY_PIDFD;
+use crate::test_child::reaped_elsewhere::{assert_one_reaped_elsewhere_warn, foreign_reaped_group_root, session_cat};
 use crate::test_groups::{stray_signal, Group};
 
 /// Mutants: `killpg` sent; the decision taken on the number alone (it shows no recycle).
@@ -130,6 +130,112 @@ fn kill_tree_of_a_root_its_handle_cannot_read_kills_it_through_its_pidfd_alone()
     drop(stdin);
     let status = child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the pidfd kill ended the root");
+}
+
+/// A drop ends and reaps a root whose handle cannot say whether it was reaped, whichever of the drop's reads of it
+/// failed. Before the group's send, in the look or in the check right before it, nothing goes by the group's
+/// number before the root's own kill, and the one warn says what was not sent. After it, the root is settled by its
+/// group, and there is nothing to warn of.
+///
+/// Linux skips the whole kill for either read, and words both alike. A macOS marker that fails the look skips its walk
+/// from the root's pid too; one that fails the check has walked already, so it is the group's kill alone that failed.
+///
+/// Mutants: a failed check is a failed kill, so the root is left running; the drop's warn is worded from its look
+/// alone; a state that cannot be read after the send leaves the root's reach not known, so the drop warns.
+#[skuld::test]
+fn a_drop_reaps_a_root_its_handle_cannot_read_whichever_read_failed() {
+    use crate::os_process::child::PeekOutcome;
+    use crate::os_process::fake::PeekAnswer;
+    use crate::send_log::{GroupStep, OrderedStep};
+
+    crate::log_capture::install();
+    let running = || -> PeekAnswer { Ok(PeekOutcome::Running) };
+    let failed = || -> PeekAnswer { Err(std::io::Error::other("forced peek failure")) };
+    let skipped = |pid: u32| {
+        let walk = if cfg!(target_os = "macos") {
+            format!(" or walk the process table from the root's pid (root pid {pid})")
+        } else {
+            String::new()
+        };
+        vec![format!(
+            "Child::drop: RootState::Unknown: the root's ({pid}) own handle could not say whether it was reaped \
+             (forced peek failure), so it does not kill its process group (pgid {pid}){walk}, whose number may belong \
+             to an unrelated process"
+        )]
+    };
+    let unsent = |pid: u32| {
+        if !cfg!(target_os = "macos") {
+            return skipped(pid);
+        }
+        let failed = crate::error::Error::Unassessable {
+            detail: format!(
+                "process group {pid}: the root's own handle could not say whether it (pid {pid}) was reaped, so its \
+                 number may name another group, and SIGKILL was not sent by it"
+            ),
+            source: Some(crate::error::shared_io_cause(&std::sync::Arc::new(
+                std::io::Error::other("forced peek failure"),
+            ))),
+        };
+        vec![format!(
+            "Child::drop: contained-tree teardown did not fully succeed: {}",
+            crate::error::Report(&failed)
+        )]
+    };
+    let nothing = |_: u32| Vec::new();
+    type Row<'a> = (&'a str, Vec<PeekAnswer>, bool, &'a dyn Fn(u32) -> Vec<String>);
+    let rows: [Row<'_>; 3] = [
+        ("the look", vec![failed()], false, &skipped),
+        (
+            "the check before the send",
+            vec![running(), running(), failed()],
+            false,
+            &unsent,
+        ),
+        (
+            "the read after the send",
+            vec![running(), running(), running(), failed()],
+            true,
+            &nothing,
+        ),
+    ];
+    for (row, peeks, group_sent, said) in rows {
+        let mut child = crate::test_child::spawn_without_group_signal(&mut session_cat()).expect("spawn");
+        let stdin = child.stdin().expect("stdin pipe");
+        let pid = child.pid();
+        let fake = child.proc.script_over(|f| f.peeks(peeks));
+        let mark = crate::log_capture::mark();
+        let sends = crate::send_log::Capture::start();
+
+        drop(child);
+
+        assert!(
+            !crate::test_child::is_unreaped_child(pid),
+            "{row}: the drop reaped the root"
+        );
+        fake.assert_peeks_exhausted();
+        // A macOS marker's later pass kills the group again, and the root through it, while the dying root still
+        // holds the marker, so only the sends up to the root's first kill are the same on every run there.
+        let steps = sends.ordered_steps();
+        let to_group = steps
+            .iter()
+            .take_while(|step| !matches!(step, OrderedStep::Process(..)))
+            .filter(|step| matches!(step, OrderedStep::Group(GroupStep::Group(..))))
+            .count();
+        assert_eq!(
+            to_group,
+            usize::from(group_sent),
+            "{row}: sends to the group: {steps:?}"
+        );
+        if !group_sent {
+            let mut to_root: Vec<_> = sends.entries().into_iter().map(|(to, sig, _)| (to, sig)).collect();
+            if cfg!(target_os = "macos") {
+                to_root.dedup();
+            }
+            assert_eq!(to_root, [(pid, crate::signal::Sig::Kill)], "{row}");
+        }
+        assert_eq!(warns_since(mark, ""), said(pid), "{row}");
+        drop(stdin);
+    }
 }
 
 /// A root whose own handle cannot say whether it was reaped: `terminate_tree` sends no `SIGTERM` by

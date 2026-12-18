@@ -15,7 +15,7 @@ use super::FrontFate;
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Kill, Past, Remains, RootKill};
 #[cfg(unix)]
-use crate::child::owned::teardown::{Reach, TeardownOutcome};
+use crate::child::owned::teardown::{LookedAt, NotKilled, Reach, TeardownOutcome};
 use crate::child::owned::unreaped::DropKind;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -112,7 +112,6 @@ pub(crate) fn tear_down_leaving(
 ) -> Remains {
     let kill = Kill {
         disposition: Disposition::Leave,
-        tree: None,
     };
     say_teardown_of_failed_spawn(tear_down_expecting(child, id, kill, past, warn_after), why)
 }
@@ -233,10 +232,7 @@ pub(crate) fn tear_down_failed_spawn_between(
     why: &mut Diagnosis,
     between: impl FnOnce(&OwnedChild, RootKill, &mut Diagnosis) -> bool,
 ) -> Torn {
-    let kill = Kill {
-        disposition,
-        tree: None,
-    };
+    let kill = Kill { disposition };
     let outcome = child.tear_down_between(id, kill, policy.teardown_warn_after, |kill| {
         between(&child, kill, &mut *why)
     });
@@ -250,7 +246,7 @@ pub(crate) fn tear_down_failed_spawn_between(
 pub(crate) fn tear_down_expecting(
     child: &OwnedChild,
     id: Option<ProcessId>,
-    kill: Kill<'_>,
+    kill: Kill,
     past: Past,
     warn_after: Option<Duration>,
 ) -> HandleTeardown {
@@ -271,7 +267,7 @@ pub(crate) fn look_at_failed_spawn_front(
 ) -> (FrontFate, TeardownOutcome) {
     let look = child.look_at_front(id, reach, warn_after);
     let front_fate = FrontFate::of_look(&look.look);
-    let torn = crate::child::word_front(child.pid(), &"its spawn failed", disposition, look);
+    let torn = NotKilled::in_words("its spawn failed".to_owned()).word(child.pid(), LookedAt::Front, disposition, look);
     (front_fate, torn)
 }
 

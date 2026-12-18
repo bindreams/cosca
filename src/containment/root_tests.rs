@@ -13,8 +13,8 @@ enum Answer {
     Trusted,
     /// macOS: the root is `Unpinned` or `Unknown`.
     Untrusted,
-    /// `MayNameAnother`, with `exact_root` and the refusal's kind.
-    MayNameAnother(bool, &'static str),
+    /// `MayNameAnother`, with the refusal's kind.
+    MayNameAnother(&'static str),
 }
 
 fn answered(state: impl Fn() -> RootState) -> Answer {
@@ -23,16 +23,11 @@ fn answered(state: impl Fn() -> RootState) -> Answer {
         NumberLook::Trusted => Answer::Trusted,
         NumberLook::Untrusted(_) => Answer::Untrusted,
         NumberLook::GroupGone => panic!("only a look through the root's pidfd answers GroupGone"),
-        NumberLook::MayNameAnother {
-            refusal, exact_root, ..
-        } => Answer::MayNameAnother(
-            exact_root,
-            match refusal {
-                Refusal::ReapedElsewhere(_) => "elsewhere",
-                Refusal::Unsure(..) => "unsure",
-                Refusal::Unpinned(_) => "unpinned",
-            },
-        ),
+        NumberLook::MayNameAnother { refusal, .. } => Answer::MayNameAnother(match refusal {
+            Refusal::ReapedElsewhere(_) => "elsewhere",
+            Refusal::Unsure(..) => "unsure",
+            Refusal::Unpinned(_) => "unpinned",
+        }),
     }
 }
 
@@ -43,16 +38,13 @@ fn look_answers_each_state() {
     #[cfg(target_os = "macos")]
     let unknown_answer = Answer::Untrusted;
     #[cfg(not(target_os = "macos"))]
-    let unknown_answer = Answer::MayNameAnother(cfg!(target_os = "linux"), "unsure");
+    let unknown_answer = Answer::MayNameAnother("unsure");
     assert_eq!(answered(|| RootState::Unreaped), Answer::Trusted);
     assert_eq!(
         answered(|| RootState::Unknown(std::sync::Arc::new(std::io::Error::other("forced")))),
         unknown_answer
     );
-    assert_eq!(
-        answered(|| RootState::Reaped),
-        Answer::MayNameAnother(false, "elsewhere")
-    );
+    assert_eq!(answered(|| RootState::Reaped), Answer::MayNameAnother("elsewhere"));
 }
 
 /// macOS: an `Unpinned` root is `Untrusted`.
@@ -76,12 +68,27 @@ fn a_seen_root_is_decided_on_its_callers_look_and_checked_on_its_own_state() {
     assert!(matches!(
         look(&seen),
         NumberLook::MayNameAnother {
-            exact_root: false,
             refusal: Refusal::ReapedElsewhere(_),
             ..
         }
     ));
     assert!(matches!(seen.state(), RootState::Unknown(_)), "{:?}", seen.state());
+}
+
+/// A root its caller saw reaped has exited: it is not looked at again, though a look would fail.
+///
+/// Mutant: `Seen` reads the root's exit whatever its caller saw.
+#[skuld::test]
+fn a_root_its_caller_saw_reaped_has_exited_with_no_further_look() {
+    use crate::os_process::fake::Answer;
+    use crate::test_child::over_fake::{child_over, root_looking, ABSENT_PID};
+
+    let child = child_over(&root_looking([Answer::Err(std::io::ErrorKind::InvalidData)]));
+    let held = child.proc.hold(ABSENT_PID);
+
+    let exited = super::Seen::new(&held, RootState::Reaped).exited();
+
+    assert!(matches!(exited, Ok(true)), "{exited:?}");
 }
 
 // number_holds -----
@@ -192,8 +199,7 @@ mod pidfd {
     fn reaped_look(pid: u32) -> NumberLook {
         NumberLook::MayNameAnother {
             refusal: Refusal::ReapedElsewhere(pid),
-            exact_root: false,
-            probe: None,
+            causes: None,
         }
     }
 
@@ -207,20 +213,16 @@ mod pidfd {
         let pidfd = crate::containment::cgroup::test_support::pidfd_of(lone.id());
         lone.wait().expect("reap it");
         let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &HostKernel);
-        let decide = |exact_root| {
-            through_the_pidfd(
-                NumberLook::MayNameAnother {
-                    refusal: Refusal::ReapedElsewhere(super::PGID as u32),
-                    exact_root,
-                    probe: None,
-                },
-                &root,
-            )
-        };
-        assert!(matches!(decide(false), NumberLook::GroupGone));
+        let decide = |refusal| through_the_pidfd(NumberLook::MayNameAnother { refusal, causes: None }, &root);
+        let pid = super::PGID as u32;
+        let unsure = Refusal::Unsure(pid, std::sync::Arc::new(std::io::Error::other("forced")));
+        assert!(matches!(decide(Refusal::ReapedElsewhere(pid)), NumberLook::GroupGone));
         assert!(matches!(
-            decide(true),
-            NumberLook::MayNameAnother { exact_root: true, .. }
+            decide(unsure),
+            NumberLook::MayNameAnother {
+                refusal: Refusal::Unsure(..),
+                ..
+            }
         ));
     }
 
@@ -245,8 +247,7 @@ mod pidfd {
                 decided,
                 NumberLook::MayNameAnother {
                     refusal: Refusal::ReapedElsewhere(_),
-                    probe: None,
-                    ..
+                    causes: None,
                 }
             ),
             "the look keeps its refusal"
@@ -381,8 +382,7 @@ mod pidfd {
                 pid,
                 std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)),
             ),
-            exact_root: true,
-            probe: None,
+            causes: None,
         };
         let mark = crate::log_capture::mark();
         let answered = crate::containment::unix::fault::answer_group_probes_with(libc::EPERM);
@@ -390,10 +390,10 @@ mod pidfd {
         let beside = through_the_pidfd(unsure, &unsure_root);
         drop(answered);
         let cause_of = |look: NumberLook| {
-            let NumberLook::MayNameAnother { refusal, probe, .. } = look else {
+            let NumberLook::MayNameAnother { refusal, causes } = look else {
                 panic!("a failed probe leaves the look as it was");
             };
-            Why::MayNameAnother(refusal, probe).cause().expect("the probe's errno")
+            Why::MayNameAnother(refusal, causes).cause().expect("the probe's errno")
         };
 
         let alone = cause_of(alone);

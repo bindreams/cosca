@@ -1704,17 +1704,18 @@ pub(crate) fn set_signal_ignored(signo: libc::c_int, ignore: bool) {
 }
 
 /// While it lives, the next descriptor this process asks for is refused (`EMFILE`): the descriptor
-/// limit is its lowest free descriptor. Restores the limit on drop. Only a fixture re-exec (see
-/// [`run_fixture_case`]) may hold one: the limit is process-wide.
-#[cfg(target_os = "macos")]
+/// limit is its lowest free descriptor. Restores the limit on drop. Only a test that runs in a process
+/// of its own may hold one: the limit is process-wide.
+#[cfg(unix)]
 #[must_use = "the limit is restored as soon as the guard drops"]
 pub(crate) struct RefusedDescriptors {
     saved: libc::rlimit,
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "only a macOS test reads it"))]
     pub(crate) limit: libc::c_int,
 }
 
 /// Lowers this process's descriptor limit to its lowest free descriptor, so the next one is refused.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn refuse_new_descriptors() -> RefusedDescriptors {
     // SAFETY: `probe` is a descriptor this call opens and closes, and `lowered` is a valid `rlimit`.
     unsafe {
@@ -1732,7 +1733,7 @@ pub(crate) fn refuse_new_descriptors() -> RefusedDescriptors {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for RefusedDescriptors {
     fn drop(&mut self) {
         // SAFETY: restores the limit saved when the guard was made.

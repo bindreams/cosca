@@ -67,44 +67,61 @@ fn child_whose_tree_kill_fails() -> (crate::Child, tempfile::TempDir) {
 
 /// The teardown a helper runs after its failed run (`output`, `status`) is a run's, not a drop's: a
 /// tree kill that fails in it is an error among its failures, which the helper's error carries as
-/// its `cleanup`, and the call returns normally.
+/// its `cleanup`, and the call returns normally. The tree's kill was the one kill: the root it
+/// missed is left running, warned of with its pid, and handed back.
 ///
-/// Mutant: the tree kill's failure is only logged.
+/// Mutants: the tree kill's failure is only logged; the root is killed after the failed tree kill.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_failed_runs_teardown_returns_its_tree_kills_failure() {
     crate::log_capture::install();
     let (mut child, _leaf) = child_whose_tree_kill_fails();
     let stdin = child.stdin().expect("piped stdin");
-    let blocker = crate::child::spawn::fault::release_between_kill_and_wait(stdin);
+    let pid = child.pid();
+    let mark = crate::log_capture::mark();
 
-    let torn = child.tear_down_or_hand_back(
-        crate::containment::dispatch::TeardownCaller::FailedRun,
+    let (fate, cleanup, handed_back) = crate::test_child::tear_down_holding_failures(
+        child,
+        stdin,
         crate::child::owned::teardown::Disposition::HandBack,
     );
 
-    blocker.assert_killed();
-    assert_eq!(torn.fate, crate::error::ChildFate::Reaped);
-    assert!(torn.unreaped.is_none());
-    let cleanup = torn.cleanup.expect("the tree kill's failure is the teardown's");
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert!(matches!(fate, crate::error::ChildFate::Running { .. }), "{fate:?}");
+    assert_eq!(handed_back.unreaped().pid(), Some(pid));
+    let cleanup = cleanup.expect("the tree kill's failure is the teardown's");
+    // First, ahead of the look's own: the leaf is a plain directory, so its subtree cannot be read.
     assert!(
         matches!(&**cleanup.first(), crate::error::Error::Containment { .. })
             && crate::error::first_os_code(&**cleanup.first()) == Some(libc::EISDIR),
         "{cleanup:?}"
     );
+    let warns = crate::log_capture::warns_since(mark, "teardown after a failed run:");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(
+        warns[0].contains(&format!("child {pid} is running and unreaped"))
+            && warns[0].contains("handed back to the caller"),
+        "{warns:?}"
+    );
+    let status = handed_back.wait();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the root ended by itself once released: {status:?}"
+    );
 }
 
 /// A failed `cgroup.kill` write during `Child::drop`'s own teardown is a real OS outcome: Drop
-/// must warn, not panic.
+/// must warn, not panic. The tree's kill was the one kill: the root it missed is left running and
+/// warned of with its pid.
+///
+/// Mutants: the drop panics; the root is killed after the failed tree kill.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn drop_warns_instead_of_asserting_on_a_real_teardown_mechanism_failure() {
     crate::log_capture::install();
     let (mut child, _leaf) = child_whose_tree_kill_fails();
-    // Released once the drop's root kill has returned: the drop blocks until the root is reaped.
     let stdin = child.stdin().expect("piped stdin");
-    let blocker = crate::child::spawn::fault::release_at_drop_kill(stdin);
+    let pid = child.pid();
 
     // Pin that the forced failure is the mechanism class this test claims (a raw `EISDIR` from
     // the `cgroup.kill` write, surfaced as `Error::Containment` over it), so it cannot go vacuous if
@@ -130,15 +147,28 @@ fn drop_warns_instead_of_asserting_on_a_real_teardown_mechanism_failure() {
         unwound.is_ok(),
         "Child::drop must not panic on a real teardown-mechanism failure: {unwound:?}"
     );
-    blocker.assert_killed();
 
     // `Drop` logs on the dropping thread (the tree kill runs there before any reaper hand-off),
     // so the current-thread scan sees exactly its record.
     let records = crate::log_capture::records_since_on_current_thread(mark, marker);
+    // The test ends the root it was left: released, it exits by itself.
+    drop(stdin);
+    let mut status = 0;
+    // SAFETY: `pid` is this test's own child, which the drop left unreaped.
+    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+    assert_eq!(reaped, pid as libc::pid_t, "{}", std::io::Error::last_os_error());
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the drop left the root running: it ended by itself once released: {status:#x}"
+    );
     assert_eq!(
         records.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
         [log::Level::Warn],
         "a real teardown-mechanism failure during Drop must be logged at warn, got {records:?}"
+    );
+    assert!(
+        records[0].1.contains(&pid.to_string()),
+        "the warn names the root's pid: {records:?}"
     );
 }
 
@@ -220,7 +250,7 @@ fn drop_closes_the_childs_untaken_stdout() {
 fn a_tree_walk_kill_tree_sends_the_roots_kill_through_the_childs_handle() {
     use crate::signal::{Sent, Sig};
 
-    let (stdin, _writer) = crate::test_child::held_writer_stdin();
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
     cmd.stdin(stdin).expect("set stdin");
@@ -254,6 +284,9 @@ fn a_tree_walk_kill_tree_sends_the_roots_kill_through_the_childs_handle() {
             "the real root exited (a kill by its number or identity would do this)"
         );
     }
+    // The fake took the walk's kill, so the real root may still run, and the drop sends a killed tree
+    // nothing: the end of its stdin ends it for the drop's reap.
+    drop(writer);
 }
 
 /// A `TreeWalk` child's `terminate_tree` sends the root's `SIGTERM` through the child's own handle.

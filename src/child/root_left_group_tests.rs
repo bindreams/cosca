@@ -85,10 +85,8 @@ fn own_group() -> i32 {
 fn kill_reports_root_killed(child: &crate::Child) -> bool {
     let root = child.proc.hold(child.pid());
     let call = Call {
-        op: "kill_tree",
-        earlier: None,
         walk: None,
-        root_exited: &|| false,
+        walk_follows: &|| true,
     };
     let killed = child.tree.kill(Some(&root), call, KillTree::Waiting);
     killed.answer.expect("the group's kill completed");
@@ -204,6 +202,36 @@ fn kill_tree_waits_for_a_root_that_stayed_in_its_group() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
 }
 
+/// A drop whose group could not be listed after its kill (no descriptor is left to open `/proc` with) reaps the
+/// root, which the kill reached through its handle. Its one warn is the listing's, for the members nothing
+/// looked at; it says nothing of the root.
+///
+/// Mutant: a failed listing leaves the root's reach not known, so the drop warns of it and does not wait for it.
+#[skuld::test]
+fn a_drop_whose_group_could_not_be_listed_reaps_the_root() {
+    if !crate::containment::cgroup::test_support::alone(crate::test_child::fixture_path!(
+        a_drop_whose_group_could_not_be_listed_reaps_the_root
+    )) {
+        return;
+    }
+    crate::log_capture::install();
+    let root = spawn_root(None);
+    let pid = root.child.pid();
+    let mark = crate::log_capture::mark();
+
+    let refused = crate::test_child::refuse_new_descriptors();
+    drop(root.child);
+    drop(refused);
+
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert!(
+        matches!(warns.as_slice(), [warn] if warn.contains("could not be listed after SIGKILL")
+            && !warn.contains("is not known to have reached")),
+        "{warns:?}"
+    );
+    assert!(!crate::test_child::is_unreaped_child(pid), "the drop reaped the root");
+}
+
 /// `graceful_shutdown_tree` of a root that moved to another group answers at once that its kill did not reach
 /// the root, which runs on with the handle, instead of reaping it; with a timeout too, instead of waiting it out.
 /// The timed call runs first: a call that reaps the root answers `TimedOut` there, by assertion, before the
@@ -228,7 +256,7 @@ fn graceful_shutdown_tree_answers_at_once_for_a_root_that_moved_to_another_group
 
         assert!(
             matches!(&error, crate::error::Error::Containment { detail, .. }
-                if detail.contains("the kill's listing did not find the root in the tree; its status is on the handle")),
+                if detail.contains("the kill did not find the root in the tree; its status is on the handle")),
             "{name}: {error:?}"
         );
         assert!(
