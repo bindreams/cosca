@@ -18,9 +18,10 @@ use common::{testbin, Member};
 const WOULD_LOSE_MARKER_LOG_NEEDLE: &str = "will lose the marker at its next";
 
 #[cfg(target_os = "macos")]
-/// Spawn the orphan-escapee tree contained. Returns the root child plus the root's and the
-/// orphaned grandchild's members, demuxed by tag. Each member publishes `<tag><pid>\n`.
-fn spawn_orphan_tree(mode: cosca::ContainMode) -> (cosca::Child, Member, Member) {
+/// Spawn the orphan-escapee tree contained, with `close_fds()` if `close_fds`. Returns the root child
+/// plus the root's and the orphaned grandchild's members, demuxed by tag. Each member publishes
+/// `<tag><pid>\n`.
+fn spawn_orphan_tree(mode: cosca::ContainMode, close_fds: bool) -> (cosca::Child, Member, Member) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     let mut cmd = common::command(common::Console::Hidden);
@@ -28,6 +29,9 @@ fn spawn_orphan_tree(mode: cosca::ContainMode) -> (cosca::Child, Member, Member)
         .args(["cosca_testbin", "spawn-orphan-escapee", &addr])
         .env(common::ACK_ENV, "1")
         .contain_with(mode);
+    if close_fds {
+        cmd.close_fds();
+    }
     common::silence(&mut cmd);
     let (report, report_addr) = common::bind_report();
     cmd.env(common::GC_PID_ADDR_ENV, &report_addr);
@@ -90,7 +94,7 @@ fn reap(pids: &[u32]) {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_contained_macos_root_reports_the_fd_marker_mechanism() {
-    let (child, _root, _grand) = spawn_orphan_tree(cosca::ContainMode::Strongest);
+    let (child, _root, _grand) = spawn_orphan_tree(cosca::ContainMode::Strongest, false);
     assert_eq!(
         child.containment(),
         cosca::Containment::FdMarker,
@@ -105,7 +109,7 @@ fn a_contained_macos_root_reports_the_fd_marker_mechanism() {
 /// socket, which the test holds open across the teardown.
 #[skuld::test]
 fn kill_tree_reaches_a_setsid_double_forked_reparented_orphan() {
-    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest);
+    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest, false);
     assert_escaped(child.pid(), grand.pid);
     child.kill_tree().expect("kill_tree");
     grand.assert_dead("the reparented setsid orphan");
@@ -114,7 +118,7 @@ fn kill_tree_reaches_a_setsid_double_forked_reparented_orphan() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn terminate_tree_reaches_the_reparented_orphan() {
-    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest);
+    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest, false);
     assert_escaped(child.pid(), grand.pid);
     child.terminate_tree().expect("terminate_tree");
     grand.assert_dead("the reparented setsid orphan under SIGTERM");
@@ -126,17 +130,31 @@ fn terminate_tree_reaches_the_reparented_orphan() {
 /// can reach this orphan. Without the marker this test fails outright.
 #[skuld::test]
 fn treewalk_mode_reaches_the_orphan_through_the_marker_alone() {
-    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::TreeWalk);
+    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::TreeWalk, false);
     assert_escaped(child.pid(), grand.pid);
     child.kill_tree().expect("kill_tree");
     grand.assert_dead("the orphan, with no process-group channel available");
 }
 
 #[cfg(target_os = "macos")]
+/// With `close_fds()` the child still keeps its own marker: the marker is the only channel to the
+/// orphan, as in [`treewalk_mode_reaches_the_orphan_through_the_marker_alone`].
+///
+/// Mutant: the mark runs after the marker's `Preserve` (the marker closes at `exec`, and the orphan
+/// escapes).
+#[skuld::test]
+fn treewalk_mode_reaches_the_orphan_with_close_fds() {
+    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::TreeWalk, true);
+    assert_escaped(child.pid(), grand.pid);
+    child.kill_tree().expect("kill_tree");
+    grand.assert_dead("the orphan of a close_fds child, with no process-group channel available");
+}
+
+#[cfg(target_os = "macos")]
 /// `detach()` drops the marker's read end; that must kill nothing.
 #[skuld::test]
 fn detach_leaves_a_marked_tree_running() {
-    let (child, mut root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest);
+    let (child, mut root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest, false);
     let (root_pid, grand_pid) = (root.pid, grand.pid);
     child.detach().expect("detach");
     root.assert_alive("the detached root");
@@ -148,7 +166,7 @@ fn detach_leaves_a_marked_tree_running() {
 /// Dropping a contained `Child` sweeps the tree, orphan included.
 #[skuld::test]
 fn dropping_a_marked_child_kills_the_reparented_orphan() {
-    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest);
+    let (child, _root, mut grand) = spawn_orphan_tree(cosca::ContainMode::Strongest, false);
     assert_escaped(child.pid(), grand.pid);
     drop(child);
     grand.assert_dead("the reparented orphan, on Child::drop");

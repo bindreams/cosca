@@ -22,6 +22,7 @@
 //! This is naive-child containment, not a sandbox: `close(fd)` escapes, and a spawn path that
 //! scrubs inherited descriptors — notably Python's `subprocess` (`close_fds=True` by default)
 //! and Node's `child_process` — drops the marker for everything below it.
+//! cosca's own [`Command::close_fds`](crate::Command::close_fds) drops an enclosing marker too.
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` drops it unless the fd is passed to
 //! `posix_spawn_file_actions_addinherit_np`. Elevation wrappers drop it too: `sudo` closes
 //! every descriptor >= 3 by default (`closefrom`), which is why the marker is not installed on

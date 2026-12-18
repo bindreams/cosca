@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 
-use super::{close_listed, Closing};
+use super::{close_listed, mark_listed, Closing};
 use crate::containment::cgroup::test_support::alone;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork};
 use crate::test_support::descriptors_of;
@@ -153,5 +153,83 @@ fn a_walk_of_a_non_directory_is_its_errno_and_closes_it() {
         (errno, report[4]),
         (libc::ENOTDIR, 0),
         "the walk's errno, and whether the descriptor was left open"
+    );
+}
+
+/// What the marking child reports: every check held, a check failed, or which step failed.
+const MARKED: u8 = 1;
+const MARK_CHECK_FAILED: u8 = 4;
+const MARK_FAILED: u8 = 5;
+
+/// A marking walk of a child's own `/proc/self/fd` sets `FD_CLOEXEC` on every descriptor from 3 up
+/// and closes none, and leaves 0 to 2 as they are. The child clears the flag on 100 files first, which
+/// outgrow one `getdents64` batch, and on 0 to 2. It judges only descriptors this test made, so no
+/// [`alone`].
+///
+/// Mutants: only the first batch is marked (a later file lacks the flag); the walk closes instead of
+/// marks (a file is gone); 0 to 2 are marked; nothing is marked.
+#[skuld::test]
+fn a_mark_walk_sets_close_on_exec_from_3_and_closes_nothing() {
+    let files: Vec<_> = (0..100)
+        .map(|_| std::fs::File::open("/dev/null").expect("open /dev/null"))
+        .collect();
+    let numbers: Vec<RawFd> = files.iter().map(|file| file.as_raw_fd()).collect();
+    let (mut report_r, report_w) = std::io::pipe().expect("the report pipe");
+    let report_fd = report_w.as_raw_fd();
+    let proc = crate::identity::ProcDir::open().expect("/proc opens");
+
+    let new = {
+        let _lock = crate::child::spawn::spawn_lock();
+        // SAFETY: this thread holds `spawn_lock`, and the child makes only raw system calls and ends
+        // in `_exit`.
+        match unsafe { fork_with_pidfd(CloneKind::Plain) }.expect("fork") {
+            // SAFETY: this is the forked child; every call is async-signal-safe.
+            Fork::Child => unsafe {
+                for fd in numbers.iter().copied().chain(0..3) {
+                    libc::fcntl(fd, libc::F_SETFD, 0);
+                }
+                let report = match proc.open_own_fd_dir() {
+                    Err(_) => NO_FD_DIR,
+                    Ok(dir) => {
+                        use std::os::fd::IntoRawFd as _;
+                        match mark_listed(dir.into_raw_fd()) {
+                            Err(_) => MARK_FAILED,
+                            Ok(()) => {
+                                let marked = numbers.iter().all(|&fd| {
+                                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                                    flags >= 0 && flags & libc::FD_CLOEXEC != 0
+                                });
+                                let untouched = (0..3).all(|fd| {
+                                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                                    flags >= 0 && flags & libc::FD_CLOEXEC == 0
+                                });
+                                if marked && untouched {
+                                    MARKED
+                                } else {
+                                    MARK_CHECK_FAILED
+                                }
+                            }
+                        }
+                    }
+                };
+                libc::write(report_fd, (&raw const report).cast(), 1);
+                libc::_exit(0)
+            },
+            Fork::Parent(new) => new,
+        }
+    };
+    drop(report_w);
+
+    let mut report = [0u8; 1];
+    let read = report_r.read_exact(&mut report);
+    rustix::process::waitid(
+        rustix::process::WaitId::PidFd(new.pidfd.as_fd()),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .expect("reap the child");
+    read.expect("read the child's report");
+    assert_eq!(
+        report[0], MARKED,
+        "the child reports its checks ({NO_FD_DIR}: no fd directory, {MARK_FAILED}: the walk failed, {MARK_CHECK_FAILED}: a descriptor was closed or left unmarked, or 0 to 2 was marked)"
     );
 }

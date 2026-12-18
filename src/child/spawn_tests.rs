@@ -705,6 +705,13 @@ fn routes_to_raw_backend_answers_for_executables_and_high_descriptors() {
     both.executable("cmd").args(["cmd", "/C", "exit 0"]);
     both.fd(3, Stdio::pipe_out()).unwrap();
     assert!(super::routes_to_raw_backend(&both));
+
+    let mut close_fds_only = crate::test_child::command(Console::Hidden);
+    close_fds_only.args(["cmd", "/C", "exit 0"]).close_fds();
+    assert!(
+        super::routes_to_raw_backend(&close_fds_only),
+        "close_fds() routes to raw: std's CreateProcessW passes every inheritable handle"
+    );
 }
 
 /// A spawn whose identity check fails takes the leaf's placement verdict before it kills the child:

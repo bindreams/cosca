@@ -40,6 +40,63 @@ pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32
         .collect()
 }
 
+/// The descriptors open in the process `pid`, each with its kind (`proc_fdtype`'s name).
+#[cfg(target_os = "macos")]
+pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
+    const ENTRY: usize = std::mem::size_of::<libc::proc_fdinfo>();
+    let list = |buf: &mut Vec<libc::proc_fdinfo>| {
+        let size = libc::c_int::try_from(buf.len() * ENTRY).expect("the buffer's size fits a c_int");
+        // SAFETY: `buf` holds `size` bytes of `proc_fdinfo`; a null buffer of size 0 asks for the size.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr().cast()
+                },
+                size,
+            )
+        };
+        let n = usize::try_from(n)
+            .unwrap_or_else(|_| panic!("list the descriptors of {pid}: {}", std::io::Error::last_os_error()));
+        n / ENTRY
+    };
+    // The process is held by the test, so its table does not change between the two calls.
+    let wanted = list(&mut Vec::new());
+    let mut entries = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0
+        };
+        wanted
+    ];
+    let got = list(&mut entries);
+    entries.truncate(got);
+    entries
+        .into_iter()
+        .map(|entry| {
+            let kind = match entry.proc_fdtype as libc::c_int {
+                libc::PROX_FDTYPE_ATALK => "atalk".to_owned(),
+                libc::PROX_FDTYPE_VNODE => "vnode".to_owned(),
+                libc::PROX_FDTYPE_SOCKET => "socket".to_owned(),
+                libc::PROX_FDTYPE_PSHM => "pshm".to_owned(),
+                libc::PROX_FDTYPE_PSEM => "psem".to_owned(),
+                libc::PROX_FDTYPE_KQUEUE => "kqueue".to_owned(),
+                libc::PROX_FDTYPE_PIPE => "pipe".to_owned(),
+                libc::PROX_FDTYPE_FSEVENTS => "fsevents".to_owned(),
+                libc::PROX_FDTYPE_NETPOLICY => "netpolicy".to_owned(),
+                libc::PROX_FDTYPE_CHANNEL => "channel".to_owned(),
+                libc::PROX_FDTYPE_NEXUS => "nexus".to_owned(),
+                other => format!("type {other}"),
+            };
+            (entry.proc_fd, kind)
+        })
+        .collect()
+}
+
 /// Blocks until the spawn core's status has said all it will: a failure record, or the end.
 #[cfg(target_os = "linux")]
 pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> crate::child::spawn::fork_exec::Progress {

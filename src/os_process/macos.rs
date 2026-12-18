@@ -23,6 +23,7 @@ use crate::signal::{Sent, Sig};
 use kqueue::{Kqueue, Subscription};
 
 pub(crate) mod child;
+pub(crate) mod fd_walk;
 pub(crate) mod kqueue;
 
 unsafe extern "C" {

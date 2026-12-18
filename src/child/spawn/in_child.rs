@@ -11,12 +11,15 @@
 //! 5. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
 //!    write would then miss, silently downgrading `CgroupV2` to a process group, or put a stray "0"
 //!    into the caller's descriptor;
-//! 6. keep the fd marker open across `exec` (macOS);
-//! 7. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
-//! 8. macOS, a start-suspended spawn only: the exec, last (`SuspendedExec`);
-//! 9. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
-//!    descriptors the `execve` would, so it runs after every step that uses one, and waits for the
-//!    release.
+//! 6. `Command::close_fds`: every descriptor from 3 up close-on-exec, none closed (`FdListing`). The
+//!    steps after it clear the flag on exactly what the child keeps (a `dup2` of a descriptor onto its
+//!    own number would leave it set);
+//! 7. keep the fd marker open across `exec` (macOS);
+//! 8. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
+//! 9. macOS, a start-suspended spawn only: the exec, last (`SuspendedExec`);
+//! 10. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
+//!     descriptors the `execve` would, so it runs after every step that uses one, and waits for the
+//!     release.
 //!
 //! On Linux the first step that fails is a record on the core's status channel, whose write end is on
 //! none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`); cgroup self-placement reports
@@ -45,6 +48,12 @@ use super::fork_exec::Reporter;
 use super::hold::HoldStep;
 #[cfg(target_os = "macos")]
 use super::program::Program;
+#[cfg(target_os = "linux")]
+use crate::os_process::linux::fd_walk::SpawnProc;
+#[cfg(target_os = "linux")]
+pub(crate) use crate::os_process::linux::fd_walk::{FdListing, MarkFailure};
+#[cfg(target_os = "macos")]
+pub(crate) use crate::os_process::macos::fd_walk::{FdListing, MarkFailure};
 
 /// The in-child steps of one spawn. Every field is made in the parent, so running them allocates
 /// nothing.
@@ -64,6 +73,7 @@ pub(crate) struct InChild {
     /// Linux: the `cgroup.procs` descriptor, and whether a failed write ends the child.
     #[cfg(target_os = "linux")]
     placement: Option<(RawFd, bool)>,
+    close_inherited: Option<FdListing>,
     #[cfg(target_os = "macos")]
     preserved: Vec<OwnedFd>,
     fd_map: Option<fd_map::Plan>,
@@ -87,6 +97,14 @@ pub(crate) enum Step {
     Session,
     #[cfg(target_os = "linux")]
     Placement,
+    /// The mark of `Command::close_fds`, which failed so.
+    CloseInherited(
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(dead_code, reason = "only the Linux spawn reports which step failed")
+        )]
+        MarkFailure,
+    ),
     #[cfg(target_os = "macos")]
     Preserve,
     FdMap,
@@ -162,6 +180,26 @@ impl InChild {
         self.placement = Some((procs_fd, refusing));
     }
 
+    /// Mark every descriptor from 3 up close-on-exec through `listing` (`Command::close_fds`).
+    pub(crate) fn close_inherited(&mut self, listing: FdListing) {
+        debug_assert!(self.close_inherited.is_none(), "a spawn marks its descriptors once");
+        self.close_inherited = Some(listing);
+    }
+
+    /// Linux: the close-inherited step's `/proc`, or why it could not be opened. `None` without the
+    /// step.
+    #[cfg(target_os = "linux")]
+    pub(super) fn listing_proc(&self) -> Option<&SpawnProc> {
+        self.close_inherited.as_ref().map(FdListing::proc)
+    }
+
+    /// Linux: why the close-inherited step cannot walk `/proc/self/fd` where `close_range` is refused:
+    /// its `/proc` could not be opened. `None` with a `/proc`, or without the step.
+    #[cfg(target_os = "linux")]
+    pub(super) fn unlistable(&self) -> Option<&std::sync::Arc<crate::identity::ViewUnreadable>> {
+        self.listing_proc()?.as_ref().err()
+    }
+
     /// Keep `fd` open across `exec` at its own number, in the child only.
     #[cfg(target_os = "macos")]
     pub(crate) fn preserve(&mut self, fd: OwnedFd) {
@@ -207,6 +245,7 @@ impl InChild {
         let Self {
             enter,
             session,
+            close_inherited,
             #[cfg(target_os = "macos")]
             preserved,
             fd_map,
@@ -217,7 +256,7 @@ impl InChild {
         let other = preserved.is_empty() && exec.is_none();
         #[cfg(not(target_os = "macos"))]
         let other = true;
-        enter.is_none() && !session && other && fd_map.is_none()
+        enter.is_none() && !session && close_inherited.is_none() && other && fd_map.is_none()
     }
 
     /// Runs in the forked child: every step in the module's order, stopping at the first failure, which
@@ -263,6 +302,11 @@ impl InChild {
             // SAFETY: this is the forked child, and `place`'s caller keeps the descriptor open.
             unsafe { crate::containment::cgroup::placement_step(procs_fd, refusing, reporter) }
                 .map_err(|error| Step::Placement.failed(error))?;
+        }
+        if let Some(listing) = &self.close_inherited {
+            // SAFETY: this is the forked child.
+            unsafe { listing.mark_inherited() }
+                .map_err(|failed| Step::CloseInherited(failed).failed(io::Error::from_raw_os_error(failed.errno)))?;
         }
         #[cfg(target_os = "macos")]
         fd_map::preserve(&self.preserved).map_err(|error| Step::Preserve.failed(error))?;
@@ -466,3 +510,7 @@ pub(super) fn exit_code(started: &super::fork_spawn::Started) -> Option<i32> {
 #[cfg(test)]
 #[path = "in_child_tests.rs"]
 mod in_child_tests;
+
+#[cfg(test)]
+#[path = "close_inherited_tests.rs"]
+mod close_inherited_tests;

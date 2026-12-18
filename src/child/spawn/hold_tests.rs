@@ -37,7 +37,14 @@ type After<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 
 /// The hold of `program`'s spawn, opened as the spawn opens it, with no fd map.
 fn opened(program: &Program) -> (OwnedFd, HoldStep) {
-    open(&HostKernel, &[], program, hold_kind(Call::Dup3)).expect("open the hold")
+    open(
+        &HostKernel,
+        crate::os_process::linux::fd_walk::open_spawn_proc(&HostKernel, &[]).expect("move /proc"),
+        &[],
+        program,
+        hold_kind(Call::Dup3),
+    )
+    .expect("open the hold")
 }
 
 /// The held spawn of `program` through `fork`, under `spawn_lock`: `before`, the hold, then `after`.
@@ -398,7 +405,7 @@ fn a_failed_exec_after_release_is_the_error_spawn_gives() {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
-    let spawn_gives = fork_spawn::failed(pid, Failure::Exec(libc::ENOENT));
+    let spawn_gives = fork_spawn::failed(pid, Failure::Exec(libc::ENOENT), None);
     match (&cause, &spawn_gives) {
         (Error::Io(cause), Error::Io(spawn_gives)) => {
             assert_eq!(cause.raw_os_error(), Some(libc::ENOENT), "{cause}");
@@ -671,7 +678,7 @@ fn assert_refused(wait: &mut ExecWait, pid: u32, call: Call) {
         kind: hold_kind(call),
         value: libc::EPERM as u16,
     });
-    let spawn_gives = fork_spawn::failed(pid, refused);
+    let spawn_gives = fork_spawn::failed(pid, refused, None);
     assert_eq!(
         crate::error::Report(&cause).to_string(),
         crate::error::Report(&spawn_gives).to_string()

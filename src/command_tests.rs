@@ -744,9 +744,9 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// cwd, containment, kill-on-drop, creation flags and lookup policy and the report it is given, and starts with no
-/// elevation request, executable or fd-marker suppression. Its argument source and environment are
-/// the ones passed in, not the caller's.
+/// cwd, containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
+/// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source
+/// and environment are the ones passed in, not the caller's.
 ///
 /// Mutants: the construction drops or defaults any one of those fields, or carries the caller's
 /// elevation request, executable or fd-marker suppression.
@@ -762,6 +762,7 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     cmd.kill_on_drop(false);
     cmd.no_window();
     cmd.on_lookup_error(crate::lookup::ErrorPolicy::PASS_OVER_ANY);
+    cmd.close_fds();
     #[cfg(windows)]
     cmd.detached().creation_flags(0x1);
     cmd.elevate();
@@ -788,6 +789,7 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     assert_eq!(derived.contain_request().mode, Some(ContainMode::Strongest));
     assert_eq!(derived.contain_request().nesting, Nesting::Opaque);
     assert!(!derived.kill_on_drop_flag());
+    assert!(derived.closes_fds(), "the program gets the caller's close_fds");
     assert_eq!(derived.flags_request(), cmd.flags_request());
     assert!(derived.flags_request().no_window);
     assert_eq!(derived.lookup_policy(), &crate::lookup::ErrorPolicy::PASS_OVER_ANY);

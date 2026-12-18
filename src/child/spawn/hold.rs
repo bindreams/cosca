@@ -27,6 +27,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
@@ -37,9 +38,9 @@ use super::fork_spawn;
 use super::program::Program;
 use crate::above_stdio::{above_stdio_avoiding, above_stdio_keeping};
 use crate::error::{io_context, Error};
-use crate::identity::{FailedCall, Kernel, ProcDir, ViewUnreadable};
+use crate::identity::{FailedCall, Kernel, ProcDir};
 use crate::os_process::drive::{Step, Waitable};
-use crate::os_process::linux::fd_walk::{close_listed, Closing, WalkCall};
+use crate::os_process::linux::fd_walk::{close_listed, Closing, SpawnProc, WalkCall};
 use crate::os_process::WaitFor;
 
 /// What a refusal of this step's needs names: the request that needs them.
@@ -58,7 +59,7 @@ pub(crate) struct HoldStep {
     /// This process, as the child polls it for its end.
     this_process: OwnedFd,
     /// `/proc`, through which the child lists its own descriptors.
-    proc: ProcDir,
+    proc: Arc<ProcDir>,
     /// The descriptor the program's path names ([`exec_through`]), which the hold leaves open.
     exec_through: Option<RawFd>,
     /// The step failure kind of a `dup3` that fails after the channel's send.
@@ -138,13 +139,15 @@ pub(crate) struct HoldFailure {
 }
 
 /// Opens what the hold of `program`'s spawn needs (module docs), off the numbers in `keep_off` that the
-/// fd map `dup2`s onto, and returns this process's end of the gate beside the step. `dup3_kind` is the
-/// step failure kind the child writes for a `dup3` that fails after the channel's send.
+/// fd map `dup2`s onto, and returns this process's end of the gate beside the step. `proc` is the
+/// spawn's, already off those numbers. `dup3_kind` is the step failure kind the child writes for a
+/// `dup3` that fails after the channel's send.
 ///
 /// A refused `pidfd_open` or `/proc` is `Unsupported`, naming the request; any other failure is
 /// [`Error::Io`]. No child exists yet.
 pub(crate) fn open(
     kernel: &dyn Kernel,
+    proc: SpawnProc,
     keep_off: &[RawFd],
     program: &Program,
     dup3_kind: u8,
@@ -169,19 +172,13 @@ pub(crate) fn open(
                 .unsupported(OP)
                 .unwrap_or_else(|| Error::Io(io_context("pidfd_open of this process", errno.into())))
         })?;
-    let proc = kernel.open_proc().map_err(|failure| {
-        let view = ViewUnreadable::from(failure);
-        match view.unsupported(OP) {
-            Some(refused) => refused,
-            None => Error::Io(io_context(
-                "opening /proc, which the held child lists to close its descriptors",
-                io::Error::other(view),
-            )),
-        }
+    let proc = proc.map_err(|view| match view.unsupported(OP) {
+        Some(refused) => refused,
+        None => Error::Io(io_context(
+            "opening /proc, which the held child lists to close its descriptors",
+            io::Error::other(view),
+        )),
     })?;
-    let proc = proc
-        .moved_off(&keep_off)
-        .map_err(|e| Error::Io(io_context("moving the /proc handle", e)))?;
     let step = HoldStep {
         gate: moved(child, "the held child's gate")?,
         this_process: moved(this_process, "the pidfd of this process")?,
@@ -507,7 +504,7 @@ impl Waitable for ExecWait {
 
     fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
         Ok(match self.status.progress() {
-            Ok(Progress::Failed(failure)) => Step::Done(Err(fork_spawn::failed(self.pid, failure))),
+            Ok(Progress::Failed(failure)) => Step::Done(Err(fork_spawn::failed(self.pid, failure, None))),
             // The `execve` happened, or the child was killed between its ready record and the `execve`.
             Ok(Progress::Ended { ready: true }) => Step::Done(Ok(())),
             Ok(Progress::Ended { ready: false }) => Step::Done(Err(fork_spawn::died_before_exec(self.pid))),

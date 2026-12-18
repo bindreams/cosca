@@ -235,6 +235,13 @@ fn is_empty_counts_every_step() {
 
     #[cfg(target_os = "macos")]
     {
+        let mut steps = InChild::default();
+        steps.close_inherited(crate::os_process::macos::fd_walk::FdListing::open().expect("open /dev/fd"));
+        assert!(!steps.is_empty(), "is_empty ignores the close-inherited step");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
         let mut cmd = crate::Command::new();
         cmd.args(["/usr/bin/true"]);
         let exec = crate::child::spawn::invocation(&cmd)
@@ -356,4 +363,51 @@ fn a_held_child_runs_every_step_before_its_hold() {
     mapped_read.read_to_string(&mut mapped).expect("read the mapped pipe");
     assert_eq!(mapped, "mapped\n", "the fd map lands the pipe on fd {mapped_fd}");
     assert_eq!(crate::test_support::exit_status(&child), 0);
+}
+
+/// A mapping whose source already sits on its target number keeps its descriptor across the mark: the
+/// map clears the flag the mark set, in place.
+///
+/// Mutant: the mark runs after the fd map (the mapped descriptor closes at `exec`).
+#[skuld::test]
+fn a_mapping_on_its_own_number_survives_the_mark() {
+    #[cfg(target_os = "linux")]
+    use crate::os_process::linux::fd_walk::FdListing;
+    #[cfg(target_os = "macos")]
+    use crate::os_process::macos::fd_walk::FdListing;
+
+    let (mut mapped_read, mapped_write) = std::io::pipe().expect("pipe");
+    let mapped_fd = mapped_write.as_raw_fd();
+    let script = format!("echo mapped >&{mapped_fd}");
+    let add = |steps: &mut InChild| {
+        fd_map::install(steps, BTreeMap::from([(mapped_fd, OwnedFd::from(mapped_write))]))
+            .expect("install the mapping");
+        #[cfg(target_os = "linux")]
+        let listing = FdListing::open(&crate::identity::HostKernel, &[]);
+        #[cfg(target_os = "macos")]
+        let listing = FdListing::open();
+        steps.close_inherited(listing.expect("the listing"));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mut steps = InChild::default();
+        add(&mut steps);
+        let started = super::spawn_sh(&script, &mut steps).expect("spawn");
+        // The parent's copy: the pipe reads EOF once the child is done with its own.
+        drop(steps);
+        assert_eq!(super::exit_code(&started), Some(0));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        super::register_alone(&mut cmd, add);
+        let mut child = crate::test_child::StdChild::spawn(&mut cmd);
+        let status = child.wait().expect("wait");
+        drop(cmd);
+        assert!(status.success(), "{status:?}");
+    }
+    let mut mapped = String::new();
+    mapped_read.read_to_string(&mut mapped).expect("read the mapped pipe");
+    assert_eq!(mapped, "mapped\n", "the mapping on fd {mapped_fd} reaches the program");
 }

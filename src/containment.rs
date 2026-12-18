@@ -93,10 +93,11 @@ pub enum Containment {
     ///
     /// Naive-child containment, not a sandbox. A member leaves the set by closing the
     /// descriptor, by being spawned through a path that scrubs inherited descriptors (Python's
-    /// `subprocess`, Node's `child_process`, `POSIX_SPAWN_CLOEXEC_DEFAULT`), by changing
-    /// credentials (e.g. `exec`ing a setuid binary makes its fd table unqueryable), or by being
-    /// otherwise unqueryable — a holder whose identity or fd table the OS refuses to report is
-    /// left running rather than signalled blind. The marker descriptor is inherited-only, not
+    /// `subprocess`, Node's `child_process`, `POSIX_SPAWN_CLOEXEC_DEFAULT`,
+    /// [`Command::close_fds`](crate::Command::close_fds)), by changing credentials (e.g.
+    /// `exec`ing a setuid binary makes its fd table unqueryable), or by being otherwise
+    /// unqueryable — a holder whose identity or fd table the OS refuses to report is left running
+    /// rather than signalled blind. The marker descriptor is inherited-only, not
     /// an IPC channel: a member that writes to it blocks (nothing drains it), and after
     /// `detach()` a write raises `SIGPIPE` instead. A spawn elevated THROUGH a `sudo`/`doas`/
     /// `pkexec` wrapper never reports this variant, since that wrapper closes every descriptor

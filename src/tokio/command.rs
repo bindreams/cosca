@@ -101,6 +101,11 @@ impl Command {
         self.inner.env_clear();
         self
     }
+    /// Mirrors [`cosca::Command::close_fds`](crate::Command::close_fds) — see there.
+    pub fn close_fds(&mut self) -> &mut Command {
+        self.inner.close_fds();
+        self
+    }
     pub fn current_dir(&mut self, dir: impl Into<std::path::PathBuf>) -> &mut Command {
         self.inner.current_dir(dir);
         self

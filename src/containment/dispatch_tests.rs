@@ -583,19 +583,28 @@ fn session_of(pid: libc::pid_t) -> libc::pid_t {
     sid
 }
 
-/// Spawns a held blocker with `mode` from a process whose environment carries the nesting marker,
-/// asserts it reports `expected`, ends it, and returns its pid and the session it was in, both read
-/// while it was held. Run only in a fixture re-exec: the marker is process-wide, and
-/// [`run_fixture_with_cwd`](crate::test_child::run_fixture_with_cwd) gives it to the fixture alone.
+/// Spawns a held blocker with `mode`, and with `close_fds()` if `close_fds`, from a process whose
+/// environment carries the nesting marker, asserts it reports `expected`, ends it, and returns its pid
+/// and the session it was in, both read while it was held. Run only in a fixture re-exec: the marker is
+/// process-wide, and [`run_fixture_with_cwd`](crate::test_child::run_fixture_with_cwd) gives it to the
+/// fixture alone.
 #[cfg(unix)]
 fn nested_blocker_session(
     mode: crate::containment::ContainMode,
+    close_fds: bool,
     expected: crate::containment::Containment,
 ) -> (libc::pid_t, libc::pid_t) {
     let (child, stdin) = crate::test_child::held_blocker(crate::Stdio::null(), Console::Hidden, |cmd| {
         cmd.contain_with(mode);
+        if close_fds {
+            cmd.close_fds();
+        }
     });
-    assert_eq!(child.containment(), expected, "a nested {mode:?} spawn");
+    assert_eq!(
+        child.containment(),
+        expected,
+        "a nested {mode:?} spawn, close_fds: {close_fds}"
+    );
     let pid = child.pid() as libc::pid_t;
     let sid = session_of(pid);
     drop(stdin);
@@ -630,14 +639,14 @@ fn fixture_nested_session_spawn_leads_its_own_session() {
     let expected = crate::containment::Containment::FdMarker;
     #[cfg(not(target_os = "macos"))]
     let expected = crate::containment::Containment::Session;
-    let (pid, sid) = nested_blocker_session(crate::containment::ContainMode::Session, expected);
+    let (pid, sid) = nested_blocker_session(crate::containment::ContainMode::Session, false, expected);
     assert_eq!(sid, pid, "the nested Session child leads its own session");
 }
 
 /// A `Strongest` spawn under a root that marks its descendants stays in the caller's session (it joins
-/// the ancestor's tree and sets up nothing), and is `Delegated`.
+/// the ancestor's tree and sets up nothing), and is `Delegated`, with `close_fds()` or without.
 ///
-/// Mutant: a nested spawn of any mode calls `setsid`.
+/// Mutants: a nested spawn of any mode calls `setsid`; a nested `close_fds()` spawn is a root.
 #[cfg(unix)]
 #[skuld::test]
 fn nested_strongest_spawn_stays_in_the_callers_session() {
@@ -656,15 +665,18 @@ fn fixture_nested_strongest_spawn_stays_in_the_callers_session() {
     if crate::test_child::expected_cwd(crate::containment::NESTED_ENV).is_none() {
         return; // picked up by an ordinary suite run: inert
     }
-    let (_, sid) = nested_blocker_session(
-        crate::containment::ContainMode::Strongest,
-        crate::containment::Containment::Delegated,
-    );
-    assert_eq!(
-        sid,
-        session_of(0),
-        "the nested Strongest child is in the caller's session"
-    );
+    for close_fds in [false, true] {
+        let (_, sid) = nested_blocker_session(
+            crate::containment::ContainMode::Strongest,
+            close_fds,
+            crate::containment::Containment::Delegated,
+        );
+        assert_eq!(
+            sid,
+            session_of(0),
+            "the nested Strongest child is in the caller's session, close_fds: {close_fds}"
+        );
+    }
 }
 
 /// Whether the child of a `Session` spawn with `nesting`, made from a process whose environment carries

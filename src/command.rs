@@ -35,6 +35,8 @@ pub struct Command {
     cwd: Option<PathBuf>,
     kill_on_drop: bool,
     contain: ContainRequest,
+    /// [`Command::close_fds`] was called.
+    closes_fds: bool,
     elevation: crate::elevation::ElevationRequest,
     fd_marker_suppressed: bool,
     /// What an elevation-derived spawn achieved. A failed spawn's teardown reads its front from this
@@ -98,6 +100,7 @@ impl Default for Command {
             cwd: None,
             kill_on_drop: true,
             contain: ContainRequest::default(),
+            closes_fds: false,
             elevation: crate::elevation::ElevationRequest::default(),
             fd_marker_suppressed: false,
             elevation_report: None,
@@ -212,19 +215,20 @@ impl Command {
     /// `std::env::current_exe()?.with_file_name("helper.exe")` to reach the app directory
     /// explicitly.
     ///
-    /// **The rule follows the BACKEND, not this setter.** A [`fd`](Self::fd) mapping a descriptor >= 3, or
-    /// [`raw_executable`](Self::raw_executable), also routes an unelevated Windows spawn through the raw
-    /// backend, so `Command::new().arg("sub/helper").fd(3, ..)` is resolved by everything described here —
-    /// against the CHILD's working directory ([`current_dir`](Self::current_dir) when set) — even with no
-    /// `executable` set at all. (`raw_executable` itself does not add a second bare-name search: its image is
+    /// **The rule follows the BACKEND, not this setter.** A [`fd`](Self::fd) mapping a descriptor >= 3,
+    /// [`raw_executable`](Self::raw_executable) or [`close_fds`](Self::close_fds) also routes a
+    /// Windows spawn through the raw backend, so `Command::new().arg("sub/helper").fd(3, ..)` is
+    /// resolved by everything described here — against the CHILD's working directory
+    /// ([`current_dir`](Self::current_dir) when set) — even with no `executable` set at all. (`raw_executable` itself does not add a second bare-name search: its image is
     /// completed rather than searched — see its own doc — so this rule has nothing to resolve for it; it
     /// matters here only as a second way to land on the raw backend.) [`elevate`](Self::elevate)
-    /// refuses `executable` and `raw_executable` (see "Elevation" below) and cannot map fd >= 3, so
-    /// an elevated spawn never reaches this rule.
+    /// refuses `executable` and `raw_executable` (see "Elevation" below) and cannot map fd >= 3, so a
+    /// spawn launched through UAC never reaches this rule. Where this process is already elevated,
+    /// `elevate` makes an ordinary spawn, which `close_fds` routes here.
     ///
-    /// **An UNELEVATED spawn that reaches neither trigger — no `executable`/`raw_executable`, no `fd` mapping a
-    /// descriptor >= 3 — stays on the DEFAULT Windows backend, `std::process::Command`, and none
-    /// of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
+    /// **A spawn that is not launched through UAC and reaches no trigger — no
+    /// `executable`/`raw_executable`, no `close_fds`, no `fd` mapping a descriptor >= 3 — stays on the
+    /// DEFAULT Windows backend, `std::process::Command`, and none of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
     /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
     /// above — DOES search the app directory.
     ///
@@ -434,9 +438,10 @@ impl Command {
     /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. These searches are
     /// not cosca's, and ignore it too:
     ///
-    /// - on Windows, the program of an unelevated spawn that sets neither
-    ///   [`executable`](Self::executable) nor [`raw_executable`](Self::raw_executable) and maps no
-    ///   descriptor from 3 up: std spawns it, and searches by its own rules;
+    /// - on Windows, the program of a spawn that is not launched through UAC and sets none of
+    ///   [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) and
+    ///   [`close_fds`](Self::close_fds) and maps no descriptor from 3 up: std spawns it, and searches
+    ///   by its own rules;
     /// - the elevated program, which the front (`sudo`, `doas`, `pkexec`, `osascript`, and on Windows
     ///   the consent launch) looks up itself.
     pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
@@ -571,6 +576,50 @@ impl Command {
 
     pub fn env_clear(&mut self) -> &mut Command {
         self.env_ops.push(EnvOp::Clear);
+        self
+    }
+
+    /// Give a POSIX child only its stdio (0 to 2), its [`fd`](Self::fd) mappings and, on macOS, its
+    /// own fd marker. Every other descriptor is marked close-on-exec in the child and closes at its
+    /// `exec`; none is closed in this process. Without it, every descriptor without `FD_CLOEXEC`
+    /// reaches the child, as POSIX inherits them.
+    ///
+    /// - **Windows:** the child gets only the handles it is handed (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`),
+    ///   which only cosca's own spawn route does, so this puts the spawn on it. cosca's search finds the
+    ///   program, with no app directory and no current directory
+    ///   ([`on_lookup_error`](Self::on_lookup_error)), and the child gets the spawn's one environment
+    ///   snapshot.
+    /// - **Linux:** `close_range(CLOSE_RANGE_CLOEXEC)` (5.11), and where that is refused (an older
+    ///   kernel, a seccomp filter), a walk of the child's `/proc/self/fd`. Where the host refuses both,
+    ///   the spawn fails with [`Error::Unsupported`] naming both; where `/proc` cannot be used for
+    ///   another reason, or the walk fails, with [`Error::Io`] naming what failed. The program does not
+    ///   run.
+    /// - **macOS:** a walk of `/dev/fd`, opened before the fork; a spawn that cannot open it fails
+    ///   with [`Error::Io`] naming it, and no child is made. A walk that fails in the child fails the
+    ///   spawn with its OS error, and the program does not run.
+    /// - **Elevated:** accepted. A `sudo`, `doas` or `pkexec` front already closes descriptors from 3
+    ///   up.
+    /// - **A program reached through a descriptor** (`raw_executable("/dev/fd/N")`): map `N` with
+    ///   [`fd`](Self::fd). An ordinary spawn's `exec` opens the path before it closes `N`, but a `#!`
+    ///   script's interpreter opens it again, after. A held spawn keeps an unmapped `N` only for the
+    ///   forms `/proc/self/fd/N`, `/proc/thread-self/fd/N` and `/dev/fd/N`.
+    /// - **Containment:** this changes what the child holds, not whose tree it is in:
+    ///   [`containment`](crate::Child::containment) answers what it would without it. A child that
+    ///   is the root of its own macOS tree keeps its own marker. Inside an enclosing macOS
+    ///   fd-marker tree the child drops that tree's marker. That tree then holds it, and everything
+    ///   started below it, by its process group, where it has one, and by parent pid from its root.
+    ///   A process below it that is in neither is outside the tree: one that called `setsid` and
+    ///   whose parent has exited, or, under [`TreeWalk`](crate::ContainMode::TreeWalk), any whose
+    ///   parent has exited. So is every one of them once something else has reaped the root. The
+    ///   enclosing tree's [`wait_tree`](crate::Child::wait_tree) watches the marker alone, so it
+    ///   can answer [`AllMarkersClosed`](crate::containment::TreeDrain::AllMarkersClosed) while
+    ///   they run, and the grace of its
+    ///   [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) ends when the last
+    ///   process with the marker exits. For a tree of its own inside another, use
+    ///   [`ContainMode::Session`](crate::ContainMode::Session). On Linux and Windows no containment
+    ///   is held by a descriptor in the child.
+    pub fn close_fds(&mut self) -> &mut Command {
+        self.closes_fds = true;
         self
     }
 
@@ -1146,10 +1195,10 @@ impl Command {
     /// arm sets its own, and the POSIX arms sanitize theirs), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
-    /// cwd, containment, kill-on-drop, the creation flags and the lookup policy. It leaves the elevation request off,
-    /// so spawning it cannot elevate again, and the executable, the held files and the fd-marker
-    /// suppression at their defaults: an elevation refuses a caller's `executable`, and only a
-    /// wrapper's command is given the others.
+    /// cwd, containment, kill-on-drop, `close_fds`, the creation flags and the lookup policy. It leaves
+    /// the elevation request off, so spawning it cannot elevate again, and the executable, the held files
+    /// and the fd-marker suppression at their defaults: an elevation refuses a caller's `executable`, and
+    /// only a wrapper's command is given the others.
     pub(crate) fn derive_for_elevation(
         &mut self,
         input: CommandInput,
@@ -1164,6 +1213,7 @@ impl Command {
             cwd: self.cwd.clone(),
             kill_on_drop: self.kill_on_drop,
             contain: self.contain,
+            closes_fds: self.closes_fds,
             elevation: crate::elevation::ElevationRequest::default(),
             fd_marker_suppressed: false,
             elevation_report: Some(report),
@@ -1191,6 +1241,11 @@ impl Command {
 
     pub(crate) fn cwd(&self) -> Option<&Path> {
         self.cwd.as_deref()
+    }
+
+    /// [`Command::close_fds`] was called.
+    pub(crate) fn closes_fds(&self) -> bool {
+        self.closes_fds
     }
 
     pub(crate) fn kill_on_drop_flag(&self) -> bool {

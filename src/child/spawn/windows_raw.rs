@@ -96,7 +96,7 @@ use crate::stdio::{Fd, ResolvedStdio};
 /// through the MSVCRT `lpReserved2` table), contained (Job Object / TreeWalk) or uncontained.
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
-/// come after it started. The child has no elevation report: elevated commands never route here.
+/// come after it started. The child carries `elevation`, the report of an already-elevated continuation.
 /// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the routes split.
 pub(crate) fn spawn_raw(
     cmd: &Command,
@@ -104,6 +104,7 @@ pub(crate) fn spawn_raw(
     fds: BTreeMap<Fd, ResolvedStdio>,
     kill_on_drop: bool,
     policy: SpawnPolicy,
+    elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
     // .bat/.cmd rejected on the raw program token BEFORE resolution, so a bad/nonexistent batch
@@ -204,7 +205,7 @@ pub(crate) fn spawn_raw(
         frozen: cmd.flags_request().suspended.is_some(),
         kernel: std::sync::Arc::clone(&kernel),
     };
-    let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), None);
+    let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), elevation);
     let raw_handle = owned.os_handle().as_raw_handle();
     let (resolved, cause, mut why) = resolve_identity(owned.kernel(), pid, &owned);
     let id = crate::child::spawn::windows_identity_or_keep(pid, resolved, cause, &mut why);

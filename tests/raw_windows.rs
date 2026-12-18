@@ -660,6 +660,25 @@ fn an_unlisted_inheritable_handle_does_not_reach_the_child() {
 }
 
 #[cfg(windows)]
+/// A `close_fds()` command that would otherwise take the std route (no `executable()`, no fd from 3 up)
+/// lists no unlisted handle. Same probe as above.
+/// Mutant: `routes_to_raw_backend` ignores `closes_fds()`.
+#[skuld::test]
+fn an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable() {
+    let (mut reader, writer) = common::inheritable_pipe();
+    let value = std::os::windows::io::AsRawHandle::as_raw_handle(&writer) as usize;
+    let mut c = common::command(common::Console::Hidden);
+    c.args([common::testbin(), "write-handle", &format!("{value:x}")])
+        .close_fds();
+    let child = c.spawn().expect("spawn");
+    drop(writer);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");
+    child.wait().unwrap();
+    assert_eq!(got, b"", "the child inherited the unlisted handle {value:x}");
+}
+
+#[cfg(windows)]
 /// A child end left inheritable after a spawn would reach any spawner in this process that passes
 /// `bInheritHandles` TRUE with no list. After one spawn per kind of child end
 /// (`child_end_kinds`), this process holds no inheritable handle it did not hold before, with the

@@ -572,6 +572,9 @@ pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std
 /// backend rather than std? Its one router is `spawn_reported`, which `cosca::tokio` reaches by
 /// running the sync spawn on the blocking pool.
 ///
+/// A `close_fds()` command routes to raw too: std's `CreateProcessW` passes every inheritable
+/// handle, and only the raw backend hands the child just the handles it lists.
+///
 /// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.fds()`; after the take the
 /// map is empty and the fd term silently evaluates false.
 ///
@@ -580,6 +583,14 @@ pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std
 /// argv legs (an argv-only command reports the same `argv[0]` whichever backend spawned it).
 #[cfg(windows)]
 pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
+    refused_with_elevation(cmd) || cmd.closes_fds()
+}
+
+/// Whether `cmd` asks for what the Windows elevation refuses, so that no command with an elevation
+/// report does: `executable()` (`elevated_argv`) or a descriptor >= 3 (`reject_unsupported_config`).
+/// It reads `cmd.fds()`, as [`routes_to_raw_backend`] does: call it before the take.
+#[cfg(windows)]
+fn refused_with_elevation(cmd: &Command) -> bool {
     cmd.executable_path().is_some() || cmd.fds().keys().any(|slot| slot.raw() >= 3)
 }
 
@@ -720,6 +731,10 @@ fn spawn_reported<S: Start>(
     // descriptors would be dropped with no error and no panic.
     #[cfg(windows)]
     let to_raw_backend = routes_to_raw_backend(cmd);
+    #[cfg(windows)]
+    if let Some(report) = elevation.as_ref().filter(|_| refused_with_elevation(cmd)) {
+        unreachable!("an elevated command with fd >= 3 or `executable()`, which elevation refuses ({report:?})");
+    }
     let fds = std::mem::take(cmd.fds_mut());
 
     // Windows routing. The raw `CreateProcessW` backend owns the cases std cannot
@@ -728,13 +743,8 @@ fn spawn_reported<S: Start>(
     // CONTAINED children (Job Object / TreeWalk).
     #[cfg(windows)]
     if to_raw_backend {
-        if let Some(report) = &elevation {
-            unreachable!(
-                "an elevated command routed to the raw backend ({report:?}): the Windows elevation refuses \
-                 fd >= 3 (`reject_unsupported_config`) and `executable()` (`elevated_argv`)"
-            );
-        }
-        return windows_raw::spawn_raw(cmd, env, fds, kill_on_drop, policy, kernel)
+        // An already-elevated `close_fds()` spawn arrives here with its report.
+        return windows_raw::spawn_raw(cmd, env, fds, kill_on_drop, policy, elevation, kernel)
             .map(|child| (child, start.unheld()));
     }
     #[cfg(unix)]
@@ -754,6 +764,10 @@ fn spawn_reported<S: Start>(
         }
         exec
     };
+    #[cfg(target_os = "macos")]
+    if cmd.closes_fds() {
+        steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
+    }
     #[cfg(target_os = "macos")]
     let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
     #[cfg(windows)]
@@ -819,6 +833,12 @@ fn spawn_reported<S: Start>(
     let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
+        if cmd.closes_fds() {
+            // Off the numbers of the fd map, which `steps` holds by now: a hold lists through this
+            // `/proc` after the map.
+            let listing = in_child::FdListing::open(&*kernel, &steps.mapped_fds());
+            steps.close_inherited(listing.map_err(Error::Io).not_started()?);
+        }
         let contain = cmd.contain_request();
         let mut prepared = crate::containment::prepare(
             &mut steps,

@@ -582,6 +582,7 @@ fn an_unreadable_status_channel_is_a_started_spawn_with_a_warning() {
         handed,
         &mut status,
         None,
+        None,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -1237,7 +1238,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
             for refused in [false, true] {
                 let row = format!("{held:?}, {channel:?}, refused {refused}");
                 let want = expected(held, channel, refused);
-                let got = verdict(PID, held.outcome(), channel.progress(), kind, refused);
+                let got = verdict(PID, held.outcome(), channel.progress(), kind, refused, None);
                 match (&want, &got) {
                     (Expected::Started, Verdict::Started) => {}
                     (Expected::NotStarted(said, errno, past), Verdict::NotStarted(cause, got_past)) => {
@@ -1252,6 +1253,49 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 }
             }
         }
+    }
+}
+
+/// A failed call of the close-inherited step's walk is `Error::Io`, naming `close_fds` and the call, with
+/// its errno; a refused `openat2` is `Unsupported`, as the hold's is.
+///
+/// Mutants: two calls share a kind; a refused `openat2` is `Io`.
+#[skuld::test]
+fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
+    use super::fork_exec::Failure;
+    use super::StepFailure;
+    use crate::error::{first_os_code, Report};
+    use crate::os_process::linux::fd_walk::{MarkCall, WalkCall};
+
+    let of = |call, errno: i32| {
+        let failure = Failure::Step(StepFailure {
+            kind: super::mark_kind(call),
+            value: errno as u16,
+        });
+        super::failed(4_000_001, failure, None)
+    };
+    let calls = [
+        (MarkCall::Openat2, "openat2"),
+        (MarkCall::Walk(WalkCall::Getdents64), "getdents64"),
+        (MarkCall::Walk(WalkCall::Lseek), "lseek"),
+        (MarkCall::Walk(WalkCall::Fcntl), "fcntl"),
+    ];
+    for (call, name) in calls {
+        let err = of(call, libc::EMFILE);
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        let text = Report(&err).to_string();
+        assert!(
+            text.contains("Command::close_fds") && text.contains(name),
+            "{name}: {text}"
+        );
+        assert_eq!(first_os_code(&err), Some(libc::EMFILE), "{err:?}");
+    }
+    match of(MarkCall::Openat2, libc::EPERM) {
+        Error::Unsupported { op, detail, .. } => {
+            assert_eq!(op, "Command::close_fds");
+            assert!(detail.contains("openat2"), "{detail}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
     }
 }
 

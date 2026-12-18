@@ -35,6 +35,7 @@
 
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 
 use super::fork_exec::{self, CloneOptions, Failure, Handlers, Progress, SpawnError, Spawned, Status, StepFailure};
 use super::hold::{HeldOutcome, Hold};
@@ -47,7 +48,8 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::error::{io_context, Error};
-use crate::identity::{Kernel, SpawnKernel};
+use crate::identity::{FailedCall, Kernel, SpawnKernel, ViewUnreadable};
+use crate::os_process::linux::fd_walk::{open_spawn_proc, MarkCall, WalkCall};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
@@ -68,6 +70,20 @@ pub(crate) const fn hold_kind(call: hold::Call) -> u8 {
         hold::Call::Dup3 => 9,
         hold::Call::Poll => 10,
         hold::Call::Recv => 11,
+    }
+}
+
+/// Step failure kind: `close_range` was refused and there is no `/proc` to walk; the value is its errno.
+const KIND_CLOSE_UNLISTED: u8 = 12;
+
+/// The kind of step failure of the close-inherited step's `call`: one kind per call, after the hold's.
+const fn mark_kind(call: MarkCall) -> u8 {
+    match call {
+        MarkCall::CloseRange => KIND_CLOSE_UNLISTED,
+        MarkCall::Openat2 => 13,
+        MarkCall::Walk(WalkCall::Getdents64) => 14,
+        MarkCall::Walk(WalkCall::Lseek) => 15,
+        MarkCall::Walk(WalkCall::Fcntl) => 16,
     }
 }
 
@@ -133,7 +149,7 @@ pub(super) fn start_via(
         )
     };
     match spawned {
-        Ok(Spawned { child, mut status }) => conclude(child, &mut status, None, kernel, on_failure),
+        Ok(Spawned { child, mut status }) => conclude(child, &mut status, None, steps.unlistable(), kernel, on_failure),
         Err(error) => Err(SpawnFailure::NotStarted(not_spawned(error))),
     }
 }
@@ -179,10 +195,18 @@ pub(super) fn start_held_via(
             STEP_EXIT,
         )
     };
+    let unlistable = steps.unlistable().cloned();
     drop(steps);
     drop(lock);
     let Spawned { child, mut status } = spawned.map_err(|error| SpawnFailure::NotStarted(not_spawned(error)))?;
-    let started = conclude(child, &mut status, Some(gate.as_fd()), kernel, on_failure)?;
+    let started = conclude(
+        child,
+        &mut status,
+        Some(gate.as_fd()),
+        unlistable.as_ref(),
+        kernel,
+        on_failure,
+    )?;
     let hold = Hold::new(gate, status, started.pid);
     Ok((started, hold))
 }
@@ -217,11 +241,17 @@ impl super::Start for Held {
 }
 
 /// Readies `steps` to hold the child of `program`'s spawn before its `execve`, as their last step
-/// ([`hold`]): the gate, a pidfd of this process and `/proc` are opened here, off the fd map's numbers. `steps` owns the child's ends of
-/// them, so dropping it closes them in this process. Returns this process's end of the gate. A failure
-/// is the spawn's, before any child: `Unsupported` for a refused `pidfd_open` or `/proc`.
+/// ([`hold`]): the gate and a pidfd of this process are opened here, off the fd map's numbers, beside
+/// `/proc` (the close-inherited step's, if `steps` has one, else opened here). `steps` owns the child's
+/// ends of them, so dropping it closes them in this process. Returns this process's end of the gate. A
+/// failure is the spawn's, before any child: `Unsupported` for a refused `pidfd_open` or `/proc`.
 pub(super) fn prepare_hold(kernel: &dyn Kernel, steps: &mut InChild, program: &Program) -> Result<OwnedFd, Error> {
-    let (gate, step) = hold::open(kernel, &steps.mapped_fds(), program, hold_kind(hold::Call::Dup3))?;
+    let keep_off = steps.mapped_fds();
+    let proc = match steps.listing_proc() {
+        Some(proc) => proc.clone(),
+        None => open_spawn_proc(kernel, &keep_off).map_err(Error::Io)?,
+    };
+    let (gate, step) = hold::open(kernel, proc, &keep_off, program, hold_kind(hold::Call::Dup3))?;
     steps.hold(step);
     Ok(gate)
 }
@@ -232,6 +262,7 @@ fn step_failure(failed: StepError) -> StepFailure {
         kind: match failed.step {
             Step::Placement => KIND_PLACEMENT,
             Step::Hold(call) => hold_kind(call),
+            Step::CloseInherited(failed) => mark_kind(failed.call),
             _ => KIND_STEP,
         },
         // An error with no errno is an `EINVAL`.
@@ -276,10 +307,14 @@ fn kernel_release() -> String {
 }
 
 /// The error of the child `pid`, which ended before the program started, from its record: a failure of the
-/// placement step is [`Error::Containment`]; one of the hold's calls is [`hold::Call::error`]'s; any
-/// other is the errno.
-pub(super) fn failed(pid: u32, failure: Failure) -> Error {
+/// placement step is [`Error::Containment`]; one of the hold's calls is [`hold::Call::error`]'s; one of
+/// the close-inherited step's is [`mark_error`]'s, to which `unlistable` ([`InChild::unlistable`]) goes;
+/// any other is the errno.
+pub(super) fn failed(pid: u32, failure: Failure, unlistable: Option<&Arc<ViewUnreadable>>) -> Error {
     if let Failure::Step(StepFailure { kind, value }) = failure {
+        if let Some(call) = MarkCall::ALL.into_iter().find(|&call| mark_kind(call) == kind) {
+            return mark_error(call, i32::from(value), unlistable);
+        }
         if let Some(call) = hold::Call::ALL.into_iter().find(|&call| hold_kind(call) == kind) {
             return call.error(i32::from(value));
         }
@@ -309,6 +344,49 @@ pub(super) fn failed(pid: u32, failure: Failure) -> Error {
         }
     };
     Error::Io(io::Error::from_raw_os_error(errno))
+}
+
+/// The request that adds the close-inherited step, as its failures name it.
+const CLOSE_FDS: &str = "Command::close_fds";
+
+/// The error of the close-inherited step whose `call` failed in the child with `errno`.
+///
+/// A refused `close_range` with no `/proc` to walk names both causes, the second from `unlistable`: a
+/// refused `openat2` of `/proc` is a limit of the host, `Unsupported`; any other reason is [`Error::Io`].
+/// A refused `openat2` of the walk is `Unsupported` too, as [`hold::Call::error`]'s is. Any other failure
+/// is [`Error::Io`] naming the call.
+fn mark_error(call: MarkCall, errno: i32, unlistable: Option<&Arc<ViewUnreadable>>) -> Error {
+    let os = io::Error::from_raw_os_error(errno);
+    if let (MarkCall::CloseRange, Some(view)) = (call, unlistable) {
+        let refused = "the child's close_range(CLOSE_RANGE_CLOEXEC) was refused";
+        let unlisted = "the walk of /proc/self/fd that replaces it has no /proc";
+        return match view.refusal() {
+            Some(refusal) => Error::Unsupported {
+                op: CLOSE_FDS.into(),
+                platform: "linux",
+                detail: format!("{refused}, and {unlisted}: {view}: {}", refusal.requirement()),
+                source: Some(Arc::new(Error::Io(os))),
+            },
+            None => Error::Io(io_context(
+                format!("{CLOSE_FDS}: {refused} ({os}), and {unlisted}"),
+                io::Error::other(Arc::clone(view)),
+            )),
+        };
+    }
+    debug_assert!(
+        call != MarkCall::CloseRange,
+        "the child walks where close_range is refused, unless the spawn has no /proc"
+    );
+    let unsupported = match call {
+        MarkCall::Openat2 => FailedCall::openat2(rustix::io::Errno::from_raw_os_error(errno)).unsupported(CLOSE_FDS),
+        MarkCall::CloseRange | MarkCall::Walk(_) => None,
+    };
+    unsupported.unwrap_or_else(|| {
+        Error::Io(io_context(
+            format!("{CLOSE_FDS}: marking the child's descriptors: {}", call.name()),
+            os,
+        ))
+    })
 }
 
 /// What [`died_before_exec`]'s error says happened.
@@ -366,7 +444,7 @@ pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
 
 /// The verdict on the child `pid`, cloned as `kind`, from `progress`, what its status channel says now,
 /// and `held`, how the wait for its hold ended (`None`: an ordinary spawn's child). `refused`: the child
-/// reported that its refusing placement failed, which the attach reads.
+/// reported that its refusing placement failed, which the attach reads. `unlistable` is [`failed`]'s.
 ///
 /// A child that was held, or settled before its hold, is judged by its channel as any child is. Any
 /// other held child never ran: it `execve`s only after the release, which only `resume` sends, once
@@ -377,6 +455,7 @@ pub(super) fn verdict(
     progress: io::Result<Progress>,
     kind: CloneKind,
     refused: bool,
+    unlistable: Option<&Arc<ViewUnreadable>>,
 ) -> Verdict {
     let not_started = |cause| Verdict::NotStarted(cause, Past::Unexecuted);
     match held {
@@ -385,7 +464,7 @@ pub(super) fn verdict(
                 return Verdict::Started;
             }
             match progress {
-                Ok(Progress::Failed(failure)) => not_started(failed(pid, failure)),
+                Ok(Progress::Failed(failure)) => not_started(failed(pid, failure, unlistable)),
                 Ok(progress) if !progress.could_have_started(kind) => not_started(died_before_exec(pid)),
                 Ok(_) => Verdict::Started,
                 // A status channel that cannot be read proves nothing: the program did start, as far as
@@ -397,7 +476,7 @@ pub(super) fn verdict(
             }
         }
         Some(HeldOutcome::ExitedUnheld) => not_started(match progress {
-            Ok(Progress::Failed(failure)) => failed(pid, failure),
+            Ok(Progress::Failed(failure)) => failed(pid, failure, unlistable),
             Ok(_) => died_before_exec(pid),
             Err(e) => {
                 warn_garbled(pid, &e, false);
@@ -441,11 +520,12 @@ fn read_records(status: &mut Status, leaf: Option<&mut CgroupLeaf>) -> (io::Resu
 
 /// What the status channel says of `child`: started, or torn down, and the program did not start. The
 /// child's placement report, if the channel holds one, is recorded on `on_failure.placement`. With
-/// `gate`, a held child's, the hold is waited for first ([`hold::await_held`]).
+/// `gate`, a held child's, the hold is waited for first ([`hold::await_held`]). `unlistable` is [`failed`]'s.
 fn conclude(
     child: NewChild,
     status: &mut Status,
     gate: Option<BorrowedFd<'_>>,
+    unlistable: Option<&Arc<ViewUnreadable>>,
     kernel: SpawnKernel,
     mut on_failure: OnFailure<'_>,
 ) -> Result<Started, SpawnFailure> {
@@ -471,7 +551,7 @@ fn conclude(
     // A child whose refusing placement failed ended in its placement step: the attach reads the report,
     // which says why, and ends the child.
     let refused = on_failure.refusing_placement && matches!(report, Some(PlacementReport::WriteFailed(_)));
-    match verdict(pid, held, progress, status.kind(), refused) {
+    match verdict(pid, held, progress, status.kind(), refused, unlistable) {
         Verdict::Started => Ok(Started {
             pid,
             owned: OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation),

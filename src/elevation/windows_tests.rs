@@ -1417,6 +1417,50 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     assert!(child.wait().expect("the child exits").success());
 }
 
+/// An already-elevated spawn of a `close_fds()` command is an ordinary spawn on cosca's own route: its
+/// child carries the `AlreadyElevated` report, and an inheritable handle it was not handed does not reach
+/// it. The child writes a byte to that handle's value, as in `tests/raw_windows.rs`.
+///
+/// Mutants: the continuation panics on the raw route (an `unreachable!` for any report); the raw
+/// route drops the report; the derived command loses `close_fds()` (the byte arrives).
+#[skuld::test]
+fn an_already_elevated_close_fds_spawn_runs_and_reports_itself_elevated() {
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    let (mut reader, writer) = std::io::pipe().expect("create a pipe");
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&writer);
+    // SAFETY: `writer` owns the handle for the call.
+    unsafe {
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+    }
+    .expect("mark the write end inheritable");
+    let value = handle as usize;
+    cmd.args([
+        crate::test_child::testbin("cosca_testbin").into_os_string(),
+        "write-handle".into(),
+    ])
+    .arg(format!("{value:x}"))
+    .close_fds();
+    let env = crate::child::spawn::windows_raw::spawn_env(&cmd).unwrap();
+    let child = super::spawn_already_elevated(
+        &mut cmd,
+        &env,
+        true,
+        crate::child::spawn::policy::SpawnPolicy::SYNC,
+        crate::identity::spawn_kernel(crate::identity::HostKernel),
+    )
+    .expect("an ordinary spawn");
+    assert_eq!(
+        child.elevation().map(|report| report.via),
+        Some(super::ElevatedVia::AlreadyElevated)
+    );
+    drop(writer);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");
+    child.wait().expect("the child exits");
+    assert_eq!(got, b"", "the child inherited the unlisted handle {value:x}");
+}
+
 /// The already-elevated route runs its child in `current_dir` as the spawn completed it, from the
 /// spawn's one read of this process's cwd: here a directory the test states, not the real cwd. The
 /// child writes its directory to a file there (`cd>where.txt`).
