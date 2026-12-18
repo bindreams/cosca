@@ -805,7 +805,15 @@ impl Command {
     /// first that `/proc` shows the cgroup of a process this one may not trace, as it may not trace
     /// a front. Where it does not (a `/proc` mounted with `hidepid`, or one of an outer pid
     /// namespace), the spawn returns [`Error::Unsupported`], naming the ioctl's answer too, before
-    /// anything is spawned.
+    /// anything is spawned. So it does on any host where no task can be placed in a cgroup leaf,
+    /// where a spawn that is not elevated gets a process group (see
+    /// [`ContainMode::Strongest`](crate::ContainMode::Strongest)).
+    ///
+    /// That check forks a probe child and reads how it ended. In a process whose children are reaped
+    /// elsewhere (`SIGCHLD` set to `SIG_IGN`, a `waitpid(-1, …)` reaper) the probe's status is lost,
+    /// so a probe killed from outside (the OOM killer, a stray `SIGKILL`) is read as a host that
+    /// cannot place: that spawn gets the `Unsupported` above, or no cgroup leaf this time, and does
+    /// not fail with an I/O error.
     ///
     /// The cgroup kill reaches every process still in the cgroup or under it. A process root moved
     /// out of it (as `sudo systemd-run --scope` does) is not killed, and cosca cannot see it: an

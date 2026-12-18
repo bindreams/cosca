@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_groups::{unprivileged, Group};
+use crate::test_groups::{cgroup, unprivileged, Group};
 
 /// [`offered_cgroup`] over an explicit `/proc/self/cgroup` read and cgroup filesystem mount.
 fn offered_in(file: io::Result<String>, root: &Path) -> Result<Option<OwnCgroup>, LeafError> {
@@ -86,7 +86,7 @@ fn an_own_cgroup_the_filesystem_does_not_show_is_a_process_group_for_strongest()
         None,
     );
 
-    assert!(matches!(leaf, Ok(None)), "{leaf:?}");
+    assert!(matches!(leaf, Ok(Offer::NoCgroup)), "{leaf:?}");
 }
 
 /// An own cgroup with no `cgroup.procs` cannot be opened for the placement write: the same, and
@@ -103,7 +103,7 @@ fn an_own_cgroup_without_a_cgroup_procs_is_a_process_group_for_strongest() {
         None,
     );
 
-    assert!(matches!(leaf, Ok(None)), "{leaf:?}");
+    assert!(matches!(leaf, Ok(Offer::NoCgroup)), "{leaf:?}");
     assert!(left_in(&root.path().join("own")).is_empty());
 }
 
@@ -174,7 +174,7 @@ fn a_cgroup_this_process_may_not_use_is_a_process_group_for_strongest(#[fixture(
         std::fs::set_permissions(&own, PermissionsExt::from_mode(0o700)).expect("restore dir");
         crate::containment::cgroup::fault::take_force_kill_supported();
         match (offered, &leaf) {
-            (false, Ok(None)) => {}
+            (false, Ok(Offer::NoCgroup)) => {}
             (true, Err(_)) => {}
             _ => panic!("directory {dir_mode:o}, cgroup.procs {procs_mode:o}: {leaf:?}"),
         }
@@ -199,7 +199,10 @@ fn a_leaf_without_cgroup_kill_is_a_process_group_for_strongest_and_leaves_no_lea
         None,
     );
 
-    assert!(matches!(leaf, Ok(None)), "a process group, not an error and not a leaf");
+    assert!(
+        matches!(leaf, Ok(Offer::NoCgroup)),
+        "a process group, not an error and not a leaf"
+    );
     let left = left_in(&root.path().join("own"));
     assert!(left.is_empty(), "the failed leaf is removed: {left:?}");
 }
@@ -268,7 +271,7 @@ fn a_refused_openat2_offers_no_cgroup_for_strongest_and_leaves_no_leaf() {
         );
 
         assert!(
-            matches!(leaf, Ok(None)),
+            matches!(leaf, Ok(Offer::NoCgroup)),
             "{errno}: a process group, not an error and not a leaf: {leaf:?}"
         );
         let left = left_in(&root.path().join("own"));
@@ -288,4 +291,161 @@ fn a_refused_openat2_offers_no_cgroup_for_strongest_and_leaves_no_leaf() {
         }
         assert!(left_in(&root.path().join("own")).is_empty(), "{errno}: no leaf is left");
     }
+}
+
+// A host that cannot place a task =====
+
+/// The leaves this process made that are left under `own`.
+fn leaves_left_under(own: &Path) -> Vec<std::ffi::OsString> {
+    let ours = format!("cosca-{}-", std::process::id());
+    std::fs::read_dir(own)
+        .expect("read the own cgroup")
+        .map(|entry| entry.expect("read an entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with(&ours))
+        .collect()
+}
+
+/// `kernel` over this process's real own cgroup: `leaf_if_offered`'s answer, and the error a new
+/// leaf's creation gives (`None` when it makes one, which is dropped).
+fn offered_over(kernel: crate::identity::SpawnKernel) -> (Result<&'static str, String>, Option<crate::error::Error>) {
+    let offered = leaf_if_offered(offered_cgroup(), &kernel, None)
+        .map(|offer| match offer {
+            Offer::Leaf(_) => "a leaf",
+            Offer::NoCgroup => "no cgroup",
+            Offer::Unplaceable(_) => "unplaceable",
+        })
+        .map_err(|e| format!("{e:?}"));
+    let own = offered_cgroup().expect("the lane's own cgroup").expect("named");
+    let created = create_leaf_in(&own, &kernel, None)
+        .err()
+        .map(LeafError::into_containment);
+    assert!(leaves_left_under(own.dir()).is_empty(), "no leaf is left");
+    (offered, created)
+}
+
+/// A host whose `/proc` hides other users' processes (`hidepid`), with no `PIDFD_GET_INFO`, still
+/// offers a leaf: the check places this process, which `hidepid` never hides from itself (measured on
+/// 6.12, dumpable or not), and forks no non-dumpable probe.
+///
+/// Mutant: the check is the front's, a forked non-dumpable probe (hidden here, so no leaf).
+#[skuld::test]
+fn cgroup_a_hidepid_host_without_pidfd_info_offers_a_leaf(#[fixture(cgroup)] _group: &Group) {
+    let own = std::fs::read(format!("/proc/{}/cgroup", std::process::id())).expect("this process's cgroup");
+    let kernel = crate::identity::FakeKernel::hidepid(&crate::identity::HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .on_read(&format!("{}/cgroup", std::process::id()), Ok(&own));
+    let leaf = leaf_if_offered(offered_cgroup(), &crate::identity::spawn_kernel(kernel), None);
+    assert!(matches!(leaf, Ok(Offer::Leaf(_))), "{leaf:?}");
+}
+
+/// A host that gives no cgroup's id by `name_to_handle_at` (no `CONFIG_FHANDLE`, a filesystem without
+/// export operations, a seccomp filter or an LSM) cannot place a task in a leaf: `Strongest` gets a
+/// process group and the new leaf is removed; a leaf that was asked for is `Unsupported` naming the call.
+///
+/// Mutants: the leaf is offered without reading its id; a policy's `EACCES` fails the spawn.
+#[skuld::test]
+fn cgroup_a_host_that_gives_no_cgroup_id_offers_no_leaf(#[fixture(cgroup)] _group: &Group) {
+    for errno in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM, libc::EACCES] {
+        let (offered, created) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::test_seccomp::deny_name_to_handle_at_on_this_thread(errno);
+                    offered_over(crate::identity::spawn_kernel(crate::identity::HostKernel))
+                })
+                .join()
+                .expect("the filtered thread")
+        });
+        assert_eq!(offered, Ok("unplaceable"), "{errno}: a process group");
+        match created {
+            Some(crate::error::Error::Unsupported { ref detail, .. }) if detail.contains("name_to_handle_at") => {}
+            other => panic!("{errno}: Unsupported naming name_to_handle_at: {other:?}"),
+        }
+    }
+}
+
+/// A host with no `PIDFD_GET_INFO` and a `/proc` of an outer pid namespace cannot place a task in a
+/// leaf: no leaf is offered, and one that was asked for is `Unsupported` naming the view.
+///
+/// Mutant: the leaf is offered without placing a task.
+#[skuld::test]
+fn cgroup_a_host_with_a_foreign_proc_and_no_pidfd_info_offers_no_leaf(#[fixture(cgroup)] _group: &Group) {
+    let kernel = crate::identity::FakeKernel::over(&crate::identity::HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .diverged_view();
+    let (offered, created) = offered_over(crate::identity::spawn_kernel(kernel));
+    assert_eq!(offered, Ok("unplaceable"), "a process group");
+    match created {
+        Some(crate::error::Error::Unsupported { ref detail, .. }) if detail.contains("an outer pid namespace's") => {}
+        other => panic!("Unsupported naming the view: {other:?}"),
+    }
+}
+
+/// A host whose `/proc` cannot be checked (`fstatfs` refused by a seccomp filter or an LSM), where
+/// `PIDFD_GET_INFO` is refused too, cannot place a task in a leaf: `Strongest` gets a process group,
+/// and a leaf that was asked for is `Unsupported` naming the view. The filter stays: it is a state of
+/// the host, not a passing failure.
+///
+/// Mutant: a view that cannot be established without a refusal fails the spawn, whatever its errno.
+#[skuld::test]
+fn cgroup_a_host_whose_proc_cannot_be_checked_offers_no_leaf(#[fixture(cgroup)] _group: &Group) {
+    let (offered, created) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_ioctl_on_this_thread(
+                    crate::identity::PIDFD_GET_INFO_VER0 as u32,
+                    libc::EACCES,
+                );
+                crate::test_seccomp::deny_fstatfs_on_this_thread(libc::EPERM);
+                offered_over(crate::identity::spawn_kernel(crate::identity::HostKernel))
+            })
+            .join()
+            .expect("the filtered thread")
+    });
+    assert_eq!(offered, Ok("unplaceable"), "a process group");
+    match created {
+        Some(crate::error::Error::Unsupported { ref detail, .. }) if detail.contains("/proc could not be checked") => {}
+        other => panic!("Unsupported naming the view: {other:?}"),
+    }
+}
+
+/// A root check that fails for a reason that is no refusal (`EMFILE` opening `/proc`) fails the spawn:
+/// the host may place tasks, so it is not read as one that offers no leaf. No leaf is left.
+///
+/// Mutant: such a check is `Unsupported`, and `Strongest` gets a process group.
+#[skuld::test]
+fn cgroup_a_root_check_that_cannot_open_proc_fails_the_spawn(#[fixture(cgroup)] _group: &Group) {
+    let kernel = crate::identity::FakeKernel::over(&crate::identity::HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .open_proc_fails(rustix::io::Errno::MFILE);
+    let (offered, created) = offered_over(crate::identity::spawn_kernel(kernel));
+    let offered = offered.expect_err("the spawn fails, not a process group");
+    assert!(offered.starts_with("Containment"), "{offered}");
+    match created {
+        Some(crate::error::Error::Containment { .. }) => {}
+        other => panic!("Containment with the check's error as its source: {other:?}"),
+    }
+}
+
+/// A host whose filter refuses `pidfd_open` and the `clone` that makes a pidfd (`EPERM`) cannot place a
+/// task in a leaf: the check's own steps fail by the host's policy, which stays. `Strongest`
+/// gets a process group, and a leaf that was asked for is `Unsupported`.
+///
+/// Mutant: a failure of the check's fork or ask is `Io`, so the spawn fails.
+#[skuld::test]
+fn cgroup_a_host_whose_filter_refuses_every_pidfd_offers_no_leaf(#[fixture(cgroup)] _group: &Group) {
+    let (offered, created) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM);
+                crate::test_seccomp::deny_pidfd_clones_on_this_thread(libc::EPERM);
+                offered_over(crate::identity::spawn_kernel(crate::identity::HostKernel))
+            })
+            .join()
+            .expect("the filtered thread")
+    });
+    assert_eq!(offered, Ok("unplaceable"), "a process group");
+    assert!(
+        matches!(created, Some(crate::error::Error::Unsupported { .. })),
+        "Unsupported: {created:?}"
+    );
 }

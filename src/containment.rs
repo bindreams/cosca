@@ -230,9 +230,15 @@ pub enum ContainMode {
     ///   `/proc/self/cgroup`, a cgroup v1 host, or a refusal from the kernel (`EACCES`, `EPERM` or
     ///   `EROFS`) when the own cgroup is opened, the leaf is made, or the leaf's `cgroup.procs` is
     ///   opened, or an own cgroup its mount does not show) gets a process group, with no error; so
-    ///   does a host whose new leaf has no `cgroup.kill` (a kernel before Linux 5.14), or that
-    ///   refuses the `openat2` that holds the new leaf, and the leaf is removed. Every other
-    ///   failure fails the spawn: a limit such as `cgroup.max.depth`, the inotify watch, and the
+    ///   does a host whose new leaf has no `cgroup.kill` (a kernel before Linux 5.14), that
+    ///   refuses the `openat2` that holds the new leaf, or that cannot place a task in it, and the
+    ///   leaf is removed. A host cannot place a task where it gives no cgroup id for the leaf, or
+    ///   where neither `PIDFD_GET_INFO` (absent before Linux 6.13, or refused) nor `/proc` (an outer
+    ///   pid namespace's, missing, refused, or not one that can be checked) places this process, or
+    ///   where it refuses the check's own steps (`pidfd_open`, a fork with a pidfd) with `ENOSYS`,
+    ///   `EPERM`, `EACCES` or `EOPNOTSUPP`. A check that fails for a passing reason (a shortage of
+    ///   descriptors or memory, `EIO`, `EINTR`, `EAGAIN`) fails the spawn. So does every other
+    ///   failure: a limit such as `cgroup.max.depth`, the inotify watch, and the
     ///   child's own placement write, whose failure stops the child before `exec`. A child whose
     ///   placement the spawn cannot learn (its status channel cannot be read) is not trusted to be
     ///   in its leaf: the spawn fails as [`Error::MayHaveStarted`], with the child torn down and

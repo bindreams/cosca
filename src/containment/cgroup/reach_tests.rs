@@ -4,20 +4,26 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
-use super::{dying_in, front_placement, proc_names, Subtree};
+use super::{dying_in, front_placement, proc_names, CheckFailure, Subtree, TaskKind};
 use super::{ProbeEnd, SetupStep};
 use crate::containment::cgroup::fault;
 use crate::containment::cgroup::test_support::{alone, kill_record};
-use crate::identity::{
-    spawn_kernel, FakeKernel, HostKernel, Kernel, ProcDir, ProcOpenFailure, ReadFailure, Support,
-    UNREADABLE_STATUS_REASON,
-};
+use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Kernel, ProcDir, ProcOpenFailure, ReadFailure, Support};
 use crate::log_capture::warns_since;
-use crate::test_groups::{cgroup, Group};
+use crate::test_groups::{cgroup, pidfd_get_info, Group};
 use crate::test_support::descriptors_of;
 
 /// A cgroup id with bits above the low 32, as kernfs gives once its 32-bit counter wraps.
 const HIGH: u64 = 0x1_0000_0007;
+
+/// [`front_placement`]'s answer as the error a spawn sees.
+fn placement(
+    kernel: &crate::identity::SpawnKernel,
+    leaf_id: impl FnOnce() -> std::io::Result<u64>,
+    kind: TaskKind,
+) -> Result<(), crate::error::Error> {
+    front_placement(kernel, leaf_id, kind).map_err(CheckFailure::into_error)
+}
 
 fn own_pidfd() -> OwnedFd {
     rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty()).expect("pidfd_open")
@@ -134,7 +140,7 @@ fn hidepid_without_pidfd_info() -> FakeKernel<'static> {
 fn with_pidfd_info_a_front_is_placeable_whatever_proc_hides() {
     let hiding = FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Present(Ok(HIGH)));
     fault::take_probe_ends();
-    front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect("placeable by a pidfd's cgroup id");
+    placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect("placeable by a pidfd's cgroup id");
     assert_eq!(
         fault::take_probe_ends(),
         [ProbeEnd::Signal(libc::SIGKILL)],
@@ -156,15 +162,19 @@ fn a_first_ask_answering_present_places_the_front_where_proc_does_not_open() {
             .on_pidfd_info(info)
     };
     fault::take_probe_ends();
-    front_placement(&spawn_kernel(unopened(Support::Present(Ok(HIGH)))), || Ok(HIGH))
-        .expect("placeable by a pidfd's cgroup id");
+    placement(
+        &spawn_kernel(unopened(Support::Present(Ok(HIGH)))),
+        || Ok(HIGH),
+        TaskKind::Front,
+    )
+    .expect("placeable by a pidfd's cgroup id");
     assert_eq!(
         fault::take_probe_ends(),
         [ProbeEnd::Signal(libc::SIGKILL)],
         "the probe was ended"
     );
 
-    let err = front_placement(&spawn_kernel(unopened(Support::Absent)), || Ok(HIGH))
+    let err = placement(&spawn_kernel(unopened(Support::Absent)), || Ok(HIGH), TaskKind::Front)
         .expect_err("no /proc to read the probe's cgroup through");
     assert_refused_openat2(&err, libc::ENOSYS);
     assert_eq!(
@@ -215,9 +225,93 @@ fn a_front_is_placeable_where_pidfd_open_is_refused() {
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_info(Support::Present(Ok(HIGH)));
     let placement = on_a_filtered_thread(
         || crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM),
-        || front_placement(&spawn_kernel(kernel), || Ok(HIGH)).map_err(|e| format!("{e:?}")),
+        || placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front).map_err(|e| format!("{e:?}")),
     );
     assert_eq!(placement, Ok(()));
+}
+
+/// Where `pidfd_open` is refused (a seccomp filter) and the kernel has no `PIDFD_GET_INFO`, a leaf's
+/// root is placed through `/proc`, as after any absent ask: placeable where `/proc` is this pid
+/// namespace's, and `Unsupported` naming the view where it is an outer one's.
+///
+/// Mutant: a refused `pidfd_open` is the check's error by itself.
+#[skuld::test]
+fn a_root_is_placed_through_proc_where_pidfd_open_is_refused() {
+    let check = |kernel| placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Root).map_err(|e| format!("{e:?}"));
+    let (shown, diverged) = on_a_filtered_thread(
+        || crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM),
+        || (check(without_pidfd_info()), check(without_pidfd_info().diverged_view())),
+    );
+    assert_eq!(shown, Ok(()));
+    let detail = diverged.expect_err("an outer pid namespace's /proc places nothing");
+    assert!(detail.starts_with("Unsupported"), "{detail}");
+    assert!(detail.contains("an outer pid namespace's"), "{detail}");
+}
+
+/// Where `pidfd_open` is refused, a leaf's root is still placed by `PIDFD_GET_INFO`, asked on a forked
+/// probe's pidfd, which needs no `pidfd_open`: a `/proc` of an outer pid namespace does not matter. Where
+/// `pidfd_open` is allowed, nothing is forked.
+///
+/// Mutant: a refused `pidfd_open` goes straight to `/proc` (the outer one places nothing).
+#[skuld::test]
+fn a_root_is_asked_on_a_probes_pidfd_where_pidfd_open_is_refused() {
+    let present = || {
+        FakeKernel::over(&HostKernel)
+            .on_pidfd_info(Support::Present(Ok(HIGH)))
+            .diverged_view()
+    };
+    let check = |kernel| {
+        let placed = placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Root).map_err(|e| format!("{e:?}"));
+        (placed, fault::take_probe_ends())
+    };
+    fault::take_probe_ends();
+    let refused = on_a_filtered_thread(
+        || crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM),
+        || check(present()),
+    );
+    assert_eq!(refused, (Ok(()), vec![ProbeEnd::Signal(libc::SIGKILL)]));
+    assert_eq!(check(present()), (Ok(()), vec![]), "no fork where pidfd_open answers");
+}
+
+/// On a kernel with `PIDFD_GET_INFO` (6.13+) that refuses `pidfd_open`, a leaf's root is placed with a
+/// `/proc` of an outer pid namespace: the kernel answers on the probe's pidfd.
+///
+/// Mutant: a refused `pidfd_open` goes straight to `/proc`.
+#[skuld::test]
+fn a_root_is_placed_by_the_kernel_where_pidfd_open_is_refused(#[fixture(pidfd_get_info)] _info: &Group) {
+    let placed = on_a_filtered_thread(
+        || crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM),
+        || {
+            placement(
+                &spawn_kernel(FakeKernel::over(&HostKernel).diverged_view()),
+                || Ok(HIGH),
+                TaskKind::Root,
+            )
+            .map_err(|e| format!("{e:?}"))
+        },
+    );
+    assert_eq!(placed, Ok(()));
+}
+
+/// A Root's or a Front's `/proc` view that cannot be established for a passing reason (`EMFILE` at the
+/// open, `EIO` reading `self/status`) is an `Io` error, not `Unsupported`: the host may place tasks, so
+/// the check failed rather than answered. The rest of the rule is the classifier's table
+/// (`check_failure_tests`).
+///
+/// Mutant: such a view is `Unsupported`, as a diverged one is (the host offers no leaf).
+#[skuld::test]
+fn a_proc_view_that_fails_for_a_passing_reason_is_an_io_error() {
+    for kind in [TaskKind::Root, TaskKind::Front] {
+        for kernel in [
+            without_pidfd_info().open_proc_fails(rustix::io::Errno::MFILE),
+            without_pidfd_info().unreadable_view(),
+        ] {
+            match placement(&spawn_kernel(kernel), || Ok(HIGH), kind) {
+                Err(crate::error::Error::Io(_)) => {}
+                other => panic!("{kind:?}: expected Io, got {other:?}"),
+            }
+        }
+    }
 }
 
 /// A task's cgroup id is the one the kernel's answer carries: the answer is the read, with no second
@@ -258,7 +352,8 @@ fn where_pidfd_info_is_refused<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 #[skuld::test]
 fn cgroup_a_refused_first_pidfd_info_ask_places_the_front_through_proc(#[fixture(cgroup)] _group: &Group) {
     let refusing = FakeKernel::over(&HostKernel).on_pidfd_info(Support::Refused(rustix::io::Errno::PERM));
-    front_placement(&spawn_kernel(refusing), || Ok(HIGH)).expect("the lane's /proc shows its root every process");
+    placement(&spawn_kernel(refusing), || Ok(HIGH), TaskKind::Front)
+        .expect("the lane's /proc shows its root every process");
 }
 
 /// A host whose first `PIDFD_GET_INFO` ask is refused, and whose `/proc` hides the probe's cgroup,
@@ -270,7 +365,7 @@ fn cgroup_a_refused_first_pidfd_info_ask_places_the_front_through_proc(#[fixture
 #[skuld::test]
 fn a_refused_first_pidfd_info_ask_and_a_hidden_proc_refuse_the_front_naming_both() {
     let hiding = FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Refused(rustix::io::Errno::ACCESS));
-    let err = front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    let err = placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("a hidden /proc refuses");
     let crate::error::Error::Unsupported { detail, .. } = &err else {
         panic!("expected Unsupported, got {err:?}")
     };
@@ -329,7 +424,7 @@ fn a_known_id_leaf_whose_pidfd_info_ask_is_refused_places_by_proc() {
 /// anyone else). The refusal where `/proc` hides it is tested by forcing it.
 #[skuld::test]
 fn cgroup_without_pidfd_info_a_proc_that_shows_untraceable_processes_places_fronts(#[fixture(cgroup)] _group: &Group) {
-    front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH))
+    placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front)
         .expect("the lane's /proc shows its root every process");
 }
 
@@ -340,7 +435,7 @@ fn cgroup_without_pidfd_info_a_proc_that_shows_untraceable_processes_places_fron
 #[skuld::test]
 fn without_pidfd_info_a_hidepid_proc_refuses_naming_hidepid() {
     let hiding = hidepid_without_pidfd_info();
-    match front_placement(&spawn_kernel(hiding), || Ok(HIGH)) {
+    match placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front) {
         Err(err @ crate::error::Error::Unsupported { .. }) => {
             let crate::error::Error::Unsupported { detail, .. } = &err else {
                 unreachable!()
@@ -360,25 +455,9 @@ fn without_pidfd_info_a_hidepid_proc_refuses_naming_hidepid() {
 #[skuld::test]
 fn without_pidfd_info_a_diverged_proc_view_refuses_naming_the_view() {
     let kernel = without_pidfd_info().diverged_view();
-    match front_placement(&spawn_kernel(kernel), || Ok(HIGH)) {
+    match placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front) {
         Err(crate::error::Error::Unsupported { detail, .. }) => {
             assert!(detail.contains("an outer pid namespace's"), "{detail}");
-            assert!(!detail.contains("hidepid"), "{detail}");
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
-}
-
-/// Without `PIDFD_GET_INFO`, an unassessable `/proc` view refuses, naming that, not `hidepid`.
-#[skuld::test]
-fn without_pidfd_info_an_unassessable_proc_view_refuses_naming_the_view() {
-    let kernel = without_pidfd_info().unreadable_view();
-    match front_placement(&spawn_kernel(kernel), || Ok(HIGH)) {
-        Err(crate::error::Error::Unsupported { detail, .. }) => {
-            assert!(
-                detail.contains(&format!("could not be established ({UNREADABLE_STATUS_REASON})")),
-                "{detail}"
-            );
             assert!(!detail.contains("hidepid"), "{detail}");
         }
         other => panic!("expected Unsupported, got {other:?}"),
@@ -401,13 +480,52 @@ fn cgroup_the_placement_probe_answers_with_fds_0_and_1_closed(#[fixture(cgroup)]
         return;
     };
     let restore = RestoreStdio::close(&done, &[0, 1]);
-    let shown = front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH));
-    let hidden = front_placement(&spawn_kernel(hidepid_without_pidfd_info()), || Ok(HIGH));
+    let shown = placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front);
+    let hidden = placement(
+        &spawn_kernel(hidepid_without_pidfd_info()),
+        || Ok(HIGH),
+        TaskKind::Front,
+    );
     drop(restore);
     shown.expect("this test's /proc hides nothing");
     assert!(
         matches!(hidden, Err(crate::error::Error::Unsupported { .. })),
         "{hidden:?}"
+    );
+}
+
+/// The probe's socket ends are kept off the std slots, as its pidfd is: with 0, 1 and 2 closed, neither
+/// the parent's end nor the child's is on one, where a logger's write to stderr would land in it. Runs
+/// in a process of its own: closing the std slots is process-wide.
+///
+/// Mutant: the socket's ends stay where the pair was made (0 and 1).
+#[skuld::test]
+fn the_probes_socket_ends_are_kept_off_the_std_slots() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    use crate::test_own_process::{own_process, test_path};
+    use crate::test_spawn::spawn;
+    use crate::test_stdio::RestoreStdio;
+
+    let Some(done) = own_process(test_path!(the_probes_socket_ends_are_kept_off_the_std_slots), spawn) else {
+        return;
+    };
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
+    let restore = RestoreStdio::close(&done, &[0, 1, 2]);
+    let probe = super::fork_probe(None, parent, true, spawn_kernel(HostKernel));
+    drop(restore);
+    let probe = probe.expect("fork the probe");
+    // The child reports once it holds only its own end.
+    let mut report = [0u8; 2];
+    probe.channel().read_exact(&mut report).expect("the probe reports");
+    let parent_end = probe.channel().as_raw_fd();
+    let child_holds: Vec<i32> = descriptors_of(probe.pid).into_keys().collect();
+    probe.end().expect("end the probe");
+    assert!(parent_end >= 3, "the parent's end is on {parent_end}");
+    assert!(
+        child_holds.iter().all(|&fd| fd >= 3),
+        "the child's end is on {child_holds:?}"
     );
 }
 
@@ -751,53 +869,97 @@ fn a_recorded_place_answers_for_its_own_task_alone() {
 #[skuld::test]
 fn without_pidfd_info_a_hidepid_1_proc_refuses_naming_hidepid() {
     let hiding = without_pidfd_info().on_every_pid_read("cgroup", Err(libc::EPERM));
-    match front_placement(&spawn_kernel(hiding), || Ok(HIGH)) {
+    match placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front) {
         Err(crate::error::Error::Unsupported { detail, .. }) => assert!(detail.contains("hidepid"), "{detail}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
 }
 
-/// A probe child that stays dumpable proves nothing about a front: the probe fails, naming that.
+/// A probe child that stays dumpable proves nothing about a front: the probe's protocol failed with no
+/// errno, which is a state of the host (`Unsupported`), naming that.
 #[skuld::test]
-fn a_probe_child_that_stays_dumpable_fails_the_probe() {
+fn a_probe_child_that_stays_dumpable_is_a_host_that_cannot_check() {
     let _dumpable = fault::keep_probe_dumpable();
-    match front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)) {
-        Err(e @ crate::error::Error::Io(_)) => {
-            assert!(crate::error::said(&e).contains("non-dumpable"), "{e:?}");
+    match placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front) {
+        Err(e @ crate::error::Error::Unsupported { .. }) => {
+            let said = crate::error::Report(&e).to_string();
+            assert!(said.contains("non-dumpable"), "{said}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// A host that gives no cgroup's id by `name_to_handle_at` (`ENOSYS` without `CONFIG_FHANDLE`,
+/// `EOPNOTSUPP` without export operations, `EPERM` or `EACCES` from a seccomp filter or an LSM) gives
+/// no place to compare with: the spawn is refused as unsupported, with the errno as its source, before
+/// anything else. So is a handle that is not a cgroup's (`InvalidData`, no errno).
+///
+/// Mutant: a policy's `EACCES`, or the errno-less handle, is the spawn's I/O error.
+#[skuld::test]
+fn a_host_that_gives_no_cgroup_id_refuses_naming_the_errno() {
+    let not_kernfs = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not a cgroup's file handle");
+    let errnos = [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM, libc::EACCES];
+    let failures = errnos
+        .into_iter()
+        .map(|errno| (format!("{errno}"), Some(errno)))
+        .chain([("InvalidData".to_owned(), None)]);
+    for (name, errno) in failures {
+        let failure = || errno.map_or_else(not_kernfs, std::io::Error::from_raw_os_error);
+        match placement(&spawn_kernel(HostKernel), || Err(failure()), TaskKind::Front) {
+            Err(err @ crate::error::Error::Unsupported { .. }) => {
+                let crate::error::Error::Unsupported { detail, .. } = &err else {
+                    unreachable!()
+                };
+                assert!(!detail.contains(&failure().to_string()), "{name}: {detail}");
+                assert_eq!(crate::error::first_os_code(&err), errno, "{err:?}");
+                assert!(detail.contains("before anything is spawned"), "{name}: {detail}");
+            }
+            other => panic!("{name}: expected Unsupported, got {other:?}"),
+        }
+    }
+}
+
+/// A Root check whose `pidfd_open` of this process fails for a passing reason (`EMFILE`) is an I/O
+/// error that names that step: no `/proc` was read.
+///
+/// Mutant: the error says the check was reading this process's cgroup through `/proc`.
+#[skuld::test]
+fn a_roots_passing_pidfd_open_failure_names_the_open() {
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(std::process::id(), Err(rustix::io::Errno::MFILE));
+    match placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Root) {
+        Err(err @ crate::error::Error::Io(_)) => {
+            let said = crate::error::said(&err);
+            assert!(said.contains("pidfd of this process"), "{said}");
+            assert!(!said.contains("/proc"), "{said}");
         }
         other => panic!("expected Io, got {other:?}"),
     }
 }
 
-/// A host that gives no cgroup's id by `name_to_handle_at` (`ENOSYS` without `CONFIG_FHANDLE`,
-/// `EOPNOTSUPP` without export operations, `EPERM` from a seccomp filter) gives no place to
-/// compare with: the spawn is refused as unsupported, naming the errno, before anything else.
+/// A Root check whose `pidfd_open` of this process answers an errno that neither a shortage nor a
+/// policy gives (`EBADF`) is an I/O error, in a debug build as in a release one: no assertion, and no
+/// claim about the host.
+///
+/// Mutant: such an errno asserts, or is read as a host that cannot place (no leaf, no error).
 #[skuld::test]
-fn a_host_that_gives_no_cgroup_id_refuses_naming_the_errno() {
-    for errno in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM] {
-        match front_placement(&spawn_kernel(HostKernel), || {
-            Err(std::io::Error::from_raw_os_error(errno))
-        }) {
-            Err(err @ crate::error::Error::Unsupported { .. }) => {
-                let crate::error::Error::Unsupported { detail, .. } = &err else {
-                    unreachable!()
-                };
-                let named = std::io::Error::from_raw_os_error(errno).to_string();
-                assert!(!detail.contains(&named), "{errno}: {detail}");
-                assert_eq!(crate::error::first_os_code(&err), Some(errno), "{err:?}");
-                assert!(detail.contains("before anything is spawned"), "{errno}: {detail}");
-            }
-            other => panic!("{errno}: expected Unsupported, got {other:?}"),
+fn a_roots_pidfd_open_failing_outside_passing_and_refusing_is_an_io_error() {
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(std::process::id(), Err(rustix::io::Errno::BADF));
+    match placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Root) {
+        Err(err @ crate::error::Error::Io(_)) => {
+            assert_eq!(crate::error::first_os_code(&err), Some(libc::EBADF), "{err:?}");
         }
+        other => panic!("expected Io, got {other:?}"),
     }
 }
 
 /// Any other failure to read the leaf's id is the spawn's I/O error, not a claim about the host.
 #[skuld::test]
 fn any_other_failure_to_read_the_leaf_id_is_an_io_error() {
-    match front_placement(&spawn_kernel(HostKernel), || {
-        Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
-    }) {
+    match placement(
+        &spawn_kernel(HostKernel),
+        || Err(std::io::Error::from_raw_os_error(libc::ENOMEM)),
+        TaskKind::Front,
+    ) {
         Err(crate::error::Error::Io(e)) => assert!(e.to_string().contains("leaf"), "{e}"),
         other => panic!("expected Io, got {other:?}"),
     }
@@ -854,7 +1016,9 @@ fn a_refused_views_errors_carry_the_refusals_chain() {
     let Err(unreadable) = super::probe_placement(&spawn_kernel(kernel.on_pidfd_info(Support::Absent))) else {
         panic!("a refused view reads no cgroup");
     };
-    said_all(crate::error::said(&super::refusal(unreadable)));
+    said_all(crate::error::said(
+        &super::refusal(TaskKind::Front, unreadable).into_error(),
+    ));
 }
 
 /// A refused view stays a refusal wherever the view is read: a task's cgroup read is an
@@ -1070,7 +1234,7 @@ fn a_probe_forked_with_no_proc_where_close_range_is_refused_is_refused_for_the_o
         || {
             fault::take_probe_ends();
             let unopened = without_pidfd_info().open_proc_fails(rustix::io::Errno::NOSYS);
-            let err = front_placement(&spawn_kernel(unopened), || Ok(HIGH))
+            let err = placement(&spawn_kernel(unopened), || Ok(HIGH), TaskKind::Front)
                 .expect_err("no /proc to read the probe's cgroup through");
             (err, fault::take_probe_ends())
         },
@@ -1138,7 +1302,7 @@ fn the_probe_child_is_killed_through_its_pidfd() {
     let hiding = hidepid_without_pidfd_info();
     fault::take_probe_ends();
     let sends = crate::send_log::Capture::start();
-    front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("a hidden /proc refuses");
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Signal(libc::SIGKILL)]);
     let sent = sends.entries();
     assert!(
@@ -1173,7 +1337,7 @@ fn a_probe_child_whose_pidfd_kill_fails_is_released_and_reaped_through_its_pidfd
     fault::take_probe_ends();
     let sends = crate::send_log::Capture::start();
     let mark = crate::log_capture::mark();
-    front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("a hidden /proc refuses");
     let sent = sends.entries();
     let [(pid, crate::signal::Sig::Kill, _)] = sent[..] else {
         panic!("the probe's child was sent one kill: {sent:?}")
@@ -1218,7 +1382,7 @@ fn a_failed_kill_of_one_probe_is_not_stalled_by_another_probes_child() {
     };
     fault::take_probe_ends();
     // Its verdict is not the point.
-    drop(front_placement(&spawn_kernel(kernel), || Ok(HIGH)));
+    drop(placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front));
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Exit(super::RELEASED)]);
     drop(refused);
     let second = second.lock().expect("lock").take().expect("the second probe forked");
@@ -1262,7 +1426,7 @@ fn a_probe_child_reaped_by_an_ignored_sigchld_keeps_the_verdict() {
     let _ignored = ignore_sigchld();
     let hiding = hidepid_without_pidfd_info();
     fault::take_probe_ends();
-    let err = front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    let err = placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("a hidden /proc refuses");
     assert!(matches!(err, crate::error::Error::Unsupported { .. }), "{err:?}");
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Elsewhere]);
 }
@@ -1281,7 +1445,8 @@ fn a_probe_child_that_dies_early_with_sigchld_ignored_says_so() {
     let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, libc::EMFILE);
     fault::take_probe_ends();
     let mark = crate::log_capture::mark();
-    let err = front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)).expect_err("the probe's child is gone");
+    let err = placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front)
+        .expect_err("the probe's child is gone");
     assert_eq!(fault::take_probe_ends().last(), Some(&ProbeEnd::Elsewhere));
     assert!(
         crate::error::said(&err).contains("SIGCHLD"),
@@ -1398,7 +1563,7 @@ fn a_probe_child_that_exits_before_the_read_is_confirmed_is_reported_gone() {
         },
     };
     fault::take_probe_ends();
-    let err = front_placement(&spawn_kernel(kernel), || Ok(HIGH)).expect_err("the probe's child is gone");
+    let err = placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front).expect_err("the probe's child is gone");
     assert!(
         killed.load(std::sync::atomic::Ordering::SeqCst),
         "the kernel read the child's cgroup and killed the child"
@@ -1481,7 +1646,7 @@ fn assert_probe_answers_with_spare_descriptors(spare: usize) {
     let _limit = limit_nofile(spare);
     fault::take_probe_ends();
     let mark = crate::log_capture::mark();
-    let err = front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    let err = placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("a hidden /proc refuses");
     assert!(
         matches!(&err, crate::error::Error::Unsupported { detail, .. } if detail.contains("hides the cgroup")),
         "the refusal is the hidden /proc's: {err:?}"
@@ -1519,7 +1684,7 @@ fn a_probe_with_no_descriptor_for_its_childs_pidfd_fails_with_the_clones_errno()
     }
     let hiding = hidepid_without_pidfd_info();
     let _limit = limit_nofile(3);
-    let err = front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("the probe cannot fork");
+    let err = placement(&spawn_kernel(hiding), || Ok(HIGH), TaskKind::Front).expect_err("the probe cannot fork");
     assert!(matches!(err, crate::error::Error::Io(_)), "{err:?}");
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EMFILE), "{err:?}");
 }
@@ -1614,7 +1779,8 @@ fn a_probe_child_whose_fd_directory_open_fails_is_reported_with_its_errno_and_it
     let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, libc::EMFILE);
     fault::take_probe_ends();
     let mark = crate::log_capture::mark();
-    let err = front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)).expect_err("the probe fails");
+    let err =
+        placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front).expect_err("the probe fails");
     // The child's own exit and the probe's kill race to end it; either is the end.
     let ends = fault::take_probe_ends();
     let end = match ends[..] {
@@ -1666,7 +1832,7 @@ fn a_probe_child_whose_walk_fails_is_reported_with_its_errno() {
             crate::test_seccomp::deny_close_range_on_this_thread(libc::ENOSYS, None);
             crate::test_seccomp::deny_getdents64_on_this_thread(libc::EIO);
         },
-        || front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH)).expect_err("the probe fails"),
+        || placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front).expect_err("the probe fails"),
     );
     let said = crate::error::said(&err);
     assert!(
@@ -1703,7 +1869,7 @@ fn assert_refused_openat2(err: &crate::error::Error, errno: i32) {
 fn a_probe_childs_refused_openat2_refuses_the_spawn_naming_it() {
     for errno in [libc::ENOSYS, libc::EPERM, libc::ENODEV] {
         let _no_dir = fault::fail_probe_setup(SetupStep::OpenFdDir, errno);
-        let err = front_placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH))
+        let err = placement(&spawn_kernel(without_pidfd_info()), || Ok(HIGH), TaskKind::Front)
             .expect_err("the probe's child cannot set up");
         assert_refused_openat2(&err, errno);
     }
@@ -1715,7 +1881,7 @@ fn a_probe_childs_refused_openat2_refuses_the_spawn_naming_it() {
 fn a_refused_cgroup_read_of_the_probes_child_refuses_the_spawn_naming_openat2() {
     for errno in [libc::ENOSYS, libc::ENODEV] {
         let refusing = without_pidfd_info().on_every_pid_read("cgroup", Err(errno));
-        let err = front_placement(&spawn_kernel(refusing), || Ok(HIGH)).expect_err("a refused read refuses");
+        let err = placement(&spawn_kernel(refusing), || Ok(HIGH), TaskKind::Front).expect_err("a refused read refuses");
         assert_refused_openat2(&err, errno);
     }
 }
@@ -1726,7 +1892,7 @@ fn an_eperm_cgroup_read_beside_a_proc_directory_that_answers_is_hidepid() {
     let kernel = without_pidfd_info()
         .same_view()
         .on_every_pid_read("cgroup", Err(libc::EPERM));
-    match front_placement(&spawn_kernel(kernel), || Ok(HIGH)) {
+    match placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front) {
         Err(crate::error::Error::Unsupported { detail, .. }) => assert!(detail.contains("hidepid"), "{detail}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
@@ -1742,7 +1908,7 @@ fn an_eperm_cgroup_read_whose_recheck_fails_is_an_unknown_not_hidepid() {
         .same_view()
         .on_every_pid_read("cgroup", Err(libc::EPERM))
         .on_read("self/stat", Err(libc::EIO));
-    match front_placement(&spawn_kernel(kernel), || Ok(HIGH)) {
+    match placement(&spawn_kernel(kernel), || Ok(HIGH), TaskKind::Front) {
         Err(err @ crate::error::Error::Io(_)) => {
             let said = crate::error::Report(&err).to_string();
             assert!(
@@ -1758,19 +1924,20 @@ fn an_eperm_cgroup_read_whose_recheck_fails_is_an_unknown_not_hidepid() {
     }
 }
 
-/// The probe's child is unreaped, so a read that finds it exited (`ESRCH`) is the probe's own failure,
-/// in its context, and no evidence that `/proc` hides it. Mutant: "an exit is `hidepid`'s".
+/// The probe's child is unreaped, so a read that finds it exited (`ESRCH`) is the probe's own protocol
+/// failing, with no passing errno: a state of the host (`Unsupported`), keeping the `ESRCH`, and no
+/// evidence that `/proc` hides it. Mutant: "an exit is `hidepid`'s".
 #[skuld::test]
 fn an_exited_answer_to_the_probes_cgroup_read_is_no_hidepid() {
     let exited = without_pidfd_info().on_every_pid_read("cgroup", Err(libc::ESRCH));
-    match front_placement(&spawn_kernel(exited), || Ok(HIGH)) {
-        Err(err @ crate::error::Error::Io(_)) => {
+    match placement(&spawn_kernel(exited), || Ok(HIGH), TaskKind::Front) {
+        Err(err @ crate::error::Error::Unsupported { .. }) => {
             let said = crate::error::Report(&err).to_string();
-            assert!(said.contains("probing whether /proc shows"), "{said}");
+            assert!(said.contains("the probe's own protocol failed"), "{said}");
             assert!(!said.contains("hidepid"), "{said}");
             assert_eq!(crate::error::first_os_code(&err), Some(libc::ESRCH), "{said}");
         }
-        other => panic!("expected Io, got {other:?}"),
+        other => panic!("expected Unsupported, got {other:?}"),
     }
 }
 
@@ -1834,7 +2001,8 @@ fn proc_names_says_an_unreadable_cgroup_once() {
 #[skuld::test]
 fn a_probe_whose_cgroup_read_fails_says_the_file_once() {
     let failing = without_pidfd_info().on_every_pid_read("cgroup", Err(libc::EIO));
-    let err = front_placement(&spawn_kernel(failing), || Ok(HIGH)).expect_err("an unreadable cgroup fails the probe");
+    let err = placement(&spawn_kernel(failing), || Ok(HIGH), TaskKind::Front)
+        .expect_err("an unreadable cgroup fails the probe");
     let said = crate::error::said(&err);
     assert_eq!(said.matches("an I/O operation failed").count(), 1, "{said}");
     assert_eq!(said.matches("/cgroup").count(), 1, "{said}");

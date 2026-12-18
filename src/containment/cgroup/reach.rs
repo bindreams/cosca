@@ -5,7 +5,7 @@
 //!   removed, then those a walk of the leaf's descendants finds.
 //! - **Otherwise:** `/proc/<pid>/cgroup`'s path, compared with the leaf's. A `hidepid` `/proc`
 //!   hides it for a task of another user (a root front), so an elevated spawn that would need it
-//!   is refused (see [`front_placement`]).
+//!   is refused, and a host where neither reads places a task offers no leaf (see [`front_placement`]).
 //!
 //! What a read says of a task killed through the leaf and then moved by someone else is on
 //! [`Command::contain`](crate::Command::contain).
@@ -379,49 +379,138 @@ fn dying_in(text: &str) -> Option<u64> {
         .find_map(|line| line.strip_prefix("nr_dying_descendants ")?.trim().parse::<u64>().ok())
 }
 
-/// Whether this host can place an elevation front after a cgroup kill, decided before any front is
-/// spawned. Placement is one compound mechanism: by a pidfd's
-/// cgroup id (`PIDFD_GET_INFO`, Linux 6.13 and later) first, and where that ask is not answered
-/// present, by `/proc/<pid>/cgroup` of a non-dumpable child, since `hidepid` hides such a process as it
-/// hides a root `sudo` front. Each is asked once. The probe ([`probe_placement`]) asks the kernel on the
-/// pidfd of that child, on every spawn, whatever an earlier ask answered: present places; absent
-/// (answered as a kernel without `PIDFD_GET_INFO`: before 6.13, or a filter on this thread) or
-/// refused (`EPERM`, `EACCES`: a filter on this thread) reads `/proc`, and a `/proc` that places is the
-/// placement. Where `/proc` fails too, the spawn is `Unsupported`, naming the ask's answer and the `/proc`
-/// failure. That probe needs no `/proc` where the ask is answered present: a `/proc` that does not
-/// open refuses the spawn only where it is not. The leaf's id must be readable: `ENOSYS`,
-/// `EOPNOTSUPP` or `EPERM` is `Unsupported` naming the errno, and any other error is `Io`. Where `/proc`
-/// is read, an `openat2` of the probe that is a [`Refusal`](crate::identity::Refusal) (the child's open
-/// of its `/proc/self/fd`, or its cgroup read) is `Unsupported` naming it, with the refusing errno as
-/// its source. The probe's fork also needs a free descriptor number for the child's pidfd, beyond the
-/// `/proc` handle and the socket's two ends: with none, the spawn is refused with `Io` (`EMFILE`),
-/// before anything runs.
+/// The task a placement check is for (see [`front_placement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskKind {
+    /// An elevation front: not dumpable, so `/proc` must show a process this one may not trace. Checked
+    /// on a forked non-dumpable probe ([`probe_placement`]).
+    Front,
+    /// A leaf's root, before any child exists. Checked on this process: `/proc` shows a process its own
+    /// cgroup whatever its mount options, and `PIDFD_GET_INFO` answers on its own pidfd as on a child's.
+    /// The check answers for the host, not for the root, which can become non-dumpable at its `exec` (a
+    /// setuid program); a root `/proc` hides after the drain is [`wait_tree`](crate::Child::wait_tree)'s
+    /// case.
+    Root,
+}
+
+/// The words a `kind` check's errors use.
+impl TaskKind {
+    fn op(self) -> &'static str {
+        match self {
+            TaskKind::Front => "contain() on an elevated command",
+            TaskKind::Root => "a cgroup leaf",
+        }
+    }
+
+    fn consequence(self) -> &'static str {
+        match self {
+            TaskKind::Front => {
+                "cosca could not tell whether a cgroup kill reached the elevated front, so the spawn is refused \
+                 before anything is spawned"
+            }
+            TaskKind::Root => "cosca could not tell whether a task is in a cgroup leaf, so this host offers none",
+        }
+    }
+
+    fn leaf(self) -> &'static str {
+        match self {
+            TaskKind::Front => "the cgroup id of the elevated front's leaf",
+            TaskKind::Root => "the cgroup id of a new leaf",
+        }
+    }
+
+    fn checking(self) -> &'static str {
+        match self {
+            TaskKind::Front => "probing whether /proc shows the cgroup of a process this one may not trace",
+            TaskKind::Root => "reading this process's own cgroup through /proc",
+        }
+    }
+
+    fn hidden(self) -> &'static str {
+        match self {
+            TaskKind::Front => {
+                "/proc hides the cgroup of a process this one may not trace, as a hidepid /proc does: it would \
+                 hide the elevated front's too"
+            }
+            TaskKind::Root => "/proc hides this process's own cgroup",
+        }
+    }
+}
+
+/// Whether this host can place a task of `kind` in a leaf, decided before that task exists: an
+/// elevation front after a cgroup kill, before any front is spawned; a leaf's root, before the leaf is
+/// offered. Placement is one compound mechanism: by a pidfd's cgroup id (`PIDFD_GET_INFO`, Linux 6.13
+/// and later) first, and where that ask is not answered present, by `/proc/<pid>/cgroup`. Each is asked
+/// once, whatever an earlier ask answered.
 ///
-/// `Err` is the spawn's refusal. Nothing it learnt is kept: each later read of a task's place is the
-/// compound again, decided by its own answers (see [`Subtree::holds`]).
+/// - **Front:** the probe ([`probe_placement`]) is a non-dumpable child, since `hidepid` hides such a
+///   process as it hides a root `sudo` front. The kernel is asked on its pidfd. The probe needs no
+///   `/proc` where the ask is answered present: a `/proc` that does not open refuses the spawn only
+///   where it is not. Where `/proc` is read, an `openat2` of the probe that is a
+///   [`Refusal`](crate::identity::Refusal) (the child's open of its `/proc/self/fd`, or its cgroup
+///   read) is `Unsupported` naming it, with the refusing errno as its source. The probe's fork also
+///   needs a free descriptor number for the child's pidfd, beyond the `/proc` handle and the socket's
+///   two ends: with none, the check is `Io` (`EMFILE`), before anything runs.
+/// - **Root:** this process is placed ([`own_placement`]): the kernel is asked on a `pidfd_open` of it,
+///   or, where that is refused, on a forked probe's pidfd.
+///
+/// Present places; absent (answered as a kernel without `PIDFD_GET_INFO`: before 6.13, or a filter on
+/// this thread) or refused (`EPERM`, `EACCES`: a filter on this thread) reads `/proc`, and a `/proc`
+/// that places is the placement. The leaf's id is read first. Every failure, the id's included, is
+/// [`refusal`]'s to class.
+///
+/// Nothing it learnt is kept: each later read of a task's place is the compound again, decided by its
+/// own answers (see [`Subtree::holds`]).
 pub(crate) fn front_placement(
     kernel: &crate::identity::SpawnKernel,
     leaf_id: impl FnOnce() -> io::Result<u64>,
-) -> Result<(), crate::error::Error> {
-    if let Err(e) = leaf_id() {
-        return Err(match e.raw_os_error() {
-            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM) => unplaceable(
-                "this host gives no cgroup's id by name_to_handle_at, as a kernel without CONFIG_FHANDLE, a \
-                 filesystem without export operations or a seccomp filter refuses it"
-                    .to_owned(),
-                Some(e),
-            ),
-            _ => crate::error::Error::Io(crate::error::io_context(
-                "the cgroup id of the elevated front's leaf",
-                e,
-            )),
-        });
-    }
-    probe_placement(kernel).map_err(refusal)
+    kind: TaskKind,
+) -> Result<(), CheckFailure> {
+    leaf_id()
+        .map(drop)
+        .map_err(Unplaced::LeafId)
+        .and_then(|()| match kind {
+            TaskKind::Front => probe_placement(kernel),
+            TaskKind::Root => own_placement(kernel),
+        })
+        .map_err(|why| refusal(kind, why))
 }
 
-/// What the ask for `PIDFD_GET_INFO` on the probe's pidfd answered, when `/proc` was read in its place.
-#[derive(Debug, Clone, Copy)]
+/// Why a placement check ([`front_placement`]) placed nothing, as [`refusal`] classed it.
+#[derive(Debug)]
+pub(crate) enum CheckFailure {
+    /// The host cannot place a task this way: an [`Error::Unsupported`] naming why. No leaf is
+    /// offered, or an elevated `contain()` is refused.
+    HostCannot(Error),
+    /// The check did not answer: an [`Error::Io`]. The spawn fails.
+    Failed(Error),
+}
+
+impl CheckFailure {
+    /// The error either way.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            CheckFailure::HostCannot(e) | CheckFailure::Failed(e) => e,
+        }
+    }
+}
+
+/// The refusal of an elevated `contain()` on a host where a new leaf's own check found no task can be
+/// placed (`found`, its [`CheckFailure::HostCannot`] error): the front could not be placed either.
+pub(crate) fn front_refused(found: Error) -> Error {
+    Error::Unsupported {
+        op: TaskKind::Front.op().into(),
+        platform: "linux",
+        detail: format!(
+            "this host cannot place a task in a cgroup leaf. {}",
+            TaskKind::Front.consequence()
+        ),
+        source: Some(Arc::new(found)),
+    }
+}
+
+/// What the ask for `PIDFD_GET_INFO` answered, when `/proc` was read in its place.
+#[derive(Debug, Clone)]
 enum InfoAnswer {
     /// Answered as a kernel without it (before Linux 6.13, or a filter on this thread).
     Absent,
@@ -430,111 +519,210 @@ enum InfoAnswer {
 }
 
 impl InfoAnswer {
-    /// How a refusal names the answer that sent the spawn to `/proc`.
-    fn said(self) -> String {
+    /// How a refusal names the answer that sent the check to `/proc`.
+    fn said(&self) -> String {
         match self {
             InfoAnswer::Absent => "PIDFD_GET_INFO was answered as a kernel without it (before Linux 6.13, or a \
                                    filter on this thread)"
                 .to_owned(),
             InfoAnswer::Refused(errno) => {
-                format!("PIDFD_GET_INFO was refused ({})", io::Error::from(errno))
+                format!("PIDFD_GET_INFO was refused ({})", io::Error::from(*errno))
             }
         }
     }
 
-    /// What the spawn's error says of a probe that failed after this answer.
-    fn probing(self) -> String {
+    /// What the error says of a `kind` check that failed after this answer.
+    fn checking(&self, kind: TaskKind) -> String {
         match self {
-            InfoAnswer::Absent => PROBING.to_owned(),
-            InfoAnswer::Refused(_) => format!("{PROBING}, after {}", self.said()),
+            InfoAnswer::Absent => kind.checking().to_owned(),
+            InfoAnswer::Refused(_) => format!("{}, after {}", kind.checking(), self.said()),
         }
     }
 }
 
-/// What the spawn's error says of a probe that failed.
-const PROBING: &str = "probing whether /proc shows the cgroup of a process this one may not trace";
-
-/// Why [`probe_placement`] could not place.
+/// Why [`probe_placement`] or [`own_placement`] could not place.
 #[derive(Debug)]
 enum Unplaced {
-    /// The probe failed before `/proc` was read in the ask's place: the probe's fork, the ask, or a
-    /// present answer's end of the probe.
-    Unasked(io::Error),
+    /// The leaf's id could not be read (`name_to_handle_at`, or a handle that is not a cgroup's).
+    LeafId(io::Error),
+    /// A step of the check's own failed before `/proc` was read in the ask's place.
+    Unasked(OwnStep, io::Error),
     /// `/proc` did not place after the ask answered as given.
     Proc(InfoAnswer, Unreadable),
 }
 
-/// The spawn's refusal for why the probe could not place: a probe that failed, or, where `/proc` was
-/// read after the ask's answer, a cgroup of a process this one may not trace that is unreadable.
-fn refusal(why: Unplaced) -> crate::error::Error {
-    let (asked, why) = match why {
-        Unplaced::Unasked(e) => return crate::error::Error::Io(crate::error::io_context(PROBING, e)),
-        Unplaced::Proc(asked, why) => (asked, why),
-    };
-    match why {
-        Unreadable::Hidden(e) => unplaceable(
-            format!(
-                "{}, and /proc hides the cgroup of a process this one may not trace, as a hidepid /proc does: \
-                 it would hide the elevated front's too",
-                asked.said()
-            ),
-            Some(e),
-        ),
-        Unreadable::View(why, cause) => unplaceable(format!("{}, and {why}", asked.said()), cause),
-        Unreadable::Refused(refusal) => unplaceable_by(
-            format!("{}, and {}", asked.said(), refusal.requirement()),
-            Some(Arc::new(refusal.cause())),
-        ),
-        Unreadable::Read(unreadable) => {
-            crate::error::Error::Io(crate::error::io_context_over(asked.probing(), unreadable.into_cause()))
+/// A step of a placement check's own, which [`Unplaced::Unasked`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnStep {
+    /// The `pidfd_open` of this process.
+    OpenPidfd,
+    /// The move of that pidfd above stdio.
+    MovePidfd,
+    /// The probe's fork ([`fork_probe`]).
+    ForkProbe,
+    /// The end of a probe that was only asked on.
+    EndProbe,
+}
+
+impl OwnStep {
+    /// The step, as an error names it.
+    fn named(self) -> &'static str {
+        match self {
+            OwnStep::OpenPidfd => "opening a pidfd of this process",
+            OwnStep::MovePidfd => "moving a pidfd of this process above stdio",
+            OwnStep::ForkProbe => "forking the placement probe (its socket, its clone, or a move above stdio)",
+            OwnStep::EndProbe => "ending the placement probe",
         }
-        Unreadable::Probe(e) => crate::error::Error::Io(crate::error::io_context(asked.probing(), e)),
     }
 }
 
-/// The spawn's refusal for `why`, caused by the failed call `cause`, if there was one.
-fn unplaceable(why: String, cause: Option<io::Error>) -> crate::error::Error {
-    unplaceable_by(why, cause.map(crate::error::Error::io_cause))
+/// The errnos a policy (a seccomp filter, an LSM) or a kernel without the call answers a step of the
+/// check's own with.
+const REFUSING: [i32; 4] = [libc::ENOSYS, libc::EPERM, libc::EACCES, libc::EOPNOTSUPP];
+
+/// The one classifier of a `kind` check's failure `why`, for Root and Front alike.
+///
+/// - The check's own steps ([`Unplaced::LeafId`], [`Unplaced::Unasked`]) by their first OS code: a
+///   [`PASSING`] errno is `Failed`; a [`REFUSING`] one, or none (a handle that is not a cgroup's), is
+///   `HostCannot`; any other is `Failed`, with no assertion: the errno alone cannot tell cosca's own
+///   broken argument (`EBADF`, `ECHILD`) from a host state (`EINVAL` under `RLIMIT_NOFILE` of 3 or less,
+///   `EOVERFLOW`, `ESTALE`).
+/// - A `/proc` that hides the task, a refused read and an outer namespace's view are `HostCannot`.
+/// - Any other `/proc` failure is `Failed` with a [`PASSING`] errno, else `HostCannot`; a probe's child
+///   that ended before it reported is `Failed` only for a signal it did not raise on itself
+///   ([`SELF_RAISED_SIGNALS`]), as from the OOM killer or a supervisor, which ends one probe.
+///
+/// In a process whose children are reaped elsewhere (`SIGCHLD` set to `SIG_IGN`, a `waitpid(-1, …)`
+/// reaper), a probe killed from outside is read as a host that cannot place: no leaf this time.
+fn refusal(kind: TaskKind, why: Unplaced) -> CheckFailure {
+    let (asked, why) = match why {
+        Unplaced::LeafId(e) => {
+            return own_step(
+                e,
+                kind.leaf(),
+                kind,
+                "this host gives no cgroup's id by name_to_handle_at, as a kernel without CONFIG_FHANDLE, a \
+                 filesystem without export operations or a policy refuses it",
+            )
+        }
+        Unplaced::Unasked(step, e) => {
+            return own_step(
+                e,
+                step.named(),
+                kind,
+                &format!("the check could not run its own step, {}", step.named()),
+            )
+        }
+        Unplaced::Proc(asked, why) => (asked, why),
+    };
+    let failed =
+        |cause: Error| CheckFailure::Failed(Error::Io(crate::error::io_context_over(asked.checking(kind), cause)));
+    let host = |why: String, cause: Option<Arc<Error>>| {
+        CheckFailure::HostCannot(unplaceable(kind, format!("{}, and {why}", asked.said()), cause))
+    };
+    match why {
+        Unreadable::Hidden(e) => host(kind.hidden().to_owned(), Some(Error::io_cause(e))),
+        Unreadable::Refused(refusal) => host(refusal.requirement().to_owned(), Some(Arc::new(refusal.cause()))),
+        Unreadable::Diverged => host(
+            format!(
+                "{}, so no process's cgroup can be read by its pid",
+                crate::identity::DIVERGED_REASON
+            ),
+            None,
+        ),
+        Unreadable::View(view) if passing(&view) => failed(Error::Io(io::Error::other(view))),
+        Unreadable::View(view) => host(
+            format!("this process's /proc view could not be established ({})", view.reason),
+            view.source.map(Error::io_cause),
+        ),
+        Unreadable::Read(unreadable) if passing(&unreadable) => failed(unreadable.into_cause()),
+        Unreadable::Read(unreadable) => host(
+            "a task's cgroup could not be read through /proc".to_owned(),
+            Some(Arc::new(unreadable.into_cause())),
+        ),
+        Unreadable::Setup(e) if passing(&e) => failed(Error::Io(e)),
+        Unreadable::Setup(e) => host(
+            "the probe's child could not set up its descriptors".to_owned(),
+            Some(Error::io_cause(e)),
+        ),
+        Unreadable::Gone(ProbeEnd::Signal(signo), e) if !SELF_RAISED_SIGNALS.contains(&signo) => failed(Error::Io(e)),
+        Unreadable::Gone(ProbeEnd::Signal(_) | ProbeEnd::Exit(_) | ProbeEnd::Elsewhere, e) => host(
+            "the probe's child ended without reporting".to_owned(),
+            Some(Error::io_cause(e)),
+        ),
+        Unreadable::Probe(e) if passing(&e) => failed(Error::Io(e)),
+        Unreadable::Probe(e) => host("the probe's own protocol failed".to_owned(), Some(Error::io_cause(e))),
+    }
 }
 
-/// [`unplaceable`], for a `cause` that is already an error: a [`Refusal`](crate::identity::Refusal)'s.
-fn unplaceable_by(why: String, cause: Option<Arc<crate::error::Error>>) -> crate::error::Error {
-    crate::error::Error::Unsupported {
-        op: "contain() on an elevated command".into(),
+/// The class of `e`, the failure of a step of the `kind` check's own (see [`refusal`]): `Failed` under
+/// `failing` (what the step was doing), `HostCannot` saying `host`.
+fn own_step(e: io::Error, failing: &str, kind: TaskKind, host: &str) -> CheckFailure {
+    let failed = |e| CheckFailure::Failed(Error::Io(crate::error::io_context(failing, e)));
+    match crate::error::first_os_code(&e) {
+        Some(code) if !REFUSING.contains(&code) => failed(e),
+        _ => CheckFailure::HostCannot(unplaceable(kind, host.to_owned(), Some(Error::io_cause(e)))),
+    }
+}
+
+/// The errnos of a passing failure, which a later try may not meet: a shortage of descriptors, memory
+/// or buffers, an I/O error, or an interrupted or would-block call.
+const PASSING: [i32; 7] = [
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::ENOMEM,
+    libc::ENOBUFS,
+    libc::EIO,
+    libc::EINTR,
+    libc::EAGAIN,
+];
+
+/// Whether `failure`'s first OS code is [`PASSING`]. A failure with no OS code is not.
+fn passing(failure: &(dyn std::error::Error + 'static)) -> bool {
+    crate::error::first_os_code(failure).is_some_and(|code| PASSING.contains(&code))
+}
+
+/// The `kind` check's refusal for `why`, caused by `cause`, if there was one.
+fn unplaceable(kind: TaskKind, why: String, cause: Option<Arc<Error>>) -> Error {
+    Error::Unsupported {
+        op: kind.op().into(),
         platform: "linux",
-        detail: format!(
-            "{why}. cosca could not tell whether a cgroup kill reached the elevated front, so the spawn is \
-             refused before anything is spawned"
-        ),
+        detail: format!("{why}. {}", kind.consequence()),
         source: cause,
     }
 }
 
-/// Why `/proc` could not place, in [`probe_placement`].
+/// Why `/proc` could not place, in [`probe_placement`] or [`own_placement`]; [`refusal`] classifies it.
 #[derive(Debug)]
 enum Unreadable {
     /// `/proc` hid it.
     Hidden(io::Error),
     /// A read or an open of the probe, or of this process's `/proc` view, was refused
     /// ([`Refusal`](crate::identity::Refusal)): the probe's child could not open its `/proc/self/fd`,
-    /// the read of its cgroup was refused (`EPERM` with `self/stat` refused too), or a file that
+    /// the read of a cgroup was refused (`EPERM` with `self/stat` refused too), or a file that
     /// establishes the view was.
     Refused(crate::identity::Refusal),
-    /// This process's `/proc` view is not its own pid namespace's, or could not be told: what it
-    /// says, and the error behind it, if there is one.
-    View(String, Option<io::Error>),
-    /// The probe child's cgroup read failed, and says nothing about whether `/proc` hides it
+    /// This process's `/proc` is an outer pid namespace's.
+    Diverged,
+    /// This process's `/proc` view could not be established, and no refusal is why.
+    View(crate::identity::ViewUnreadable),
+    /// The cgroup read failed, and says nothing about whether `/proc` hides the task
     /// ([`pid_file::Unreadable`](crate::identity::pid_file::Unreadable), whole, with its peer).
     Read(crate::identity::pid_file::Unreadable),
-    /// The probe itself failed: its socket, fork or reap, or its child's cgroup read that found the
-    /// child exited (`ESRCH`), which an unreaped child cannot be.
+    /// The probe's child could not open its `/proc/self/fd`, or walk it, for a reason that is no
+    /// refusal: the errno it reported, under what its end says.
+    Setup(io::Error),
+    /// The probe's child ended before it reported, or before its read was confirmed, and `end` says how
+    /// ([`describe_end`] words, in the error).
+    Gone(ProbeEnd, io::Error),
+    /// The check's own protocol failed, with the probe's child or in a cgroup read no live task gives.
     Probe(io::Error),
 }
 
 /// The probe child's exit status once its parent sent it the release byte.
 const RELEASED: i32 = 0;
 /// The probe child's exit status when it was not released: its socket closed or failed with no
-/// byte, its descriptors could not be set up, or its parent was gone.
+/// byte, its descriptors could not be set up, its report could not be sent, or its parent was gone.
 const ABANDONED: i32 = 1;
 /// The length of the report of a probe child whose descriptor setup failed, instead of the ready
 /// report (whose first byte, `PR_GET_DUMPABLE`'s, is at most 2): the failed step's
@@ -636,6 +824,13 @@ fn fork_probe(
     // copies this parent end and closes it first.
     let guard = crate::child::spawn::spawn_lock();
     let (channel, child_end) = std::os::unix::net::UnixStream::pair()?;
+    // Off the std slots, as the pidfd below: a logger's write to stderr would land in the socket. A
+    // move that fails is the error, before anything is forked.
+    let off_stdio = |end: std::os::unix::net::UnixStream| {
+        crate::above_stdio::above_stdio(std::os::fd::OwnedFd::from(end)).map(std::os::unix::net::UnixStream::from)
+    };
+    let channel = off_stdio(channel)?;
+    let child_end = off_stdio(child_end)?;
     let ends = Ends {
         child: child_end.as_raw_fd(),
         parent: channel.as_raw_fd(),
@@ -650,16 +845,24 @@ fn fork_probe(
     };
     drop(child_end);
     drop(guard);
-    Ok(Probe {
+    // Off a closed std slot (the clone takes the lowest free number): the ask on it logs, and a
+    // logger's write to stderr would land on it. One that cannot be moved ends the probe through it.
+    let (pidfd, moved) = match crate::above_stdio::above_stdio_keeping(new.pidfd) {
+        Ok(pidfd) => (pidfd, Ok(())),
+        Err((e, pidfd)) => (pidfd, Err(e)),
+    };
+    let probe = Probe {
         pid: new.pid,
         child: OwnedChild::over_pidfd(
             kernel,
             Some(u32::try_from(new.pid).expect("a forked child's pid is positive")),
-            new.pidfd,
+            pidfd,
             None,
         ),
         channel: Some(channel),
-    })
+    };
+    moved?;
+    Ok(probe)
 }
 
 /// The two ends of the probe's socket, as the forked child sees them.
@@ -695,7 +898,18 @@ unsafe fn probe_child(proc: Option<&crate::identity::ProcDir>, parent: libc::pid
         let mut pdeathsig: libc::c_int = 0;
         libc::prctl(libc::PR_GET_PDEATHSIG, (&raw mut pdeathsig) as libc::c_ulong, 0, 0, 0);
         let report = [libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) as u8, pdeathsig as u8];
-        libc::write(ends.child, report.as_ptr().cast(), report.len());
+        // A report not sent whole leaves the parent waiting for it: exiting closes this end, which it
+        // reads as the end of the report.
+        let written = loop {
+            let n = libc::write(ends.child, report.as_ptr().cast(), report.len());
+            if n < 0 && *libc::__errno_location() == libc::EINTR {
+                continue;
+            }
+            break n;
+        };
+        if written != report.len() as isize {
+            libc::_exit(ABANDONED);
+        }
         let mut byte = 0u8;
         let read = loop {
             let n = libc::read(ends.child, (&raw mut byte).cast(), 1);
@@ -797,6 +1011,20 @@ fn ranges_around(kept: libc::c_uint, dir: Option<libc::c_uint>) -> [Option<(libc
     ]
 }
 
+/// The signals a probe's child raises on itself: the kernel sends each synchronously, for the child's
+/// own instruction or syscall (a fault, a seccomp kill action, its own `abort`), so the same child
+/// meets it again. Every other signal can only come from outside (`kill(2)`, the OOM killer, an OOM
+/// daemon, a supervisor, a terminal): it ends one probe and says nothing of the host.
+const SELF_RAISED_SIGNALS: [i32; 7] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGTRAP,
+    libc::SIGSYS,
+    libc::SIGABRT,
+];
+
 /// How a probe's child ended, as its reap saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeEnd {
@@ -896,7 +1124,7 @@ fn describe_end(read: &ProbeRead, end: ProbeEnd) -> String {
             format!("it exited ABANDONED ({ABANDONED})")
         }
         ProbeEnd::Exit(ABANDONED) => format!(
-            "it exited ABANDONED ({ABANDONED}): it could not set up its descriptors, its socket closed with no release byte, or its parent was gone"
+            "it exited ABANDONED ({ABANDONED}): it could not set up its descriptors or send its report, its socket closed with no release byte, or its parent was gone"
         ),
         ProbeEnd::Exit(status) => format!("it exited with status {status}"),
         ProbeEnd::Elsewhere => {
@@ -976,22 +1204,11 @@ fn end_unread(probe: Probe) -> io::Result<()> {
 fn own_view(view: crate::identity::ProcView) -> Result<crate::identity::ProcDir, Unreadable> {
     match view {
         crate::identity::ProcView::Same(dir) => Ok(dir),
-        crate::identity::ProcView::Diverged => Err(Unreadable::View(
-            format!(
-                "{}, so no process's cgroup can be read by its pid",
-                crate::identity::DIVERGED_REASON
-            ),
-            None,
-        )),
-        crate::identity::ProcView::Unassessable(why) => {
-            if let Some(refusal) = why.refusal() {
-                return Err(Unreadable::Refused(refusal));
-            }
-            Err(Unreadable::View(
-                format!("this process's /proc view could not be established ({})", why.reason),
-                why.source,
-            ))
-        }
+        crate::identity::ProcView::Diverged => Err(Unreadable::Diverged),
+        crate::identity::ProcView::Unassessable(why) => Err(match why.refusal() {
+            Some(refusal) => Unreadable::Refused(refusal),
+            None => Unreadable::View(why),
+        }),
     }
 }
 
@@ -1006,27 +1223,103 @@ fn probe_placement(kernel: &crate::identity::SpawnKernel) -> Result<(), Unplaced
     let dumpable = super::fault::probe_kept_dumpable();
     #[cfg(not(test))]
     let dumpable = false;
-    let probe = fork_probe(
-        opened.as_ref().ok(),
-        rustix::process::getpid().as_raw_nonzero().get(),
-        dumpable,
-        std::sync::Arc::clone(kernel),
-    )
-    .map_err(Unplaced::Unasked)?;
-    let pidfd = probe
-        .child
-        .pidfd()
-        .expect("a probe's child holds the pidfd its fork made");
-    let asked = match kernel.pidfd_info(pidfd) {
-        crate::identity::Support::Present(_) => return end_unread(probe).map_err(Unplaced::Unasked),
-        crate::identity::Support::Absent => InfoAnswer::Absent,
-        crate::identity::Support::Refused(errno) => InfoAnswer::Refused(errno),
+    let Some((probe, asked)) = ask_on_probe(kernel, opened.as_ref().ok(), dumpable)? else {
+        return Ok(());
     };
     let view = match opened {
         Ok(dir) => crate::identity::proc_view_in(&**kernel, dir),
         Err(why) => crate::identity::ProcView::Unassessable(why.into()),
     };
     place_through_proc(kernel, probe, view).map_err(|why| Unplaced::Proc(asked, why))
+}
+
+/// Forks a probe ([`fork_probe`], over `proc` and `dumpable`) and asks the kernel on its pidfd
+/// whether it has `PIDFD_GET_INFO`. `None` once it answered present, the probe ended unread; else the
+/// probe, still running, and the answer.
+fn ask_on_probe(
+    kernel: &crate::identity::SpawnKernel,
+    proc: Option<&crate::identity::ProcDir>,
+    dumpable: bool,
+) -> Result<Option<(Probe, InfoAnswer)>, Unplaced> {
+    let probe = fork_probe(
+        proc,
+        rustix::process::getpid().as_raw_nonzero().get(),
+        dumpable,
+        std::sync::Arc::clone(kernel),
+    )
+    .map_err(|e| Unplaced::Unasked(OwnStep::ForkProbe, e))?;
+    let pidfd = probe
+        .child
+        .pidfd()
+        .expect("a probe's child holds the pidfd its fork made");
+    match ask(kernel, pidfd) {
+        Some(asked) => Ok(Some((probe, asked))),
+        None => end_unread(probe)
+            .map(|()| None)
+            .map_err(|e| Unplaced::Unasked(OwnStep::EndProbe, e)),
+    }
+}
+
+/// What `kernel` answers on `pidfd` when asked whether it has `PIDFD_GET_INFO`: `None` for present,
+/// which places the task.
+fn ask(kernel: &crate::identity::SpawnKernel, pidfd: BorrowedFd<'_>) -> Option<InfoAnswer> {
+    match kernel.pidfd_info(pidfd) {
+        crate::identity::Support::Present(_) => None,
+        crate::identity::Support::Absent => Some(InfoAnswer::Absent),
+        crate::identity::Support::Refused(errno) => Some(InfoAnswer::Refused(errno)),
+    }
+}
+
+/// Places this process (see [`front_placement`]): the kernel is asked whether it has
+/// `PIDFD_GET_INFO` on a pidfd of this process, and present places. Where that `pidfd_open` is refused,
+/// it is asked on a forked probe's pidfd instead, which the fork makes with no `pidfd_open`
+/// (`PIDFD_SELF` answers no ioctl). Absent or refused, this process's cgroup is read through `/proc` by
+/// its number, as a child's would be.
+fn own_placement(kernel: &crate::identity::SpawnKernel) -> Result<(), Unplaced> {
+    let pid = rustix::process::getpid();
+    let asked = match kernel.pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(pidfd) => {
+            // Off a closed std slot: the ask logs, and a logger's write to stderr would land on it.
+            let pidfd = crate::above_stdio::above_stdio(pidfd).map_err(|e| Unplaced::Unasked(OwnStep::MovePidfd, e))?;
+            match ask(kernel, pidfd.as_fd()) {
+                None => return Ok(()),
+                Some(asked) => asked,
+            }
+        }
+        Err(errno) if crate::identity::FailedCall::pidfd_open(errno).refusal().is_some() => {
+            // The probe's own cgroup is not read, so it needs no `/proc` to close its descriptors by.
+            match ask_on_probe(kernel, None, false)? {
+                None => return Ok(()),
+                Some((probe, asked)) => {
+                    end_unread(probe).map_err(|e| Unplaced::Unasked(OwnStep::EndProbe, e))?;
+                    asked
+                }
+            }
+        }
+        Err(errno) => return Err(Unplaced::Unasked(OwnStep::OpenPidfd, errno.into())),
+    };
+    let own = u32::try_from(pid.as_raw_nonzero().get()).expect("a pid is positive");
+    own_view(crate::identity::proc_view_with(&**kernel))
+        .and_then(|proc_dir| read_cgroup(kernel, &proc_dir, own))
+        .map_err(|why| Unplaced::Proc(asked, why))
+}
+
+/// The cgroup read of `pid` through `proc_dir`, as [`probe_placement`] and [`own_placement`] judge it:
+/// a read that is not shown the entry of a task that has not exited is `/proc` hiding it.
+fn read_cgroup(
+    kernel: &crate::identity::SpawnKernel,
+    proc_dir: &crate::identity::ProcDir,
+    pid: u32,
+) -> Result<(), Unreadable> {
+    use crate::identity::pid_file::ReadOutcome;
+
+    match crate::identity::pid_file::read(&**kernel, proc_dir, pid, "cgroup") {
+        Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes).map(drop).map_err(Unreadable::Probe),
+        Ok(ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
+        Ok(ReadOutcome::Exited(e)) => Err(Unreadable::Probe(e)),
+        Ok(ReadOutcome::Refused(refusal)) => Err(Unreadable::Refused(refusal)),
+        Err(unreadable) => Err(Unreadable::Read(unreadable)),
+    }
 }
 
 /// [`probe_placement`]'s second half: the probe's cgroup read through `/proc`, `view` being this
@@ -1060,27 +1353,23 @@ fn place_through_proc(
         // the probe's own failure. The read is by the child's number, so it counts only if its pidfd
         // shows the child had not exited (else the number may be reused).
         (Ok(2), _) => {
-            use crate::identity::pid_file::ReadOutcome;
-
             let child = u32::try_from(pid).expect("a forked child's pid is positive");
-            let read = match crate::identity::pid_file::read(&**kernel, &proc_dir, child, "cgroup") {
-                Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes).map(drop).map_err(Unreadable::Probe),
-                Ok(ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
-                Ok(ReadOutcome::Exited(e)) => Err(Unreadable::Probe(e)),
-                Ok(ReadOutcome::Refused(refusal)) => Err(Unreadable::Refused(refusal)),
-                Err(unreadable) => Err(Unreadable::Read(unreadable)),
-            };
-            confirmed(read, probe.child.peek())
+            confirmed(read_cgroup(kernel, &proc_dir, child), probe.child.peek())
         }
         (Ok(_), _) => ProbeRead::Gone("the probe's child died before it was ready"),
         (Err(e), _) => ProbeRead::Answer(Err(Unreadable::Probe(e))),
     };
     let end = probe.end().map_err(Unreadable::Probe)?;
     log_probe_end(pid, &read, end);
+    concluded(read, end)
+}
+
+/// What the probe's `read` of its child, which then `end`ed as given, comes to.
+fn concluded(read: ProbeRead, end: ProbeEnd) -> Result<(), Unreadable> {
     match read {
         ProbeRead::Answer(answer) => answer,
-        ProbeRead::Gone(_) => Err(Unreadable::Probe(io::Error::other(describe_end(&read, end)))),
-        ProbeRead::SetupFailed(SetupStep::Walk, errno) => Err(Unreadable::Probe(crate::error::io_context(
+        ProbeRead::Gone(_) => Err(Unreadable::Gone(end, io::Error::other(describe_end(&read, end)))),
+        ProbeRead::SetupFailed(SetupStep::Walk, errno) => Err(Unreadable::Setup(crate::error::io_context(
             describe_end(&read, end),
             io::Error::from_raw_os_error(errno),
         ))),
@@ -1092,7 +1381,7 @@ fn place_through_proc(
                 match OwnUnreadable::opening(rustix::io::Errno::from_raw_os_error(errno)) {
                     OwnUnreadable::Refused(refusal) => Unreadable::Refused(refusal),
                     OwnUnreadable::Failed(e) => {
-                        Unreadable::Probe(crate::error::io_context(describe_end(&read, end), e))
+                        Unreadable::Setup(crate::error::io_context(describe_end(&read, end), e))
                     }
                 },
             )
@@ -1103,3 +1392,7 @@ fn place_through_proc(
 #[cfg(test)]
 #[path = "reach_tests.rs"]
 mod reach_tests;
+
+#[cfg(test)]
+#[path = "check_failure_tests.rs"]
+mod check_failure_tests;

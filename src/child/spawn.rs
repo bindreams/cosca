@@ -831,9 +831,21 @@ fn spawn_reported<S: Start>(
             &kernel,
         )
         .not_started()?;
-        // A front this host could not place after a cgroup kill is refused before it is spawned.
+        // A front this host could not place after a cgroup kill is refused before it is spawned,
+        // whichever check found it: the leaf's own, or the front's.
+        if front.is_some() {
+            if let Some(found) = prepared.unplaceable.take() {
+                return Err(crate::containment::cgroup::front_refused(found)).not_started();
+            }
+        }
         if let Some(leaf) = prepared.cgroup_leaf.as_ref().filter(|_| front.is_some()) {
-            crate::containment::cgroup::front_placement(&kernel, || leaf.id()).not_started()?;
+            crate::containment::cgroup::front_placement(
+                &kernel,
+                || leaf.id(),
+                crate::containment::cgroup::TaskKind::Front,
+            )
+            .map_err(crate::containment::cgroup::CheckFailure::into_error)
+            .not_started()?;
         }
         let program = program::Program::of(&exec, env).not_started()?;
 

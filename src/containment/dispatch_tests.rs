@@ -505,6 +505,8 @@ fn attach_trivial(
         is_root,
         #[cfg(target_os = "linux")]
         cgroup_leaf: None,
+        #[cfg(target_os = "linux")]
+        unplaceable: None,
         #[cfg(target_os = "macos")]
         marker: None,
         #[cfg(windows)]
@@ -3232,6 +3234,7 @@ fn decide_holding(
         mode: Some(mode),
         is_root: true,
         cgroup_leaf: Some(leaf),
+        unplaceable: None,
         kernel,
     };
     super::attach_tree(
@@ -3522,6 +3525,7 @@ fn a_child_of_unknown_placement_has_its_group_as_containment() {
             mode: Some(crate::containment::ContainMode::BestEffort),
             is_root: true,
             cgroup_leaf: Some(leaf),
+            unplaceable: None,
             kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
         };
         let pidfd = crate::containment::cgroup::test_support::pidfd_of(std::process::id());

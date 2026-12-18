@@ -1770,6 +1770,8 @@ pub(crate) fn try_create_leaf(
 }
 
 /// Create a leaf sub-cgroup of `own`, the supervisor's own cgroup. The failing step on any failure.
+/// The last step checks that this host can place a task in it ([`front_placement`], for a root):
+/// every later read of a task's place depends on that. The leaf is removed when it cannot.
 #[cfg(target_os = "linux")]
 pub(crate) fn create_leaf_in(
     own: &OwnCgroup,
@@ -1779,7 +1781,17 @@ pub(crate) fn create_leaf_in(
     let mut leaf = create_leaf_under(own.dir(), kernel, teardown_warn_after)?;
     let name = leaf.leaf_path.file_name().expect("a leaf has a name").to_string_lossy();
     leaf.cgroup_path = Some(format!("{}/{name}", own.rel_path().trim_end_matches('/')));
-    Ok(leaf)
+    match front_placement(kernel, || leaf.id(), TaskKind::Root) {
+        Ok(()) => Ok(leaf),
+        Err(CheckFailure::HostCannot(source)) => Err(LeafError::Unplaceable {
+            path: leaf.leaf_path.clone(),
+            source,
+        }),
+        Err(CheckFailure::Failed(source)) => Err(LeafError::CheckPlacement {
+            path: leaf.leaf_path.clone(),
+            source,
+        }),
+    }
 }
 
 /// A new leaf's name: `cosca-<pid>-<seq>-<random>`. The pid and sequence number name the spawn for

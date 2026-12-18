@@ -109,6 +109,9 @@ fn offered_from(found: Result<OwnCgroup, LeafError>) -> Result<Option<OwnCgroup>
 /// 5. A new leaf with no `cgroup.kill` (a kernel before 5.14) is a kernel with no cgroup that can
 ///    kill a tree: none offered, the leaf removed. It is read on the leaf, as the hierarchy's root
 ///    never shows it.
+/// 6. A host that cannot place a task in the new leaf (see `front_placement`) is
+///    [`Offer::Unplaceable`], the leaf removed: every later read of a task's place would fail there. A
+///    check that did not answer (`EMFILE`) is an error.
 ///
 /// Every other failure is an error: `EAGAIN` (`cgroup.max.depth`, `cgroup.max.descendants`),
 /// `ENODEV` from any step but the hold's `openat2`, `ENOMEM`, `EMFILE`, a `cgroup.kill` lookup that
@@ -120,12 +123,20 @@ pub(crate) fn leaf_if_offered(
     offered: Result<Option<OwnCgroup>, LeafError>,
     kernel: &crate::identity::SpawnKernel,
     teardown_warn_after: Option<std::time::Duration>,
-) -> Result<Option<CgroupLeaf>, crate::error::Error> {
+) -> Result<Offer, crate::error::Error> {
     let Some(own) = offered.map_err(LeafError::into_containment)? else {
-        return Ok(None);
+        return Ok(Offer::NoCgroup);
     };
     let e = match create_leaf_in(&own, kernel, teardown_warn_after) {
-        Ok(leaf) => return Ok(Some(leaf)),
+        Ok(leaf) => return Ok(Offer::Leaf(leaf)),
+        Err(LeafError::Unplaceable { path, source }) => {
+            log::debug!(
+                "cgroup v2: no task can be placed in the leaf {}: {report}",
+                path.display(),
+                report = crate::error::Report(&source)
+            );
+            return Ok(Offer::Unplaceable(source));
+        }
         Err(e) => e,
     };
     let refused = |source: &io::Error, missing_too: bool| {
@@ -143,9 +154,21 @@ pub(crate) fn leaf_if_offered(
             "cgroup v2: no cgroup is offered: {report}",
             report = crate::error::Report(&e)
         );
-        return Ok(None);
+        return Ok(Offer::NoCgroup);
     }
     Err(e.into_containment())
+}
+
+/// What [`leaf_if_offered`] found the host offers a `Strongest` spawn.
+#[derive(Debug)]
+pub(crate) enum Offer {
+    /// A leaf for the child.
+    Leaf(CgroupLeaf),
+    /// No cgroup: the spawn gets a process group.
+    NoCgroup,
+    /// A cgroup in which no task can be placed: the check's [`CheckFailure::HostCannot`] error. A
+    /// spawn gets a process group; an elevated one is refused (see [`front_refused`]).
+    Unplaceable(crate::error::Error),
 }
 
 #[cfg(test)]

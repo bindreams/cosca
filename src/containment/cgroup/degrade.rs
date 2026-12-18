@@ -80,6 +80,22 @@ pub(crate) enum LeafError {
         #[source]
         source: io::Error,
     },
+    /// This host cannot place a task in the new leaf: its id or this process's own cgroup cannot be
+    /// read (see `front_placement`). Such a host offers no cgroup; the leaf is removed.
+    #[error("cannot place a task in the leaf cgroup {}", path.display())]
+    Unplaceable {
+        path: PathBuf,
+        #[source]
+        source: crate::error::Error,
+    },
+    /// Whether this host can place a task in the new leaf could not be checked: the check failed for
+    /// a reason other than the host's (`EMFILE`, ...). The leaf is removed.
+    #[error("could not check that a task can be placed in the leaf cgroup {}", path.display())]
+    CheckPlacement {
+        path: PathBuf,
+        #[source]
+        source: crate::error::Error,
+    },
     /// The watch the leaf's removal waits on could not be armed: an inotify instance or watch
     /// (`fs.inotify.max_user_instances`, `fs.inotify.max_user_watches`), or `cgroup.events`
     /// itself. It is armed at creation so that no later teardown can find itself without one.
@@ -92,6 +108,18 @@ pub(crate) enum LeafError {
 }
 
 impl LeafError {
+    /// The check's error, for an [`Unplaceable`](LeafError::Unplaceable) leaf.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "called only by the linux-gated spawn")
+    )]
+    pub(crate) fn into_unplaceable(self) -> Option<crate::error::Error> {
+        match self {
+            LeafError::Unplaceable { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     /// The failure of a spawn that asked for a cgroup and could not have it: [`Error::Containment`]
     /// naming the failed step and its path, with the OS error that failed it as its source; for a
     /// refused `openat2`, the [`Error::Unsupported`](crate::error::Error::Unsupported) naming it.
@@ -114,6 +142,8 @@ impl LeafError {
                     source: Some(std::sync::Arc::new(crate::error::Error::Io(source))),
                 }
             }
+            LeafError::Unplaceable { source, .. } => return source,
+            LeafError::CheckPlacement { source, .. } => Some(std::sync::Arc::new(source)),
             LeafError::ReadProcSelfCgroup(source)
             | LeafError::OpenOwnCgroup { source, .. }
             | LeafError::CreateLeafDir { source, .. }

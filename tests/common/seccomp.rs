@@ -133,6 +133,28 @@ pub fn deny_getdents64_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `name_to_handle_at` fail with `errno` on the calling thread and every process it forks, as a
+/// kernel without `CONFIG_FHANDLE` (`ENOSYS`) or a seccomp profile does.
+pub fn deny_name_to_handle_at_on_this_thread(errno: i32) {
+    deny_syscall_on_this_thread(libc::SYS_name_to_handle_at, errno);
+    // SAFETY: the filter refuses the call before the kernel reads its arguments.
+    let denied = unsafe {
+        libc::syscall(
+            libc::SYS_name_to_handle_at,
+            libc::AT_FDCWD,
+            c"/".as_ptr(),
+            std::ptr::null_mut::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_int>(),
+            0,
+        )
+    };
+    assert_eq!(
+        (denied, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(errno)),
+        "name_to_handle_at must be denied with the requested errno"
+    );
+}
+
 /// Make `fstatfs` fail with `errno` on the calling thread and every process it forks, as a seccomp
 /// profile or LSM that blocks it does.
 pub fn deny_fstatfs_on_this_thread(errno: i32) {

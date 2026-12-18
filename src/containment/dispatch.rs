@@ -17,6 +17,11 @@ pub(crate) struct Prepared {
     /// mechanism: the host offers no cgroup, or a `BestEffort` spawn could not make a leaf.
     #[cfg(target_os = "linux")]
     pub cgroup_leaf: Option<crate::containment::cgroup::CgroupLeaf>,
+    /// The leaf's check's [`CheckFailure::HostCannot`](crate::containment::cgroup::CheckFailure::HostCannot)
+    /// error, where that is why `cgroup_leaf` is `None`: no task can be placed in a leaf here, so an
+    /// elevated spawn is refused (see [`front_refused`](crate::containment::cgroup::front_refused)).
+    #[cfg(target_os = "linux")]
+    pub unplaceable: Option<crate::error::Error>,
     /// The marker pipe for a contained macOS root. `None` for a nested member, an
     /// uncontained or elevation-derived spawn, or a failed install of any mode but `Strongest`
     /// (which degrades to the process group, or the tree walk for `TreeWalk`).
@@ -1673,6 +1678,8 @@ pub(crate) fn prepare(
             is_root: false,
             #[cfg(target_os = "linux")]
             cgroup_leaf: None,
+            #[cfg(target_os = "linux")]
+            unplaceable: None,
             #[cfg(target_os = "macos")]
             marker: None,
             #[cfg(windows)]
@@ -1696,6 +1703,7 @@ pub(crate) fn prepare(
                         mode,
                         is_root,
                         cgroup_leaf: None, // cgroup not used for Session
+                        unplaceable: None,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
@@ -1706,6 +1714,7 @@ pub(crate) fn prepare(
                         mode,
                         is_root,
                         cgroup_leaf: None,
+                        unplaceable: None,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
@@ -1716,22 +1725,26 @@ pub(crate) fn prepare(
             }
 
             let strict = mode.is_some_and(ContainMode::is_strict);
-            let leaf = if strict {
+            let (leaf, unplaceable) = if strict {
                 // `Strongest` decides by the setup calls (see `leaf_if_offered`). A host that
                 // offers no cgroup is the process group set above.
-                crate::containment::cgroup::leaf_if_offered(
+                match crate::containment::cgroup::leaf_if_offered(
                     crate::containment::cgroup::offered_cgroup(),
                     kernel,
                     teardown_warn_after,
-                )?
+                )? {
+                    crate::containment::cgroup::Offer::Leaf(leaf) => (Some(leaf), None),
+                    crate::containment::cgroup::Offer::NoCgroup => (None, None),
+                    crate::containment::cgroup::Offer::Unplaceable(found) => (None, Some(found)),
+                }
             } else {
                 // A failed leaf creation degrades this spawn to the process group set above, and
                 // `log_degrade` names the step that failed and the kernel's reason for it.
                 match crate::containment::cgroup::try_create_leaf(kernel, teardown_warn_after) {
-                    Ok(leaf) => Some(leaf),
+                    Ok(leaf) => (Some(leaf), None),
                     Err(e) => {
                         crate::containment::cgroup::log_degrade(&e);
-                        None
+                        (None, e.into_unplaceable())
                     }
                 }
             };
@@ -1748,6 +1761,7 @@ pub(crate) fn prepare(
                 mode,
                 is_root,
                 cgroup_leaf: leaf,
+                unplaceable,
                 kernel: std::sync::Arc::clone(kernel),
             });
         }
@@ -1755,6 +1769,7 @@ pub(crate) fn prepare(
             mode,
             is_root,
             cgroup_leaf: None,
+            unplaceable: None,
             kernel: std::sync::Arc::clone(kernel),
         });
     }
@@ -1810,6 +1825,8 @@ pub(crate) fn prepare(
         is_root,
         #[cfg(target_os = "linux")]
         cgroup_leaf: None,
+        #[cfg(target_os = "linux")]
+        unplaceable: None,
         #[cfg(target_os = "macos")]
         marker,
         #[cfg(windows)]

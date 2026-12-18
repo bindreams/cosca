@@ -1939,13 +1939,21 @@ pub(crate) fn spawn_front_noting_fork<T>(
     (result, pid.get())
 }
 
+/// [`FakeKernel::hidepid`], showing this process its own cgroup, as a `hidepid` `/proc` does: a host
+/// that offers a leaf.
+fn hidepid_showing_this_process() -> FakeKernel<'static> {
+    let own = format!("{}/cgroup", std::process::id());
+    let read = std::fs::read(format!("/proc/{own}")).expect("this process's cgroup");
+    FakeKernel::hidepid(&HostKernel).on_read(&own, Ok(&read))
+}
+
 fn spawn_under_hidepid(cmd: &mut Command) -> Result<(), crate::error::Error> {
-    Ok(crate::child::spawn::spawn_with(cmd, FakeKernel::hidepid(&HostKernel)).map(drop)?)
+    Ok(crate::child::spawn::spawn_with(cmd, hidepid_showing_this_process()).map(drop)?)
 }
 
 /// [`spawn_under_hidepid`] on a kernel with no `PIDFD_GET_INFO`.
 fn spawn_under_hidepid_without_pidfd_info(cmd: &mut Command) -> Result<(), crate::error::Error> {
-    let kernel = FakeKernel::hidepid(&HostKernel).on_pidfd_info(crate::identity::Support::Absent);
+    let kernel = hidepid_showing_this_process().on_pidfd_info(crate::identity::Support::Absent);
     Ok(crate::child::spawn::spawn_with(cmd, kernel).map(drop)?)
 }
 
@@ -1963,7 +1971,7 @@ pub(crate) fn assert_refused_unforked<T: std::fmt::Debug>(result: Result<T, crat
     assert_refused_unforked_naming(result, forked, "hidepid");
 }
 
-/// [`assert_refused_unforked`], for a refusal whose detail names `cause`.
+/// [`assert_refused_unforked`], for a refusal that names `cause`, in its detail or its sources.
 #[track_caller]
 pub(crate) fn assert_refused_unforked_naming<T: std::fmt::Debug>(
     result: Result<T, crate::error::Error>,
@@ -1971,8 +1979,12 @@ pub(crate) fn assert_refused_unforked_naming<T: std::fmt::Debug>(
     cause: &str,
 ) {
     match result {
-        Err(crate::error::Error::Unsupported { detail, .. }) => {
-            assert!(detail.contains(cause), "{detail}");
+        Err(err @ crate::error::Error::Unsupported { .. }) => {
+            let said = crate::error::said(&err);
+            assert!(said.contains(cause), "{said}");
+            let crate::error::Error::Unsupported { detail, .. } = err else {
+                unreachable!()
+            };
             assert!(detail.contains("before anything is spawned"), "{detail}");
         }
         other => panic!("expected Unsupported, got {other:?}"),
@@ -1996,7 +2008,9 @@ fn cgroup_an_unplaceable_front_is_refused_before_its_fork(#[fixture(cgroup)] _gr
 
 /// A host whose leaves give no cgroup id (`name_to_handle_at` answers `ENOSYS` on a kernel without
 /// `CONFIG_FHANDLE`) cannot place a front after a cgroup kill: an elevated, cgroup-contained spawn
-/// is refused before anything is forked.
+/// is refused before anything is forked, though the leaf's own check is the one that finds it.
+///
+/// Mutant: the leaf's check offers no leaf, and the front runs in its process group.
 #[skuld::test]
 fn cgroup_a_front_whose_leaf_gives_no_id_is_refused_before_its_fork(#[fixture(cgroup)] _group: &Group) {
     let _no_id = crate::containment::cgroup::fault::fail_cgroup_id(libc::ENOSYS);
@@ -2004,6 +2018,23 @@ fn cgroup_a_front_whose_leaf_gives_no_id_is_refused_before_its_fork(#[fixture(cg
     cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
     let (result, forked) = spawn_front_noting_fork(cmd, |cmd| cmd.spawn().map(drop));
     assert_refused_unforked_naming(result, forked, "name_to_handle_at");
+}
+
+/// A host where neither `PIDFD_GET_INFO` (absent) nor `/proc` (an outer pid namespace's) places a task
+/// refuses an elevated, cgroup-contained spawn before anything is forked. The leaf's own check finds
+/// it first, where a spawn that is not elevated gets a process group.
+///
+/// Mutant: the leaf's check offers no leaf, and the front runs in its process group.
+#[skuld::test]
+fn cgroup_a_front_on_a_host_that_places_no_task_is_refused_before_its_fork(#[fixture(cgroup)] _group: &Group) {
+    let mut cmd = in_cgroup(cat());
+    cmd.stdin(Stdio::pipe_in()).expect("stdin pipe");
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_info(crate::identity::Support::Absent)
+        .diverged_view();
+    let (result, forked) =
+        spawn_front_noting_fork(cmd, |cmd| Ok(crate::child::spawn::spawn_with(cmd, kernel).map(drop)?));
+    assert_refused_unforked_naming(result, forked, "an outer pid namespace's");
 }
 
 /// The refusal is decided before the fork with fds 0 and 1 closed too, where std's spawn returns
