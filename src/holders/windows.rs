@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::{
 
 use super::{proved, Holder};
 use crate::error::{win32_io_error, Error, Report};
-use crate::identity::windows_file_streams::{alternate_streams, open_stream};
+use crate::identity::windows_file_streams::each_alternate_stream;
 use crate::identity::{windows_image_path, Kernel, ProcessId, RawPid};
 use crate::os_process::windows::open_verified;
 
@@ -65,11 +65,10 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 /// the file's, and are in the way of deleting or renaming it all the same.
 fn users(kernel: &dyn Kernel, file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>> {
     let mut users = kernel.file_users(file)?;
-    for name in alternate_streams(file)? {
-        if let Some(stream) = open_stream(file, &name)? {
-            users.extend(kernel.file_users(stream.as_handle())?);
-        }
-    }
+    each_alternate_stream(file, |stream| {
+        users.extend(kernel.file_users(stream)?);
+        Ok(())
+    })?;
     Ok(users)
 }
 

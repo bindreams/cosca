@@ -3,7 +3,9 @@
 use std::io::ErrorKind;
 use std::os::windows::io::AsHandle as _;
 
-use super::{alternate_streams, alternate_streams_from, names_stream, open_stream, streams, StreamName};
+use super::{
+    alternate_streams, alternate_streams_from, names_stream, open_stream, streams, until_none_is_gone, StreamName,
+};
 
 fn name(text: &str) -> StreamName {
     StreamName(text.encode_utf16().collect())
@@ -118,4 +120,59 @@ fn a_stream_list_past_the_end_is_an_error() {
     streams(&record(0, 6, ":s")).expect_err("the name runs past the end");
     streams(&record(64, 4, ":s")).expect_err("the next record is past the end");
     streams(&[0; 8]).expect_err("the record runs past the end");
+}
+
+// Streams that go while they are asked about -----
+
+/// What [`until_none_is_gone`] visited over `lists`, taken in order, when the names of `gone` do not open; and
+/// its answer.
+fn visited(lists: &[&[&str]], gone: &[&str]) -> (Vec<String>, std::io::Result<()>) {
+    let mut lists = lists.iter();
+    let mut visited = Vec::new();
+    let answer = until_none_is_gone(
+        || {
+            let names = lists.next().expect("a list was taken that the test does not state");
+            Ok(names.iter().map(|text| name(text)).collect())
+        },
+        |stream| {
+            let text = String::from_utf16_lossy(&stream.0);
+            let opens = !gone.contains(&text.as_str());
+            visited.push(text);
+            Ok(opens)
+        },
+    );
+    assert!(lists.next().is_none(), "a stated list was not taken");
+    (visited, answer)
+}
+
+/// A stream renamed between the list and its open is asked about under its new name.
+///
+/// Mutant: a stream that is gone is skipped.
+#[skuld::test]
+fn a_stream_renamed_after_the_list_is_found_in_the_next_one() {
+    let (visited, answer) = visited(&[&["a", "old", "b"], &["a", "new", "b"]], &["old"]);
+
+    answer.expect("every stream of the second list opened");
+    assert_eq!(visited, ["a", "old", "b", "a", "new", "b"]);
+}
+
+/// Streams that go one after the other are no error.
+///
+/// Mutant: a stream gone in a second list is an error whatever its name.
+#[skuld::test]
+fn another_stream_gone_takes_another_list() {
+    let (visited, answer) = visited(&[&["a"], &["b"], &["c"]], &["a", "b"]);
+
+    answer.expect("the stream of the last list opened");
+    assert_eq!(visited, ["a", "b", "c"]);
+}
+
+/// Mutant: the names gone before are forgotten, and a third list is taken.
+#[skuld::test]
+fn a_stream_that_is_listed_and_never_opens_is_an_error() {
+    let (visited, answer) = visited(&[&["a", "b"], &["a", "b"]], &["b"]);
+
+    let error = answer.expect_err("`b` was gone twice running");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(visited, ["a", "b", "a", "b"]);
 }

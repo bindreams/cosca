@@ -3,7 +3,7 @@
 
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
 use windows::core::PWSTR;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -32,12 +32,56 @@ const UNNAMED: &str = "::$DATA";
 
 /// The name of an alternate stream as the list has it: `:name:$DATA`, in UTF-16.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StreamName(Vec<u16>);
+struct StreamName(Vec<u16>);
+
+/// Asks `ask` about every alternate stream of `file`, each opened for the length of its question. A stream may be
+/// asked about more than once.
+pub(crate) fn each_alternate_stream(
+    file: BorrowedHandle<'_>,
+    mut ask: impl FnMut(BorrowedHandle<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    until_none_is_gone(
+        || alternate_streams(file),
+        |name| match open_stream(file, name)? {
+            Some(stream) => ask(stream.as_handle()).map(|()| true),
+            None => Ok(false),
+        },
+    )
+}
+
+/// Gives `visit` every stream of `list`, and takes the list again when one was gone (`visit` answers
+/// `false`): a renamed stream is gone too, and still has its users. A name gone in two lists running is an
+/// error, so a stream that is listed and never opens does not repeat this for ever.
+fn until_none_is_gone(
+    mut list: impl FnMut() -> io::Result<Vec<StreamName>>,
+    mut visit: impl FnMut(&StreamName) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut gone_before: Vec<StreamName> = Vec::new();
+    loop {
+        let mut gone = Vec::new();
+        for name in list()? {
+            if !visit(&name)? {
+                gone.push(name);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        if let Some(name) = gone.iter().find(|name| gone_before.contains(name)) {
+            let name = String::from_utf16_lossy(&name.0);
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the stream {name} is listed, but was gone twice when it was opened"),
+            ));
+        }
+        gone_before = gone;
+    }
+}
 
 /// The alternate streams of the file or directory `file` names. None when `file` names a stream itself, and
 /// where there are no streams: on a file system without them, and on a device. `file` is a synchronous handle
 /// with `FILE_READ_ATTRIBUTES`.
-pub(crate) fn alternate_streams(file: BorrowedHandle<'_>) -> io::Result<Vec<StreamName>> {
+fn alternate_streams(file: BorrowedHandle<'_>) -> io::Result<Vec<StreamName>> {
     if !has_streams(file)? || names_stream(&opened_name(file)?) {
         return Ok(Vec::new());
     }
@@ -53,7 +97,7 @@ fn alternate_streams_from(file: BorrowedHandle<'_>, first: usize) -> io::Result<
 /// The stream `name` of `file`, opened to ask about it. `None` when the file no longer has it.
 ///
 /// Opened relative to `file`: its path may name another file by now.
-pub(crate) fn open_stream(file: BorrowedHandle<'_>, name: &StreamName) -> io::Result<Option<OwnedHandle>> {
+fn open_stream(file: BorrowedHandle<'_>, name: &StreamName) -> io::Result<Option<OwnedHandle>> {
     let length = u16::try_from(size_of_val(name.0.as_slice()))
         .map_err(|_| malformed(STREAM_LIST, "a name is longer than a name can be"))?;
     let object_name = UNICODE_STRING {
