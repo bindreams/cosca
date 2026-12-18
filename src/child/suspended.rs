@@ -136,7 +136,7 @@ impl Command {
     ///
     /// If this process dies while the child is frozen, the kernel sends the child `SIGHUP` and
     /// `SIGCONT` only if the death orphans its process group: no member is left whose parent is in
-    /// another group of the same session. launchd, which adopts the child, counts as its parent.
+    /// another group of the same session. launchd, which adopts the child, does not count as one.
     ///
     /// - **Orphaned:** the child's own group (a [`Strongest`] or [`BestEffort`] root), or a group it
     ///   shares with this process (a [`TreeWalk`] root, no containment, a member of an enclosing cosca
