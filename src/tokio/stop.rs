@@ -172,10 +172,11 @@ pub async fn send_wm_close(target: &StopTarget<'_>) -> Result<(), Error> {
 /// On Unix, a non-zero `grace` arms a timer and registers the child with the reactor: it needs a runtime
 /// with the IO **and** time drivers enabled (the `#[tokio::main]` / `#[tokio::test]` defaults), and on a
 /// hand-built runtime missing either, tokio panics rather than returning a typed error, also when the
-/// child has already exited. A zero `grace` is one look and needs neither. On Windows the wait holds no
-/// thread and needs neither driver.
+/// child has already exited. A zero `grace` is one look and needs neither, and so is any `grace` in a call
+/// given a zero timeout. On Windows the wait holds no thread and needs neither driver.
 pub async fn wait_exit(target: &StopTarget<'_>, grace: Duration) -> Result<bool, Error> {
-    require_drivers_within(WaitKind::Exit, grace);
+    let timeout = target.timeout().map_or(grace, |call| call.min(grace));
+    require_drivers_within(WaitKind::Exit, timeout);
     crate::stop::wait_exit_with(&AsyncDriver(target.child()), target, grace).await
 }
 

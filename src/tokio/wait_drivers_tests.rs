@@ -381,6 +381,28 @@ fn a_wait_exit_of_no_grace_needs_no_driver() {
     }
 }
 
+/// A `wait_exit` of any grace is one look when the call that runs the action has no time.
+///
+/// Mutant: `wait_exit` asks for the drivers by its grace alone (the panic comes after the action's signal).
+#[skuld::test]
+fn a_wait_exit_in_a_call_with_no_time_needs_no_driver() {
+    let runtime = no_driver();
+    let _entered = runtime.enter();
+    for reported in [true, false] {
+        let child = child_over(&root(reported));
+        let target = StopTarget::from(&child).with_deadline(Deadline::tokio(Duration::ZERO));
+        let case = format!("reported: {reported}");
+
+        let exited = answered(&case, crate::tokio::stop::wait_exit(&target, FAR));
+
+        match exited {
+            Ok(seen) => assert!(seen && reported, "{case}: {seen}"),
+            Err(crate::error::Error::TimedOut { .. }) => assert!(!reported, "{case}"),
+            Err(other) => panic!("{case}: {other:?}"),
+        }
+    }
+}
+
 /// `wait_tree` and `wait_tree_timeout` over a tree that has not drained, and over one that has, whose
 /// root's exit report has or has not followed yet: no user space can hold the kernel between the two, so
 /// the leaf is a directory and the root a fake. A zero timeout is one look at each and needs no driver.

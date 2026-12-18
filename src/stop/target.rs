@@ -50,10 +50,7 @@ pub(crate) struct Deadline {
     at: Instant,
     clock: ClockKind,
     /// The call's timeout, as the caller passed it.
-    #[cfg_attr(
-        not(all(windows, feature = "tokio")),
-        allow(dead_code, reason = "only an async stop through the Windows proxy reads it")
-    )]
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code, reason = "only the async stops read it"))]
     timeout: Duration,
 }
 
@@ -318,8 +315,8 @@ impl<'a> StopTarget<'a> {
             .is_some_and(|deadline| deadline.clock.now() >= deadline.at)
     }
 
-    /// Windows: the timeout of the call, as the caller passed it. `None`: no bound.
-    #[cfg(all(windows, feature = "tokio"))]
+    /// The timeout of the call, as the caller passed it. `None`: no bound.
+    #[cfg(feature = "tokio")]
     pub(crate) fn timeout(&self) -> Option<Duration> {
         self.deadline.map(|deadline| deadline.timeout)
     }
