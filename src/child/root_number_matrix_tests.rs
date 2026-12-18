@@ -486,16 +486,18 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     };
     // A root kill through the pidfd; after a reap it has nothing to reach. A root whose
     // handle cannot answer is signalled through it by every entry point: it names the root exactly.
-    // A walk sends its root's `SIGTERM` and its kill through the root's handle too.
+    // A walk sends its root's `SIGTERM` and its kill through the root's handle too. A group's or a
+    // cgroup's kill reaches the root itself, so a tree call sends the root nothing after it; a
+    // teardown still kills the root through its handle.
     let pidfd = match (cfg!(target_os = "linux"), reaped, op) {
         (false, _, _) => Want::No,
         (true, true, _) => Want::Any,
         // The handle has recorded the exit: its signals to the root are `Sent::Gone`, none through the pidfd.
         (true, false, _) if reap == Reap::Waited => Want::No,
         (true, false, _) if reap != Reap::None => Want::Yes,
-        (true, false, Op::Terminate) if mechanism.walks() => Want::Yes,
-        (true, false, Op::Terminate) => Want::No,
-        (true, false, _) => Want::Yes,
+        (true, false, _) if mechanism.walks() => Want::Yes,
+        (true, false, Op::Drop | Op::FinishElevated) => Want::Yes,
+        (true, false, Op::Kill | Op::Terminate | Op::GracefulShutdown) => Want::No,
     };
     // A tree's kill is its mechanism's alone: `kill_tree` sends the root nothing after it.
     let second_root_kill = if op == Op::Kill {
@@ -905,8 +907,9 @@ fn check_matrix(mechanisms: &[Mechanism], without_group_signal: bool) {
 /// reused or names nothing (a group), or (macOS) a root that is
 /// `Unpinned` or `Unknown`; the holders sweep skipped after a reap or for an untrusted root; an
 /// `Unpinned` root signalled as a holder; `treewalk::hard_kill` or `treewalk::terminate` walks
-/// without `anchor`. The recorders stop a `killpg`, not a walk from the reaped root's pid, so a
-/// mutant that walks may signal an unrelated process's children.
+/// without `anchor`; (Linux) a root kill through the handle after the group's kill, which macOS
+/// logs as a send by pid, a column these cells leave open. The recorders stop a `killpg`, not a walk
+/// from the reaped root's pid, so a mutant that walks may signal an unrelated process's children.
 #[skuld::test]
 fn tree_paths_send_nothing_by_the_root_number_after_a_reap(#[fixture(stray_signal)] _stray: &Group) {
     check_matrix(
@@ -923,7 +926,8 @@ fn tree_paths_send_nothing_by_the_root_number_after_a_reap(#[fixture(stray_signa
 }
 
 /// A cgroup names no pid, so its kill still runs after any reap, and ends the forked `cat` before stdin
-/// closes: the cell fails if that `cat` says it ended by itself.
+/// closes: the cell fails if that `cat` says it ended by itself. Mutant: a root kill through the handle
+/// after the cgroup's kill.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_tree_paths_still_kill_through_the_cgroup_after_a_reap(#[fixture(cgroup)] _group: &Group) {
