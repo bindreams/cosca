@@ -5,9 +5,10 @@
 //!
 //! # What the answer promises
 //!
-//! - Every process named was using the file while the question was asked. A process that has it open
-//!   throughout is named, except as the sections below say and unless cosca could not look at all of that
-//!   process; those are counted in [`HolderReport::refused`] and [`HolderReport::changed`].
+//! - Every process named was using the file while the question was asked.
+//! - A process that keeps the file open on one descriptor or handle, and runs the same program, for as long as
+//!   cosca looks at it, is named, or counted in [`HolderReport::refused`] or [`HolderReport::changed`]. The
+//!   sections below say which uses and which processes cosca does not see.
 //! - **An empty answer never means nobody holds the file.**
 //! - The calling process is never named, even when it holds the file.
 //! - Windows also names a process that runs the file, loaded it as a library or has it mapped, and the
@@ -34,7 +35,7 @@
 //! # Linux
 //!
 //! Without the privilege to look at them, the processes of other users are counted in
-//! [`HolderReport::refused`]. Those that `/proc` hides (`hidepid`) are not counted either. Neither is a
+//! [`HolderReport::refused`]. Those that `/proc` does not list (`hidepid=2`) are not counted. Neither is a
 //! process in a pid namespace other than the caller's and those below it.
 //!
 //! A process uses a file when one of its descriptors is of it. One opened with `O_PATH` can neither read nor
@@ -42,10 +43,12 @@
 //! descriptor throughout is not named. One that opens it while cosca looks at the process can be. A
 //! descriptor that is on its way over a socket, or registered with io_uring and closed, is not seen.
 //!
-//! The descriptors of a process are read one after another. A process that keeps the file on one descriptor
-//! throughout is named or counted. One that moves it to another descriptor meanwhile (`dup2`, then `close`)
-//! can be missing. It is counted in [`HolderReport::changed`] when cosca finds the old descriptor gone, and so
-//! is a process that only closed some other file. One that exited is not counted.
+//! The descriptors of a process are read one after another, so a process that moves the file to another
+//! descriptor meanwhile (`dup2`, then `close`) can be missing. It is counted in [`HolderReport::changed`] when
+//! cosca finds the old descriptor gone, and so is a process that only closed some other file.
+//!
+//! A process that is exiting is named or counted until the kernel has closed its files, which can wait for a
+//! server. One that has exited is not counted.
 //!
 //! A mount whose server does not answer holds up only questions about its own files, with two exceptions:
 //! a mount that was detached while in use (`umount --lazy`) or lies outside the holder's root directory,
@@ -129,8 +132,8 @@ impl HolderReport {
         self.refused
     }
 
-    /// How many processes changed while cosca looked at them, so that it may have missed the file; any of
-    /// them may use it. Asking again can help. Always 0 on Windows.
+    /// How many processes changed while cosca looked at them, or were exiting, so that it may have missed the
+    /// file; any of them may use it. Asking again can help. Always 0 on Windows.
     pub fn changed(&self) -> usize {
         self.changed
     }
@@ -219,7 +222,7 @@ enum Look {
     Uses(Holder),
     /// Linux: the process does not have the file open.
     NotUsing,
-    /// Linux: a thread or a descriptor of the process was gone when cosca came to it.
+    /// Linux: a thread or a descriptor of the process was gone, new or on its way out.
     Changed,
     /// Linux: the OS did not let cosca look at all of the process.
     Refused,

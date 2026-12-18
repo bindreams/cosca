@@ -113,7 +113,7 @@ enum Thread {
 
 /// The state of the thread `tid` of `pid`.
 fn thread_exiting(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid, tid: u32) -> Result<Thread, UnknownCause> {
-    match pid_file::read_task(kernel, dir, pid, tid, "stat") {
+    match pid_file::read_task_stat(kernel, dir, pid, tid) {
         Ok(ReadOutcome::Read(stat)) => match exiting_from_stat(&stat) {
             Some(true) => Ok(Thread::Exiting),
             Some(false) => Ok(Thread::Running),

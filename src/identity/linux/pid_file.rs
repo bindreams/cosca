@@ -138,22 +138,21 @@ pub(crate) fn read(
     )
 }
 
-/// [`read`] of `file` (`stat`, `status`) of the thread `tid` of `pid`: `<pid>/task/<tid>/<file>`. A thread
-/// that exited is [`ReadOutcome::Hidden`] (`ENOENT`) or [`ReadOutcome::Exited`] (`ESRCH`), as a pid does.
-pub(crate) fn read_task(
+/// [`read`] of the `stat` of the thread `tid` of `pid`: `<pid>/task/<tid>/stat`. A thread that exited
+/// is [`ReadOutcome::Hidden`] (`ENOENT`) or [`ReadOutcome::Exited`] (`ESRCH`), as a pid does.
+pub(crate) fn read_task_stat(
     kernel: &dyn Kernel,
     dir: &ProcDir,
     pid: u32,
     tid: u32,
-    file: &'static str,
 ) -> Result<ReadOutcome, Unreadable> {
     classify(
         kernel,
         dir,
         pid,
-        format!("task/{tid}/{file}").into(),
+        format!("task/{tid}/stat").into(),
         Entry::File,
-        kernel.read(dir, &format!("{pid}/task/{tid}/{file}")),
+        kernel.read(dir, &format!("{pid}/task/{tid}/stat")),
     )
 }
 

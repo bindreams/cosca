@@ -1,6 +1,6 @@
 use super::{
     exiting_from_stat, parse_flags, parse_num_threads, parse_pgrp, parse_ppid, parse_starttime_jiffies, parse_state,
-    parse_status_number, running_from_stat, stat_fixture, stat_fixture_with_threads, Task, PF_EXITING,
+    running_from_stat, stat_fixture, stat_fixture_with_threads, Task, PF_EXITING,
 };
 use crate::identity::Liveness;
 
@@ -290,16 +290,4 @@ fn running_from_stat_unparseable_record_is_unknown() {
         running_from_stat(b"not a stat line at all", tok(1), Task::GroupLeader),
         Liveness::Unknown
     );
-}
-
-/// Mutant: the name matches anywhere in a line.
-#[skuld::test]
-fn a_number_is_read_from_its_line_of_status() {
-    let status = b"Name:\tFDSize: 9\nUmask:\t0022\nState:\tS (sleeping)\nFDSize:\t64\nGroups:\t4 24\nThreads:\t3\nvoluntary_ctxt_switches:\t1\n";
-    assert_eq!(parse_status_number(status, "FDSize:"), Some(64));
-    assert_eq!(parse_status_number(status, "Threads:"), Some(3));
-    assert_eq!(parse_status_number(b"FDSize:\t0\n", "FDSize:"), Some(0));
-    assert_eq!(parse_status_number(status, "Missing:"), None);
-    assert_eq!(parse_status_number(b"Name:\tx\nFDSize:\tmany\n", "FDSize:"), None);
-    assert_eq!(parse_status_number(b"Name:\tx\nThreads:\n", "Threads:"), None);
 }

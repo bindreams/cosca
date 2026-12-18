@@ -42,9 +42,9 @@ pub(crate) trait Kernel: Sync {
     /// `ProcDir::open`: `openat2` of `/proc`, proven procfs's root.
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure>;
 
-    /// The file at `path` under `dir`: `<pid>/stat`, `<pid>/status`, `<pid>/cgroup`, `self/stat`,
-    /// `self/status`, `thread-self/fdinfo/<fd>`, or a thread's `stat`, `status`, `fdinfo/<fd>` or
-    /// `mountinfo`. A failure says whether the `openat2` or `read(2)` failed.
+    /// The file at `path` under `dir`: `<pid>/stat`, `<pid>/cgroup`, `self/stat`, `self/status`,
+    /// `thread-self/fdinfo/<fd>`, or a thread's `stat`, `fdinfo/<fd>` or `mountinfo`. A failure says
+    /// whether the `openat2` or `read(2)` failed.
     fn read(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;
 
     /// The target of the symlink at `path` under `dir`: `thread-self/ns/pid`, `<pid>/ns/pid` or a

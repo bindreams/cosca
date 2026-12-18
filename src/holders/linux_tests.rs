@@ -8,7 +8,7 @@ use rustix::io::Errno;
 use super::{Question, Shown, Target};
 use crate::error::{first_os_code, Error};
 use crate::holders::{of_with, Holder, Look};
-use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads, PF_EXITING, PF_KTHREAD};
+use crate::identity::stat_parse::{stat_fixture_with_threads, PF_EXITING, PF_KTHREAD};
 use crate::identity::{FakeKernel, FileId, HostKernel, Kernel as _};
 
 const PID: u32 = 41;
@@ -80,24 +80,22 @@ fn assert_left_out(look: Look) {
     );
 }
 
-/// The `status` of a thread with `fd_size` descriptor slots, in a process of `threads` threads.
-fn status(fd_size: u32, threads: u32) -> Vec<u8> {
-    format!("Name:\tholder\nUmask:\t0022\nState:\tS (sleeping)\nFDSize:\t{fd_size}\nThreads:\t{threads}\n").into_bytes()
+/// The `stat` of a thread in `state`, with these `PF_*` flags, of a process of `threads` threads.
+fn stat(state: &str, flags: u32, threads: u64) -> Vec<u8> {
+    let stat = String::from_utf8(stat_fixture_with_threads(state, 5, threads)).expect("UTF-8");
+    stat.replace(" 4194560 ", &format!(" {flags} ")).into_bytes()
 }
 
-/// The process [`PID`], with these threads, each alive: it has a table and is no kernel thread.
+/// The process [`PID`], with these threads, each running.
 fn process(tids: &[u32]) -> FakeKernel<'static> {
-    let alive = status(64, tids.len() as u32);
+    let running = stat("S", 0, tids.len() as u64);
     let mut kernel = FakeKernel::new()
         .on_pidfd_open(PID, Ok(dev_null().into()))
         .on_pidfs_ino(PID, Ok(Some(1)))
         .on_tids(PID, Ok(tids))
-        .on_read("41/stat", Ok(&stat_fixture_with_threads("S", 5, tids.len() as u64)))
-        .on_read("41/status", Ok(&alive));
+        .on_read("41/stat", Ok(&running));
     for tid in tids {
-        kernel = kernel
-            .on_read(&format!("41/task/{tid}/status"), Ok(&alive))
-            .on_read(&format!("41/task/{tid}/stat"), Ok(&stat_fixture("S", 5)));
+        kernel = kernel.on_read(&format!("41/task/{tid}/stat"), Ok(&running));
     }
     kernel
 }
@@ -237,15 +235,20 @@ fn a_process_whose_pid_was_taken_during_the_look_is_not_counted() {
     assert_left_out(look(&kernel));
 }
 
-/// `hidepid` hides another user's process.
+/// The OS hides processes that run, and while its pid is held a process whose threads are gone has not ended.
 ///
-/// Mutant: a hidden process is counted.
+/// Mutant: a hidden process is left out.
 #[skuld::test]
-fn a_process_whose_threads_are_hidden_is_neither_named_nor_counted() {
-    for errno in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
-        assert_left_out(look(&process(&[PID]).on_tids(PID, Err(errno))));
+fn a_process_whose_threads_cannot_be_listed_is_counted() {
+    for (errno, counted) in [
+        (libc::EACCES, assert_refused as fn(Look)),
+        (libc::EPERM, assert_refused),
+        (libc::EMFILE, assert_refused),
+        (libc::ENOENT, assert_changed),
+        (libc::ESRCH, assert_changed),
+    ] {
+        counted(look(&process(&[PID]).on_tids(PID, Err(errno))));
     }
-    assert_refused(look(&process(&[PID]).on_tids(PID, Err(libc::EMFILE))));
 }
 
 /// Mutant: skip the second read.
@@ -300,21 +303,44 @@ fn a_comparison_that_is_refused_reads_the_table() {
     }
 }
 
-/// The listing missed a thread, a thread listed is gone, or its table is.
+/// Neither has a table, which compares as one shared table.
 ///
-/// Mutants: skip the count; ignore the comparison's `ESRCH`; ignore the table's `ENOENT`; a missing thread is
-/// a refusal.
+/// Mutant: a thread that shares is skipped without its `stat`.
+#[skuld::test]
+fn two_threads_without_a_table_do_not_share_one() {
+    let kernel = two_threads()
+        .on_share_descriptors(PID, TID, Ok(true))
+        .on_read("41/stat", Ok(&stat("Z", PF_EXITING, 2)))
+        .on_read("41/task/41/stat", Ok(&stat("Z", PF_EXITING, 2)))
+        .on_read("41/task/42/stat", Ok(&stat("R", PF_EXITING, 2)));
+    assert_changed(look(&kernel));
+}
+
+/// A thread was not listed, was gone when listed again, or was gone when looked at.
+///
+/// Mutants: skip the count; skip it for an ended thread; skip the second listing; a vanished thread holds
+/// nothing.
 #[skuld::test]
 fn a_process_whose_threads_changed_is_counted() {
-    let uncounted = one_thread(&[]).on_read("41/stat", Ok(&stat_fixture_with_threads("S", 5, 2)));
-    assert_changed(look(&uncounted));
+    for (state, flags) in [("S", 0), ("Z", PF_EXITING)] {
+        let one_more = stat(state, flags, 2);
+        let kernel = one_thread(&[])
+            .on_read("41/stat", Ok(&one_more))
+            .on_read("41/task/41/stat", Ok(&one_more));
+        assert_changed(look(&kernel));
+    }
 
-    assert_changed(look(&two_threads().on_share_descriptors(PID, TID, Err(Errno::SRCH))));
+    let gone_when_listed_again =
+        two_threads()
+            .on_share_descriptors(PID, TID, Ok(true))
+            .on_tids_after(PID, 1, Ok(&[PID]));
+    assert_changed(look(&gone_when_listed_again));
 
-    let without_table = two_threads()
-        .on_share_descriptors(PID, TID, Ok(false))
-        .on_descriptors(OTHER_TABLE, Err(libc::ENOENT));
-    assert_changed(look(&without_table));
+    let gone_when_looked_at = two_threads()
+        .on_share_descriptors(PID, TID, Err(Errno::SRCH))
+        .on_descriptors(OTHER_TABLE, Err(libc::ENOENT))
+        .on_read("41/task/42/stat", Err(libc::ENOENT));
+    assert_changed(look(&gone_when_looked_at));
 }
 
 /// Mutant: `EACCES` treated as `ENOENT` of a process that is gone.
@@ -324,69 +350,99 @@ fn a_table_that_may_not_be_listed_counts_the_process() {
     assert_refused(look(&kernel));
 }
 
-/// A thread without a table holds nothing, however its table failed: the kernel answers `EACCES` for that of an
-/// ended thread, to its own user too, and a thread that ends meanwhile loses its descriptors at once. The state
-/// is no test, as it shows the end only after the files are closed.
+/// An exiting thread's table is gone before its files are closed, and then lists as empty or fails. What that is
+/// worth is in the thread's `stat`.
 ///
-/// Mutants: look at the state; ask only when the listing fails; drop the kernel-thread check; use `PF_EXITING`.
+/// Mutants: ask only when a read failed; an exiting thread has ended, or is running; a `stat` that cannot be read
+/// means ended; drop the kernel-thread check.
 #[skuld::test]
-fn an_ended_thread_or_a_kernel_thread_holds_nothing() {
-    /// Where the table failed.
-    #[derive(Clone, Copy)]
-    enum Failure {
-        Listing,
-        Text,
-        File,
+fn a_table_is_judged_by_its_threads_stat() {
+    #[derive(Debug, Clone, Copy)]
+    enum Table {
+        Empty,
+        ListingRefused,
+        TextGone,
+        FileGone,
     }
-    use Failure::{File, Listing, Text};
+    use Table::{Empty, FileGone, ListingRefused, TextGone};
 
-    let failing = |kernel: FakeKernel<'static>, failure: Failure, errno: i32| match failure {
-        Listing => kernel.on_descriptors(TABLE, Err(errno)),
-        Text => kernel
-            .on_descriptors(TABLE, Ok(&[3]))
-            .on_read("41/task/41/fdinfo/3", Err(errno)),
-        File => kernel
-            .on_descriptors(TABLE, Ok(&[3]))
-            .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
-            .on_descriptor_file(TABLE, 3, Err(errno)),
-    };
-    let stat = |flags: u32| {
-        let stat = String::from_utf8(stat_fixture("R", 5)).expect("UTF-8");
-        stat.replace(" 4194560 ", &format!(" {flags} ")).into_bytes()
-    };
+    /// Where the process lands.
+    #[derive(Debug, PartialEq)]
+    enum Counted {
+        Not,
+        Changed,
+        Refused,
+    }
+    use Counted::{Changed, Not, Refused};
 
-    for (failure, errno, counted) in [
-        (Listing, libc::EACCES, assert_refused as fn(Look)),
-        (Text, libc::ENOENT, assert_changed),
-        (File, libc::ENOENT, assert_changed),
+    for (table, of_a_running_thread) in [
+        (Empty, Not),
+        (ListingRefused, Refused),
+        (TextGone, Changed),
+        (FileGone, Changed),
     ] {
-        let no_table = process(&[PID]).on_read("41/task/41/status", Ok(&status(0, 1)));
-        assert_left_out(look(&failing(no_table, failure, errno)));
-
-        let of_the_kernel = process(&[PID]).on_read("41/task/41/stat", Ok(&stat(PF_KTHREAD)));
-        assert_left_out(look(&failing(of_the_kernel, failure, errno)));
-
-        let exiting = process(&[PID]).on_read("41/task/41/stat", Ok(&stat(PF_EXITING)));
-        counted(look(&failing(exiting, failure, errno)));
+        for (row, expected) in [
+            (Ok(stat("S", 0, 1)), of_a_running_thread),
+            (Ok(stat("Z", PF_EXITING, 1)), Not),
+            (Ok(stat("X", PF_EXITING, 1)), Not),
+            (Ok(stat("R", PF_KTHREAD, 1)), Not),
+            (Ok(stat("R", PF_EXITING, 1)), Changed),
+            (Ok(b"41 (holder)".to_vec()), Refused),
+            (Err(libc::EACCES), Refused),
+            (Err(libc::ENOENT), Changed),
+        ] {
+            let kernel = match table {
+                Empty => one_thread(&[]),
+                ListingRefused => process(&[PID]).on_descriptors(TABLE, Err(libc::EACCES)),
+                TextGone => one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(libc::ENOENT)),
+                FileGone => one_thread(&[3])
+                    .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
+                    .on_descriptor_file(TABLE, 3, Err(libc::ENOENT)),
+            };
+            let answer = row.as_deref().map_err(|errno| *errno);
+            let counted = match look(&kernel.on_read("41/task/41/stat", answer)) {
+                Look::NotUsing => Not,
+                Look::Changed => Changed,
+                Look::Refused => Refused,
+                Look::Uses(holder) => panic!("{table:?}: named: {holder:?}"),
+            };
+            let shown = row.as_deref().map(String::from_utf8_lossy);
+            assert_eq!(counted, expected, "{table:?}, {shown:?}");
+        }
     }
 }
 
-/// The process ended during the look: its main thread has no table, and no other thread is left.
+/// The process ended during the look: its main thread has ended, and no other thread is left. One released
+/// already shows no thread count, and then the identity says whether the pid is still held.
 ///
-/// Mutants: no such check; ignore `Threads`; ignore `FDSize`.
+/// Mutants: no such check; ignore the count; ignore the state; a `stat` that cannot be read means ended; ask the
+/// identity first.
 #[skuld::test]
 fn a_process_that_ended_during_the_look_is_neither_named_nor_counted() {
-    let changed = || two_threads().on_share_descriptors(PID, TID, Err(Errno::SRCH));
-    assert_left_out(look(&changed().on_read("41/status", Ok(&status(0, 1)))));
-    assert_left_out(look(&changed().on_read("41/status", Err(libc::ENOENT))));
-    for (fd_size, threads) in [(0, 2), (0, 0), (64, 1)] {
-        assert_changed(look(&changed().on_read("41/status", Ok(&status(fd_size, threads)))));
+    let changed = || {
+        two_threads()
+            .on_share_descriptors(PID, TID, Ok(true))
+            .on_tids_after(PID, 1, Ok(&[PID]))
+    };
+    for state in ["Z", "X"] {
+        assert_left_out(look(&changed().on_read("41/stat", Ok(&stat(state, PF_EXITING, 1)))));
     }
+    for (state, threads) in [("Z", 2), ("X", 2), ("X", 0), ("S", 1)] {
+        assert_changed(look(&changed().on_read("41/stat", Ok(&stat(state, 0, threads)))));
+    }
+    for errno in [libc::EACCES, libc::ENOENT] {
+        assert_changed(look(&changed().on_read("41/stat", Err(errno))));
+    }
+
+    let released = changed()
+        .on_read("41/stat", Ok(&stat("X", PF_EXITING, 0)))
+        .on_pidfd_open_after_reads(PID, "41/stat", 1, Err(Errno::SRCH));
+    assert_left_out(look(&released));
 }
 
 /// What the real kernel shows of a process that exited and has not been reaped, and of this one, which runs.
 ///
-/// Mutant: read another line of `status`.
+/// Mutant: read another field.
 #[skuld::test]
 fn the_kernel_shows_that_a_process_has_ended() {
     let mut child = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn `true`");
@@ -399,14 +455,13 @@ fn the_kernel_shows_that_a_process_has_ended() {
         target: target(),
     };
 
-    let ended = (question.has_ended(pid), question.has_no_table(pid, pid));
-    let running = (
-        question.has_ended(std::process::id()),
-        question.has_no_table(std::process::id(), std::process::id()),
-    );
+    let ended = question.has_ended(pid);
+    let looked_at = question.look(pid);
+    let running = question.has_ended(std::process::id());
 
     child.wait().expect("reap `true`");
-    assert_eq!((ended, running), ((true, true), (false, false)));
+    assert_eq!((ended, running), (true, false));
+    assert_left_out(looked_at);
 }
 
 // The question =====
@@ -445,7 +500,7 @@ fn the_report_says_how_many_processes_could_not_be_looked_at() {
             .on_pids(Ok(&[PID]))
             .on_pidfd_open(PID, Ok(dev_null().into()))
             .on_pidfs_ino(PID, Ok(Some(1)))
-            .on_read("41/status", Ok(&status(64, 1)))
+            .on_read("41/stat", Ok(&stat("S", 0, 1)))
     };
     let counts = |kernel: FakeKernel| {
         let report = of_with(&kernel, file.path()).expect("the question is answered");
@@ -456,7 +511,7 @@ fn the_report_says_how_many_processes_could_not_be_looked_at() {
 
     let changed = host()
         .on_tids(PID, Ok(&[PID]))
-        .on_read("41/stat", Ok(&stat_fixture_with_threads("S", 5, 2)))
+        .on_read("41/task/41/stat", Ok(&stat("S", 0, 2)))
         .on_descriptors(TABLE, Ok(&[]));
     assert_eq!(counts(changed), (0, 0, 1));
 }
