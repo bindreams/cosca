@@ -88,14 +88,13 @@ fn drain_control(conn: BorrowedFd<'_>, log: &Log) -> Vec<Control> {
     let mut controls = Vec::new();
     loop {
         let mut byte = [0u8; 1];
-        match recv(conn, &mut byte[..], RecvFlags::DONTWAIT) {
+        match rustix::io::retry_on_intr(|| recv(conn, &mut byte[..], RecvFlags::DONTWAIT)) {
             Ok((1, _)) => controls.push(Control::Byte(byte[0])),
             Ok((0, _)) => {
                 controls.push(Control::Eof);
                 return controls;
             }
             Ok((n, _)) => unreachable!("a one-byte recv returned {n}"),
-            Err(Errno::INTR) => {}
             // Nothing more yet.
             Err(Errno::AGAIN) => return controls,
             // A reset is the connection ending.
@@ -244,7 +243,7 @@ impl Loop<'_> {
         let mut any = false;
         let mut buf = [0u8; 32];
         loop {
-            match rustix::io::read(self.wake, &mut buf) {
+            match rustix::io::retry_on_intr(|| rustix::io::read(self.wake, &mut buf)) {
                 Ok(0) | Err(Errno::AGAIN) => return any,
                 Ok(n) => {
                     any = true;
@@ -252,7 +251,6 @@ impl Loop<'_> {
                         self.log.line(format_args!("shim received signal {signal}"));
                     }
                 }
-                Err(Errno::INTR) => {}
                 Err(e) => {
                     self.log.warn(format_args!(
                         "reading the signal pipe: errno {} ({})",

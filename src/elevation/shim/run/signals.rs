@@ -126,8 +126,7 @@ impl Wake {
         let (rx, tx) = std::io::pipe()?;
         let (rx, tx): (OwnedFd, OwnedFd) = (rx.into(), tx.into());
         for end in [&rx, &tx] {
-            let flags = rustix::fs::fcntl_getfl(end)?;
-            rustix::fs::fcntl_setfl(end, flags | rustix::fs::OFlags::NONBLOCK)?;
+            crate::pipe::set_nonblocking(end)?;
         }
         Ok(Wake { rx, tx })
     }

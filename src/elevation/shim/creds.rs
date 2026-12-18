@@ -70,14 +70,11 @@ pub(crate) fn send_with_credentials(fd: BorrowedFd<'_>, byte: u8, creds: Creds) 
     let mut control = SendAncillaryBuffer::new(&mut space);
     let pushed = control.push(SendAncillaryMessage::ScmCredentials(ucred));
     debug_assert!(pushed, "the buffer has room for one credentials message");
-    loop {
-        match sendmsg(fd, &[io::IoSlice::new(&[byte])], &mut control, SendFlags::NOSIGNAL) {
-            Ok(1) => return Ok(()),
-            // A one-byte send that sends nothing cannot be told from a full buffer.
-            Ok(_) => return Err(io::ErrorKind::WouldBlock.into()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
+    match rustix::io::retry_on_intr(|| sendmsg(fd, &[io::IoSlice::new(&[byte])], &mut control, SendFlags::NOSIGNAL)) {
+        Ok(1) => Ok(()),
+        // A one-byte send that sends nothing cannot be told from a full buffer.
+        Ok(_) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(e) => Err(e.into()),
     }
 }
 

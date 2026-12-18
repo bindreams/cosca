@@ -30,11 +30,8 @@ use crate::elevation::shim::protocol::{Frame, Refusal, ShimArgs};
 /// Sends all of `bytes` without raising `SIGPIPE`.
 pub(super) fn send_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
-        match rustix::net::send(fd, bytes, rustix::net::SendFlags::NOSIGNAL) {
-            Ok(n) => bytes = &bytes[n..],
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
+        let sent = rustix::io::retry_on_intr(|| rustix::net::send(fd, bytes, rustix::net::SendFlags::NOSIGNAL))?;
+        bytes = &bytes[sent..];
     }
     Ok(())
 }

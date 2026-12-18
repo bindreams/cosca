@@ -228,9 +228,7 @@ fn run(member: TreeMember, mode: Mode) -> ! {
 fn serve(member: TreeMember, mode: Mode, seen: &Seen) -> ! {
     let stdin = rustix::stdio::stdin();
     // The stdin is shared with the other member, so a read must not block on bytes the other took.
-    let flags = rustix::fs::fcntl_getfl(stdin).unwrap_or_else(|e| die(&format!("fcntl(F_GETFL) on the stdin: {e}")));
-    rustix::fs::fcntl_setfl(stdin, flags | rustix::fs::OFlags::NONBLOCK)
-        .unwrap_or_else(|e| die(&format!("fcntl(F_SETFL) on the stdin: {e}")));
+    crate::pipe::set_nonblocking(&stdin).unwrap_or_else(|e| die(&format!("making the stdin non-blocking: {e}")));
     loop {
         let mut fds = [
             PollFd::new(&stdin, PollFlags::IN),

@@ -199,21 +199,14 @@ pub(super) fn prepare_conn(conn: &UnixStream) -> io::Result<()> {
 pub(super) fn pipe(probe: &Probe) -> io::Result<(PipeReader, PipeWriter)> {
     create_fds(probe, || {
         let (reader, writer) = crate::pipe::pair()?;
-        let flags = rustix::fs::fcntl_getfl(&writer)?;
-        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK)?;
+        crate::pipe::set_nonblocking(&writer)?;
         Ok((reader, writer))
     })
 }
 
 /// Writes one byte to a nonblocking pipe.
 pub(super) fn write_byte(fd: BorrowedFd<'_>) -> Result<(), Errno> {
-    loop {
-        match rustix::io::write(fd, &[1]) {
-            Ok(_) => return Ok(()),
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    rustix::io::retry_on_intr(|| rustix::io::write(fd, &[1])).map(drop)
 }
 
 /// The effective uid of the process that connected `conn`.
@@ -235,14 +228,11 @@ pub(super) fn peer_euid(conn: BorrowedFd<'_>) -> io::Result<u32> {
 
 /// Sends one byte without ever raising `SIGPIPE`.
 pub(super) fn send_byte(conn: BorrowedFd<'_>, byte: u8) -> Result<(), Errno> {
-    loop {
-        match rustix::net::send(conn, &[byte], SEND_FLAGS) {
-            Ok(1) => return Ok(()),
-            // A one-byte send that sends nothing cannot be told from a full buffer.
-            Ok(_) => return Err(Errno::AGAIN),
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
+    match rustix::io::retry_on_intr(|| rustix::net::send(conn, &[byte], SEND_FLAGS)) {
+        Ok(1) => Ok(()),
+        // A one-byte send that sends nothing cannot be told from a full buffer.
+        Ok(_) => Err(Errno::AGAIN),
+        Err(e) => Err(e),
     }
 }
 
@@ -275,14 +265,11 @@ pub(super) enum Read {
 
 pub(super) fn read_some(conn: BorrowedFd<'_>, buf: &mut [u8]) -> Read {
     debug_assert!(!buf.is_empty(), "a read of nothing reads as EOF");
-    loop {
-        return match rustix::io::read(conn, &mut *buf) {
-            Ok(0) => Read::Eof,
-            Ok(n) => Read::Bytes(n),
-            Err(Errno::INTR) => continue,
-            Err(Errno::AGAIN) => Read::Empty,
-            Err(e) => Read::Failed(e),
-        };
+    match rustix::io::retry_on_intr(|| rustix::io::read(conn, &mut *buf)) {
+        Ok(0) => Read::Eof,
+        Ok(n) => Read::Bytes(n),
+        Err(Errno::AGAIN) => Read::Empty,
+        Err(e) => Read::Failed(e),
     }
 }
 

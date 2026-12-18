@@ -47,11 +47,9 @@ fn write_all(fd: RawFd, mut bytes: &[u8]) {
     // SAFETY: the hooks own the descriptor for the life of the process.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     while !bytes.is_empty() {
-        match rustix::io::write(fd, bytes) {
-            Ok(0) => return,
+        match rustix::io::retry_on_intr(|| rustix::io::write(fd, bytes)) {
+            Ok(0) | Err(_) => return,
             Ok(n) => bytes = &bytes[n..],
-            Err(rustix::io::Errno::INTR) => {}
-            Err(_) => return,
         }
     }
 }

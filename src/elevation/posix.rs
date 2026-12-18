@@ -500,19 +500,9 @@ fn password_line(secret: &[u8]) -> Vec<u8> {
 /// invariant is load-bearing (`write_after_spawn` relies on `WouldBlock`), so an fcntl
 /// failure is surfaced via `log::warn!`, never silently swallowed.
 fn set_writer_nonblocking(writer: &std::io::PipeWriter) {
-    let flags = match rustix::fs::fcntl_getfl(writer) {
-        Ok(flags) => flags,
-        Err(e) => {
-            log::warn!(
-                "could not read the password channel's flags (F_GETFL): {report}; leaving it blocking",
-                report = crate::error::Report(&e)
-            );
-            return;
-        }
-    };
-    if let Err(e) = rustix::fs::fcntl_setfl(writer, flags | rustix::fs::OFlags::NONBLOCK) {
+    if let Err(e) = crate::pipe::set_nonblocking(writer) {
         log::warn!(
-            "could not set the password channel non-blocking (F_SETFL): {report}; leaving it blocking",
+            "could not make the password channel non-blocking: {report}; leaving it blocking",
             report = crate::error::Report(&e)
         );
     }

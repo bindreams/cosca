@@ -81,22 +81,19 @@ enum Wait {
 }
 
 fn wait_on(child: &NewChild, options: WaitIdOptions, log: &Log) -> Wait {
-    loop {
-        return match waitid(WaitId::PidFd(child.pidfd.as_fd()), options) {
-            Ok(Some(status)) => wait_status(&status).map_or(Wait::Gone, Wait::Status),
-            Ok(None) => Wait::NotYet,
-            Err(Errno::INTR) => continue,
-            // Someone else collected the status.
-            Err(Errno::CHILD) => Wait::Gone,
-            Err(e) => {
-                log.warn(format_args!(
-                    "waitid on the program's pidfd: {}",
-                    crate::error::Report(&e)
-                ));
-                debug_assert!(false, "waitid on the program's pidfd: {}", crate::error::Report(&e));
-                Wait::Gone
-            }
-        };
+    match rustix::io::retry_on_intr(|| waitid(WaitId::PidFd(child.pidfd.as_fd()), options)) {
+        Ok(Some(status)) => wait_status(&status).map_or(Wait::Gone, Wait::Status),
+        Ok(None) => Wait::NotYet,
+        // Someone else collected the status.
+        Err(Errno::CHILD) => Wait::Gone,
+        Err(e) => {
+            log.warn(format_args!(
+                "waitid on the program's pidfd: {}",
+                crate::error::Report(&e)
+            ));
+            debug_assert!(false, "waitid on the program's pidfd: {}", crate::error::Report(&e));
+            Wait::Gone
+        }
     }
 }
 
