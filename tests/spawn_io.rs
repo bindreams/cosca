@@ -893,38 +893,18 @@ fn uncontained_child_reports_containment_none() {
     )
 )]
 fn spawn_contained_tree(contain: impl FnOnce(&mut cosca::Command)) -> (cosca::Child, std::net::TcpStream) {
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind control listener");
-    let addr = listener.local_addr().unwrap().to_string();
-    let mut cmd = common::command(common::Console::Hidden);
-    cmd.env(common::ACK_ENV, "1");
-    cmd.env(common::ECHO_HELD_ENV, "1");
-    cmd.executable(testbin())
-        .args(["cosca_testbin", "spawn-grandchild", &addr]);
-    contain(&mut cmd);
     // A degrading mechanism (the Linux cgroup leaf, the macOS fd marker) explains itself through
     // `log`; see the `stderr_log` module doc.
     #[cfg(unix)]
     stderr_log::install();
-    let (report, report_addr) = common::bind_report();
-    cmd.env(common::GC_PID_ADDR_ENV, &report_addr);
-    let mut child = cmd.spawn().expect("spawn");
-    // Accept both connections; keep the grandchild's (tag 'G'). Accepting it is
-    // proof the grandchild is alive — no is_alive() race.
-    let mut tags = Vec::new();
-    let socks = common::accept_tree(listener, report, &mut child, |s| {
-        let mut tag = [0u8; 1];
-        s.read_exact(&mut tag).expect("read tag");
-        tags.push(tag[0]);
-        tag[0] == b'G'
+    // Both connections being accepted is proof the grandchild is alive. The root's socket is
+    // dropped on return, which ends the root.
+    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+        cmd.env(common::ECHO_HELD_ENV, "1");
+        contain(cmd);
     });
-    let mut gc = None;
-    for (tag, s) in tags.into_iter().zip(socks) {
-        if tag == b'G' {
-            gc = Some(s);
-        }
-    }
-    (child, gc.expect("grandchild connected"))
+    let [_root, grand]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
+    (child, grand)
 }
 
 /// A contained `spawn-grandchild-echo` tree, with BOTH members' live control sockets.
@@ -1194,51 +1174,6 @@ fn unix_session_child_is_own_session_leader() {
 
 // TreeWalk containment =====
 
-/// Spawn a contained tree using `ContainMode::TreeWalk` and return the handles.
-/// Sibling of `spawn_contained_tree`; selects the identity-aware walk directly.
-///
-/// Returns `(child, grandchild_stream, root_stream)`. **The caller MUST keep
-/// `root_stream` alive until after the teardown call.** TreeWalk enumerates the
-/// live `/proc` (or per-OS) ppid tree at kill time; if the root process exited
-/// first, the OS reparents the grandchild to a subreaper and it is no longer a
-/// descendant of the root in the ppid tree — the documented "reparented orphan"
-/// case TreeWalk cannot reach. The `spawn-grandchild` root blocks reading its
-/// control socket and exits on EOF, so dropping `root_stream` early would kill
-/// the root and orphan the grandchild. Kernel-container mechanisms (pgroup /
-/// cgroup / job) are reparenting-immune, so `spawn_contained_tree` need not do
-/// this; TreeWalk specifically does.
-#[cfg(any(unix, windows))]
-fn spawn_treewalk_tree() -> (cosca::Child, std::net::TcpStream, std::net::TcpStream) {
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind control listener");
-    let addr = listener.local_addr().unwrap().to_string();
-    let mut cmd = common::command(common::Console::Hidden);
-    cmd.env(common::ACK_ENV, "1");
-    cmd.env(common::ECHO_HELD_ENV, "1");
-    cmd.executable(testbin())
-        .args(["cosca_testbin", "spawn-grandchild", &addr]);
-    cmd.contain_with(cosca::ContainMode::TreeWalk);
-    let (report, report_addr) = common::bind_report();
-    cmd.env(common::GC_PID_ADDR_ENV, &report_addr);
-    let mut child = cmd.spawn().expect("spawn tree-walk-contained tree");
-    let mut tags = Vec::new();
-    let socks = common::accept_tree(listener, report, &mut child, |s| {
-        let mut tag = [0u8; 1];
-        s.read_exact(&mut tag).expect("read tag");
-        tags.push(tag[0]);
-        tag[0] == b'G'
-    });
-    let mut gc = None;
-    let mut root = None;
-    for (tag, s) in tags.into_iter().zip(socks) {
-        match tag {
-            b'G' => gc = Some(s),
-            _ => root = Some(s), // keep the root's socket open so the root stays alive
-        }
-    }
-    (child, gc.expect("grandchild connected"), root.expect("root connected"))
-}
-
 /// `ContainMode::TreeWalk` kills the whole tree by identity. Deterministic
 /// because on Linux/macOS nothing orders a child against its parent, so a child that
 /// starts in the root's own tick is a member; on Windows the strict-`>` rule still
@@ -1250,7 +1185,11 @@ fn spawn_treewalk_tree() -> (cosca::Child, std::net::TcpStream, std::net::TcpStr
 fn treewalk_kill_tree_reaps_the_grandchild() {
     // Hold `root_stream` until the kill: it keeps the root alive so TreeWalk
     // enumerates the grandchild as a live descendant (not a reparented orphan).
-    let (child, gc_stream, root_stream) = spawn_treewalk_tree();
+    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+        cmd.env(common::ECHO_HELD_ENV, "1");
+        cmd.contain_with(cosca::ContainMode::TreeWalk);
+    });
+    let [root_stream, gc_stream]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
     let grand = common::Member::new(
         gc_stream,
         common::last_reported_grandchild().expect("the grandchild's pid"),
@@ -1277,9 +1216,13 @@ fn treewalk_kill_tree_reaps_the_grandchild() {
 #[cfg(unix)]
 #[skuld::test]
 fn treewalk_terminate_tree_reaps_the_grandchild() {
-    // Hold `root_stream` until the signal (see spawn_treewalk_tree): it keeps the root alive so
-    // TreeWalk enumerates a live root's descendants.
-    let (child, gc_stream, root_stream) = spawn_treewalk_tree();
+    // Hold `root_stream` until the signal: it keeps the root alive so TreeWalk enumerates a live
+    // root's descendants.
+    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+        cmd.env(common::ECHO_HELD_ENV, "1");
+        cmd.contain_with(cosca::ContainMode::TreeWalk);
+    });
+    let [root_stream, gc_stream]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
     let mut grand = common::Member::new(
         gc_stream,
         common::last_reported_grandchild().expect("the grandchild's pid"),
@@ -1328,7 +1271,7 @@ fn treewalk_kills_process_group_escapee() {
     for (tag, s) in tags.into_iter().zip(socks) {
         match tag {
             b'G' => gc = Some(s),
-            _ => root = Some(s), // keep the root alive (see spawn_treewalk_tree)
+            _ => root = Some(s), // keep the root alive: TreeWalk enumerates a live root's descendants
         }
     }
     let mut gc_stream = gc.expect("grandchild connected");
