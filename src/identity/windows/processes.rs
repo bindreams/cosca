@@ -6,7 +6,7 @@ use std::mem::size_of;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
-use super::nt_query::{read_whole, Asked};
+use super::nt_query::{self, malformed, read_whole, Asked};
 use crate::identity::{Key, ProcessId, RawPid};
 
 /// One row of the process list.
@@ -23,6 +23,8 @@ pub(crate) struct ListedProcess {
 
 /// The first buffer, in bytes; a longer list grows it.
 const FIRST_BUFFER: usize = 1 << 20;
+
+const LIST: &str = "process list";
 
 /// Every process listed now, in the order Windows gives them. A failure is the caller's to log.
 pub(super) fn list() -> io::Result<Vec<ListedProcess>> {
@@ -48,22 +50,14 @@ fn list_from(first: usize) -> io::Result<Vec<ListedProcess>> {
 /// records of its threads and its name. A record that does not lie whole in `bytes` is an error.
 fn records(bytes: &[u8]) -> io::Result<Vec<ListedProcess>> {
     let mut rows = Vec::new();
-    let mut rest = bytes;
-    loop {
-        let record = rest
-            .get(..size_of::<SYSTEM_PROCESS_INFORMATION>())
-            .ok_or_else(|| malformed("a record runs past its end"))?;
-        // SAFETY: `record` is as many initialized bytes as the struct has, the read needs no alignment, and
-        // the struct's fields (integers and raw pointers, which are not followed) have no invalid values.
+    nt_query::records(LIST, bytes, size_of::<SYSTEM_PROCESS_INFORMATION>(), |record| {
+        // SAFETY: `record` has at least as many initialized bytes as the struct, the read needs no alignment,
+        // and the struct's fields (integers and raw pointers, which are not followed) have no invalid values.
         let record = unsafe { record.as_ptr().cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned() };
         rows.push(row(&record)?);
-        if record.NextEntryOffset == 0 {
-            return Ok(rows);
-        }
-        rest = rest
-            .get(record.NextEntryOffset as usize..)
-            .ok_or_else(|| malformed("a record starts past its end"))?;
-    }
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 /// Two fields have no name in the `windows` crate, and `processes_tests` pins them: the creation time
@@ -82,14 +76,7 @@ fn row(record: &SYSTEM_PROCESS_INFORMATION) -> io::Result<ListedProcess> {
 
 /// A pid is a `DWORD` in a pointer-sized field.
 fn pid_of(number: *mut std::ffi::c_void) -> io::Result<RawPid> {
-    RawPid::try_from(number as usize).map_err(|_| malformed(&format!("the pid {number:?} is wider than a DWORD")))
-}
-
-fn malformed(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("the process list is malformed: {what}"),
-    )
+    RawPid::try_from(number as usize).map_err(|_| malformed(LIST, &format!("the pid {number:?} is wider than a DWORD")))
 }
 
 #[cfg(test)]

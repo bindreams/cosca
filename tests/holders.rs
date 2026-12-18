@@ -51,7 +51,7 @@ fn assert_named(path: &Path, child: &cosca::Child) -> Holder {
     found
 }
 
-/// Mutants: `look` returns `NotUsing`; the image is never read.
+/// Mutants: no holder is listed; the image is never read.
 #[cfg(windows)]
 #[skuld::test]
 fn a_process_that_has_the_file_open_is_named() {
@@ -89,6 +89,80 @@ fn a_holder_of_a_directory_is_named() {
     kill_release_reap(&child, sock);
 }
 
+/// `path` with the stream `name` written, and the path that names it.
+#[cfg(windows)]
+fn stream(path: &Path, name: &str) -> PathBuf {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(format!(":{name}"));
+    let stream = PathBuf::from(stream);
+    std::fs::write(&stream, b"stream").expect("write the stream");
+    stream
+}
+
+/// Whoever holds a stream is in the way of deleting and renaming the file.
+///
+/// Mutant: only the unnamed stream is asked about.
+#[cfg(windows)]
+#[skuld::test]
+fn a_holder_of_an_alternate_stream_is_named_for_the_file() {
+    let (_dir, path) = file();
+    stream(&path, "first");
+    let held = stream(&path, "second");
+    let (child, sock) = hold_file(&held, &[]);
+
+    assert_named(&path, &child);
+    kill_release_reap(&child, sock);
+}
+
+/// Mutant: only the directory itself is asked about.
+#[cfg(windows)]
+#[skuld::test]
+fn a_holder_of_a_directorys_stream_is_named_for_the_directory() {
+    let (dir, _path) = file();
+    let held = stream(dir.path(), "stream");
+    let (child, sock) = hold_file(&held, &[]);
+
+    assert_named(dir.path(), &child);
+    kill_release_reap(&child, sock);
+}
+
+/// Who holds the rest of the file is not in the way of the stream.
+///
+/// Mutants: the whole file is asked about; the stream's path fails.
+#[cfg(windows)]
+#[skuld::test]
+fn a_path_to_a_stream_asks_about_that_stream_alone() {
+    let (_dir, path) = file();
+    let held = stream(&path, "held");
+    let other = stream(&path, "other");
+    let (of_file, file_sock) = hold_file(&path, &[]);
+    let (of_stream, stream_sock) = hold_file(&held, &[]);
+
+    assert_named(&held, &of_stream);
+    assert!(holder(&held, of_file.pid()).is_none(), "the file's holder");
+    assert!(holder(&other, of_stream.pid()).is_none(), "another stream's holder");
+    kill_release_reap(&of_file, file_sock);
+    kill_release_reap(&of_stream, stream_sock);
+}
+
+/// Its holders cannot be asked for, so the answer would be short without saying so.
+///
+/// Mutant: a stream that does not open is skipped, whatever the error.
+#[cfg(windows)]
+#[skuld::test]
+fn a_held_stream_marked_for_deletion_fails_the_question() {
+    let (_dir, path) = file();
+    let stream = stream(&path, "stream");
+    let _held = std::fs::File::open(&stream).expect("hold the stream");
+    std::fs::remove_file(&stream).expect("mark the stream for deletion");
+
+    let error = cosca::holders::of(&path).expect_err("one stream cannot be asked about");
+
+    assert!(matches!(error, cosca::error::Error::Io(_)), "{error:?}");
+    let code = cosca::error::first_os_code(&error);
+    assert_eq!(code, Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32));
+}
+
 /// The usual cause of a sharing violation.
 ///
 /// Mutant: open the target for reading data.
@@ -102,8 +176,8 @@ fn a_holder_that_shares_nothing_is_named() {
     kill_release_reap(&child, sock);
 }
 
-/// No mutant in cosca: this pins the documented difference from Linux and macOS. It fails if Windows stops
-/// naming the processes that run a file, and then the docs are wrong.
+/// No mutant in cosca: this pins what the docs say. It fails if Windows stops naming the processes that run a
+/// file, and then the docs are wrong.
 #[cfg(windows)]
 #[skuld::test]
 fn a_program_that_is_running_is_named() {

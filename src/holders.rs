@@ -1,21 +1,27 @@
 //! Which processes use a file: [`of`] names them, to tell a person who is in the way of a sharing
-//! violation, an `ETXTBSY` or an `EBUSY`.
+//! violation.
 //!
 //! The answer is out of date when it returns, so it does not decide whether a file is free.
 //!
 //! # What the answer promises
 //!
 //! - Every process named was using the file while the question was asked. A process that has it open
-//!   throughout is named, unless the OS would not let cosca look at that process; those are counted in
-//!   [`HolderReport::refused`].
+//!   throughout is named.
 //! - **An empty answer never means nobody holds the file.**
 //! - The calling process is never named, even when it holds the file.
-//! - Windows also names a process that runs the file, loaded it as a library or has it mapped, and the
-//!   answer cannot say which. On Linux and macOS such a process is named only if it also has the file open.
+//! - A process that runs the file, loaded it as a library or has it mapped is named too, and the answer
+//!   cannot say which.
 //!
-//! # Windows
+//! # Alternate data streams
 //!
-//! A file already marked for deletion cannot be asked about: the answer is the error of opening it.
+//! A process that holds a stream of the file (`file:stream`) is named for the file: it too is in the way of
+//! deleting or renaming it. A path that names a stream asks about that stream alone, since who holds the
+//! rest of the file is not in its way.
+//!
+//! # Limits
+//!
+//! A file marked for deletion cannot be asked about, nor can one with a stream that is: the answer is the
+//! error of opening it.
 //!
 //! On a network share a process can be missing from the answer: a process that opened the file by its
 //! local path is not named when the file is asked about through the share, and one that opened it through
@@ -57,7 +63,6 @@ use backend::Question;
 /// ```
 #[doc(alias = "lsof")]
 #[doc(alias = "sharing_violation")]
-#[doc(alias = "ETXTBSY")]
 pub fn of(path: impl AsRef<Path>) -> Result<HolderReport, Error> {
     of_with(&HostKernel, path.as_ref())
 }
@@ -76,13 +81,13 @@ impl HolderReport {
         &self.path
     }
 
-    /// The processes found using the file, each once, sorted by pid. Empty does not mean the file is free.
+    /// The processes found using the file, each once, sorted by pid.
     pub fn holders(&self) -> &[Holder] {
         &self.holders
     }
 
-    /// How many processes the OS would not let cosca look at; any of them may use the file. Always 0 on
-    /// Windows, which is asked about the file and not about each process.
+    /// How many processes the OS would not let cosca look at; any of them may use the file. Always 0:
+    /// Windows is asked about the file and not about each process.
     pub fn refused(&self) -> usize {
         self.refused
     }
@@ -138,37 +143,16 @@ impl Holder {
     }
 }
 
-/// What a look at one candidate found.
-#[cfg_attr(
-    windows,
-    allow(
-        dead_code,
-        reason = "Windows names the users itself, so every candidate uses the file"
-    )
-)]
-pub(crate) enum Look {
-    Uses(Holder),
-    /// Linux and macOS: the process does not have the file open.
-    NotUsing,
-    /// Linux and macOS: the OS would not let cosca look.
-    Refused,
-}
-
 fn of_with(kernel: &dyn Kernel, path: &Path) -> Result<HolderReport, Error> {
     let question = Question::ask(kernel, path)?;
-    let mut holders = Vec::new();
-    let mut refused = 0;
-    for pid in others(question.candidates(), std::process::id()) {
-        match question.look(pid) {
-            Look::Uses(holder) => holders.push(holder),
-            Look::NotUsing => {}
-            Look::Refused => refused += 1,
-        }
-    }
+    let holders = others(question.candidates(), std::process::id())
+        .into_iter()
+        .map(|pid| question.look(pid))
+        .collect();
     Ok(HolderReport {
         path: path.to_owned(),
         holders,
-        refused,
+        refused: 0,
     })
 }
 

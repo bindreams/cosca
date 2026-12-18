@@ -49,7 +49,8 @@ method too (`pidfd_info`, `send_with_group_flag`), and its call is the ask (`pid
 states it. A path takes the route the answer names, with no fallback when that route fails (the compounds are the exception: a placement read asks the ioctl and, where that is not answered present, `/proc`, and a group send goes through the pidfd and, where that is answered `EINVAL`, by the number).
 
 `holders::of` (which processes use a file) is one driver over a per-OS `Question` (`src/holders/`), which says
-which pids to look at and what a look at one found. The driver leaves out the calling process, and the one identity
+which pids to look at and what a look at one found. Windows's asks about the file and about each of its alternate
+streams (`identity/windows/file_streams.rs`). The driver leaves out the calling process, and the one identity
 rule, `holders::proved`, gives an id only where a read before the question and one after it agree.
 
 The OS layer owns the kernel it asks, on every platform. `os_process::open_with(kernel, id)` checks

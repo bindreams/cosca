@@ -3,18 +3,18 @@
 
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+use std::os::windows::io::BorrowedHandle;
 
-use windows::Wdk::Storage::FileSystem::{FileProcessIdsUsingFileInformation, NtQueryInformationFile};
+use windows::Wdk::Storage::FileSystem::FileProcessIdsUsingFileInformation;
 use windows::Wdk::System::SystemServices::FILE_PROCESS_IDS_USING_FILE_INFORMATION;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::nt_query::{read_whole, Asked};
+use super::nt_query::{file_information, malformed};
 use crate::identity::RawPid;
 
 /// The first buffer, in bytes; a longer list grows it.
 const FIRST_BUFFER: usize = 1 << 16;
+
+const USERS: &str = "list of the processes using a file";
 
 /// See [`Kernel::file_users`](super::kernel::Kernel::file_users).
 pub(super) fn of(file: BorrowedHandle<'_>) -> io::Result<Vec<RawPid>> {
@@ -23,30 +23,10 @@ pub(super) fn of(file: BorrowedHandle<'_>) -> io::Result<Vec<RawPid>> {
 
 /// [`of`], the first buffer `first` bytes.
 fn of_from(file: BorrowedHandle<'_>, first: usize) -> io::Result<Vec<RawPid>> {
-    // Measured to return, naming every user, while another process holds a handle that blocks whoever asks
-    // about it (a directory with a pending `ReadDirectoryChangesW`, a file waiting in `LockFileEx`), also when
-    // that file is the one asked about:
-    // https://github.com/bindreams/cosca/actions/runs/50327319356
-    let reply = read_whole("NtQueryInformationFile", first, |buffer, bytes| {
-        let mut answered = IO_STATUS_BLOCK::default();
-        // SAFETY: `file` is a live synchronous handle, so nothing is written after the call returns;
-        // `buffer` is writable for `bytes` bytes, its whole size, and any bytes written into it are valid
-        // `usize`s; `answered` is an out-parameter.
-        let status = unsafe {
-            NtQueryInformationFile(
-                HANDLE(file.as_raw_handle()),
-                &mut answered,
-                buffer.as_mut_ptr().cast(),
-                bytes,
-                FileProcessIdsUsingFileInformation,
-            )
-        };
-        Asked {
-            status,
-            // At most `bytes` on a success, and `0` or the bytes wanted otherwise.
-            length: u32::try_from(answered.Information).unwrap_or(u32::MAX),
-        }
-    })?;
+    // Returns, naming every user, even while another process holds a handle that blocks whoever asks about it
+    // (a directory with a pending `ReadDirectoryChangesW`, a file waiting in `LockFileEx`), including the file
+    // asked about.
+    let reply = file_information(file, FileProcessIdsUsingFileInformation, first)?;
     pids(reply.bytes())
 }
 
@@ -59,26 +39,19 @@ fn pids(bytes: &[u8]) -> io::Result<Vec<RawPid>> {
     let count = bytes
         .get(COUNT..)
         .and_then(|rest| rest.first_chunk())
-        .ok_or_else(|| malformed("it has no count"))?;
+        .ok_or_else(|| malformed(USERS, "it has no count"))?;
     let count = u32::from_ne_bytes(*count) as usize;
     let list = count
         .checked_mul(size_of::<usize>())
         .and_then(|size| bytes.get(LIST..)?.get(..size))
-        .ok_or_else(|| malformed(&format!("{count} pids do not fit its {} bytes", bytes.len())))?;
+        .ok_or_else(|| malformed(USERS, &format!("{count} pids do not fit its {} bytes", bytes.len())))?;
     let (list, _) = list.as_chunks();
     list.iter()
         .map(|pid| {
             let pid = usize::from_ne_bytes(*pid);
-            RawPid::try_from(pid).map_err(|_| malformed(&format!("the pid {pid} is wider than a DWORD")))
+            RawPid::try_from(pid).map_err(|_| malformed(USERS, &format!("the pid {pid} is wider than a DWORD")))
         })
         .collect()
-}
-
-fn malformed(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("the list of the processes using a file is malformed: {what}"),
-    )
 }
 
 #[cfg(test)]

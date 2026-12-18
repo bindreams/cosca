@@ -1,12 +1,15 @@
 //! The one loop that reads a variable-length answer of an `Nt` query: the buffer grows until the OS says
-//! the answer fits.
+//! the answer fits. Beside it, the one walk along an answer's linked records.
 
 use std::io;
 use std::mem::{size_of, size_of_val};
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 
+use windows::Wdk::Storage::FileSystem::{NtQueryInformationFile, FILE_INFORMATION_CLASS};
 use windows::Win32::Foundation::{
-    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    HANDLE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
 };
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::error::{io_context, nt_io_error};
 
@@ -83,6 +86,65 @@ pub(super) fn read_whole(
         }
         wanted = (length as usize).max(size.saturating_mul(2));
     }
+}
+
+/// The whole answer of one `NtQueryInformationFile(class)` about `file`, a synchronous handle, the first
+/// buffer `first` bytes.
+pub(super) fn file_information(
+    file: BorrowedHandle<'_>,
+    class: FILE_INFORMATION_CLASS,
+    first: usize,
+) -> io::Result<Reply> {
+    read_whole("NtQueryInformationFile", first, |buffer, bytes| {
+        let mut answered = IO_STATUS_BLOCK::default();
+        // SAFETY: `file` is a live synchronous handle, so nothing is written after the call returns;
+        // `buffer` is writable for `bytes` bytes, its whole size, and any bytes written into it are valid
+        // `usize`s; `answered` is an out-parameter.
+        let status = unsafe {
+            NtQueryInformationFile(
+                HANDLE(file.as_raw_handle()),
+                &mut answered,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                class,
+            )
+        };
+        Asked {
+            status,
+            length: u32::try_from(answered.Information).unwrap_or(u32::MAX),
+        }
+    })
+}
+
+/// Calls `visit` with each record of `bytes`, the answer `list`: records linked by the `NextEntryOffset`
+/// they begin with, whose `0` ends the list. `visit` gets a record from its start to the end of `bytes`, at
+/// least its `fixed` first bytes: a record without them is an error.
+pub(super) fn records(
+    list: &str,
+    bytes: &[u8],
+    fixed: usize,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut rest = bytes;
+    loop {
+        let next = rest
+            .get(..fixed)
+            .and_then(|record| record.first_chunk())
+            .ok_or_else(|| malformed(list, "a record runs past its end"))?;
+        visit(rest)?;
+        let next = u32::from_ne_bytes(*next) as usize;
+        if next == 0 {
+            return Ok(());
+        }
+        rest = rest
+            .get(next..)
+            .ok_or_else(|| malformed(list, "a record starts past its end"))?;
+    }
+}
+
+/// The error of an `answer` that is not what the query promises.
+pub(super) fn malformed(answer: &str, what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("the {answer} is malformed: {what}"))
 }
 
 #[cfg(test)]

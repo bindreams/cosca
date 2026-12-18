@@ -38,6 +38,8 @@ use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
 use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 
+#[path = "windows/file_streams.rs"]
+pub(crate) mod file_streams;
 #[path = "windows/file_users.rs"]
 mod file_users;
 #[path = "windows/kernel.rs"]
@@ -122,7 +124,7 @@ pub(crate) fn open_dropping_refused(
 
 /// The full path of the program `process` runs. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`.
 pub(crate) fn image_path(process: BorrowedHandle<'_>) -> windows::core::Result<PathBuf> {
-    // 32 767 UTF-16 units and a terminator: the longest path Windows has.
+    // The longest path Windows has, plus a terminator.
     let mut buffer = vec![0u16; 32_768];
     let mut len = buffer.len() as u32;
     // SAFETY: `process` is a live handle, and `len` is `buffer`'s length in units.

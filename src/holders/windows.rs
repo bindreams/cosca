@@ -1,16 +1,17 @@
-//! Windows: the kernel is asked about the file itself, between two reads of the process list.
+//! Windows: the kernel is asked about the file and its streams, between two reads of the process list.
 
 use std::collections::HashMap;
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::io::AsHandle as _;
+use std::os::windows::io::{AsHandle as _, BorrowedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-use super::{proved, Holder, Look};
+use super::{proved, Holder};
 use crate::error::{win32_io_error, Error, Report};
+use crate::identity::windows_file_streams::{alternate_streams, open_stream};
 use crate::identity::{windows_image_path, Kernel, ProcessId, RawPid};
 use crate::os_process::windows::open_verified;
 
@@ -26,7 +27,7 @@ impl<'k> Question<'k> {
     pub(super) fn ask(kernel: &'k dyn Kernel, path: &Path) -> Result<Self, Error> {
         let file = open(path).map_err(Error::Io)?;
         let before = identities(kernel)?;
-        let users = kernel.file_users(file.as_handle()).map_err(Error::Io)?;
+        let users = users(kernel, file.as_handle()).map_err(Error::Io)?;
         let after = identities(kernel)?;
         Ok(Self {
             kernel,
@@ -40,13 +41,13 @@ impl<'k> Question<'k> {
         self.users.clone()
     }
 
-    pub(super) fn look(&self, pid: RawPid) -> Look {
+    pub(super) fn look(&self, pid: RawPid) -> Holder {
         let id = proved(self.before.get(&pid).copied(), self.after.get(&pid).copied());
-        Look::Uses(Holder {
+        Holder {
             pid,
             id,
             image: id.and_then(|id| image(self.kernel, id)),
-        })
+        }
     }
 }
 
@@ -58,6 +59,18 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)
+}
+
+/// The pids of the processes that use `file` or one of its alternate streams. A stream's users are not among
+/// the file's, and are in the way of deleting or renaming it all the same.
+fn users(kernel: &dyn Kernel, file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>> {
+    let mut users = kernel.file_users(file)?;
+    for name in alternate_streams(file)? {
+        if let Some(stream) = open_stream(file, &name)? {
+            users.extend(kernel.file_users(stream.as_handle())?);
+        }
+    }
+    Ok(users)
 }
 
 /// The identity of every process listed now, by pid.

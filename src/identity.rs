@@ -707,6 +707,8 @@ impl ProcessId {
 }
 
 #[cfg(windows)]
+pub(crate) use backend::file_streams as windows_file_streams;
+#[cfg(windows)]
 pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRead};
 #[cfg(windows)]
 pub(crate) use backend::{

@@ -147,7 +147,8 @@ libc = "0.2"
 # see the dev-dependencies' feature.
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
-    # `NtOpenFile`, for the child pipe; `NtQueryInformationFile`, for the processes using a file.
+    # `NtOpenFile`, for the child pipe and a file's streams; `NtQueryInformationFile`, for the processes using a
+    # file.
     "Wdk_Storage_FileSystem",
     # `NtQuerySystemInformation`, for the process list.
     "Wdk_System_SystemInformation",
