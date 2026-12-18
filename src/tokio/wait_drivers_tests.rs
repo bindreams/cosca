@@ -243,6 +243,31 @@ fn a_wait_for_an_unreaped_child_is_refused_whether_or_not_its_exit_is_reported()
     }
 }
 
+/// `status`, `output` and `read` ask at their own entry, before the stdio setup and the spawn: on a runtime
+/// that lacks a driver the program never starts, where a spawn followed by a refused wait would run it and
+/// let the unwinding drop kill it half-done. The first poll is the panic, so a program started on the pool
+/// shows as a pending poll; the marker says it again, for certain, since nothing was spawned.
+///
+/// Mutant, per call: it does not ask, or asks after the spawn (the first poll is pending).
+#[skuld::test]
+fn status_output_and_read_are_refused_before_the_program_starts() {
+    use crate::test_child::{tokio_command, Console};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let touch = || {
+        let mut command = tokio_command(Console::Hidden);
+        command.args([std::path::Path::new("/usr/bin/touch"), &marker]);
+        command
+    };
+    for lacking in &LACKING {
+        lacking.assert_refuses("status", touch().status());
+        lacking.assert_refuses("output", touch().output());
+        lacking.assert_refuses("read", touch().read());
+        assert!(!marker.exists(), "a program started on a runtime that lacks a driver");
+    }
+}
+
 /// A refused `wait` or `communicate` has closed and taken no pipe.
 ///
 /// Mutants: `wait` asks for the drivers after it closes stdin; `communicate` after it takes the pipes.

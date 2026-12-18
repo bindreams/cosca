@@ -6,6 +6,7 @@ use crate::error::Error;
 use crate::stdio::Stdio;
 
 use super::child::Child;
+use super::wait::require_drivers;
 
 /// An async (tokio) process to configure and spawn — mirrors [`cosca::Command`](crate::Command).
 ///
@@ -270,8 +271,9 @@ impl Command {
     /// without one, the child starts, and on Unix its first wait panics, whether or not the child has
     /// exited, as taking a pipe does on any platform without the IO driver. tokio has no query for a
     /// driver, only its panic, so this is no typed error.
-    /// `status`/`output`/`read` and the [`run`](crate::tokio::run)/[`run_line`](crate::tokio::run_line)
-    /// free functions spawn eagerly, so the same applies to them.
+    /// [`status`](Self::status), [`output`](Self::output) and [`read`](Self::read) are no spawn followed by
+    /// a wait of the caller's: they wait for the child, so they ask at their own entry, and the program
+    /// never starts on a runtime without the drivers.
     ///
     /// # Dropping the future
     ///
@@ -331,7 +333,14 @@ impl Command {
     /// Run to completion with inherited stdio, returning the exit status.
     /// Spawns as [`spawn`](Self::spawn) does, on the blocking pool. Fails as `spawn`
     /// does, and with [`Error::MayHaveStarted`] after it.
+    ///
+    /// # Runtime
+    ///
+    /// On Unix it needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
+    /// `#[tokio::test]` defaults): missing either, tokio panics at the call, before the stdio is set up and
+    /// before the program starts. On Windows it needs neither.
     pub async fn status(&mut self) -> Result<std::process::ExitStatus, Error> {
+        require_drivers();
         self.inner.stdin(Stdio::inherit())?;
         self.inner.stdout(Stdio::inherit())?;
         self.inner.stderr(Stdio::inherit())?;
@@ -345,7 +354,12 @@ impl Command {
     /// Run to completion, capturing stdout and stderr (stdin is `/dev/null`).
     /// Spawns as [`spawn`](Self::spawn) does, on the blocking pool. Fails as `spawn`
     /// does, and with [`Error::MayHaveStarted`] after it.
+    ///
+    /// # Runtime
+    ///
+    /// As [`status`](Self::status).
     pub async fn output(&mut self) -> Result<crate::Output, Error> {
+        require_drivers();
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         self.inner.stderr(Stdio::pipe())?;
@@ -359,7 +373,12 @@ impl Command {
     /// Run to completion, capturing stdout as a UTF-8 string (stdin is `/dev/null`).
     /// Spawns as [`spawn`](Self::spawn) does, on the blocking pool. Fails as `spawn`
     /// does, and with [`Error::MayHaveStarted`] after it.
+    ///
+    /// # Runtime
+    ///
+    /// As [`status`](Self::status).
     pub async fn read(&mut self) -> Result<String, Error> {
+        require_drivers();
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         let mut child = self.spawn().await?;

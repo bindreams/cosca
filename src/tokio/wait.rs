@@ -81,7 +81,8 @@ pub(crate) fn require_io_driver() {
         }
     }
     // tokio has no query for a driver. A registration panics without one before it asks the OS, which
-    // then refuses this one with `EBADF`, so nothing is registered.
+    // then refuses this one with `EBADF`, so nothing is registered. `try_with_interest` is tokio 1.37's
+    // (the manifest's floor); `with_interest` leaked the registration of a descriptor the OS refused, until 1.37.
     let refused = ::tokio::io::unix::AsyncFd::try_with_interest(NoDescriptor, ::tokio::io::Interest::READABLE);
     debug_assert!(refused.is_err(), "the reactor registered descriptor -1");
 }
