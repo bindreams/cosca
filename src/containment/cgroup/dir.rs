@@ -428,7 +428,8 @@ pub(crate) fn procs_under(dir: BorrowedFd<'_>, known: &Swept) -> (Vec<String>, O
 /// The `cgroup.procs` of `cgroup`, empty for a threaded cgroup: the kernel answers a read of a
 /// threaded cgroup's own `EOPNOTSUPP`, and lists its threads' processes in its threaded domain's.
 /// An `EOPNOTSUPP` from a cgroup that is not threaded, or whose `cgroup.type` cannot be read, is
-/// the answer. `tree` and `node` name `cgroup` (see [`traverse`]).
+/// the answer; one whose `cgroup.type` read finds it gone answers that error, which the visitor skips.
+/// `tree` and `node` name `cgroup` (see [`traverse`]).
 fn procs_of(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<String> {
     let read = |file: &str| {
         use std::io::Read as _;
@@ -444,10 +445,15 @@ fn procs_of(tree: &Tree, node: usize, cgroup: BorrowedFd<'_>) -> io::Result<Stri
     if e.raw_os_error() != Some(libc::EOPNOTSUPP) {
         return procs;
     }
-    match read("cgroup.type") {
+    match step_fault(tree, node, WalkStep::Type)
+        .map_err(io::Error::from)
+        .and_then(|()| read("cgroup.type"))
+    {
         Ok(kind) if kind.trim() == "threaded" => Ok(String::new()),
         Ok(_) => procs,
-        // The answer is the `cgroup.procs` read's.
+        // A cgroup removed since is gone: the answer is the visitor's skip.
+        Err(e) if gone_io(&e) => Err(e),
+        // Any other failure leaves the answer the `cgroup.procs` read's.
         Err(e) => {
             log::debug!(
                 "cgroup v2: {}: cgroup.type cannot be read after cgroup.procs answered EOPNOTSUPP ({report})",
@@ -702,6 +708,8 @@ pub(crate) enum WalkStep {
     IsDir,
     /// The read of the cgroup's `cgroup.procs`, in a listing of members.
     Procs,
+    /// The read of the cgroup's `cgroup.type`, after its `cgroup.procs` answered `EOPNOTSUPP`.
+    Type,
     /// The read, after the listing of the walk's root, that shows it was not removed.
     Alive,
 }

@@ -610,6 +610,25 @@ fn cgroup_a_listing_whose_type_read_fails_answers_the_procs_error(#[fixture(cgro
     assert_eq!(failure.raw_os_error(), Some(libc::EOPNOTSUPP), "{failure}");
 }
 
+/// A threaded cgroup removed between its `cgroup.procs` read and its `cgroup.type` read is gone, so
+/// the listing skips it and fails nothing. The `cgroup.procs` read answers `EOPNOTSUPP` for real;
+/// the `cgroup.type` read answers what a removed cgroup does, which a test cannot time.
+/// Mutant: "a `cgroup.type` read that finds the cgroup gone answers the `cgroup.procs` error".
+#[skuld::test]
+fn cgroup_a_listing_skips_a_threaded_cgroup_whose_type_read_finds_it_gone(#[fixture(cgroup)] _group: &Group) {
+    for errno in [libc::ENOENT, libc::ENODEV] {
+        let scratch = Scratch::new("type-read-gone");
+        let threaded = scratch.make("t");
+        std::fs::write(threaded.join("cgroup.type"), "threaded").expect("make `t` threaded");
+        let root = scratch.fd();
+        let (_, failure) = {
+            let _failing = fail_walk_step("./t", WalkStep::Type, errno);
+            procs_under(root.as_fd(), &Swept::default())
+        };
+        assert!(failure.is_none(), "errno {errno}: {failure:?}");
+    }
+}
+
 /// A cgroup behind a mount cannot be listed, so a walk that meets one cannot tell what is under
 /// it: it answers `Unknown`, never `Absent`, whether the cgroup sought is behind the mount or
 /// nowhere. The walking thread has its own mount namespace, the mount's, in which it holds the
