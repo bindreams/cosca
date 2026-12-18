@@ -402,10 +402,8 @@ fn a_no_window_contained_child_reports_no_in_process_route() {
 // ===== new_console() =====
 
 #[cfg(windows)]
-/// A desktop made for this test on this process's window station. Only the input desktop is on the
-/// screen, so a console window opened on this one is never seen: `Command` has no show-state setter, and
-/// `new_console()` gives the child a visible window. Window visibility is therefore NOT tested here; the
-/// tests state what the child's console is and where its stdio goes.
+/// A desktop made for this test on this process's window station, so that the window of a `new_console()`
+/// child is not on the screen (see `src/test_child/desktop.rs`). Whether the window is visible is not tested.
 struct HiddenDesktop {
     handle: windows::Win32::System::StationsAndDesktops::HDESK,
     path: String,
@@ -501,8 +499,9 @@ fn start_console_helper(
 #[cfg(windows)]
 /// What a `report-console-identity` child says about itself when the helper runs it as `console` through
 /// `how`, with `streams` for its standard streams. The helper's pid is the caller the child looks for in its
-/// console list. The helper starts on the null device with a console of its own and then puts handles it
-/// opened as `CONIN$` and `CONOUT$` in its standard handles, as Git Bash does for the programs it starts.
+/// console list. The helper starts on the null device with a console of its own. Unless `streams` is `given`,
+/// it then puts handles it opened as `CONIN$` and `CONOUT$` in its standard handles, as Git Bash does for the
+/// programs it starts; `given` leaves the handles its console gave it.
 fn console_report(how: &str, console: &str, streams: &str) -> String {
     let desktop = HiddenDesktop::create();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
@@ -524,12 +523,14 @@ fn console_report(how: &str, console: &str, streams: &str) -> String {
 }
 
 #[cfg(windows)]
-/// `new_console()` gives the child a console that is not its spawner's, and that console's standard
-/// streams, through each of the four spawn shapes. Mutants: the setter records the request and the word
-/// never carries `CREATE_NEW_CONSOLE`; the spawner's inherited handles are passed on, and those it opened as
-/// `CONIN$` and `CONOUT$` are dead in the child.
-fn assert_new_console(how: &str) {
-    let report = console_report(how, "new", "inherit");
+/// `new_console()` gives the child a console that is not its spawner's, with a window, and that console's
+/// standard streams, through each of the four spawn shapes, whether the spawner's handles were opened by name
+/// (`inherit`) or given by its console (`given`). Mutants: the word carries `CREATE_NO_WINDOW` in place of
+/// `CREATE_NEW_CONSOLE` (no window) or never carries it; the spawner's inherited handles are passed on, and
+/// those it opened as `CONIN$` and `CONOUT$` are dead in the child; a console end is replaced with the null
+/// device (the `given` case's own).
+fn assert_new_console(how: &str, streams: &str) {
+    let report = console_report(how, "new", streams);
     assert_eq!(
         field(&report, "console"),
         "1",
@@ -539,6 +540,11 @@ fn assert_new_console(how: &str) {
         field(&report, "sees_caller"),
         "0",
         "{how}: the new console is not the spawner's: {report}"
+    );
+    assert_eq!(
+        field(&report, "hwnd"),
+        "1",
+        "{how}: a new console has a window, unlike one made with CREATE_NO_WINDOW: {report}"
     );
     assert_eq!(
         field(&report, "stdio"),
@@ -568,25 +574,49 @@ fn assert_plain_shares_the_console(how: &str) {
 #[cfg(windows)]
 #[skuld::test]
 fn new_console_gives_the_child_its_own_console_via_sync_argv() {
-    assert_new_console("sync");
+    assert_new_console("sync", "inherit");
 }
 
 #[cfg(windows)]
 #[skuld::test]
 fn new_console_gives_the_child_its_own_console_via_sync_executable() {
-    assert_new_console("sync-raw");
+    assert_new_console("sync-raw", "inherit");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 fn new_console_gives_the_child_its_own_console_via_async_argv() {
-    assert_new_console("async");
+    assert_new_console("async", "inherit");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 fn new_console_gives_the_child_its_own_console_via_async_executable() {
-    assert_new_console("async-raw");
+    assert_new_console("async-raw", "inherit");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_argv() {
+    assert_new_console("sync", "given");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_executable() {
+    assert_new_console("sync-raw", "given");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_argv() {
+    assert_new_console("async", "given");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_executable() {
+    assert_new_console("async-raw", "given");
 }
 
 #[cfg(windows)]

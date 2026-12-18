@@ -85,11 +85,11 @@
 //!   only some signals and an `osascript` front none: `send_signal` lists them.
 //! - **Ctrl+C in place of Ctrl+Break (Windows).**
 //!   `stop::send_console_event_via_proxy(target, CtrlEvent::CtrlC)`. A child created with a console
-//!   process group starts with Ctrl+C ignored, and `contain` creates one, except a child with
-//!   `new_console()`, which inherits this process's state: give the child none with
+//!   process group starts with Ctrl+C ignored, and `contain` creates one: give the child none with
 //!   `Command::new_process_group(false)`, and see `send_console_event_via_proxy` for when Ctrl+C then
-//!   reaches it. The proxy sends to a whole console and refuses one that is this process's own, so this
-//!   suits a child with a console of its own (`no_window()` or `new_console()`) or a caller with no console.
+//!   reaches it. A `new_console()` child leads the group too, and does not start with Ctrl+C ignored. The
+//!   proxy sends to a whole console and refuses one that is this process's own, so this suits a child with
+//!   a console of its own (`no_window()` or `new_console()`) or a caller with no console.
 //! - **A GUI child (Windows).** `stop::send_wm_close(target)` posts `WM_CLOSE` to the child's visible
 //!   top-level windows that have no owner, which is what asks a program with no console to close: pick it
 //!   with `Command::graceful_stop(stop::send_wm_close)`. It never posts to a console's window, and a program
@@ -500,13 +500,12 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// ([`Command::new_process_group`](crate::Command::new_process_group), which `contain` sets) starts
 /// with Ctrl+C ignored, and so do its descendants unless one re-enables it, so [`CtrlEvent::CtrlC`]
 /// does nothing to such a child, except one created with
-/// [`Command::new_console`](crate::Command::new_console), contained or not, which inherits this process's
-/// state whether it leads a group or not: [`CtrlEvent::CtrlC`] reaches it without
-/// `new_process_group(false)` if this process does not ignore Ctrl+C. A child created without the flag inherits this process's own state, which
-/// is ignored when this process was itself created with the flag (a contained cosca child is, by default).
+/// [`Command::new_console`](crate::Command::new_console), which Ctrl+C reaches as it would without the flag.
+/// A child created without the flag inherits this process's own state, which is ignored when this process was
+/// itself created with the flag (a contained cosca child is, by default).
 /// [`CtrlEvent::CtrlC`] therefore reaches a child only when its Ctrl+C is not ignored: a child created
-/// without the flag by a process whose own is not ignored, or one that re-enables it itself. The proxy
-/// re-enables Ctrl+C for itself and nothing else.
+/// without the flag, or with `new_console()`, by a process whose own is not ignored, or one that re-enables
+/// it itself. The proxy re-enables Ctrl+C for itself and nothing else.
 ///
 /// The child must have a console to attach to. A stop sent before the child has connected its console (it
 /// has not run, or its start-up has not got that far) finds none, and so does a child that never has one.

@@ -3,22 +3,20 @@
 //! `new_console()` and `new_process_group(true)` for `new-group`, and exit with its code.
 //! `<how>` is `sync` or `async`, with `-raw` after it for a spawn that names its `executable()`, which
 //! takes the raw `CreateProcessW` backend. `<streams>` is what the child's standard streams are:
-//! `inherit` and `piped` leave all three at the default, inherited; `mixed` makes stdout a pipe; `merged`
-//! makes stdin a pipe and merges stderr onto stdout. Only `sync` takes `mixed` and `merged`. A `{parent}`
-//! argument becomes this process's pid.
+//! `inherit`, `piped` and `given` leave all three at the default, inherited; `mixed` makes stdout a pipe;
+//! `merged` makes stdin a pipe and merges stderr onto stdout. Only `sync` takes `mixed` and `merged`. A
+//! `{parent}` argument becomes this process's pid.
 //!
-//! Every word but `piped` has the helper's own three standard handles be handles it opened by name on its
-//! console (`CONIN$` once, `CONOUT$` twice, read and write), which is what Git Bash hands the programs it
-//! starts: Windows kills such a handle in a child with a console of its own, so the child's inherited
-//! streams are only usable if they are replaced there. A test starts the helper on the null device with a
-//! console of its own. `piped` is for a test that gives the helper a pipe for stdout, to read what the child
-//! writes there.
+//! Every word but `piped` and `given` has the helper's own three standard handles be handles it opened by
+//! name on its console (`CONIN$` once, `CONOUT$` twice, read and write), which is what Git Bash hands the
+//! programs it starts: Windows kills such a handle in a child with a console of its own, so the child's
+//! inherited streams are only usable if they are replaced there. `given` keeps the handles the helper's
+//! console gave it, as a program started from `cmd` has them. A test starts the helper on the null device
+//! with a console of its own. `piped` is for a test that gives the helper a pipe for stdout, to read what the
+//! child writes there.
 //!
-//! The child is started with `spawn()` and `wait()`, not `status()`, which sets stdout and stderr to
-//! inherit and would undo `mixed` and `merged`.
-//!
-//! A test starts this mode on a desktop that no one looks at (`tests/windows_console_identity.rs`), so
-//! the console window a `new` child gets is never on the screen: `Command` has no show-state setter.
+//! The child is started with `spawn()` and `wait()`: `status()` would set stdout and stderr to inherit and
+//! undo `mixed` and `merged`.
 
 /// The name of the desktop this thread runs on. A person looks at the one named `Default`.
 fn desktop_name() -> String {
@@ -86,7 +84,9 @@ pub fn run(how: &str, console: &str, streams: &str, argv: &[String]) -> ! {
     );
     if streams != "piped" {
         use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-        open_console_std_handles();
+        if streams != "given" {
+            open_console_std_handles();
+        }
         assert!(
             [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
                 .into_iter()
@@ -127,7 +127,7 @@ pub fn run(how: &str, console: &str, streams: &str, argv: &[String]) -> ! {
                 cmd.new_process_group(true);
             }
             match streams {
-                "inherit" | "piped" => {}
+                "inherit" | "piped" | "given" => {}
                 "mixed" => {
                     cmd.stdout(cosca::Stdio::pipe_out()).expect("stdout is a pipe");
                 }
@@ -144,8 +144,8 @@ pub fn run(how: &str, console: &str, streams: &str, argv: &[String]) -> ! {
         #[cfg(feature = "tokio")]
         "async" => {
             assert!(
-                matches!(streams, "inherit" | "piped"),
-                "the async helper takes inherit or piped streams, not {streams}"
+                matches!(streams, "inherit" | "piped" | "given"),
+                "the async helper takes inherit, piped or given streams, not {streams}"
             );
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

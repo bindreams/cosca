@@ -628,7 +628,7 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 /// child get the OS default, as with std. Under `CREATE_NEW_CONSOLE` the null end is the new console's own
 /// stream. An inheriting slot's handle is non-null exactly where its end is, except under `new_console()`,
 /// where a console handle of this process becomes an absent end and all three ends can be absent while
-/// this process has three live handles: no flag is set then, which is right. `replaced_std_live` answers
+/// this process has three live handles: no flag is set then. `replaced_std_live` answers
 /// for the other std slots. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
 /// (never blanket inheritance), and a list cannot be empty: when the flag is set and no child end
 /// is listed, a NUL handle opened for this spawn is the list. Without the flag and without ends

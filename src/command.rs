@@ -992,9 +992,9 @@ impl Command {
     ///
     /// A standard stream that this process would pass on from its own console (the default, or
     /// [`Stdio::inherit`](crate::Stdio::inherit)) is the new console's instead: the child writes to its
-    /// window and reads what is typed there. That holds however this process came by its handle.
-    /// `std::process::Command` with `CREATE_NEW_CONSOLE` passes the handle on, and one that was opened as
-    /// `CONOUT$` or `CONIN$`, as Git Bash does for the programs it starts, is dead in the child.
+    /// window and reads what is typed there. `std::process::Command` with `CREATE_NEW_CONSOLE` passes the
+    /// handle on, and one that was opened as `CONOUT$` or `CONIN$`, as Git Bash does for the programs it
+    /// starts, is dead in the child.
     ///
     /// Every other stream goes where the command says: a pipe, a file, the null device, and an inherited
     /// stream that is a pipe or a file here. So a program whose own output is redirected passes that on,
