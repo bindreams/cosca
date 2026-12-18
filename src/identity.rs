@@ -750,7 +750,7 @@ pub(crate) use backend::prove::{prove, Opened, Proof};
 pub(crate) use backend::OfOpenedOutcome;
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::refusal::{warn_refused, FailedCall, Refusal};
+pub(crate) use backend::refusal::{FailedCall, Refusal};
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::kernel::{PIDFD_GET_INFO_VER0, PIDFD_THREAD};
@@ -792,6 +792,8 @@ pub(crate) use backend::proc_read::ProcOpenFailure;
 pub(crate) use backend::proc_read::ReadFailure;
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_read::{utf8, OwnUnreadable, ProcDir};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::proc_scan::ProcScan;
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_view::{
     pidfd_numbers, proc_view_in, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,

@@ -14,6 +14,8 @@ pub(crate) mod kernel;
 pub(crate) mod pid_file;
 #[path = "linux/proc_read.rs"]
 pub(crate) mod proc_read;
+#[path = "linux/proc_scan.rs"]
+pub(crate) mod proc_scan;
 #[path = "linux/proc_view.rs"]
 pub(crate) mod proc_view;
 #[path = "linux/prove.rs"]
