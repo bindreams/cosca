@@ -68,6 +68,16 @@ pub(crate) fn spawn_uncommitted<K: crate::identity::Kernel + Send + 'static>(
     spawn_over(cmd, policy, crate::identity::spawn_kernel(kernel))
 }
 
+/// Checks each pair `cmd` sets in the child's environment, before anything is spawned.
+fn ensure_child_pairs(cmd: &Command) -> Result<(), SpawnFailure> {
+    for op in cmd.env_ops() {
+        if let EnvOp::Set(key, value) = op {
+            crate::lookup::env::ensure_child_pair(key, value).not_started()?;
+        }
+    }
+    Ok(())
+}
+
 /// [`spawn_uncommitted`] over the erased kernel.
 fn spawn_over(
     cmd: &mut Command,
@@ -76,11 +86,7 @@ fn spawn_over(
 ) -> Result<Child, SpawnFailure> {
     // Once, before the routes split (elevated or not, then the backends): routes whose search reads
     // no pair would otherwise skip the check.
-    for op in cmd.env_ops() {
-        if let EnvOp::Set(key, value) = op {
-            crate::lookup::env::ensure_child_pair(key, value).not_started()?;
-        }
-    }
+    ensure_child_pairs(cmd)?;
     let kill_on_drop = cmd.kill_on_drop_flag();
     // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
@@ -599,19 +605,103 @@ pub(crate) fn spawn_unelevated(
         kernel,
         #[cfg(unix)]
         inherited,
+        Ordinary,
     )
+    .map(|(child, ())| child)
     .map_err(|failure| if behind_front { failure.behind_front() } else { failure })
 }
 
-/// [`spawn_unelevated`] for the report `elevation` the command carries, which the child's box holds.
-fn spawn_reported(
+/// Linux: [`spawn_uncommitted`] of `cmd`, which is not elevated, with its child held before its
+/// `execve`. Returns the child with its hold; the child is still uncommitted.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
+    cmd: &mut Command,
+    policy: SpawnPolicy,
+    kernel: K,
+) -> Result<(Child, hold::Hold), SpawnFailure> {
+    debug_assert!(!cmd.elevation_request().enabled, "a held spawn is never elevated");
+    ensure_child_pairs(cmd)?;
+    let kill_on_drop = cmd.kill_on_drop_flag();
+    let elevation = cmd.elevation_report().cloned();
+    spawn_reported(
+        cmd,
+        kill_on_drop,
+        policy,
+        elevation,
+        crate::identity::spawn_kernel(kernel),
+        std::env::vars_os().collect(),
+        fork_spawn::Held,
+    )
+}
+
+/// How [`spawn_reported`] starts its child, and what it hands back beside it.
+trait Start {
+    /// What the spawn hands back beside its child.
+    type Hold;
+
+    /// Linux: the child waits before its `execve` until its hold is released, which only `resume`
+    /// does, so a failure of the spawn after the start never ran the program.
+    #[cfg(target_os = "linux")]
+    const HOLDS: bool;
+
+    /// Linux: starts the child of `program` after `steps`, under `guard`, the spawn's `spawn_lock`. The
+    /// child's ends of its descriptors (`steps`) are closed before this returns.
+    #[cfg(target_os = "linux")]
+    fn start(
+        self,
+        program: &program::Program,
+        steps: in_child::InChild,
+        kernel: crate::identity::SpawnKernel,
+        on_failure: fork_spawn::OnFailure<'_>,
+        guard: SpawnLockGuard,
+    ) -> Result<(fork_spawn::Started, Self::Hold), SpawnFailure>;
+
+    /// What the spawn hands back beside its child, which this platform starts in its own one way.
+    #[cfg(not(target_os = "linux"))]
+    fn unheld(self) -> Self::Hold;
+}
+
+/// The ordinary start, which hands back nothing beside the child.
+struct Ordinary;
+
+impl Start for Ordinary {
+    type Hold = ();
+    #[cfg(target_os = "linux")]
+    const HOLDS: bool = false;
+
+    #[cfg(target_os = "linux")]
+    fn start(
+        self,
+        program: &program::Program,
+        mut steps: in_child::InChild,
+        kernel: crate::identity::SpawnKernel,
+        on_failure: fork_spawn::OnFailure<'_>,
+        guard: SpawnLockGuard,
+    ) -> Result<(fork_spawn::Started, ()), SpawnFailure> {
+        let started = fork_spawn::start(program, &mut steps, kernel, on_failure, &guard);
+        // The child's ends of its pipes and fd-map sources close under the lock, started or not: a
+        // fork-without-exec on another thread would hold a copy of an end. The held spawn closes them
+        // itself right after its clone.
+        drop(steps);
+        drop(guard);
+        Ok((started?, ()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unheld(self) {}
+}
+
+/// [`spawn_unelevated`] for the report `elevation` the command carries, which the child's box holds,
+/// started as `start` says.
+fn spawn_reported<S: Start>(
     cmd: &mut Command,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-) -> Result<Child, SpawnFailure> {
+    start: S,
+) -> Result<(Child, S::Hold), SpawnFailure> {
     #[cfg(unix)]
     let front = TrackedKind::of(elevation.as_ref()).front();
     // Read the routing rule BEFORE the take, which empties the map the rule reads. Evaluated
@@ -634,7 +724,7 @@ fn spawn_reported(
                  fd >= 3 (`reject_unsupported_config`) and `executable()` (`elevated_argv`)"
             );
         }
-        return windows_raw::spawn_raw(cmd, fds, kill_on_drop, policy, kernel);
+        return windows_raw::spawn_raw(cmd, fds, kill_on_drop, policy, kernel).map(|child| (child, start.unheld()));
     }
     #[cfg(unix)]
     let mut steps = in_child::InChild::default();
@@ -717,7 +807,7 @@ fn spawn_reported(
     // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone
     // and the reads are under `spawn_lock`.
     #[cfg(target_os = "linux")]
-    let (mut prepared, pid, owned, parent_ends) = {
+    let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
         let contain = cmd.contain_request();
@@ -746,13 +836,8 @@ fn spawn_reported(
             placement: prepared.placement_leaf(),
             refusing_placement,
         };
-        let started = fork_spawn::start(&program, &mut steps, kernel, on_failure, &guard);
-        // The child's ends of its pipes and its fd map's sources close here, under the lock, as std's
-        // spawn closed them, whether or not the spawn started: a fork that does not exec, made by
-        // another thread, holds a copy of an end until it ends.
-        drop(steps);
-        let started = started?;
-        (prepared, started.pid, started.owned, parent_ends)
+        let (started, hold) = start.start(&program, steps, kernel, on_failure, guard)?;
+        (prepared, started.pid, started.owned, parent_ends, hold)
     };
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
@@ -880,9 +965,13 @@ fn spawn_reported(
             );
             // A child the leaf's verdict says never ran its program (its hook ended it before
             // `exec`) is the attach's not-started failure, whoever reaped it: its zombie is gone,
-            // but the verdict is not.
+            // but the verdict is not. So is a held child, never released.
             #[cfg(target_os = "linux")]
-            if let Some(failure) = never_ran {
+            if never_ran.is_some() || S::HOLDS {
+                let error = match never_ran {
+                    Some(failure) => failure.cause,
+                    None => spawn_identity_error(other, cause),
+                };
                 drop(prepared);
                 let torn = held_teardown::tear_down_unexecuted(
                     owned,
@@ -891,7 +980,7 @@ fn spawn_reported(
                     policy,
                     &mut why,
                 );
-                return Err(failure::failed_attach(true, failure.cause, None, None, torn));
+                return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
@@ -961,6 +1050,19 @@ fn spawn_reported(
         Ok(v) => v,
         Err(failure) => {
             log::debug!("attach failed: {report}", report = crate::error::Report(&failure.cause));
+            #[cfg(target_os = "linux")]
+            let failure = if S::HOLDS {
+                unreleased(failure, &mut why)
+            } else {
+                failure
+            };
+            // A failed look at the pidfd may have left the wait on it failing too.
+            #[cfg(target_os = "linux")]
+            let unexecuted = if failure.pidfd_unlooked {
+                crate::child::owned::teardown::Past::WaitMayFail
+            } else {
+                held_teardown::unexecuted_past(id_read)
+            };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -974,7 +1076,7 @@ fn spawn_reported(
                 id_read,
                 failure,
                 #[cfg(target_os = "linux")]
-                held_teardown::unexecuted_past(id_read),
+                unexecuted,
                 // A macOS attach proves nothing of the program: it is never an unexecuted one.
                 #[cfg(target_os = "macos")]
                 crate::child::owned::teardown::Past::WaitMayFail,
@@ -1002,7 +1104,7 @@ fn spawn_reported(
             ));
         }
     };
-    Ok(Child::from_parts(
+    let child = Child::from_parts(
         owned,
         id_read,
         parent_ends,
@@ -1012,7 +1114,31 @@ fn spawn_reported(
         cmd.stop_action(),
         #[cfg(windows)]
         cmd.ctrl_proxy_setting(),
-    ))
+    );
+    #[cfg(not(target_os = "linux"))]
+    let hold = start.unheld();
+    Ok((child, hold))
+}
+
+/// Linux: the attach `failure` of a held child, which was never released, so never ran: not started.
+/// A not-started failure carries no cleanup: each failure of the attach's cleanup is owed to `why`, so
+/// the spawn's one warn says it.
+#[cfg(target_os = "linux")]
+fn unreleased(
+    failure: crate::containment::dispatch::AttachFailure,
+    why: &mut Diagnosis,
+) -> crate::containment::dispatch::AttachFailure {
+    for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
+        why.add(format_args!(
+            "the attach's cleanup failed: {report}",
+            report = crate::error::Report(failed.as_ref())
+        ));
+    }
+    crate::containment::dispatch::AttachFailure {
+        not_started: true,
+        cleanup: None,
+        ..failure
+    }
 }
 
 /// macOS: an attach given a verified identity reads nothing, so it cannot fail.
@@ -1963,12 +2089,17 @@ impl Diagnosis {
     /// `text`, led by the kept check and the diagnosis if either is still owed, which they then no
     /// longer are.
     pub(crate) fn fold(&mut self, text: impl std::fmt::Display) -> String {
-        let mut parts: Vec<String> = [self.kept_check.take(), self.owed.take()]
+        [self.kept_check.take(), self.owed.take(), Some(text.to_string())]
             .into_iter()
             .flatten()
-            .collect();
-        parts.push(text.to_string());
-        parts.join("; ")
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The diagnosis owed, as a warn of its own for a teardown with no clause to fold it into: `None`
+    /// if none is. The kept check is not taken: with no clause it stays for the drop, at `debug`.
+    pub(crate) fn take_owed(&mut self) -> Option<String> {
+        self.owed.take()
     }
 }
 

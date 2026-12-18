@@ -1,6 +1,6 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
-use super::{SuspendMode, Suspension};
+use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
 use crate::child::{Child, SuspendedChild};
@@ -66,7 +66,7 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
 }
 
 /// Resume the child's initial thread, which must have been suspended exactly once.
-pub(crate) fn release(child: &Child, _hold: Hold) -> std::io::Result<ExecWait> {
-    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne)?;
+pub(crate) fn release(child: &Child, _hold: Hold) -> Result<ExecWait, ResumeFailure> {
+    resume_initial_threads(child.process_handle(), SuspendCount::ExactlyOne).map_err(ResumeFailure::Release)?;
     Ok(ExecWait)
 }

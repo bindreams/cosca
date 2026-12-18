@@ -343,13 +343,16 @@ impl TeardownOutcome {
     /// spawn's diagnosis, if still owed) leading it. It is the event's one warn if the clause is at
     /// warn or `why` is owed (the diagnosis is then the warn, and says what became of the child in
     /// it, whatever the clause's level); the caller logs the returned line. Otherwise the clause is
-    /// logged here at its level, on its own.
+    /// logged here at its level, on its own. An outcome with no clause (a child found collected)
+    /// returns `why`'s owed diagnosis alone, and no line if none is owed; a kept check is left to
+    /// `why`'s drop, at `debug`.
     pub(crate) fn failed_spawn_line(self, why: &mut crate::child::spawn::Diagnosis) -> (Option<String>, Remains) {
         let label = crate::containment::dispatch::TeardownCaller::FailedSpawn.label();
         let one_warn = self.said_in_the_one_warn(why);
         let remains = self.remains();
         let Some(said) = self.said else {
-            return (None, remains);
+            // No clause to fold into: an owed diagnosis is the event's one warn alone; a kept check is not.
+            return (why.take_owed().map(|owed| format!("{label}: {owed}")), remains);
         };
         let text = said.text();
         if one_warn {

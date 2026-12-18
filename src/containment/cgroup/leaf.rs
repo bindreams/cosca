@@ -74,7 +74,8 @@ pub(crate) fn read_populated(file: &mut File, buf: &mut String) -> Result<bool, 
 }
 
 /// The state letter of `child`, or `None` when it is unknown; the cause is logged at debug (see
-/// [`StateUnknown`]). Only the pidfd says `Z`: the child exited, which separates "the placement
+/// [`StateUnknown`]). `Err` is a failed look at the pidfd (logged at debug too): the state is unknown,
+/// and a wait on the pidfd may fail. Only the pidfd says `Z`: the child exited, which separates "the placement
 /// write failed" from "the child exited before membership was checked".
 ///
 /// The pidfd is checked before and after the `/proc` read: a child unexited at the second check held
@@ -83,28 +84,29 @@ pub(crate) fn read_populated(file: &mut File, buf: &mut String) -> Result<bool, 
 /// A `/proc` state of `Z` or `X` with the pidfd unexited is a thread-group leader that exited while
 /// other threads run: the group has not exited, so that is no state of the child.
 #[cfg(target_os = "linux")]
-fn proc_state(kernel: &dyn crate::identity::Kernel, child: crate::containment::ChildHandle<'_>) -> Option<char> {
+fn proc_state(
+    kernel: &dyn crate::identity::Kernel,
+    child: crate::containment::ChildHandle<'_>,
+) -> io::Result<Option<char>> {
     let crate::containment::ChildHandle { pid, pidfd } = child;
-    let exited = |when: &str| match crate::os_process::poll::is_readable(pidfd) {
-        Ok(exited) => Some(exited),
-        Err(e) => {
+    let exited = |when: &str| {
+        crate::os_process::poll::is_readable(pidfd).inspect_err(|e| {
             log::debug!(
                 "cgroup leaf: whether pid {pid} had exited {when} its state was read is unknown: {report}",
-                report = crate::error::Report(&e)
+                report = crate::error::Report(e)
             );
-            None
-        }
+        })
     };
     if exited("before")? {
-        return Some('Z');
+        return Ok(Some('Z'));
     }
     #[cfg(test)]
     fault::run_before_state_read();
     let state = read_proc_state(kernel, pid);
     if exited("after")? {
-        return Some('Z');
+        return Ok(Some('Z'));
     }
-    match state {
+    Ok(match state {
         Ok('Z' | 'X' | 'x') => {
             log::debug!("cgroup leaf: pid {pid}'s leader exited, group lives");
             None
@@ -117,7 +119,7 @@ fn proc_state(kernel: &dyn crate::identity::Kernel, child: crate::containment::C
             );
             None
         }
-    }
+    })
 }
 
 /// Why [`read_proc_state`] has no state letter.
@@ -354,6 +356,8 @@ impl CgroupLeaf {
     /// Records what the spawn read of the child's placement report. Only before the verdict is taken
     /// (a later one is a breach: asserted in debug builds, ignored otherwise); the first report stands.
     pub(crate) fn record_placement(&mut self, report: PlacementReport) {
+        #[cfg(test)]
+        let report = fault::take_force_unread_report().map_or(report, PlacementReport::Unknown);
         let Some(verdict) = self.verdict.as_mut() else {
             debug_assert!(
                 false,
@@ -452,7 +456,10 @@ impl CgroupLeaf {
             PlacementReport::Unknown(errno) => NotEntered::Unknown(errno),
         };
         let path = self.leaf_path.join("cgroup.procs");
-        let child_state = proc_state(&*self.kernel, child);
+        let (child_state, pidfd_unlooked) = match proc_state(&*self.kernel, child) {
+            Ok(state) => (state, false),
+            Err(_) => (None, true),
+        };
         Err(match self.dir.read("cgroup.procs") {
             Ok(procs) => NotPlaced::Absent {
                 pid: child.pid,
@@ -460,12 +467,14 @@ impl CgroupLeaf {
                 procs,
                 report,
                 child_state,
+                pidfd_unlooked,
             },
             Err(source) => NotPlaced::Unreadable {
                 pid: child.pid,
                 path,
                 source,
                 report,
+                pidfd_unlooked,
             },
         })
     }

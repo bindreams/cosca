@@ -3018,6 +3018,7 @@ fn take_placement_reports_an_unreadable_cgroup_procs() {
             path,
             source,
             report,
+            ..
         }) => {
             assert_eq!(pid, std::process::id());
             assert_eq!(path, leaf_path.join("cgroup.procs"));
@@ -3060,6 +3061,7 @@ fn take_placement_reads_the_real_procs_and_state_of_a_child_that_did_not_enter()
             procs,
             report,
             child_state,
+            ..
         }) => {
             assert_eq!(reported, pid);
             assert_eq!(path, leaf_path.join("cgroup.procs"));

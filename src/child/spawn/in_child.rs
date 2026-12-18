@@ -92,8 +92,9 @@ pub(crate) enum Step {
     FdMap,
     #[cfg(target_os = "macos")]
     ExecSuspended,
+    /// The hold, in this call.
     #[cfg(target_os = "linux")]
-    Hold,
+    Hold(super::hold::Call),
 }
 
 impl Step {
@@ -277,7 +278,7 @@ impl InChild {
         if let Some(step) = &self.hold {
             // SAFETY: this is the forked child, after every other step.
             unsafe { super::hold::hold(step, reporter) }
-                .map_err(|errno| Step::Hold.failed(io::Error::from_raw_os_error(errno)))?;
+                .map_err(|failed| Step::Hold(failed.call).failed(io::Error::from_raw_os_error(failed.errno)))?;
         }
         Ok(())
     }

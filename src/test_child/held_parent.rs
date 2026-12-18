@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd as _;
 
 use super::fixture_role::FixtureRole;
 use crate::child::spawn::fork_exec::{self, fork_exec_tests, CloneOptions, Handlers, StepFailure};
-use crate::child::spawn::fork_spawn::{KIND_STEP, STEP_EXIT};
+use crate::child::spawn::fork_spawn::{hold_kind, KIND_STEP, STEP_EXIT};
 use crate::child::spawn::hold;
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 
@@ -45,7 +45,8 @@ fn run(args: &[OsString]) -> ! {
         other => panic!("held_parent: no fork {other:?}"),
     };
     let program = fork_exec_tests::program("/usr/bin/touch", &["touch", marker.to_str().expect("UTF-8")], &[]);
-    let (gate, step) = hold::open(&crate::identity::HostKernel, &[], &program, KIND_STEP).expect("open the hold");
+    let (gate, step) =
+        hold::open(&crate::identity::HostKernel, &[], &program, hold_kind(hold::Call::Dup3)).expect("open the hold");
     let lock = crate::child::spawn::spawn_lock();
     // SAFETY: this thread holds `spawn_lock`; the steps make raw system calls only.
     let spawned = unsafe {
@@ -73,9 +74,9 @@ fn run(args: &[OsString]) -> ! {
                         _ => {}
                     }
                 }
-                hold::hold(&step, reporter).map_err(|errno| StepFailure {
-                    kind: KIND_STEP,
-                    value: errno as u16,
+                hold::hold(&step, reporter).map_err(|failed| StepFailure {
+                    kind: hold_kind(failed.call),
+                    value: failed.errno as u16,
                 })
             },
             STEP_EXIT,

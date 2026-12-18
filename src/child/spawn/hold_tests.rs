@@ -8,13 +8,13 @@ use std::process::Stdio;
 
 use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
-use super::{await_held, exec_through, hold, open, wake_set, ExecWait, HeldOutcome, Hold, HoldStep};
+use super::{await_held, exec_through, hold, open, wake_set, Call, ExecWait, HeldOutcome, Hold, HoldStep};
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::fork_exec::fork_exec_tests::{holder_then_fork, program, tool, Holder};
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
-use crate::child::spawn::fork_spawn::{self, KIND_STEP, STEP_EXIT};
+use crate::child::spawn::fork_spawn::{self, hold_kind, KIND_STEP, STEP_EXIT};
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::child::suspended::{exec_outcome, ResumeFailure};
@@ -37,7 +37,7 @@ type After<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 
 /// The hold of `program`'s spawn, opened as the spawn opens it, with no fd map.
 fn opened(program: &Program) -> (OwnedFd, HoldStep) {
-    open(&HostKernel, &[], program, KIND_STEP).expect("open the hold")
+    open(&HostKernel, &[], program, hold_kind(Call::Dup3)).expect("open the hold")
 }
 
 /// The held spawn of `program` through `fork`, under `spawn_lock`: `before`, the hold, then `after`.
@@ -69,9 +69,9 @@ fn start_held_with(
             &[],
             &mut |reporter| {
                 before(reporter)?;
-                hold(&step, reporter).map_err(|errno| StepFailure {
-                    kind: KIND_STEP,
-                    value: errno as u16,
+                hold(&step, reporter).map_err(|failed| StepFailure {
+                    kind: hold_kind(failed.call),
+                    value: failed.errno as u16,
                 })?;
                 after()
             },
@@ -121,7 +121,7 @@ impl<T, F: FnMut() -> Option<T>> Waitable for Until<F> {
     }
 }
 
-fn until<T>(look: impl FnMut() -> Option<T>) -> T {
+pub(crate) fn until<T>(look: impl FnMut() -> Option<T>) -> T {
     drive::run_until_done(&mut Until(look)).expect("a look that cannot fail")
 }
 
@@ -345,7 +345,7 @@ fn a_gate_that_ended_before_the_child_did_is_not_polled_again() {
     assert!(
         matches!(
             progress,
-            Progress::Failed(Failure::Step(StepFailure { kind: KIND_STEP, .. }))
+            Progress::Failed(Failure::Step(StepFailure { kind, .. })) if kind == hold_kind(Call::Sendmsg)
         ),
         "{progress:?}"
     );
@@ -660,23 +660,24 @@ fn held_refusing(calls: &[libc::c_long]) -> (OwnedFd, Spawned) {
     (gate, spawned)
 }
 
-/// Checks that `wait` gives `resume` the error a spawn gives for a step of the child `pid` refused with
-/// `EPERM`.
-fn assert_refused(wait: &mut ExecWait, pid: u32) {
+/// Checks that `wait` gives `resume` the error a spawn gives for the hold's `call` in the child `pid`
+/// refused with `EPERM`.
+fn assert_refused(wait: &mut ExecWait, pid: u32, call: Call) {
     let cause = match resumed(wait) {
         Err(ResumeFailure::NotStarted(cause)) => cause,
         other => panic!("the program did not start: {other:?}"),
     };
     let refused = Failure::Step(StepFailure {
-        kind: KIND_STEP,
+        kind: hold_kind(call),
         value: libc::EPERM as u16,
     });
-    match (&cause, &fork_spawn::failed(pid, refused)) {
-        (Error::Io(cause), Error::Io(spawn_gives)) => {
-            assert_eq!(cause.raw_os_error(), spawn_gives.raw_os_error(), "{cause}");
-        }
-        (cause, spawn_gives) => panic!("{cause:?} is not the error a spawn gives: {spawn_gives:?}"),
-    }
+    let spawn_gives = fork_spawn::failed(pid, refused);
+    assert_eq!(
+        crate::error::Report(&cause).to_string(),
+        crate::error::Report(&spawn_gives).to_string()
+    );
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    assert!(matches!(cause, Error::Io(_)), "{cause:?}");
 }
 
 /// A read of the gate that fails once the child is held is the hold's failure: a record on the moved
@@ -689,7 +690,7 @@ fn a_failed_read_of_the_gate_after_the_move_is_the_holds_failure() {
     let pid = child.pid as u32;
     // The release wakes the child's `poll`, and its read of the gate is refused.
     let mut wait = Hold::new(gate, status, pid).release().expect("the release");
-    assert_refused(&mut wait, pid);
+    assert_refused(&mut wait, pid, Call::Recv);
     assert_eq!(exit_status(&child), STEP_EXIT);
 }
 
@@ -711,7 +712,7 @@ fn a_failed_poll_after_the_move_is_the_holds_failure_and_the_release_reads_it() 
         Ok(wait) => wait,
         Err(e) => panic!("the release of an ended child is its wait, not an error: {e}"),
     };
-    assert_refused(&mut wait, pid);
+    assert_refused(&mut wait, pid, Call::Poll);
     assert_eq!(exit_status(&child), STEP_EXIT);
 }
 

@@ -133,6 +133,23 @@ pub mod test_own_process_gate;
 #[path = "../../src/test_privilege/setuid.rs"]
 pub mod setuid;
 
+/// What `waitid` answers for the calling thread's own children, running or zombie, consuming none:
+/// `(rc, errno)`, `(-1, Some(ECHILD))` when it has none. `__WNOTHREAD` keeps a concurrent test's
+/// child out of the answer.
+#[cfg(target_os = "linux")]
+pub fn own_children_of_this_thread() -> (i32, Option<i32>) {
+    // SAFETY: a `waitid` with no output buffer, `WNOWAIT`: it consumes nothing.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            std::ptr::null_mut(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WNOTHREAD,
+        )
+    };
+    (rc, std::io::Error::last_os_error().raw_os_error())
+}
+
 /// The `cosca_testbin` path, from nextest's run-time `NEXTEST_BIN_EXE_cosca_testbin` (the build-time
 /// path is absent when an archive runs elsewhere).
 pub fn testbin() -> &'static str {
