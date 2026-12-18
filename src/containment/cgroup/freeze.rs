@@ -16,7 +16,8 @@ use crate::error::Error;
 pub(crate) struct FreezeHolders {
     calls: usize,
     /// Whether the calls wrote the freeze, and so thaw it: false while another party's freeze holds,
-    /// and true past a thaw the kernel refused, so the next call thaws it if it still holds.
+    /// and true past a thaw the kernel refused, so the next call thaws it if it still holds. A `1` then
+    /// counts as the calls' own, whoever wrote it last: the file does not say.
     ours: bool,
 }
 
@@ -165,7 +166,9 @@ impl LeafFreeze<'_> {
 
     /// Block until the leaf reports `frozen 1`, is empty or removed, or `deadline` passes. No cap
     /// but the caller's: a member the freezer cannot interrupt (a request to a FUSE file system)
-    /// holds an untimed wait until its wait ends.
+    /// holds an untimed wait until its wait ends. So does another program that writes `0` to the leaf's
+    /// `cgroup.freeze` before every member is frozen: the kernel reports nothing, and the wait goes on
+    /// until the leaf is frozen again or empty. The file is cosca's to write while a call holds the leaf.
     pub(crate) fn wait(&self, deadline: Option<Instant>) -> Result<FreezeOutcome, Error> {
         block_on_steps(|| self.step_on(deadline, crate::wait::now))
     }
@@ -209,7 +212,8 @@ impl LeafFreeze<'_> {
             }
             Err(e) => Err(Error::Containment {
                 detail: format!(
-                    "the kernel refused the write of {}: the leaf stays frozen until kill_tree ends its members",
+                    "the kernel refused the write of {}: the leaf stays frozen until kill_tree ends its members or \
+                     something writes 0 to it",
                     leaf.leaf_path.join("cgroup.freeze").display()
                 ),
                 source: Some(Error::io_cause(e)),
