@@ -68,6 +68,11 @@ mod setuid_stdin_block;
 #[path = "breakaway.rs"]
 mod breakaway;
 
+/// The `spawn-console-child` mode: a child run with `new_console()`, or without.
+#[cfg(windows)]
+#[path = "new_console.rs"]
+mod new_console;
+
 /// The frozen-spawn helper modes (`spawn-frozen-report`, `spawn-frozen-report-async`, `spawn-breakaway-report`, `spawn-breakaway-child`,
 /// `spawn-measured-child`, `spawn-report-pid` and `report-pid`).
 #[cfg(windows)]
@@ -1136,6 +1141,8 @@ fn main() {
             let (process, thread) = unsafe { (GetErrorMode(), GetThreadErrorMode()) };
             exit(((thread << 16) | process) as i32);
         }
+        #[cfg(windows)]
+        "spawn-console-child" => new_console::run(&args[2], &args[3], &args[4..]),
         #[cfg(windows)]
         "report-console-identity" => {
             let caller_pid: u32 = args[3].parse().expect("argv[3]: the spawning process's pid");

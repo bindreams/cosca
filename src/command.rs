@@ -984,6 +984,39 @@ impl Command {
         self
     }
 
+    /// Spawn the child with `CREATE_NEW_CONSOLE`: it gets a console of its own, with a window on the
+    /// screen, instead of joining this process's console. The opposite of [`no_window`](Self::no_window),
+    /// for a child a person is meant to see and type into.
+    ///
+    /// # Standard streams
+    ///
+    /// The child's standard streams are the ones the command gives it, as for any spawn, and not the
+    /// new console's. A stream that is a pipe (one the command makes, or an inherited one) reaches
+    /// that pipe, as for a child on this console. An inherited stream that is a *console* of
+    /// this process does not reach the new window, or this process's console: the child's handle is
+    /// not a console handle, and what it writes is lost (measured on Windows 11, and the same through
+    /// `std::process::Command`). The child can still open `CONOUT$` and `CONIN$` itself.
+    ///
+    /// # Consequence for cooperative shutdown
+    ///
+    /// As for [`no_window`](Self::no_window): a console event sent from this process cannot reach the
+    /// child, so the default stop asks the console-event proxy, which attaches to the child's console
+    /// and sends Ctrl+Break there. That needs [`cosca::init_helpers()`](crate::init_helpers); see
+    /// [`stop::default`](crate::stop::default#panics).
+    ///
+    /// # Refused combinations
+    ///
+    /// With [`no_window`](Self::no_window) or [`detached`](Self::detached), which ask for no visible
+    /// console, the spawn is [`Error::Unsupported`], whichever was called first. With
+    /// [`elevate`](Self::elevate) it is too, because the consent-prompt launch takes no creation flags.
+    /// [`contain`](Self::contain) is allowed. The raw `CREATE_NEW_CONSOLE` bit is refused by
+    /// [`creation_flags`](Self::creation_flags), which points here.
+    #[cfg(windows)]
+    pub fn new_console(&mut self) -> &mut Command {
+        self.flags.new_console = true;
+        self
+    }
+
     /// Whether the child is created with `CREATE_NEW_PROCESS_GROUP`, leading a console process group
     /// of its own.
     ///
@@ -1066,7 +1099,7 @@ impl Command {
     /// | --- | --- | --- |
     /// | `CREATE_SUSPENDED` | cosca suspends and resumes a contained root itself | [`spawn_suspended`](Self::spawn_suspended) |
     /// | `CREATE_NEW_PROCESS_GROUP` | decides whether the child leads a console process group, which `CTRL_BREAK` delivery needs | [`new_process_group`](Self::new_process_group) |
-    /// | `CREATE_NEW_CONSOLE` | measured: the child gets its own *visible* console window, overriding a requested window suppression | none |
+    /// | `CREATE_NEW_CONSOLE` | measured: the child gets its own *visible* console window, overriding a requested window suppression | [`new_console`](Self::new_console) |
     /// | `CREATE_UNICODE_ENVIRONMENT` | both backends supply it structurally, so a caller can neither set nor clear it meaningfully | none |
     /// | `EXTENDED_STARTUPINFO_PRESENT` | it announces a structure only the spawn backend can supply | none |
     /// | `DETACHED_PROCESS` | carries a console consequence cosca must record | [`detached`](Self::detached) |

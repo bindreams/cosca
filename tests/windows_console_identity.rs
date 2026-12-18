@@ -399,6 +399,226 @@ fn a_no_window_contained_child_reports_no_in_process_route() {
     hidden.end();
 }
 
+// ===== new_console() =====
+
+#[cfg(windows)]
+/// A desktop made for this test on this process's window station. Only the input desktop is on the
+/// screen, so a console window opened on this one is never seen: `Command` has no show-state setter, and
+/// `new_console()` gives the child a visible window. Window visibility is therefore NOT tested here; the
+/// tests state what the child's console is and where its stdio goes.
+struct HiddenDesktop {
+    handle: windows::Win32::System::StationsAndDesktops::HDESK,
+    path: String,
+}
+
+#[cfg(windows)]
+impl HiddenDesktop {
+    fn create() -> HiddenDesktop {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, GetProcessWindowStation, GetUserObjectInformationW, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+        };
+
+        // SAFETY: the process's own station handle, which is not closed; `buf` is a live buffer of the
+        // size passed.
+        let station = unsafe {
+            let station = GetProcessWindowStation().expect("this process's window station");
+            let mut buf = [0u16; 256];
+            GetUserObjectInformationW(
+                HANDLE(station.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                size_of_val(&buf) as u32,
+                None,
+            )
+            .expect("read the station's name");
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        };
+        let name = format!("claude-cosca-58-{}", std::process::id());
+        // SAFETY: a NUL-terminated name; no device, mode or security attributes. The handle is closed by
+        // `drop`.
+        let handle = unsafe {
+            CreateDesktopW(
+                &HSTRING::from(name.as_str()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )
+        }
+        .expect("create a desktop");
+        HiddenDesktop {
+            handle,
+            path: format!("{station}\\{name}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HiddenDesktop {
+    fn drop(&mut self) {
+        // SAFETY: the handle `create` made, closed once.
+        let closed = unsafe { windows::Win32::System::StationsAndDesktops::CloseDesktop(self.handle) };
+        if !std::thread::panicking() {
+            closed.expect("close the desktop");
+        }
+    }
+}
+
+#[cfg(windows)]
+/// The helper (`spawn-console-child`) started on `desktop`, with `how` and `console` as the mode takes
+/// them and `child_argv` for the child it runs. The helper's own console is windowless.
+fn start_console_helper(
+    desktop: &HiddenDesktop,
+    how: &str,
+    console: &str,
+    child_argv: &[&str],
+    stdio: common::RawStdio<'_>,
+) -> common::RawChild {
+    let args: Vec<&str> = ["spawn-console-child", how, console]
+        .into_iter()
+        .chain(child_argv.iter().copied())
+        .collect();
+    common::spawn_locked_raw_with(
+        env!("CARGO_BIN_EXE_cosca_testbin"),
+        &args,
+        &[(common::ACK_ENV, "1")],
+        0,
+        common::console_flags::Console::Hidden,
+        common::RawOptions {
+            stdio,
+            desktop: Some(std::ffi::OsStr::new(&desktop.path)),
+            ..Default::default()
+        },
+    )
+    .expect("start the console helper on the hidden desktop")
+}
+
+#[cfg(windows)]
+/// What a `report-console-identity` child says about itself when the helper runs it as `console` through
+/// `how`. The helper's pid is the caller the child looks for in its console list.
+fn console_report(how: &str, console: &str) -> String {
+    let desktop = HiddenDesktop::create();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut helper = start_console_helper(
+        &desktop,
+        how,
+        console,
+        &["report-console-identity", addr.as_str(), "{parent}"],
+        common::RawStdio::Inherit,
+    );
+    let sock = common::accept_or_die(&listener, &mut helper);
+    let report = read_report_line(&sock);
+    // The child leaves when the socket closes, and the helper with it.
+    drop(sock);
+    assert_eq!(helper.wait().expect("reap the helper"), 0, "the child ended cleanly");
+    report
+}
+
+#[cfg(windows)]
+/// `new_console()` gives the child a console that is not its spawner's, through each of the four spawn
+/// shapes. Mutant: the setter records the request and the word never carries `CREATE_NEW_CONSOLE`.
+fn assert_new_console(how: &str) {
+    let report = console_report(how, "new");
+    assert_eq!(
+        field(&report, "console"),
+        "1",
+        "{how}: a new console is a console: {report}"
+    );
+    assert_eq!(
+        field(&report, "sees_caller"),
+        "0",
+        "{how}: the new console is not the spawner's: {report}"
+    );
+}
+
+#[cfg(windows)]
+/// The control: the same helper and child without `new_console()` share the helper's console, so the
+/// `sees_caller=0` above is the flag's doing and not the harness's.
+fn assert_plain_shares_the_console(how: &str) {
+    let report = console_report(how, "plain");
+    assert_eq!(
+        field(&report, "sees_caller"),
+        "1",
+        "{how}: without new_console() the child shares the spawner's console: {report}"
+    );
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_sync_argv() {
+    assert_new_console("sync");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_sync_executable() {
+    assert_new_console("sync-raw");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_async_argv() {
+    assert_new_console("async");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_async_executable() {
+    assert_new_console("async-raw");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_child_without_new_console_shares_the_spawners_console_via_sync_argv() {
+    assert_plain_shares_the_console("sync");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn a_child_without_new_console_shares_the_spawners_console_via_async_argv() {
+    assert_plain_shares_the_console("async");
+}
+
+#[cfg(windows)]
+/// The line `echo-argv marker` writes to its stdout, read from the pipe that is the helper's stdout, when
+/// the helper runs the child as `console`.
+fn stdout_line(how: &str, console: &str) -> String {
+    use std::io::BufRead as _;
+    use std::os::windows::io::AsHandle as _;
+
+    let desktop = HiddenDesktop::create();
+    let (reader, writer) = std::io::pipe().expect("make a pipe");
+    let helper = start_console_helper(
+        &desktop,
+        how,
+        console,
+        &["echo-argv", "marker"],
+        common::RawStdio::Given {
+            stdin: None,
+            output: writer.as_handle(),
+        },
+    );
+    // The helper and its child hold the only write ends that are left, so the read ends with them.
+    drop(writer);
+    let mut line = String::new();
+    std::io::BufReader::new(reader)
+        .read_line(&mut line)
+        .expect("read the child's stdout");
+    assert_eq!(helper.wait().expect("reap the helper"), 0);
+    line
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_inherited_stdout_is_its_spawners_via_sync_argv() {
+    assert_eq!(stdout_line("sync", "new").trim_end(), "marker");
+}
+
 #[path = "../src/test_harness.rs"]
 mod test_harness;
 
