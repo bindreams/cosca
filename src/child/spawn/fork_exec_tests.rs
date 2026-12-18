@@ -1,8 +1,7 @@
-use std::cell::RefCell;
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
-use rustix::process::{pidfd_send_signal, waitid, Signal, WaitId, WaitIdOptions};
+use rustix::process::{waitid, WaitId, WaitIdOptions};
 
 use super::{
     channel, spawn, CloneOptions, Failure, Handlers, Progress, Record, RefusalKind, Reporter, SpawnError, Spawned,
@@ -10,8 +9,10 @@ use super::{
 };
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
-use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
+use crate::os_process::linux::fork::{fails_with, fork_with_pidfd, CloneKind, ForkFn, NewChild};
+use crate::test_support::fork_holder::{holder_then_fork, Holder};
 use crate::test_support::{close_every_descriptor_above_stdio, exit_status, settled};
+pub(crate) use crate::test_support::{program_at as program, tool};
 use crate::Command;
 
 #[path = "fork_exec_tests/signals.rs"]
@@ -19,18 +20,6 @@ pub(crate) mod signals;
 
 type Steps<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
 type ReportingSteps<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
-
-/// The exec of the file `path`, found as a spawn finds it, with `argv` and exactly the environment `env`.
-pub(crate) fn program(path: &str, argv: &[&str], env: &[(&str, &str)]) -> Program {
-    let mut cmd = Command::new();
-    cmd.executable(path).args(argv);
-    let env = env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v)));
-    crate::test_support::program(&cmd, env.collect())
-}
-
-pub(crate) fn tool(path: &str) -> Program {
-    program(path, &[path], &[])
-}
 
 /// The exit code of a child whose step failed, as these tests give it to `spawn`: not the 127 of a
 /// failed `execve`.
@@ -400,48 +389,6 @@ fn nonblocking_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
     let flags = rustix::fs::fcntl_getfl(&read).unwrap() | rustix::fs::OFlags::NONBLOCK;
     rustix::fs::fcntl_setfl(&read, flags).unwrap();
     (read, write)
-}
-
-thread_local! {
-    static HOLDER: RefCell<Option<NewChild>> = const { RefCell::new(None) };
-}
-
-/// A fork that first makes a child which never execs and holds a copy of every descriptor the spawn
-/// has made so far, the status pipe's write end among them: another thread's fork-without-exec.
-pub(crate) unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
-    // SAFETY: the caller's contract; the holder pauses for ever, which is async-signal-safe.
-    match unsafe { fork_with_pidfd(CloneKind::Plain) }? {
-        Fork::Child => loop {
-            // SAFETY: a plain system call.
-            unsafe { libc::pause() };
-        },
-        Fork::Parent(holder) => HOLDER.with(|h| *h.borrow_mut() = Some(holder)),
-    }
-    // SAFETY: the caller's contract.
-    unsafe { fork_with_pidfd(kind) }
-}
-
-/// The pid of the holder [`holder_then_fork`] made on this thread, while it lives.
-pub(crate) fn holder_pid() -> Option<libc::pid_t> {
-    HOLDER.with(|h| h.borrow().as_ref().map(|holder| holder.pid))
-}
-
-/// Ends the holder when the test does.
-pub(crate) struct Holder;
-
-impl Drop for Holder {
-    fn drop(&mut self) {
-        if let Some(holder) = HOLDER.with(|h| h.borrow_mut().take()) {
-            pidfd_send_signal(&holder.pidfd, Signal::KILL).expect("kill the holder");
-            exit_status_or_signal(&holder);
-        }
-    }
-}
-
-fn exit_status_or_signal(child: &NewChild) {
-    waitid(WaitId::PidFd(child.pidfd.as_fd()), WaitIdOptions::EXITED)
-        .expect("waitid on the pidfd")
-        .expect("a blocking wait returns a status");
 }
 
 /// A copy of the status pipe's write end in a process that never execs keeps the pipe from ending, so

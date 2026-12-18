@@ -8,16 +8,23 @@
 //! Every launch takes one: the Linux spawn's [`Program`], the macOS std command (`Exec::std_command`), the
 //! macOS start-suspended exec (`SuspendedExec::of`, whose `ENOEXEC` retry is `Program::shell_run`) and
 //! the elevation shim's [`Program`]. [`Program`] is what the child's exec is given, built in the parent so
-//! that the child allocates nothing.
+//! that the child allocates nothing; `Program::exec` is the exec, in `program/{linux,macos}.rs`.
 
 use std::ffi::{CString, NulError, OsStr, OsString};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 
+#[cfg(target_os = "macos")]
+pub(super) use platform::SpawnAttributes;
+
 use super::Invocation;
 use crate::error::Error;
 use crate::lookup::{self, ErrorPolicy, NameKind};
 use crate::Env;
+
+#[cfg_attr(target_os = "linux", path = "program/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "program/macos.rs")]
+mod platform;
 
 impl Invocation {
     /// The invocation of the file [`lookup::find`] finds for a child with the environment `env` under
@@ -88,6 +95,9 @@ pub(crate) struct Program {
     pub(super) envp: Vec<*const libc::c_char>,
     /// Keep the strings the pointers above point into alive.
     _strings: Vec<CString>,
+    /// macOS: set when the exec stops the program before its first instruction.
+    #[cfg(target_os = "macos")]
+    suspended: Option<SpawnAttributes>,
 }
 
 // SAFETY: the pointers point into the heap buffers of `_strings`, which the `Program` owns and nothing
@@ -148,6 +158,8 @@ impl Program {
             argv: argv_ptrs,
             envp,
             _strings: strings,
+            #[cfg(target_os = "macos")]
+            suspended: None,
         })
     }
 }

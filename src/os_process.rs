@@ -16,6 +16,12 @@ pub(crate) mod child;
 pub(crate) mod drive;
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(unix)]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
+)]
+pub(crate) mod fork;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
