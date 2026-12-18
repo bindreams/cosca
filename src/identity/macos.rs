@@ -95,8 +95,9 @@ pub(crate) struct UniqInfo {
 pub(crate) enum UniqRead {
     Found(UniqInfo),
     /// `ESRCH`. With `arg = 1` a process is resolved from `P_REF_DEAD` until its reap
-    /// (`proc_pidinfo` falls back to `proc_find_zombref`, which accepts `P_REF_DEAD`: xnu-12377
-    /// `proc_info.c:2198-2215`, `kern_proc.c:814-817` and `:1131`), so this means reaped.
+    /// (`proc_pidinfo` falls back to `proc_find_zombref`, whose `proc_find_zombref_locked` accepts
+    /// what `proc_list_exited` says is `P_REF_DEAD`: xnu-12377.121.6 `proc_info.c` and
+    /// `kern_proc.c`), so this means reaped.
     Gone,
     /// Any other errno (`EPERM` from a MACF denial, ...): the read failed.
     Refused(i32),
@@ -205,8 +206,8 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
         },
         // The id matched before and after this read, so the process was in the pid hash at both
         // ends and cannot have been reaped in between. Flavors 13 and 17 share one lookup
-        // (`proc_find`, then `proc_find_zombref`, `proc_info.c:2199-2215`) and one
-        // `NO_CHECK_SAME_USER` policy (`:2230-2236`), so xnu cannot answer `ESRCH` here.
+        // (`proc_find`, then `proc_find_zombref`, in `proc_pidinfo`) and one `NO_CHECK_SAME_USER`
+        // policy (the flavor switch there), so xnu cannot answer `ESRCH` here.
         Err(ReadErr::Gone) => {
             debug_assert!(false, "pid {pid}: a read said ESRCH between two matching id reads");
             Held::Gone
@@ -217,7 +218,8 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
 }
 
 /// The [`ExitState`](kinfo::ExitState) a flavor-13 record shows. `PROC_FLAG_INEXIT` is `P_LEXIT`,
-/// the bit `kinfo_proc`'s `P_WEXIT` is made from (`proc_info.c:838-840`, `kern_sysctl.c:1210-1212`).
+/// the bit `kinfo_proc`'s `P_WEXIT` is made from (`proc_pidshortbsdinfo` in `proc_info.c` and
+/// `fill_user64_externproc` in `kern_sysctl.c`, xnu-12377.121.6).
 fn short_exit_state(info: &libc::proc_bsdshortinfo) -> kinfo::ExitState {
     if info.pbsi_status == libc::SZOMB {
         kinfo::ExitState::Zombie

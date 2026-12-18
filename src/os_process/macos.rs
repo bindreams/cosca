@@ -433,7 +433,8 @@ impl ExitWatch {
     /// keys on the unique id: a pid another process holds is gone). A zombie or gone process is
     /// `Exited`, the state from which [`ProcessId::is_alive`] never reads `Alive`, and later looks
     /// read nothing. A zombie's watch may not have fired: XNU's hand-back from a tracer reparents the
-    /// zombie before it re-sends `NOTE_EXIT` (xnu-12377.121.6 `kern_exit.c:2896-2902`). Otherwise:
+    /// zombie before it re-sends `NOTE_EXIT` (`reap_child_locked` in xnu-12377.121.6 `kern_exit.c`).
+    /// Otherwise:
     ///
     /// - a fired watch is `Recheck`, which the driver's uncapped backoff re-reads: the watch fires
     ///   early, as `NOTE_EXIT` precedes `p_stat = SZOMB` and a pid past `P_REF_DEAD` refuses
@@ -443,16 +444,17 @@ impl ExitWatch {
     /// - any other unfired watch is `Running` on the watch.
     ///
     /// XNU withholds `NOTE_EXIT` from this process while `p_oppid` is set and `p_ppid` is not this
-    /// process (xnu f6217f89 `kern_event.c:1199-1205`): a tracer holds it, or launchd does after its
-    /// tracer died. The read has no `p_oppid`, but at that commit `p_oppid != 0` implies `P_LTRACED` or
-    /// `P_LEXIT`, which it has (`PROC_FLAG_TRACED`, `PROC_FLAG_INEXIT`):
+    /// process (`filt_procevent` in xnu-12377.121.6 `kern_event.c`): a tracer holds it, or launchd
+    /// does after its tracer died. The read has no `p_oppid`, but in that tag `p_oppid != 0` implies
+    /// `P_LTRACED` or `P_LEXIT`, which it has (`PROC_FLAG_TRACED`, `PROC_FLAG_INEXIT`):
     ///
-    /// - `PT_TRACE_ME` and `PT_ATTACH` set `P_LTRACED` and `p_oppid` together (`mach_process.c:208-210`,
-    ///   `:280-285`), and exec copies both (`kern_exec.c:5224-5226`);
-    /// - `PT_DETACH` and a tracer's exit clear both, `p_oppid` first (`mach_process.c:383-384`,
-    ///   `kern_exit.c:2434-2448`);
-    /// - the process's own exit clears `P_LTRACED` (`kern_exit.c:2138`) and keeps `p_oppid` until the
-    ///   reap (`:2721-2729`), after setting `P_LEXIT`, which is never cleared (`:1626`, `:2181`).
+    /// - `PT_TRACE_ME` and `PT_ATTACH` in `ptrace` (`mach_process.c`) set `P_LTRACED` and `p_oppid`
+    ///   together, and `proc_exec_switch_task` (`kern_exec.c`) copies both;
+    /// - `PT_DETACH` in `ptrace` and a tracer's `proc_exit` (`kern_exit.c`) clear both, `p_oppid`
+    ///   first;
+    /// - the process's own exit clears `P_LTRACED` (`proc_prepareexit`, `kern_exit.c`) and keeps
+    ///   `p_oppid` until the reap (`reap_child_locked`), after `exit_with_reason` sets `P_LEXIT`, which
+    ///   is never cleared.
     ///
     /// The test's only excess is an untraced process mid-exit that another process holds: `Recheck`
     /// until it is a zombie, which the driver's backoff re-reads.

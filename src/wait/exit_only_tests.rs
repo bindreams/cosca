@@ -16,7 +16,7 @@ mod unix {
     }
 
     /// `CLD_EXITED` gives the low byte as the code, dropping every other bit of `si_status`
-    /// (XNU ORs `p_xhighbits` into its high byte, `kern_exit.c:3255`).
+    /// (XNU ORs `p_xhighbits` into its high byte, in `waitid_nocancel`, `kern_exit.c`).
     ///
     /// Mutant: a mask-free mapping keeps the high bits in the raw status.
     #[skuld::test]

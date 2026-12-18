@@ -5,17 +5,19 @@
 //!
 //! - `NOTE_REAP` on the wait's own knote means something else reaped the child: only a real reap
 //!   fires it (the tracer's hand-back re-sends `NOTE_EXIT` and returns before
-//!   `proc_knote(child, NOTE_REAP)`, `kern_exit.c:2721-2773` against `:2787`), and every caller
-//!   reaps only after its wait returns. A traced child's `NOTE_EXIT` reaches this process only at
-//!   its tracer's hand-back; see [`TracerWatch`] for how the wait watches the tracer chain. A
-//!   signal to the child or to a tracer only makes the wait look again.
+//!   `proc_knote(child, NOTE_REAP)`, both in `reap_child_locked`, xnu-12377.121.6 `kern_exit.c`),
+//!   and every caller reaps only after its wait returns. A traced child's `NOTE_EXIT` reaches this
+//!   process only at its tracer's hand-back; see [`TracerWatch`] for how the wait watches the
+//!   tracer chain. A signal to the child or to a tracer only makes the wait look again.
 //! - Every knote is `EV_CLEAR` (see `Kqueue::subscribe`): with `NOTE_REAP` requested `NOTE_EXIT` is
 //!   not one-shot and the knote's `fflags` are never cleared, so without it the knote re-activates
-//!   and every later `kevent` returns at once (`kern_event.c:1222-1224`, `:993-995`, `:4442-4445`,
-//!   `:1314`): a CPU spin between exit and `SZOMB`.
+//!   and every later `kevent` returns at once (`kern_event.c`: `filt_procevent` leaves `NOTE_EXIT`
+//!   not one-shot, `knote_fill_kevent_with_sdata` clears `fflags` only for `EV_CLEAR`, `knote_process`
+//!   re-activates a knote without it, `filt_procprocess` reports while `fflags` is set): a CPU spin
+//!   between exit and `SZOMB`.
 //! - Under `SIG_IGN` or `SA_NOCLDWAIT`, XNU reaps the child itself and sends no `SIGCHLD`
-//!   (`kern_exit.c:2577-2601`). The wait registers `EVFILT_PROC` itself, so a caller whose own
-//!   registration got `ESRCH` still has a `NOTE_EXIT` to wait for.
+//!   (the `P_NOCLDWAIT` branch of `proc_exit`, `kern_exit.c`). The wait registers `EVFILT_PROC`
+//!   itself, so a caller whose own registration got `ESRCH` still has a `NOTE_EXIT` to wait for.
 
 use std::io;
 

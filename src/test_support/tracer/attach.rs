@@ -18,10 +18,10 @@ pub(crate) enum AttachError {
 /// Attach this process to its own child `pid` and return once the stop has settled, so the caller
 /// can act on it ([`sys::stop`] says why the settling matters).
 ///
-/// The stop does wake a waiting parent (`psignal(pp, SIGCHLD)` and `wakeup(pp)`, xnu-12377.121.6
-/// `kern_sig.c:2777-2779`), but before the stopping thread parks in `assert_wait` (`:2784`), and
-/// nothing signals the park. So this re-checks under a capped backoff until the stop settles or
-/// the tracee exits.
+/// The stop does wake a waiting parent (`psignal(pp, SIGCHLD)` and `wakeup(pp)` in
+/// `issignal_locked`, xnu-12377.121.6 `kern_sig.c`), but before the stopping thread parks in its
+/// `assert_wait`, and nothing signals the park. So this re-checks under a capped backoff until the
+/// stop settles or the tracee exits.
 pub(crate) fn attach_settled(pid: u32) -> Result<(), AttachError> {
     sys::attach(pid).map_err(AttachError::Errno)?;
     settle(|| sys::stop(pid), || sys::peek(pid, libc::WEXITED | libc::WNOHANG))

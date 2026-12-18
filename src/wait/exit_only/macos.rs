@@ -1,7 +1,7 @@
 //! macOS `exit_only`: `waitid(P_PID, ...)` by number, on a child that is this process's own and
 //! unreaped. Never `waitpid`: XNU's `wait4` reports a stopped child to its tracer as if
-//! `WUNTRACED` were set (`kern_exit.c:3028-3041`), while `waitid` reports stops only under
-//! `WSTOPPED` (`:3270-3277`).
+//! `WUNTRACED` were set (`wait4_nocancel` in xnu-12377.121.6 `kern_exit.c`), while `waitid` reports
+//! stops only under `WSTOPPED` (`waitid_nocancel`).
 
 use std::io;
 
@@ -98,14 +98,15 @@ pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(Pe
         // running, held by that tracer. No `NOTE_EXIT` of the child's reaches us before the
         // hand-back, so a kqueue wait also watches the tracer's exit (`wait::macos::TracerWatch`).
         // A child held by launchd is a zombie (or a child mid-exit) whose tracer died:
-        // XNU reparents it to launchd and keeps `p_oppid` naming us (xnu-12377.121.6
-        // `kern_exit.c:2612-2613` and `:2748`, which sends the `SIGCHLD` to launchd). It comes
-        // back to us only if launchd waits on it: `reap_child_locked` then finds `p_oppid`, hands
-        // it back and re-sends `NOTE_EXIT` (`:2864-2912`). On CI launchd never did, in a 30 s
-        // window, so it is reported apart, as `Orphaned`: not ours to reap, and its fate is `Gone`
-        // (see `Foreign::fate`). The sync child's later `wait` or `try_wait` still reaps the zombie
-        // if that hand-back ever comes. A spawn that meets it fails with its child `Gone`, and its
-        // child (dropped) is not reaped by pid, so a hand-back leaves the zombie.
+        // XNU reparents it to launchd and keeps `p_oppid` naming us (xnu-12377.121.6 `kern_exit.c`:
+        // `proc_exit` reparents a child that is no longer `P_LTRACED` and, `p_oppid` being set,
+        // sends the `SIGCHLD` to launchd). It comes back to us only if launchd waits on it:
+        // `reap_child_locked` then finds `p_oppid`, hands it back and re-sends `NOTE_EXIT`. On CI
+        // launchd never did, in a 30 s window, so it is reported apart, as `Orphaned`: not ours to
+        // reap, and its fate is `Gone` (see `Foreign::fate`). The sync child's later `wait` or
+        // `try_wait` still reaps the zombie if that hand-back ever comes. A spawn that meets it
+        // fails with its child `Gone`, and its child (dropped) is not reaped by pid, so a
+        // hand-back leaves the zombie.
         PeekOutcome::Foreign(Foreign::Gone) => match held_by(kernel, pid, unique) {
             Held::Other => Ok((PeekOutcome::Foreign(Foreign::Other), None)),
             Held::Parent { ppid, .. } if ppid == LAUNCHD => Ok((PeekOutcome::Foreign(Foreign::Orphaned), None)),
@@ -139,7 +140,7 @@ pub(super) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {
         PeekOutcome::Foreign(f) => return Ok(Reap::Foreign(f)),
     }
     // Our own zombie's unique id, read before the first reap: the first reap does not change it
-    // (`proc_reparentlocked` returns early when the parent is unchanged, `kern_exit.c:3411`),
+    // (`proc_reparentlocked` in `kern_exit.c` returns early when the parent is unchanged),
     // and the second peek checks it.
     let second_unique = unique.or_else(|| match kernel.unique_info(pid) {
         UniqRead::Found(now) => Some(now.unique_id),
@@ -161,9 +162,9 @@ pub(super) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {
 
 /// The second peek-and-consume every first reap is followed by. When this process traces its own
 /// child, `p_oppid == p_ppid`: the first consuming reap only reparents the zombie to this same
-/// process, re-sends `NOTE_EXIT` and returns before it reaps (`kern_exit.c:2721-2773`), so the
-/// zombie is still there. Not gated on a tracer: for an untraced child the peek answers `ECHILD`
-/// and this is a no-op.
+/// process, re-sends `NOTE_EXIT` and returns before it reaps (`reap_child_locked`, `kern_exit.c`),
+/// so the zombie is still there. Not gated on a tracer: for an untraced child the peek answers
+/// `ECHILD` and this is a no-op.
 ///
 /// The first status is already in hand, so nothing here panics: every outcome is a quiet skip
 /// or a `warn`.
