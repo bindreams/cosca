@@ -16,6 +16,8 @@
 //! # Windows
 //!
 //! A file already marked for deletion cannot be asked about: the answer is the error of opening it.
+//!
+//! On a network share a process can be missing from the answer.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
