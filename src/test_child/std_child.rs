@@ -7,6 +7,9 @@ use std::process::{Child, ChildStdin, Command};
 ///
 /// The guard is the only reaper. A test that reaps the child behind std (a `waitid`, a pidfd) takes
 /// it out with [`into_inner`](Self::into_inner) first.
+///
+/// This guard kills and reaps only the root. On Windows, a command that starts processes of its own
+/// (`cmd /C <program>`) spawns through [`StdTree`](super::StdTree).
 pub(crate) struct StdChild(Option<Child>);
 
 impl StdChild {

@@ -282,10 +282,9 @@ pub(crate) fn remaining_at(deadline: Option<Instant>, now: Instant) -> Option<Du
 }
 
 /// Test-only, thread-local log of every [`remaining_at`] read on the installing thread: the
-/// deadline it was made against and its result, in order, with the [`mark`]s a call site drops
-/// between them. A test proves which deadline a wait was armed from, and that no read precedes
-/// a step, from the log. A [`crate::relayed_probe`], so it follows a wait onto a
-/// `spawn_blocking` thread.
+/// deadline it was made against and its result, in order. A test proves from the log which deadline
+/// a wait was armed from. A [`crate::relayed_probe`], so it follows a wait onto a `spawn_blocking`
+/// thread.
 #[cfg(test)]
 pub(crate) mod read_probe {
     use crate::relayed_probe::{self, Probe};
@@ -298,7 +297,6 @@ pub(crate) mod read_probe {
             deadline: Option<Instant>,
             remaining: Option<Duration>,
         },
-        Mark(&'static str),
     }
 
     pub(crate) struct Log;
@@ -308,27 +306,16 @@ pub(crate) mod read_probe {
 
     pub(crate) type Guard = relayed_probe::Guard<Log>;
 
-    // Windows `tokio` tests are the only non-portable-test consumers.
     #[cfg_attr(
         not(all(windows, feature = "tokio")),
-        allow(dead_code, reason = "Windows tokio tests are the only non-portable-test consumers")
+        allow(dead_code, reason = "only the Windows tokio tests install it")
     )]
     pub(crate) fn install(tx: Sender<Event>) -> Guard {
         relayed_probe::install(tx)
     }
 
-    pub(crate) fn current() -> Option<Sender<Event>> {
-        relayed_probe::current::<Log>()
-    }
-
     pub(super) fn record(event: Event) {
         relayed_probe::notify::<Log>(event);
-    }
-
-    /// Drop a named marker into this thread's log, if one is installed.
-    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows call sites drop markers"))]
-    pub(crate) fn mark(name: &'static str) {
-        record(Event::Mark(name));
     }
 }
 

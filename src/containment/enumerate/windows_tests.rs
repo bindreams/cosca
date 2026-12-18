@@ -124,7 +124,7 @@ fn the_toolhelp_snapshot_lists_unrelated_processes_in_creation_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let script = dir.path().join("a.bat");
     std::fs::write(&script, "@echo off\r\nset /p go=\r\ncmd /C \"echo ready&more\"\r\n").expect("write a.bat");
-    let mut a = crate::test_child::StdChild::spawn(
+    let mut a = crate::test_child::StdTree::spawn(
         std::process::Command::new("cmd")
             .arg("/C")
             .arg(&script)

@@ -34,24 +34,26 @@
 //! here instead is `FILE_TRAVERSE` (`0x20`, the same bit as `FILE_EXECUTE`, checked in MS-FSA
 //! §2.1.5.1 Phase 6): reaching `tool.exe` at all requires traversing `locked` first, a check made
 //! before MS-FSA's per-file access algorithm (§2.1.5.1.2.1) ever runs on the file itself — and
-//! unaffected by the `SeBackupPrivilege` nuance above, since Phase 6's `FILE_TRAVERSE` check is
-//! skipped only when `Open.GrantedAccess.FILE_TRAVERSE` is already set, which Phase 4's
-//! `BackupAccess` would do too, but this test measures a token without that privilege enabled.
+//! unaffected by the `SeBackupPrivilege` nuance above only when the token lacks that privilege:
+//! Phase 6's `FILE_TRAVERSE` check is skipped when `Open.GrantedAccess.FILE_TRAVERSE` is already
+//! set, which Phase 4's `BackupAccess` does too. A parent process can hand this one a token with
+//! `SeBackupPrivilege` and `SeRestorePrivilege` enabled (Git bash's MSYS runtime does), so
+//! [`ImpersonationGuard`] removes both.
 //!
 //! `FILE_TRAVERSE` alone is not sufficient either: every ordinary token holds
 //! `SeChangeNotifyPrivilege` ("bypass traverse checking") by default — an interactive session
 //! included, this is not a CI-runner peculiarity — which skips the ACL check for that bit
-//! entirely regardless of what the DACL says. [`ImpersonationGuard`] strips the privilege from a
-//! DUPLICATE of this process's own token and impersonates the CURRENT THREAD with it, so the
-//! DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`search`] call
+//! entirely regardless of what the DACL says. [`ImpersonationGuard`] strips the three privileges
+//! from a DUPLICATE of this process's own token and impersonates the CURRENT THREAD with it, so
+//! the DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`search`] call
 //! that follow — and nothing else: the strip lives on a thread-scoped impersonation token, never
 //! this process's own, so no other thread is affected. See [`ImpersonationGuard`]'s own doc for
 //! why a process-wide strip is unsound here.
 //!
-//! Only the combination above — both bits denied on the directory, `SeChangeNotifyPrivilege`
-//! stripped for the probing thread — was actually measured to work, on GitHub's Windows CI
-//! runners. [`locked_then_open`]'s own precondition assertion is what still proves it holds on
-//! whichever host runs this test, rather than resting on the reasoning above.
+//! Only the combination above — both bits denied on the directory, the three privileges stripped
+//! for the probing thread — was actually measured to work, on GitHub's Windows CI runners.
+//! [`locked_then_open`]'s own precondition assertion is what still proves it holds on whichever
+//! host runs this test, rather than resting on the reasoning above.
 
 use super::*;
 use crate::lookup::lookup_tests::assert_unexamined;
@@ -67,8 +69,9 @@ use ::windows::Win32::Security::Authorization::{
 use ::windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW, SecurityImpersonation,
     TokenImpersonation, TokenPrivileges, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED,
+    SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use ::windows::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_TRAVERSE};
 use ::windows::Win32::System::Threading::{
@@ -193,12 +196,12 @@ fn panic_or_eprint(msg: String) {
 }
 
 /// Impersonates the CURRENT THREAD with a duplicate of this process's own token, missing
-/// `SeChangeNotifyPrivilege`, so a `FILE_TRAVERSE` deny becomes authoritative for whatever this
-/// thread opens while the guard is alive — see the module doc for why that privilege matters
-/// here. Reverted on drop.
+/// `SeChangeNotifyPrivilege`, `SeBackupPrivilege` and `SeRestorePrivilege`, so a `FILE_TRAVERSE`
+/// deny becomes authoritative for whatever this thread opens while the guard is alive — see the
+/// module doc for why those privileges matter here. Reverted on drop.
 ///
 /// `!Send` (via the `PhantomData<*const ()>` field): impersonation is a property of the OS
-/// thread that called [`Self::without_change_notify`], not of this Rust value, so the guard must
+/// thread that called [`Self::without_bypass_privileges`], not of this Rust value, so the guard must
 /// not be movable to another thread, where `Drop` would revert impersonation nobody there set up
 /// and leave THIS thread — the one that actually called `SetThreadToken` — impersonating forever.
 ///
@@ -217,7 +220,7 @@ fn panic_or_eprint(msg: String) {
 struct ImpersonationGuard(PhantomData<*const ()>);
 
 impl ImpersonationGuard {
-    fn without_change_notify() -> Self {
+    fn without_bypass_privileges() -> Self {
         Self::assert_not_already_impersonating();
 
         let raw_token = open_process_token(TOKEN_DUPLICATE).expect("OpenProcessToken(TOKEN_DUPLICATE)");
@@ -244,32 +247,35 @@ impl ImpersonationGuard {
         let dup = unsafe { Owned::new(raw_dup) };
         drop(token); // the source token is no longer needed once the duplicate exists
 
-        let mut luid = LUID::default();
-        // SAFETY: `SE_CHANGE_NOTIFY_NAME` is a static NUL-terminated wide string.
-        unsafe { LookupPrivilegeValueW(None, SE_CHANGE_NOTIFY_NAME, &mut luid) }.expect("LookupPrivilegeValueW");
-        let privileges = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_REMOVED,
-            }],
-        };
-        // `AdjustTokenPrivileges` reports success via its `BOOL` return (`Ok(())` here) even when
-        // the token never held the privilege to remove — `GetLastError() == ERROR_NOT_ALL_ASSIGNED`
-        // is the only signal of THAT, and it is not itself a failure (a token that never held the
-        // privilege is a valid state, so this deliberately does not inspect `GetLastError()` at
-        // all). Neither outcome proves `SeChangeNotifyPrivilege` is actually absent from `dup`
-        // afterward, which is the one thing that matters here — so the assertion right below
-        // reads the privilege list back via `GetTokenInformation` and checks that directly.
-        // SAFETY: `privileges` describes one LUID and `PrivilegeCount` matches; `*dup` is this
-        // function's own fresh, owned duplicate.
-        unsafe { AdjustTokenPrivileges(*dup, false, Some(&privileges), 0, None, None) }
-            .expect("AdjustTokenPrivileges(SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_REMOVED)");
-        assert!(
-            !token_has_privilege(*dup, luid),
-            "AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED) reported success, but \
-             SeChangeNotifyPrivilege is still present on the duplicate token"
-        );
+        // Each of these skips an ACL check that the tests need to be authoritative: change-notify
+        // the traverse check, backup and restore the access check of a backup-intent open.
+        for (name, label) in [
+            (SE_CHANGE_NOTIFY_NAME, "SeChangeNotifyPrivilege"),
+            (SE_BACKUP_NAME, "SeBackupPrivilege"),
+            (SE_RESTORE_NAME, "SeRestorePrivilege"),
+        ] {
+            let mut luid = LUID::default();
+            // SAFETY: `name` is a static NUL-terminated wide string.
+            unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.expect("LookupPrivilegeValueW");
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // `AdjustTokenPrivileges` succeeds even when the token never held the privilege, so the
+            // assert reads the privilege list back instead.
+            // SAFETY: `privileges` describes one LUID and `PrivilegeCount` matches; `*dup` is this
+            // function's own fresh, owned duplicate.
+            unsafe { AdjustTokenPrivileges(*dup, false, Some(&privileges), 0, None, None) }
+                .unwrap_or_else(|e| panic!("AdjustTokenPrivileges({label}, SE_PRIVILEGE_REMOVED): {e}"));
+            assert!(
+                !token_has_privilege(*dup, luid),
+                "AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED) reported success, but \
+                 {label} is still present on the duplicate token"
+            );
+        }
 
         // Build the guard from `SetThreadToken`'s own result BEFORE dropping `dup` below: if
         // `SetThreadToken` succeeded, this thread is now impersonating, and `guard` — once
@@ -279,7 +285,7 @@ impl ImpersonationGuard {
         // "guard exists" for it to open — but building `guard` first keeps that invariant true
         // even if a future edit here made freeing `dup` fallible.
         // SAFETY: `*dup` is a valid, owned impersonation-type token for this same process's own
-        // identity, missing only the one privilege just removed.
+        // identity, missing only the three privileges just removed.
         let guard = unsafe { SetThreadToken(None, Some(*dup)) }.map(|()| ImpersonationGuard(PhantomData));
         drop(dup);
         guard.expect("SetThreadToken")
@@ -319,7 +325,7 @@ impl Drop for ImpersonationGuard {
 }
 
 /// Whether `token` currently holds the privilege named by `luid`, read back via
-/// `GetTokenInformation(TokenPrivileges)` — see [`ImpersonationGuard::without_change_notify`]'s
+/// `GetTokenInformation(TokenPrivileges)` — see [`ImpersonationGuard::without_bypass_privileges`]'s
 /// call site for why this is checked directly rather than inferred from `AdjustTokenPrivileges`'s
 /// own return value.
 fn token_has_privilege(token: HANDLE, luid: LUID) -> bool {
@@ -550,7 +556,7 @@ pub(crate) fn locked_then_open() -> LockedThenOpen {
 
     // Denies the DIRECTORY, not `locked_tool` — see the module doc.
     let guard = DenyAclGuard::deny_traversal_and_listing(&locked);
-    let impersonation = ImpersonationGuard::without_change_notify();
+    let impersonation = ImpersonationGuard::without_bypass_privileges();
 
     // The precondition lives HERE, not in each `#[test]`, so it covers every test: a search that
     // passes over an entry treats an absence code and an undeterminable one alike, so a test that

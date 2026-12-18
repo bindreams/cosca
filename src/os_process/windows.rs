@@ -61,8 +61,6 @@ impl<K: Kernel + Send> WindowsProcess<K> {
         let Some((handle, granted)) = open_verified(&kernel, id)? else {
             return Ok(None);
         };
-        #[cfg(test)]
-        crate::wait::read_probe::mark("identity verified");
         Ok(Some(Self {
             kernel,
             pid: Some(id.pid()),

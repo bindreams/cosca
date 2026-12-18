@@ -186,8 +186,8 @@ jobs:
       # .github/scripts/run-nextest.py (`matrix.nextest`), so the signal lands on forward.py's loop,
       # which relays it to the command's whole process group. The script also selects the step's own
       # nextest profile `ci-<step>` (.config/nextest.toml) and collects that profile's JUnit file, if
-      # the run ended on its own. Windows uses run-nextest.ps1 instead: two ACL tests fail when
-      # nextest runs under Git bash.
+      # the run ended on its own. Windows uses run-nextest.ps1 instead: its Job Object ends every
+      # process of the command when the step ends.
       - name: Build tests
         run: cargo nextest run --locked --no-run --target ${{ matrix.target }} --profile ci
 

@@ -193,6 +193,11 @@ fn split_wide_round_trips_join_wide_for_rest_args() {
         vec!["a", "b"],
         vec!["a b", "a\"b", "a\\b", "a\\\"b", "trail\\", "", "tab\tx"],
         vec!["a\\\\\\\\b"],
+        vec![" "],
+        vec!["\t"],
+        vec![" \t "],
+        vec!["", ""],
+        vec!["a", "", "", "b"],
     ];
     for rest in cases {
         let joined = jw(&rest);
@@ -282,16 +287,27 @@ mod roundtrip {
 
     #[skuld::test]
     fn join_wide_round_trips_through_os_parser() {
-        // Each test case is a complete argv. The program tokens (first element of
-        // every case) are simple ASCII identifiers that round-trip cleanly through
-        // the OS argv[0] parser, so we compare the full parsed vector — no slicing
-        // needed.
+        // Each test case is a complete argv. Every first element, blank and empty included,
+        // round-trips through the OS argv[0] parser: `join_wide` quotes it when it needs quotes and
+        // it holds no quote character. So we compare the full parsed vector — no slicing needed.
         let cases: Vec<Vec<&str>> = vec![
             vec!["plain", "args"],
             vec!["has space", "a\"b", "a\\b", "a\\\"b", "trail\\", "", "tab\tx"],
             // Four consecutive backslashes before a space: quoted context forces 2n
             // doubling, so `\\\\` (4 backslashes) becomes `\\\\\\\\` (8) inside quotes.
             vec!["prefix", "a\\\\\\\\ b"],
+            // Blank and adjacent empty arguments, as argv[0] and as rest arguments (the OS
+            // parses the two by different rules).
+            vec![" "],
+            vec!["\t"],
+            vec![" \t "],
+            vec!["", ""],
+            vec!["a", "", "", "b"],
+            vec!["prog", " "],
+            vec!["prog", "\t"],
+            vec!["prog", " \t "],
+            vec!["prog", "", ""],
+            vec!["prog", "a", "", "", "b"],
         ];
         for case in cases {
             let wides: Vec<Vec<u16>> = case.iter().map(|a| w(a)).collect();
@@ -309,6 +325,16 @@ mod roundtrip {
             vec!["plain", "args"],
             vec!["has space", "a\"b", "a\\b", "a\\\"b", "trail\\", "", "tab\tx"],
             vec!["prefix", "a\\\\\\\\ b"],
+            vec![" "],
+            vec!["\t"],
+            vec![" \t "],
+            vec!["", ""],
+            vec!["a", "", "", "b"],
+            vec!["prog", " "],
+            vec!["prog", "\t"],
+            vec!["prog", " \t "],
+            vec!["prog", "", ""],
+            vec!["prog", "a", "", "", "b"],
         ];
         for case in cases {
             let wides: Vec<Vec<u16>> = case.iter().map(|a| w(a)).collect();

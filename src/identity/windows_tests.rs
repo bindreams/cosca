@@ -415,15 +415,8 @@ fn wait_on_a_stale_identity_over_an_unreadable_pid_is_an_error() {
 // terminate_held =====
 
 /// A child that blocks on its piped stdin until the test ends it.
-fn spawn_blocked_child() -> std::process::Child {
-    crate::test_spawn::spawn(
-        std::process::Command::new("cmd")
-            .args(["/C", "more"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    )
-    .expect("spawn cmd /C more")
+fn spawn_blocked_child() -> crate::test_child::StdChild {
+    crate::test_child::blocker()
 }
 
 fn handle_of(child: &std::process::Child) -> windows::Win32::Foundation::HANDLE {
@@ -431,7 +424,7 @@ fn handle_of(child: &std::process::Child) -> windows::Win32::Foundation::HANDLE 
     windows::Win32::Foundation::HANDLE(child.as_raw_handle())
 }
 
-fn end(mut child: std::process::Child) {
+fn end(mut child: crate::test_child::StdChild) {
     child.kill().expect("end the fixture");
     child.wait().expect("reap the fixture");
 }

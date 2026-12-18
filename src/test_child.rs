@@ -124,6 +124,14 @@ mod std_child;
 pub(crate) use std_child::blocker_with_flags;
 pub(crate) use std_child::StdChild;
 pub(crate) use std_child::{blocker, blocker_with};
+#[cfg(windows)]
+mod fixture_job;
+#[cfg(windows)]
+pub(crate) use fixture_job::FixtureJob;
+#[cfg(windows)]
+mod std_tree;
+#[cfg(windows)]
+pub(crate) use std_tree::StdTree;
 
 /// The argv of a child that does nothing until its stdin reaches EOF or it is killed: `cat`, or
 /// `more.com` by its `System32` path on Windows. It exits 0 on EOF, and a kill never gives it 0, so
@@ -342,28 +350,46 @@ pub(crate) fn live_blocker() -> (crate::Child, crate::PipeWriter, crate::identit
 /// Not a [`blocker`]: the job tests count on `cmd` starting `more.com` and a `conhost.exe` into its
 /// job.
 #[cfg(windows)]
-pub(crate) fn spawn_more_blocker() -> StdChild {
-    StdChild::spawn(
-        std::process::Command::new("cmd")
-            .args(["/C", "more"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    )
+pub(crate) fn spawn_more_blocker() -> StdTree {
+    StdTree::spawn(&mut more_blocker_command())
 }
 
-/// A live job with one still-running member: [`spawn_more_blocker`], assigned to a new job.
+/// A [`spawn_more_blocker`] that joins `job` before it runs, so the job holds its whole tree.
 #[cfg(windows)]
-pub(crate) fn spawn_job_member() -> (StdChild, crate::containment::windows::JobHandle) {
+pub(crate) fn spawn_more_blocker_in(job: &crate::containment::windows::JobHandle) -> StdTree {
     use std::os::windows::io::AsRawHandle as _;
 
-    let child = spawn_more_blocker();
-    let job = crate::containment::windows::assign_to_kill_on_close_job(
-        child.as_raw_handle(),
-        crate::identity::spawn_kernel(crate::identity::HostKernel),
-    )
-    .expect("assign to job");
-    (child, job)
+    StdTree::spawn_into(&mut more_blocker_command(), |root| {
+        job.assign_for_test(root.as_raw_handle())
+            .expect("assign a member to the job");
+    })
+    .0
+}
+
+/// The `cmd /C more` command of [`spawn_more_blocker`]: piped stdin, stdout and stderr null.
+#[cfg(windows)]
+fn more_blocker_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "more"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// A live job with one still-running member: [`spawn_more_blocker`], in a new job from before it
+/// runs, so the job holds `more.com` and the console host too.
+#[cfg(windows)]
+pub(crate) fn spawn_job_member() -> (StdTree, crate::containment::windows::JobHandle) {
+    use std::os::windows::io::AsRawHandle as _;
+
+    StdTree::spawn_into(&mut more_blocker_command(), |root| {
+        crate::containment::windows::assign_to_kill_on_close_job(
+            root.as_raw_handle(),
+            crate::identity::spawn_kernel(crate::identity::HostKernel),
+        )
+        .expect("assign to job")
+    })
 }
 
 /// The one member of a [`spawn_job_gui_member`] job, and the control socket that keeps it running.
@@ -412,23 +438,18 @@ pub(crate) fn spawn_job_gui_member() -> (GuiMember, crate::containment::windows:
 /// [`spawn_job_member`]'s, and the rest assigned to the same job. A test that ends some holds the
 /// others alive through their stdin.
 #[cfg(windows)]
-pub(crate) fn spawn_job_with_members(count: usize) -> (Vec<StdChild>, crate::containment::windows::JobHandle) {
-    use std::os::windows::io::AsRawHandle as _;
-
+pub(crate) fn spawn_job_with_members(count: usize) -> (Vec<StdTree>, crate::containment::windows::JobHandle) {
     let (first, job) = spawn_job_member();
     let mut members = vec![first];
     for _ in 1..count {
-        let member = spawn_more_blocker();
-        job.assign_for_test(member.as_raw_handle())
-            .expect("assign a member to the job");
-        members.push(member);
+        members.push(spawn_more_blocker_in(&job));
     }
     (members, job)
 }
 
 /// [`spawn_job_with_members`] for two.
 #[cfg(windows)]
-pub(crate) fn spawn_job_with_two_members() -> (StdChild, StdChild, crate::containment::windows::JobHandle) {
+pub(crate) fn spawn_job_with_two_members() -> (StdTree, StdTree, crate::containment::windows::JobHandle) {
     let (mut members, job) = spawn_job_with_members(2);
     let second = members.pop().expect("two members");
     let first = members.pop().expect("two members");
@@ -437,7 +458,7 @@ pub(crate) fn spawn_job_with_two_members() -> (StdChild, StdChild, crate::contai
 
 /// End a [`spawn_job_member`]'s member: EOF on its stdin, and reaped once it has exited.
 #[cfg(windows)]
-pub(crate) fn let_member_exit(mut child: StdChild) {
+pub(crate) fn let_member_exit(mut child: StdTree) {
     drop(child.stdin.take());
     child.wait().expect("wait for cmd /C more to exit");
 }

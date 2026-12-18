@@ -1131,7 +1131,7 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
 
     // The std `Child` holds the root's process handle until it is dropped, at the end of the row.
     let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdChild::spawn(
+    let mut shell = crate::test_child::StdTree::spawn(
         std::process::Command::new("cmd.exe")
             .arg("/c")
             .arg(&more)
@@ -1210,7 +1210,7 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
     use crate::Recursive;
 
     let more = crate::test_child::windows_more();
-    let mut shell = crate::test_child::StdChild::spawn(
+    let mut shell = crate::test_child::StdTree::spawn(
         std::process::Command::new("cmd.exe")
             .arg("/c")
             .arg(&more)

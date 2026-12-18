@@ -574,17 +574,13 @@ fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
 /// Mutant: a confirmed drain's stored count is trusted whatever the job's count is now.
 #[skuld::test]
 fn a_member_assigned_after_a_confirmed_drain_is_confirmed_too() {
-    use std::os::windows::io::AsRawHandle as _;
-
     let (child, job) = spawn_job_member();
     let_member_exit(child);
     assert_eq!(
         job.wait_drained(None).expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
-    let second = crate::test_child::spawn_more_blocker();
-    job.assign_for_test(second.as_raw_handle())
-        .expect("assign a new member to the job");
+    let _second = crate::test_child::spawn_more_blocker_in(&job);
     let forced = super::fault::force_job_pid_list(Vec::new());
     let zero = crate::wait::deadline_from(std::time::Duration::ZERO);
 
@@ -970,7 +966,7 @@ fn a_member_whose_identity_cannot_be_read_is_reported_though_another_still_runs_
     let job = super::JobHandle::create_empty_for_test();
     // A is spawned first, so the snapshot most likely names it first (the order the mutant needs); B
     // is assigned first, as the OS lets a process of the fixture's own job into a new job only first.
-    let running = crate::test_child::spawn_more_blocker();
+    let running = crate::test_child::blocker();
     let unreadable = crate::identity::windows_fixture::spawn_query_only_without_console(&done);
     let pid = unreadable.pid();
     job.assign_for_test(unreadable.handle().0)
@@ -1321,9 +1317,12 @@ fn a_refused_wait_open_of_a_pid_a_waitable_member_holds_now_is_that_member() {
 
     let (child, job) = spawn_job_member();
     let refused = super::fault::force_next_for_thread(super::fault::Step::WaitOpen, ERROR_ACCESS_DENIED.0, child.id());
+    // The job may already hold the root's own children, and the refusal is of the root's pid only.
+    let forced = super::fault::force_job_pid_list(vec![child.id()]);
 
     let round = super::drain_round(job.raw, false);
 
+    drop(forced);
     drop(refused);
     let watched = matches!(&round, Ok(super::Round::Watch(watch)) if watch.handles.len() == 1);
     drop(round);
@@ -1826,21 +1825,24 @@ fn wait_drained_raw_tracks_a_real_member_through_exit() {
     use std::os::windows::io::AsRawHandle;
 
     // `cmd /C more`: a binary present on every Windows host, which blocks reading its stdin
-    // until EOF, then exits. No new external dependency — this is the OS shell.
-    let mut child = crate::test_spawn::spawn(
+    // until EOF, then exits. The job and its listing are taken while the root is suspended, before it
+    // has started `more.com`.
+    let (mut child, (job, pids)) = crate::test_child::StdTree::spawn_into(
         std::process::Command::new("cmd")
             .args(["/C", "more"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()),
-    )
-    .expect("spawn cmd /C more");
-    let raw = child.as_raw_handle();
-
-    let job = super::assign_to_kill_on_close_job(raw, crate::identity::spawn_kernel(crate::identity::HostKernel))
-        .expect("assign to job");
-
-    let pids = super::query_job_pid_list(job.raw).expect("query pid list");
+        |root| {
+            let job = super::assign_to_kill_on_close_job(
+                root.as_raw_handle(),
+                crate::identity::spawn_kernel(crate::identity::HostKernel),
+            )
+            .expect("assign to job");
+            let pids = super::query_job_pid_list(job.raw).expect("query pid list");
+            (job, pids)
+        },
+    );
     assert_eq!(
         pids,
         vec![child.id()],

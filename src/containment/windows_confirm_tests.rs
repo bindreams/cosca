@@ -4,7 +4,7 @@
 use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::identity::windows_fixture::spawn_query_only_without_console;
-use crate::test_child::spawn_more_blocker;
+use crate::test_child::blocker;
 use crate::test_own_process::Completion;
 
 // The step core =====
@@ -255,11 +255,11 @@ fn drain_over(
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
     let (mut running, unobservable) = if running_first {
-        let running = spawn_more_blocker();
+        let running = blocker();
         (running, spawn_query_only_without_console(done))
     } else {
         let unobservable = spawn_query_only_without_console(done);
-        (spawn_more_blocker(), unobservable)
+        (blocker(), unobservable)
     };
     let pid = unobservable.pid();
     let job = super::JobHandle::create_empty_for_test();

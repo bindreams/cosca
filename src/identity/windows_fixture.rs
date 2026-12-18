@@ -24,6 +24,7 @@
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle as _;
 
+use crate::test_child::FixtureJob;
 use crate::test_own_process::Completion;
 use crate::test_spawn::console_flags::Console;
 use crate::test_spawn::raw_spawn::{spawn_locked_raw_with, RawChild, RawOptions, RawStdio};
@@ -35,10 +36,6 @@ use windows::Win32::Security::{
     LookupPrivilegeValueW, SetKernelObjectSecurity, SetSecurityDescriptorDacl, TokenUser, ACL, ACL_REVISION,
     DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
     SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
-};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResumeThread,
@@ -165,10 +162,10 @@ const NO_ACE: u32 = u32::MAX;
 pub(crate) struct RestrictedChild {
     /// Holds the creator's full-access handles and kills the child on drop.
     child: RawChild,
-    /// Kills the whole tree when closed. `TerminateProcess` does NOT cascade, so without
-    /// this `spawn_restricted_shell`'s `cmd.exe` would die and leave the `more.com` it
-    /// launched behind. `wait_for_child` reads this job's members.
-    job: HANDLE,
+    /// Kills the whole tree when dropped, and waits until it is gone. `TerminateProcess` does NOT
+    /// cascade, so without this `spawn_restricted_shell`'s `cmd.exe` would die and leave the
+    /// `more.com` it launched behind. `wait_for_child` reads this job's members.
+    job: FixtureJob,
     /// The write end of the stdin the `more.com` blocks on, held so that only a kill ends it.
     stdin: Option<std::io::PipeWriter>,
 }
@@ -226,7 +223,8 @@ impl RestrictedChild {
     pub(crate) fn wait_for_child(&self) -> u32 {
         loop {
             assert!(self.is_running(), "the fixture shell exited before spawning its child");
-            let members = crate::containment::windows::query_job_pid_list(self.job).expect("the fixture job's members");
+            let members = crate::containment::windows::query_job_pid_list(HANDLE(self.job.handle().as_raw_handle()))
+                .expect("the fixture job's members");
             if let Some(pid) = members
                 .into_iter()
                 .filter(|&pid| pid != self.pid())
@@ -285,15 +283,7 @@ impl Drop for RestrictedChild {
         // child is still ALIVE on that path (that is what makes it a failure), and the `RawChild`
         // field, dropped after this, kills it and closes its handles.
         let failure = self.try_terminate().err();
-        // Closing the job is what kills any grandchildren.
-        // SAFETY: the job handle is ours and still open.
-        if let Err(e) = unsafe { CloseHandle(self.job) } {
-            log::error!(
-                "fixture teardown: CloseHandle(job) for pid {} failed: {report}",
-                self.pid(),
-                report = crate::error::Report(&e)
-            );
-        }
+        // The `job` field, dropped after this, kills any grandchildren and waits for them.
         if let Some(what) = failure {
             log::error!("{what}");
             // The `RawChild` field's own kill, run after this, ignores its result. Run it here once
@@ -479,29 +469,7 @@ fn spawn_with_ace_running(
     // The child holds its own copies; these ends stay with us only until here.
     drop((reader, null));
 
-    // SAFETY: an unnamed job object has no preconditions; the handle is owned by the
-    // RestrictedChild and closed in Drop.
-    let job = unsafe { CreateJobObjectW(None, None) }.expect("CreateJobObjectW");
-    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    // SAFETY: `limits` matches the class being set.
-    unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &limits as *const _ as *const core::ffi::c_void,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    }
-    .expect("SetInformationJobObject");
-    // SAFETY: both handles are live and ours.
-    unsafe { AssignProcessToJobObject(job, HANDLE(child.process().as_raw_handle())) }
-        .expect("AssignProcessToJobObject");
+    let job = FixtureJob::hold(child.process());
 
     // Only NOW may the child run. Windows enrols a process-s children in its job only from
     // the moment the parent is already a member, so a child that started running before the
