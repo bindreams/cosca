@@ -13,7 +13,7 @@ use crate::identity::{
     UNREADABLE_STATUS_REASON,
 };
 use crate::log_capture::warns_since;
-use crate::test_groups::{cgroup, pidfd_get_info, Group};
+use crate::test_groups::{cgroup, Group};
 use crate::test_support::descriptors_of;
 
 /// A cgroup id with bits above the low 32, as kernfs gives once its 32-bit counter wraps.
@@ -115,19 +115,15 @@ fn a_subtree_reached_a_task_only_once_its_kill_landed() {
         .expect("a forced id"));
 }
 
-/// A kernel over the host's with no `PIDFD_GET_INFO`, as before 6.13, that has kept no answer yet: the
-/// first placement asks, and a task's cgroup is read through `/proc`.
+/// A kernel over the host's with no `PIDFD_GET_INFO`, as before 6.13: the placement asks, and a task's
+/// cgroup is read through `/proc`.
 fn without_pidfd_info() -> FakeKernel<'static> {
-    FakeKernel::over(&HostKernel)
-        .on_pidfd_info(Support::Absent)
-        .on_pidfd_info_kept(None)
+    FakeKernel::over(&HostKernel).on_pidfd_info(Support::Absent)
 }
 
-/// [`FakeKernel::hidepid`] with no `PIDFD_GET_INFO`, and no answer kept.
+/// [`FakeKernel::hidepid`] with no `PIDFD_GET_INFO`.
 fn hidepid_without_pidfd_info() -> FakeKernel<'static> {
-    FakeKernel::hidepid(&HostKernel)
-        .on_pidfd_info(Support::Absent)
-        .on_pidfd_info_kept(None)
+    FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Absent)
 }
 
 /// With `PIDFD_GET_INFO`, asked on the probe's pidfd, fronts are placeable whatever `/proc` hides: the
@@ -136,9 +132,7 @@ fn hidepid_without_pidfd_info() -> FakeKernel<'static> {
 /// Mutant: the placement goes on to the probe's `/proc` read after the kernel answered.
 #[skuld::test]
 fn with_pidfd_info_a_front_is_placeable_whatever_proc_hides() {
-    let hiding = FakeKernel::hidepid(&HostKernel)
-        .on_pidfd_info(Support::Present(Ok(HIGH)))
-        .on_pidfd_info_kept(None);
+    let hiding = FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Present(Ok(HIGH)));
     fault::take_probe_ends();
     front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect("placeable by a pidfd's cgroup id");
     assert_eq!(
@@ -148,31 +142,7 @@ fn with_pidfd_info_a_front_is_placeable_whatever_proc_hides() {
     );
 }
 
-/// The answer the kernel keeps decides alone, with no ask. Kept present, no probe is forked; kept
-/// absent, the probe reads `/proc`.
-///
-/// Mutant: the kept answer is ignored and the kernel is asked (its stated refusal refuses the front).
-#[skuld::test]
-fn a_kept_pidfd_info_answer_decides_with_no_ask() {
-    let refusing_asks = || FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Refused(rustix::io::Errno::ACCESS));
-    fault::take_probe_ends();
-    front_placement(&spawn_kernel(refusing_asks().on_pidfd_info_kept(Some(true))), || {
-        Ok(HIGH)
-    })
-    .expect("placeable by a pidfd's cgroup id");
-    assert_eq!(fault::take_probe_ends(), [], "no probe was forked");
-    match front_placement(&spawn_kernel(refusing_asks().on_pidfd_info_kept(Some(false))), || {
-        Ok(HIGH)
-    }) {
-        Err(crate::error::Error::Unsupported { detail, .. }) => {
-            assert!(detail.contains("hidepid"), "{detail}");
-            assert!(!detail.contains("failed on"), "{detail}");
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
-}
-
-/// With no answer kept, a first ask that answers present places the front where `/proc` does not open
+/// A first ask that answers present places the front where `/proc` does not open
 /// (a seccomp profile refusing `openat2`): the probe it asks on needs no `/proc`. Where the kernel
 /// has no `PIDFD_GET_INFO`, the open's error refuses the front, once the probe is ended.
 ///
@@ -184,7 +154,6 @@ fn a_first_ask_answering_present_places_the_front_where_proc_does_not_open() {
         FakeKernel::over(&HostKernel)
             .open_proc_fails(rustix::io::Errno::NOSYS)
             .on_pidfd_info(info)
-            .on_pidfd_info_kept(None)
     };
     fault::take_probe_ends();
     front_placement(&spawn_kernel(unopened(Support::Present(Ok(HIGH)))), || Ok(HIGH))
@@ -243,9 +212,7 @@ fn a_placement_reads_through_its_pidfd_where_pidfd_open_is_refused() {
 /// error).
 #[skuld::test]
 fn a_front_is_placeable_where_pidfd_open_is_refused() {
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_info(Support::Present(Ok(HIGH)))
-        .on_pidfd_info_kept(None);
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_info(Support::Present(Ok(HIGH)));
     let placement = on_a_filtered_thread(
         || crate::test_seccomp::deny_pidfd_open_on_this_thread(libc::EPERM),
         || front_placement(&spawn_kernel(kernel), || Ok(HIGH)).map_err(|e| format!("{e:?}")),
@@ -282,83 +249,76 @@ fn where_pidfd_info_is_refused<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     )
 }
 
-/// A host that refuses `PIDFD_GET_INFO` on the first ask cannot place a front by its pidfd, nor tell
-/// whether `/proc` would: the spawn is refused before anything is spawned, naming the ioctl, with the
-/// refusing errno as its source.
+/// A host whose first `PIDFD_GET_INFO` ask is refused reads `/proc` in its place, one compound
+/// placement: where `/proc` shows the probe's cgroup too, the front is placeable, by `/proc`. A
+/// precondition, declared by the cgroup group: the lane runs as root, whose `CAP_SYS_PTRACE` reads a
+/// non-dumpable child's cgroup through `/proc` whatever its mount options.
 ///
-/// Mutant: a refused ask reads as a kernel that has `PIDFD_GET_INFO` (the front spawns, and its
-/// placement then fails).
+/// Mutant: a refused ask refuses the front (as before the placement was compound).
 #[skuld::test]
-fn a_refused_first_pidfd_info_ask_refuses_the_front_naming_it() {
-    let placement = where_pidfd_info_is_refused(|| front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)));
-    match placement {
-        Err(err @ crate::error::Error::Unsupported { .. }) => {
-            let crate::error::Error::Unsupported { detail, .. } = &err else {
-                unreachable!()
-            };
-            assert!(detail.contains("PIDFD_GET_INFO"), "{detail}");
-            assert!(detail.contains("before anything is spawned"), "{detail}");
-            assert_eq!(crate::error::first_os_code(&err), Some(libc::EACCES), "{err:?}");
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
+fn cgroup_a_refused_first_pidfd_info_ask_places_the_front_through_proc(#[fixture(cgroup)] _group: &Group) {
+    let refusing = FakeKernel::over(&HostKernel).on_pidfd_info(Support::Refused(rustix::io::Errno::PERM));
+    front_placement(&spawn_kernel(refusing), || Ok(HIGH)).expect("the lane's /proc shows its root every process");
 }
 
-/// A refused first ask stays the spawn's refusal when the probe it was asked on cannot be ended (its
-/// wait fails): the end's error is a warning that names the child, not answered in its place.
+/// A host whose first `PIDFD_GET_INFO` ask is refused, and whose `/proc` hides the probe's cgroup,
+/// cannot place a front: the spawn is refused before anything is spawned, naming both the ask's refusal
+/// and `hidepid`, with the `/proc` failure as its source.
 ///
-/// Mutants: the end's error replaces the refusal (the spawn fails `Io`); the end's error is logged
-/// below warn.
+/// Mutant: the refused ask refuses the front by itself (the detail does not name `hidepid`), or `/proc`'s
+/// failure replaces the ask's refusal in the detail.
 #[skuld::test]
-fn a_refused_first_ask_whose_probe_cannot_be_ended_is_still_the_refusal() {
-    crate::log_capture::install();
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_info(Support::Refused(rustix::io::Errno::ACCESS))
-        .on_pidfd_info_kept(None)
-        .on_every_peek(Err(rustix::io::Errno::IO));
-    let mark = crate::log_capture::mark();
-    let err = front_placement(&spawn_kernel(kernel), || Ok(HIGH)).expect_err("a refused ask refuses the front");
-    match &err {
-        crate::error::Error::Unsupported { detail, .. } => assert!(detail.contains("PIDFD_GET_INFO"), "{detail}"),
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
-    assert_eq!(crate::error::first_os_code(&err), Some(libc::EACCES), "{err:?}");
-    let unreaped = crate::log_capture::records_since(mark, "placement probe's child");
-    assert_eq!(
-        crate::log_capture::levels_since(mark, "placement probe's child"),
-        [log::Level::Warn],
-        "{unreaped:?}"
+fn a_refused_first_pidfd_info_ask_and_a_hidden_proc_refuse_the_front_naming_both() {
+    let hiding = FakeKernel::hidepid(&HostKernel).on_pidfd_info(Support::Refused(rustix::io::Errno::ACCESS));
+    let err = front_placement(&spawn_kernel(hiding), || Ok(HIGH)).expect_err("a hidden /proc refuses");
+    let crate::error::Error::Unsupported { detail, .. } = &err else {
+        panic!("expected Unsupported, got {err:?}")
+    };
+    let refused = format!(
+        "PIDFD_GET_INFO was refused ({})",
+        std::io::Error::from_raw_os_error(libc::EACCES)
     );
+    assert!(detail.contains(&refused), "{detail}");
+    assert!(detail.contains("hidepid"), "{detail}");
+    assert!(detail.contains("before anything is spawned"), "{detail}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::ENOENT), "{err:?}");
+}
+
+/// Every read of a leaf is the compound, decided by its own answers: a leaf whose first read asked
+/// `PIDFD_GET_INFO` and was answered as a kernel without it (a filter on that thread) places a later
+/// read by the ioctl when it answers present (another thread's ask showed it).
+///
+/// Mutant: the first read's answer is kept (the second read is placed by `/proc`, outside the leaf).
+#[skuld::test]
+fn a_leaf_whose_first_read_was_answered_absent_places_a_later_read_by_the_ioctl_when_it_answers() {
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_info(Support::Absent);
+    let (leaf, _dir) = stand_in_subtree(None);
+    let pidfd = own_pidfd();
+    let pid = std::process::id();
+    let first = leaf.holds(&kernel, pid, Some(pidfd.as_fd()));
+    assert!(!first.expect("the first read is placed by /proc"));
+    let _shown = kernel.state_pidfd_info(Support::Present(Ok(HIGH)));
+    let second = leaf.holds(&kernel, pid, Some(pidfd.as_fd()));
     assert!(
-        unreaped[0].contains(&std::io::Error::from_raw_os_error(libc::EIO).to_string()),
-        "{unreaped:?}"
+        second.expect("the ioctl places the second read"),
+        "the id is the leaf's"
     );
 }
 
-/// Once an earlier pidfd has kept that the kernel has `PIDFD_GET_INFO`, a host that refuses the ioctl
-/// does not refuse a front: the kept answer decides, and nothing is asked.
+/// A read of a leaf whose id is known, with its ask of `PIDFD_GET_INFO` refused (a filter on this
+/// thread), places the task through `/proc` in the same read.
 ///
-/// Mutant: the placement asks the kernel whatever it keeps (the refused ask refuses the front).
+/// Mutant: a refused ask is the read's error when the leaf's id is known.
 #[skuld::test]
-fn once_pidfd_info_is_kept_a_refused_ioctl_does_not_refuse_the_front(#[fixture(pidfd_get_info)] _group: &Group) {
-    let kept = HostKernel.pidfd_info(own_pidfd().as_fd());
-    assert!(matches!(kept, Support::Present(Ok(_))), "{kept:?}");
-    let placement = where_pidfd_info_is_refused(|| {
-        front_placement(&spawn_kernel(HostKernel), || Ok(HIGH)).map_err(|e| format!("{e:?}"))
-    });
-    assert_eq!(placement, Ok(()));
-}
-
-/// A placement whose ask of `PIDFD_GET_INFO` is refused answers the refusing errno: the refusal says
-/// nothing of where the task is, so `/proc` is not read in its place.
-///
-/// Mutant: a refused ask reads as a kernel without `PIDFD_GET_INFO` (the task is placed by `/proc`).
-#[skuld::test]
-fn a_placement_whose_pidfd_info_is_refused_answers_the_errno() {
+fn a_known_id_leaf_whose_pidfd_info_ask_is_refused_places_by_proc() {
+    let (leaf, _dir) = stand_in_subtree(None);
     let held = own_pidfd();
-    let read =
-        where_pidfd_info_is_refused(|| super::pidfd_cgroup_id(&HostKernel, held.as_fd()).map_err(|e| e.raw_os_error()));
-    assert_eq!(read, Err(Some(libc::EACCES)));
+    let pid = std::process::id();
+    let placed = where_pidfd_info_is_refused(|| {
+        leaf.holds(&HostKernel, pid, Some(held.as_fd()))
+            .map_err(|e| format!("{e:?}"))
+    });
+    assert_eq!(placed, Ok(false), "this process is not in the stand-in leaf");
 }
 
 /// Without `PIDFD_GET_INFO`, a `/proc` that shows a process this one may not trace makes fronts
@@ -891,7 +851,7 @@ fn a_refused_views_errors_carry_the_refusals_chain() {
     };
     said_all(crate::error::said(&super::view_unreadable(7, why)));
 
-    let Err(unreadable) = super::probe_placement(&spawn_kernel(kernel), false) else {
+    let Err(unreadable) = super::probe_placement(&spawn_kernel(kernel.on_pidfd_info(Support::Absent))) else {
         panic!("a refused view reads no cgroup");
     };
     said_all(crate::error::said(&super::refusal(unreadable)));
@@ -912,8 +872,8 @@ fn a_refused_view_is_a_refusal_where_it_is_read() {
         crate::error::said(&err)
     );
 
-    match super::probe_placement(&spawn_kernel(kernel), false) {
-        Err(super::Unreadable::Refused(refusal)) => {
+    match super::probe_placement(&spawn_kernel(kernel.on_pidfd_info(Support::Absent))) {
+        Err(super::Unplaced::Proc(_, super::Unreadable::Refused(refusal))) => {
             assert!(refusal.requirement().contains("requires openat2"), "{refusal:?}");
         }
         other => panic!("a refused view reads no cgroup, and is the refusal: {other:?}"),
@@ -1404,10 +1364,6 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
 
     fn pidfd_info(&self, _pidfd: std::os::fd::BorrowedFd<'_>) -> crate::identity::Support {
         crate::identity::Support::Absent
-    }
-
-    fn pidfd_info_kept(&self) -> Option<bool> {
-        None
     }
 
     fn send_with_group_flag(

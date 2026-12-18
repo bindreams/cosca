@@ -43,14 +43,13 @@ pub(crate) struct FakeKernel<'a> {
     /// How many times `pidfs_ino` has been asked, whoever answered.
     pidfs_ino_calls: AtomicUsize,
     peeks: Mutex<WaitRows>,
-    /// What every peek answers when no row of `peeks` does.
-    every_peek: Option<Result<Option<Record>, Errno>>,
     consumes: Mutex<WaitRows>,
     host_pidfs: Capability<Result<bool, Errno>>,
     pidfs_kept: Capability<Option<bool>>,
     pidfd_info: Capability<Support>,
-    pidfd_info_kept: Capability<Option<bool>>,
     pidfd_group_signal: Capability<bool>,
+    /// What the first group send answers, before `pidfd_group_signal` answers the rest.
+    first_pidfd_group_signal: Mutex<Option<bool>>,
 }
 
 /// A capability's stated answer, for every ask. `None`: not stated.
@@ -228,13 +227,12 @@ impl<'a> FakeKernel<'a> {
             opened: Mutex::new(Vec::new()),
             pidfs_ino_calls: AtomicUsize::new(0),
             peeks: Mutex::new(Vec::new()),
-            every_peek: None,
             consumes: Mutex::new(Vec::new()),
             host_pidfs: Mutex::new(None),
             pidfs_kept: Mutex::new(None),
             pidfd_info: Mutex::new(None),
-            pidfd_info_kept: Mutex::new(None),
             pidfd_group_signal: Mutex::new(None),
+            first_pidfd_group_signal: Mutex::new(None),
         }
     }
 
@@ -261,17 +259,20 @@ impl<'a> FakeKernel<'a> {
         state_capability(&self.pidfd_info, answer)
     }
 
-    /// [`pidfd_info_kept`](Kernel::pidfd_info_kept) answers `kept`: `None` is a kernel that has
-    /// kept no answer yet.
-    pub(crate) fn on_pidfd_info_kept(self, kept: Option<bool>) -> Self {
-        *self.pidfd_info_kept.lock().expect("no panic holds the capability") = Some(kept);
-        self
-    }
-
     /// The kernel keeps `present` as whether it takes `PIDFD_SIGNAL_PROCESS_GROUP`: every send with the
     /// flag is made, and its answer is its own, or none is, and the group goes by its number.
     pub(crate) fn on_pidfd_group_signal(self, present: bool) -> Self {
         *self.pidfd_group_signal.lock().expect("no panic holds the capability") = Some(present);
+        self
+    }
+
+    /// The first send with `PIDFD_SIGNAL_PROCESS_GROUP` answers as [`on_pidfd_group_signal`](Self::on_pidfd_group_signal)
+    /// would with `present`; every later one as that states.
+    pub(crate) fn on_first_pidfd_group_signal(self, present: bool) -> Self {
+        *self
+            .first_pidfd_group_signal
+            .lock()
+            .expect("no panic holds the capability") = Some(present);
         self
     }
 
@@ -295,13 +296,6 @@ impl<'a> FakeKernel<'a> {
             .lock()
             .expect("no panic holds the rows")
             .push((pid, answer));
-        self
-    }
-
-    /// Every peek, through any pidfd, that no [`on_peek`](Self::on_peek) row answers answers `answer`:
-    /// for a child whose pid the test cannot learn before the call under test waits on it.
-    pub(crate) fn on_every_peek(mut self, answer: Result<Option<Record>, Errno>) -> Self {
-        self.every_peek = Some(answer);
         self
     }
 
@@ -827,7 +821,7 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno> {
-        match take_wait_row(&self.peeks, pidfd).or(self.every_peek) {
+        match take_wait_row(&self.peeks, pidfd) {
             Some(answer) => answer,
             None => self.real("a peek").peek(pidfd),
         }
@@ -844,12 +838,13 @@ impl Kernel for FakeKernel<'_> {
         ask_capability(&self.pidfd_info, || self.real("pidfd_info").pidfd_info(pidfd))
     }
 
-    fn pidfd_info_kept(&self) -> Option<bool> {
-        ask_capability(&self.pidfd_info_kept, || self.real("pidfd_info_kept").pidfd_info_kept())
-    }
-
     fn send_with_group_flag(&self, flagged: &mut dyn FnMut() -> GroupSent) -> Option<GroupSent> {
-        let stated = *self.pidfd_group_signal.lock().expect("no panic holds the capability");
+        let first = self
+            .first_pidfd_group_signal
+            .lock()
+            .expect("no panic holds the capability")
+            .take();
+        let stated = first.or(*self.pidfd_group_signal.lock().expect("no panic holds the capability"));
         match stated {
             Some(present) => present.then(flagged),
             None => self.real("send_with_group_flag").send_with_group_flag(flagged),

@@ -29,7 +29,7 @@ thread_local! {
     static BEFORE_SWEEP_REMOVE: std::cell::RefCell<Option<WalkHook>> = const { std::cell::RefCell::new(None) };
     static AFTER_DRAIN_WARN: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
     static WALK_FAILURE: std::cell::RefCell<Option<WalkFailure>> = const { std::cell::RefCell::new(None) };
-    static PIDFD_INFO_FAILS: Cell<Option<i32>> = const { Cell::new(None) };
+    static PIDFD_INFO_FAILS: Cell<Option<(i32, Option<u32>)>> = const { Cell::new(None) };
     static PROBE_DUMPABLE: Cell<bool> = const { Cell::new(false) };
     static PROBE_SETUP_FAILS: Cell<Option<(super::reach::SetupStep, i32)>> = const { Cell::new(None) };
     static PROBE_ENDS: std::cell::RefCell<Vec<super::reach::ProbeEnd>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -159,7 +159,16 @@ pub(crate) fn fail_pidfd_info() -> FailPidfdInfo {
 
 /// [`fail_pidfd_info`] with `errno` in place of `EIO`.
 pub(crate) fn fail_pidfd_info_with(errno: i32) -> FailPidfdInfo {
-    PIDFD_INFO_FAILS.with(|f| f.set(Some(errno)));
+    PIDFD_INFO_FAILS.with(|f| f.set(Some((errno, None))));
+    FailPidfdInfo(())
+}
+
+/// [`fail_pidfd_info_with`] for the pidfds that name the process `pid` only: a read of another
+/// task's place, such as a member the leaf lists, is answered as it is. A task a read of whose place
+/// fails is placed or found exited by its own state, so a test that must not depend on that state
+/// fails only the reads it is about.
+pub(crate) fn fail_pidfd_info_of(pid: u32, errno: i32) -> FailPidfdInfo {
+    PIDFD_INFO_FAILS.with(|f| f.set(Some((errno, Some(pid)))));
     FailPidfdInfo(())
 }
 
@@ -172,9 +181,29 @@ impl Drop for FailPidfdInfo {
     }
 }
 
-/// The errno `PIDFD_GET_INFO` is made to fail with, if it is.
-pub(crate) fn pidfd_info_fails() -> Option<i32> {
-    PIDFD_INFO_FAILS.with(Cell::get)
+/// The errno the `PIDFD_GET_INFO` of `pidfd` is made to fail with, if it is: for every pidfd, or for
+/// those that name the one process a [`fail_pidfd_info_of`] guard was given. A pidfd whose target
+/// was reaped names none.
+pub(crate) fn pidfd_info_fails(pidfd: std::os::fd::BorrowedFd<'_>) -> Option<i32> {
+    let (errno, only) = PIDFD_INFO_FAILS.with(Cell::get)?;
+    let Some(only) = only else {
+        return Some(errno);
+    };
+    match pidfd_target(pidfd) {
+        Ok(crate::identity::PidfdTarget::Pid(pid)) => (pid == only).then_some(errno),
+        Ok(crate::identity::PidfdTarget::Reaped) => None,
+        Err(why) => panic!("the pid of a pidfd whose PIDFD_GET_INFO is scoped to pid {only} was not read: {why:?}"),
+    }
+}
+
+/// What the host's `/proc` says `pidfd` names.
+fn pidfd_target(
+    pidfd: std::os::fd::BorrowedFd<'_>,
+) -> Result<crate::identity::PidfdTarget, crate::identity::ViewUnreadable> {
+    use crate::identity::{pidfd_pid_in, HostKernel, ProcDir};
+    ProcDir::open()
+        .map_err(crate::identity::ViewUnreadable::from)
+        .and_then(|dir| pidfd_pid_in(&HostKernel, &dir, pidfd))
 }
 
 /// While the guard lives, the placement probe's child forked from this thread stays dumpable, as
@@ -502,13 +531,11 @@ pub(crate) type MemberTerm = (Option<u32>, crate::send_log::Via, i32);
 /// route is the syscall's own, and a pidfd's pid is read from its fdinfo.
 pub(crate) fn record_member_term(sys: crate::containment::unix::Sys<'_>, pid: u32, signo: i32) {
     use crate::containment::unix::Sys;
-    use crate::identity::{pidfd_pid_in, HostKernel, PidfdTarget, ProcDir};
+    use crate::identity::PidfdTarget;
     use crate::send_log::Via;
     let entry = match sys {
         Sys::Pidfd(pidfd, _) => {
-            let pid = ProcDir::open()
-                .map_err(crate::identity::ViewUnreadable::from)
-                .and_then(|dir| pidfd_pid_in(&HostKernel, &dir, pidfd))
+            let pid = pidfd_target(pidfd)
                 .map_err(|why| {
                     log::debug!(
                         "record_member_term: the pidfd's pid was not read: {report}",

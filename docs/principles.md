@@ -236,15 +236,15 @@ reissued. So a tree call, a drop and a failed spawn's cleanup (a spawn that fail
 read, an elevated spawn that cannot finish, an abandoned spawn whose cgroup leaf did not take its
 root) still kill the group of a reaped root while it has a member, whoever reaped the root, and
 send nothing once it has none; that signal-0 send is also the check before each send by the
-group's number. Whether the kernel has the flag is one fact, kept from the first group send through
-a pidfd that shows it: that send is its own ask, and a kernel answering it `EINVAL` has no flag, so
-the same call takes the route below 6.9; a refused send shows nothing and is only that send's
-answer. Each path takes the route that fact names, and that route's error is its answer: a
-failed group send or signal-0 probe through the pidfd is never retried by the number. A signal-0
+group's number. No answer about the flag is kept: each group send is the compound, a send through
+the pidfd and, where that is answered `EINVAL` (a kernel below 6.9 answers so, and so does a filter
+on the sending thread), the same signal by the number with its check. The next send asks the pidfd
+again, whatever an earlier send of the call or another thread has seen. Any other answer of the
+pidfd send is that send's answer: a failed group send or signal-0 probe through the pidfd is never
+retried by the number. A signal-0
 probe that fails (the kernel answers `EPERM` for a group whose every member is another user's) says
 nothing of the group, so the root's state answers that check, as below 6.9. Below 6.9 each
-path keeps its own rule, chosen by that fact; once the fact is kept, an `EINVAL` is only the answer
-of the send that met it. A tree call, a drop
+path keeps its own rule. A tree call, a drop
 and the cleanup of an elevated spawn that cannot finish send by the group's number, checked against
 the root's state, and send nothing once that check fails. The
 cleanup of an abandoned spawn does the same while its child is unreaped, and sends the group of a

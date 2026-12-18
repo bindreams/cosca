@@ -676,9 +676,9 @@ fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
 /// `signo` to the process group `root`'s process leads, through its pidfd (a pidfd, or a `/proc/<pid>`
 /// directory, which the kernel takes as one) with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group
 /// exactly, where `root`'s kernel takes the flag (Linux 6.9+): the kernel's answer, whatever it is.
-/// `None` where it does not: nothing was sent through the pidfd, and the group goes by its number. The
-/// send is its own ask ([`Kernel::send_with_group_flag`]): a first send the kernel answers `EINVAL`
-/// shows a kernel without the flag, and is `None`.
+/// `None` where it answers `EINVAL`, as a kernel without the flag or a filter on this thread does: this
+/// send goes by the group's number, and the next send asks again. Each send is its own ask
+/// ([`Kernel::send_with_group_flag`]); nothing is kept between sends.
 #[cfg(target_os = "linux")]
 pub(crate) fn group_send(
     root: crate::containment::root::RootPidfd<'_>,

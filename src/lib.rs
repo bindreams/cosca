@@ -185,11 +185,11 @@
 //!   before 6.9, and on 6.9+ no `/proc` at all.
 //! - `ioctl(PIDFD_GET_INFO)` (6.13) reads the cgroup of a process to place it: an elevated command's
 //!   front, and each process cosca places in a cgroup (a member it lists or signals, one a
-//!   `cgroup.kill` reached). A refusal when an elevated command's front is placed at spawn is
-//!   [`Error::Unsupported`](error::Error::Unsupported) naming `PIDFD_GET_INFO`, until this process
-//!   has learned whether the kernel has the ioctl (a refusal teaches nothing). A refusal when a member is placed is [`Error::Io`](error::Error::Io) with the errno once
-//!   the leaf's cgroup id is known, and a placement by `/proc` before it. Before 6.13 the process's
-//!   `/proc/<pid>/cgroup` is read instead.
+//!   `cgroup.kill` reached). Each read is the ioctl and, where it is answered as a kernel without it
+//!   (before 6.13, or a seccomp filter) or refused, the process's `/proc/<pid>/cgroup`: nothing an
+//!   earlier read answered is kept. An elevated command's front is checked at spawn the same way: a
+//!   `/proc` that fails too refuses the spawn, [`Error::Unsupported`](error::Error::Unsupported) naming
+//!   both.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
 //!   and does not start the program. Windows has none. It needs `/proc` mounted: it reaches cosca's socket through
 //!   `/proc/thread-self/fd`. Without it the shim refuses, saying so, and the program is not started.

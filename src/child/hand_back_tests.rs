@@ -580,11 +580,11 @@ mod in_a_cgroup {
 
     use super::{assert_front_handed_back, refuse_the_kill, warns_since};
     use crate::child::front_cgroup_tests::{cgroup_dir_of, in_cgroup, move_out_of_its_leaf, SUDO};
-    use crate::child::front_kill_tests::{cat, spawn_as};
+    use crate::child::front_kill_tests::{cat, spawn_as, spawn_as_over};
     use crate::child::owned::teardown::Disposition;
     use crate::child::Child;
     use crate::error::ChildFate;
-    use crate::identity::Existence;
+    use crate::identity::{Existence, FakeKernel, HostKernel};
     use crate::os_process::fake::ReapAnswer;
     use crate::test_child::{tear_down_holding, Console};
     use crate::test_groups::{cgroup, Group};
@@ -708,18 +708,21 @@ mod in_a_cgroup {
 
     /// A front whose place cannot be read is not known to have been reached by the leaf's kill: the
     /// look saw it running (scripted, as on a kernel before 6.19, where the leaf's kill ends it
-    /// first), so it is handed back.
+    /// first), so it is handed back. The place is read by `PIDFD_GET_INFO`, then by `/proc` where
+    /// that did not place it: both fail.
     ///
     /// Mutant: an unreadable place is `Unknown`, which hands nothing back.
     #[skuld::test]
     fn a_front_whose_place_cannot_be_read_is_handed_back(#[fixture(cgroup)] _group: &Group) {
         crate::log_capture::install();
-        let (mut child, stdin) = spawn_as(in_cgroup(cat()), SUDO);
+        let kernel = std::sync::Arc::new(FakeKernel::over(&HostKernel));
+        let (mut child, stdin) = spawn_as_over(in_cgroup(cat()), SUDO, std::sync::Arc::clone(&kernel));
         let id = child.id().expect(crate::test_child::IDENTITY_READ);
         child.proc.script_over(|fake| fake.reaps([ReapAnswer::Running]));
         let mark = crate::log_capture::mark();
 
         let (fate, handed_back) = {
+            let _hidden = kernel.hide_every_pid_cgroup();
             let _unreadable = crate::containment::cgroup::fault::fail_pidfd_info();
             tear_down_holding(child, stdin, Disposition::HandBack)
         };

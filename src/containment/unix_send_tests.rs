@@ -232,6 +232,46 @@ fn kill_group_sends_by_the_number_on_a_kernel_without_the_group_flag() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
 }
 
+/// A group send answered `EINVAL` on the flag goes by the number, and nothing of it is kept for the next
+/// send: a kill whose first send went by the group's number sends its next send, the check's signal-0
+/// probe, through the pidfd when the kernel accepts the flag then (another thread's send showed it, and
+/// this thread's filter answered the first so). Here the kernel is stated to answer the first send as a
+/// kernel without the flag and every later one with it.
+///
+/// Mutant: the call keeps the first send's route (the probe goes by no pidfd, so the check cannot say the
+/// group has a member through it).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_kill_whose_first_send_went_by_the_number_sends_its_next_send_through_the_pidfd(
+    #[fixture(pidfd_group_signal)] _group: &Group,
+) {
+    use std::os::fd::AsFd as _;
+    let kernel = crate::identity::FakeKernel::over(&crate::identity::HostKernel)
+        .on_pidfd_group_signal(true)
+        .on_first_pidfd_group_signal(false);
+    let (mut child, stdin, _) = group_of_three();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(child.id());
+    let root = StatedRoot::unreaped().with_pidfd(pidfd.as_fd(), &kernel);
+    let capture = crate::send_log::Capture::start();
+    kill_group(child.id() as i32, Some(&root), &mut super::KillReach::default()).expect("kill_group on an owned group");
+    let steps = capture.group_steps_with_probes();
+    drop(stdin);
+
+    assert_eq!(
+        steps.get(..3),
+        Some(
+            &[
+                GroupStep::Check,
+                GroupStep::Group(Route::Pidfd, 0),
+                GroupStep::Group(Route::Number, libc::SIGKILL)
+            ][..]
+        ),
+        "{steps:?}"
+    );
+    let status = child.wait().expect("reap the leader");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+}
+
 /// `kill_group` of a fresh group of three over the host's kernel, on a thread of its own under the
 /// seccomp filter `deny` installs: its answer, the group's steps, and the leader's status.
 #[cfg(target_os = "linux")]
@@ -263,16 +303,16 @@ fn kill_a_group_on_a_filtered_thread(
     (killed, steps, status)
 }
 
-/// A first group send that the kernel answers `EINVAL` shows a kernel without
-/// `PIDFD_SIGNAL_PROCESS_GROUP` (one before 6.9 checks the flags before anything else): the same call
-/// sends by the group's number, after a check, and the answer is kept, so a later send goes by the
-/// number with nothing through the pidfd. Here a seccomp filter answers the group's `SIGKILL` so.
+/// A group send that the kernel answers `EINVAL` goes by the group's
+/// number, after a check (a kernel before 6.9 checks the flags before anything else): that call's
+/// route, and nothing is kept. Here a seccomp filter on
+/// one thread answers the group's `SIGKILL` so, on a kernel that takes the flag.
 ///
-/// Mutants: the `EINVAL` is that send's own answer (nothing reaches the group); the answer is not kept
-/// (the later send goes through the pidfd first).
+/// Mutants: the `EINVAL` is that send's own answer (nothing reaches the group); the answer is kept
+/// (the later send goes by the number).
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_first_group_send_answered_einval_goes_by_the_number_and_keeps_the_kernel_without_the_flag() {
+fn a_group_send_answered_einval_goes_by_the_number_and_keeps_nothing(#[fixture(pidfd_group_signal)] _group: &Group) {
     let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {
         crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EINVAL);
     });
@@ -297,10 +337,53 @@ fn a_first_group_send_answered_einval_goes_by_the_number_and_keeps_the_kernel_wi
     let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {});
     assert!(killed.is_ok(), "{killed:?}, {steps:?}");
     assert_eq!(
-        steps.get(..2),
-        Some(&[GroupStep::Check, GroupStep::Group(Route::Number, libc::SIGKILL)][..]),
-        "the kept answer sends by the number: {steps:?}"
+        steps.first(),
+        Some(&GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
+        "nothing was kept: {steps:?}"
     );
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+}
+
+/// A group send answered `EINVAL` goes by the group's number after another call's send answered present,
+/// as it does before one: nothing is kept, so no call's answer depends on what another thread has seen.
+/// Here an unfiltered call's send shows the flag, then a seccomp filter on another thread answers the
+/// group's `SIGKILL` `EINVAL`.
+///
+/// Mutant: once a send has answered present, an `EINVAL` is that send's own answer (nothing reaches the
+/// group).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_send_answered_einval_after_another_send_answered_present_still_goes_by_the_number(
+    #[fixture(pidfd_group_signal)] _group: &Group,
+) {
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {});
+    assert!(killed.is_ok(), "{killed:?}, {steps:?}");
+    assert_eq!(
+        steps.first(),
+        Some(&GroupStep::Group(Route::Pidfd, libc::SIGKILL)),
+        "the flag was shown: {steps:?}"
+    );
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+
+    let (killed, steps, status) = kill_a_group_on_a_filtered_thread(|| {
+        crate::test_seccomp::deny_group_signal_on_this_thread(Some(libc::SIGKILL), libc::EINVAL);
+    });
+    assert!(
+        killed.is_ok(),
+        "the group was killed by its number: {killed:?}, {steps:?}"
+    );
+    assert_eq!(
+        steps.get(..3),
+        Some(
+            &[
+                GroupStep::Group(Route::Pidfd, libc::SIGKILL),
+                GroupStep::Check,
+                GroupStep::Group(Route::Number, libc::SIGKILL)
+            ][..]
+        ),
+        "{steps:?}"
+    );
+    assert_each_send_by_number_follows_its_check(&steps);
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
 }
 

@@ -124,9 +124,9 @@ pub(crate) fn check_number(root: Option<&dyn Root>) -> Result<(), NotItsGroup> {
 /// Linux: whether the root's group still has a member, zombies included, from a signal-0 send through
 /// the root's pidfd with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group exactly whoever reaped
 /// the root. While it has one, its number is still its own: the kernel does not reissue a pid that is
-/// any process's group id. `Ok(None)` where the root's kernel does not take the flag
-/// ([`group_send`](crate::containment::unix::group_send)), or the root has no pidfd, and everywhere
-/// but Linux: the root's state answers. `Err`: the probe failed with an errno that says nothing of the
+/// any process's group id. `Ok(None)` where the send is answered as a kernel without the flag (before
+/// 6.9, or a filter on this thread; [`group_send`](crate::containment::unix::group_send)), or the root
+/// has no pidfd, and everywhere but Linux: the root's state answers. `Err`: the probe failed with an errno that says nothing of the
 /// group (the kernel gives `EPERM` for a group whose every member is another user's, and a seccomp
 /// filter may give it for any group).
 #[cfg(target_os = "linux")]

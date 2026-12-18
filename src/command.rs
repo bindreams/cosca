@@ -786,10 +786,12 @@ impl Command {
     /// A `sudo` or `doas` front in a cgroup is killed through the cgroup alone, and whether that kill
     /// reached it is read after it (see [`Child::kill`](crate::Child::kill)): on Linux 6.13 and
     /// later by its pidfd's cgroup id, looked for in the cgroup and the cgroups under it, which the
-    /// elevated program may make; by `/proc/<pid>/cgroup` otherwise. Before 6.13 the spawn checks
+    /// elevated program may make; by `/proc/<pid>/cgroup` otherwise. Where the spawn finds that
+    /// ioctl absent (before 6.13) or refused (a seccomp filter on the spawning thread), it checks
     /// first that `/proc` shows the cgroup of a process this one may not trace, as it may not trace
     /// a front. Where it does not (a `/proc` mounted with `hidepid`, or one of an outer pid
-    /// namespace), the spawn returns [`Error::Unsupported`] before anything is spawned.
+    /// namespace), the spawn returns [`Error::Unsupported`], naming the ioctl's answer too, before
+    /// anything is spawned.
     ///
     /// The cgroup kill reaches every process still in the cgroup or under it. A process root moved
     /// out of it (as `sudo systemd-run --scope` does) is not killed, and cosca cannot see it: an

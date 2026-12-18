@@ -48,8 +48,9 @@ pub(crate) struct ChildHandle<'a> {
 /// Linux: `SIGKILL`, through a root's pidfd, the root's process group while the group has a member,
 /// where `kernel` takes `PIDFD_SIGNAL_PROCESS_GROUP` (6.9+;
 /// [`group_send`](crate::containment::unix::group_send)). `pid` only labels the log. `Err` is why
-/// nothing killed the group, whose members may be left running: a kernel without the flag is sent
-/// nothing, as the group's number may name another group, and a kill the kernel refused is its errno.
+/// nothing killed the group, whose members may be left running: a send answered as a kernel without
+/// the flag (before 6.9, or a filter on this thread) sends nothing, as the group's number may name
+/// another group, and a kill the kernel refused is its errno.
 #[cfg(target_os = "linux")]
 pub(crate) fn kill_group_through_pidfd(
     kernel: &dyn crate::identity::Kernel,
@@ -72,7 +73,8 @@ pub(crate) fn kill_group_through_pidfd(
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum GroupUnkilled {
-    /// The kernel has no `PIDFD_SIGNAL_PROCESS_GROUP` (before 6.9): nothing was sent.
+    /// `PIDFD_SIGNAL_PROCESS_GROUP` was answered as a kernel without it (before 6.9, or a filter on this
+    /// thread): nothing was sent.
     NoFlag,
     /// The kernel refused the kill with this errno.
     Refused(nix::errno::Errno),

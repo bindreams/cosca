@@ -5,6 +5,7 @@ use rustix::process::{getpid, Pid, PidfdFlags};
 
 use super::{group_flag_shown, pidfd_info_cgroup_id, pidfd_info_support, GroupSent, HostKernel, Kernel, Support};
 use crate::test_child::{await_member_ready, member_command, StdChild};
+use crate::test_groups::{pidfd_get_info, Group};
 
 /// A child leading a group of its own, held on its stdin, and its pidfd: what a capability's call
 /// on a child's pidfd is made on.
@@ -161,14 +162,17 @@ fn a_refused_pidfd_info_ask_answers_its_errno_and_is_not_kept() {
     assert_eq!(HostKernel.pidfd_info(pidfd.as_fd()), on_the_child);
 }
 
-/// Once a host keeps a kernel with `PIDFD_GET_INFO`, an ask answered `ENOTTY` or `EINVAL` (a seccomp
-/// filter on the asking thread) is refused with that errno, and the kept answer stands.
+/// An ask answered `ENOTTY` or `EINVAL` (here a seccomp filter's on the asking thread) is `Absent`,
+/// whether or not another ask has answered present (`ESRCH`, an answer only a kernel with the ioctl
+/// gives): it is that ask's own answer, and a later ask reads the kernel again.
 ///
-/// Mutant: the errno reads as a kernel without the ioctl (`Absent`).
+/// Mutant: an earlier present answer turns the unknown-ioctl answer into a refusal (`Refused`).
 #[skuld::test]
-fn once_pidfd_info_is_kept_an_unknown_ioctl_answer_is_that_asks_refusal() {
+fn an_unknown_ioctl_answer_is_that_asks_whether_or_not_another_ask_answered_present(
+    #[fixture(pidfd_get_info)] _group: &Group,
+) {
     let (_leader, pidfd) = group_leader();
-    let ask_answered = |errno: i32| {
+    let filtered = |errno: i32| {
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -179,63 +183,15 @@ fn once_pidfd_info_is_kept_an_unknown_ioctl_answer_is_that_asks_refusal() {
                 .expect("the filtered thread")
         })
     };
-    // `ESRCH`, a task already reaped, is an answer only a kernel with the ioctl gives.
-    assert_eq!(ask_answered(libc::ESRCH), Support::Present(Err(Errno::SRCH)));
-    assert_eq!(HostKernel.pidfd_info_kept(), Some(true));
-    assert_eq!(ask_answered(libc::ENOTTY), Support::Refused(Errno::NOTTY));
-    assert_eq!(ask_answered(libc::EINVAL), Support::Refused(Errno::INVAL));
-    assert_eq!(HostKernel.pidfd_info_kept(), Some(true));
-}
-
-/// A host that keeps a kernel without `PIDFD_GET_INFO` says so once, at debug: a later ask reads the
-/// kept answer and logs nothing.
-///
-/// Mutants: nothing is logged; each answer read as absent is logged.
-#[skuld::test]
-fn keeping_a_kernel_without_pidfd_info_is_logged_once_at_debug() {
-    crate::log_capture::install();
-    let (_leader, pidfd) = group_leader();
-    let mark = crate::log_capture::mark();
-    let answers = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                // What a kernel before 6.13 answers.
-                crate::test_seccomp::deny_ioctl_on_this_thread(super::PIDFD_GET_INFO_VER0 as u32, libc::ENOTTY);
-                [
-                    HostKernel.pidfd_info(pidfd.as_fd()),
-                    HostKernel.pidfd_info(pidfd.as_fd()),
-                ]
-            })
-            .join()
-            .expect("the filtered thread")
-    });
-    assert_eq!(answers, [Support::Absent, Support::Absent]);
+    assert_eq!(filtered(libc::ENOTTY), Support::Absent);
+    assert_eq!(filtered(libc::ESRCH), Support::Present(Err(Errno::SRCH)));
+    assert_eq!(filtered(libc::ENOTTY), Support::Absent);
+    assert_eq!(filtered(libc::EINVAL), Support::Absent);
+    let on_the_child = pidfd_info_support(pidfd_info_cgroup_id(pidfd.as_fd()));
     assert_eq!(
-        crate::log_capture::levels_since(mark, "PIDFD_GET_INFO"),
-        [log::Level::Debug],
-        "{:?}",
-        crate::log_capture::records_since(mark, "PIDFD_GET_INFO")
-    );
-}
-
-/// A host that keeps a kernel without `PIDFD_SIGNAL_PROCESS_GROUP` says so once, at debug: a refusal
-/// keeps nothing and logs nothing, and a later send reads the kept answer.
-///
-/// Mutants: nothing is logged; each answer read as absent is logged.
-#[skuld::test]
-fn keeping_a_kernel_without_the_group_flag_is_logged_once_at_debug() {
-    use nix::errno::Errno as Nix;
-    crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    assert_eq!(
-        host_group_sends(&[Err(Nix::EPERM), Err(Nix::EINVAL), Ok(())]),
-        [(true, Some(Err(Nix::EPERM))), (true, None), (false, None)]
-    );
-    assert_eq!(
-        crate::log_capture::levels_since(mark, "PIDFD_SIGNAL_PROCESS_GROUP"),
-        [log::Level::Debug],
-        "{:?}",
-        crate::log_capture::records_since(mark, "PIDFD_SIGNAL_PROCESS_GROUP")
+        HostKernel.pidfd_info(pidfd.as_fd()),
+        on_the_child,
+        "a later ask reads the kernel"
     );
 }
 
@@ -274,33 +230,32 @@ fn host_group_sends(answers: &[GroupSent]) -> Vec<(bool, Option<GroupSent>)> {
         .collect()
 }
 
-/// The host keeps what the first send that shows it says: a refused send is its own answer and keeps
-/// nothing; a send the kernel answers `EINVAL` keeps a kernel without the flag, and is `None`; from
-/// then on no send is made.
+/// A send answered `EINVAL` is `None` for that call alone (the group goes by its number), whether or not an
+/// earlier send answered present: nothing is kept, so the next send is made and its answer is its own. A
+/// refused send is its own answer.
 ///
-/// Mutants: a refusal is kept as a kernel without the flag; the `EINVAL` is that send's own answer; the
-/// kernel's answer is not kept.
+/// Mutants: an `EINVAL` after a present answer is that send's own answer; the `EINVAL` is kept (a later
+/// send is not made); a refusal is read as `EINVAL`.
 #[skuld::test]
-fn a_first_group_send_answered_einval_keeps_the_kernel_without_the_flag_and_a_refusal_keeps_nothing() {
+fn a_group_send_answered_einval_is_none_whatever_an_earlier_send_answered() {
     use nix::errno::Errno as Nix;
     assert_eq!(
-        host_group_sends(&[Err(Nix::EPERM), Err(Nix::EINVAL), Ok(())]),
-        [(true, Some(Err(Nix::EPERM))), (true, None), (false, None)]
-    );
-}
-
-/// Once a send showed the flag, each send is made and its answer is its own, an `EINVAL` included.
-///
-/// Mutants: the answer is not kept (the `EINVAL` keeps a kernel without the flag); a kept flag still
-/// reads an `EINVAL` as a kernel without it.
-#[skuld::test]
-fn once_a_group_send_showed_the_flag_each_sends_answer_is_its_own() {
-    use nix::errno::Errno as Nix;
-    assert_eq!(
-        host_group_sends(&[Err(Nix::ESRCH), Err(Nix::EINVAL), Ok(())]),
+        host_group_sends(&[
+            Err(Nix::EPERM),
+            Err(Nix::EINVAL),
+            Ok(()),
+            Err(Nix::EINVAL),
+            Err(Nix::ESRCH),
+            Err(Nix::EINVAL),
+            Ok(())
+        ]),
         [
+            (true, Some(Err(Nix::EPERM))),
+            (true, None),
+            (true, Some(Ok(()))),
+            (true, None),
             (true, Some(Err(Nix::ESRCH))),
-            (true, Some(Err(Nix::EINVAL))),
+            (true, None),
             (true, Some(Ok(())))
         ]
     );

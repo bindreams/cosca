@@ -445,15 +445,16 @@ pub(crate) struct FrontWithMember {
     pub(crate) stdout: PipeReader,
 }
 
-/// Spawns a [`FrontWithMember`], once the member has said its pid.
-pub(crate) fn spawn_front_with_member() -> FrontWithMember {
+/// Spawns a [`FrontWithMember`] over `kernel`, the one the spawn and its boxes ask, once the member
+/// has said its pid.
+pub(crate) fn spawn_front_with_member(kernel: impl crate::identity::Kernel + Send + 'static) -> FrontWithMember {
     let (member_reader, member_stdin) = std::io::pipe().expect("pipe");
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["sh", "-c", FRONT_WITH_MEMBER_SH]);
     cmd.stdout(Stdio::pipe_out()).expect("stdout pipe");
     cmd.stderr(Stdio::from_file(std::fs::File::from(OwnedFd::from(member_reader))))
         .expect("stderr");
-    let (mut child, stdin) = spawn_as(in_cgroup(cmd), SUDO);
+    let (mut child, stdin) = spawn_as_over(in_cgroup(cmd), SUDO, kernel);
     let mut line = Vec::new();
     let mut stdout = child.stdout().expect("stdout pipe");
     let mut byte = [0u8; 1];
@@ -542,26 +543,32 @@ impl FrontDrop {
 /// exit reads (the second after its place read failed).
 const PEEKS_TO_THE_REACH_CHECK: usize = 4;
 
-/// The failure of the place read from the leaf's kill write on, for a drop that cannot tell from
-/// it whether the kill reached the front. The front reads as running ([`FrontDrop::reads_running`]).
-fn fail_the_place_read_from_the_kill(unreadable: &Unreadable) -> Box<dyn std::any::Any> {
+/// The failure of the front `front`'s place read from the leaf's kill write on, for a drop that
+/// cannot tell from it whether the kill reached the front: the ask of `PIDFD_GET_INFO` through a
+/// pidfd of the front answers `ESRCH`, the task's exit, which a place read returns as its error and
+/// does not place by `/proc` after. The reads of the leaf's other members are not made to fail: a
+/// member the kill ended a moment before is placed by its id whether or not it has exited yet, so no
+/// read answers by that timing. Nothing else is made to fail, so what the leaf records of the
+/// front's place before its `rmdir`, by `/proc`, survives for the look that follows. The front reads
+/// as running ([`FrontDrop::reads_running`]).
+fn fail_the_place_read_from_the_kill(unreadable: &Unreadable, front: u32) -> Box<dyn std::any::Any> {
     use crate::containment::cgroup::fault;
 
     Box::new(fault::set_before_kill_write({
         let unreadable = unreadable.clone();
-        move || unreadable.hold(fault::fail_pidfd_info())
+        move || unreadable.hold(fault::fail_pidfd_info_of(front, libc::ESRCH))
     }))
 }
 
 /// What a drop that keeps its leaf armed does with a front in the leaf: the leaf's kill ends the
 /// front and every other member, the drop reaps the front (a later `waitid` on its pidfd finds
 /// nothing to wait for), says so at `debug` with how it died, and never says the front is left
-/// running. `fault` arms whatever made the drop's own look at the front fail. Returns how many
-/// slow-teardown warns the drop made.
+/// running. `fault` arms, given the front's pid, whatever made the drop's own look at the front
+/// fail. Returns how many slow-teardown warns the drop made.
 #[track_caller]
 fn assert_drop_kills_the_leaf_and_reaps_the_front(
     drop_of: FrontDrop,
-    fault: impl FnOnce(&Unreadable) -> Box<dyn std::any::Any>,
+    fault: impl FnOnce(&Unreadable, u32) -> Box<dyn std::any::Any>,
 ) -> usize {
     crate::log_capture::install();
     let FrontWithMember {
@@ -570,7 +577,7 @@ fn assert_drop_kills_the_leaf_and_reaps_the_front(
         member_stdin,
         member,
         mut stdout,
-    } = spawn_front_with_member();
+    } = spawn_front_with_member(HostKernel);
     child.policy = drop_of.policy;
     let front = pidfd_of(child.pid());
     let pid = child.pid();
@@ -606,7 +613,7 @@ fn assert_drop_kills_the_leaf_and_reaps_the_front(
     });
     let mark = crate::log_capture::mark();
     let warns = slow_warns_during(|| {
-        let _fault = fault(&unreadable);
+        let _fault = fault(&unreadable, pid);
         drop(child);
         unreadable.release();
     });
@@ -636,8 +643,11 @@ fn assert_drop_kills_the_leaf_and_reaps_the_front(
 /// "the drop disarms the leaf" (the front survives), "the drop does not reap".
 #[skuld::test]
 fn cgroup_a_drop_whose_placement_read_fails_kills_the_leaf_and_reaps_the_front(#[fixture(cgroup)] _group: &Group) {
-    assert_drop_kills_the_leaf_and_reaps_the_front(FrontDrop::awaiting_the_front(), |_| {
-        Box::new(crate::containment::cgroup::fault::fail_pidfd_info())
+    assert_drop_kills_the_leaf_and_reaps_the_front(FrontDrop::awaiting_the_front(), |_, front| {
+        Box::new(crate::containment::cgroup::fault::fail_pidfd_info_of(
+            front,
+            libc::ESRCH,
+        ))
     });
 }
 
@@ -727,19 +737,20 @@ fn cgroup_a_drops_look_at_a_front_its_leaf_killed_warns_past_its_spawns_threshol
     assert_eq!(warns, 1);
 }
 
-/// The same front whose place cannot be read (its pidfd's cgroup id fails) is not called running,
-/// nor waited for: one warning says where it is cannot be read. Mutant: "an unreadable place is
-/// taken for running".
+/// The same front whose place cannot be read (its pidfd's cgroup id fails, and so does the `/proc`
+/// read that places it where that ask is refused) is not called running, nor waited for: one warning
+/// says where it is cannot be read. Mutant: "an unreadable place is taken for running".
 #[skuld::test]
 fn cgroup_a_drop_that_cannot_place_a_front_does_not_call_it_running(#[fixture(cgroup)] _group: &Group) {
     crate::log_capture::install();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
     let FrontWithMember {
         mut child,
         stdin,
         member_stdin,
         member,
         mut stdout,
-    } = spawn_front_with_member();
+    } = spawn_front_with_member(Arc::clone(&kernel));
     let pid = child.pid();
     let release = release_after_cgroup_kill((stdin, member_stdin));
     release.observe(pid);
@@ -747,6 +758,7 @@ fn cgroup_a_drop_that_cannot_place_a_front_does_not_call_it_running(#[fixture(cg
     child.proc.script_over(|fake| fake.reaps([ReapAnswer::Running]));
     let mark = crate::log_capture::mark();
     {
+        let _hidden = kernel.hide_every_pid_cgroup();
         let _unreadable = crate::containment::cgroup::fault::fail_pidfd_info();
         drop(child);
     }
@@ -777,7 +789,7 @@ fn cgroup_drop_of_a_front_outside_its_leaf_leaves_it_running_and_kills_the_rest(
         member_stdin,
         member,
         mut stdout,
-    } = spawn_front_with_member();
+    } = spawn_front_with_member(HostKernel);
     let pid = child.pid();
     move_out_of_its_leaf(pid);
     // The member is released as the kill returns (see [`KillRelease`]), the front at the wait a drop
@@ -1611,11 +1623,7 @@ fn cgroup_a_killed_front_is_placed_in_its_leaf_by_its_pidfd(
 /// Without `PIDFD_GET_INFO` (before 6.13) the place is read through `/proc`, with the same answers.
 #[skuld::test]
 fn cgroup_without_pidfd_info_a_front_is_placed_through_proc(#[fixture(cgroup)] _group: &Group) {
-    let without_pidfd_info = || {
-        FakeKernel::over(&HostKernel)
-            .on_pidfd_info(crate::identity::Support::Absent)
-            .on_pidfd_info_kept(None)
-    };
+    let without_pidfd_info = || FakeKernel::over(&HostKernel).on_pidfd_info(crate::identity::Support::Absent);
     let (killed, stdin) = spawn_as_over(in_cgroup(cat()), SUDO, without_pidfd_info());
     let pid = killed.pid();
     let release = release_after_cgroup_kill(stdin);
@@ -1699,11 +1707,7 @@ fn cgroup_a_front_under_its_leaf_is_placed_by_its_path_and_unplaced_when_proc_hi
     #[fixture(cgroup)] _group: &Group,
 ) {
     // So that on a kernel with `PIDFD_GET_INFO` too the place is read through `/proc`.
-    let kernel = Arc::new(
-        FakeKernel::over(&HostKernel)
-            .on_pidfd_info(crate::identity::Support::Absent)
-            .on_pidfd_info_kept(None),
-    );
+    let kernel = Arc::new(FakeKernel::over(&HostKernel).on_pidfd_info(crate::identity::Support::Absent));
     let (child, _stdin) = spawn_as_over(in_cgroup(cat()), SUDO, Arc::clone(&kernel));
     let pid = child.pid();
     move_under_its_leaf(pid);
@@ -1941,18 +1945,14 @@ fn spawn_under_hidepid(cmd: &mut Command) -> Result<(), crate::error::Error> {
 
 /// [`spawn_under_hidepid`] on a kernel with no `PIDFD_GET_INFO`.
 fn spawn_under_hidepid_without_pidfd_info(cmd: &mut Command) -> Result<(), crate::error::Error> {
-    let kernel = FakeKernel::hidepid(&HostKernel)
-        .on_pidfd_info(crate::identity::Support::Absent)
-        .on_pidfd_info_kept(None);
+    let kernel = FakeKernel::hidepid(&HostKernel).on_pidfd_info(crate::identity::Support::Absent);
     Ok(crate::child::spawn::spawn_with(cmd, kernel).map(drop)?)
 }
 
 /// Spawns `cmd` over a kernel with no `PIDFD_GET_INFO`, as before 6.13: a front is placed through
 /// `/proc`.
 fn spawn_without_pidfd_info(cmd: &mut Command) -> Result<crate::Child, crate::error::Error> {
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_info(crate::identity::Support::Absent)
-        .on_pidfd_info_kept(None);
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_info(crate::identity::Support::Absent);
     Ok(crate::child::spawn::spawn_with(cmd, kernel)?)
 }
 

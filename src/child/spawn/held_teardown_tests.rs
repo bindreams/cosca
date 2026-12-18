@@ -16,6 +16,7 @@ use crate::child::owned::OwnedChild;
 use crate::containment::cgroup::{fault, PlacedAtRemoval, Subtree, Swept};
 use crate::elevation::front::Front;
 use crate::error::{ChildFate, Error};
+use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
 use crate::log_capture::warns_since;
 use crate::os_process::child::{ExitRecord, Foreign, KillRefusal};
 use crate::os_process::fake::{failed_signal, FakeProcess, ReapAnswer};
@@ -26,12 +27,13 @@ fn held_front(script: impl FnOnce(FakeProcess) -> FakeProcess) -> (OwnedChild, c
     held_owned_blocker_reporting(crate::child::front_kill_tests::sudo_report(), script)
 }
 
-/// A subtree of a leaf with id 7, killed through, which places a task by its pidfd's cgroup id.
+/// A subtree of a leaf with id 7 and a path, killed through, which places a task by its pidfd's
+/// cgroup id, and by `/proc` where that ask is refused.
 fn killed_subtree() -> Subtree {
     Subtree::new(
         Some(7),
         None,
-        None,
+        Some("/leaf".to_owned()),
         Swept::default(),
         PlacedAtRemoval::default(),
         crate::containment::cgroup::test_support::kill_record(true),
@@ -76,13 +78,18 @@ fn a_front_whose_look_failed_is_handed_back_and_the_error_says_so() {
 }
 
 /// A front whose place cannot be read is handed back, and the error says where it is cannot be read.
+/// The place is read by `PIDFD_GET_INFO`, then by `/proc` where that did not place it: both fail.
 ///
 /// Mutants: `PlaceUnreadable` maps to `LeftUnreaped`, which words a front that is not placed;
 /// the front reads as not a front, so the teardown kills and waits for it.
 #[skuld::test]
 fn a_front_whose_place_cannot_be_read_is_handed_back_and_the_error_says_so() {
     let record = ExitRecord::Status(std::process::ExitStatus::default());
-    let (owned, stdin) = held_front(|f| f.reaps([ReapAnswer::Running, ReapAnswer::Exited(record)]));
+    let unreadable_proc = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Err(libc::EIO));
+    let (owned, stdin) = held_front(|f| {
+        f.reaps([ReapAnswer::Running, ReapAnswer::Exited(record)])
+            .with_kernel(spawn_kernel(unreadable_proc))
+    });
     let pid = owned.pid().expect("the held child has a pid");
     let subtree = killed_subtree();
 

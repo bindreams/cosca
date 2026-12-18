@@ -555,11 +555,11 @@ impl Child {
     ///
     /// **A reap after the look.** All of this is decided on one look at the root. A
     /// [`wait`](Child::wait) on another thread consumes nothing, so it cannot free the root's number.
-    /// Only a reaper outside the handle can. Whether the kernel has `PIDFD_SIGNAL_PROCESS_GROUP`
-    /// (Linux 6.9+) is kept from the first group send that shows it, and chooses the route: with it a
-    /// process group's signal goes through the root's pidfd, which names the group exactly, whoever
-    /// reaps the root, and a send through it that fails is the call's answer, never retried by the
-    /// group's number (a first send answered `EINVAL` shows a kernel without the flag). Each send by
+    /// Only a reaper outside the handle can. A process group's signal goes through the root's
+    /// pidfd with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+), which names the group exactly, whoever reaps
+    /// the root, and a send through it that fails is the call's answer, never retried by the group's
+    /// number, except one answered `EINVAL` (a kernel without the flag, or a filter on the sending
+    /// thread): that send goes by the number, and nothing is kept for a later call. Each send by
     /// the group's number (the `killpg` below 6.9 and on macOS, and the leader's signal) checks the
     /// root again right before it. Each member's resend opens the member by its identity, then
     /// checks the root, which shows the listing named the root's group, then sends through the

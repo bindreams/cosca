@@ -240,10 +240,6 @@ impl Kernel for PauseKernel<'_> {
         self.inner.pidfd_info(pidfd)
     }
 
-    fn pidfd_info_kept(&self) -> Option<bool> {
-        self.inner.pidfd_info_kept()
-    }
-
     fn send_with_group_flag(
         &self,
         flagged: &mut dyn FnMut() -> crate::identity::GroupSent,

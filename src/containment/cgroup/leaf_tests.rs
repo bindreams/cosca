@@ -4060,7 +4060,9 @@ fn cgroup_terminate_reports_a_member_whose_place_and_exit_cannot_be_read(#[fixtu
 /// A placement that fails while the exit cannot be read either fails with the placement's own
 /// `io::Error` as the error's source, so its OS code is reachable by walking `source()`; the exit
 /// read's failure is in the detail, and the error's own text does not repeat the placement's.
-/// Unprivileged: the placement is refused by a fault, with an errno other than the exit read's.
+/// Unprivileged: the placement is a compound, `PIDFD_GET_INFO` then `/proc`, and it fails where
+/// both do: the ask is refused by a fault with `EIO`, the `/proc` read with `EMFILE`, and the
+/// exit read with `EBADF`, so each code names the step it came from.
 ///
 /// Mutants: the two failures are folded into one new `io::Error` with no OS code; the detail repeats
 /// the placement's error.
@@ -4069,30 +4071,32 @@ fn cgroup_terminate_reports_a_member_whose_place_and_exit_cannot_be_read(#[fixtu
 fn a_failed_placement_whose_exit_read_fails_too_keeps_its_os_code_as_the_source() {
     use crate::containment::cgroup::fault::{fail_pidfd_info, fail_terminate, TerminateStep};
     use crate::containment::cgroup::test_support::kill_record;
+    use crate::identity::{FakeKernel, HostKernel};
 
     let subtree = crate::containment::cgroup::Subtree::new(
         Some(7),
         None,
-        None,
+        Some("/leaf".to_owned()),
         crate::containment::cgroup::Swept::default(),
         crate::containment::cgroup::PlacedAtRemoval::default(),
         kill_record(true),
     );
     let pidfd = rustix::process::pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty())
         .expect("pidfd_open");
+    let unreadable_proc = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Err(libc::EMFILE));
     let _placement = fail_pidfd_info();
     let _exit = fail_terminate(TerminateStep::Exited, libc::EBADF);
 
     let result = super::placed_or_exited(
         pidfd.as_fd(),
-        subtree.holds(&crate::identity::HostKernel, std::process::id(), Some(pidfd.as_fd())),
+        subtree.holds(&unreadable_proc, std::process::id(), Some(pidfd.as_fd())),
     );
 
     let err = match result {
         Err(err) => err,
         Ok(_) => panic!("neither the place nor the exit could be read"),
     };
-    assert_eq!(crate::error::first_os_code(&err), Some(libc::EIO), "{err:?}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EMFILE), "{err:?}");
     let own = err.to_string();
     assert!(own.contains("its placement and its exit could not be read"), "{own}");
     assert!(!own.contains("process containment failed"), "{own}");
@@ -4111,7 +4115,7 @@ fn a_failed_placement_whose_exit_read_fails_too_keeps_its_os_code_as_the_source(
         panic!("expected Several, got {source:?}");
     };
     let codes: Vec<_> = both.iter().map(|e| crate::error::first_os_code(&**e)).collect();
-    assert_eq!(codes, [Some(libc::EIO), Some(libc::EBADF)]);
+    assert_eq!(codes, [Some(libc::EMFILE), Some(libc::EBADF)]);
 }
 
 /// A placement refused while its member is alive stays the `Unsupported` it was: the member is not
@@ -4151,7 +4155,8 @@ fn a_refused_placement_of_a_live_member_is_returned_as_unsupported() {
 }
 
 /// A member whose placement fails while it is alive got no `SIGTERM`, and the message names the OS's
-/// error once.
+/// error once. The placement is a compound, `PIDFD_GET_INFO` then `/proc`, and fails where both do:
+/// the ask is refused by a fault, and the leaf's `/proc` read of the member fails with `EMFILE`.
 ///
 /// Mutant: the message renders the error through the report, which prints an `io::Error`'s text twice.
 #[cfg(target_os = "linux")]
@@ -4159,24 +4164,24 @@ fn a_refused_placement_of_a_live_member_is_returned_as_unsupported() {
 fn a_member_whose_placement_fails_is_named_with_the_os_text_once() {
     use crate::containment::cgroup::fault::fail_pidfd_info;
     use crate::containment::cgroup::test_support::kill_record;
+    use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
 
     let subtree = crate::containment::cgroup::Subtree::new(
         Some(7),
         None,
-        None,
+        Some("/leaf".to_owned()),
         crate::containment::cgroup::Swept::default(),
         crate::containment::cgroup::PlacedAtRemoval::default(),
         kill_record(true),
     );
+    let unreadable_proc = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Err(libc::EMFILE));
     let _placement = fail_pidfd_info();
     // A live child of this test, blocked on its stdin: the member the row names, reaped below.
     let mut child = blocker();
 
-    let result = crate::containment::cgroup::CgroupLeaf::placeholder_for_test().terminate_member(
-        child.id(),
-        &subtree,
-        crate::signal::Signal::Term,
-    );
+    let result = crate::containment::cgroup::CgroupLeaf::placeholder_for_test()
+        .asking_for_test(spawn_kernel(unreadable_proc))
+        .terminate_member(child.id(), &subtree, crate::signal::Signal::Term);
 
     drop(child.stdin.take());
     let status = child.wait().expect("reap the member");
@@ -4192,10 +4197,10 @@ fn a_member_whose_placement_fails_is_named_with_the_os_text_once() {
     else {
         panic!("a member that could not be placed is an Unassessable with its cause: {unsent:?}");
     };
-    assert_eq!(detail.matches("(os error 5)").count(), 0, "{detail}");
+    assert_eq!(detail.matches("(os error 24)").count(), 0, "{detail}");
     assert!(detail.contains(&format!("pid {}", child.id())), "{detail}");
     let message = crate::error::said(&**cause);
-    assert_eq!(message.matches("(os error 5)").count(), 1, "{message}");
+    assert_eq!(message.matches("(os error 24)").count(), 1, "{message}");
 }
 
 /// A listed member that has exited and is not yet reaped is not signalled, and is no failure: it

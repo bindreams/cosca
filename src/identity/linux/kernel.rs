@@ -74,17 +74,12 @@ pub(crate) trait Kernel: Sync {
 
     /// `pidfd`'s cgroup id by `PIDFD_GET_INFO` (Linux 6.13+), with whether the kernel has the ioctl: the
     /// read is the ask. The host asks on the pidfd the caller reads through, so the ask needs no
-    /// `pidfd_open`; once it keeps that the kernel has no `PIDFD_GET_INFO`, it makes no call.
+    /// `pidfd_open`. Each call is its own ask, and nothing an earlier one showed changes its answer.
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support;
 
-    /// The answer [`pidfd_info`](Self::pidfd_info) keeps for this host, if one is kept: whether the
-    /// kernel has `PIDFD_GET_INFO`. `None` until an ask is answered. Makes no call.
-    fn pidfd_info_kept(&self) -> Option<bool>;
-
     /// Runs `flagged`, a `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (6.9+), and returns its
-    /// answer; `None` where the kernel lacks the flag (the group goes by its number, and `flagged` was
-    /// not run, or its `EINVAL` is dropped). The first answer that shows the flag is kept
-    /// ([`group_flag_shown`]).
+    /// answer; `None` when its `EINVAL` is that of a kernel without the flag (the group then goes by its
+    /// number). Each call is its own ask, and nothing an earlier one showed changes its answer.
     fn send_with_group_flag(&self, flagged: &mut dyn FnMut() -> GroupSent) -> Option<GroupSent>;
 }
 
@@ -103,18 +98,14 @@ pub(crate) enum Support {
     Refused(Errno),
 }
 
-/// The real kernel. A capability is kept from the first definitive answer; a refusal is that call's
-/// answer and is never kept (a policy may refuse one pidfd and not another).
+/// The real kernel. `pidfd_info` and `send_with_group_flag` keep nothing: a call answered with the errno
+/// of a kernel without the capability (`EINVAL`, `ENOTTY`) takes the route of a kernel without it for
+/// that call alone, whoever else has shown the capability, since a filter on one thread answers so too.
+/// A refusal is that call's answer (a policy may refuse one pidfd and not another).
 pub(crate) struct HostKernel;
 
 /// Whether [`HostKernel::pidfs_ino`]'s kernel hands out pidfds on pidfs, once a read answered.
 static PIDFS: OnceLock<bool> = OnceLock::new();
-
-/// Whether [`HostKernel::pidfd_info`]'s kernel has it, once it answered.
-static PIDFD_INFO: OnceLock<bool> = OnceLock::new();
-
-/// Whether [`HostKernel::send_with_group_flag`]'s kernel takes the flag, once a send showed it.
-static PIDFD_GROUP_SIGNAL: OnceLock<bool> = OnceLock::new();
 
 /// `PIDFD_GET_INFO` for the first version of `struct pidfd_info` (`PIDFD_INFO_SIZE_VER0` bytes): `_IOWR(PIDFS_IOCTL_MAGIC
 /// = 0xFF, 11, ...)` of `linux/pidfd.h`. libc's own `PIDFD_GET_INFO` encodes `size_of::<libc::pidfd_info>()`, which a
@@ -252,57 +243,21 @@ impl Kernel for HostKernel {
     }
 
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support {
-        if PIDFD_INFO.get() == Some(&false) {
-            return Support::Absent;
-        }
         let read = pidfd_info_cgroup_id(pidfd);
         let answer = pidfd_info_support(read);
-        let present = match answer {
-            Support::Present(_) => true,
-            Support::Absent => false,
-            Support::Refused(_) => return answer,
-        };
-        let kept = *PIDFD_INFO.get_or_init(|| {
-            if !present {
-                log::debug!(
-                    "identity::linux: this kernel has no PIDFD_GET_INFO (before Linux 6.13), so a task's cgroup is read through /proc"
-                );
-            }
-            present
-        });
-        // `kept` beside an absent answer: an earlier or concurrent ask kept the ioctl, so this ask's
-        // `ENOTTY` or `EINVAL` (a seccomp filter on this thread) is its own refusal.
-        match read {
-            Err(errno) if kept && !present => Support::Refused(errno),
-            _ => answer,
+        if answer == Support::Absent {
+            log::debug!("PIDFD_GET_INFO answered as a kernel without it ({read:?}): this ask's answer");
         }
-    }
-
-    fn pidfd_info_kept(&self) -> Option<bool> {
-        PIDFD_INFO.get().copied()
+        answer
     }
 
     fn send_with_group_flag(&self, flagged: &mut dyn FnMut() -> GroupSent) -> Option<GroupSent> {
-        match PIDFD_GROUP_SIGNAL.get() {
-            Some(false) => return None,
-            Some(true) => return Some(flagged()),
-            None => {}
-        }
         let sent = flagged();
-        let Some(shown) = group_flag_shown(sent) else {
-            return Some(sent);
-        };
-        let kept = *PIDFD_GROUP_SIGNAL.get_or_init(|| {
-            if !shown {
-                log::debug!(
-                    "identity::linux: this kernel has no PIDFD_SIGNAL_PROCESS_GROUP (before Linux 6.9), so a process group is signalled by its number"
-                );
-            }
-            shown
-        });
-        // `kept` beside `!shown` is a concurrent first send that kept the flag: this send's `EINVAL` is
-        // then its own answer, as for any later send.
-        (shown || kept).then_some(sent)
+        if group_flag_shown(sent) == Some(false) {
+            log::debug!("the flagged send answered EINVAL: this call goes by number");
+            return None;
+        }
+        Some(sent)
     }
 }
 
@@ -344,7 +299,6 @@ forward_kernel! {
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn consume(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support;
-    fn pidfd_info_kept(&self) -> Option<bool>;
     fn send_with_group_flag(&self, flagged: &mut dyn FnMut() -> GroupSent) -> Option<GroupSent>;
 }
 

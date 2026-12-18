@@ -896,8 +896,8 @@ fn spawn_reported(
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
             let _ = never_ran;
-            // Linux, where the kernel has `PIDFD_SIGNAL_PROCESS_GROUP`: the group the root may have left
-            // members in, whoever reaped the root.
+            // Linux, where `PIDFD_SIGNAL_PROCESS_GROUP` is not answered as a kernel without it (before 6.9,
+            // or a filter on this thread): the group the root may have left members in, whoever reaped the root.
             #[cfg(target_os = "linux")]
             let group_kill_failure = if front.is_none() {
                 kill_group_before_teardown(&prepared, handle, &mut why)
@@ -2234,7 +2234,7 @@ pub(crate) fn settle_before_teardown(
 
 /// Linux: kill the process group of a failed spawn's root before its teardown, as
 /// [`Prepared::kill_group_before_attach`](crate::containment::Prepared::kill_group_before_attach)
-/// decides. A group nothing killed (a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`, one that could not
+/// decides. A group nothing killed (`PIDFD_SIGNAL_PROCESS_GROUP` answered as a kernel without it, one that could not
 /// be asked, a refused kill) is owed to `why`, the teardown's one warn, which says the group's
 /// members may be left running, and is a failure of the teardown, returned for the error's
 /// `cleanup`. Not for an elevation front, which is sent nothing.
@@ -2271,10 +2271,12 @@ pub(crate) fn refused_group_kill_failure(
     Failures::collect([failure])
 }
 
-/// Why a kernel before Linux 6.9 kills no process group of a failed spawn.
+/// Why a failed spawn's process group was killed by no one: the group send was answered as a kernel
+/// without the flag.
 #[cfg(target_os = "linux")]
-const NO_GROUP_FLAG: &str = "the kernel has no PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9), so nothing was sent to \
-                             the group, whose number may name another group";
+const NO_GROUP_FLAG: &str = "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
+                             filter on this thread), so nothing was sent to the group, whose number may name \
+                             another group";
 
 /// Owes `why` the process group of `pid`'s root that nothing killed through its pidfd, for
 /// `unkilled`'s reason, which says the group's members may be left running. `reaped`: the root was
