@@ -245,6 +245,7 @@ use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
+use crate::child::spawn::windows_raw::SpawnEnv;
 use crate::child::spawn::{resolve_identity, windows_identity_or_keep, Classify, Diagnosis, SpawnFailure};
 use crate::containment::Attachment;
 use crate::elevation::plan::Transition;
@@ -386,11 +387,13 @@ fn elevated_params(argv: &[OsString]) -> Result<Vec<u16>, Error> {
 // Both the sync (`spawn_elevated`) and async spawn arms route an elevated `Command` here.
 pub(crate) fn launch_runas(
     cmd: &Command,
+    env: &SpawnEnv,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<RunasOutcome, SpawnFailure> {
     launch_runas_with_host(
         cmd,
+        env,
         &Host::detect(&request_facts(cmd), None, cmd.lookup_policy(), is_elevated()),
         policy,
         kernel,
@@ -435,7 +438,10 @@ pub(crate) enum RunasStep {
 /// leg of that hypothetical, fall through the planner and issue a REAL `ShellExecuteExW` with
 /// verb `runas` — raising a UAC prompt and elevating the probe program on the developer's own
 /// machine. Returning the decision instead makes that outcome unreachable from a test.
-pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error> {
+///
+/// `env` is the spawn's one reading, made before its routes split: `lpDirectory` is its
+/// [`dir`](SpawnEnv::dir), `current_dir` completed, the directory every route runs in.
+pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<RunasStep, Error> {
     // Structural config gate FIRST — privilege-independent (before the short-circuit), so
     // an already-elevated caller gets the same verdict for piped/env/contain/commandline.
     reject_unsupported_config(cmd)?;
@@ -461,9 +467,9 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // both refuse outright.
     let program_path = std::path::Path::new(program);
     crate::child::spawn::reject_batch_path(program_path)?;
-    let dir = cmd
-        .cwd()
-        .map(|d| wide_nul("working directory", d.as_os_str()))
+    let dir = env.dir()?;
+    let dir_w = dir
+        .map(|d| wide_nul("working directory", d.path.as_os_str()))
         .transpose()?;
     let params_w = elevated_params(argv)?;
     let verb_w = wide_nul("verb", OsStr::new("runas"))?;
@@ -472,8 +478,8 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
     // `shell_file` reads only the whole string's suffix, so `C:\x.bat:y.exe` passes it and only
     // the batch gate refuses the `x.bat` piece.
     shell_file::reject_elevated_program(program_path)?;
-    if let Some(dir) = cmd.cwd() {
-        shell_file::reject_percent_in_directory(dir)?;
+    if let (Some(written), Some(dir)) = (cmd.cwd(), dir) {
+        shell_file::reject_percent_in_directory(written, dir)?;
     }
 
     match host.plan(Privilege::Elevated, request_facts(cmd)) {
@@ -491,7 +497,7 @@ pub(crate) fn plan_runas(cmd: &Command, host: &Host) -> Result<RunasStep, Error>
         file_w: to_wide_nul(program.as_os_str()),
         class_w: wide_nul("class", OsStr::new("exefile"))?,
         params_w,
-        dir_w: dir,
+        dir_w,
         verb_w,
         show: runas_show_command(cmd.flags_request()),
     })))
@@ -550,11 +556,12 @@ fn untracked_failure(read_failure: windows::core::Error, torn: Torn) -> SpawnFai
 /// A failure once `ShellExecuteEx` succeeded may come after the program started.
 pub(crate) fn launch_runas_with_host(
     cmd: &Command,
+    env: &SpawnEnv,
     host: &Host,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<RunasOutcome, SpawnFailure> {
-    let launch = match plan_runas(cmd, host).not_started()? {
+    let launch = match plan_runas(cmd, env, host).not_started()? {
         RunasStep::AlreadyElevated => return Ok(RunasOutcome::AlreadyElevated),
         RunasStep::Launch(launch) => launch,
     };
@@ -643,12 +650,13 @@ pub(crate) fn adopt_launched(
 
 pub(crate) fn spawn_elevated(
     cmd: &mut Command,
+    env: &SpawnEnv,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
-    match launch_runas(&*cmd, policy, std::sync::Arc::clone(&kernel))? {
-        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, kill_on_drop, policy, kernel),
+    match launch_runas(&*cmd, env, policy, std::sync::Arc::clone(&kernel))? {
+        RunasOutcome::AlreadyElevated => spawn_already_elevated(cmd, env, kill_on_drop, policy, kernel),
         RunasOutcome::Launched { owned, id } => Ok(crate::child::Child::from_parts(
             owned,
             id,
@@ -666,6 +674,7 @@ pub(crate) fn spawn_elevated(
 /// does: from a derived command, so `cmd` keeps no report.
 fn spawn_already_elevated(
     cmd: &mut Command,
+    env: &SpawnEnv,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
@@ -676,7 +685,7 @@ fn spawn_already_elevated(
         env_ops,
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
-    crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel)
+    crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, env)
 }
 
 #[cfg(test)]

@@ -49,9 +49,10 @@
 //!   to the name, or the name as written with no base; an absolute name as written.
 //! - [`Target::dir`]: the base as given; `None` with no base, for the directory the OS reads itself.
 //!
-//! On Windows, `find` completes the base for every name, as `CreateProcessW` completes
-//! `lpCurrentDirectory`, from this process's current directory (read at most once) and its `=X:`
-//! entries:
+//! On Windows, `find` completes the base for every name, as a spawn completes `current_dir`, from
+//! this process's current directory (read at most once) and, for a drive-relative base on another
+//! drive, the `=X:` entry of the environment it is handed, by the rule
+//! [`Command::executable`](crate::Command::executable) states:
 //!
 //! - [`Target::dir`]: the completed base, always `Some`; this process's directory with no base.
 //! - [`Target::file`]: an absolute path. For a relative name it is completed against `dir`; a
@@ -64,21 +65,14 @@
 //! Each search below runs under the command's policy,
 //! [`on_lookup_error`](crate::Command::on_lookup_error) (default [`ErrorPolicy::STOP`]).
 //!
-//! On Windows, the raw `CreateProcessW` backend looks up a command's program with `find`, and runs it
-//! in the directory `find` returns, when the program is set by
-//! [`executable`](crate::Command::executable), or is `argv[0]` of a command that maps a descriptor
-//! from 3 up. An unelevated command with neither, and no
-//! [`raw_executable`](crate::Command::raw_executable), is spawned by std, which searches by its own
-//! rules, the app directory included. On Linux and macOS an unelevated spawn finds its program with
+//! On Linux and macOS an unelevated spawn finds its program with
 //! `find` over the child's environment, and elevation detects `sudo`, `doas` and `pkexec` with `find`
 //! on this process's `PATH`.
 
 // Maintainer notes.
 //
 // The one search is the private `search`, which the host's `find` drives; every spawn that searches
-// calls `find`, except that the Windows raw spawn calls its body, `windows::find_in`, with the
-// spawn's own reading of this process's environment, so its child's block and its base's `=X:` come
-// from one read. A spawn checks its command's pairs once, at its entry, and `find` checks the pairs it
+// calls `find`. A spawn checks its command's pairs once, at its entry, and `find` checks the pairs it
 // is handed. Each host's `find` first makes the name's `refusal`, before
 // it reads or completes the base, then `check_base`, which makes the refusals that depend on the base
 // before it probes the base; `search` asserts the refusals were made and reads no base. `classify`
@@ -163,11 +157,12 @@ pub struct Target {
     /// The candidate that matched. For a bare name, the file found. For a located name on POSIX, the
     /// name joined to the base, or the name as written. On Windows, an absolute path: a relative name
     /// is completed against `dir`, except that a drive-relative name on another drive is completed
-    /// from that drive's `=X:` entry or its root. It may carry an appended `.exe`, and is normalised
-    /// (`GetFullPathNameW`) when the base is verbatim.
+    /// from that drive's `=X:` entry of the environment `find` was handed, or its root. It may carry
+    /// an appended `.exe`, and is normalised (`GetFullPathNameW`) when the base is verbatim.
     pub file: PathBuf,
-    /// Windows: the base completed as a spawn completes `current_dir` (fully qualified; this
-    /// process's directory, read once, for `None`). POSIX: the base as given, nothing read; `None` is
+    /// Windows: the base completed as a spawn completes `current_dir` (fully qualified, a
+    /// drive-relative one from the `=X:` entry of the environment `find` was handed; this process's
+    /// directory, read once, for `None`). POSIX: the base as given, nothing read; `None` is
     /// the directory the OS reads itself.
     pub dir: Option<PathBuf>,
     /// How the program named the file, as [`classify`] says: a bare name's file was searched for.
@@ -184,8 +179,7 @@ pub struct Target {
 ///
 /// - A relative name is joined onto the base. On POSIX the base is read only for a relative name,
 ///   and nothing reads this process's directory. On Windows the base is completed for every name,
-///   as a spawn completes `current_dir`, from this process's directory and its environment's `=X:`
-///   entries.
+///   as a spawn completes `current_dir`, from this process's directory and `env`'s `=X:` entries.
 /// - A name with a separator is no search. On POSIX the answer is the entry a spawn hands its
 ///   launch, a directory or device included, which the launch then refuses.
 /// - On both hosts a relative name's base that is missing or not a directory is the base's own
@@ -1087,7 +1081,8 @@ fn accepted(joined: &Path, windows: bool) -> bool {
 }
 
 /// Whether `name` is rooted (`\x`) and `base` verbatim: a name Win32 completes off the base's
-/// volume, which [`check_base`] and the raw backend's completion both refuse.
+/// volume, which [`check_base`] and the completion of a working directory both refuse. (A
+/// `raw_executable()` program is put on the base's volume instead, when the base names one.)
 pub(crate) fn is_rooted_on_verbatim(name: &OsStr, base: Option<&OsStr>) -> bool {
     path_type(name) == PathType::Rooted && base.is_some_and(|b| join::is_verbatim(b.as_encoded_bytes()))
 }

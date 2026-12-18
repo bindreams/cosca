@@ -159,6 +159,13 @@ fn win_host(elevated: bool) -> crate::elevation::plan::Host {
     }
 }
 
+/// [`super::plan_runas`] for `c`, over the reading a spawn of `c` makes before its routes split
+/// ([`spawn_env`](crate::child::spawn::windows_raw::spawn_env)).
+fn plan(c: &crate::Command, host: &crate::elevation::plan::Host) -> Result<super::RunasStep, Error> {
+    let env = crate::child::spawn::windows_raw::spawn_env(c)?;
+    super::plan_runas(c, &env, host)
+}
+
 /// `prefix` + an interior NUL + `suffix` — the shape Win32 silently truncates at the NUL.
 fn nul_between(prefix: &str, suffix: &str) -> std::ffi::OsString {
     use std::os::windows::ffi::OsStringExt;
@@ -180,7 +187,7 @@ fn launch_runas_rejects_bad_config_before_the_short_circuit_regardless_of_privil
         c.args([r"C:\Windows\System32\whoami.exe"]).elevate();
         c.stdout(Stdio::pipe()).unwrap();
         assert!(
-            is_unsupported(super::plan_runas(&c, &win_host(elevated))),
+            is_unsupported(plan(&c, &win_host(elevated))),
             "piped elevated config must reject with elevated={elevated}"
         );
     }
@@ -191,7 +198,7 @@ fn commandline_elevated_is_unsupported_on_windows_regardless_of_privilege() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.commandline("whoami").elevate();
-        assert!(is_unsupported(super::plan_runas(&c, &win_host(elevated))));
+        assert!(is_unsupported(plan(&c, &win_host(elevated))));
     }
 }
 
@@ -204,14 +211,14 @@ fn an_argv_less_command_is_not_reported_as_a_commandline_command() {
     let mut by_executable = crate::test_child::command(Console::Hidden);
     by_executable.executable("x.exe").elevate();
     assert_eq!(
-        unsupported_detail(super::plan_runas(&by_executable, &win_host(false)).map(|_| ())),
+        unsupported_detail(plan(&by_executable, &win_host(false)).map(|_| ())),
         super::ARGV_REFUSALS.setter,
         "executable() only"
     );
 
     let mut bare = crate::test_child::command(Console::Hidden);
     bare.elevate();
-    match super::plan_runas(&bare, &win_host(false)) {
+    match plan(&bare, &win_host(false)) {
         Err(e @ Error::Unsupported { .. }) => {
             let msg = e.to_string();
             assert!(!msg.contains("commandline"), "none was set, got {msg}");
@@ -235,7 +242,7 @@ fn a_clean_unelevated_request_plans_a_launch() {
     // `Asked`: the plan's show command is the subject, and `no_window` would make it `SW_HIDE`.
     let mut c = crate::test_child::command(Console::Asked);
     c.args([r"C:\Windows\System32\whoami.exe", "/all"]).elevate();
-    let launch = match super::plan_runas(&c, &win_host(false)) {
+    let launch = match plan(&c, &win_host(false)) {
         Ok(super::RunasStep::Launch(launch)) => launch,
         Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
         Err(e) => panic!("a clean inherit-only request must not be refused: {e:?}"),
@@ -260,6 +267,35 @@ fn a_clean_unelevated_request_plans_a_launch() {
     assert_eq!(launch.show, SW_SHOWNORMAL);
 }
 
+/// A drive-relative `current_dir()` reaches `lpDirectory` completed, as on the unelevated routes:
+/// with no `=Q:` (an elevated command forwards no environment, and this process has none), the
+/// drive's root.
+///
+/// Mutant: `lpDirectory` is `Q:sub` as written, left for the consent launch to complete.
+#[skuld::test]
+fn a_drive_relative_current_dir_is_completed_for_the_launch() {
+    assert_eq!(
+        crate::lookup::env::EnvSnapshot::read()
+            .unwrap()
+            .var(std::ffi::OsStr::new("=Q:")),
+        None,
+        "precondition: this process has no =Q:"
+    );
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.args([r"C:\Windows\System32\whoami.exe"])
+        .current_dir("Q:sub")
+        .elevate();
+    let launch = match plan(&c, &win_host(false)) {
+        Ok(super::RunasStep::Launch(launch)) => launch,
+        Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
+        Err(e) => panic!("a drive-relative current_dir() must not be refused: {e:?}"),
+    };
+    assert_eq!(
+        launch.dir_w.map(|w| String::from_utf16(&w).unwrap()),
+        Some("Q:\\sub\0".to_owned())
+    );
+}
+
 /// A `%` in `current_dir()` is refused, whatever the caller's privilege: whether the consent
 /// launch expands it in `lpDirectory` is unmeasured.
 #[skuld::test]
@@ -269,13 +305,56 @@ fn a_percent_in_current_dir_is_refused() {
         c.args([r"C:\Windows\System32\whoami.exe"])
             .current_dir(r"C:\work\%TEMP%")
             .elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
+        match plan(&c, &win_host(elevated)) {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {}
             other => panic!(
                 "elevated={elevated}: expected Io(InvalidInput), got {:?}",
                 other.map(|_| "Ok")
             ),
         }
+    }
+}
+
+/// The `%` check judges the directory `lpDirectory` carries, the completed one: a relative or
+/// drive-relative `current_dir()` is refused when this process's cwd holds a `%`, though the value
+/// as written holds none, and the error names the value as written, the directory it completed to
+/// and where the completion took that directory from. A fully qualified value reads no directory,
+/// so its error names none. The process's cwd is read through `spawn_env_with`, so no test changes
+/// it.
+///
+/// Mutant: the gate judges `cmd.cwd()` as written, or the error names a source the completion did
+/// not read.
+#[skuld::test]
+fn a_percent_in_the_completed_current_dir_is_refused() {
+    const CWD: &str = "this process's current directory";
+    for (written, process_cwd, completed, source) in [
+        ("sub", r"C:\100%done", r"C:\100%done\sub", CWD),
+        ("Q:sub", r"Q:\100%done", r"Q:\100%done\sub", CWD),
+        (r"C:\work\..\100%", r"D:\clean", r"C:\100%", "normalised"),
+    ] {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args([r"C:\Windows\System32\whoami.exe"])
+            .current_dir(written)
+            .elevate();
+        let env =
+            crate::child::spawn::windows_raw::spawn_env_with(&c, || Ok(std::path::PathBuf::from(process_cwd))).unwrap();
+        for elevated in [false, true] {
+            let message = percent_refusal(super::plan_runas(&c, &env, &win_host(elevated)), written);
+            for part in [format!("{written:?}"), format!("{completed:?}"), source.to_owned()] {
+                assert!(message.contains(&part), "{written:?}: {message:?} lacks {part}");
+            }
+            if source != CWD {
+                assert!(!message.contains(CWD), "{written:?}: {message:?}");
+            }
+        }
+    }
+}
+
+/// The message of a `plan_runas` refusal with `InvalidInput`; panics on anything else.
+fn percent_refusal(got: Result<super::RunasStep, Error>, written: &str) -> String {
+    match got {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
+        other => panic!("{written:?}: expected Io(InvalidInput), got {:?}", other.map(|_| "Ok")),
     }
 }
 
@@ -286,7 +365,7 @@ fn a_clean_request_with_a_current_dir_plans_a_launch_in_it() {
     c.args([r"C:\Windows\System32\whoami.exe"])
         .current_dir(r"C:\Windows\Temp")
         .elevate();
-    let launch = match super::plan_runas(&c, &win_host(false)) {
+    let launch = match plan(&c, &win_host(false)) {
         Ok(super::RunasStep::Launch(launch)) => launch,
         Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
         Err(e) => panic!("a clean request with a current_dir() must not be refused: {e:?}"),
@@ -305,7 +384,7 @@ fn already_elevated_inherit_only_is_run_as_is() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([r"C:\Windows\System32\whoami.exe"]).elevate();
     assert!(matches!(
-        super::plan_runas(&c, &win_host(true)),
+        plan(&c, &win_host(true)),
         Ok(super::RunasStep::AlreadyElevated)
     ));
 }
@@ -335,7 +414,7 @@ fn assert_setter_refused(setter: &str, set: fn(&mut Command, &str), programs: &[
                 set(&mut c, program);
                 c.elevate();
                 let at = format!("elevated={elevated}, {setter}({program:?}), {what}");
-                match super::plan_runas(&c, &win_host(elevated)) {
+                match plan(&c, &win_host(elevated)) {
                     Err(Error::Unsupported {
                         op, platform, detail, ..
                     }) => {
@@ -351,7 +430,7 @@ fn assert_setter_refused(setter: &str, set: fn(&mut Command, &str), programs: &[
             env.args([program]).env("A", "1");
             set(&mut env, program);
             env.elevate();
-            let detail = unsupported_detail(super::plan_runas(&env, &win_host(elevated)).map(|_| ()));
+            let detail = unsupported_detail(plan(&env, &win_host(elevated)).map(|_| ()));
             assert!(
                 detail.contains("environment"),
                 "elevated={elevated}, {setter}({program:?}): {detail}"
@@ -392,7 +471,7 @@ fn an_extensionless_absolute_argv0_program_is_refused_on_the_consent_path() {
     for n in [r"C:\tools\setup", r"C:\tools\setup.bat.exe.lnk"] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([n]).elevate();
-        match super::plan_runas(&c, &win_host(false)) {
+        match plan(&c, &win_host(false)) {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 assert!(
                     e.to_string().contains("PATHEXT"),
@@ -411,7 +490,7 @@ fn an_extensionless_absolute_argv0_program_is_refused_on_the_consent_path() {
 fn an_extensionless_absolute_argv0_program_is_refused_when_already_elevated_too() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([r"C:\tools\setup"]).elevate();
-    assert!(is_pathext_refusal(super::plan_runas(&c, &win_host(true)).map(|_| ())));
+    assert!(is_pathext_refusal(plan(&c, &win_host(true)).map(|_| ())));
 }
 
 /// Negative control: a loadable image name still plans a launch.
@@ -421,7 +500,7 @@ fn an_absolute_argv0_exe_or_com_program_plans_a_launch() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([n]).elevate();
         assert!(
-            matches!(super::plan_runas(&c, &win_host(false)), Ok(super::RunasStep::Launch(_))),
+            matches!(plan(&c, &win_host(false)), Ok(super::RunasStep::Launch(_))),
             "{n:?} must plan a launch"
         );
     }
@@ -433,7 +512,7 @@ fn an_absolute_argv0_exe_or_com_program_plans_a_launch() {
 #[skuld::test]
 fn an_extensionless_search_program_is_refused_on_the_consent_path() {
     for (via, c) in search_commands(&[r"C:\tools\setup", "whoami"]) {
-        match super::plan_runas(&c, &win_host(false)) {
+        match plan(&c, &win_host(false)) {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 assert!(
                     e.to_string().contains("PATHEXT"),
@@ -451,7 +530,7 @@ fn an_extensionless_search_program_is_refused_on_the_consent_path() {
 fn a_search_exe_or_com_program_plans_a_launch() {
     for (via, c) in search_commands(&[r"C:\tools\setup.exe", r"C:\Windows\System32\WHOAMI.COM"]) {
         assert!(
-            matches!(super::plan_runas(&c, &win_host(false)), Ok(super::RunasStep::Launch(_))),
+            matches!(plan(&c, &win_host(false)), Ok(super::RunasStep::Launch(_))),
             "{via} must plan a launch"
         );
     }
@@ -469,7 +548,7 @@ fn a_search_batch_reached_through_normalisation_is_refused_regardless_of_privile
     ];
     for elevated in [false, true] {
         for (via, c) in search_commands(&probes) {
-            let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+            let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
             assert!(
                 detail.contains("CVE-2024-24576"),
                 "elevated={elevated}, {via}: {detail}"
@@ -685,7 +764,7 @@ fn launch_runas_refuses_a_truncating_nul_regardless_of_privilege() {
             ("lpParameters", "argument 1", &by_argument),
             ("lpDirectory", "working directory", &by_cwd),
         ] {
-            match super::plan_runas(c, &win_host(elevated)) {
+            match plan(c, &win_host(elevated)) {
                 Err(Error::Io(e)) => {
                     assert_eq!(
                         e.kind(),
@@ -727,7 +806,7 @@ fn launch_runas_refuses_a_batch_program_regardless_of_privilege() {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
             assert!(
-                is_unsupported(super::plan_runas(&c, &win_host(elevated)).map(|_| ())),
+                is_unsupported(plan(&c, &win_host(elevated)).map(|_| ())),
                 "elevated={elevated}: {probe:?} must be refused before ShellExecuteEx hands it to cmd.exe"
             );
         }
@@ -743,7 +822,7 @@ fn launch_runas_refuses_an_absolute_argv0_batch_reached_through_normalisation_re
         for probe in [r"C:\t\setup.bat.", r"C:\t\setup.bat ", r"C:\t\.bat"] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
-            let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+            let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
             assert!(
                 detail.contains("CVE-2024-24576"),
                 "elevated={elevated}, {probe:?}: {detail}"
@@ -778,7 +857,7 @@ fn a_batch_behind_a_stream_suffix_is_refused_by_the_batch_gate_the_allowlist_pas
         for elevated in [false, true] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
-            let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+            let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
             assert!(
                 detail.contains("CVE-2024-24576"),
                 "elevated={elevated}, {probe:?}: {detail}"
@@ -803,7 +882,7 @@ fn launch_runas_refuses_a_program_not_ending_in_exe_or_com() {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
             assert!(
-                is_pathext_refusal(super::plan_runas(&c, &win_host(elevated)).map(|_| ())),
+                is_pathext_refusal(plan(&c, &win_host(elevated)).map(|_| ())),
                 "elevated={elevated}: {probe:?} may be completed or dispatched by ShellExecuteEx"
             );
         }
@@ -819,7 +898,7 @@ fn launch_runas_refuses_a_program_that_is_not_fully_qualified() {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe]).elevate();
             assert!(
-                is_unsupported(super::plan_runas(&c, &win_host(elevated)).map(|_| ())),
+                is_unsupported(plan(&c, &win_host(elevated)).map(|_| ())),
                 "elevated={elevated}: {probe:?} is not fully qualified"
             );
         }
@@ -835,14 +914,14 @@ fn launch_runas_refuses_a_token_shell_execute_rewrites() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([r#""C:\tools\setup.bat""#, "a&calc"]).elevate();
         assert!(
-            is_unsupported(super::plan_runas(&c, &win_host(elevated)).map(|_| ())),
+            is_unsupported(plan(&c, &win_host(elevated)).map(|_| ())),
             "elevated={elevated}: a quote is refused"
         );
         for probe in ["file:///C:/tools/setup%2Ebat", "shell:startup", r"C:\tools\%X%"] {
             let mut c = crate::test_child::command(Console::Hidden);
             c.args([probe, "a&calc"]).elevate();
             assert!(
-                is_pathext_refusal(super::plan_runas(&c, &win_host(elevated)).map(|_| ())),
+                is_pathext_refusal(plan(&c, &win_host(elevated)).map(|_| ())),
                 "elevated={elevated}: {probe:?} is not a fully qualified image path without a quote"
             );
         }
@@ -882,7 +961,7 @@ fn nul_bearing_batch_looking_path_is_diagnosed_as_a_nul_not_a_batch_refusal() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([nul_bat.clone()]).elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
+        match plan(&c, &win_host(elevated)) {
             Err(Error::Io(e)) => {
                 assert_eq!(
                     e.kind(),
@@ -932,7 +1011,7 @@ fn a_nul_after_a_batch_extension_is_blamed_on_the_nul_not_the_batch_gate() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([bat_nul.clone(), OsString::from("a&calc")]).elevate();
-        match super::plan_runas(&c, &win_host(elevated)) {
+        match plan(&c, &win_host(elevated)) {
             Err(Error::Io(e)) => {
                 assert_eq!(
                     e.kind(),
@@ -970,7 +1049,7 @@ fn a_poisoned_program_path_is_named_before_a_poisoned_argument_or_directory() {
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
         for (other_field, c) in [("argument 1", &by_argument), ("working directory", &by_cwd)] {
-            match super::plan_runas(c, &win_host(elevated)) {
+            match plan(c, &win_host(elevated)) {
                 Err(Error::Io(e)) => {
                     assert_eq!(
                         e.kind(),
@@ -999,7 +1078,7 @@ fn the_batch_gate_is_named_before_a_poisoned_working_directory() {
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat")])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
-        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
         assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
     }
 }
@@ -1011,7 +1090,7 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([std::ffi::OsString::from(r"C:\tools\setup.bat"), nul_between("x", "y")])
             .elevate();
-        let detail = unsupported_detail(super::plan_runas(&c, &win_host(elevated)).map(|_| ()));
+        let detail = unsupported_detail(plan(&c, &win_host(elevated)).map(|_| ()));
         assert!(detail.contains("CVE-2024-24576"), "elevated={elevated}: {detail}");
     }
 }
@@ -1054,7 +1133,7 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
             raw.current_dir(&poisoned_dir);
         }
 
-        let elevated = match super::plan_runas(&elevated, &win_host(false)) {
+        let elevated = match plan(&elevated, &win_host(false)) {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => e.to_string(),
             other => panic!(
                 "{label}: elevated: expected the NUL refusal, got {:?}",
@@ -1274,8 +1353,10 @@ fn an_untracked_childs_failure_follows_how_its_teardown_ended() {
 fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["cmd", "/c", "exit", "0"]);
+    let env = crate::child::spawn::windows_raw::spawn_env(&cmd).unwrap();
     let child = super::spawn_already_elevated(
         &mut cmd,
+        &env,
         true,
         crate::child::spawn::policy::SpawnPolicy::SYNC,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
@@ -1287,4 +1368,105 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
         Some(super::ElevatedVia::AlreadyElevated)
     );
     assert!(child.wait().expect("the child exits").success());
+}
+
+/// The already-elevated route runs its child in `current_dir` as the spawn completed it, from the
+/// spawn's one read of this process's cwd: here a directory the test states, not the real cwd. The
+/// child writes its directory to a file there (`cd>where.txt`).
+///
+/// Mutant: the route hands `current_dir` on as written, so it is read against the real cwd.
+#[skuld::test]
+fn an_already_elevated_spawn_runs_in_the_completed_current_dir() {
+    use std::ffi::OsStr;
+    let process_cwd = tempfile::tempdir().unwrap();
+    let sub = process_cwd.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let shell = crate::lookup::windows::windows_system_dirs().unwrap()[0].join("cmd.exe");
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args([
+        shell.as_os_str(),
+        OsStr::new("/d"),
+        OsStr::new("/c"),
+        OsStr::new("cd>where.txt"),
+    ])
+    .current_dir("sub");
+    let env = crate::child::spawn::windows_raw::spawn_env_with(&cmd, || Ok(process_cwd.path().to_path_buf())).unwrap();
+    let child = super::spawn_already_elevated(
+        &mut cmd,
+        &env,
+        true,
+        crate::child::spawn::policy::SpawnPolicy::SYNC,
+        crate::identity::spawn_kernel(crate::identity::HostKernel),
+    )
+    .expect("an ordinary spawn");
+    assert!(child.wait().expect("the child exits").success());
+    let wrote = std::fs::read_to_string(sub.join("where.txt")).expect("the child ran in the completed directory");
+    assert_eq!(wrote.trim_end(), sub.display().to_string());
+}
+
+/// A drive-relative `current_dir()` on another drive than this process's cwd is completed from that
+/// drive's `=X:`, so a `%` there is refused too, and the error names the variable. It runs in a
+/// re-executed copy of this binary whose own `=Q:` names a directory holding a `%`, since an elevated
+/// command takes no env ops.
+///
+/// Mutant: the error names this process's current directory as the source.
+#[skuld::test]
+fn a_percent_in_a_drives_variable_is_refused_naming_it() {
+    let base = tempfile::tempdir().unwrap();
+    let drive = if base.path().to_str().unwrap()[..2].eq_ignore_ascii_case("Q:") {
+        "R:"
+    } else {
+        "Q:"
+    };
+    let var = format!("={drive}");
+    assert_eq!(
+        crate::lookup::env::EnvSnapshot::read()
+            .unwrap()
+            .var(std::ffi::OsStr::new(&var)),
+        None,
+        "precondition: this process has no {var}"
+    );
+    let percent = base.path().join("100%q");
+    std::fs::create_dir(&percent).unwrap();
+    let fixture = crate::test_child::fixture_path!(fixture_a_percent_in_a_drives_variable_is_refused_naming_it);
+    let mut cmd = crate::test_child::fixture_command(fixture);
+    cmd.env(FIXTURE_PERCENT_MARKER, base.path())
+        .env(FIXTURE_PERCENT_DRIVE, drive)
+        .env(&var, &percent)
+        .current_dir(base.path());
+    crate::test_child::run_fixture_command(fixture, cmd);
+}
+
+const FIXTURE_PERCENT_MARKER: &str = "COSCA_FIXTURE_PERCENT_IN_A_DRIVES_VARIABLE";
+const FIXTURE_PERCENT_DRIVE: &str = "COSCA_FIXTURE_PERCENT_IN_A_DRIVES_VARIABLE_DRIVE";
+
+/// The child half of [`a_percent_in_a_drives_variable_is_refused_naming_it`].
+#[skuld::test]
+fn fixture_a_percent_in_a_drives_variable_is_refused_naming_it() {
+    let Some(base) = crate::test_child::expected_cwd(FIXTURE_PERCENT_MARKER) else {
+        return; // picked up by an ordinary suite run: deliberately inert
+    };
+    let drive = std::env::var(FIXTURE_PERCENT_DRIVE).unwrap();
+    assert!(
+        !base.to_str().unwrap()[..2].eq_ignore_ascii_case(&drive),
+        "precondition: this process's cwd {base:?} is not on {drive}"
+    );
+    let written = format!("{drive}sub");
+    let completed = base.join("100%q").join("sub");
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.args([r"C:\Windows\System32\whoami.exe"])
+        .current_dir(&written)
+        .elevate();
+    let env = crate::child::spawn::windows_raw::spawn_env(&c).unwrap();
+    for elevated in [false, true] {
+        let message = percent_refusal(super::plan_runas(&c, &env, &win_host(elevated)), &written);
+        for part in [
+            format!("{written:?}"),
+            format!("{:?}", completed.display().to_string()),
+            format!("\"={drive}\""),
+        ] {
+            assert!(message.contains(&part), "{message:?} lacks {part}");
+        }
+        assert!(!message.contains("current directory"), "{message:?}");
+    }
 }

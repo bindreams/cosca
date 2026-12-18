@@ -578,6 +578,8 @@ fn spawn_unelevated_runs_a_plain_child() {
     #[cfg(windows)]
     c.args(["cmd", "/C", "exit 0"]);
     let kill_on_drop = c.kill_on_drop_flag();
+    #[cfg(windows)]
+    let env = super::windows_raw::spawn_env(&c).unwrap();
     let child = super::spawn_unelevated(
         &mut c,
         kill_on_drop,
@@ -585,6 +587,8 @@ fn spawn_unelevated_runs_a_plain_child() {
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         #[cfg(unix)]
         std::env::vars_os().collect(),
+        #[cfg(windows)]
+        &env,
     )
     .expect("spawn");
     assert!(child.wait().expect("wait").success());

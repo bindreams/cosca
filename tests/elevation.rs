@@ -617,6 +617,57 @@ fn m10_the_consent_route_child_runs_in_lp_directory(#[fixture(elevation)] _group
     );
 }
 
+/// M10's directory, completed: a relative, a drive-relative and a verbatim `current_dir` reach the
+/// consent route's child as the directory cosca completed them to, in `lpDirectory`. The launcher
+/// (`consent-spawn`) runs in a fresh directory, with its own `=Q:` naming another, so neither is the
+/// test's cwd.
+#[cfg(windows)]
+#[skuld::test]
+fn m10_the_consent_route_child_runs_in_the_completed_current_dir(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    let base = tempfile::tempdir().expect("the launcher's directory");
+    let q_dir = tempfile::tempdir().expect("the launcher's `=Q:` directory");
+    let drive = if base.path().to_str().unwrap()[..2].eq_ignore_ascii_case("Q:") {
+        "R:"
+    } else {
+        "Q:"
+    };
+    for dir in [base.path(), q_dir.path()] {
+        std::fs::create_dir(dir.join("sub")).expect("a sub directory");
+    }
+    let verbatim = format!(r"\\?\{}\sub", base.path().display());
+    for (written, want) in [
+        ("sub".to_owned(), base.path().join("sub")),
+        (format!("{drive}sub"), q_dir.path().join("sub")),
+        (verbatim, base.path().join("sub")),
+    ] {
+        let records = tempfile::tempdir().expect("a directory for the child's reports");
+        let report = records.path().join("report.txt");
+        let mut cmd = std::process::Command::new(testbin());
+        cmd.arg("consent-spawn")
+            .args([
+                report.as_os_str(),
+                records.path().join("env.bin").as_os_str(),
+                records.path().join("own-env.bin").as_os_str(),
+                std::ffi::OsStr::new(&written),
+            ])
+            .env(format!("={drive}"), q_dir.path())
+            .current_dir(base.path());
+        let out = common::output_locked(&mut cmd).expect("run consent-spawn");
+        assert!(out.status.success(), "{written:?}: consent-spawn failed: {out:?}");
+        let report = std::fs::read_to_string(&report).expect("the child's report");
+        let child_cwd = report
+            .lines()
+            .find_map(|l| l.strip_prefix("cwd="))
+            .unwrap_or_else(|| panic!("{written:?}: the child's report has no cwd line:\n{report}"));
+        assert_eq!(
+            canonical(std::path::Path::new(child_cwd)),
+            canonical(&want),
+            "{written:?}: the child did not run where cosca completed it:\n{report}"
+        );
+    }
+}
+
 // The async twin of the Windows marker test.
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]

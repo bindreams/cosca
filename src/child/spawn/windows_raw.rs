@@ -5,10 +5,10 @@
 //! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
 //! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
-//! The program and the directory it runs in come from [`crate::lookup::windows::find_in`], the body of
-//! [`crate::lookup::find`], over the spawn's own reading of this process's environment (a
-//! `raw_executable()` one from [`crate::lookup::windows::exact_with`]), and the NUL checks
-//! of every wide string the backend builds from [`crate::lookup::env`].
+//! The directory the child runs in is [`SpawnEnv::run_dir`], completed before the spawn's routes split;
+//! the program comes from [`crate::lookup::windows::find_in`] over the child's environment (a
+//! `raw_executable()` one from [`crate::lookup::windows::exact_in`]), and the NUL
+//! checks of every wide string the backend builds from [`crate::lookup::env`].
 //!
 //! # Why a handle list
 //!
@@ -62,7 +62,6 @@ pub(crate) use proc::exit_status;
 // Also used by the std route.
 pub(crate) use proc::{spawn_std, without_error_box};
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -86,7 +85,9 @@ use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, EnvSnapshot};
-use crate::lookup::windows::{exact_with, find_in, Host};
+use crate::lookup::windows::{
+    complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Origin,
+};
 use crate::lookup::Target;
 use crate::os_process::windows::WindowsProcess;
 use crate::stdio::{Fd, ResolvedStdio};
@@ -96,8 +97,10 @@ use crate::stdio::{Fd, ResolvedStdio};
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
 /// come after it started. The child has no elevation report: elevated commands never route here.
+/// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the routes split.
 pub(crate) fn spawn_raw(
     cmd: &Command,
+    spawn_env: &SpawnEnv,
     fds: BTreeMap<Fd, ResolvedStdio>,
     kill_on_drop: bool,
     policy: SpawnPolicy,
@@ -107,8 +110,7 @@ pub(crate) fn spawn_raw(
     // path still errors loudly (CVE-2024-24576) rather than surfacing as a spawn failure.
     reject_batch_program(cmd).not_started()?;
 
-    let spawn_env = spawn_env(cmd).not_started()?;
-    let target = target(cmd, &spawn_env).not_started()?;
+    let target = target(cmd, spawn_env).not_started()?;
     debug_assert_no_nul_wide("program image", target.file.as_os_str());
     let mut cmdline = raw_program_and_line(cmd).not_started()?; // each token NUL-checked
     cmdline.push(0);
@@ -124,7 +126,7 @@ pub(crate) fn spawn_raw(
     let plan = crate::command::flags::windows_spawn(
         &req,
         *cmd.flags_request(),
-        spawn_env.is_root,
+        spawn_env.is_root(),
         crate::command::flags::SpawnBackend::Raw,
     )
     .not_started()?;
@@ -194,7 +196,7 @@ pub(crate) fn spawn_raw(
     // (Strongest root) or the TreeWalk/Delegated mechanism exactly as the std path does.
     let prepared = crate::containment::Prepared {
         mode: req.mode,
-        is_root: spawn_env.is_root,
+        is_root: spawn_env.is_root(),
         // From the COMPOSED word, which carries the caller's flags as well as the containment
         // decision: a derivation reading only the containment half would report an in-process
         // route for a child this spawn deliberately put in another console.
@@ -267,24 +269,116 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
     Ok(crt_fds::encode(&entries))
 }
 
-/// The environment-derived inputs of a raw spawn, all from ONE read of this process's environment, so
-/// the child's block, the `PATH` and `=X:` entries its program is found by, the `=X:` entry that
-/// completes a drive-relative `current_dir`, and the containment decision cannot see different ones.
+/// What a Windows spawn reads of this process once, before its routes split: the environment, the
+/// child's environment made from it, and the directory the child runs in. Every route takes these
+/// from here, so no two steps of one spawn see different readings. The uncontained std route, which
+/// std hands this process's environment again at `CreateProcessW`, also gets the `=X:` its directory
+/// was completed from ([`apply_to_std`](Self::apply_to_std)).
 pub(crate) struct SpawnEnv {
-    /// This process's environment as read for this spawn.
-    pub(crate) snapshot: EnvSnapshot,
+    /// The reading the std route builds its child's environment from.
+    pub(crate) reading: EnvReading,
     /// The child's own environment. A snapshot, so a read is the child's: the first entry of a name,
     /// as `GetEnvironmentVariableW` reads it.
     pub(crate) child: EnvSnapshot,
-    pub(crate) is_root: bool,
+    /// Where the child runs: `current_dir` completed by [`complete_base`] against `child`, else this
+    /// process's cwd, from this spawn's one read of it. A refusal is reported by each route where it
+    /// judges the directory, after the program, so a request with several bad fields names the same
+    /// one on every route.
+    run_dir: Result<Completed, Refusal>,
+    /// Whether `current_dir` is set.
+    named: bool,
+    /// What completing `run_dir` probed, so the raw route's program sees the same answers.
+    probed: DriveProbes,
 }
 
-/// Read this process's environment once and derive `cmd`'s [`SpawnEnv`] from it. The containment
-/// marker decision is made here, early, so the image is resolved against the final environment,
-/// marker included.
+/// A refusal of the directory, kept so that every route that asks reports it: `Error` is not `Clone`,
+/// so the `io::Error` it holds, as its OS code or its kind and message.
+enum Refusal {
+    Os(i32),
+    Other(std::io::ErrorKind, String),
+}
+
+impl Refusal {
+    fn of(error: Error) -> Self {
+        let error = error.into_io();
+        match error.raw_os_error() {
+            Some(code) => Refusal::Os(code),
+            None => Refusal::Other(error.kind(), error.to_string()),
+        }
+    }
+
+    fn error(&self) -> Error {
+        Error::Io(match self {
+            Refusal::Os(code) => std::io::Error::from_raw_os_error(*code),
+            Refusal::Other(kind, message) => std::io::Error::new(*kind, message.clone()),
+        })
+    }
+}
+
+impl SpawnEnv {
+    pub(crate) fn is_root(&self) -> bool {
+        self.reading.is_root
+    }
+
+    /// `current_dir`, as [`run_dir`](Self::run_dir) completed it.
+    pub(crate) fn dir(&self) -> Result<Option<&Completed>, Error> {
+        if !self.named {
+            return Ok(None);
+        }
+        self.run_dir.as_ref().map(Some).map_err(Refusal::error)
+    }
+
+    /// The directory the child runs in: [`dir`](Self::dir), else this process's cwd.
+    pub(crate) fn run_dir(&self) -> Result<&Path, Error> {
+        self.run_dir
+            .as_ref()
+            .map(|done| done.path.as_path())
+            .map_err(Refusal::error)
+    }
+
+    /// Give the std backend's command the child's environment ([`EnvReading::apply_to_std`]), with
+    /// the `=X:` a drive-relative `current_dir` was completed from pinned to this reading's value.
+    /// That makes std build the child's block (sorted, as std does) where it would pass this
+    /// process's verbatim.
+    pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {
+        self.reading.apply_to_std(std_cmd);
+        let pin = match self.dir() {
+            Ok(Some(Completed {
+                origin: Origin::DriveVar { var, value },
+                ..
+            })) => EnvOp::Set(var.clone(), value.clone()),
+            // The child's value is kept as it is: one naming no directory, or none.
+            Ok(Some(Completed {
+                origin: Origin::DriveRoot { var },
+                ..
+            })) => match self.child.var(var) {
+                Some(value) => EnvOp::Set(var.clone(), value),
+                None => EnvOp::Remove(var.clone()),
+            },
+            _ => return,
+        };
+        crate::child::spawn::apply_env(std_cmd, std::slice::from_ref(&pin));
+    }
+
+    /// The `=X:` directories of the child's environment, resumed from completing `run_dir`.
+    pub(crate) fn drive_dirs(&self) -> DriveDirs<'_> {
+        DriveDirs::resumed(&self.child, Path::is_dir, self.probed.clone())
+    }
+}
+
+/// [`spawn_env_with`] on this process's cwd.
 pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
+    spawn_env_with(cmd, || std::env::current_dir().map_err(Error::Io))
+}
+
+/// Read this process's environment once and derive `cmd`'s [`SpawnEnv`] from it, with `process_cwd`
+/// as the spawn's one read of this process's cwd. The containment marker decision is made here,
+/// early, so the image is resolved against the final environment, marker included.
+pub(crate) fn spawn_env_with(
+    cmd: &Command,
+    process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
+) -> Result<SpawnEnv, Error> {
     let reading = EnvReading::read(cmd)?;
-    let is_root = reading.is_root();
     // Verbatim only when nothing reads the environment for a decision: a contained spawn's
     // environment must be the one std would build from the same snapshot, and std cannot pass a
     // block verbatim.
@@ -293,17 +387,23 @@ pub(crate) fn spawn_env(cmd: &Command) -> Result<SpawnEnv, Error> {
     } else {
         reading.captured()
     };
+    let child = EnvSnapshot::from_block(child_env.into_block());
+    let drive_dirs = DriveDirs::with_probe(&child, Path::is_dir);
+    let run_dir = complete_base(cmd.cwd(), process_cwd, &drive_dirs).map_err(Refusal::of);
+    let probed = drive_dirs.probed();
     Ok(SpawnEnv {
-        snapshot: reading.snapshot,
-        child: EnvSnapshot::from_block(child_env.into_block()),
-        is_root,
+        reading,
+        child,
+        run_dir,
+        named: cmd.cwd().is_some(),
+        probed,
     })
 }
 
 /// One read of this process's environment for a Windows spawn, and the containment marker decision
-/// made from it. Both backends build the child's environment from it: the raw one in [`spawn_env`],
-/// the std one in [`EnvReading::apply_to_std`].
-pub(crate) struct EnvReading<'a> {
+/// made from it. Both backends build the child's environment from it: the raw one in
+/// [`spawn_env_with`], the std one in [`EnvReading::apply_to_std`].
+pub(crate) struct EnvReading {
     snapshot: EnvSnapshot,
     /// Whether the snapshot carries the nesting marker: this process is inside a contained root's tree.
     pub(crate) marker_present: bool,
@@ -311,12 +411,12 @@ pub(crate) struct EnvReading<'a> {
     is_root: bool,
     contained: bool,
     /// The command's env ops, then the marker's when this spawn sets it ([`child_ops`]).
-    ops: Cow<'a, [EnvOp]>,
+    ops: Vec<EnvOp>,
 }
 
-impl<'a> EnvReading<'a> {
+impl EnvReading {
     /// Read this process's environment for a spawn of `cmd`.
-    pub(crate) fn read(cmd: &'a Command) -> Result<Self, Error> {
+    fn read(cmd: &Command) -> Result<Self, Error> {
         let snapshot = EnvSnapshot::read()?;
         let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
         let req = cmd.contain_request();
@@ -329,10 +429,6 @@ impl<'a> EnvReading<'a> {
             contained: req.mode.is_some(),
             ops: child_ops(cmd.env_ops(), marker_env),
         })
-    }
-
-    fn is_root(&self) -> bool {
-        self.is_root
     }
 
     /// The snapshot with the ops applied, rebuilt.
@@ -356,16 +452,15 @@ impl<'a> EnvReading<'a> {
 
 /// `ops`, plus the inherited root marker when `marker_env`. Appended AFTER the user's ops so it
 /// survives a user `env_clear()` and is named as std names it.
-fn child_ops(ops: &[EnvOp], marker_env: bool) -> Cow<'_, [EnvOp]> {
-    if !marker_env {
-        return Cow::Borrowed(ops);
-    }
+fn child_ops(ops: &[EnvOp], marker_env: bool) -> Vec<EnvOp> {
     let mut ops = ops.to_vec();
-    ops.push(EnvOp::Set(
-        OsString::from(crate::containment::NESTED_ENV),
-        OsString::from("1"),
-    ));
-    Cow::Owned(ops)
+    if marker_env {
+        ops.push(EnvOp::Set(
+            OsString::from(crate::containment::NESTED_ENV),
+            OsString::from("1"),
+        ));
+    }
+    ops
 }
 
 /// Mark each listed handle inheritable, then spawn. Returns a Result WITHOUT `?`-ing so the caller
@@ -399,22 +494,15 @@ fn spawn_step(
     // `Some`, never `None`: `app` is non-optional here precisely so a NULL `lpApplicationName`
     // cannot be expressed at this layer. `proc::create_process` keeps the `Option` because it is
     // the thin, faithful Win32 wrapper; the policy that this backend never passes NULL lives here.
-    // See [`target_with`] for why NULL is a security boundary and not a convenience. `env` is
+    // See [`target`] for why NULL is a security boundary and not a convenience. `env` is
     // non-optional for the same reason: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
     proc::without_error_box(|off| proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags))
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
-/// [`target_with`] on this process's cwd, read for an `Exact` program.
-pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
-    target_with(cmd, env, || std::env::current_dir().map_err(Error::Io))
-}
-
-/// Which file this backend will load and where the child runs, from at most one read of this
-/// process's cwd: [`Target::file`] is `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`,
-/// `current_dir` completed, else that read. `process_cwd` is that read for an `Exact` program;
-/// [`find_in`] makes its own.
+/// Which file this backend will load and where the child runs: [`Target::file`] is
+/// `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`, [`SpawnEnv::run_dir`].
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
 /// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
@@ -423,12 +511,12 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 ///
 /// The three arms:
 ///
-/// - `Search` — from `executable()`. Looked up by [`find_in`], the body of [`crate::lookup::find`],
-///   in the child's environment, from `current_dir`, under the command's policy: the child's `PATH`,
-///   the `.exe` rules. Always absolute when found, and a miss is `NotFound`.
-/// - `Exact` — from `raw_executable()`. Completed, never searched, by [`exact_with`] against this
-///   process's cwd, from the same read, as `CreateProcessW` would complete it: no `PATH`, no `.exe`,
-///   no existence check.
+/// - `Search` — from `executable()`. Looked up by [`find_in`] in the child's environment, from
+///   the child's directory, under the command's policy: the child's `PATH`, the `.exe` rules.
+///   Always absolute when found, and a miss is `NotFound`.
+/// - `Exact` — from `raw_executable()`. Completed, never searched, by [`exact_in`] against the
+///   directory the child runs in and, for a drive-relative name on another drive, the child's `=X:`
+///   by [`DriveDirs`]' rule: no `PATH`, no `.exe`, no existence check.
 /// - neither setter — a route here never implies either was called (it can be reached purely by
 ///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies `argv[0]` or the command
 ///   line's first token, and THAT is looked up as `Search` is.
@@ -436,17 +524,19 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
 /// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises
 /// a verbatim result as it did the name, so it never turns an accepted name into a `.bat`/`.cmd`.
-pub(crate) fn target_with(
-    cmd: &Command,
-    env: &SpawnEnv,
-    mut process_cwd: impl FnMut() -> Result<PathBuf, Error>,
-) -> Result<Target, Error> {
+pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
+    let dir = || env.run_dir().map(Path::to_path_buf);
+    let drive_dirs = env.drive_dirs();
     match cmd.executable_spec() {
-        Some(ExecutableSpec::Search(p)) => search(p, cmd, env),
-        // Against this process's cwd, not `current_dir`: that is what `CreateProcessW` completes a
-        // relative `lpApplicationName` against (see `Command::raw_executable`), from the same read.
-        Some(ExecutableSpec::Exact(p)) => exact_with(p, cmd.cwd(), Host::live(&mut process_cwd, &env.snapshot)),
-        None => search(&program_token(cmd).ok_or_else(|| no_program(cmd))?, cmd, env),
+        Some(ExecutableSpec::Search(p)) => search(p, cmd, env, &drive_dirs, dir),
+        Some(ExecutableSpec::Exact(p)) => exact_in(p, dir()?, &drive_dirs),
+        None => search(
+            &program_token(cmd).ok_or_else(|| no_program(cmd))?,
+            cmd,
+            env,
+            &drive_dirs,
+            dir,
+        ),
     }
 }
 
@@ -460,15 +550,22 @@ fn no_program(cmd: &Command) -> Error {
     }))
 }
 
-/// [`find_in`] of a `Search` program of `cmd`, in the child's environment and over the spawn's reading
-/// of this process's: a miss is the spawn's `NotFound`.
-fn search(program: &Path, cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
+/// [`find_in`] of a `Search` program of `cmd`, in the child's environment, run in the directory
+/// `dir` gives: a miss is the spawn's `NotFound`.
+fn search(
+    program: &Path,
+    cmd: &Command,
+    env: &SpawnEnv,
+    drive_dirs: &DriveDirs<'_>,
+    dir: impl FnOnce() -> Result<PathBuf, Error>,
+) -> Result<Target, Error> {
     find_in(
         program.as_os_str(),
-        cmd.cwd(),
-        env.child.vars(),
+        dir,
+        &env.child,
+        drive_dirs,
         cmd.lookup_policy(),
-        &env.snapshot,
+        &windows_system_dirs,
     )?
     .ok_or_else(|| {
         Error::Io(std::io::Error::new(
@@ -583,7 +680,7 @@ pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
 /// The program token (`argv[0]` / command-line first token) when `executable()` is unset. `None`
 /// for no input, an empty argv, or a `commandline()` with no usable first token (see
 /// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input), which
-/// [`target_with`] refuses when `executable()` is unset too.
+/// [`target`] refuses when `executable()` is unset too.
 pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     match cmd.input() {
         CommandInput::Empty => None,
@@ -595,14 +692,14 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     }
 }
 
-/// Build the child's command line, for a command [`target_with`] found a program for. `argv[0]` is
+/// Build the child's command line, for a command [`target`] found a program for. `argv[0]` is
 /// always the user's name (independent of the loaded `executable()`); each token is NUL-checked.
 /// `commandline()` is passed through verbatim (the OS parses `argv[0]` as its first token); `argv` is
 /// joined via the MSVCRT quoter.
 fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     debug_assert!(
         cmd.executable_path().is_some() || program_token(cmd).is_some(),
-        "the command has no program, and target_with did not refuse it"
+        "the command has no program, and target did not refuse it"
     );
     match cmd.input() {
         // executable() alone, no argv/commandline: the OS uses lpApplicationName as argv[0].

@@ -37,8 +37,8 @@ fn a_found_target_carries_the_kind_of_its_name() {
 
 // `find_with`: the base and the program from one reading of this process's state =====
 
-/// Base `D:sub` and program `D:tool`, with `=D:` naming one directory in this process's environment
-/// and in the child's: both complete onto it from one probe.
+/// Base `D:sub` and program `D:tool`, with `=D:` naming one directory in the child's environment: both
+/// complete onto it from one probe.
 #[skuld::test]
 fn drive_dir_probed_once_for_base_and_program() {
     thread_local! {
@@ -52,9 +52,7 @@ fn drive_dir_probed_once_for_base_and_program() {
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
     let d = other_drive(dir.path());
-    let pairs = [(format!("={d}:"), dir.path().as_os_str().to_os_string())];
-    let process_env = EnvSnapshot::from_pairs(pairs.clone()).unwrap();
-    let child_env = EnvSnapshot::from_pairs(pairs).unwrap();
+    let child_env = EnvSnapshot::from_pairs([(format!("={d}:"), dir.path().as_os_str().to_os_string())]).unwrap();
     let got = find_with(
         OsStr::new(&format!("{d}:tool")),
         Some(Path::new(&format!("{d}:sub"))),
@@ -62,7 +60,6 @@ fn drive_dir_probed_once_for_base_and_program() {
         &ErrorPolicy::STOP,
         Host {
             process_cwd: &mut || Ok(dir.path().to_path_buf()),
-            process_env: &process_env,
             system_dirs: &no_query,
             is_dir: probe,
         },
@@ -97,7 +94,6 @@ fn process_cwd_read_once() {
                 reads.set(reads.get() + 1);
                 Ok(dir.path().to_path_buf())
             },
-            process_env: &empty_env(),
             system_dirs: &no_query,
             is_dir: Path::is_dir,
         },
@@ -123,13 +119,10 @@ fn find_from(program: &str, base: Option<&Path>, pairs: &[(&str, &Path)], cwd: &
         base,
         &EnvSnapshot::from_pairs(pairs.iter().copied()).unwrap(),
         &ErrorPolicy::STOP,
-        Host::live(
-            &mut || {
-                reads.set(reads.get() + 1);
-                Ok(cwd.to_path_buf())
-            },
-            &empty_env(),
-        ),
+        Host::live(&mut || {
+            reads.set(reads.get() + 1);
+            Ok(cwd.to_path_buf())
+        }),
     )
     .unwrap();
     (got, reads.get())
@@ -217,7 +210,6 @@ fn relative_base_is_completed() {
         &ErrorPolicy::STOP,
         Host {
             process_cwd: &mut || Ok(cwd.path().to_path_buf()),
-            process_env: &empty_env(),
             system_dirs: &no_system_dirs,
             is_dir: Path::is_dir,
         },
@@ -247,7 +239,6 @@ fn bad_base_is_its_own_error() {
             &ErrorPolicy::STOP,
             Host {
                 process_cwd: &mut || panic!("{program:?}: must not read the cwd"),
-                process_env: &empty_env(),
                 system_dirs: &no_system_dirs,
                 is_dir: Path::is_dir,
             },
@@ -352,7 +343,6 @@ fn refused_name_is_refused_before_the_base() {
                 &ErrorPolicy::STOP,
                 Host {
                     process_cwd: &mut || panic!("{program:?} on {base:?}: must not read the cwd"),
-                    process_env: &empty_env(),
                     system_dirs: &no_query,
                     is_dir: |path| panic!("{path:?} must not be probed"),
                 },
@@ -375,7 +365,6 @@ fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read()
             &ErrorPolicy::STOP,
             Host {
                 process_cwd: &mut || panic!("{name:?}: must not read the cwd"),
-                process_env: &child_env,
                 system_dirs: &no_query,
                 is_dir: |path| panic!("{path:?} must not be probed"),
             },
@@ -421,6 +410,40 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
     assert_eq!(found.file, Path::new(bin).join("tool.exe"));
 }
 
+/// The public `find` completes a drive-relative base from the `=X:` of the environment it is handed,
+/// and reads nothing of this process's but its cwd.
+///
+/// Mutant: the base is completed from this process's `=X:`.
+#[skuld::test]
+fn find_completes_a_drive_relative_base_from_the_given_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
+    let d = other_drive(dir.path());
+    let var = format!("={d}:");
+    assert_eq!(
+        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
+        None,
+        "precondition: this process has no {var}"
+    );
+    let cwd = std::env::current_dir().unwrap();
+    assert!(
+        !cwd.to_str().unwrap()[..1].eq_ignore_ascii_case(&d.to_string()),
+        "precondition: this process's cwd {cwd:?} is not on {d}:"
+    );
+    let program = OsString::from(format!("{d}:tool.exe"));
+    let base = PathBuf::from(format!("{d}:sub"));
+    let found = find(&program, Some(&base), [(&var, dir.path())], &ErrorPolicy::STOP);
+    assert_eq!(
+        found.map_err(|e| e.to_string()),
+        Ok(Some(Target {
+            file: dir.path().join("tool.exe"),
+            dir: Some(dir.path().join("sub")),
+            kind: NameKind::Relative,
+        }))
+    );
+}
+
 // Lookup rules, through `find_with` =====
 
 /// [`find_with`] over this process's real state, for a child with the environment `env`: the file.
@@ -430,10 +453,7 @@ fn find_real(program: &Path, base: Option<&Path>, env: &EnvSnapshot) -> Result<O
         base,
         env,
         &ErrorPolicy::STOP,
-        Host::live(
-            &mut || std::env::current_dir().map_err(Error::Io),
-            &EnvSnapshot::read()?,
-        ),
+        Host::live(&mut || std::env::current_dir().map_err(Error::Io)),
     )
     .map(|found| found.map(|t| t.file))
 }
@@ -459,7 +479,6 @@ fn find_in(
         &ErrorPolicy::STOP,
         Host {
             process_cwd: &mut || panic!("a fully qualified base reads no cwd"),
-            process_env: &empty_env(),
             system_dirs,
             is_dir: Path::is_dir,
         },

@@ -200,7 +200,7 @@ fn a_contained_std_command_carries_the_readings_environment() {
         marker_present: false,
         is_root: true,
         contained: true,
-        ops: Cow::Owned(vec![EnvOp::Set("A".into(), "1".into()), EnvOp::Remove("GONE".into())]),
+        ops: vec![EnvOp::Set("A".into(), "1".into()), EnvOp::Remove("GONE".into())],
     };
     let mut std_cmd = std::process::Command::new("unused");
     reading.apply_to_std(&mut std_cmd);
@@ -228,9 +228,10 @@ fn image(cmd: &Command) -> Result<PathBuf, Error> {
     Ok(target(cmd, &spawn_env(cmd)?)?.file)
 }
 
-/// [`target_with`]'s image with this process's cwd read as `process_cwd`.
+/// [`target`]'s image with this process's cwd read as `process_cwd`.
 fn image_on(cmd: &Command, process_cwd: &Path) -> Result<PathBuf, Error> {
-    Ok(target_with(cmd, &spawn_env(cmd)?, || Ok(process_cwd.to_path_buf()))?.file)
+    let env = spawn_env_with(cmd, || Ok(process_cwd.to_path_buf()))?;
+    Ok(target(cmd, &env)?.file)
 }
 
 const EXACT_CWD: &str = r"C:\cosca-process-cwd";
@@ -299,23 +300,23 @@ fn load_exact_probe(process_cwd: &Path, current_dir: &Path) -> Option<i32> {
     c.spawn().expect("spawn the fixture").wait().expect("wait").code()
 }
 
-/// `lpCurrentDirectory` takes no part in image lookup: a relative `Exact` image loads from the
-/// process's cwd whatever `current_dir()` says. The Windows counterpart of the POSIX
-/// `a_bare_exact_name_loads_the_file_in_the_childs_cwd_not_one_on_path` and
-/// `a_relative_current_dir_is_entered_from_a_cwd_that_has_no_path`, where the child's directory
-/// decides instead.
+/// A relative `Exact` image loads from the child's directory: `current_dir()`, whatever this
+/// process's cwd is. The Windows counterpart of the POSIX
+/// `a_bare_exact_name_loads_the_file_in_the_childs_cwd_not_one_on_path`.
+///
+/// Mutant: the image is completed against this process's cwd.
 #[skuld::test]
-fn an_exact_image_is_loaded_from_the_process_cwd_not_current_dir() {
+fn an_exact_image_is_loaded_from_current_dir_not_the_process_cwd() {
     let (with, without) = (
         tempfile::tempdir().expect("tempdir"),
         tempfile::tempdir().expect("tempdir"),
     );
     std::fs::copy(std::env::current_exe().expect("current_exe"), with.path().join(PROBE)).expect("copy");
-    assert_eq!(load_exact_probe(with.path(), without.path()), Some(LOADED));
+    assert_eq!(load_exact_probe(without.path(), with.path()), Some(LOADED));
     assert_eq!(
-        load_exact_probe(without.path(), with.path()),
+        load_exact_probe(with.path(), without.path()),
         Some(FILE_NOT_FOUND),
-        "current_dir() holds the image but the process cwd does not"
+        "the process cwd holds the image but current_dir() does not"
     );
 }
 
@@ -524,29 +525,32 @@ fn target_refuses_a_share_less_unc_current_dir() {
     }
 }
 
-/// `raw_executable()` completes against this process's cwd, not `current_dir`, as `CreateProcessW`
-/// does; `current_dir` is completed against the same one read and is the child's directory.
+/// `raw_executable()` completes against the child's directory, `current_dir` completed against this
+/// process's cwd, which is read once.
+///
+/// Mutant: the program is completed against this process's cwd.
 #[skuld::test]
 fn target_completes_an_exact_program_and_its_current_dir_from_one_read() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.raw_executable("tool.exe").args(["tool.exe"]).current_dir("sub");
     let reads = std::cell::Cell::new(0);
-    let got = target_with(&cmd, &spawn_env(&cmd).unwrap(), || {
+    let env = spawn_env_with(&cmd, || {
         reads.set(reads.get() + 1);
         Ok(PathBuf::from(EXACT_CWD))
     })
     .unwrap();
+    let got = target(&cmd, &env).unwrap();
     assert_eq!(reads.get(), 1);
     assert_eq!(got.dir, Some(Path::new(EXACT_CWD).join("sub")));
-    assert_eq!(got.file, Path::new(EXACT_CWD).join("tool.exe"));
+    assert_eq!(got.file, Path::new(EXACT_CWD).join("sub").join("tool.exe"));
 }
 
-/// A searched program's `current_dir` on another drive is completed from the spawn's own reading of
-/// this process's `=X:`, the reading its child's block came from, never from a second one.
+/// A drive-relative `current_dir` on another drive is completed from the child's `=X:`: set, it names
+/// the directory; without one the drive's root.
 ///
-/// Mutant: the search reads this process's environment again for the base's `=X:`.
+/// Mutant: the base is completed from this process's `=X:`, not the child's.
 #[skuld::test]
-fn a_searched_programs_drive_relative_current_dir_is_completed_from_the_spawns_reading() {
+fn a_drive_relative_current_dir_is_completed_from_the_childs_environment() {
     let (dir, _, drive) = tool_in_a_directory();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     let var = format!("={drive}");
@@ -560,21 +564,333 @@ fn a_searched_programs_drive_relative_current_dir_is_completed_from_the_spawns_r
         !cwd.to_str().unwrap()[..2].eq_ignore_ascii_case(drive),
         "precondition: this process's cwd {cwd:?} is not on {drive}"
     );
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.executable(dir.path().join("tool.exe"))
-        .args(["tool"])
-        .current_dir(format!("{drive}sub"));
-    let env = SpawnEnv {
-        snapshot: EnvSnapshot::from_pairs([(var.as_str(), dir.path())]).unwrap(),
-        child: EnvSnapshot::from_pairs([] as [(&str, &str); 0]).unwrap(),
-        is_root: false,
+    let command = |child_dir: Option<&Path>| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.executable(dir.path().join("tool.exe"))
+            .args(["tool"])
+            .current_dir(format!("{drive}sub"));
+        if let Some(child_dir) = child_dir {
+            cmd.env(&var, child_dir);
+        }
+        cmd
     };
-    let got = target_with(&cmd, &env, || panic!("a base on another drive reads no cwd")).map(|t| t.dir);
+    for (cmd, want) in [
+        (command(Some(dir.path())), dir.path().join("sub")),
+        (command(None), PathBuf::from(format!(r"{drive}\sub"))),
+    ] {
+        let got = spawn_env(&cmd).and_then(|env| target(&cmd, &env)).map(|t| t.dir);
+        assert_eq!(
+            got.map_err(|e| e.to_string()),
+            Ok(Some(want.clone())),
+            "{drive}sub against the child's environment: {want:?}"
+        );
+    }
+}
+
+/// A drive-relative `current_dir` is one directory on every route, whatever the env ops do to its
+/// drive's `=X:`. Runs in a re-executed copy of this binary whose own `=Q:` names a directory.
+///
+/// Mutant: a route completes from this process's `=Q:`.
+#[skuld::test]
+fn a_drive_relative_current_dir_is_one_directory_on_every_route() {
+    let (dir, _, drive) = tool_in_a_directory();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let fixture =
+        crate::test_child::fixture_path!(fixture_a_drive_relative_current_dir_is_one_directory_on_every_route);
+    let mut cmd = crate::test_child::fixture_command(fixture);
+    cmd.env(FIXTURE_EVERY_ROUTE_MARKER, dir.path())
+        .env(FIXTURE_EVERY_ROUTE_DRIVE, drive)
+        .env(format!("={drive}"), dir.path())
+        .current_dir(dir.path());
+    crate::test_child::run_fixture_command(fixture, cmd);
+}
+
+const FIXTURE_EVERY_ROUTE_MARKER: &str = "COSCA_FIXTURE_DRIVE_RELATIVE_EVERY_ROUTE";
+const FIXTURE_EVERY_ROUTE_DRIVE: &str = "COSCA_FIXTURE_DRIVE_RELATIVE_EVERY_ROUTE_DRIVE";
+
+/// The child half of [`a_drive_relative_current_dir_is_one_directory_on_every_route`].
+#[skuld::test]
+fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
+    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_EVERY_ROUTE_MARKER) else {
+        return; // picked up by an ordinary suite run: deliberately inert
+    };
+    let drive = std::env::var(FIXTURE_EVERY_ROUTE_DRIVE).unwrap();
+    let var = format!("={drive}");
+    let inherited = dir.display().to_string();
     assert_eq!(
-        got.map_err(|e| e.to_string()),
-        Ok(Some(dir.path().join("sub"))),
-        "{drive}sub against the spawn's {var}"
+        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
+        Some(OsString::from(&inherited)),
+        "precondition: the parent set {var}"
     );
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir(other.path().join("sub")).unwrap();
+    let shell = crate::lookup::windows::windows_system_dirs().unwrap()[0].join("cmd.exe");
+    let line = format!("cd&echo.%{var}%");
+    let argv = [OsStr::new("cmd"), OsStr::new("/d"), OsStr::new("/c"), OsStr::new(&line)];
+    // What a route or a row does to the command.
+    type Build<'f> = &'f dyn Fn(&mut Command);
+    let std_argv: Build = &|c| {
+        c.args([shell.as_os_str()]).args(&argv[1..]);
+    };
+    let executable: Build = &|c| {
+        c.executable(&shell).args(argv);
+    };
+    let raw_executable: Build = &|c| {
+        c.raw_executable(&shell).args(argv);
+    };
+    let contained: Build = &|c| {
+        std_argv(c);
+        c.contain();
+    };
+    #[cfg_attr(not(feature = "tokio"), allow(unused_mut, reason = "only tokio adds a route"))]
+    let mut routes: Vec<(&str, Build, Run)> = vec![
+        ("std", std_argv, Run::Output),
+        ("executable()", executable, Run::Output),
+        ("raw_executable()", raw_executable, Run::Output),
+        ("contained", contained, Run::Output),
+        ("suspended", std_argv, Run::Suspended),
+    ];
+    #[cfg(feature = "tokio")]
+    routes.push(("tokio", std_argv, Run::Tokio));
+    let root = format!("{drive}\\");
+    assert!(
+        !Path::new(&root).exists(),
+        "precondition: this host has no drive {root}"
+    );
+    // The directory and the `=Q:` the child reports, or the refusal's kind and OS code.
+    type Outcome = Result<(String, String), (std::io::ErrorKind, Option<i32>)>;
+    let in_dir: Outcome = Ok((dir.join("sub").display().to_string(), inherited.clone()));
+    let in_other: Outcome = Ok((
+        other.path().join("sub").display().to_string(),
+        other.path().display().to_string(),
+    ));
+    // `Q:\sub` is on no drive: `CreateProcessW` refuses it as `ERROR_DIRECTORY`.
+    let refused: Outcome = Err((
+        std::io::ErrorKind::NotADirectory,
+        Some(windows::Win32::Foundation::ERROR_DIRECTORY.0 as i32),
+    ));
+    let rows: [(&str, Build, &Outcome); 4] = [
+        ("no ops", &|_| {}, &in_dir),
+        (
+            "an op on another variable",
+            &|c| {
+                c.env("COSCA_UNRELATED", "1");
+            },
+            &in_dir,
+        ),
+        (
+            "env",
+            &|c| {
+                c.env(&var, other.path());
+            },
+            &in_other,
+        ),
+        (
+            "env_remove",
+            &|c| {
+                c.env_remove(&var);
+            },
+            &refused,
+        ),
+    ];
+    for (how, ops, want) in rows {
+        for (route, build, run) in &routes {
+            let prepare = |cmd: &mut Command| {
+                build(cmd);
+                cmd.current_dir(format!("{drive}sub"));
+                ops(cmd);
+                assert_eq!(
+                    crate::child::spawn::routes_to_raw_backend(cmd),
+                    route.contains("executable"),
+                    "{how}, {route}: the route"
+                );
+            };
+            let got: Outcome = match run.output(prepare) {
+                Ok(out) => {
+                    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let mut lines = out.lines().map(str::to_owned);
+                    Ok((lines.next().unwrap_or_default(), lines.next().unwrap_or_default()))
+                }
+                Err(Error::Io(e)) => Err((e.kind(), e.raw_os_error())),
+                Err(other) => panic!("{how}, {route}: {other:?}"),
+            };
+            assert_eq!(&got, want, "{how}, {route}");
+        }
+    }
+}
+
+/// The uncontained std route, which std hands this process's environment as of `CreateProcessW`, is
+/// handed the `=X:` a drive-relative `current_dir` was completed from, as the spawn's one reading has
+/// it; a `current_dir` completed against this process's cwd pins nothing. It runs in a re-executed
+/// copy of this binary whose own `=Q:` names a directory.
+///
+/// Mutants: the pin is dropped; a drive-relative `current_dir` on this process's own drive pins its
+/// `=X:`.
+#[skuld::test]
+fn the_std_route_is_handed_the_drive_variable_its_directory_came_from() {
+    let (dir, _, drive) = tool_in_a_directory();
+    let fixture =
+        crate::test_child::fixture_path!(fixture_the_std_route_is_handed_the_drive_variable_its_directory_came_from);
+    let mut cmd = crate::test_child::fixture_command(fixture);
+    cmd.env(FIXTURE_PIN_MARKER, dir.path())
+        .env(FIXTURE_PIN_DRIVE, drive)
+        .env(format!("={drive}"), dir.path())
+        .current_dir(dir.path());
+    crate::test_child::run_fixture_command(fixture, cmd);
+}
+
+const FIXTURE_PIN_MARKER: &str = "COSCA_FIXTURE_STD_ROUTE_DRIVE_PIN";
+const FIXTURE_PIN_DRIVE: &str = "COSCA_FIXTURE_STD_ROUTE_DRIVE_PIN_DRIVE";
+
+/// The child half of [`the_std_route_is_handed_the_drive_variable_its_directory_came_from`].
+#[skuld::test]
+fn fixture_the_std_route_is_handed_the_drive_variable_its_directory_came_from() {
+    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_PIN_MARKER) else {
+        return; // picked up by an ordinary suite run: deliberately inert
+    };
+    let drive = std::env::var(FIXTURE_PIN_DRIVE).unwrap();
+    let var = OsString::from(format!("={drive}"));
+    assert_eq!(
+        EnvSnapshot::read().unwrap().var(&var),
+        Some(dir.clone().into_os_string()),
+        "precondition: the parent set {var:?}"
+    );
+    let own = &dir.to_str().unwrap()[..2];
+    let own_var = OsString::from(format!("={own}"));
+    // What std is handed for a variable: `None` when the command leaves it to this process's
+    // environment, `Some(None)` when it removes it.
+    let handed = |current_dir: &str, name: &OsStr| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.args(["cmd"]).current_dir(current_dir);
+        let std_cmd = crate::child::spawn::build_std_command(&cmd, &spawn_env(&cmd).unwrap()).unwrap();
+        std_cmd
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.map(OsStr::to_os_string))
+    };
+    assert_eq!(
+        handed(&format!("{drive}sub"), &var),
+        Some(Some(dir.clone().into_os_string())),
+        "another drive: its =X: as the reading had it"
+    );
+    assert_eq!(
+        handed(&format!("{own}sub"), &own_var),
+        None,
+        "this process's drive: no pin"
+    );
+}
+
+/// How a route of [`fixture_a_drive_relative_current_dir_is_one_directory_on_every_route`] runs its
+/// command to completion.
+enum Run {
+    /// `Command::output`.
+    Output,
+    /// `spawn_suspended`, then `resume`.
+    Suspended,
+    /// The tokio `Command::output`.
+    #[cfg(feature = "tokio")]
+    Tokio,
+}
+
+impl Run {
+    /// The output of a command `prepare` configures, run this way.
+    fn output(&self, prepare: impl FnOnce(&mut Command)) -> Result<crate::Output, Error> {
+        match self {
+            Run::Output => {
+                let mut cmd = crate::test_child::command(Console::Hidden);
+                prepare(&mut cmd);
+                cmd.output()
+            }
+            Run::Suspended => {
+                let mut cmd = crate::test_child::command(Console::Hidden);
+                prepare(&mut cmd);
+                cmd.stdin(crate::Stdio::null())?;
+                cmd.stdout(crate::Stdio::pipe())?;
+                cmd.stderr(crate::Stdio::pipe())?;
+                cmd.spawn_suspended()?.resume()?.communicate(None)
+            }
+            #[cfg(feature = "tokio")]
+            Run::Tokio => {
+                let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+                prepare(cmd.as_sync_mut());
+                ::tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a current-thread runtime")
+                    .block_on(cmd.output())
+            }
+        }
+    }
+}
+
+/// A rooted `raw_executable()` with a verbatim `current_dir` loads from that directory's drive or
+/// share.
+///
+/// Mutant: the program is refused as rooted on a verbatim directory.
+#[skuld::test]
+fn a_rooted_exact_program_with_a_verbatim_current_dir_takes_its_volume() {
+    for (dir, want) in [
+        (r"\\?\C:\long\path", r"\\?\C:\tools\x.exe"),
+        (r"\\?\UNC\srv\shr\long\path", r"\\?\UNC\srv\shr\tools\x.exe"),
+    ] {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.raw_executable(r"\tools\x.exe").args(["x"]).current_dir(dir);
+        let got = image(&cmd).map_err(|e| e.to_string());
+        assert_eq!(got, Ok(PathBuf::from(want)), "{dir:?}");
+    }
+}
+
+/// A rooted `raw_executable()` with a `current_dir` in a verbatim namespace that is no volume is
+/// refused, where it would load from a path off the directory (`\\?\GLOBALROOT\tools\x.exe`).
+///
+/// Mutant: the program is cut at the namespace and loaded from there.
+#[skuld::test]
+fn a_rooted_exact_program_with_a_verbatim_current_dir_off_any_volume_is_refused() {
+    for dir in [r"\\?\GLOBALROOT\Device\HarddiskVolume3\work", r"\\?\UNC\srv"] {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.raw_executable(r"\tools\x.exe").args(["x"]).current_dir(dir);
+        match image(&cmd) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{dir:?}: {e}"),
+            Err(other) => panic!("{dir:?}: expected Io, got {other:?}"),
+            Ok(path) => panic!("{dir:?}: must be refused, got {path:?}"),
+        }
+    }
+}
+
+/// A drive-relative `raw_executable()` on another drive than the child's directory is completed from
+/// the child's `=X:`, which `env`, `env_remove` and `env_clear` set, remove and clear.
+///
+/// Mutant: the program is completed from this process's `=X:`, not the child's.
+#[skuld::test]
+fn a_drive_relative_exact_program_follows_the_childs_environment() {
+    let (dir, _, other) = tool_in_a_directory();
+    let cwd = tempfile::tempdir().unwrap();
+    let var = format!("={other}");
+    let command = |ops: &dyn Fn(&mut Command)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.raw_executable(format!("{other}tool.exe"))
+            .args(["tool"])
+            .current_dir(cwd.path());
+        ops(&mut cmd);
+        cmd
+    };
+    let found = command(&|c| {
+        c.env(&var, dir.path());
+    });
+    let removed = command(&|c| {
+        c.env(&var, dir.path()).env_remove(&var);
+    });
+    let cleared = command(&|c| {
+        c.env(&var, dir.path()).env_clear();
+    });
+    for (how, cmd, want) in [
+        ("env", found, dir.path().join("tool.exe")),
+        ("env_remove", removed, PathBuf::from(format!(r"{other}\tool.exe"))),
+        ("env_clear", cleared, PathBuf::from(format!(r"{other}\tool.exe"))),
+    ] {
+        let got = target(&cmd, &spawn_env(&cmd).unwrap()).map(|t| t.file);
+        assert_eq!(got.map_err(|e| e.to_string()), Ok(want), "{other}tool.exe after {how}");
+    }
 }
 
 /// `current_dir("")` gets one verdict on both arms: it names no directory.
@@ -585,9 +901,8 @@ fn an_empty_current_dir_is_refused_on_both_arms() {
     let mut exact = crate::test_child::command(Console::Hidden);
     exact.raw_executable(r"C:\t\tool.exe").args(["tool"]).current_dir("");
     for (arm, cmd) in [("Search", search), ("Exact", exact)] {
-        match target_with(&cmd, &spawn_env(&cmd).unwrap(), || {
-            panic!("{arm}: must not read the cwd")
-        }) {
+        let env = spawn_env_with(&cmd, || panic!("{arm}: must not read the cwd")).unwrap();
+        match target(&cmd, &env) {
             Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{arm}: {e}"),
             Err(other) => panic!("{arm}: expected Io(NotFound), got {other:?}"),
             Ok(_) => panic!("{arm}: an empty current_dir must be refused"),

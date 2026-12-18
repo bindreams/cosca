@@ -105,6 +105,25 @@ fn verbatim_prefix_len(bytes: &[u8]) -> usize {
     end(4)
 }
 
+/// Whether the verbatim path `bytes` starts on a volume a rooted name can be put on, by
+/// [`verbatim_prefix_len`]'s prefix: a drive (`\\?\C:`), a share with its server
+/// (`\\?\UNC\server\share`), or a volume GUID (`\\?\Volume{...}`). Any other namespace
+/// (`\\?\GLOBALROOT`, `\\?\pipe`) or a server with no share leaves a rooted name nothing to be
+/// rooted on: [`append_verbatim`] would cut the path back to the prefix, off the volume, or take
+/// the name's first component for the share.
+#[cfg(windows)]
+pub(super) fn verbatim_names_volume(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..verbatim_prefix_len(bytes)];
+    let namespace = &prefix[4..];
+    if prefix.len() >= 8 && prefix[4..7].eq_ignore_ascii_case(b"UNC") && prefix[7] == b'\\' {
+        // `server\share`, both named.
+        let mut names = namespace[4..].split(|&b| b == b'\\');
+        return matches!((names.next(), names.next()), (Some(server), Some(share)) if !server.is_empty() && !share.is_empty());
+    }
+    has_ascii_drive(namespace) && prefix.len() == 6
+        || namespace.len() > 7 && namespace[..7].eq_ignore_ascii_case(b"Volume{") && namespace.ends_with(b"}")
+}
+
 /// One component of a verbatim path, as std's `Components` yields it.
 #[derive(Clone, Copy, PartialEq)]
 enum Part<'a> {

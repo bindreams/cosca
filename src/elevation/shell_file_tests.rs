@@ -154,21 +154,35 @@ fn an_elevated_program_must_be_fully_qualified() {
     }
 }
 
-/// A `%` is refused in the program and in the directory, with `InvalidInput`: whether the consent
-/// launch expands it is unmeasured, so the refusal is conservative.
-#[skuld::test]
-fn a_percent_is_refused_in_the_program_and_the_directory() {
-    let invalid = |r: Result<(), Error>, what: &str| match r {
+/// Panics unless `r` is an `Io(InvalidInput)` whose message holds a `%`.
+fn assert_percent_refused(r: Result<(), Error>, what: &str) {
+    match r {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput => {
             assert!(e.to_string().contains('%'), "{what}: {e}");
         }
         other => panic!("{what}: expected Io(InvalidInput), got {other:?}"),
-    };
+    }
+}
+
+/// A `%` is refused in the program, with `InvalidInput`: whether the consent launch expands it is
+/// unmeasured, so the refusal is conservative.
+#[skuld::test]
+fn a_percent_is_refused_in_the_program() {
     for token in [r"C:\tools\100%.exe", r"C:\%X%\setup.exe", r"\\server\share\%X%.exe"] {
-        invalid(super::reject_elevated_program(Path::new(token)), token);
+        assert_percent_refused(super::reject_elevated_program(Path::new(token)), token);
     }
+}
+
+/// A `%` is refused in the directory, for the program's reason.
+#[cfg(windows)]
+#[skuld::test]
+fn a_percent_is_refused_in_the_directory() {
+    let written = |dir: &str| crate::lookup::windows::Completed {
+        path: dir.into(),
+        origin: crate::lookup::windows::Origin::Written,
+    };
     for dir in [r"C:\work\%TEMP%", "%X%", r"C:\100%"] {
-        invalid(super::reject_percent_in_directory(Path::new(dir)), dir);
+        assert_percent_refused(super::reject_percent_in_directory(Path::new(dir), &written(dir)), dir);
     }
-    super::reject_percent_in_directory(Path::new(r"C:\work")).expect("no % here");
+    super::reject_percent_in_directory(Path::new(r"C:\work"), &written(r"C:\work")).expect("no % here");
 }

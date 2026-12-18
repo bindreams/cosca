@@ -1,9 +1,10 @@
-//! The Windows program lookup: [`search`] on the Windows grammar, with the base completed and the
-//! system directories queried as `CreateProcessW` would, from this process's state. [`find`] is
-//! [`find_in`] over a fresh reading of this process's environment, and [`find_in`] hands that reading
-//! to [`find_with`], which tests hand a stated one. The raw `CreateProcessW` backend calls [`find_in`]
-//! with its spawn's own reading, and completes a `raw_executable()` program by [`exact_with`] over the
-//! same reading, which searches nothing.
+//! The Windows program lookup: [`search`] on the Windows grammar, with the base completed against
+//! this process's current directory and the child's environment, and the system directories queried
+//! as `CreateProcessW` would. [`find`] is [`find_with`] over the real host, which tests hand a stated
+//! one. A Windows spawn completes `current_dir` by [`complete_base`] before its routes split; the raw
+//! `CreateProcessW` backend then calls [`find_in`] for a searched program, and completes a
+//! `raw_executable()` program by [`exact_in`], which searches nothing, both against that directory
+//! and the child's environment.
 //!
 //! A bare name is looked up in the system directories (System32, then the Windows directory) and then
 //! `PATH`, through `name.exe` alone; neither the app directory (the directory this process's own image
@@ -33,9 +34,6 @@ pub(crate) struct Host<'a> {
     /// This process's current directory: the base when none is given, and what a relative, rooted or
     /// same-drive drive-relative base is completed against.
     pub process_cwd: &'a mut dyn FnMut() -> Result<PathBuf, Error>,
-    /// This process's environment, whose `=X:` entries complete a drive-relative base on another drive
-    /// (and a drive-relative `raw_executable()` program).
-    pub process_env: &'a EnvSnapshot,
     /// The directories searched for a bare name before `PATH`: [`windows_system_dirs`] on a real host.
     pub system_dirs: &'a dyn Fn() -> Result<Vec<PathBuf>, Error>,
     /// Whether an `=X:` value names a directory ([`DriveDirs`]): `Path::is_dir` on a real host.
@@ -43,41 +41,25 @@ pub(crate) struct Host<'a> {
 }
 
 impl<'a> Host<'a> {
-    /// The real host: its system directories and directory probe, with `process_env` as the reading
-    /// of this process's environment and `process_cwd` as the read of its cwd.
-    pub(crate) fn live(
-        process_cwd: &'a mut dyn FnMut() -> Result<PathBuf, Error>,
-        process_env: &'a EnvSnapshot,
-    ) -> Self {
+    /// The real host: its system directories and directory probe, with `process_cwd` as the read of
+    /// this process's cwd.
+    pub(crate) fn live(process_cwd: &'a mut dyn FnMut() -> Result<PathBuf, Error>) -> Self {
         Self {
             process_cwd,
-            process_env,
             system_dirs: &windows_system_dirs,
             is_dir: Path::is_dir,
         }
     }
 }
 
-/// [`crate::lookup::find`] on Windows: [`find_in`] over a reading of this process's environment made
-/// for this call.
+/// [`crate::lookup::find`] on Windows: [`find_with`] on the real host, over `env` as the child's
+/// environment. `InvalidInput` for an `env` pair no child can be given, which a spawn refuses too
+/// ([`EnvSnapshot::from_pairs`]).
 pub(crate) fn find(
     program: &OsStr,
     base: Option<&Path>,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     policy: &ErrorPolicy,
-) -> Result<Option<Target>, Error> {
-    find_in(program, base, env, policy, &EnvSnapshot::read()?)
-}
-
-/// [`find_with`] on the real host, with `process` as this process's environment: the `=X:` a base is
-/// completed from. `InvalidInput` for an `env` pair no child can be given, which a spawn refuses too
-/// ([`EnvSnapshot::from_pairs`]).
-pub(crate) fn find_in(
-    program: &OsStr,
-    base: Option<&Path>,
-    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
-    policy: &ErrorPolicy,
-    process: &EnvSnapshot,
 ) -> Result<Option<Target>, Error> {
     let env = EnvSnapshot::from_pairs(env)?;
     find_with(
@@ -85,23 +67,14 @@ pub(crate) fn find_in(
         base,
         &env,
         policy,
-        Host::live(&mut || std::env::current_dir().map_err(Error::Io), process),
+        Host::live(&mut || std::env::current_dir().map_err(Error::Io)),
     )
 }
 
 /// The file `program` resolves to for a child that runs in `base` with the environment `env`, under
 /// `policy`, and the directory it runs in: `base` completed as [`complete_base`] completes it, whatever
-/// the name. `None`: searched, nothing found. A name [`refusal`] refuses is its error before the base
-/// is completed or this process's cwd read. Then [`check_base`]: a refusal that depends on the base
-/// before the base is probed, and the base's error, naming it, before any candidate is.
-///
-/// The child's `PATH` and `=X:` entries are read from `env`, as the child reads them; the base's `=X:`
-/// from [`Host::process_env`], as `CreateProcessW` completes `lpCurrentDirectory` from this process's.
-/// A directory both name is probed once ([`DriveDirs::over`]), so base and program cannot disagree
-/// about it. This process's cwd is read at most once.
-///
-/// A bare name is never looked for in the base, since that would load a planted `helper.exe` from
-/// the directory the child runs in (`.\helper` reaches it explicitly).
+/// the name. [`find_in`] over that directory, with one [`DriveDirs`] over `env` for the base and the
+/// program. This process's cwd is read at most once, and not before the name is refused.
 pub(crate) fn find_with(
     program: &OsStr,
     base: Option<&Path>,
@@ -109,22 +82,50 @@ pub(crate) fn find_with(
     policy: &ErrorPolicy,
     host: Host<'_>,
 ) -> Result<Option<Target>, Error> {
+    let drive_dirs = DriveDirs::with_probe(env, host.is_dir);
+    find_in(
+        program,
+        || complete_base(base, host.process_cwd, &drive_dirs).map(|done| done.path),
+        env,
+        &drive_dirs,
+        policy,
+        host.system_dirs,
+    )
+}
+
+/// The file `program` resolves to for a child that runs in the directory `dir` gives, fully
+/// qualified, with the environment `env`, under `policy`, and that directory. `None`: searched,
+/// nothing found. A name [`refusal`] refuses is its error before `dir` is called. Then
+/// [`check_base`]: a refusal that depends on the base before the base is probed, and the base's
+/// error, naming it, before any candidate is.
+///
+/// The child's `PATH` and `=X:` entries are read from `env`, as the child reads them; `drive_dirs`
+/// is over `env`.
+///
+/// A bare name is never looked for in the base, since that would load a planted `helper.exe` from
+/// the directory the child runs in (`.\helper` reaches it explicitly).
+pub(crate) fn find_in(
+    program: &OsStr,
+    dir: impl FnOnce() -> Result<PathBuf, Error>,
+    env: &EnvSnapshot,
+    drive_dirs: &DriveDirs<'_>,
+    policy: &ErrorPolicy,
+    system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
+) -> Result<Option<Target>, Error> {
     if let Some(refused) = refusal(program, true) {
         return Err(refused);
     }
-    let drive_dirs = DriveDirs::with_probe(host.process_env, host.is_dir);
-    let dir = complete_base(base, host.process_cwd, &drive_dirs)?;
-    let child_drive_dirs = drive_dirs.over(env);
+    let dir = dir()?;
     let path_var = env.var(OsStr::new("PATH"));
     let input = ResolveInput {
         program: Path::new(program),
         cwd: Some(&dir),
-        system_dirs: host.system_dirs,
+        system_dirs,
         path_var: path_var.as_deref(),
         windows: true,
         policy,
         normalise: &normalise_candidate,
-        child_drive_dir: &|drive| child_drive_dirs.get(drive),
+        child_drive_dir: &|drive| drive_dirs.get(drive),
         same_drive: &same_drive,
     };
     check_base(&input)?;
@@ -137,21 +138,10 @@ pub(crate) fn find_with(
 }
 
 /// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the
-/// directory it runs in, `base` completed as [`find_with`] completes it. Both complete against one
-/// read of this process's cwd, and the same `=X:` probes.
-pub(crate) fn exact_with(program: &Path, base: Option<&Path>, host: Host<'_>) -> Result<Target, Error> {
-    let mut read: Option<PathBuf> = None;
-    let mut process_cwd = || -> Result<PathBuf, Error> {
-        if let Some(cwd) = &read {
-            return Ok(cwd.clone());
-        }
-        let cwd = (host.process_cwd)()?;
-        read = Some(cwd.clone());
-        Ok(cwd)
-    };
-    let drive_dirs = DriveDirs::with_probe(host.process_env, host.is_dir);
-    let dir = complete_base(base, &mut process_cwd, &drive_dirs)?;
-    let file = absolutise_exact_on(program, &mut process_cwd, |drive| Ok(drive_dirs.get(drive)))?.path;
+/// directory it runs in, `dir`, fully qualified. The program is completed against `dir`, the
+/// child's own, and a drive-relative one on another drive by `drive_dirs`.
+pub(crate) fn exact_in(program: &Path, dir: PathBuf, drive_dirs: &DriveDirs<'_>) -> Result<Target, Error> {
+    let file = absolutise_exact_on(program, || Ok(dir.clone()), |drive| Ok(drive_dirs.get(drive)))?.path;
     Ok(Target {
         file,
         dir: Some(dir),
@@ -159,29 +149,32 @@ pub(crate) fn exact_with(program: &Path, base: Option<&Path>, host: Host<'_>) ->
     })
 }
 
-/// The directory a child runs in, fully qualified, from the base it is given.
+/// The directory a child runs in, fully qualified, from the base it is given, and where it came from.
 ///
-/// - A base is checked ([`check_current_dir`]), then completed as Win32 completes it
-///   ([`complete_on`]), with a drive's own directory from `drive_dirs`. It must then be fully
-///   qualified, so `current_dir(r"\\server")` is refused.
+/// - A base is checked ([`check_current_dir`]), then completed by [`complete_on`], with a drive's own
+///   directory from `drive_dirs`, by [`DriveDirs`]' rule. It must then be fully qualified, so
+///   `current_dir(r"\\server")` is refused.
 /// - With none, it is this process's cwd.
 ///
 /// `process_cwd` is called at most once. Leaving `lpCurrentDirectory` null instead would have
 /// `CreateProcessW` read the cwd again, so a `set_current_dir` in between could load one
 /// directory's file and run the child in another.
-fn complete_base(
+pub(crate) fn complete_base(
     base: Option<&Path>,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_dirs: &DriveDirs<'_>,
-) -> Result<PathBuf, Error> {
+) -> Result<Completed, Error> {
     match base {
         Some(dir) => {
             check_current_dir(dir)?;
             let done = complete_on(dir, process_cwd, |drive| Ok(drive_dirs.get(drive)))?;
             reject_not_fully_qualified("working directory", &done.path)?;
-            Ok(done.path)
+            Ok(done)
         }
-        None => process_cwd(),
+        None => Ok(Completed {
+            path: process_cwd()?,
+            origin: Origin::ProcessCwd,
+        }),
     }
 }
 
@@ -190,9 +183,8 @@ fn complete_base(
 /// completing it would silently yield this process's cwd; it is `NotFound`, as the POSIX spawn's
 /// `chdir("")` reports.
 ///
-/// The std backend does not call this: a command with no `executable()`, no `raw_executable()` and
-/// no descriptor from 3 up (`routes_to_raw_backend`). std hands `""` to `CreateProcessW`, which
-/// fails it as `InvalidFilename`. `tests/raw_windows.rs` pins both kinds.
+/// Every spawn route reaches it: a Windows spawn completes `current_dir` before its routes split
+/// (`windows_raw::SpawnEnv`). `tests/raw_windows.rs` pins `NotFound` on both backends.
 fn check_current_dir(dir: &Path) -> Result<(), Error> {
     ensure_no_nul_wide("working directory", dir.as_os_str())?;
     if dir.as_os_str().is_empty() {
@@ -240,7 +232,7 @@ fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
 /// compatibility the latter can return a per-user directory.
 ///
 /// This function is [`Host::system_dirs`] on a real host: [`find`] and the raw backend pass it,
-/// unevaluated, and [`find_with`] hands it on as [`ResolveInput::system_dirs`], so
+/// unevaluated, and [`find_in`] hands it on as [`ResolveInput::system_dirs`], so
 /// `crate::lookup::search` only calls it from its `BareName` arm, after every shape refusal has
 /// already passed. A `Located` or absolute name never reaches this call at all, so a failed Win32
 /// query cannot break resolving one.
@@ -377,12 +369,36 @@ pub(crate) fn reject_unnameable_program(program: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// A path Win32 has completed, and whether this process's cwd went into it.
+/// A path Win32 has completed, and where the directory it was completed onto came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Completed {
     pub(crate) path: PathBuf,
-    /// Whether the cwd read was USED to build `path`, not merely fetched: a drive-relative path on
-    /// another drive fetches it to learn the current drive, then takes nothing from it.
-    pub(crate) used_cwd: bool,
+    pub(crate) origin: Origin,
+}
+
+/// Where a completion took the directory a path was completed onto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Nowhere: the path was fully qualified as written, and only normalised.
+    Written,
+    /// This process's current directory. A drive-relative path on another drive reads it only to
+    /// learn the current drive, and is not completed from it.
+    ProcessCwd,
+    /// Another drive's own directory: `value`, the `var` (`=E:`) that [`DriveDirs`]' rule accepted.
+    DriveVar { var: OsString, value: OsString },
+    /// Another drive's root, `var` holding no directory [`DriveDirs`]' rule accepts.
+    DriveRoot { var: OsString },
+}
+
+/// What a completion does with a rooted name (`\x`) on a verbatim directory, which Win32 completes
+/// off that directory's volume (`\t.exe`, measured).
+#[derive(Clone, Copy)]
+enum OnVerbatim {
+    /// Refuse it: a working directory, which Win32 completes again where it is used.
+    Refuse,
+    /// Put it on the directory's drive, share or volume GUID, in its verbatim spelling, and refuse
+    /// it in any other namespace: a program, named in full, so Win32 never completes it.
+    PutOnVolume,
 }
 
 /// Whether two drive prefixes name one drive: `RtlGetFullPathName_U` upcases both units by the table
@@ -391,7 +407,7 @@ fn same_drive(a: &OsStr, b: &OsStr) -> bool {
     EnvKey::new(a) == EnvKey::new(b)
 }
 
-/// Complete `path` as `GetFullPathNameW` would, with this process's cwd read through
+/// Complete `path` as `GetFullPathNameW` would, with the working directory read through
 /// `process_cwd` (at most once) and another drive's own current directory through `drive_cwd`,
 /// instead of by `GetFullPathNameW` itself. `GetFullPathNameW` then only normalises a path that is
 /// already fully qualified, which reads neither. A path written verbatim (`\\?\`) is kept as written,
@@ -420,7 +436,7 @@ pub(crate) fn complete_on(
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
 ) -> Result<Completed, Error> {
-    let anchored = anchor(path, process_cwd, drive_cwd)?;
+    let anchored = anchor(path, process_cwd, drive_cwd, OnVerbatim::Refuse)?;
     // A path WRITTEN verbatim names what it spells, and is kept as written only when
     // `GetFullPathNameW` leaves it alone. It does rewrite some (a trailing dot, measured), and
     // whatever completes the child's `lpCurrentDirectory` may rewrite it the same way (ReactOS
@@ -442,46 +458,70 @@ pub(crate) fn complete_on(
     }
     Ok(Completed {
         path: full_path_name(&anchored.path)?,
-        used_cwd: anchored.used_cwd,
+        origin: anchored.origin,
     })
 }
 
-/// [`complete_on`] without the final normalisation.
+/// [`complete_on`] without the final normalisation, a rooted name on a verbatim directory handled
+/// as `on_verbatim` says.
 fn anchor(
     path: &Path,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
+    on_verbatim: OnVerbatim,
 ) -> Result<Completed, Error> {
     use crate::lookup::{path_type, PathType};
     let name = path.as_os_str();
     let done = match path_type(name) {
         PathType::Unc | PathType::DriveAbsolute => Completed {
             path: path.to_path_buf(),
-            used_cwd: false,
+            origin: Origin::Written,
         },
         PathType::DriveRelative => {
             let cwd = process_cwd()?;
-            let (base, rest) = crate::lookup::drive_relative::drive_base(name, &cwd, &same_drive, drive_cwd)?;
+            // `drive_base` asks for a drive's directory only when the name is on another drive.
+            let mut asked = None;
+            let (base, rest) = crate::lookup::drive_relative::drive_base(name, &cwd, &same_drive, |drive| {
+                let dir = drive_cwd(drive)?;
+                let var = drive_cwd_var(drive);
+                asked = Some(match &dir {
+                    Some(value) => Origin::DriveVar {
+                        var,
+                        value: value.clone(),
+                    },
+                    None => Origin::DriveRoot { var },
+                });
+                Ok(dir)
+            })?;
+            debug_assert_eq!(asked.is_none(), matches!(base, DriveBase::Cwd(_)));
             Completed {
                 path: PathBuf::from(crate::lookup::join::append(base.path().as_os_str(), rest, "\\")),
-                used_cwd: matches!(base, DriveBase::Cwd(_)),
+                origin: asked.unwrap_or(Origin::ProcessCwd),
             }
         }
         PathType::Rooted | PathType::Relative => {
             let cwd = process_cwd()?;
-            if crate::lookup::is_rooted_on_verbatim(name, Some(cwd.as_os_str())) {
+            if crate::lookup::is_rooted_on_verbatim(name, Some(cwd.as_os_str()))
+                && match on_verbatim {
+                    OnVerbatim::Refuse => true,
+                    OnVerbatim::PutOnVolume => {
+                        !crate::lookup::join::verbatim_names_volume(cwd.as_os_str().as_encoded_bytes())
+                    }
+                }
+            {
                 return Err(crate::lookup::rooted_on_verbatim(path));
             }
-            // On a verbatim cwd the name is joined as written: `GetFullPathNameW` then collapses it
-            // with Win32's floor, which `join` would already have applied as std's.
-            let path = if is_verbatim(&cwd) {
+            // On a verbatim cwd a relative name is joined as written: `GetFullPathNameW` then
+            // collapses it with Win32's floor, which `join` would already have applied as std's. A
+            // rooted one is `join`ed onto the cwd's drive or share.
+            let path = if is_verbatim(&cwd) && path_type(name) == PathType::Relative {
                 crate::lookup::join::concat(cwd.as_os_str(), name, "\\")
             } else {
                 crate::lookup::join::join(cwd.as_os_str(), name, "\\")
             };
             Completed {
                 path: PathBuf::from(path),
-                used_cwd: true,
+                origin: Origin::ProcessCwd,
             }
         }
     };
@@ -497,7 +537,7 @@ fn anchor(
     Ok(done)
 }
 
-/// Each drive's own directory for one spawn: the `=Q:` value in the spawn's environment snapshot
+/// Each drive's own directory for one spawn: the `=Q:` value in the child's environment snapshot
 /// when all of these hold, else none, so the drive's root is used:
 ///
 /// - it is [`DriveAbsolute`](crate::lookup::PathType::DriveAbsolute) (`Q:\x`), so not UNC, verbatim
@@ -515,31 +555,36 @@ fn anchor(
 /// This is the one rule: the search, the exact arm and `current_dir` all follow it.
 ///
 /// Each directory is probed at most once, so every step of one spawn completes against the same
-/// answer even if the directory appears or vanishes meanwhile. The views of [`DriveDirs::over`]
-/// share that answer, so two environments naming one directory cannot disagree about it.
+/// answer even if the directory appears or vanishes meanwhile.
 pub(crate) struct DriveDirs<'a> {
     snapshot: &'a EnvSnapshot,
     is_dir: fn(&Path) -> bool,
-    probed: std::rc::Rc<std::cell::RefCell<Vec<(OsString, bool)>>>,
+    probed: std::cell::RefCell<DriveProbes>,
 }
+
+/// Each `=X:` directory a [`DriveDirs`] probed, and whether it was one.
+pub(crate) type DriveProbes = Vec<(OsString, bool)>;
 
 impl<'a> DriveDirs<'a> {
     /// The drive directories `snapshot` names, each found to be one by `is_dir`.
     pub(crate) fn with_probe(snapshot: &'a EnvSnapshot, is_dir: fn(&Path) -> bool) -> Self {
+        Self::resumed(snapshot, is_dir, Vec::new())
+    }
+
+    /// [`with_probe`](Self::with_probe), with the answers [`probed`](Self::probed) took from an
+    /// earlier view over the same snapshot, so a step later in one spawn sees what an earlier step
+    /// saw.
+    pub(crate) fn resumed(snapshot: &'a EnvSnapshot, is_dir: fn(&Path) -> bool, probed: DriveProbes) -> Self {
         Self {
             snapshot,
             is_dir,
-            probed: Default::default(),
+            probed: std::cell::RefCell::new(probed),
         }
     }
 
-    /// These drive directories read from `snapshot` instead, with the probes of this one.
-    pub(crate) fn over<'b>(&self, snapshot: &'b EnvSnapshot) -> DriveDirs<'b> {
-        DriveDirs {
-            snapshot,
-            is_dir: self.is_dir,
-            probed: std::rc::Rc::clone(&self.probed),
-        }
+    /// The answers of every probe made so far, for [`resumed`](Self::resumed).
+    pub(crate) fn probed(self) -> DriveProbes {
+        self.probed.into_inner()
     }
 
     /// `drive`'s own directory, or `None` for its root. The value's length and spelling are checked
@@ -576,29 +621,32 @@ pub(crate) fn drive_cwd_var(drive: &OsStr) -> OsString {
     name
 }
 
-/// Complete a possibly-relative `raw_executable()` program into an absolute path the way the Win32
-/// loader itself would — **without searching or appending an extension**. The filesystem is
-/// touched only to ask whether a drive-relative name's `=Q:` directory exists, as
-/// `GetFullPathNameW` does ([`DriveDirs`]).
+/// Complete a possibly-relative `raw_executable()` program into an absolute path, **without
+/// searching or appending an extension**, as [`complete_on`] completes a path, against the directory
+/// `process_cwd` gives: [`exact_in`] passes the child's. One difference: a rooted name on a
+/// verbatim directory is not refused but put on that directory's drive, share or volume GUID, in its
+/// verbatim spelling (`\t.exe` on `\\?\C:\d` is `\\?\C:\t.exe`): the file is named in full, so Win32
+/// never completes it. A directory in another namespace (`\\?\GLOBALROOT`) has no volume to put it on,
+/// and is refused as [`complete_on`] refuses it. The filesystem is touched only to ask
+/// whether a drive-relative name's `=Q:` directory exists, by [`DriveDirs`]' rule.
 ///
 /// This is the `Exact` counterpart to [`find_with`]. `CreateProcessW` would complete a partial
 /// `lpApplicationName` itself ("the function uses the current drive and current directory to
-/// complete the specification. The function will not use the search path"), but from its own,
-/// second read of the cwd. This completes it by [`complete_on`] against the read [`exact_with`]
-/// completes the base from instead, so the file loaded and the directory the child runs in come
-/// from the same value.
+/// complete the specification. The function will not use the search path"), against this process's
+/// directory, from its own, second read of the cwd. This completes it first, so the file loaded and
+/// the directory the child runs in come from the same value.
 pub(crate) fn absolutise_exact_on(
     program: &Path,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
 ) -> Result<Completed, Error> {
-    let mut used_cwd = false;
+    let mut origin = Origin::Written;
     let path = complete_exact(program, || {
-        let anchored = anchor(program, process_cwd, drive_cwd)?;
-        used_cwd = anchored.used_cwd;
+        let anchored = anchor(program, process_cwd, drive_cwd, OnVerbatim::PutOnVolume)?;
+        origin = anchored.origin;
         Ok(anchored.path)
     })?;
-    Ok(Completed { path, used_cwd })
+    Ok(Completed { path, origin })
 }
 
 /// Whether `path` is verbatim (`\\?\`), which Win32 passes to the filesystem unparsed.

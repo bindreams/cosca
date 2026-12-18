@@ -3,7 +3,7 @@
 //! component-level oracle is in `batch_gate/oracle_tests.rs`.
 
 #[cfg(windows)]
-use crate::child::spawn::{build_std_command, windows_raw::EnvReading};
+use crate::child::spawn::build_std_command;
 #[cfg(windows)]
 use crate::command::Command;
 use crate::error::Error;
@@ -533,7 +533,7 @@ fn the_refusal_advises_a_route_that_is_not_itself_refused() {
     {
         let mut looped = crate::test_child::command(Console::Hidden);
         looped.commandline("x.bat --flag");
-        build_std_command(&looped, &EnvReading::read(&looped).unwrap())
+        build_std_command(&looped, &crate::child::spawn::windows_raw::spawn_env(&looped).unwrap())
             .expect_err("commandline() alone is still gated");
 
         let mut advised = crate::test_child::command(Console::Hidden);
@@ -976,7 +976,7 @@ fn std_routed(args: &[&str], lines: &[&str]) -> Vec<(String, Command)> {
 fn the_std_route_refuses_a_batch_only_normalisation_exposes() {
     // Trailing dot; one trailing space; a file named `.bat`.
     for (via, c) in std_routed(&["x.bat.", "x.bat ", ".bat"], &["x.bat. a&b"]) {
-        match build_std_command(&c, &EnvReading::read(&c).unwrap()) {
+        match build_std_command(&c, &crate::child::spawn::windows_raw::spawn_env(&c).unwrap()) {
             Err(Error::Unsupported { .. }) => {}
             other => panic!("{via}: expected Unsupported, got {:?}", other.map(|_| "a command")),
         }
@@ -987,7 +987,7 @@ fn the_std_route_refuses_a_batch_only_normalisation_exposes() {
 #[skuld::test]
 fn the_std_route_accepts_an_exe_named_like_a_batch() {
     for (via, c) in std_routed(&["x.bat.exe", "tool.exe"], &["x.bat.exe a&b"]) {
-        if let Err(e) = build_std_command(&c, &EnvReading::read(&c).unwrap()) {
+        if let Err(e) = build_std_command(&c, &crate::child::spawn::windows_raw::spawn_env(&c).unwrap()) {
             panic!("{via}: {e:?}");
         }
     }

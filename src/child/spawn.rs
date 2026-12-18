@@ -88,6 +88,9 @@ fn spawn_over(
     // no pair would otherwise skip the check.
     ensure_child_pairs(cmd)?;
     let kill_on_drop = cmd.kill_on_drop_flag();
+    // One reading before the routes split; see `windows_raw::SpawnEnv`.
+    #[cfg(windows)]
+    let env = windows_raw::spawn_env(cmd).not_started()?;
     // A Unix spawn reads this process's environment once, here: the elevation backend's `PATH`, the
     // nesting marker, the `PATH` searched and the child's environment are all made from this reading,
     // so another thread's `set_var` is either wholly in it or wholly absent. Of a name it carries twice,
@@ -101,7 +104,7 @@ fn spawn_over(
     if cmd.elevation_request().enabled {
         #[cfg(windows)]
         {
-            return crate::elevation::windows::spawn_elevated(cmd, kill_on_drop, policy, kernel);
+            return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
         }
         #[cfg(unix)]
         {
@@ -143,6 +146,8 @@ fn spawn_over(
         kernel,
         #[cfg(unix)]
         inherited,
+        #[cfg(windows)]
+        &env,
     )
 }
 
@@ -587,12 +592,14 @@ pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
 /// says so is marked as a front's when the command's report names one.
 ///
 /// On Unix `inherited` is this process's environment as the spawn read it; the spawn reads no other.
+/// On Windows `env` is the spawn's one reading, with `current_dir` completed ([`windows_raw::spawn_env`]).
 pub(crate) fn spawn_unelevated(
     cmd: &mut Command,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    #[cfg(windows)] env: &windows_raw::SpawnEnv,
 ) -> Result<Child, SpawnFailure> {
     // Read now: a failed spawn's teardown needs the front before a `Child` exists.
     let elevation = cmd.elevation_report().cloned();
@@ -605,6 +612,8 @@ pub(crate) fn spawn_unelevated(
         kernel,
         #[cfg(unix)]
         inherited,
+        #[cfg(windows)]
+        env,
         Ordinary,
     )
     .map(|(child, ())| child)
@@ -700,6 +709,7 @@ fn spawn_reported<S: Start>(
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
     #[cfg(unix)] inherited: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    #[cfg(windows)] env: &windows_raw::SpawnEnv,
     start: S,
 ) -> Result<(Child, S::Hold), SpawnFailure> {
     #[cfg(unix)]
@@ -724,7 +734,8 @@ fn spawn_reported<S: Start>(
                  fd >= 3 (`reject_unsupported_config`) and `executable()` (`elevated_argv`)"
             );
         }
-        return windows_raw::spawn_raw(cmd, fds, kill_on_drop, policy, kernel).map(|child| (child, start.unheld()));
+        return windows_raw::spawn_raw(cmd, env, fds, kill_on_drop, policy, kernel)
+            .map(|child| (child, start.unheld()));
     }
     #[cfg(unix)]
     let mut steps = in_child::InChild::default();
@@ -746,9 +757,7 @@ fn spawn_reported<S: Start>(
     #[cfg(target_os = "macos")]
     let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
     #[cfg(windows)]
-    let env = windows_raw::EnvReading::read(cmd).not_started()?;
-    #[cfg(windows)]
-    let mut std_cmd = build_std_command(cmd, &env).not_started()?;
+    let mut std_cmd = build_std_command(cmd, env).not_started()?;
 
     let reserved = reserved_fds(&fds);
 
@@ -846,7 +855,7 @@ fn spawn_reported<S: Start>(
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
-            env.marker_present,
+            env.reading.marker_present,
             cmd.flags_request(),
             &reserved,
             cmd.fd_marker_suppressed(),
@@ -1405,10 +1414,7 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn build_std_command(
-    cmd: &Command,
-    env: &windows_raw::EnvReading<'_>,
-) -> Result<std::process::Command, Error> {
+pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> Result<std::process::Command, Error> {
     build_std_command_with(cmd, env, |_| ()).map(|(std_cmd, ())| std_cmd)
 }
 
@@ -1417,19 +1423,20 @@ pub(crate) fn build_std_command(
 /// registers no hook: the child's own steps go into `steps`, for the caller to register last; `env` is
 /// the child's environment (`child_env::child_env_of`). On Windows `env` is the spawn's one reading
 /// of this process's environment, which gives the command the child's
-/// (`EnvReading::apply_to_std`).
+/// (`SpawnEnv::apply_to_std`) and its directory, `current_dir` completed.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn build_std_command_with<R>(
     cmd: &Command,
     #[cfg(unix)] steps: &mut in_child::InChild,
     #[cfg(unix)] env: &[(std::ffi::OsString, std::ffi::OsString)],
-    #[cfg(windows)] env: &windows_raw::EnvReading<'_>,
+    #[cfg(windows)] env: &windows_raw::SpawnEnv,
     first: impl FnOnce(&mut std::process::Command) -> R,
 ) -> Result<(std::process::Command, R), Error> {
     let invocation = invocation(cmd)?;
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
     let invocation = invocation.find(env, cmd.lookup_policy())?;
+    let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
     #[cfg(target_os = "macos")]
@@ -1437,7 +1444,6 @@ pub(crate) fn build_std_command_with<R>(
         steps.exec_suspended(in_child::SuspendedExec::of(&invocation, &env)?);
     }
     let mut std_cmd = invocation.std_command();
-    let (cwd, enter) = (invocation.cwd.as_deref(), invocation.enter);
     // std is handed the whole environment, so it reads none of this process's at the spawn.
     #[cfg(unix)]
     {
@@ -1449,15 +1455,35 @@ pub(crate) fn build_std_command_with<R>(
     let first = first(&mut std_cmd);
     match cwd {
         #[cfg(unix)]
-        Some(dir) if enter => enter_in_child(steps, dir)?,
-        #[cfg(not(unix))]
-        Some(_) if enter => unreachable!("only anchor_posix asks the child to enter its directory"),
+        Some(dir) if invocation.enter => enter_in_child(steps, dir)?,
         Some(dir) => {
             std_cmd.current_dir(dir);
         }
         None => {}
     }
     Ok((std_cmd, first))
+}
+
+/// The directory the std route runs the child in: the invocation's.
+#[cfg(target_os = "macos")]
+fn cwd_for<'a>(
+    invocation: &'a Invocation,
+    _env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<Option<&'a std::path::Path>, Error> {
+    Ok(invocation.cwd.as_deref())
+}
+
+/// The directory the std route runs the child in: `current_dir` as the spawn completed it before its
+/// routes split.
+#[cfg(windows)]
+fn cwd_for<'a>(invocation: &Invocation, env: &'a windows_raw::SpawnEnv) -> Result<Option<&'a std::path::Path>, Error> {
+    let dir = env.dir()?;
+    debug_assert_eq!(
+        dir.is_some(),
+        invocation.cwd.is_some(),
+        "the spawn's reading is of this command"
+    );
+    Ok(dir.map(|done| done.path.as_path()))
 }
 
 /// `chdir` to `dir` in the child, after std's own setup and just before its `execvp`, so a
@@ -1488,8 +1514,10 @@ fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) -> Resul
 /// The program to load and the directory to run it in.
 struct Resolved {
     program: std::ffi::OsString,
+    /// The directory to run it in, as the platform's [`cwd_for`] reads it.
     cwd: Option<std::path::PathBuf>,
     /// The child enters `cwd` itself; see `crate::lookup::exact::Anchored::enter`.
+    #[cfg(unix)]
     enter: bool,
     /// The program is a name to search for ([`Invocation::find`]); `false` for an `Exact` one.
     #[cfg(unix)]
@@ -1503,6 +1531,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
     let as_given = |exe: Option<&std::path::Path>| Resolved {
         program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
         cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        #[cfg(unix)]
         enter: false,
         #[cfg(unix)]
         searched: true,
@@ -1554,8 +1583,10 @@ pub(crate) struct Invocation {
     /// Windows: the command line after its first token, which std appends as it is.
     #[cfg(windows)]
     raw_args: Option<std::ffi::OsString>,
+    /// The directory to run in; see `Resolved::cwd`.
     cwd: Option<std::path::PathBuf>,
     /// The child enters `cwd` itself; see `crate::lookup::exact::Anchored::enter`.
+    #[cfg(unix)]
     #[cfg_attr(
         target_os = "linux",
         allow(dead_code, reason = "the Linux child enters every directory itself, asked or not")
@@ -1604,6 +1635,7 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 Resolved {
                     program,
                     cwd,
+                    #[cfg(unix)]
                     enter,
                     #[cfg(unix)]
                     searched,
@@ -1622,6 +1654,7 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 #[cfg(windows)]
                 raw_args: None,
                 cwd,
+                #[cfg(unix)]
                 enter,
                 #[cfg(unix)]
                 searched,
@@ -1685,7 +1718,6 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
         args: Vec::new(),
         raw_args: Some(std::ffi::OsString::from_wide(&rest)),
         cwd: cmd.cwd().map(std::path::Path::to_path_buf),
-        enter: false,
     })
 }
 

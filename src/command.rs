@@ -376,19 +376,17 @@ impl Command {
     /// appending, no existence check.
     ///
     /// This is the underlying primitive that [`executable`](Self::executable) layers a search
-    /// over. A relative value keeps the platform primitive's own meaning — but **which directory
-    /// that is differs by platform, and it is not the same one `executable()` uses**:
+    /// over. A relative value is read against the **child's** working directory, as
+    /// `executable()`'s is, on both platforms:
     ///
-    /// - **Windows:** the **calling process's** current directory. `CreateProcessW` completes a
-    ///   partial `lpApplicationName` "using the current drive and current directory", and
-    ///   `lpCurrentDirectory` (what [`current_dir`](Self::current_dir) sets) does not affect
-    ///   image lookup at all. So `raw_executable("helper.exe").current_dir(r"D:\work")` loads
-    ///   `helper.exe` from wherever THIS process happens to sit, not from `D:\work`. cosca
-    ///   completes the name itself, as `CreateProcessW` would, from the same one read of this
-    ///   process's cwd that `current_dir` is completed against, so the two cannot come from
-    ///   different directories. Pass an absolute path if that distinction could ever matter — and
-    ///   note that a directory this process sits in may be writable by someone else, which is the
-    ///   binary-planting shape [`executable`](Self::executable) deliberately refuses to walk into.
+    /// - **Windows:** [`current_dir`](Self::current_dir) when set (itself completed against this
+    ///   process's directory if relative), else this process's. cosca completes the name itself
+    ///   against that directory, so `raw_executable("helper.exe").current_dir(r"D:\work")` loads
+    ///   `D:\work\helper.exe`. (`CreateProcessW`, handed a relative `lpApplicationName`,
+    ///   would complete it against this process's directory instead.) Pass an absolute path if
+    ///   that could ever matter, and note that a directory the child runs in may be writable by
+    ///   someone else, which is the binary-planting shape [`executable`](Self::executable)
+    ///   deliberately refuses to walk into.
     /// - **POSIX:** the **child's** working directory — [`current_dir`](Self::current_dir) when
     ///   set (itself read against this process's directory if relative), else this process's. The
     ///   `chdir` happens before the exec, so that is where a relative path lands. A bare `tool`
@@ -396,21 +394,19 @@ impl Command {
     ///   the name there, both from the cwd it inherits, so no path to this process's cwd is ever
     ///   needed and the file loaded and the directory run in are always the same.
     ///
-    /// [`executable`](Self::executable) resolves against the child's working directory on both.
-    /// The divergence is inherited from the platform primitives, not chosen here.
-    ///
     /// A drive-relative name (`C:tool`) is honoured rather than refused: it names a file relative
-    /// to drive C's own current directory: this process's working directory when that is on C,
-    /// else this process's own `=C:` variable by the rule [`executable`](Self::executable) states,
-    /// including where that rule differs from Win32; [`executable`](Self::executable) reads the
-    /// child's.
+    /// to drive C's own current directory: the child's working directory when that is on C, else
+    /// the child's `=C:` variable (as left by [`env`](Self::env), `env_remove` and `env_clear`),
+    /// by the rule [`executable`](Self::executable) states, including where that rule differs from
+    /// Win32.
     ///
     /// A name that names no file — empty, separator-terminated, or a final `.`/`..` — is refused
-    /// with [`std::io::ErrorKind::InvalidInput`] on every platform. On Windows so is a rooted name
-    /// (`\bin\tool.exe`) when this process's cwd is verbatim (`\\?\`), which Win32 completes to
-    /// `\\bin\tool.exe`, off that cwd's volume (measured), and a relative one whose `..` Win32
-    /// completes past a verbatim share. As on [`executable`](Self::executable), other spawn
-    /// failures can be `InvalidInput` too.
+    /// with [`std::io::ErrorKind::InvalidInput`] on every platform. On Windows so is a relative
+    /// one whose `..` Win32 completes past a verbatim share. A rooted name (`\bin\tool.exe`) on a
+    /// verbatim (`\\?\`) directory is put on that directory's drive, share or volume GUID, verbatim:
+    /// `current_dir(r"\\?\C:\long")` loads `\\?\C:\bin\tool.exe`; in any other namespace
+    /// (`\\?\GLOBALROOT`) it is refused. As on
+    /// [`executable`](Self::executable), other spawn failures can be `InvalidInput` too.
     ///
     /// On Windows a `.bat`/`.cmd` is refused with [`Error::Unsupported`] (CVE-2024-24576), judged
     /// on the name Win32 loads, so `setup.bat.` and `C:\t\.bat` are refused too.
@@ -578,6 +574,24 @@ impl Command {
         self
     }
 
+    /// The directory the child runs in, and the one a relative [`executable`](Self::executable) or
+    /// [`raw_executable`](Self::raw_executable) program is read against. With none set it is this
+    /// process's.
+    ///
+    /// On Windows the value is fully qualified from this process's directory and the child's
+    /// environment, by the same rule on every route (elevated included): a relative one is appended
+    /// to this process's directory, a rooted one takes its drive or share, and a drive-relative one
+    /// (`E:sub`) on another drive than this process's is appended to the child's `=E:` variable (as
+    /// left by [`env`](Self::env), `env_remove` and `env_clear`), else to the root of `E:`. It is
+    /// done in the parent, once per spawn. A child started unelevated, or by a caller already
+    /// elevated, gets the `=E:` it was completed from; one started through the consent prompt gets
+    /// a fresh environment, and only the completed directory carries over. A drive-relative one on
+    /// another drive therefore gives an unelevated child started without
+    /// [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) or an fd >= 3 an
+    /// environment block rebuilt by std (sorted, one entry per name) instead of this process's
+    /// block as it is. The `=E:` rule is [`executable`](Self::executable)'s:
+    /// it stands in for Win32's own test, which opens the value as a directory, so some
+    /// hand-written values come out differently.
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Command {
         self.cwd = Some(dir.into());
         self
@@ -1047,9 +1061,10 @@ impl Command {
     ///   `exefile` launch on the consent route it is unmeasured). So it must be a fully qualified
     ///   path to an image: a name not ending in `.exe` or `.com` is refused with
     ///   [`std::io::ErrorKind::InvalidInput`], and a bare or relative one such as `whoami.exe` with
-    ///   [`Error::Unsupported`]. A `%` in it or in [`current_dir`](Self::current_dir) is refused
-    ///   with [`std::io::ErrorKind::InvalidInput`], since whether the launch expands it is
-    ///   unmeasured. These hold whether or not the caller is already elevated.
+    ///   [`Error::Unsupported`]. A `%` in it, or in the directory [`current_dir`](Self::current_dir)
+    ///   completes to (a relative one against this process's cwd, a drive-relative one against
+    ///   that drive's `=X:`), is refused with [`std::io::ErrorKind::InvalidInput`], since whether
+    ///   the launch expands it is unmeasured. These hold whether or not the caller is already elevated.
     ///
     /// An already-root caller runs no backend and spawns argv as it would unelevated, whatever the
     /// state of the elevation program or terminal; its `Auth` is never used (an `Auth::Stdin`

@@ -1,13 +1,13 @@
-//! [`super::complete_on`], [`super::absolutise_exact_on`] and the base [`super::exact_with`] and
-//! [`super::find_with`] complete: Win32's completion of a path, with this process's cwd and a drive's
-//! own current directory read through readers, the cwd at most once. No test changes this process's
-//! cwd or environment.
+//! [`super::complete_on`], [`super::absolutise_exact_on`] and the base [`super::complete_base`] and
+//! [`super::find_with`] complete: a path completed with this process's cwd and a drive's own current
+//! directory read through readers, the cwd at most once. No test changes this process's cwd or
+//! environment.
 
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{absolutise_exact_on, complete_on, exact_with, find_with, Completed, DriveDirs, Host};
+use super::{absolutise_exact_on, complete_base, complete_on, find_with, Completed, DriveDirs, Host, Origin};
 use crate::error::Error;
 use crate::lookup::env::EnvSnapshot;
 
@@ -120,26 +120,15 @@ fn counted<'a>(base: &str, reads: &'a Cell<u32>) -> impl FnMut() -> Result<PathB
 }
 
 /// The directory a lookup runs its child in for `base`, with this process's cwd read through
-/// `process_cwd` and its `=X:` entries from `process_env`, each found a directory by `is_dir`: the
-/// base [`exact_with`] completes for a program that reads nothing.
+/// `process_cwd` and the `=X:` entries of the child's environment `env`, each found a directory by
+/// `is_dir`, by [`complete_base`].
 fn base_on(
     base: Option<&Path>,
-    process_env: &EnvSnapshot,
+    env: &EnvSnapshot,
     is_dir: fn(&Path) -> bool,
-    mut process_cwd: impl FnMut() -> Result<PathBuf, Error>,
+    process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<PathBuf, Error> {
-    let target = exact_with(
-        Path::new(r"C:\t\tool.exe"),
-        base,
-        Host {
-            process_cwd: &mut process_cwd,
-            process_env,
-            system_dirs: &|| panic!("an exact program searches nothing"),
-            is_dir,
-        },
-    )?;
-    assert_eq!(target.file, PathBuf::from(r"C:\t\tool.exe"));
-    Ok(target.dir.expect("a Windows lookup answers its directory"))
+    complete_base(base, process_cwd, &DriveDirs::with_probe(env, is_dir)).map(|done| done.path)
 }
 
 #[skuld::test]
@@ -158,7 +147,7 @@ fn a_relative_or_rooted_path_uses_one_read() {
         let reads = Cell::new(0);
         let got = complete_on(Path::new(path), counted(base, &reads), no_drive).unwrap();
         assert_eq!(got.path, PathBuf::from(want), "{path:?} on {base:?}");
-        assert!(got.used_cwd, "{path:?}");
+        assert_eq!(got.origin, Origin::ProcessCwd, "{path:?}");
         assert_eq!(reads.get(), 1, "{path:?}");
     }
 }
@@ -178,7 +167,15 @@ fn another_drives_relative_path_does_not_use_the_cwd() {
         })
         .unwrap();
         assert_eq!(got.path, PathBuf::from(want));
-        assert!(!got.used_cwd);
+        let var = OsString::from("=Q:");
+        let origin = match drive {
+            Some(value) => Origin::DriveVar {
+                var,
+                value: value.into(),
+            },
+            None => Origin::DriveRoot { var },
+        };
+        assert_eq!(got.origin, origin);
         assert_eq!(reads.get(), 1, "the cwd is read once, to learn the current drive");
     }
 }
@@ -199,15 +196,15 @@ fn an_absolute_or_unc_shaped_path_reads_nothing() {
             |_| panic!("{path:?} must not read a drive's cwd"),
         )
         .unwrap();
-        assert!(!got.used_cwd, "{path:?}");
+        assert_eq!(got.origin, Origin::Written, "{path:?}");
     }
 }
 
 #[skuld::test]
 fn completed_is_what_a_caller_reads() {
-    let Completed { path, used_cwd } = complete_on(Path::new(r"C:\a\..\b"), || unreachable!(), no_drive).unwrap();
+    let Completed { path, origin } = complete_on(Path::new(r"C:\a\..\b"), || unreachable!(), no_drive).unwrap();
     assert_eq!(path, PathBuf::from(r"C:\b"));
-    assert!(!used_cwd);
+    assert_eq!(origin, Origin::Written);
 }
 
 /// Any one unit is a drive: `1:tool.exe` is relative to drive `1`, never to this process's cwd.
@@ -216,7 +213,7 @@ fn a_digit_drive_takes_that_drives_directory() {
     let reads = Cell::new(0);
     let got = complete_on(Path::new("1:tool.exe"), counted(r"C:\base", &reads), no_drive).unwrap();
     assert_eq!(got.path, PathBuf::from(r"1:\tool.exe"));
-    assert!(!got.used_cwd);
+    assert_eq!(got.origin, Origin::DriveRoot { var: "=1:".into() });
 }
 
 /// `complete_on` completes a drive-relative name onto the directory its reader gives, on any drive. Which
@@ -235,8 +232,8 @@ fn a_drive_directory_the_reader_gives_is_used() {
 }
 
 /// A spawn uses a drive's `=X:` value only when it is the drive's own directory by [`DriveDirs`]' rule,
-/// on any drive; otherwise the drive's root, as `GetFullPathNameW` does (measured by
-/// `tests/windows_path_resolution/drive_rule.rs`).
+/// on any drive; otherwise the drive's root. The rule stands in for Win32's own open of the value, and
+/// differs from it for some values (`tests/windows_path_resolution/drive_rule.rs` measures it).
 #[skuld::test]
 fn only_an_existing_directory_given_as_a_drive_path_is_used() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,31 +383,6 @@ fn a_drive_directory_is_probed_once() {
     assert_eq!(PROBES.with(Cell::get), 1);
 }
 
-/// Two environments naming one directory share its probe: the answer one step got is the answer the
-/// other gets, even if the directory has gone since, and a directory only the second names is its own.
-#[skuld::test]
-fn views_over_two_environments_share_what_was_probed() {
-    thread_local! {
-        static ANSWERS: Cell<usize> = const { Cell::new(0) };
-    }
-    fn probe(_: &Path) -> bool {
-        // The first probe finds a directory; any later one would not.
-        ANSWERS.with(|a| a.set(a.get() + 1));
-        ANSWERS.with(Cell::get) == 1
-    }
-    let process = snapshot_with(r"=Q:=Q:\shared");
-    let child = snapshot_with(r"=Q:=Q:\shared");
-    let other = snapshot_with(r"=Q:=Q:\only-the-child");
-    let process_dirs = DriveDirs::with_probe(&process, probe);
-    assert_eq!(process_dirs.get("Q:".as_ref()), Some(OsString::from(r"Q:\shared")));
-    assert_eq!(
-        process_dirs.over(&child).get("Q:".as_ref()),
-        Some(OsString::from(r"Q:\shared"))
-    );
-    assert_eq!(process_dirs.over(&other).get("Q:".as_ref()), None);
-    assert_eq!(ANSWERS.with(Cell::get), 2);
-}
-
 /// On a verbatim cwd a relative name is joined as written and `GetFullPathNameW` collapses it,
 /// with Win32's floor: after `\\?\UNC\`, not after the share (measured by
 /// `tests/windows_process_cwd.rs`).
@@ -444,17 +416,63 @@ fn a_relative_name_on_a_verbatim_drive_cwd_collapses_as_win32_does() {
     assert_eq!(got.path, PathBuf::from(r"\\?\t.exe"));
 }
 
-/// On a verbatim cwd a rooted name is refused: Win32 completes it to `\\t.exe`, off the cwd's
+/// On a verbatim cwd a rooted path is refused: Win32 completes it to `\\t.exe`, off the cwd's
 /// volume and share (measured by `tests/windows_process_cwd.rs`).
 #[skuld::test]
-fn a_rooted_name_on_a_verbatim_cwd_is_refused() {
+fn a_rooted_path_on_a_verbatim_cwd_is_refused() {
     for cwd in [r"\\?\UNC\srv\shr\d", r"\\?\C:\d"] {
-        for complete in [complete_on, absolutise_exact_on] {
-            match complete(Path::new(r"\t.exe"), || Ok(PathBuf::from(cwd)), no_drive) {
-                Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{cwd:?}: {e}"),
-                Err(other) => panic!("{cwd:?}: expected Io, got {other:?}"),
-                Ok(done) => panic!("{cwd:?}: must be refused, got {:?}", done.path),
-            }
+        match complete_on(Path::new(r"\t.exe"), || Ok(PathBuf::from(cwd)), no_drive) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{cwd:?}: {e}"),
+            Err(other) => panic!("{cwd:?}: expected Io, got {other:?}"),
+            Ok(done) => panic!("{cwd:?}: must be refused, got {:?}", done.path),
+        }
+    }
+}
+
+/// A rooted `raw_executable()` program on a verbatim directory is completed onto that directory's
+/// drive or share, in its verbatim spelling.
+///
+/// Mutant: it is refused, as a rooted path on a verbatim cwd is.
+#[skuld::test]
+fn a_rooted_exact_program_on_a_verbatim_directory_takes_its_volume() {
+    for (dir, want) in [
+        (r"\\?\C:\long\path", r"\\?\C:\tools\x.exe"),
+        (r"\\?\UNC\srv\shr\long\path", r"\\?\UNC\srv\shr\tools\x.exe"),
+    ] {
+        let got = absolutise_exact_on(Path::new(r"\tools\x.exe"), || Ok(PathBuf::from(dir)), no_drive);
+        assert_eq!(
+            got.map(|done| done.path).map_err(|e| e.to_string()),
+            Ok(PathBuf::from(want)),
+            "{dir:?}"
+        );
+    }
+}
+
+/// A rooted `raw_executable()` program is put on a verbatim directory's volume only when its prefix
+/// names one: a drive, a full `\\?\UNC\server\share`, or a volume GUID. Any other namespace is
+/// refused, as a rooted path on a verbatim directory is, since cutting the directory back to its
+/// prefix would leave the volume (`\\?\GLOBALROOT\tools\x.exe`) or take `tools` for the share.
+///
+/// Mutant: every verbatim prefix is accepted, as `join` rebuilds it.
+#[skuld::test]
+fn a_rooted_exact_program_on_a_verbatim_directory_needs_a_volume_prefix() {
+    for (dir, want) in [
+        (r"\\?\C:\work", Some(r"\\?\C:\tools\x.exe")),
+        (r"\\?\UNC\srv\shr\work", Some(r"\\?\UNC\srv\shr\tools\x.exe")),
+        (
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\work",
+            Some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\tools\x.exe"),
+        ),
+        (r"\\?\GLOBALROOT\Device\HarddiskVolume3\work", None),
+        (r"\\?\UNC\srv", None),
+        (r"\\?\UNC\srv\", None),
+        (r"\\?\pipe\work", None),
+    ] {
+        let got = absolutise_exact_on(Path::new(r"\tools\x.exe"), || Ok(PathBuf::from(dir)), no_drive);
+        match (got, want) {
+            (Ok(done), Some(want)) => assert_eq!(done.path, PathBuf::from(want), "{dir:?}"),
+            (Err(Error::Io(e)), None) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{dir:?}: {e}"),
+            (got, want) => panic!("{dir:?}: want {want:?}, got {:?}", got.map(|done| done.path)),
         }
     }
 }
@@ -490,7 +508,7 @@ fn the_base_is_completed_as_win32_completes_current_dir() {
     }
 }
 
-/// A drive's own directory comes from the spawn's snapshot, not a second read of the environment.
+/// A drive's own directory comes from the child's environment, not a read of this process's.
 #[skuld::test]
 fn the_base_reads_a_drive_directory_from_the_given_snapshot() {
     let qcwd = tempfile::tempdir().unwrap();
@@ -563,7 +581,6 @@ fn a_verbatim_current_dir_finds_a_dot_relative_name() {
         &crate::lookup::ErrorPolicy::STOP,
         Host {
             process_cwd: &mut || panic!("a verbatim base reads no cwd"),
-            process_env: &empty_env(),
             system_dirs: &|| panic!("a located name searches no system directory"),
             is_dir: Path::is_dir,
         },

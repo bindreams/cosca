@@ -1,5 +1,6 @@
 //! The elevated path's program gate, beside the batch gate: the program must be a fully
-//! qualified `.exe`/`.com` path with no `"` or `%` in it, and the directory must hold no `%`.
+//! qualified `.exe`/`.com` path with no `"` or `%` in it, and the directory the child runs in
+//! (`current_dir()` as completed, which is what `lpDirectory` carries) must hold no `%`.
 //!
 //! The launch is `ShellExecuteEx` with `SEE_MASK_CLASSNAME` and `lpClass = "exefile"`, which runs
 //! `HKCR\exefile\shell\runas\command` (`"%1" %*`) on `lpFile`: the class branch returns before
@@ -28,20 +29,40 @@ use crate::error::Error;
 pub(crate) fn reject_elevated_program(program: &Path) -> Result<(), Error> {
     reject_quote(program)?;
     crate::lookup::reject_unloadable_image(program, true)?;
-    reject_percent("program", program)?;
+    reject_percent("program", program, "")?;
     reject_not_fully_qualified(program)
 }
 
-/// Refuse an elevated `current_dir()` holding a `%`, for [`reject_percent`]'s reason.
-pub(crate) fn reject_percent_in_directory(dir: &Path) -> Result<(), Error> {
-    reject_percent("working directory", dir)
+/// Refuse an elevated working directory holding a `%`, for [`reject_percent`]'s reason. `dir` is
+/// the directory the launch is handed: `written`, the `current_dir()` value, completed. A `%` can
+/// come from the completion as from the value, so the error names both and where the completion took
+/// its directory from.
+#[cfg(windows)]
+pub(crate) fn reject_percent_in_directory(
+    written: &Path,
+    dir: &crate::lookup::windows::Completed,
+) -> Result<(), Error> {
+    use crate::lookup::windows::Origin;
+    let completed_from = if written == dir.path {
+        String::new()
+    } else {
+        match &dir.origin {
+            Origin::Written => format!(", which {written:?} was normalised to"),
+            Origin::ProcessCwd => format!(", which {written:?} was completed to from this process's current directory"),
+            Origin::DriveVar { var, .. } => format!(", which {written:?} was completed to from the variable {var:?}"),
+            Origin::DriveRoot { var } => {
+                format!(", which {written:?} was completed to on its drive's root, the variable {var:?} naming no directory")
+            }
+        }
+    };
+    reject_percent("working directory", &dir.path, &completed_from)
 }
 
 /// Refuse a `%` in `path`, conservatively: shell32 expands `%VAR%` in `lpFile` and `lpDirectory`
 /// on a launch without a class, and whether the consent launch cosca makes does is unmeasured. An
 /// elevated caller's `exefile` launch takes it literally (measured), but cosca never makes that
-/// launch. The string is refused before any search, so `InvalidInput`.
-fn reject_percent(what: &str, path: &Path) -> Result<(), Error> {
+/// launch. The string is refused before any search, so `InvalidInput`. `note` ends the message.
+fn reject_percent(what: &str, path: &Path, note: &str) -> Result<(), Error> {
     if !path.as_os_str().to_string_lossy().contains('%') {
         return Ok(());
     }
@@ -49,7 +70,7 @@ fn reject_percent(what: &str, path: &Path) -> Result<(), Error> {
         std::io::ErrorKind::InvalidInput,
         format!(
             "an elevated {what} may not hold a %: ShellExecuteEx may expand it as an environment \
-             variable, and whether the consent launch does is unmeasured: {path:?}"
+             variable, and whether the consent launch does is unmeasured: {path:?}{note}"
         ),
     )))
 }

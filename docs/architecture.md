@@ -283,7 +283,12 @@ In order:
    std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. A
    start-suspended macOS spawn execs in its last in-child step instead (`posix_spawn` with
    `POSIX_SPAWN_SETEXEC`): it execs only the file the parent's search found, with the same
-   `/bin/sh` retry on `ENOEXEC`. The Windows
-   raw backend takes its program and working directory from `lookup::windows::find_in`, the body of
-   `lookup::find`, handed the child's environment and the spawn's own reading of this process's, and
-   completes a `raw_executable()` program by `lookup::windows::exact_with`, handed the same reading.
+   `/bin/sh` retry on `ENOEXEC`. A Windows
+   spawn reads this process's environment once, before its routes split, and completes
+   `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
+   the child there. The uncontained std route, where std reads the environment again at
+   `CreateProcessW`, is also handed a drive-relative `current_dir`'s `=X:` from that reading
+   (`SpawnEnv::apply_to_std`), so the child's `=X:` is the one its directory was completed from. The raw backend finds its program by `lookup::windows::find_in`, handed the
+   child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
+   both against that directory. A drive's `=X:` and the directory a relative program is read against
+   are the child's in both.
