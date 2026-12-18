@@ -183,9 +183,7 @@ impl SuspendedChild {
     /// [`ChildFate::Unknown`]: crate::error::ChildFate::Unknown
     pub async fn resume(self) -> Result<Child, Error> {
         #[cfg(target_os = "linux")]
-        if ::tokio::runtime::Handle::try_current().is_ok() {
-            crate::tokio::wait::require_io_driver();
-        }
+        crate::tokio::wait::require_drivers_in_runtime(crate::tokio::wait::WaitKind::Exec);
         let SuspendedChild {
             mut child,
             wanted_kill_on_drop,

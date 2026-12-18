@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::stdio::Stdio;
 
 use super::child::Child;
-use super::wait::require_drivers;
+use super::wait::{require_drivers_in_runtime, WaitKind};
 
 /// An async (tokio) process to configure and spawn — mirrors [`cosca::Command`](crate::Command).
 ///
@@ -271,9 +271,11 @@ impl Command {
     /// without one, the child starts, and on Unix its first wait panics, whether or not the child has
     /// exited, as taking a pipe does on any platform without the IO driver. tokio has no query for a
     /// driver, only its panic, so this is no typed error.
+    ///
     /// [`status`](Self::status), [`output`](Self::output) and [`read`](Self::read) are no spawn followed by
     /// a wait of the caller's: they wait for the child, so they ask at their own entry, and the program
-    /// never starts on a runtime without the drivers.
+    /// never starts on a runtime without the drivers they need. On Windows `output` and `read` need the IO
+    /// driver, for the pipes, and `status` needs none.
     ///
     /// # Dropping the future
     ///
@@ -338,9 +340,10 @@ impl Command {
     ///
     /// On Unix it needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
     /// `#[tokio::test]` defaults): missing either, tokio panics at the call, before the stdio is set up and
-    /// before the program starts. On Windows it needs neither.
+    /// before the program starts. On Windows it needs neither. Called outside any runtime it fails as `spawn`
+    /// does, and starts nothing.
     pub async fn status(&mut self) -> Result<std::process::ExitStatus, Error> {
-        require_drivers();
+        require_drivers_in_runtime(WaitKind::Exit);
         self.inner.stdin(Stdio::inherit())?;
         self.inner.stdout(Stdio::inherit())?;
         self.inner.stderr(Stdio::inherit())?;
@@ -357,9 +360,10 @@ impl Command {
     ///
     /// # Runtime
     ///
-    /// As [`status`](Self::status).
+    /// As [`status`](Self::status), and on Windows it needs the IO driver, for the pipes, and panics without
+    /// it before the program starts.
     pub async fn output(&mut self) -> Result<crate::Output, Error> {
-        require_drivers();
+        require_drivers_in_runtime(WaitKind::ExitAndPipes);
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         self.inner.stderr(Stdio::pipe())?;
@@ -376,9 +380,10 @@ impl Command {
     ///
     /// # Runtime
     ///
-    /// As [`status`](Self::status).
+    /// As [`status`](Self::status), and on Windows it needs the IO driver, for the pipes, and panics without
+    /// it before the program starts.
     pub async fn read(&mut self) -> Result<String, Error> {
-        require_drivers();
+        require_drivers_in_runtime(WaitKind::ExitAndPipes);
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         let mut child = self.spawn().await?;

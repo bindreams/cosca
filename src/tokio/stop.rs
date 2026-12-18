@@ -146,7 +146,7 @@ pub async fn send_wm_close(target: &StopTarget<'_>) -> Result<(), Error> {
 /// thread and needs neither driver.
 pub async fn wait_exit(target: &StopTarget<'_>, grace: Duration) -> Result<bool, Error> {
     if !grace.is_zero() {
-        crate::tokio::wait::require_drivers();
+        crate::tokio::wait::require_drivers(crate::tokio::wait::WaitKind::Exit);
     }
     crate::stop::wait_exit_with(&AsyncDriver(target.child()), target, grace).await
 }

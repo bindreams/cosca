@@ -1595,9 +1595,9 @@ mod on_linux {
     /// Mutant: `resume` asks for the driver after the release, or not at all (the marker exists).
     #[skuld::test]
     fn a_resume_without_io_is_refused_before_the_release() {
-        use crate::tokio::wait::wait_drivers_tests::LACKING;
+        use crate::tokio::test_runtime::LACKING;
 
-        for lacking in LACKING.iter().filter(|lacking| !lacking.io) {
+        for lacking in LACKING.iter().filter(|lacking| lacking.runtime && !lacking.io) {
             let (_dir, marker) = marker();
             let mut held = runtime()
                 .block_on(touch(&marker).spawn_suspended())

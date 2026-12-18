@@ -8,7 +8,8 @@ use crate::error::Error;
 use crate::Output;
 
 use super::child::Child;
-use super::wait::require_drivers;
+use super::wait::{require_drivers, WaitKind};
+use crate::stdio::Fd;
 
 impl Child {
     /// Writes `input` to stdin, then closes it, and reads stdout and stderr to EOF while waiting
@@ -22,9 +23,17 @@ impl Child {
     /// # Runtime
     ///
     /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, and
-    /// where either is missing tokio panics before a pipe is taken. On Windows the pipes need the IO driver.
+    /// where either is missing tokio panics before a pipe is taken. On Windows it needs the IO driver if the
+    /// child's stdin, stdout or stderr is a pipe not yet taken, and panics without it, before one is taken.
     pub async fn communicate(&mut self, input: Option<Vec<u8>>) -> Result<Output, Error> {
-        require_drivers();
+        let takes_a_pipe = [Fd::STDIN, Fd::STDOUT, Fd::STDERR]
+            .iter()
+            .any(|fd| self.inner.pipes.contains_key(fd));
+        require_drivers(if takes_a_pipe {
+            WaitKind::ExitAndPipes
+        } else {
+            WaitKind::Exit
+        });
         #[cfg(test)]
         if let Some(error) = crate::child::spawn::failure::seams::take_pump_failure() {
             return Err(error);

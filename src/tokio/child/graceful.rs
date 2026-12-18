@@ -13,7 +13,7 @@ use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline, StopTarget, StopWaits};
 use crate::tokio::stop::AsyncDriver;
-use crate::tokio::wait::require_drivers;
+use crate::tokio::wait::{require_drivers, WaitKind};
 
 impl Child {
     /// Send the child its cooperative shutdown signal — a request to exit, not an order.
@@ -166,7 +166,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
-        require_drivers();
+        require_drivers(WaitKind::Exit);
         crate::child::graceful::shutdown::shutdown_lone(self, grace, None).await
     }
 
@@ -181,7 +181,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown_timeout(&mut self, grace: Duration, timeout: Duration) -> Result<ExitStatus, Error> {
-        require_drivers();
+        require_drivers(WaitKind::Exit);
         crate::child::graceful::shutdown::shutdown_lone(self, grace, Deadline::tokio(timeout)).await
     }
 
@@ -259,7 +259,8 @@ impl Child {
     /// On Unix, needs a runtime with the IO **and** time drivers enabled (the
     /// `#[tokio::main]` / `#[tokio::test]` defaults), also at a zero `grace`: missing either, tokio
     /// panics before anything is signalled, rather than returning a typed error. On Windows the
-    /// grace-wait holds no thread and needs neither driver. A call that answers `Unsupported` needs none.
+    /// grace-wait holds no thread and needs neither driver, but a child in a Job Object needs a runtime, as for
+    /// [`kill_tree`](Child::kill_tree). A call that answers `Unsupported` needs none.
     ///
     /// **A root reaped by something else, a root its handle cannot vouch for, one launchd
     /// holds, one the kill's listing did not find in the tree, and a cgroup root whose place cannot be read
@@ -276,7 +277,7 @@ impl Child {
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown_tree(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
         self.inner.require_contained()?;
-        require_drivers();
+        require_drivers(self.tree_wait_kind());
         crate::child::graceful::shutdown::shutdown_tree(self, grace, None).await
     }
 
@@ -296,7 +297,7 @@ impl Child {
         timeout: Duration,
     ) -> Result<ExitStatus, Error> {
         self.inner.require_contained()?;
-        require_drivers();
+        require_drivers(self.tree_wait_kind());
         crate::child::graceful::shutdown::shutdown_tree(self, grace, Deadline::tokio(timeout)).await
     }
 }

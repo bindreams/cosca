@@ -23,6 +23,110 @@ pub(crate) fn single_thread_pool_runtime() -> ::tokio::runtime::Runtime {
         .expect("build a runtime with a one-thread blocking pool")
 }
 
+/// A runtime that lacks a driver, or no runtime at all, and the words of tokio's panic for what is missed first.
+pub(crate) struct Lacking {
+    pub(crate) runtime: bool,
+    pub(crate) io: bool,
+    time: bool,
+    panic: &'static str,
+}
+
+const NO_RUNTIME: &str = "there is no reactor running";
+const NO_IO: &str = "IO is disabled";
+const NO_TIME: &str = "timers are disabled";
+
+pub(crate) const LACKING: [Lacking; 4] = [
+    Lacking {
+        runtime: false,
+        io: false,
+        time: false,
+        panic: NO_RUNTIME,
+    },
+    Lacking {
+        runtime: true,
+        io: false,
+        time: false,
+        panic: NO_IO,
+    },
+    Lacking {
+        runtime: true,
+        io: false,
+        time: true,
+        panic: NO_IO,
+    },
+    Lacking {
+        runtime: true,
+        io: true,
+        time: false,
+        panic: NO_TIME,
+    },
+];
+
+impl std::fmt::Display for Lacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "runtime: {}, io: {}, time: {}", self.runtime, self.io, self.time)
+    }
+}
+
+impl Lacking {
+    fn build(&self) -> Option<::tokio::runtime::Runtime> {
+        if !self.runtime {
+            return None;
+        }
+        let mut builder = ::tokio::runtime::Builder::new_current_thread();
+        if self.io {
+            builder.enable_io();
+        }
+        if self.time {
+            builder.enable_time();
+        }
+        Some(builder.build().expect("build the runtime"))
+    }
+
+    /// Panics unless the first poll of `call` here is tokio's panic for what is missing.
+    #[track_caller]
+    pub(crate) fn assert_refuses<F: std::future::Future>(&self, case: &str, call: F)
+    where
+        F::Output: std::fmt::Debug,
+    {
+        let runtime = self.build();
+        let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+        match first_poll(call) {
+            Ok(polled) => panic!("{case}, {self}: the first poll gave {polled:?}, not a panic"),
+            Err(said) => assert!(said.contains(self.panic), "{case}, {self}: {said}"),
+        }
+    }
+
+    /// Runs `call` to its end here; with no runtime, on this thread alone.
+    #[cfg(windows)]
+    pub(crate) fn block_on<F: std::future::Future>(&self, call: F) -> F::Output {
+        if let Some(runtime) = self.build() {
+            return runtime.block_on(call);
+        }
+        let (waker, wakes) = counting_waker();
+        let mut call = std::pin::pin!(call);
+        loop {
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
+                return answer;
+            }
+            wakes.recv().expect("the waker is held here");
+        }
+    }
+}
+
+/// What the first poll of `call` gives, or the text of its panic.
+pub(crate) fn first_poll<F: std::future::Future>(call: F) -> Result<std::task::Poll<F::Output>, String> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    catch_unwind(AssertUnwindSafe(|| super::drive::drive_tests::poll_once(call))).map_err(|panic| {
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|said| said.to_string()))
+            .unwrap_or_else(|| "a panic with no text".to_owned())
+    })
+}
+
 /// The unbounded exit waits the blocking-pool thread of [`watched_pool_runtime`] made.
 #[cfg(windows)]
 #[derive(Clone, Default)]

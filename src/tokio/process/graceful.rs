@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::Process;
 use crate::error::Error;
 use crate::tokio::drive::exited_held;
-use crate::tokio::wait::require_drivers;
+use crate::tokio::wait::{require_drivers, WaitKind};
 
 impl Process {
     /// Cooperative-then-forced lone shutdown of the foreign process: `SIGTERM`, wait up to
@@ -26,7 +26,7 @@ impl Process {
     /// typed error. A zero `grace` needs neither: nothing is waited for.
     pub async fn graceful_shutdown(&self, grace: Duration) -> Result<(), Error> {
         if !grace.is_zero() {
-            require_drivers();
+            require_drivers(WaitKind::Exit);
         }
         self.terminate()?;
         #[cfg(test)]
@@ -51,7 +51,7 @@ impl Process {
     /// Needs the IO **and** time drivers on Unix, also at a zero `grace`, because the sweep waits for what
     /// it killed: missing either, tokio panics before anything is signalled.
     pub async fn graceful_shutdown_tree(&self, grace: Duration) -> Result<(), Error> {
-        require_drivers();
+        require_drivers(WaitKind::Exit);
         let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
         let settling = self.inner.begin_graceful(&kernel)?;
         #[cfg(test)]

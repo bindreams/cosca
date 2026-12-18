@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::identity::{ProcessId, RawPid};
-use crate::tokio::wait::require_drivers;
+use crate::tokio::wait::{require_drivers, WaitKind};
 
 #[path = "process/graceful.rs"]
 mod graceful;
@@ -65,7 +65,7 @@ impl Process {
     /// typed error, also when the process has already exited. On Windows the watch holds no thread and
     /// needs neither.
     pub async fn wait(&self) -> Result<(), Error> {
-        require_drivers();
+        require_drivers(WaitKind::Exit);
         let exited = crate::tokio::drive::exited_held(self.inner.os(), None).await?;
         debug_assert!(exited);
         Ok(())
@@ -77,7 +77,7 @@ impl Process {
     /// [`wait`](Process::wait).
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<bool, Error> {
         if !timeout.is_zero() {
-            require_drivers();
+            require_drivers(WaitKind::Exit);
         }
         crate::tokio::drive::exited_held(self.inner.os(), Some(timeout)).await
     }
@@ -110,7 +110,7 @@ impl Process {
     ///
     /// As [`wait`](Process::wait); the panic comes before anything is sent.
     pub async fn kill_tree(&self) -> Result<(), Error> {
-        require_drivers();
+        require_drivers(WaitKind::Exit);
         self.inner
             .kill_tree_with_async("kill_tree", &crate::identity::HostKernel)
             .await

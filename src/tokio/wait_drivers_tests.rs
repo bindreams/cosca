@@ -1,11 +1,10 @@
-//! What a public async call that can wait for a process does on a Unix runtime built without a driver its
-//! wait needs (`require_drivers`): it panics as tokio does, at its first poll, whether or not the exit is
+//! What a public async call that can wait for a process does on Unix in a runtime built without a driver its
+//! wait needs, and outside any runtime (`require_drivers`): it panics as tokio does, at its first poll, whether or not the exit is
 //! already reported, and before it signals, kills or takes anything. Each test states both cases for certain:
 //! over a fake, by what its looks answer; over a real process, by holding the process on its stdin or by
 //! waiting for its exit first.
 
 use std::future::Future;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
@@ -20,65 +19,8 @@ use crate::test_child::over_fake::{child_over, child_with, front_with, root_look
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 use crate::tokio::drive::drive_tests::poll_once;
+use crate::tokio::test_runtime::{Lacking, LACKING};
 use crate::tokio::{Child, Process};
-
-/// A runtime that lacks a driver, and the words of tokio's panic for the one it misses first.
-pub(crate) struct Lacking {
-    pub(crate) io: bool,
-    time: bool,
-    panic: &'static str,
-}
-
-const NO_IO: &str = "IO is disabled";
-const NO_TIME: &str = "timers are disabled";
-
-pub(crate) const LACKING: [Lacking; 3] = [
-    Lacking {
-        io: false,
-        time: false,
-        panic: NO_IO,
-    },
-    Lacking {
-        io: false,
-        time: true,
-        panic: NO_IO,
-    },
-    Lacking {
-        io: true,
-        time: false,
-        panic: NO_TIME,
-    },
-];
-
-impl Lacking {
-    /// Panics unless the first poll of `call` on this runtime is tokio's panic for the missing driver.
-    #[track_caller]
-    pub(crate) fn assert_refuses<F: Future>(&self, case: &str, call: F)
-    where
-        F::Output: std::fmt::Debug,
-    {
-        let mut builder = ::tokio::runtime::Builder::new_current_thread();
-        if self.io {
-            builder.enable_io();
-        }
-        if self.time {
-            builder.enable_time();
-        }
-        let runtime = builder.build().expect("build the runtime");
-        let _entered = runtime.enter();
-        let case = format!("{case}, io: {}, time: {}", self.io, self.time);
-        let panic = match catch_unwind(AssertUnwindSafe(|| poll_once(call))) {
-            Ok(polled) => panic!("{case}: the first poll gave {polled:?}, not a panic"),
-            Err(panic) => panic,
-        };
-        let said = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("a panic with no text");
-        assert!(said.contains(self.panic), "{case}: {said}");
-    }
-}
 
 /// A deadline no test reaches.
 const FAR: Duration = Duration::from_secs(3600);
@@ -251,19 +193,14 @@ fn a_wait_for_an_unreaped_child_is_refused_whether_or_not_its_exit_is_reported()
 /// Mutant, per call: it does not ask, or asks after the spawn (the first poll is pending).
 #[skuld::test]
 fn status_output_and_read_are_refused_before_the_program_starts() {
-    use crate::test_child::{tokio_command, Console};
-
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("ran");
-    let touch = || {
-        let mut command = tokio_command(Console::Hidden);
-        command.args([std::path::Path::new("/usr/bin/touch"), &marker]);
-        command
-    };
-    for lacking in &LACKING {
-        lacking.assert_refuses("status", touch().status());
-        lacking.assert_refuses("output", touch().output());
-        lacking.assert_refuses("read", touch().read());
+    let marking = || crate::test_child::marking_command(&marker);
+    // Outside a runtime they answer as `spawn` does (`command_tests`).
+    for lacking in LACKING.iter().filter(|lacking| lacking.runtime) {
+        lacking.assert_refuses("status", marking().status());
+        lacking.assert_refuses("output", marking().output());
+        lacking.assert_refuses("read", marking().read());
         assert!(!marker.exists(), "a program started on a runtime that lacks a driver");
     }
 }
