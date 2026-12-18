@@ -188,12 +188,13 @@ fn the_wire_strings_are_the_documented_ones() {
 
 #[skuld::test]
 fn token_kinds_round_trip_through_their_wire_strings_and_an_unknown_one_is_other() {
-    for kind in [TokenKind::Pidfs, TokenKind::Ticks] {
+    for kind in [TokenKind::Pidfs, TokenKind::Ticks, TokenKind::ThreadTicks] {
         assert_eq!(TokenKind::from_wire(kind.as_str()), kind);
     }
     // Pinned literals: these strings are the persisted format and may never drift.
     assert_eq!(TokenKind::Pidfs.as_str(), "pidfs");
     assert_eq!(TokenKind::Ticks.as_str(), "ticks");
+    assert_eq!(TokenKind::ThreadTicks.as_str(), "thread-ticks");
     assert_eq!(TokenKind::from_wire("tsc"), TokenKind::Other("tsc".into()));
     assert_eq!(TokenKind::Other("tsc".into()).as_str(), "tsc");
 }
@@ -319,13 +320,13 @@ fn a_scope_mismatch_names_the_values_that_diverged() {
     assert!(rendered.contains("pidfs"), "the record's kind of token: {rendered}");
 }
 
-/// A record of this boot names this kernel's kind of token, so either kind this build knows
+/// A record of this boot names this kernel's kind of token, so any kind this build knows
 /// validates: the boot check has already decided it.
 ///
 /// Mutant: one of the kinds is refused.
 #[skuld::test]
-fn a_record_of_either_known_kind_of_token_validates() {
-    for kind in [TokenKind::Pidfs, TokenKind::Ticks] {
+fn a_record_of_a_known_kind_of_token_validates() {
+    for kind in [TokenKind::Pidfs, TokenKind::Ticks, TokenKind::ThreadTicks] {
         let mut r = linux_record();
         r.token_kind = Some(kind.clone());
         assert_eq!(
@@ -654,7 +655,11 @@ fn a_record_is_written_and_restored_where_pidfd_open_is_refused() {
 fn a_record_names_its_ids_own_kind_and_restores_into_it() {
     use crate::identity::Key;
 
-    for (key, kind) in [(Key::Pidfs(77), TokenKind::Pidfs), (Key::Ticks(77), TokenKind::Ticks)] {
+    for (key, kind) in [
+        (Key::Pidfs(77), TokenKind::Pidfs),
+        (Key::Ticks(77), TokenKind::Ticks),
+        (Key::ThreadTicks(77), TokenKind::ThreadTicks),
+    ] {
         let id = ProcessId::from_parts_for_test(4242, key);
         let record = record_from(&id, Ok(linux_scope())).expect("a record");
         assert_eq!(record.token, 77);

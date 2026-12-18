@@ -66,7 +66,7 @@ pub(crate) fn parse_num_threads(stat: &[u8]) -> Option<u64> {
 }
 
 /// What the caller knows of the task a `stat` is of.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Task {
     /// A thread group's leader: what a `ProcessId` names, and what `pidfd_open` opens.
     GroupLeader,

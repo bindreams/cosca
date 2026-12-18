@@ -9,8 +9,8 @@ use rustix::process::PidfdFlags;
 
 use super::kernel::{Kernel as _, PIDFD_THREAD};
 use crate::error::Error;
-use crate::identity::stat_parse::stat_fixture;
-use crate::identity::{FakeKernel, HostKernel, Key, ProcessId, Resolved, UnknownCause};
+use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads, Task};
+use crate::identity::{FakeKernel, HostKernel, Key, Liveness, ProcessId, Resolved, UnknownCause};
 
 const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
@@ -84,9 +84,119 @@ fn a_pid_both_opens_refuse_with_einval_takes_the_ticks_path_on_a_ticks_host() {
     let kernel = refused_twice(ticks_host_showing(&stat_fixture("S", 777)), Errno::INVAL, Errno::INVAL);
     for (name, got, _) in both(&kernel) {
         match got {
-            Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
+            Resolved::Found(id) => assert_eq!(id.key(), Key::ThreadTicks(777), "{name}"),
             other => panic!("{name}: got {other:?}"),
         }
+    }
+}
+
+/// An id says which task it names, so that it reads the task's liveness as that task: a zombie that
+/// led no group is dead whatever the thread count of its group, and a zombie group leader whose group
+/// has another thread is alive. The thread is the pid both opens refuse with `EINVAL`; the leader is
+/// the pid whose pidfd opens and has no inode (before 6.9).
+///
+/// Mutant: "the id of a thread that leads no group reads as a group leader's": the thread row is
+/// `Alive`.
+#[skuld::test]
+fn an_id_reads_the_liveness_of_the_task_it_names_whatever_its_groups_thread_count() {
+    let zombie_of_two = stat_fixture_with_threads("Z", 777, 2);
+    let thread = refused_twice(ticks_host_showing(&zombie_of_two), Errno::INVAL, Errno::INVAL);
+    let leader = showing(FakeKernel::over(&HostKernel), &zombie_of_two)
+        .on_pidfd_open(PID, Ok(stand_in()))
+        .on_pidfs_ino(PID, Ok(None));
+    for (name, kernel, expected) in [
+        ("a thread that leads no group", thread, Liveness::Dead),
+        ("a group leader", leader, Liveness::Alive),
+    ] {
+        let (id, _) = ProcessId::of_with(&kernel, PID);
+        let Resolved::Found(id) = id else {
+            panic!("{name}: got {id:?}");
+        };
+        assert_eq!(id.is_alive_with(&kernel), expected, "{name}");
+    }
+}
+
+/// A ticks host on which `PID` shows one `stat` throughout. The opens before the `stat` is read
+/// answer `before`: a leader when the plain open succeeds (its pidfd has no inode), a thread that
+/// leads no group when both opens refuse with `EINVAL`. Every open after the read answers `after`.
+fn changing_kind_after_the_stat_read(before: Task, after: Task) -> FakeKernel<'static> {
+    let kernel = ticks_host_showing(&stat_fixture("S", 777)).on_pidfs_ino(PID, Ok(None));
+    match (before, after) {
+        (Task::Thread, Task::GroupLeader) => {
+            refused_twice(kernel, Errno::INVAL, Errno::INVAL).on_pidfd_open_after_reads(PID, STAT, 1, Ok(stand_in()))
+        }
+        (Task::GroupLeader, Task::Thread) => kernel
+            .on_pidfd_open_flags(PID, PidfdFlags::empty(), Ok(stand_in()))
+            .on_pidfd_open_after_reads(PID, STAT, 1, Err(Errno::INVAL)),
+        _ => unreachable!("a row changes the kind"),
+    }
+}
+
+/// A thread that leads no group, whose open after the `stat` read answers `after`.
+fn thread_then(after: Result<OwnedFd, Errno>) -> FakeKernel<'static> {
+    refused_twice(ticks_host_showing(&stat_fixture("S", 777)), Errno::INVAL, Errno::INVAL)
+        .on_pidfd_open_after_reads(PID, STAT, 1, after)
+}
+
+/// The two reads that build an id from an open and a `stat`, each on a kernel of its own.
+fn each_on_its_own(
+    kernel: impl Fn() -> FakeKernel<'static>,
+) -> [(&'static str, FakeKernel<'static>, Resolved<ProcessId>, UnknownCause); 2] {
+    let (of, of_stat) = (kernel(), kernel());
+    let (id, id_cause) = ProcessId::of_with(&of, PID);
+    let (with_stat, stat_cause) = ProcessId::of_stat_with(&of_stat, PID);
+    [
+        ("of_with", of, id, id_cause),
+        ("of_stat_with", of_stat, with_stat.map(|(id, _)| id), stat_cause),
+    ]
+}
+
+/// The label of an id (a thread's or a leader's) is of the task whose `stat` its ticks are. A pid that
+/// the first open called one kind of task and the open after the `stat` read another changed hands
+/// between them, so that `stat` may be the other task's: the pid is read again from its open, and the
+/// id is of the second pair.
+///
+/// Mutant: "the label of the open before the read is the id's, the open after is not made": the id
+/// is `ThreadTicks` for a leader's `stat` (and the reverse), after one read.
+#[skuld::test]
+fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
+    for (before, after, expected) in [
+        (Task::Thread, Task::GroupLeader, Key::Ticks(777)),
+        (Task::GroupLeader, Task::Thread, Key::ThreadTicks(777)),
+    ] {
+        for (name, kernel, got, _) in each_on_its_own(|| changing_kind_after_the_stat_read(before, after)) {
+            match got {
+                Resolved::Found(id) => assert_eq!(id.key(), expected, "{before:?} then {after:?}, {name}"),
+                other => panic!("{before:?} then {after:?}, {name}: got {other:?}"),
+            }
+            assert_eq!(
+                kernel.reads_of(STAT),
+                2,
+                "{before:?} then {after:?}, {name}: the stat is read again"
+            );
+        }
+    }
+}
+
+/// A `stat` that was read, and a pid that the open after it finds free, is gone.
+///
+/// Mutant: "the open after the read is not made".
+#[skuld::test]
+fn a_pid_the_open_after_the_stat_read_finds_free_is_gone() {
+    for (name, kernel, got, _) in each_on_its_own(|| thread_then(Err(Errno::SRCH))) {
+        assert!(matches!(got, Resolved::Gone), "{name}: got {got:?}");
+        assert_eq!(kernel.reads_of(STAT), 1, "{name}");
+    }
+}
+
+/// An open after the `stat` read that fails is that call's `Unknown`, with its errno.
+///
+/// Mutant: "the open after the read is made and its failure dropped" (the id is built from the
+/// unchecked pair).
+#[skuld::test]
+fn a_failing_open_after_the_stat_read_is_unknown_with_the_errno() {
+    for (name, _, got, cause) in each_on_its_own(|| thread_then(Err(Errno::MFILE))) {
+        assert_unknown_with(Errno::MFILE, "pidfd_open", (name, got, cause));
     }
 }
 
@@ -108,7 +218,7 @@ fn a_kept_answer_decides_a_pid_both_opens_refuse_with_einval_without_opening_thi
         for (name, got, _) in both(&kernel) {
             match (kept, got) {
                 (true, Resolved::Gone) => {}
-                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
+                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::ThreadTicks(777), "{name}"),
                 (kept, got) => panic!("kept {kept}, {name}: got {got:?}"),
             }
         }
@@ -133,7 +243,7 @@ fn with_nothing_kept_this_processs_own_pidfd_kind_decides_a_pid_both_opens_refus
         for (name, got, _) in both(&kernel) {
             match (pidfs, got) {
                 (true, Resolved::Gone) => {}
-                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777), "{name}"),
+                (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::ThreadTicks(777), "{name}"),
                 (pidfs, got) => panic!("pidfs {pidfs}, {name}: got {got:?}"),
             }
         }
@@ -158,7 +268,7 @@ fn the_arms_read_of_this_processs_own_pidfd_keeps_the_answer() {
         .expect("the arm's own-pidfd read kept the answer");
     match (kept, got) {
         (true, Resolved::Gone) => {}
-        (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::Ticks(777)),
+        (false, Resolved::Found(id)) => assert_eq!(id.key(), Key::ThreadTicks(777)),
         (kept, got) => panic!("kept {kept}: got {got:?}"),
     }
 }

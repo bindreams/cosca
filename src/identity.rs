@@ -1042,7 +1042,7 @@ impl ProcessId {
     pub(crate) fn pidfs_ino(&self) -> Option<u64> {
         match self.key {
             Key::Pidfs(ino) => Some(ino),
-            Key::Ticks(_) => None,
+            Key::Ticks(_) | Key::ThreadTicks(_) => None,
         }
     }
 
@@ -1089,7 +1089,7 @@ impl ProcessId {
     /// [`exists_in_explained`](Self::exists_in_explained). Panics for a `Pidfs` id, which its pidfd
     /// proves.
     pub(crate) fn occupant_in(&self, kernel: &dyn Kernel, proc_dir: &ProcDir, task: stat_parse::Task) -> Occupant {
-        let Key::Ticks(ticks) = self.key else {
+        let (Key::Ticks(ticks) | Key::ThreadTicks(ticks)) = self.key else {
             unreachable!("pid {}: a Pidfs id is proved by its pidfd, not read by pid", self.pid)
         };
         backend::occupant_in(kernel, proc_dir, self.pid, ticks, task)

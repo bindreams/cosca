@@ -220,12 +220,9 @@ fn leading_no_group(pid: RawPid, liveness: Liveness, errno: rustix::io::Errno) -
             detail: OPEN_CONSEQUENCE.into(),
             source: Error::io_cause(std::io::Error::from(errno)),
         }),
-        Liveness::Unknown => Err(unassessable(
-            pid,
-            "the process's state could not be parsed",
-            None,
-            Some(errno),
-        )),
+        // A held stat parsed its start time (field 22), so its state (field 3) parsed too, and a
+        // `Task::Thread` never reads the thread count.
+        Liveness::Unknown => unreachable!("pid {pid}: a thread's held stat always says whether it runs"),
     }
 }
 

@@ -94,7 +94,7 @@ impl Platform {
         }
     }
 
-    /// Whether this platform's records name a [`TokenKind`]: Linux has two kinds of token.
+    /// Whether this platform's records name a [`TokenKind`]: Linux has more than one kind of token.
     fn has_token_kinds(&self) -> bool {
         match self {
             Platform::Linux => true,
@@ -121,7 +121,7 @@ impl<'de> serde::Deserialize<'de> for Platform {
     }
 }
 
-/// What a Linux record's `token` is. The two kinds are never comparable.
+/// What a Linux record's `token` is. The kinds are never comparable.
 ///
 /// [`TokenKind::Other`] exists for the reason [`Platform::Other`] does: a record from a newer
 /// `cosca` with a kind this build does not know still *parses*, and validation refuses it.
@@ -129,18 +129,23 @@ impl<'de> serde::Deserialize<'de> for Platform {
 pub enum TokenKind {
     /// The inode of the process's pidfd on pidfs (Linux 6.9+).
     Pidfs,
-    /// The `starttime` ticks `/proc` shows, where pidfds have no inode of their own.
+    /// The `starttime` ticks `/proc` shows, where pidfds have no inode of their own, of a thread
+    /// group's leader.
     Ticks,
+    /// The `starttime` ticks of a thread that leads no group, where pidfds have no inode of their
+    /// own.
+    ThreadTicks,
     /// A kind this build does not know.
     Other(String),
 }
 
 impl TokenKind {
-    /// The wire string. These two literals ARE the persisted format — never change them.
+    /// The wire string. These literals ARE the persisted format — never change them.
     pub fn as_str(&self) -> &str {
         match self {
             TokenKind::Pidfs => "pidfs",
             TokenKind::Ticks => "ticks",
+            TokenKind::ThreadTicks => "thread-ticks",
             TokenKind::Other(s) => s,
         }
     }
@@ -152,6 +157,7 @@ impl TokenKind {
         match s {
             "pidfs" => TokenKind::Pidfs,
             "ticks" => TokenKind::Ticks,
+            "thread-ticks" => TokenKind::ThreadTicks,
             other => TokenKind::Other(other.to_owned()),
         }
     }
@@ -351,7 +357,7 @@ pub(crate) fn validate(
         match &record.token_kind {
             None => return Err(RecordErrorKind::MissingTokenKind),
             Some(TokenKind::Other(_)) => return Err(RecordErrorKind::UnknownTokenKind),
-            Some(TokenKind::Pidfs | TokenKind::Ticks) => {}
+            Some(TokenKind::Pidfs | TokenKind::Ticks | TokenKind::ThreadTicks) => {}
         }
     }
     Ok((record.pid, record.token))

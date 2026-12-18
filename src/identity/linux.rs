@@ -175,19 +175,30 @@ pub(super) fn signal_says_no_such_process(kernel: &dyn Kernel, pid: RawPid) -> b
 }
 
 /// What makes a Linux process: `pidfs`, the inode of its pidfd, or, below Linux 6.9 where pidfds
-/// have no inode of their own, the `starttime` ticks `/proc` shows. Two ids of different kinds never
-/// compare equal.
+/// have no inode of their own, the `starttime` ticks `/proc` shows, and which task they are of. Two ids
+/// of different kinds never compare equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Pidfs(u64),
+    /// The `starttime` ticks of a thread group's leader.
     Ticks(u64),
+    /// The `starttime` ticks of a thread that leads no group, which `pidfd_open` refused.
+    ThreadTicks(u64),
 }
 
 impl Key {
     /// The value, whichever the kind.
     pub(super) fn raw(self) -> u64 {
         match self {
-            Key::Pidfs(v) | Key::Ticks(v) => v,
+            Key::Pidfs(v) | Key::Ticks(v) | Key::ThreadTicks(v) => v,
+        }
+    }
+
+    /// The `Ticks` key of `ticks`, the start time of a `task`.
+    fn of_task(task: Task, ticks: u64) -> Key {
+        match task {
+            Task::GroupLeader => Key::Ticks(ticks),
+            Task::Thread => Key::ThreadTicks(ticks),
         }
     }
 
@@ -196,11 +207,12 @@ impl Key {
     /// of the other kind, which [`of_stat`]'s arms read as `Gone`.
     pub(super) fn restored(token: u64, kind: Option<&TokenKind>) -> Key {
         debug_assert!(
-            matches!(kind, Some(TokenKind::Pidfs | TokenKind::Ticks)),
+            matches!(kind, Some(TokenKind::Pidfs | TokenKind::Ticks | TokenKind::ThreadTicks)),
             "a validated record names a kind of token this build knows, not {kind:?}"
         );
         match kind {
             Some(TokenKind::Pidfs) => Key::Pidfs(token),
+            Some(TokenKind::ThreadTicks) => Key::ThreadTicks(token),
             _ => Key::Ticks(token),
         }
     }
@@ -210,6 +222,7 @@ impl Key {
         Some(match self {
             Key::Pidfs(_) => TokenKind::Pidfs,
             Key::Ticks(_) => TokenKind::Ticks,
+            Key::ThreadTicks(_) => TokenKind::ThreadTicks,
         })
     }
 
@@ -223,7 +236,7 @@ impl Key {
     #[cfg(test)]
     pub(crate) fn ticks(self) -> u64 {
         match self {
-            Key::Ticks(v) => v,
+            Key::Ticks(v) | Key::ThreadTicks(v) => v,
             Key::Pidfs(_) => panic!("{self:?} has no ticks"),
         }
     }
@@ -234,6 +247,7 @@ impl Key {
         match self {
             Key::Pidfs(v) => Key::Pidfs(v.wrapping_add(1)),
             Key::Ticks(v) => Key::Ticks(v.wrapping_add(1)),
+            Key::ThreadTicks(v) => Key::ThreadTicks(v.wrapping_add(1)),
         }
     }
 }
@@ -242,8 +256,9 @@ impl Key {
 enum Look {
     /// The process's pidfd has this inode on pidfs.
     Pidfs(u64),
-    /// This host's pidfds have no inode of their own (before Linux 6.9): `/proc` says.
-    Ticks,
+    /// This host's pidfds have no inode of their own (before Linux 6.9): `/proc` says, and the pid
+    /// holds this task.
+    Ticks(Task),
     /// No process holds the pid.
     Gone,
     /// The open or the inode read failed in a way that says nothing about the pid.
@@ -252,8 +267,9 @@ enum Look {
 
 /// What a pid that gave no pidfd says about which kind of [`Key`] its process has.
 enum NoPidfd {
-    /// This host's pidfds have no inode of their own (before Linux 6.9): `/proc` says.
-    Ticks,
+    /// This host's pidfds have no inode of their own (before Linux 6.9), and the pid refused both
+    /// opens with `EINVAL`: a thread that leads no group holds it, and `/proc` says the rest.
+    Thread,
     /// No process holds the pid.
     Gone,
     /// The open failed in a way that says nothing about the pid.
@@ -263,7 +279,7 @@ enum NoPidfd {
 impl From<NoPidfd> for Look {
     fn from(refused: NoPidfd) -> Look {
         match refused {
-            NoPidfd::Ticks => Look::Ticks,
+            NoPidfd::Thread => Look::Ticks(Task::Thread),
             NoPidfd::Gone => Look::Gone,
             NoPidfd::Unknown(cause) => Look::Unknown(cause),
         }
@@ -274,7 +290,7 @@ impl From<NoPidfd> for Look {
 /// process-group id (6.12), or a kernel with no `PIDFD_THREAD` (before 6.9). Which one is whether
 /// this host's pidfds are pidfs ([`host_is_pidfs`]). On pidfs the pid is no task (`Gone`, and
 /// `/proc` is not read, so a process that takes the number meanwhile is not misread as ticks);
-/// elsewhere `/proc` says.
+/// elsewhere the pid is [`NoPidfd::Thread`], a thread that leads no group, and `/proc` says the rest.
 fn open(kernel: &dyn Kernel, pid: RawPid) -> Result<prove::Opened, NoPidfd> {
     let Some(target) = prove::target(pid) else {
         return Err(NoPidfd::Gone);
@@ -286,7 +302,7 @@ fn open(kernel: &dyn Kernel, pid: RawPid) -> Result<prove::Opened, NoPidfd> {
         Err(Errno::SRCH | Errno::NOENT) => NoPidfd::Gone,
         Err(Errno::INVAL) => match host_is_pidfs(kernel) {
             Ok(true) => NoPidfd::Gone,
-            Ok(false) => NoPidfd::Ticks,
+            Ok(false) => NoPidfd::Thread,
             Err(failed) => NoPidfd::Unknown(UnknownCause::of_call(failed)),
         },
         Err(e) => NoPidfd::Unknown(UnknownCause::of_call(FailedCall::pidfd_open(e))),
@@ -314,15 +330,51 @@ fn look(kernel: &dyn Kernel, pid: RawPid) -> Look {
 fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
     match kernel.pidfs_ino(fd) {
         Ok(Some(ino)) => Look::Pidfs(ino),
-        Ok(None) => Look::Ticks,
+        Ok(None) => Look::Ticks(Task::GroupLeader),
         Err(e) => Look::Unknown(UnknownCause::of_call(FailedCall::pidfs_ino(e))),
     }
 }
 
-/// The identity of `pid`: its pidfd's inode on pidfs, else its `starttime` ticks; and what made it
-/// `Unknown`, when the read knows.
+/// The identity of `pid`: its pidfd's inode on pidfs, else its `starttime` ticks, of the task
+/// [`labelled_stat`] shows the `stat` is of; and what made it `Unknown`, when the read knows.
 pub(super) fn of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
-    key_of(kernel, pid, look(kernel, pid))
+    loop {
+        match look(kernel, pid) {
+            Look::Ticks(task) => {
+                if let Some(read) = labelled_stat(kernel, pid, task) {
+                    return ticks_key(read, pid, task);
+                }
+            }
+            look => return key_of(kernel, pid, look),
+        }
+    }
+}
+
+/// `pid`'s `stat`, read between the open that said `task` holds the pid and another open of it. The
+/// same kind of task both times means the `stat` is of that task: a number is another task's only
+/// after its holder is reaped and the allocator, which hands numbers out in a cycle, wraps the whole
+/// pid space, and a thread never becomes a group leader or the reverse (an `execve` in a thread hands
+/// the leader's number to that thread, and frees the thread's own). A kind that changed means the pid
+/// changed hands: `None`, and the caller opens it again. A pid the open after finds free is `Gone`.
+/// A read that found no `stat` has no label to check.
+fn labelled_stat(kernel: &dyn Kernel, pid: RawPid, task: Task) -> Option<(Resolved<Vec<u8>>, UnknownCause)> {
+    let read = read_stat_explained(kernel, pid);
+    if !matches!(read.0, Resolved::Found(_)) {
+        return Some(read);
+    }
+    match open(kernel, pid) {
+        Ok(_) if task == Task::GroupLeader => Some(read),
+        Err(NoPidfd::Thread) if task == Task::Thread => Some(read),
+        Ok(_) | Err(NoPidfd::Thread) => None,
+        Err(NoPidfd::Gone) => Some((Resolved::Gone, UnknownCause::default())),
+        Err(NoPidfd::Unknown(cause)) => Some((Resolved::Unknown, cause)),
+    }
+}
+
+/// The key of the task `task` that `read`, a read of `pid`'s `stat`, is of.
+fn ticks_key(read: (Resolved<Vec<u8>>, UnknownCause), pid: RawPid, task: Task) -> (Resolved<Key>, UnknownCause) {
+    let (stat, cause) = read;
+    (ticks_from(pid, stat).map(|ticks| Key::of_task(task, ticks)), cause)
 }
 
 /// What [`of_opened`] found at `pid`. `H` is a held process's key (above the backend, its id).
@@ -364,11 +416,17 @@ pub(super) fn of_opened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key
     match open(kernel, pid) {
         Ok(opened) => match look_at(kernel, opened.fd.as_fd()) {
             Look::Pidfs(ino) => held_pidfs(kernel, pid, ino, opened),
-            Look::Ticks => held_ticks(kernel, pid, opened),
+            Look::Ticks(task) => {
+                debug_assert!(
+                    matches!(task, Task::GroupLeader),
+                    "a pidfd that opened names a group leader"
+                );
+                held_ticks(kernel, pid, opened)
+            }
             Look::Gone => OfOpenedOutcome::Gone,
             Look::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
         },
-        Err(NoPidfd::Ticks) => unopened(kernel, pid),
+        Err(NoPidfd::Thread) => unopened(kernel, pid),
         Err(NoPidfd::Gone) => OfOpenedOutcome::Gone,
         Err(NoPidfd::Unknown(cause)) => OfOpenedOutcome::Unknown(cause),
     }
@@ -447,7 +505,7 @@ fn unopened(kernel: &dyn Kernel, pid: RawPid) -> OfOpenedOutcome<Key> {
     }
     match open(kernel, pid) {
         Ok(_) => return OfOpenedOutcome::Overtaken,
-        Err(NoPidfd::Ticks) => {}
+        Err(NoPidfd::Thread) => {}
         Err(NoPidfd::Gone) => return OfOpenedOutcome::Gone,
         Err(NoPidfd::Unknown(cause)) => return OfOpenedOutcome::Unknown(cause),
     }
@@ -510,46 +568,53 @@ fn held_names_another_pid(kernel: &dyn Kernel, pid: RawPid, held: std::os::fd::B
     )
 }
 
+/// The key `look` says `pid` has. A ticks `stat` is read with no open after it: `of_held`'s pidfd
+/// holds the process the label is of.
 fn key_of(kernel: &dyn Kernel, pid: RawPid, look: Look) -> (Resolved<Key>, UnknownCause) {
     match look {
         Look::Pidfs(ino) => (Resolved::Found(Key::Pidfs(ino)), UnknownCause::default()),
         Look::Gone => (Resolved::Gone, UnknownCause::default()),
         Look::Unknown(cause) => (Resolved::Unknown, cause),
-        Look::Ticks => {
-            let (stat, cause) = read_stat_explained(kernel, pid);
-            (ticks_from(pid, stat).map(Key::Ticks), cause)
-        }
+        Look::Ticks(task) => ticks_key(read_stat_explained(kernel, pid), pid, task),
     }
 }
 
 /// [`of`], and a `stat` record that is that process's own: for a `Pidfs` key the bracketed one, and
 /// for ticks the very record the ticks were read from. `expected`: see
 /// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with). A pidfd that shows another
-/// kind of key or another inode is `Gone` before the `stat` is read.
+/// kind of key or another inode is `Gone` before the `stat` is read. The ticks are of the task
+/// [`labelled_stat`] shows the `stat` is of.
 pub(super) fn of_stat(
     kernel: &dyn Kernel,
     pid: RawPid,
     expected: Option<Key>,
 ) -> (Resolved<(Key, Vec<u8>)>, UnknownCause) {
-    match look(kernel, pid) {
-        Look::Pidfs(ino) if expected.is_some_and(|expected| expected != Key::Pidfs(ino)) => {
-            (Resolved::Gone, UnknownCause::default())
-        }
-        Look::Ticks if matches!(expected, Some(Key::Pidfs(_))) => (Resolved::Gone, UnknownCause::default()),
-        Look::Pidfs(ino) => {
-            let (stat, cause) = bracketed_stat(kernel, pid, ino);
-            (stat.map(|stat| (Key::Pidfs(ino), stat)), cause)
-        }
-        Look::Gone => (Resolved::Gone, UnknownCause::default()),
-        Look::Unknown(cause) => (Resolved::Unknown, cause),
-        Look::Ticks => {
-            let (stat, cause) = read_stat_explained(kernel, pid);
-            let bytes = match &stat {
-                Resolved::Found(bytes) => bytes.clone(),
-                _ => Vec::new(),
-            };
-            (ticks_from(pid, stat).map(|ticks| (Key::Ticks(ticks), bytes)), cause)
-        }
+    loop {
+        return match look(kernel, pid) {
+            Look::Pidfs(ino) if expected.is_some_and(|expected| expected != Key::Pidfs(ino)) => {
+                (Resolved::Gone, UnknownCause::default())
+            }
+            Look::Ticks(_) if matches!(expected, Some(Key::Pidfs(_))) => (Resolved::Gone, UnknownCause::default()),
+            Look::Pidfs(ino) => {
+                let (stat, cause) = bracketed_stat(kernel, pid, ino);
+                (stat.map(|stat| (Key::Pidfs(ino), stat)), cause)
+            }
+            Look::Gone => (Resolved::Gone, UnknownCause::default()),
+            Look::Unknown(cause) => (Resolved::Unknown, cause),
+            Look::Ticks(task) => {
+                let Some((stat, cause)) = labelled_stat(kernel, pid, task) else {
+                    continue;
+                };
+                let bytes = match &stat {
+                    Resolved::Found(bytes) => bytes.clone(),
+                    _ => Vec::new(),
+                };
+                (
+                    ticks_from(pid, stat).map(|ticks| (Key::of_task(task, ticks), bytes)),
+                    cause,
+                )
+            }
+        };
     }
 }
 
@@ -584,7 +649,7 @@ pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Ke
 /// Whether the process `key` names still holds `pid`.
 pub(super) fn exists(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Existence, UnknownCause) {
     match key {
-        Key::Ticks(ticks) => ticks_existence(read_stat_explained(kernel, pid), pid, ticks),
+        Key::Ticks(ticks) | Key::ThreadTicks(ticks) => ticks_existence(read_stat_explained(kernel, pid), pid, ticks),
         Key::Pidfs(ino) => match prove::prove(kernel, pid, ino) {
             Proof::Holds { .. } => (Existence::Present, UnknownCause::default()),
             Proof::Lost => (Existence::Gone, UnknownCause::default()),
@@ -601,7 +666,7 @@ pub(super) fn exists_in_explained(
     key: Key,
 ) -> (Existence, UnknownCause) {
     match key {
-        Key::Ticks(ticks) => ticks_existence(read_in(kernel, proc_dir, pid), pid, ticks),
+        Key::Ticks(ticks) | Key::ThreadTicks(ticks) => ticks_existence(read_in(kernel, proc_dir, pid), pid, ticks),
         Key::Pidfs(_) => exists(kernel, pid, key),
     }
 }
@@ -704,7 +769,7 @@ fn bracketed_stat(kernel: &dyn Kernel, pid: RawPid, ino: u64) -> (Resolved<Vec<u
 /// process shows it in its bracketed `stat`.
 fn start_ticks(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Resolved<u64>, UnknownCause) {
     match key {
-        Key::Ticks(ticks) => (Resolved::Found(ticks), UnknownCause::default()),
+        Key::Ticks(ticks) | Key::ThreadTicks(ticks) => (Resolved::Found(ticks), UnknownCause::default()),
         Key::Pidfs(ino) => {
             let (stat, cause) = bracketed_stat(kernel, pid, ino);
             (ticks_from(pid, stat), cause)
@@ -714,7 +779,8 @@ fn start_ticks(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Resolved<u64>, Un
 
 pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Liveness {
     match key {
-        Key::Ticks(ticks) => liveness_of(read_stat(kernel, pid), ticks),
+        Key::Ticks(ticks) => liveness_of(read_stat(kernel, pid), ticks, Task::GroupLeader),
+        Key::ThreadTicks(ticks) => liveness_of(read_stat(kernel, pid), ticks, Task::Thread),
         // The pidfd polls readable once the process has exited, a zombie included, and not before:
         // `/proc` shows `Z` for a live process whose leader thread exited, its pidfd does not.
         Key::Pidfs(ino) => match prove::prove(kernel, pid, ino) {
@@ -742,11 +808,10 @@ pub(super) fn is_running(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Liveness
     }
 }
 
-/// Whether the process with `Ticks` key `ticks` runs, from `stat`: an id names a group leader, since
-/// opening a thread that leads none is [`Error::NotThreadGroupLeader`].
-fn liveness_of(stat: Resolved<Vec<u8>>, ticks: u64) -> Liveness {
+/// Whether the `task` with `Ticks` key `ticks` runs, from `stat`; the id records which task it names.
+fn liveness_of(stat: Resolved<Vec<u8>>, ticks: u64, task: Task) -> Liveness {
     match stat {
-        Resolved::Found(stat) => running_from_stat(&stat, ticks, Task::GroupLeader),
+        Resolved::Found(stat) => running_from_stat(&stat, ticks, task),
         Resolved::Gone => Liveness::Dead,
         Resolved::Unknown => Liveness::Unknown,
     }
