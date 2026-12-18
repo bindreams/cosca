@@ -23,7 +23,8 @@ pub(super) fn exits_three_on_eof() -> (OwnedChild, ChildStdin) {
     #[cfg(windows)]
     let mut command = std::process::Command::new("cmd");
     #[cfg(windows)]
-    command.args(["/D", "/C", "more >nul & exit 3"]);
+    // `set /p` is `cmd`'s own read: no `more.com` is left to outlive the root.
+    command.args(["/D", "/C", "set /p x=& exit 3"]);
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
