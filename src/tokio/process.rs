@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::identity::{ProcessId, RawPid};
-use crate::tokio::wait::{require_drivers, WaitKind};
+use crate::tokio::wait::{require_drivers, require_drivers_within, WaitKind};
 
 #[path = "process/graceful.rs"]
 mod graceful;
@@ -76,9 +76,7 @@ impl Process {
     /// cancellation and runtime requirements as on [`wait`](Process::wait). Errors as for
     /// [`wait`](Process::wait).
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<bool, Error> {
-        if !timeout.is_zero() {
-            require_drivers(WaitKind::Exit);
-        }
+        require_drivers_within(WaitKind::Exit, timeout);
         crate::tokio::drive::exited_held(self.inner.os(), Some(timeout)).await
     }
 
@@ -123,9 +121,7 @@ impl Process {
     ///
     /// As [`wait_timeout`](Process::wait_timeout).
     pub async fn kill_tree_timeout(&self, timeout: Duration) -> Result<(), Error> {
-        if !timeout.is_zero() {
-            require_drivers(WaitKind::Exit);
-        }
+        require_drivers_within(WaitKind::Exit, timeout);
         let deadline = crate::stop::Deadline::tokio(timeout);
         self.inner
             .kill_tree_with_async("kill_tree_timeout", &crate::identity::HostKernel, deadline)

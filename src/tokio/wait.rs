@@ -56,6 +56,9 @@ pub(crate) enum WaitKind {
     Drain,
     /// One look at that drain.
     DrainLook,
+    /// The answer of the console-event proxy, which the call starts.
+    #[cfg(windows)]
+    Proxy,
     /// The `execve` of a released child, on a channel.
     #[cfg(target_os = "linux")]
     Exec,
@@ -66,12 +69,10 @@ pub(crate) enum WaitKind {
 /// A public async call that waits calls this once, at its entry: after its `Unsupported` refusal, which the
 /// handle alone decides, and before its first look, signal or kill, or the start of its program. A wait reaches
 /// for a driver only if what it waits for has not happened yet, so without this a wrong runtime would fail or
-/// not by timing, and after the signal. A call whose own `Duration` is zero, as the caller passed it, and that
-/// makes no other wait, does not call it for an exit, and calls it with [`WaitKind::DrainLook`] for a drain.
-/// Nothing below the public call does.
+/// not by timing, and after the signal. Nothing below the public call calls it.
 ///
-/// With no runtime current it panics too. A call that answers for that itself uses
-/// [`require_drivers_in_runtime`].
+/// A call whose every wait ends by its own `Duration` uses [`require_drivers_within`]. With no runtime current
+/// this panics too; a call that answers for that itself uses [`require_drivers_in_runtime`].
 ///
 /// Both drivers on Unix, also for an unbounded wait: it pauses on tokio's timer when its look answers
 /// [`Step::Recheck`](crate::os_process::drive::Step::Recheck).
@@ -94,15 +95,27 @@ pub(crate) fn require_drivers(kind: WaitKind) {
 }
 
 /// On Windows an exit is awaited through the OS's registered waits, which need nothing of tokio. The pipes are
-/// the reactor's, and a drain, also one look at it, can need the blocking pool for the snapshot of a Job's
-/// members.
+/// the reactor's. A drain, also one look at it, can need the blocking pool for the snapshot of a Job's members,
+/// and the proxy is spawned there.
 #[cfg(windows)]
 #[track_caller]
 pub(crate) fn require_drivers(kind: WaitKind) {
     match kind {
         WaitKind::Exit => {}
         WaitKind::ExitAndPipes => require_io_driver(),
-        WaitKind::Drain | WaitKind::DrainLook => drop(::tokio::runtime::Handle::current()),
+        WaitKind::Drain | WaitKind::DrainLook | WaitKind::Proxy => drop(::tokio::runtime::Handle::current()),
+    }
+}
+
+/// [`require_drivers`] for a call whose every wait ends by `timeout`, as the caller passed it: never the time
+/// left, which is timing. At zero each wait is one look, which needs nothing but what
+/// [`WaitKind::DrainLook`] does, and no proxy is started.
+#[track_caller]
+pub(crate) fn require_drivers_within(kind: WaitKind, timeout: Duration) {
+    match kind {
+        _ if !timeout.is_zero() => require_drivers(kind),
+        WaitKind::Drain | WaitKind::DrainLook => require_drivers(WaitKind::DrainLook),
+        _ => {}
     }
 }
 
@@ -126,8 +139,7 @@ fn require_io_driver() {
             -1
         }
     }
-    // The refusal is `EBADF`. `try_with_interest` is tokio 1.37's (the manifest's floor); `with_interest` leaked
-    // the registration of a descriptor the OS refused, until 1.37.
+    // The OS refuses descriptor -1 with `EBADF`; `try_with_interest` (tokio 1.37) leaves nothing registered.
     let refused = ::tokio::io::unix::AsyncFd::try_with_interest(NoDescriptor, ::tokio::io::Interest::READABLE);
     debug_assert!(refused.is_err(), "the reactor registered descriptor -1");
 }
@@ -290,7 +302,7 @@ pub(crate) async fn watch_pidfd<F: std::os::fd::AsRawFd>(pidfd: F) -> Result<(),
     use ::tokio::io::Interest;
     // The pidfd becomes readable (POLLIN) when the task becomes a zombie; POLLHUP once
     // reaped. Either readiness is terminal. A registration failure here (reactor at
-    // capacity, etc.) is a genuine I/O error; a missing IO driver panicked at the public call's
+    // capacity, etc.) is a genuine I/O error; a missing IO driver panics at the public call's
     // entry (`require_drivers`).
     let afd = AsyncFd::with_interest(pidfd, Interest::READABLE | Interest::ERROR).map_err(Error::Io)?;
     // ready() may complete with an empty/unclassified set (tokio's documented false

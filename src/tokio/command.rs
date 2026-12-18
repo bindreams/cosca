@@ -272,10 +272,8 @@ impl Command {
     /// exited, as taking a pipe does on any platform without the IO driver. tokio has no query for a
     /// driver, only its panic, so this is no typed error.
     ///
-    /// [`status`](Self::status), [`output`](Self::output) and [`read`](Self::read) are no spawn followed by
-    /// a wait of the caller's: they wait for the child, so they ask at their own entry, and the program
-    /// never starts on a runtime without the drivers they need. On Windows `output` and `read` need the IO
-    /// driver, for the pipes, and `status` needs none.
+    /// [`status`](Self::status), [`output`](Self::output) and [`read`](Self::read) check the runtime at
+    /// their own entry, so on a runtime lacking a driver they need, the program never starts.
     ///
     /// # Dropping the future
     ///

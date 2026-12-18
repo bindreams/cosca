@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::pipe::ParentEnd;
 use crate::stdio::Fd;
-use crate::tokio::wait::{require_drivers, WaitKind};
+use crate::tokio::wait::{require_drivers, require_drivers_within, WaitKind};
 
 /// Parent ends of the child's pipes (0/1/2 and fd >= 3), keyed by descriptor: the raw sync
 /// `ParentEnd`, converted to a reactor pipe at take time.
@@ -381,8 +381,8 @@ impl Child {
     ///
     /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, and on
     /// Windows neither, but a runtime if the child is in a Job Object, whose members are looked for on the
-    /// blocking pool. Where what it needs is missing, the panic comes before anything is sent. A call that answers `Unsupported` needs none, and neither does
-    /// [`send_kill_tree`](Self::send_kill_tree).
+    /// blocking pool. A missing driver panics before anything is sent. A call that answers `Unsupported`
+    /// needs none, nor does [`send_kill_tree`](Self::send_kill_tree).
     pub async fn kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
         require_drivers(self.tree_wait_kind());
@@ -425,9 +425,10 @@ impl Child {
     /// # Runtime
     ///
     /// As [`terminate`](Child::terminate): the default action on Unix waits for nothing and needs no driver,
-    /// and on Windows may await the console-event proxy's exit, which occupies no runtime thread; an
+    /// and on Windows needs a runtime if it goes through the console-event proxy; an
     /// action that awaits [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace
-    /// needs, on Unix, a runtime with the IO **and** time drivers enabled.
+    /// needs, on Unix, a runtime with the IO **and** time drivers enabled. A call that answers `Unsupported`
+    /// needs none.
     ///
     /// # Panics
     ///
@@ -443,7 +444,8 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// As [`terminate_timeout`](Child::terminate_timeout).
+    /// As [`terminate_tree`](Child::terminate_tree), and as [`terminate_timeout`](Child::terminate_timeout) at a
+    /// zero `timeout`.
     ///
     /// # Panics
     ///
@@ -499,11 +501,7 @@ impl Child {
         use crate::stop::ClockKind;
 
         let edge = self.inner.tree.require_drain_edge()?;
-        require_drivers(if timeout.is_zero() {
-            WaitKind::DrainLook
-        } else {
-            WaitKind::Drain
-        });
+        require_drivers_within(WaitKind::Drain, timeout);
         let deadline = crate::stop::Deadline::tokio(timeout);
         let drain = edge
             .wait_async(deadline.and_then(|d| d.at_on(ClockKind::Tokio)))

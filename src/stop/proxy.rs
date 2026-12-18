@@ -131,6 +131,15 @@ fn plan<'a>(target: &'a StopTarget<'_>) -> Plan<'a> {
     }
 }
 
+/// Whether `send` starts a proxy for `target` if the child has not exited and the call has time left.
+#[cfg(all(windows, feature = "tokio"))]
+pub(crate) fn starts_for(target: &StopTarget<'_>) -> bool {
+    match plan(target) {
+        Plan::StartHost(_) | Plan::StartExecutable(..) => true,
+        Plan::RefuseElevated | Plan::RefuseNoIdentity => false,
+    }
+}
+
 /// Panics when `plan` starts this program as its own proxy and the program never called
 /// `init_helpers`: the copy would run as the program. Other plans pass through. `send` calls it before
 /// looking at the child.

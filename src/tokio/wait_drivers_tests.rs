@@ -1,8 +1,7 @@
 //! What a public async call that can wait for a process does on Unix in a runtime built without a driver its
-//! wait needs, and outside any runtime (`require_drivers`): it panics as tokio does, at its first poll, whether or not the exit is
-//! already reported, and before it signals, kills or takes anything. Each test states both cases for certain:
-//! over a fake, by what its looks answer; over a real process, by holding the process on its stdin or by
-//! waiting for its exit first.
+//! wait needs, and outside any runtime (`require_drivers`): it panics as tokio does at its first poll, reported
+//! exit or not, before it signals, kills or takes anything. Each test fixes the exit's state: over a fake by its
+//! looks, over a real process by holding it on stdin or waiting for its exit.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +18,7 @@ use crate::test_child::over_fake::{child_over, child_with, front_with, root_look
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 use crate::tokio::drive::drive_tests::poll_once;
-use crate::tokio::test_runtime::{Lacking, LACKING};
+use crate::tokio::test_runtime::{first_poll, Lacking, LACKING};
 use crate::tokio::{Child, Process};
 
 /// A deadline no test reaches.
@@ -37,9 +36,10 @@ fn no_driver() -> ::tokio::runtime::Runtime {
 /// What the first poll of `call` answers.
 #[track_caller]
 fn answered<F: Future>(case: &str, call: F) -> F::Output {
-    match poll_once(call) {
-        Poll::Ready(answer) => answer,
-        Poll::Pending => panic!("{case}: pending"),
+    match first_poll(call) {
+        Ok(Poll::Ready(answer)) => answer,
+        Ok(Poll::Pending) => panic!("{case}: pending"),
+        Err(said) => panic!("{case}: {said}"),
     }
 }
 
@@ -65,7 +65,7 @@ fn assert_root_waits_refused(lacking: &Lacking, state: &str, child: &mut Child) 
             &case(&format!("graceful_shutdown({grace:?})")),
             child.graceful_shutdown(grace),
         );
-        for timeout in [FAR, Duration::ZERO] {
+        for timeout in [FAR, INSTANT] {
             lacking.assert_refuses(
                 &case(&format!("graceful_shutdown_timeout({grace:?}, {timeout:?})")),
                 child.graceful_shutdown_timeout(grace, timeout),
@@ -91,7 +91,7 @@ fn assert_tree_kills_refused(lacking: &Lacking, state: &str, child: &mut Child) 
             &case(&format!("graceful_shutdown_tree({grace:?})")),
             child.graceful_shutdown_tree(grace),
         );
-        for timeout in [FAR, Duration::ZERO] {
+        for timeout in [FAR, INSTANT] {
             lacking.assert_refuses(
                 &case(&format!("graceful_shutdown_tree_timeout({grace:?}, {timeout:?})")),
                 child.graceful_shutdown_tree_timeout(grace, timeout),
@@ -156,8 +156,9 @@ fn watched_child(root: &FakeProcess) -> (Child, Sends, Arc<AtomicBool>) {
 /// Every call that waits for a child is refused before it sends anything: no signal to the root, no kill of
 /// the tree, no run of the stop action. A root whose exit the handle has recorded is refused too.
 ///
-/// Mutants, per call: it does not ask for the drivers; it asks after its stop action or its kill. Also
-/// `require_drivers` asks for one driver only.
+/// Mutants, per call: it does not ask for the drivers; it asks after its stop action or its kill; a timed one
+/// is exempt on a zero grace, or on the time left (at [`INSTANT`]). Also `require_drivers` asks for one driver
+/// only.
 #[skuld::test]
 fn a_call_that_waits_for_a_child_is_refused_before_it_sends_anything() {
     for lacking in &LACKING {
@@ -190,10 +191,9 @@ fn a_wait_for_an_unreaped_child_is_refused_whether_or_not_its_exit_is_reported()
     }
 }
 
-/// `status`, `output` and `read` ask at their own entry, before the stdio setup and the spawn: on a runtime
-/// that lacks a driver the program never starts, where a spawn followed by a refused wait would run it and
-/// let the unwinding drop kill it half-done. The first poll is the panic, so a program started on the pool
-/// shows as a pending poll; the marker says it again, for certain, since nothing was spawned.
+/// `status`, `output` and `read` ask at their own entry, before the stdio setup and the spawn, so on a runtime
+/// that lacks a driver the program never starts. The first poll is the panic (a started program shows as a
+/// pending poll), and the marker confirms nothing ran.
 ///
 /// Mutant, per call: it does not ask, or asks after the spawn (the first poll is pending).
 #[skuld::test]
@@ -232,6 +232,62 @@ fn a_refused_wait_leaves_the_pipes_in_place() {
             "{:?}",
             child.inner.pipes
         );
+    }
+}
+
+/// A graceful shutdown of `held` whose whole call has no time answers at its first poll, and has ended a child
+/// that had not `exited`. Whether its looks already see that exit is the OS's timing.
+#[track_caller]
+fn assert_shutdown_with_no_time_answers(
+    held: (crate::Child, crate::PipeWriter),
+    tree: bool,
+    exited: bool,
+    grace: Duration,
+) {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let (inner, stdin) = held;
+    // Held to the end, so only the call can end a child that runs.
+    let _stdin = if exited {
+        drop(stdin);
+        crate::test_child::wait_until_zombie(inner.pid());
+        None
+    } else {
+        Some(stdin)
+    };
+    let mut child = Child { inner };
+    let case = format!("tree: {tree}, exited: {exited}, grace: {grace:?}");
+
+    let ended = if tree {
+        answered(&case, child.graceful_shutdown_tree_timeout(grace, Duration::ZERO))
+    } else {
+        answered(&case, child.graceful_shutdown_timeout(grace, Duration::ZERO))
+    };
+
+    assert!(
+        matches!(ended, Ok(_) | Err(crate::error::Error::TimedOut { .. })),
+        "{case}: {ended:?}"
+    );
+    let status = child.inner.wait().expect("the root's status");
+    assert_eq!(status.signal().is_none(), exited, "{case}: {status:?}");
+}
+
+/// The timed graceful shutdowns of a child wait for nothing when the whole call has no time, whatever the grace:
+/// they signal, kill and look once.
+///
+/// Mutant, per call: it asks for the drivers at a zero timeout.
+#[skuld::test]
+fn a_graceful_shutdown_with_no_time_needs_no_driver() {
+    for runtime in [None, Some(no_driver())] {
+        let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+        for exited in [false, true] {
+            for grace in [FAR, Duration::ZERO] {
+                let lone = crate::test_child::held_uncontained_blocker(true);
+                assert_shutdown_with_no_time_answers(lone, false, exited, grace);
+                let tree = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
+                assert_shutdown_with_no_time_answers(tree, true, exited, grace);
+            }
+        }
     }
 }
 
@@ -401,6 +457,12 @@ fn calls_over_a_real_tree_are_refused() {
     assert_eq!(at_once(&child), drained);
     let status = child.inner.wait().expect("reap the root");
     assert!(status.success(), "a refused call reached the root: {status:?}");
+
+    let _entered = runtime.enter();
+    for grace in [FAR, Duration::ZERO] {
+        let held = crate::test_child::held_contained_blocker(crate::Stdio::null());
+        assert_shutdown_with_no_time_answers(held, true, false, grace);
+    }
 }
 
 /// Mutants: as for the fake tree.

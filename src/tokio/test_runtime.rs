@@ -23,7 +23,7 @@ pub(crate) fn single_thread_pool_runtime() -> ::tokio::runtime::Runtime {
         .expect("build a runtime with a one-thread blocking pool")
 }
 
-/// A runtime that lacks a driver, or no runtime at all, and the words of tokio's panic for what is missed first.
+/// A runtime missing a driver (or no runtime), with the text of tokio's panic for the first thing missing.
 pub(crate) struct Lacking {
     pub(crate) runtime: bool,
     pub(crate) io: bool,

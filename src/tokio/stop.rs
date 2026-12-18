@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline, StopTarget, StopWaits};
+use crate::tokio::wait::{require_drivers_within, WaitKind};
 
 /// What an async stop action returns: a boxed future of the action's answer that borrows its
 /// [`StopTarget`] and is `Send`, so the call that runs it can be spawned. Box an `async` block that
@@ -79,6 +80,14 @@ impl StopWaits for AsyncDriver<'_> {
 /// The stop a child does when its command set none. As [`stop::default`](crate::stop::default), with the
 /// proxy's wait awaited on Windows; an async action calls this one, not the sync one.
 ///
+/// # Runtime
+///
+/// On Unix it waits for nothing and needs no runtime. On Windows neither does the direct send, but a stop
+/// through the console-event proxy needs a runtime, on which the proxy is started, and no driver. Outside one it
+/// panics as tokio does, before it looks at the child, so also for a child that has exited. A stop that can start
+/// no proxy needs none: one in a call given a zero timeout, or one for a child the proxy is refused for (cosca did
+/// not create it, or it has no identity).
+///
 /// # Panics
 ///
 /// On Windows: see [`stop::default`](crate::stop::default#panics).
@@ -86,7 +95,22 @@ pub async fn default(target: &StopTarget<'_>) -> Result<(), Error> {
     #[cfg(unix)]
     return crate::stop::default(target);
     #[cfg(windows)]
-    return crate::stop::default_with(&AsyncDriver(target.child()), target).await;
+    {
+        if !target.created_on_our_console() {
+            require_proxy_runtime(target);
+        }
+        crate::stop::default_with(&AsyncDriver(target.child()), target).await
+    }
+}
+
+/// Asks for the runtime a proxy for `target` is started on, unless none can be started: the child's handle and
+/// the call's timeout say so.
+#[cfg(windows)]
+#[track_caller]
+fn require_proxy_runtime(target: &StopTarget<'_>) {
+    if crate::stop::proxy::starts_for(target) {
+        require_drivers_within(WaitKind::Proxy, target.timeout().unwrap_or(Duration::MAX));
+    }
 }
 
 /// Unix: sends `signal`, and does not wait. As [`stop::send_signal`](crate::stop::send_signal), with the
@@ -117,12 +141,18 @@ pub async fn send_ctrl_break_to_group(target: &StopTarget<'_>) -> Result<(), Err
 /// completes on the pool, if the drop came during the start (the proxy has run since it was created, so it
 /// may have attached and sent before it was ended).
 ///
+/// # Runtime
+///
+/// It needs a runtime, on which the proxy is started, and no driver. Outside one it panics as tokio does, before
+/// it looks at the child. A stop that can start no proxy, as [`default`] lists them, needs none.
+///
 /// # Panics
 ///
 /// On Windows: see
 /// [`stop::send_console_event_via_proxy`](crate::stop::send_console_event_via_proxy#panics).
 #[cfg(windows)]
 pub async fn send_console_event_via_proxy(target: &StopTarget<'_>, event: crate::CtrlEvent) -> Result<(), Error> {
+    require_proxy_runtime(target);
     crate::stop::proxy::send(&AsyncDriver(target.child()), target, event).await
 }
 
@@ -145,9 +175,7 @@ pub async fn send_wm_close(target: &StopTarget<'_>) -> Result<(), Error> {
 /// child has already exited. A zero `grace` is one look and needs neither. On Windows the wait holds no
 /// thread and needs neither driver.
 pub async fn wait_exit(target: &StopTarget<'_>, grace: Duration) -> Result<bool, Error> {
-    if !grace.is_zero() {
-        crate::tokio::wait::require_drivers(crate::tokio::wait::WaitKind::Exit);
-    }
+    require_drivers_within(WaitKind::Exit, grace);
     crate::stop::wait_exit_with(&AsyncDriver(target.child()), target, grace).await
 }
 

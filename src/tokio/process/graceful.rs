@@ -7,7 +7,7 @@ use super::Process;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline};
 use crate::tokio::drive::exited_held;
-use crate::tokio::wait::{require_drivers, WaitKind};
+use crate::tokio::wait::{require_drivers, require_drivers_within, WaitKind};
 
 impl Process {
     /// Cooperative-then-forced lone shutdown of the foreign process: `SIGTERM`, wait up to
@@ -26,9 +26,7 @@ impl Process {
     /// defaults): missing either, tokio panics before anything is signalled, rather than returning a
     /// typed error. A zero `grace` needs neither: nothing is waited for.
     pub async fn graceful_shutdown(&self, grace: Duration) -> Result<(), Error> {
-        if !grace.is_zero() {
-            require_drivers(WaitKind::Exit);
-        }
+        require_drivers_within(WaitKind::Exit, grace);
         self.terminate()?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
@@ -66,9 +64,7 @@ impl Process {
     /// As [`graceful_shutdown_tree`](Process::graceful_shutdown_tree). A zero `timeout` needs neither driver:
     /// nothing is waited for.
     pub async fn graceful_shutdown_tree_timeout(&self, grace: Duration, timeout: Duration) -> Result<(), Error> {
-        if !timeout.is_zero() {
-            require_drivers(WaitKind::Exit);
-        }
+        require_drivers_within(WaitKind::Exit, timeout);
         self.shutdown_tree(grace, Deadline::tokio(timeout)).await
     }
 
