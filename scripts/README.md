@@ -127,9 +127,10 @@ uv run scripts/devvm.py destroy macos-arm64                           # stop and
   this checkout, so `--rev` may name an older commit.
 - Root-lane runs use their own `CARGO_HOME` and `CARGO_TARGET_DIR` (recipe above, with
   `--locked`), so `sync` and unprivileged builds keep working afterwards.
-- CI's `darwin/amd64` lane is also arm64 plus Rosetta (a `macos-15` runner building
-  x86_64), so `--rosetta` matches its mechanism; the macOS major differs (26 versus 15). The
-  base already ships Rosetta; the flag ensures it and adds the `x86_64-apple-darwin` target for
+- CI's `darwin/amd64` lane runs natively on Intel (`macos-15-intel`). `--rosetta` runs x86_64
+  test binaries under translation, so it only approximates that lane; the macOS major differs
+  too (26 versus 15). The base already ships Rosetta; the flag ensures it and adds the
+  `x86_64-apple-darwin` target for
   `cargo nextest run --target x86_64-apple-darwin`.
 - The base image is pinned by digest; Renovate moves `BASE_IMAGE_DIGEST` in
   `scripts/devvm_macos.py`, after which pull the new digest.

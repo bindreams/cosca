@@ -128,8 +128,9 @@ jobs:
             lint: true
           - os: darwin
             arch: amd64
-            runner: macos-15
-            timeout: 53
+            # Native Intel. The image retires 2027-11-29; macos-26-intel follows it.
+            runner: macos-15-intel
+            timeout: 37
             target: x86_64-apple-darwin
             nextest: exec python3 .github/scripts/run-nextest.py
           - os: windows
@@ -305,8 +306,7 @@ jobs:
         run: cargo test --locked --no-fail-fast --doc --workspace --all-features --target ${{ matrix.target }}
 
       # Platform hooks (the Lint job skips them): rustdoc of this lane's target, so Windows-only and macOS-only docs
-      # build on their own OS (darwin/amd64 runs on an arm64 runner, hence the target). `shell: bash`, so the hooks'
-      # `bash` is Git Bash on the Windows lanes.
+      # build on their own OS. `shell: bash`, so the hooks' `bash` is Git Bash on the Windows lanes.
       - name: Platform hooks (cargo-doc)
         if: ${{ !cancelled() }}
         shell: bash
