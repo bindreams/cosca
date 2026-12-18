@@ -115,6 +115,8 @@ fn marker_a_root_whose_exit_cannot_be_read_is_unassessable() {
     let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
     let id = child.id.expect("the root's identity");
     let rootless = {
+        // The marker's pipe is made under the spawn lock, as every install is.
+        let _serialize = crate::child::spawn::spawn_lock();
         let mut cmd = std::process::Command::new("true");
         let prepared = fdmarker_tests::install_on(&mut cmd, &[]).expect("install a scratch marker");
         drop(cmd);
