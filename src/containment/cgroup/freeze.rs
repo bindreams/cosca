@@ -16,7 +16,7 @@ use crate::error::Error;
 pub(crate) struct FreezeHolders {
     calls: usize,
     /// Whether the calls wrote the freeze, and so thaw it: false while another party's freeze holds,
-    /// and true past a thaw the kernel refused, so the next call thaws it.
+    /// and true past a thaw the kernel refused, so the next call thaws it if it still holds.
     ours: bool,
 }
 
@@ -66,25 +66,30 @@ pub(crate) struct LeafFreeze<'a> {
 )]
 impl CgroupLeaf {
     /// Hold the leaf frozen for one call. The first of overlapping calls reads the leaf's own
-    /// `cgroup.freeze`: `1` is another party's freeze, which no call writes or thaws; otherwise it
-    /// writes `1`. A removed leaf has nothing to freeze, and the wait finds it drained.
+    /// `cgroup.freeze`: `1` is another party's freeze, which no call writes or thaws, unless an earlier
+    /// call's thaw was refused, which leaves that call's; otherwise it writes `1`. A removed leaf has
+    /// nothing to freeze, and the wait finds it drained.
     ///
     /// # Errors
     /// [`Error::Containment`] over the kernel's error when `cgroup.freeze` cannot be read or the write
-    /// is refused: the leaf is not frozen, and no call holds it.
+    /// is refused: this call froze nothing, and no call holds the leaf.
     pub(crate) fn freeze(&self) -> Result<LeafFreeze<'_>, Error> {
         let mut holders = self.freeze_holders.lock().unwrap_or_else(|e| e.into_inner());
-        if holders.calls == 0 && !holders.ours {
-            holders.ours = match self.dir.read("cgroup.freeze") {
-                Ok(read) if read.trim() == "1" => false,
-                Ok(_) => match self.dir.write("cgroup.freeze", b"1") {
-                    Ok(()) => true,
-                    Err(e) if removed_after_drain(&e) => false,
-                    Err(e) => return Err(self.freeze_error("the kernel refused the write of", e)),
-                },
-                Err(e) if removed_after_drain(&e) => false,
+        if holders.calls == 0 {
+            match self.dir.read("cgroup.freeze") {
+                Ok(read) if read.trim() == "1" => {}
+                Ok(_) => {
+                    // Whatever freeze an earlier call left is over.
+                    holders.ours = false;
+                    match self.dir.write("cgroup.freeze", b"1") {
+                        Ok(()) => holders.ours = true,
+                        Err(e) if removed_after_drain(&e) => {}
+                        Err(e) => return Err(self.freeze_error("the kernel refused the write of", e)),
+                    }
+                }
+                Err(e) if removed_after_drain(&e) => holders.ours = false,
                 Err(e) => return Err(self.freeze_error("the kernel refused the read of", e)),
-            };
+            }
         }
         holders.calls += 1;
         Ok(LeafFreeze { leaf: Some(self) })

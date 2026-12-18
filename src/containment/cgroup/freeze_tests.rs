@@ -2,10 +2,11 @@
 
 use std::io::{Read as _, Write as _};
 
+use crate::child::front_cgroup_tests::WithoutCap;
 use crate::containment::cgroup::test_support::{
     entered_real_leaf, entered_real_leaf_of, remove_drained_leaf, FuseServer,
 };
-use crate::containment::cgroup::{parse_frozen, CgroupLeaf, FreezeOutcome};
+use crate::containment::cgroup::{parse_frozen, CgroupLeaf, FreezeOutcome, LeafFreeze};
 use crate::test_child::StdChild;
 use crate::test_groups::{cgroup, Group};
 use crate::wait::block_probe::{on_each_block, WaitObject};
@@ -118,6 +119,55 @@ fn the_last_of_two_holders_thaws(#[fixture(cgroup)] _group: &Group) {
     first.thaw().expect("the first thaw");
     assert_eq!(freeze_file(&leaf), "1", "a thaw while another call holds the freeze");
     second.thaw().expect("the second thaw");
+    assert_eq!(freeze_file(&leaf), "0");
+    assert_runs(&mut member);
+}
+
+/// `freeze`'s thaw, refused by the kernel: `cgroup.freeze` is read-only, and this thread may not
+/// override that. The leaf stays frozen; the file is writable again on return.
+fn refused_thaw(leaf: &CgroupLeaf, freeze: LeafFreeze<'_>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = leaf.path().join("cgroup.freeze");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod cgroup.freeze");
+    };
+    set_mode(0o444);
+    let refused = {
+        let _refusing = WithoutCap::dropping(rustix::thread::CapabilitySet::DAC_OVERRIDE);
+        freeze.thaw()
+    };
+    set_mode(0o644);
+    assert!(
+        matches!(refused, Err(crate::error::Error::Containment { .. })),
+        "the thaw must be refused: {refused:?}"
+    );
+    assert_eq!(freeze_file(leaf), "1", "a refused thaw leaves the leaf frozen");
+}
+
+/// After a refused thaw the leaf is still frozen by the calls: the next call's thaw ends that freeze.
+/// Mutant: "a leaf that reads `1` is always another party's" (`1` after the second thaw).
+#[skuld::test]
+fn the_next_call_thaws_after_a_refused_thaw(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, mut member) = echoing_member();
+    refused_thaw(&leaf, leaf.freeze().expect("the first freeze"));
+    let freeze = leaf.freeze().expect("the second freeze");
+    assert_eq!(freeze.wait(None).expect("wait for frozen 1"), FreezeOutcome::Frozen);
+    freeze.thaw().expect("the second thaw");
+    assert_eq!(freeze_file(&leaf), "0");
+    assert_runs(&mut member);
+}
+
+/// After a refused thaw another party writes `0`, the recovery the docs name: the next call freezes
+/// the leaf again. Mutant: "a leaf still owed a thaw is not read" (`0` after the second freeze).
+#[skuld::test]
+fn a_leaf_thawed_after_a_refused_thaw_is_frozen_again(#[fixture(cgroup)] _group: &Group) {
+    let (leaf, mut member) = echoing_member();
+    refused_thaw(&leaf, leaf.freeze().expect("the first freeze"));
+    std::fs::write(leaf.path().join("cgroup.freeze"), "0").expect("thaw the leaf as another party");
+    let freeze = leaf.freeze().expect("the second freeze");
+    assert_eq!(freeze_file(&leaf), "1", "the second freeze left the leaf running");
+    assert_eq!(freeze.wait(None).expect("wait for frozen 1"), FreezeOutcome::Frozen);
+    freeze.thaw().expect("the second thaw");
     assert_eq!(freeze_file(&leaf), "0");
     assert_runs(&mut member);
 }
