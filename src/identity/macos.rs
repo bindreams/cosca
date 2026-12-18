@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 use super::{Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
+#[path = "macos/descriptors.rs"]
+pub(crate) mod descriptors;
 #[path = "macos/kernel.rs"]
 pub(crate) mod kernel;
 #[path = "macos/kinfo.rs"]
@@ -334,7 +336,7 @@ pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> Gr
 
 /// Clears this thread's `errno`, then calls `f`: a libproc call that answers `0` both for an empty
 /// answer and for a failure (`proc_listpids` in `libproc.c`; `PROC_PIDLISTFDS`, measured in
-/// `fdmarker::pipe_fds_of`) is told apart by whether `errno` was set. `errno` is thread-local.
+/// `descriptors`) is told apart by whether `errno` was set. `errno` is thread-local.
 pub(crate) fn clear_errno_and_call(f: impl FnOnce() -> libc::c_int) -> libc::c_int {
     // SAFETY: `__error()` returns this thread's own errno cell; writing to it is always defined.
     unsafe {

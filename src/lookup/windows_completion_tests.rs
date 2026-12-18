@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::{absolutise_exact_on, complete_base, complete_on, find_with, Completed, DriveDirs, Host, Origin};
 use crate::error::Error;
-use crate::lookup::env::EnvSnapshot;
+use crate::lookup::env::Env;
 
 fn no_drive(_: &std::ffi::OsStr) -> Result<Option<OsString>, Error> {
     Ok(None)
@@ -17,13 +17,13 @@ fn no_drive(_: &std::ffi::OsStr) -> Result<Option<OsString>, Error> {
 
 /// The real `=X:` directory, as `GetFullPathNameW` uses it.
 fn real_drive(drive: &std::ffi::OsStr) -> Result<Option<OsString>, Error> {
-    let snapshot = EnvSnapshot::read()?;
-    Ok(DriveDirs::with_probe(&snapshot, Path::is_dir).get(drive))
+    let env = Env::from_process()?;
+    Ok(DriveDirs::with_probe(&env, Path::is_dir).get(drive))
 }
 
-/// A snapshot holding the one variable `var` (`NAME=value`).
-fn snapshot_with(var: &str) -> EnvSnapshot {
-    EnvSnapshot::from_block(format!("{var}\0\0").encode_utf16().collect())
+/// An environment holding the one variable `var` (`NAME=value`).
+fn env_with(var: &str) -> Env {
+    Env::from_block(&format!("{var}\0\0").encode_utf16().collect::<Vec<_>>())
 }
 
 fn letter_of(p: &Path) -> char {
@@ -124,7 +124,7 @@ fn counted<'a>(base: &str, reads: &'a Cell<u32>) -> impl FnMut() -> Result<PathB
 /// `is_dir`, by [`complete_base`].
 fn base_on(
     base: Option<&Path>,
-    env: &EnvSnapshot,
+    env: &Env,
     is_dir: fn(&Path) -> bool,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<PathBuf, Error> {
@@ -251,8 +251,8 @@ fn only_an_existing_directory_given_as_a_drive_path_is_used() {
         ("rel", r"Q:\tool.exe"),
         (r"\rooted", r"Q:\tool.exe"),
     ] {
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
-        let got = base_on(Some(Path::new("Q:tool.exe")), &snapshot, Path::is_dir, || {
+        let env = env_with(&format!("=Q:={value}"));
+        let got = base_on(Some(Path::new("Q:tool.exe")), &env, Path::is_dir, || {
             Ok(PathBuf::from(r"D:\base"))
         })
         .unwrap();
@@ -290,13 +290,13 @@ const USED_DRIVE_VALUES: &[&str] = &[r"Q:\qcwd", r"q:\qcwd", r"Q:\qcwd\", r"Q:\P
 #[skuld::test]
 fn a_drive_value_win32_ignores_answers_as_no_directory() {
     for value in IGNORED_DRIVE_VALUES {
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
-        let dirs = DriveDirs::with_probe(&snapshot, |_| true);
+        let env = env_with(&format!("=Q:={value}"));
+        let dirs = DriveDirs::with_probe(&env, |_| true);
         assert_eq!(dirs.get("Q:".as_ref()), None, "=Q:={value:?}");
     }
     for value in USED_DRIVE_VALUES {
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
-        let dirs = DriveDirs::with_probe(&snapshot, |_| true);
+        let env = env_with(&format!("=Q:={value}"));
+        let dirs = DriveDirs::with_probe(&env, |_| true);
         assert_eq!(dirs.get("Q:".as_ref()), Some(OsString::from(value)), "=Q:={value:?}");
     }
 }
@@ -316,9 +316,9 @@ fn a_drive_value_of_260_units_or_more_answers_as_no_directory() {
     for (units, fits) in [(259, true), (260, false), (261, false)] {
         let value = of_len(units);
         assert_eq!(value.encode_utf16().count(), units);
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
+        let env = env_with(&format!("=Q:={value}"));
         PROBED.with(|p| p.set(false));
-        let got = DriveDirs::with_probe(&snapshot, probe).get("Q:".as_ref());
+        let got = DriveDirs::with_probe(&env, probe).get("Q:".as_ref());
         assert_eq!(got.is_some(), fits, "{units} units");
         assert_eq!(PROBED.with(Cell::get), fits, "{units} units: probed only when it fits");
     }
@@ -335,8 +335,8 @@ fn drive_reader<'a>(dirs: &'a DriveDirs<'_>) -> impl FnOnce(&std::ffi::OsStr) ->
 #[skuld::test]
 fn a_drive_value_win32_ignores_sends_an_exact_name_to_the_drives_root() {
     for value in [r"\\?\Q:\qcwd", "Q:/qcwd"] {
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
-        let dirs = DriveDirs::with_probe(&snapshot, |_| true);
+        let env = env_with(&format!("=Q:={value}"));
+        let dirs = DriveDirs::with_probe(&env, |_| true);
         let got = absolutise_exact_on(
             Path::new("Q:tool.exe"),
             || Ok(PathBuf::from(r"D:\base")),
@@ -350,10 +350,10 @@ fn a_drive_value_win32_ignores_sends_an_exact_name_to_the_drives_root() {
 #[skuld::test]
 fn a_drive_value_win32_ignores_sends_a_current_dir_to_the_drives_root() {
     for value in [r"\\?\Q:\qcwd", "Q:/qcwd"] {
-        let snapshot = snapshot_with(&format!("=Q:={value}"));
+        let env = env_with(&format!("=Q:={value}"));
         let got = base_on(
             Some(Path::new("Q:sub")),
-            &snapshot,
+            &env,
             |_| true,
             || Ok(PathBuf::from(r"D:\base")),
         )
@@ -372,13 +372,13 @@ fn a_drive_directory_is_probed_once() {
         PROBES.with(|p| p.set(p.get() + 1));
         true
     }
-    let snapshot = snapshot_with(r"=Q:=Q:\qcwd");
-    let dirs = DriveDirs::with_probe(&snapshot, probe);
+    let env = env_with(r"=Q:=Q:\qcwd");
+    let dirs = DriveDirs::with_probe(&env, probe);
     for drive in ["Q:", "q:", "Q:"] {
         assert_eq!(dirs.get(drive.as_ref()), Some(OsString::from(r"Q:\qcwd")), "{drive}");
     }
     // A relative value is never probed: it would read this process's cwd.
-    let relative = snapshot_with("=R:=rel");
+    let relative = env_with("=R:=rel");
     assert_eq!(DriveDirs::with_probe(&relative, probe).get("R:".as_ref()), None);
     assert_eq!(PROBES.with(Cell::get), 1);
 }
@@ -477,9 +477,9 @@ fn a_rooted_exact_program_on_a_verbatim_directory_needs_a_volume_prefix() {
     }
 }
 
-/// An empty environment snapshot: no drive has a directory of its own and there is no `PATH`.
-pub(super) fn empty_env() -> EnvSnapshot {
-    EnvSnapshot::from_block(vec![0])
+/// An empty environment: no drive has a directory of its own and there is no `PATH`.
+pub(super) fn empty_env() -> Env {
+    Env::new()
 }
 
 /// The raw backend's directory is completed by the same rule, so a digit-drive process cwd keeps
@@ -510,16 +510,13 @@ fn the_base_is_completed_as_win32_completes_current_dir() {
 
 /// A drive's own directory comes from the child's environment, not a read of this process's.
 #[skuld::test]
-fn the_base_reads_a_drive_directory_from_the_given_snapshot() {
+fn the_base_reads_a_drive_directory_from_the_given_environment() {
     let qcwd = tempfile::tempdir().unwrap();
     let qcwd = qcwd.path().to_str().unwrap();
     let block: Vec<u16> = format!("=Q:={qcwd}\0\0").encode_utf16().collect();
-    let got = base_on(
-        Some(Path::new("Q:sub")),
-        &EnvSnapshot::from_block(block),
-        Path::is_dir,
-        || Ok(PathBuf::from(r"D:\x")),
-    )
+    let got = base_on(Some(Path::new("Q:sub")), &Env::from_block(&block), Path::is_dir, || {
+        Ok(PathBuf::from(r"D:\x"))
+    })
     .unwrap();
     assert_eq!(got, PathBuf::from(format!(r"{qcwd}\sub")));
 }

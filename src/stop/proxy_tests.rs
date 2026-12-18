@@ -256,6 +256,68 @@ fn nothing_panics_once_the_hook_has_run_and_an_exited_child_starts_no_proxy() {
     assert_no_break_sent();
 }
 
+/// A send that would start a proxy panics under the guard of `spawn_lock`, also when the child has exited
+/// and no proxy would be started: the panic follows the route, not the child's timing.
+///
+/// Mutant: the check removed, so the send answers `Ok` as for any exited child.
+#[skuld::test]
+fn a_send_under_the_spawn_lock_panics_for_an_exited_child() {
+    let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+    for setting in [CtrlProxy::HostExecutable, fixture.setting()] {
+        let (child, sock, _) = spawn_member(Handler::Ignore, None, ContainMode::Strongest, |cmd| {
+            cmd.no_window().ctrl_proxy(setting.clone());
+        });
+        child.kill().expect("kill the member");
+        child.wait().expect("see its exit, reaping nothing");
+        drop(sock);
+
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = crate::spawn_lock();
+            stop::send_console_event_via_proxy(&StopTarget::from(&child), CtrlEvent::CtrlBreak)
+        }));
+
+        let panic = match sent {
+            Err(panic) => panic,
+            Ok(answer) => panic!("{setting:?}: the send under the guard answered {answer:?}"),
+        };
+        let message = panic.downcast_ref::<&str>().expect("the panic has a message");
+        assert!(message.contains("spawn_lock re-entered"), "{setting:?}: {message}");
+    }
+}
+
+/// A send that is refused starts no proxy, so it answers its refusal under the guard of `spawn_lock` too.
+///
+/// Mutant: the check made for every plan.
+#[skuld::test]
+fn a_refused_send_under_the_spawn_lock_does_not_panic() {
+    use crate::containment::windows::ConsoleFacts;
+
+    let refused = |what: &str, configure: &dyn Fn(&mut Child), reason: &str| {
+        let mut child = crate::test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([
+            crate::os_process::fake::Answer::Running,
+        ]));
+        configure(&mut child);
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = crate::spawn_lock();
+            send_err(&child, CtrlEvent::CtrlBreak)
+        }));
+        let err = sent.unwrap_or_else(|_| panic!("{what}: a send that starts no proxy panicked under the guard"));
+        let detail = unsupported_detail(&err);
+        assert!(detail.contains(reason), "{what}: {detail}");
+    };
+    refused(
+        "an elevated child",
+        &|child| {
+            child.console = ConsoleFacts {
+                group: true,
+                ..ConsoleFacts::uac_elevated()
+            }
+        },
+        "did not create this child",
+    );
+    refused("a child with no identity", &|child| child.id = None, "no identity");
+}
+
 // What each answer means =====
 
 /// Connects to a listener when dropped, which releases a thread blocked in its `accept`.

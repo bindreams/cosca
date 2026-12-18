@@ -3046,11 +3046,7 @@ fn take_placement_reads_the_real_procs_and_state_of_a_child_that_did_not_enter()
 
     let mut child = crate::test_spawn::spawn(&mut std::process::Command::new("/bin/true")).expect("spawn");
     let pid = child.id();
-    // Block until the child has exited, leaving it unreaped (WNOWAIT): a zombie.
-    // SAFETY: `info` is a valid, writable siginfo_t; `pid` is this process's own child.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let waited = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
-    assert_eq!(waited, 0, "waitid: {}", std::io::Error::last_os_error());
+    crate::test_child::wait_until_zombie(pid);
 
     let verdict = leaf.take_placement(handle_of(pid, &pidfd_of(pid)));
     child.wait().expect("reap the child");
@@ -3103,11 +3099,7 @@ fn take_placement_reads_the_childs_state_before_cgroup_procs() {
             .open(&procs_path)
             .expect("open the FIFO");
         child.kill().expect("kill the child");
-        // Block until the child has exited, leaving it unreaped (WNOWAIT): a zombie.
-        // SAFETY: `info` is a valid, writable siginfo_t; `pid` is this process's own child.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let waited = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
-        assert_eq!(waited, 0, "waitid: {}", std::io::Error::last_os_error());
+        crate::test_child::wait_until_zombie(pid);
         fifo.write_all(b"listed\n").expect("write the FIFO");
         child
     });

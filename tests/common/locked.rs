@@ -4,12 +4,11 @@
 //! Cargo runs `#[test]` fns in one binary concurrently, alongside cosca spawns and (on macOS)
 //! `FdMarker` sweeps. A raw fork without the lock can inherit another spawn's transient
 //! descriptors, or a live marker before it `exec`s, and a concurrent sweep can then SIGKILL it.
-//! Every wrapper takes `cosca::test_spawn_lock()` around the fork only; the wait runs unlocked.
+//! Every wrapper takes `cosca::spawn_lock()` around the fork only; the wait runs unlocked.
 //!
-//! The lock is not reentrant: never call these while holding `cosca::test_spawn_lock()` or from
-//! inside a `cosca::Command` spawn; re-entry panics under `debug_assertions`. A test that must
-//! hold the guard for its whole body cannot use them and calls the raw method under its own guard
-//! with an `#[allow]` that says so.
+//! Never call these under a `cosca::spawn_lock()` guard: they take it themselves. A test that must
+//! hold the guard for its whole body calls the raw method under its own guard with an `#[allow]` that
+//! says so.
 //!
 //! On Windows [`spawn_locked`] makes its child `CREATE_NO_WINDOW`, so a test run from a process with
 //! no console opens no window. A test that needs its own flags spawns through [`spawn_locked_with`],
@@ -28,7 +27,7 @@ use std::os::windows::process::CommandExt as _;
 #[cfg(windows)]
 use super::console_flags;
 
-/// [`Command::spawn`] under `cosca::test_spawn_lock()`.
+/// [`Command::spawn`] under `cosca::spawn_lock()`.
 pub fn spawn_locked(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(windows)]
     cmd.creation_flags(console_flags::word(0, console_flags::Console::Hidden));
@@ -44,7 +43,7 @@ pub fn spawn_locked_with(cmd: &mut Command, flags: u32, console: console_flags::
 }
 
 fn spawn_held(cmd: &mut Command) -> std::io::Result<Child> {
-    let _guard = cosca::test_spawn_lock();
+    let _guard = cosca::spawn_lock();
     #[allow(clippy::disallowed_methods, reason = "`_guard` is spawn_lock")]
     cmd.spawn()
 }
@@ -61,12 +60,12 @@ pub fn status_locked(cmd: &mut Command) -> std::io::Result<ExitStatus> {
     spawn_locked(cmd)?.wait()
 }
 
-/// `tokio::process::Command::spawn` under `cosca::test_spawn_lock()`.
+/// `tokio::process::Command::spawn` under `cosca::spawn_lock()`.
 #[cfg(feature = "tokio")]
 pub fn spawn_locked_tokio(cmd: &mut ::tokio::process::Command) -> std::io::Result<::tokio::process::Child> {
     #[cfg(windows)]
     cmd.creation_flags(console_flags::word(0, console_flags::Console::Hidden));
-    let _guard = cosca::test_spawn_lock();
+    let _guard = cosca::spawn_lock();
     #[allow(clippy::disallowed_methods, reason = "`_guard` is spawn_lock")]
     cmd.spawn()
 }

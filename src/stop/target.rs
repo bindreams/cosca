@@ -49,6 +49,9 @@ pub struct StopTarget<'a> {
 pub(crate) struct Deadline {
     at: Instant,
     clock: ClockKind,
+    /// The call's timeout, as the caller passed it.
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code, reason = "only the async stops read it"))]
+    timeout: Duration,
 }
 
 /// Which clock a [`Deadline`]'s instant is on.
@@ -84,6 +87,7 @@ impl Deadline {
         crate::wait::deadline_from(timeout).map(|at| Deadline {
             at,
             clock: ClockKind::Real,
+            timeout,
         })
     }
 
@@ -93,6 +97,7 @@ impl Deadline {
         crate::tokio::wait::deadline_from(timeout).map(|at| Deadline {
             at,
             clock: ClockKind::Tokio,
+            timeout,
         })
     }
 
@@ -112,7 +117,7 @@ impl Deadline {
 
     /// `grace` from now on this deadline's clock, as a deadline on it; `None` for one too large for the clock.
     fn after(&self, grace: Duration) -> Option<Deadline> {
-        crate::wait::deadline_at(self.clock.now(), grace).map(|at| Deadline { at, clock: self.clock })
+        crate::wait::deadline_at(self.clock.now(), grace).map(|at| Deadline { at, ..*self })
     }
 
     /// A wait of up to `grace`, cut to `deadline` (`None`: no bound): the instant it ends by, on the deadline's
@@ -308,6 +313,12 @@ impl<'a> StopTarget<'a> {
     pub(crate) fn deadline_passed(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| deadline.clock.now() >= deadline.at)
+    }
+
+    /// The timeout of the call, as the caller passed it. `None`: no bound.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.deadline.map(|deadline| deadline.timeout)
     }
 
     /// The [`Error::TimedOut`] of a wait of the action that the call's deadline cut, with no source; the target

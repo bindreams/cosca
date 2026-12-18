@@ -40,3 +40,18 @@ fn env_key_equality_follows_its_order() {
     assert_eq!(EnvKey::new(OsStr::new("Path")), EnvKey::new(OsStr::new("PATH")));
     assert_ne!(EnvKey::new(OsStr::new("ß")), EnvKey::new(OsStr::new("SS")));
 }
+
+/// The order Windows itself places names in, as `SetEnvironmentVariableW` was measured to: `µ` (U+00B5)
+/// by its own code unit, after `Z` and before `ß`, not as the U+039C full Unicode upper-cases it to.
+///
+/// Mutant: the key is compared upper-cased by `str::to_uppercase`, which puts `µ` after `ß`.
+#[skuld::test]
+fn env_key_order_is_the_one_windows_places_names_in() {
+    let names = ["A", "a0", "B", "M", "SystemRoot", "Z", "µ", "ß", "𝔸"];
+    for pair in names.windows(2) {
+        assert!(
+            EnvKey::new(OsStr::new(pair[0])) < EnvKey::new(OsStr::new(pair[1])),
+            "{pair:?}"
+        );
+    }
+}

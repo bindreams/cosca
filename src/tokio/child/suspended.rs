@@ -59,8 +59,8 @@ impl Command {
     /// for the modes each platform offers, and for what a frozen child's lifetime guarantees are in
     /// each containment and, on macOS, each process group.
     ///
-    /// Like [`spawn`](Self::spawn), an `async fn` that must run inside a Tokio runtime with I/O
-    /// enabled, runs on the blocking pool until the process exists, and has the same contract for
+    /// Like [`spawn`](Self::spawn), an `async fn` that must run inside a Tokio runtime and needs no
+    /// driver itself, runs on the blocking pool until the process exists, and has the same contract for
     /// a dropped future and a runtime shutdown. A frozen child that a dropped future leaves is
     /// dropped as that contract says, and killed.
     ///
@@ -141,9 +141,10 @@ impl SuspendedChild {
     ///
     /// A resume that succeeds needs no runtime: it can be polled on any thread. On Linux it waits for
     /// the child's `execve` after the release: inside a runtime without blocking a runtime thread,
-    /// through the runtime's I/O driver (a runtime built without I/O panics); outside one on the
-    /// calling thread, which then blocks. A future dropped after the release leaves the child to its
-    /// handle's drop, which kills it, perhaps after its program started.
+    /// through the runtime's I/O driver (on a runtime built without it tokio panics, before the release:
+    /// the program never runs); outside one on the calling thread, which then blocks. A future dropped
+    /// after the release leaves the child to its handle's drop, which kills it, perhaps after its program
+    /// started.
     ///
     /// A teardown needs a runtime, for its hop. Where it has none:
     ///
@@ -181,6 +182,8 @@ impl SuspendedChild {
     ///
     /// [`ChildFate::Unknown`]: crate::error::ChildFate::Unknown
     pub async fn resume(self) -> Result<Child, Error> {
+        #[cfg(target_os = "linux")]
+        crate::tokio::wait::require_drivers_in_runtime(crate::tokio::wait::WaitKind::Exec);
         let SuspendedChild {
             mut child,
             wanted_kill_on_drop,

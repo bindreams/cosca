@@ -4,10 +4,8 @@
 //! process handle, so the wait registers the handle with the OS's wait pool
 //! (`crate::os_process::windows::registered_wait`). No exit wait occupies the blocking pool, which
 //! is for bounded work; a dropped wait releases what it registered on every platform. The
-//! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. Unix async waits need
-//! the runtime's time and IO drivers (tokio panics otherwise); what the Windows waits need is in
-//! `registered_wait`. Documented on the public
-//! graceful methods.
+//! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. What a wait
+//! needs of the runtime, the public call asks for at its entry ([`require_drivers`]), and its docs say.
 
 use std::time::Duration;
 
@@ -44,6 +42,120 @@ pub(crate) fn to_real_clock_at(
 #[cfg(windows)]
 pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std::time::Instant> {
     to_real_clock_at(deadline, tokio_now(), crate::wait::now())
+}
+
+/// What a public async call waits for, which decides what it needs of the runtime on each platform:
+/// [`require_drivers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitKind {
+    /// The exit of one or more processes.
+    Exit,
+    /// A child's exit, and its pipes.
+    ExitAndPipes,
+    /// The drain of a tree with a [`DrainEdge`](crate::containment::drain_edge::DrainEdge).
+    Drain,
+    /// One look at that drain.
+    DrainLook,
+    /// The answer of the console-event proxy, which the call starts.
+    #[cfg(windows)]
+    Proxy,
+    /// The `execve` of a released child, on a channel.
+    #[cfg(target_os = "linux")]
+    Exec,
+}
+
+/// Panics, as tokio does, unless the current runtime has what a wait for `kind` needs.
+///
+/// A public async call that waits calls this once, at its entry: after its `Unsupported` refusal, which the
+/// handle alone decides, and before its first look, signal or kill, or the start of its program. A wait reaches
+/// for a driver only if what it waits for has not happened yet, so without this a wrong runtime would fail or
+/// not by timing, and after the signal. Nothing below the public call calls it.
+///
+/// A call whose every wait ends by its own `Duration` uses [`require_drivers_within`]. With no runtime current
+/// this panics too; a call that answers for that itself uses [`require_drivers_in_runtime`].
+///
+/// Both drivers on Unix, also for an unbounded wait: it pauses on tokio's timer when its look answers
+/// [`Step::Recheck`](crate::os_process::drive::Step::Recheck).
+#[cfg(unix)]
+#[track_caller]
+pub(crate) fn require_drivers(kind: WaitKind) {
+    match kind {
+        WaitKind::Exit | WaitKind::ExitAndPipes | WaitKind::Drain => {
+            require_io_driver();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "asks for the time driver; never polled, so it arms nothing"
+            )]
+            drop(::tokio::time::sleep(Duration::ZERO));
+        }
+        WaitKind::DrainLook => {}
+        #[cfg(target_os = "linux")]
+        WaitKind::Exec => require_io_driver(),
+    }
+}
+
+/// On Windows an exit is awaited through the OS's registered waits, which need nothing of tokio. The pipes are
+/// the reactor's. A drain, also one look at it, can need the blocking pool for the snapshot of a Job's members,
+/// and the proxy is spawned there.
+#[cfg(windows)]
+#[track_caller]
+pub(crate) fn require_drivers(kind: WaitKind) {
+    match kind {
+        WaitKind::Exit => {}
+        WaitKind::ExitAndPipes => require_io_driver(),
+        WaitKind::Drain | WaitKind::DrainLook | WaitKind::Proxy => drop(::tokio::runtime::Handle::current()),
+    }
+}
+
+/// [`require_drivers`] for a call whose every wait ends by `timeout`, as the caller passed it: never the time
+/// left, which is timing. At zero each wait is one look, which needs nothing but what
+/// [`WaitKind::DrainLook`] does, and no proxy is started.
+#[track_caller]
+pub(crate) fn require_drivers_within(kind: WaitKind, timeout: Duration) {
+    match kind {
+        _ if !timeout.is_zero() => require_drivers(kind),
+        WaitKind::Drain | WaitKind::DrainLook => require_drivers(WaitKind::DrainLook),
+        _ => {}
+    }
+}
+
+/// [`require_drivers`] inside a runtime, and nothing outside one: for a call whose first step there is its own
+/// answer (a spawn's typed error, a wait that blocks the calling thread).
+#[track_caller]
+pub(crate) fn require_drivers_in_runtime(kind: WaitKind) {
+    if ::tokio::runtime::Handle::try_current().is_ok() {
+        require_drivers(kind);
+    }
+}
+
+/// tokio has no query for a driver. A registration panics without one before it asks the OS, which then refuses
+/// this one, so nothing is registered.
+#[cfg(unix)]
+#[track_caller]
+fn require_io_driver() {
+    struct NoDescriptor;
+    impl std::os::fd::AsRawFd for NoDescriptor {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            -1
+        }
+    }
+    // The OS refuses descriptor -1 with `EBADF`; `try_with_interest` (tokio 1.37) leaves nothing registered.
+    let refused = ::tokio::io::unix::AsyncFd::try_with_interest(NoDescriptor, ::tokio::io::Interest::READABLE);
+    debug_assert!(refused.is_err(), "the reactor registered descriptor -1");
+}
+
+/// The Unix function's twin, through the registration of a pipe end ([`stdio`](crate::tokio::stdio)).
+#[cfg(windows)]
+#[track_caller]
+fn require_io_driver() {
+    use ::tokio::net::windows::named_pipe::NamedPipeServer;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: `GetCurrentProcess` has no preconditions. `from_raw_handle` takes over a handle nobody else owns:
+    // this one is a constant that names no table entry, and closing it has no effect. No I/O is issued on it:
+    // a completion port refuses it (`ERROR_INVALID_PARAMETER`), so no pipe is made.
+    let refused = unsafe { NamedPipeServer::from_raw_handle(GetCurrentProcess().0) };
+    debug_assert!(refused.is_err(), "the reactor registered a process as a pipe");
 }
 
 /// The ONLY place a bounded async wait is armed: `tokio::time::timeout_at(at, fut)`, with the
@@ -190,8 +302,8 @@ pub(crate) async fn watch_pidfd<F: std::os::fd::AsRawFd>(pidfd: F) -> Result<(),
     use ::tokio::io::Interest;
     // The pidfd becomes readable (POLLIN) when the task becomes a zombie; POLLHUP once
     // reaped. Either readiness is terminal. A registration failure here (reactor at
-    // capacity, etc.) is a genuine I/O error; a MISSING IO driver panics inside tokio
-    // instead (documented on the graceful methods).
+    // capacity, etc.) is a genuine I/O error; a missing IO driver panics at the public call's
+    // entry (`require_drivers`).
     let afd = AsyncFd::with_interest(pidfd, Interest::READABLE | Interest::ERROR).map_err(Error::Io)?;
     // ready() may complete with an empty/unclassified set (tokio's documented false
     // positive) — the same re-await discipline as the macOS watch_readable loop.
@@ -342,3 +454,11 @@ pub(crate) mod now_override {
 #[cfg(test)]
 #[path = "wait_tests.rs"]
 mod wait_tests;
+
+#[cfg(all(test, unix))]
+#[path = "wait_drivers_tests.rs"]
+mod wait_drivers_tests;
+
+#[cfg(all(test, windows))]
+#[path = "wait_drivers_windows_tests.rs"]
+mod wait_drivers_windows_tests;

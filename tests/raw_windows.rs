@@ -243,10 +243,12 @@ fn an_exe_named_like_a_batch_still_runs_on_the_raw_backend() {
 fn public_find_matches_spawn() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(common::testbin(), dir.path().join("cosca-find-probe.exe")).unwrap();
+    let mut env = cosca::Env::new();
+    env.set("PATH", dir.path());
     let found = cosca::lookup::find(
         std::ffi::OsStr::new("cosca-find-probe"),
         None,
-        [("PATH", dir.path())],
+        &env,
         &Default::default(),
     )
     .unwrap()
@@ -586,12 +588,11 @@ fn uncontained_raw_child_has_no_containment() {
 /// post-fix code apart (both fail `NotFound`, for different reasons).
 ///
 /// That process cannot be THIS test process, though: it cannot mutate its own cwd under
-/// `cosca::test_spawn_lock()` while it also calls `cosca::Command::spawn()`, because that spawn
-/// takes the exact same non-reentrant mutex internally (see `tests/common/locked.rs`'s
-/// docs and `src/test_child.rs`) — holding the guard across the
-/// call self-deadlocks the test process forever. Instead, this test plants the decoy in a tempdir
-/// and spawns the `cosca_testbin` helper's `report-bare-argv0-cwd-spawn` mode via one ordinary,
-/// single-level `cosca::Command::spawn()` call, passing the decoy directory as an argument. THAT
+/// `cosca::spawn_lock()` while it also calls `cosca::Command::spawn()`, because that spawn
+/// takes the exact same non-reentrant mutex internally — holding the guard across the call panics.
+/// Instead, this test plants the decoy in a tempdir and spawns the `cosca_testbin` helper's
+/// `report-bare-argv0-cwd-spawn` mode via one ordinary, single-level `cosca::Command::spawn()` call,
+/// passing the decoy directory as an argument. THAT
 /// helper process — a fresh, isolated process with its own cwd and no lock contention with this
 /// one — does the chdir and the vulnerable/fixed spawn itself, and reports the outcome on stdout.
 ///
@@ -671,6 +672,43 @@ fn an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_ex
     c.args([common::testbin(), "write-handle", &format!("{value:x}")])
         .close_fds();
     let child = c.spawn().expect("spawn");
+    drop(writer);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");
+    child.wait().unwrap();
+    assert_eq!(got, b"", "the child inherited the unlisted handle {value:x}");
+}
+
+/// A `requires` precondition: this process holds an elevated token, so an `elevate()` spawn is
+/// already-elevated and raises no UAC prompt. An unelevated process leaves the test ignored; skuld runs its
+/// body all the same when ignored tests are included, so the body checks this again before it spawns.
+#[cfg(windows)]
+fn elevated_token() -> Result<(), String> {
+    cosca::elevation::is_elevated()
+        .then_some(())
+        .ok_or_else(|| "this process holds no elevated token".into())
+}
+
+#[cfg(windows)]
+/// An `elevate()` and `close_fds()` spawn from an elevated process takes cosca's own route: its child
+/// reports `AlreadyElevated` and holds no unlisted handle (the probe of
+/// `an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable`).
+/// Mutants: the elevated route builds its child without the report; the command derived for the
+/// elevated route loses `close_fds()` (the byte arrives).
+#[skuld::test(requires = [elevated_token])]
+fn an_unlisted_inheritable_handle_does_not_reach_an_already_elevated_close_fds_child() {
+    elevated_token().expect("this test must run elevated: from an unelevated caller it would raise a UAC prompt");
+    let (mut reader, writer) = common::inheritable_pipe();
+    let value = std::os::windows::io::AsRawHandle::as_raw_handle(&writer) as usize;
+    let mut c = common::command(common::Console::Hidden);
+    c.args([common::testbin(), "write-handle", &format!("{value:x}")])
+        .close_fds()
+        .elevate();
+    let child = c.spawn().expect("spawn");
+    assert_eq!(
+        child.elevation().map(|report| report.via),
+        Some(cosca::elevation::ElevatedVia::AlreadyElevated)
+    );
     drop(writer);
     let mut got = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");

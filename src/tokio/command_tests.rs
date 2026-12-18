@@ -76,6 +76,35 @@ fn a_spawn_outside_a_runtime_did_not_start_the_program() {
     assert!(matches!(refused.expect_not_started(), crate::error::Error::Io(_)));
 }
 
+/// Outside a runtime `status`, `output` and `read` answer with `spawn`'s typed error, not tokio's panic for a
+/// driver, and the program never runs.
+///
+/// Mutant, per call: it asks for the drivers with no runtime current (it panics).
+#[skuld::test]
+fn status_output_and_read_outside_a_runtime_are_spawns_typed_error() {
+    use crate::error::Error;
+    use crate::tokio::test_runtime::first_poll;
+
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(call: &str, polled: Result<std::task::Poll<Result<T, Error>>, String>) {
+        let Ok(std::task::Poll::Ready(Err(Error::Io(e)))) = &polled else {
+            panic!("{call}: {polled:?}");
+        };
+        assert!(
+            e.to_string().contains("must be called from within a Tokio runtime"),
+            "{call}: {e}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let marking = || crate::test_child::marking_command(&marker);
+    refused("status", first_poll(marking().status()));
+    refused("output", first_poll(marking().output()));
+    refused("read", first_poll(marking().read()));
+    assert!(!marker.exists(), "a program started outside a runtime");
+}
+
 /// The graceful and `terminate` futures are `Send`, so a caller can `tokio::spawn` them: neither the look at the
 /// root's group nor the root handle borrowing the child is in the future's state.
 ///

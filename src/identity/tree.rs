@@ -67,7 +67,7 @@ impl ProcessId {
     /// The process's children. `Recursive::No` = direct children; `Recursive::Yes` = the
     /// whole subtree. Identity-guarded against pid-reuse as the tree walk is (see its module docs):
     /// each candidate is read under its parent, and on Windows must also order after it. Snapshot;
-    /// best-effort.
+    /// best-effort. On macOS a process whose exit has begun may be missing.
     ///
     /// An empty list means there are none (or `self` is gone or was recycled); a process table
     /// that cannot be read is an error, never an empty list.

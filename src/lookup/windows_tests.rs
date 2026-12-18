@@ -1,7 +1,8 @@
 use super::windows_completion_tests::empty_env;
 use super::*;
+use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::assert_refused_on_shape;
-use crate::lookup::{no_system_dirs, ErrorPolicy, NameKind, Target};
+use crate::lookup::{find, no_system_dirs, ErrorPolicy, NameKind, Target};
 use std::cell::Cell;
 
 /// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
@@ -30,7 +31,8 @@ fn a_found_target_carries_the_kind_of_its_name() {
         (OsStr::new(r".\cosca_kind_tool"), NameKind::Relative),
         (tool.as_os_str(), NameKind::Absolute),
     ] {
-        let found = find(program, Some(dir.path()), [("PATH", dir.path())], &ErrorPolicy::STOP).unwrap();
+        let env = env_of([("PATH", dir.path())]);
+        let found = find(program, Some(dir.path()), &env, &ErrorPolicy::STOP).unwrap();
         assert_eq!(found.map(|target| target.kind), Some(kind), "{program:?}");
     }
 }
@@ -52,7 +54,7 @@ fn drive_dir_probed_once_for_base_and_program() {
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("tool.exe"), b"x").unwrap();
     let d = other_drive(dir.path());
-    let child_env = EnvSnapshot::from_pairs([(format!("={d}:"), dir.path().as_os_str().to_os_string())]).unwrap();
+    let child_env = env_of([(format!("={d}:"), dir.path().as_os_str().to_os_string())]);
     let got = find_with(
         OsStr::new(&format!("{d}:tool")),
         Some(Path::new(&format!("{d}:sub"))),
@@ -117,7 +119,7 @@ fn find_from(program: &str, base: Option<&Path>, pairs: &[(&str, &Path)], cwd: &
     let got = find_with(
         OsStr::new(program),
         base,
-        &EnvSnapshot::from_pairs(pairs.iter().copied()).unwrap(),
+        &env_of(pairs.iter().copied()),
         &ErrorPolicy::STOP,
         Host::live(&mut || {
             reads.set(reads.get() + 1);
@@ -206,7 +208,7 @@ fn relative_base_is_completed() {
     let got = find_with(
         OsStr::new("tool"),
         Some(Path::new("sub")),
-        &EnvSnapshot::from_pairs([("PATH", on_path.path())]).unwrap(),
+        &env_of([("PATH", on_path.path())]),
         &ErrorPolicy::STOP,
         Host {
             process_cwd: &mut || Ok(cwd.path().to_path_buf()),
@@ -230,7 +232,7 @@ fn relative_base_is_completed() {
 fn bad_base_is_its_own_error() {
     let on_path = tempfile::tempdir().unwrap();
     std::fs::write(on_path.path().join("tool.exe"), b"x").unwrap();
-    let env = EnvSnapshot::from_pairs([("PATH", on_path.path())]).unwrap();
+    let env = env_of([("PATH", on_path.path())]);
     for program in ["tool", r"bin\tool", r"C:\t\tool.exe"] {
         let got = find_with(
             OsStr::new(program),
@@ -356,7 +358,7 @@ fn refused_name_is_refused_before_the_base() {
 /// process's cwd is read.
 #[skuld::test]
 fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read() {
-    let child_env = EnvSnapshot::from_pairs([("=E:", r"E:\cosca-149\e")]).unwrap();
+    let child_env = env_of([("=E:", r"E:\cosca-149\e")]);
     for name in ["E:", "E:.", "E:..", r"E:sub\", "D:", "D:."] {
         let got = find_with(
             OsStr::new(name),
@@ -376,7 +378,12 @@ fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read()
 /// The public `find` refuses a NUL in an environment pair, as a spawn refuses it.
 #[skuld::test]
 fn find_refuses_a_nul_in_the_environment() {
-    match find(OsStr::new("tool"), None, [("PATH", "a\0b")], &ErrorPolicy::STOP) {
+    match find(
+        OsStr::new("tool"),
+        None,
+        &env_of([("PATH", "a\0b")]),
+        &ErrorPolicy::STOP,
+    ) {
         Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
         other => panic!("expected Io(InvalidInput), got {other:?}"),
     }
@@ -396,7 +403,7 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
         find(
             OsStr::new("tool"),
             None,
-            [(OsStr::new("PATH"), bin), (OsStr::new(key), OsStr::new(value))],
+            &env_of([(OsStr::new("PATH"), bin), (OsStr::new(key), OsStr::new(value))]),
             &ErrorPolicy::STOP,
         )
     };
@@ -408,6 +415,24 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
     }
     let found = find_among("=C:", r"C:\").unwrap().expect("tool.exe is on PATH");
     assert_eq!(found.file, Path::new(bin).join("tool.exe"));
+}
+
+/// The public `find` searches the first `PATH` entry, however it is spelled, as the child reads it.
+///
+/// Mutants: the last entry is searched; only an entry spelled `PATH` is.
+#[skuld::test]
+fn find_searches_the_first_path_in_any_case() {
+    let (empty, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tool = bin.path().join("cosca_first_path.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    let file = |first: &Path, second: &Path| {
+        let env = env_of([("Path", first), ("PATH", second)]);
+        find(OsStr::new("cosca_first_path"), None, &env, &ErrorPolicy::STOP)
+            .unwrap()
+            .map(|target| target.file)
+    };
+    assert_eq!(file(bin.path(), empty.path()), Some(tool));
+    assert_eq!(file(empty.path(), bin.path()), None);
 }
 
 /// The public `find` completes a drive-relative base from the `=X:` of the environment it is handed,
@@ -422,7 +447,7 @@ fn find_completes_a_drive_relative_base_from_the_given_environment() {
     let d = other_drive(dir.path());
     let var = format!("={d}:");
     assert_eq!(
-        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
+        Env::from_process().unwrap().get(&var),
         None,
         "precondition: this process has no {var}"
     );
@@ -433,7 +458,7 @@ fn find_completes_a_drive_relative_base_from_the_given_environment() {
     );
     let program = OsString::from(format!("{d}:tool.exe"));
     let base = PathBuf::from(format!("{d}:sub"));
-    let found = find(&program, Some(&base), [(&var, dir.path())], &ErrorPolicy::STOP);
+    let found = find(&program, Some(&base), &env_of([(&var, dir.path())]), &ErrorPolicy::STOP);
     assert_eq!(
         found.map_err(|e| e.to_string()),
         Ok(Some(Target {
@@ -447,7 +472,7 @@ fn find_completes_a_drive_relative_base_from_the_given_environment() {
 // Lookup rules, through `find_with` =====
 
 /// [`find_with`] over this process's real state, for a child with the environment `env`: the file.
-fn find_real(program: &Path, base: Option<&Path>, env: &EnvSnapshot) -> Result<Option<PathBuf>, Error> {
+fn find_real(program: &Path, base: Option<&Path>, env: &Env) -> Result<Option<PathBuf>, Error> {
     find_with(
         program.as_os_str(),
         base,
@@ -460,7 +485,7 @@ fn find_real(program: &Path, base: Option<&Path>, env: &EnvSnapshot) -> Result<O
 
 /// [`find_real`] for a child given this process's environment.
 fn find_inherited(program: &Path, base: Option<&Path>) -> Result<Option<PathBuf>, Error> {
-    find_real(program, base, &EnvSnapshot::read()?)
+    find_real(program, base, &Env::from_process()?)
 }
 
 /// [`find_with`] from the fully qualified `base`, which reads nothing of this process's, searching
@@ -471,7 +496,7 @@ fn find_in(
     system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
     path: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, Error> {
-    let env = EnvSnapshot::from_pairs(path.map(|p| ("PATH", p)))?;
+    let env = env_of(path.map(|p| ("PATH", p)));
     find_with(
         program.as_os_str(),
         Some(base),
@@ -1085,10 +1110,10 @@ fn resolve_finds_a_real_system32_binary_through_system_dirs() {
 
 /// The lookup searches the environment it is given, not a fresh read of this process's.
 #[skuld::test]
-fn resolution_searches_the_given_snapshot() {
+fn resolution_searches_the_given_environment() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_snapshot.exe")).unwrap();
-    let child = EnvSnapshot::from_pairs([("PATH", dir.path())]).unwrap();
+    let child = env_of([("PATH", dir.path())]);
     let got = find_real(Path::new("sp_snapshot"), None, &child).unwrap().unwrap();
     assert_eq!(
         got.canonicalize().unwrap(),

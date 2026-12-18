@@ -341,8 +341,11 @@ pub(crate) fn run_version_probe(mut probe: std::process::Command) -> PkexecVersi
 /// [`FrontState::Absent`]; an entry that could not be examined and `policy` does not pass over is the
 /// lookup's own error, which is no answer to whether the front is there.
 fn find_front(path_var: Option<&OsStr>, program: &str, policy: &ErrorPolicy) -> FrontState {
-    let env = path_var.map(|path| (OsStr::new("PATH"), path));
-    match crate::lookup::find(OsStr::new(program), None, env, policy) {
+    let mut env = crate::Env::new();
+    if let Some(path) = path_var {
+        env.set("PATH", path);
+    }
+    match crate::lookup::find(OsStr::new(program), None, &env, policy) {
         Ok(Some(target)) => FrontState::Found(target.file),
         Ok(None) => FrontState::Absent,
         Err(error) => FrontState::Unexamined(std::sync::Arc::new(error)),

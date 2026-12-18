@@ -487,7 +487,7 @@ pub(crate) fn assert_nothing_ended_by_itself(rest: &[u8]) {
 }
 
 /// Blocks until the process `pidfd` names (it need not be a child) has exited. Only for a process
-/// whose kill has been shown to have been written, so the wait is for the kill's effect.
+/// that is certain to exit: its kill has been shown to have been written, or it ends by itself.
 pub(crate) fn wait_until_exited(pidfd: &OwnedFd) {
     let mut fds = [rustix::event::PollFd::from_borrowed_fd(
         pidfd.as_fd(),

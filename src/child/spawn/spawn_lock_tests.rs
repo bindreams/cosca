@@ -9,7 +9,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// The mutex is not reentrant: a nested `spawn_lock()` on the holding thread must be a named
-/// panic, not a hang. Platform-independent: the guard lives in `acquire_spawn_lock`.
+/// panic, not a hang. Platform-independent: the check is in `acquire_spawn_lock`.
 #[skuld::test]
 fn a_nested_spawn_lock_panics_naming_the_reentry() {
     let outer = spawn_lock();
@@ -53,6 +53,86 @@ fn another_thread_blocks_rather_than_panics() {
     drop(spawn_lock());
 }
 
+/// A spawn that logs does so after it has released the lock: a logger is the application's code, and may
+/// take the lock to start a program. On Linux the spawn fails at its `execve` and logs the teardown; on
+/// macOS its marker cannot be installed, which it warns of.
+///
+/// Mutants: on Linux, `clone_child`'s release moved after `conclude`; on macOS, the warn made in `prepare`.
+#[cfg(unix)]
+#[skuld::test]
+fn a_spawn_logs_nothing_while_it_holds_the_lock() {
+    let mut cmd = crate::Command::new();
+    #[cfg(target_os = "linux")]
+    let expected = {
+        cmd.raw_executable("/cosca-no-such-directory/program").arg("program");
+        "teardown after a failed spawn"
+    };
+    #[cfg(target_os = "macos")]
+    let expected = {
+        cmd.raw_executable("/usr/bin/true").arg("true");
+        cmd.contain_with(crate::ContainMode::Session);
+        "falling back to the pre-existing containment channel"
+    };
+    crate::log_capture::install();
+    // Another test's failed install logs the same text.
+    #[cfg(target_os = "macos")]
+    let _serialize = {
+        use crate::containment::fdmarker::fault::{lock_for_log_assertion, set_fault, Fault};
+        let serialize = lock_for_log_assertion();
+        set_fault(Some(Fault::Pipe));
+        serialize
+    };
+    let mark = crate::log_capture::mark();
+
+    let spawned = cmd.spawn();
+
+    #[cfg(target_os = "linux")]
+    assert!(spawned.is_err(), "a program that does not exist was spawned");
+    #[cfg(target_os = "macos")]
+    spawned.expect("spawn").wait().expect("wait");
+    assert!(
+        crate::log_capture::contains_since(mark, expected),
+        "the spawn logged no {expected:?}"
+    );
+    assert_eq!(
+        crate::log_capture::logged_under_the_lock_since(mark),
+        Vec::<String>::new(),
+        "logged while the spawn held the lock"
+    );
+}
+
+/// The warning of a marker that cannot be installed comes before anything is started, so a logger that
+/// panics leaves no child behind.
+///
+/// Mutant: the warning logged once the child has its `OwnedChild`, whose drop does not kill.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_failed_marker_is_warned_of_before_the_child_is_adopted() {
+    use crate::child::spawn::fault::{set_at, SpawnPoint};
+    use crate::containment::fdmarker::fault::{lock_for_log_assertion, set_fault, Fault};
+    use std::{cell::Cell, rc::Rc};
+
+    crate::log_capture::install();
+    let _serialize = lock_for_log_assertion();
+    set_fault(Some(Fault::Pipe));
+    let mark = crate::log_capture::mark();
+    let warned = Rc::new(Cell::new(None));
+    let _armed = set_at(SpawnPoint::BeforeAdopt, {
+        let warned = Rc::clone(&warned);
+        move || {
+            let warning = "falling back to the pre-existing containment channel";
+            warned.set(Some(crate::log_capture::contains_since(mark, warning)));
+        }
+    });
+
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable("/usr/bin/true").arg("true");
+    cmd.contain_with(crate::ContainMode::Session);
+    cmd.spawn().expect("spawn").wait().expect("wait");
+
+    assert_eq!(warned.get(), Some(true), "whether the spawn had warned by the adoption");
+}
+
 // `#[must_use]` lints -----
 
 /// Discarding the guard releases the lock at once. `expect` makes clippy fail this file if either
@@ -69,9 +149,4 @@ fn discarding_the_guard_is_linted() {
         reason = "the point of this test: `let _ =` on the guard must be flagged"
     )]
     let _ = spawn_lock();
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the point of this test: `let _ =` on the guard must be flagged"
-    )]
-    let _ = crate::test_spawn_lock();
 }

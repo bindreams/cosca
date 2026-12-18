@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::lookup::env::env_of;
 use crate::lookup::NameKind;
 
 fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
@@ -397,9 +398,14 @@ fn a_name_that_names_no_file_is_refused_before_the_directory_is_looked_at() {
 
 // find =====
 
-/// [`find`] for `program` over the environment `pairs`, under [`ErrorPolicy::STOP`].
+/// [`lookup::find`](crate::lookup::find) for `program` over the environment `pairs`, under [`ErrorPolicy::STOP`].
 fn find_in(program: impl AsRef<OsStr>, base: Option<&Path>, pairs: &[(&str, &OsStr)]) -> Result<Option<Target>, Error> {
-    super::find(program.as_ref(), base, pairs.iter().copied(), &ErrorPolicy::STOP)
+    crate::lookup::find(
+        program.as_ref(),
+        base,
+        &env_of(pairs.iter().copied()),
+        &ErrorPolicy::STOP,
+    )
 }
 
 /// [`find_in`] with one pair, `PATH` = `path`.
@@ -555,7 +561,8 @@ fn find_searches_under_the_policy_given() {
     std::fs::create_dir(&open).unwrap();
     let tool = plant(&open, "tool", 0o755);
     let path = path_of(&[&looping, &open]);
-    let find = |policy: &ErrorPolicy| super::find(OsStr::new("tool"), None, [("PATH", &path)], policy);
+    let env = env_of([("PATH", &path)]);
+    let find = |policy: &ErrorPolicy| super::find(OsStr::new("tool"), None, &env, policy);
 
     match find(&ErrorPolicy::STOP) {
         Err(error) => assert_eq!(crate::error::first_os_code(&error), Some(libc::ELOOP), "{error:?}"),

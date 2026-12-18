@@ -31,25 +31,19 @@ use std::path::Path;
 
 use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
 use crate::error::Error;
-use crate::lookup::env::{ensure_child_pair, keep_first_path};
+use crate::lookup::env::Env;
 
 /// The file `program` resolves to for a spawn with `current_dir(base)` and the environment `env`, by
 /// the module doc's rules, under `policy`. `None`: searched, nothing found.
 ///
-/// Each pair passes [`ensure_child_pair`], in the one pass that keeps the `PATH` ([`keep_first_path`]).
 /// `base` is read only for a relative name (a missing or non-directory base is its own error),
 /// and nothing reads this process's directory.
 pub(super) fn find(
     program: &OsStr,
     base: Option<&Path>,
-    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    env: &Env,
     policy: &ErrorPolicy,
 ) -> Result<Option<Target>, Error> {
-    let mut path_var = None;
-    for (key, value) in env {
-        ensure_child_pair(key.as_ref(), value.as_ref())?;
-        keep_first_path(&mut path_var, key.as_ref(), value);
-    }
     if let Some(refused) = refusal(program, false) {
         return Err(refused);
     }
@@ -57,7 +51,7 @@ pub(super) fn find(
         program: Path::new(program),
         cwd: base,
         system_dirs: &|| Ok(Vec::new()),
-        path_var: path_var.as_ref().map(AsRef::as_ref),
+        path_var: env.get("PATH"),
         windows: false,
         policy,
         normalise: &|path| Ok(path.to_path_buf()),

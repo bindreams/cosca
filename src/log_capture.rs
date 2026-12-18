@@ -10,7 +10,16 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 struct CaptureLog;
-static RECORDS: Mutex<Vec<(log::Level, String, ThreadId)>> = Mutex::new(Vec::new());
+
+struct Logged {
+    level: log::Level,
+    text: String,
+    thread: ThreadId,
+    /// Whether the thread that logged it held `spawn_lock`.
+    under_the_lock: bool,
+}
+
+static RECORDS: Mutex<Vec<Logged>> = Mutex::new(Vec::new());
 /// Signalled at every record, for [`wait_for_since`].
 static RECORDED: Condvar = Condvar::new();
 static INSTALLED: OnceLock<()> = OnceLock::new();
@@ -20,10 +29,12 @@ impl log::Log for CaptureLog {
         true
     }
     fn log(&self, record: &log::Record<'_>) {
-        RECORDS
-            .lock()
-            .unwrap()
-            .push((record.level(), record.args().to_string(), std::thread::current().id()));
+        RECORDS.lock().unwrap().push(Logged {
+            level: record.level(),
+            text: record.args().to_string(),
+            thread: std::thread::current().id(),
+            under_the_lock: crate::child::spawn::spawn_lock_held_by_this_thread(),
+        });
         RECORDED.notify_all();
     }
     fn flush(&self) {}
@@ -46,7 +57,7 @@ pub(crate) fn mark() -> usize {
 pub(crate) fn contains_since(mark: usize, marker: &str) -> bool {
     RECORDS.lock().unwrap()[mark..]
         .iter()
-        .any(|(_, m, _)| m.contains(marker))
+        .any(|logged| logged.text.contains(marker))
 }
 
 /// Blocks until a record emitted at or after `mark` contains `marker`, and returns its text. The wait is on
@@ -56,22 +67,34 @@ pub(crate) fn wait_for_since(mark: usize, marker: &str) -> String {
     let records = RECORDS.lock().unwrap();
     let records = RECORDED
         .wait_while(records, |records| {
-            !records[mark..].iter().any(|(_, m, _)| m.contains(marker))
+            !records[mark..].iter().any(|logged| logged.text.contains(marker))
         })
         .unwrap();
-    let (_, text, _) = records[mark..]
+    records[mark..]
         .iter()
-        .find(|(_, m, _)| m.contains(marker))
-        .expect("the wait ended on this record");
-    text.clone()
+        .find(|logged| logged.text.contains(marker))
+        .expect("the wait ended on this record")
+        .text
+        .clone()
 }
 
 /// The text of every record emitted at or after `mark` that contains `marker`.
 pub(crate) fn records_since(mark: usize, marker: &str) -> Vec<String> {
     RECORDS.lock().unwrap()[mark..]
         .iter()
-        .filter(|(_, m, _)| m.contains(marker))
-        .map(|(_, m, _)| m.clone())
+        .filter(|logged| logged.text.contains(marker))
+        .map(|logged| logged.text.clone())
+        .collect()
+}
+
+/// The text of every record the CALLING thread emitted at or after `mark` while it held `spawn_lock`.
+#[cfg_attr(windows, allow(dead_code, reason = "no Windows test makes a spawn log"))]
+pub(crate) fn logged_under_the_lock_since(mark: usize) -> Vec<String> {
+    let me = std::thread::current().id();
+    RECORDS.lock().unwrap()[mark..]
+        .iter()
+        .filter(|logged| logged.thread == me && logged.under_the_lock)
+        .map(|logged| logged.text.clone())
         .collect()
 }
 
@@ -84,8 +107,8 @@ pub(crate) fn records_since(mark: usize, marker: &str) -> Vec<String> {
 pub(crate) fn levels_since(mark: usize, marker: &str) -> Vec<log::Level> {
     RECORDS.lock().unwrap()[mark..]
         .iter()
-        .filter(|(_, m, _)| m.contains(marker))
-        .map(|(level, _, _)| *level)
+        .filter(|logged| logged.text.contains(marker))
+        .map(|logged| logged.level)
         .collect()
 }
 
@@ -115,8 +138,8 @@ impl Drop for WarnWatch {
         }
         let warnings: Vec<String> = RECORDS.lock().unwrap()[self.mark..]
             .iter()
-            .filter(|(level, _, _)| *level <= log::Level::Warn)
-            .map(|(_, m, _)| m.clone())
+            .filter(|logged| logged.level <= log::Level::Warn)
+            .map(|logged| logged.text.clone())
             .collect();
         assert!(
             warnings.is_empty(),
@@ -133,8 +156,8 @@ pub(crate) fn records_since_on_current_thread(mark: usize, marker: &str) -> Vec<
     let me = std::thread::current().id();
     RECORDS.lock().unwrap()[mark..]
         .iter()
-        .filter(|(_, m, t)| *t == me && m.contains(marker))
-        .map(|(level, m, _)| (*level, m.clone()))
+        .filter(|logged| logged.thread == me && logged.text.contains(marker))
+        .map(|logged| (logged.level, logged.text.clone()))
         .collect()
 }
 
@@ -145,8 +168,8 @@ pub(crate) fn warns_since(mark: usize, marker: &str) -> Vec<String> {
     let me = std::thread::current().id();
     RECORDS.lock().unwrap()[mark..]
         .iter()
-        .filter(|(level, m, t)| *t == me && *level <= log::Level::Warn && m.contains(marker))
-        .map(|(_, m, _)| m.clone())
+        .filter(|logged| logged.thread == me && logged.level <= log::Level::Warn && logged.text.contains(marker))
+        .map(|logged| logged.text.clone())
         .collect()
 }
 

@@ -812,6 +812,7 @@ fn prepared_over(
         mode,
         is_root: true,
         marker: None,
+        marker_failure: None,
         kernel: crate::identity::spawn_kernel(Arc::clone(kernel)),
     }
 }

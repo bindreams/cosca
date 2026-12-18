@@ -727,6 +727,8 @@ pub(crate) use backend::pid_file;
 pub(crate) use backend::kernel::{HostKernel, Kernel};
 
 #[cfg(target_os = "macos")]
+pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
+#[cfg(target_os = "macos")]
 pub(crate) use backend::{clear_errno_and_call, group_member, GroupRead};
 
 /// One `waitid` record: the `si_code` and `si_status` of the `siginfo_t`. What `waitid` answers on

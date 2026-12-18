@@ -60,7 +60,7 @@ pub fn unprivileged_with_root_init() -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn can_switch_to(uid: u32) -> std::io::Result<bool> {
     // See `output_locked` for why forks hold the spawn lock.
-    let _guard = cosca::test_spawn_lock();
+    let _guard = cosca::spawn_lock();
     // SAFETY: fork() takes no arguments. The child below calls only async-signal-safe raw
     // syscalls before exiting.
     match unsafe { libc::fork() } {

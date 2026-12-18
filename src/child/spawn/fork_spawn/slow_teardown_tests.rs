@@ -53,7 +53,7 @@ fn dead_child() -> (
             let failed = start_via(
                 hand_over,
                 &program,
-                &mut InChild::default(),
+                InChild::default(),
                 crate::identity::spawn_kernel(crate::identity::HostKernel),
                 OnFailure {
                     policy: SpawnPolicy {
@@ -64,7 +64,7 @@ fn dead_child() -> (
                     placement: None,
                     refusing_placement: false,
                 },
-                &lock,
+                lock,
             );
             assert!(failed.is_err(), "a child that died before exec fails the spawn");
             drop(child);

@@ -3,6 +3,8 @@
 
 use super::*;
 #[cfg(unix)]
+use crate::lookup::env::env_of;
+#[cfg(unix)]
 use crate::lookup::lookup_tests::{assert_unexamined, path_var_for};
 #[cfg(unix)]
 use crate::test_groups::{root, Group};
@@ -598,7 +600,12 @@ fn fixture_a_denied_entry_stops_a_posix_search_with_permission_denied() {
     }
     let (_root, locked, open) = locked_then_open();
     let path = std::env::join_paths([&locked.0, &open]).unwrap();
-    match find(OsStr::new("tool.exe"), None, [("PATH", &path)], &ErrorPolicy::STOP) {
+    match find(
+        OsStr::new("tool.exe"),
+        None,
+        &env_of([("PATH", &path)]),
+        &ErrorPolicy::STOP,
+    ) {
         Err(e @ Error::Io(_)) => {
             assert_eq!(crate::error::first_os_code(&e), Some(libc::EACCES), "{e}");
             let Error::Io(io) = &e else { unreachable!() };
@@ -631,7 +638,7 @@ fn fixture_a_directory_that_cannot_be_searched_is_permission_denied_for_a_locate
     match find(
         OsStr::new("./tool.exe"),
         Some(&locked.0),
-        std::iter::empty::<(&str, &str)>(),
+        &Env::new(),
         &ErrorPolicy::STOP,
     ) {
         Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e:?}"),

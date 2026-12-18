@@ -131,6 +131,15 @@ fn plan<'a>(target: &'a StopTarget<'_>) -> Plan<'a> {
     }
 }
 
+/// Whether `send` starts a proxy for `target` if the child has not exited and the call has time left.
+#[cfg(all(windows, feature = "tokio"))]
+pub(crate) fn starts_for(target: &StopTarget<'_>) -> bool {
+    match plan(target) {
+        Plan::StartHost(_) | Plan::StartExecutable(..) => true,
+        Plan::RefuseElevated | Plan::RefuseNoIdentity => false,
+    }
+}
+
 /// Panics when `plan` starts this program as its own proxy and the program never called
 /// `init_helpers`: the copy would run as the program. Other plans pass through. `send` calls it before
 /// looking at the child.
@@ -152,6 +161,10 @@ fn require_helpers_initialized(plan: &Plan<'_>, helpers_initialized: bool) {
 pub(crate) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>, event: CtrlEvent) -> Result<(), Error> {
     let plan = plan(target);
     require_helpers_initialized(&plan, crate::helpers_initialized());
+    // Here, not at the start of the proxy: the panic follows the route, not the child's timing.
+    if matches!(plan, Plan::StartHost(_) | Plan::StartExecutable(..)) {
+        crate::child::spawn::assert_spawn_lock_not_held();
+    }
     // An exited child is answered before any refusal.
     match driver.root_exited(Duration::ZERO).await {
         Ok(false) => {}

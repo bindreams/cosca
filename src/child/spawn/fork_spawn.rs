@@ -111,13 +111,42 @@ pub(super) struct OnFailure<'a> {
     pub(super) refusing_placement: bool,
 }
 
-/// Spawns `program`, after `steps`, under `lock`, the caller's `spawn_lock`. The box owns `kernel`.
+/// Clones the child of `program`, which runs `steps`, under `lock`. The child's ends of its descriptors
+/// (`steps`) are closed under the lock, since a fork without exec on another thread would hold a copy of
+/// one. The lock is then released, whether or not there is a child: what follows waits for the child and
+/// logs, and neither may happen under the lock.
+fn clone_child(
+    fork: ForkFn,
+    options: CloneOptions,
+    program: &Program,
+    mut steps: InChild,
+    lock: SpawnLockGuard,
+) -> Result<Spawned, SpawnFailure> {
+    let keep_off = steps.mapped_fds();
+    // SAFETY: this holds `spawn_lock` (`lock`), and `InChild::run` makes raw system calls only and never
+    // waits on the parent.
+    let spawned = unsafe {
+        fork_exec::spawn(
+            options,
+            fork,
+            program,
+            &keep_off,
+            &mut |reporter| steps.run(reporter).map_err(step_failure),
+            STEP_EXIT,
+        )
+    };
+    drop(steps);
+    drop(lock);
+    spawned.map_err(|error| SpawnFailure::NotStarted(not_spawned(error)))
+}
+
+/// Spawns `program` after `steps` under `lock` ([`clone_child`] releases it). The box owns `kernel`.
 pub(super) fn start(
     program: &Program,
-    steps: &mut InChild,
+    steps: InChild,
     kernel: SpawnKernel,
     on_failure: OnFailure<'_>,
-    lock: &SpawnLockGuard,
+    lock: SpawnLockGuard,
 ) -> Result<Started, SpawnFailure> {
     start_via(fork_with_pidfd, program, steps, kernel, on_failure, lock)
 }
@@ -126,38 +155,24 @@ pub(super) fn start(
 pub(super) fn start_via(
     fork: ForkFn,
     program: &Program,
-    steps: &mut InChild,
+    steps: InChild,
     kernel: SpawnKernel,
     on_failure: OnFailure<'_>,
-    _lock: &SpawnLockGuard,
+    lock: SpawnLockGuard,
 ) -> Result<Started, SpawnFailure> {
-    let keep_off = steps.mapped_fds();
-    // SAFETY: the caller holds `spawn_lock` (`_lock`), and `InChild::run` makes raw system calls only
-    // and never waits on the parent.
-    let spawned = unsafe {
-        fork_exec::spawn(
-            CloneOptions {
-                kind: CloneKind::Vfork,
-                handlers: Handlers::Kept,
-                parent_end: None,
-            },
-            fork,
-            program,
-            &keep_off,
-            &mut |reporter| steps.run(reporter).map_err(step_failure),
-            STEP_EXIT,
-        )
+    let options = CloneOptions {
+        kind: CloneKind::Vfork,
+        handlers: Handlers::Kept,
+        parent_end: None,
     };
-    match spawned {
-        Ok(Spawned { child, mut status }) => conclude(child, &mut status, None, steps.unlistable(), kernel, on_failure),
-        Err(error) => Err(SpawnFailure::NotStarted(not_spawned(error))),
-    }
+    let unlistable = steps.unlistable().cloned();
+    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
+    conclude(child, &mut status, None, unlistable.as_ref(), kernel, on_failure)
 }
 
 /// Spawns `program` held before its `execve`, after `steps` (whose last is the hold [`prepare_hold`]
-/// readied). The child is cloned [`CloneKind::Plain`] with handlers reset, since it runs beside this
-/// process. `steps` and `lock` are dropped right after the clone, so the wait for the hold blocks no
-/// other spawn. Returns the child and the hold `resume` releases.
+/// readied), under `lock` ([`clone_child`] releases it). The child is cloned [`CloneKind::Plain`] with
+/// handlers reset, since it runs beside this process. Returns the child and the hold `resume` releases.
 pub(super) fn start_held(
     program: &Program,
     steps: InChild,
@@ -173,32 +188,19 @@ pub(super) fn start_held(
 pub(super) fn start_held_via(
     fork: ForkFn,
     program: &Program,
-    mut steps: InChild,
+    steps: InChild,
     gate: OwnedFd,
     kernel: SpawnKernel,
     on_failure: OnFailure<'_>,
     lock: SpawnLockGuard,
 ) -> Result<(Started, Hold), SpawnFailure> {
-    let keep_off = steps.mapped_fds();
-    // SAFETY: the caller holds `spawn_lock` (`lock`), and `InChild::run` makes raw system calls only.
-    let spawned = unsafe {
-        fork_exec::spawn(
-            CloneOptions {
-                kind: CloneKind::Plain,
-                handlers: Handlers::Reset,
-                parent_end: Some(gate.as_raw_fd()),
-            },
-            fork,
-            program,
-            &keep_off,
-            &mut |reporter| steps.run(reporter).map_err(step_failure),
-            STEP_EXIT,
-        )
+    let options = CloneOptions {
+        kind: CloneKind::Plain,
+        handlers: Handlers::Reset,
+        parent_end: Some(gate.as_raw_fd()),
     };
     let unlistable = steps.unlistable().cloned();
-    drop(steps);
-    drop(lock);
-    let Spawned { child, mut status } = spawned.map_err(|error| SpawnFailure::NotStarted(not_spawned(error)))?;
+    let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
     let started = conclude(
         child,
         &mut status,
@@ -230,7 +232,7 @@ impl super::Start for Held {
         let gate = match prepare_hold(&*kernel, &mut steps, program) {
             Ok(gate) => gate,
             Err(e) => {
-                // As `start_held` closes them: under the lock.
+                // As `clone_child` closes them: under the lock.
                 drop(steps);
                 drop(guard);
                 return Err(SpawnFailure::NotStarted(e));

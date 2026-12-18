@@ -475,19 +475,8 @@ fn drop_of_a_live_front_leaves_it_running_unreaped_and_warns() {
 /// Reaps `pid`, an unreaped child of this process that nothing else reaps, and asserts it exited 0.
 #[track_caller]
 pub(crate) fn assert_reaped_unsignalled(pid: u32) {
-    let mut status = 0;
-    // SAFETY: `status` is a valid out-parameter.
-    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-    assert_eq!(
-        reaped,
-        pid as libc::pid_t,
-        "waitpid: {}",
-        std::io::Error::last_os_error()
-    );
-    assert!(
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        "the front was signalled: raw status {status:#x}"
-    );
+    let status = reap(pid).expect("the child is still there to reap");
+    assert!(status.success(), "the front was signalled: {status:?}");
 }
 
 /// A failed password write's teardown signals neither a live front nor its group, and says why. The
@@ -608,10 +597,8 @@ fn a_live_front_reaped_elsewhere_after_the_refused_kill_is_gone() {
     let _foreign_reap = crate::child::spawn::fault::set_between_kill_and_wait(move || {
         drop(stdin);
         crate::test_child::wait_until_zombie(pid);
-        let mut status = 0;
-        // SAFETY: `pid` is this test's own zombie child; this plays the application that reaps it.
-        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-        assert_eq!(reaped, pid as libc::pid_t, "{}", std::io::Error::last_os_error());
+        // This plays the application that reaps the zombie.
+        reap(pid).expect("the zombie is still there to reap");
     });
     let (fate, handed_back) = failed_password_write_fate(child, ());
     assert!(handed_back.is_none(), "a front someone else reaped is not handed back");

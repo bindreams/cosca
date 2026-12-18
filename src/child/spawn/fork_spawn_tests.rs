@@ -246,7 +246,7 @@ fn start_over(fork: ForkFn, placement: Option<(&mut CgroupLeaf, bool)>) -> Resul
     start_via(
         fork,
         &program,
-        &mut InChild::default(),
+        InChild::default(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -254,7 +254,7 @@ fn start_over(fork: ForkFn, placement: Option<(&mut CgroupLeaf, bool)>) -> Resul
             placement,
             refusing_placement,
         },
-        &lock,
+        lock,
     )
 }
 
@@ -367,7 +367,7 @@ fn start_placed_expecting(
     let lock = crate::child::spawn::spawn_lock();
     start(
         &program,
-        &mut steps,
+        steps,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -375,7 +375,7 @@ fn start_placed_expecting(
             placement: Some(leaf),
             refusing_placement: expects_refusal,
         },
-        &lock,
+        lock,
     )
 }
 
@@ -540,7 +540,7 @@ fn start_via_the_real_clone(leaf: &mut CgroupLeaf) -> Result<Started, SpawnFailu
     start_via(
         crate::os_process::linux::fork::fork_with_pidfd,
         &program,
-        &mut InChild::default(),
+        InChild::default(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -548,7 +548,7 @@ fn start_via_the_real_clone(leaf: &mut CgroupLeaf) -> Result<Started, SpawnFailu
             placement: Some(leaf),
             refusing_placement: false,
         },
-        &lock,
+        lock,
     )
 }
 
@@ -729,7 +729,7 @@ fn start_with_an_unmovable_pidfd(
     let failure = start_via(
         clone_then_refuse_new_descriptors,
         program,
-        &mut steps,
+        steps,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -737,9 +737,8 @@ fn start_with_an_unmovable_pidfd(
             placement: leaf,
             refusing_placement: false,
         },
-        &lock,
+        lock,
     );
-    drop(lock);
     // SAFETY: puts this process's own soft limit back.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &before) }, 0);
     drop(restore);

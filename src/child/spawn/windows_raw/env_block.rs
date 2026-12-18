@@ -1,4 +1,4 @@
-//! A raw spawn's child environment ([`ChildEnv`]), captured once per spawn from an [`EnvSnapshot`] and a
+//! A raw spawn's child environment ([`ChildEnv`]), captured once per spawn from this process's and a
 //! recorded [`EnvOp`] sequence.
 
 use std::collections::BTreeMap;
@@ -6,27 +6,25 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 
 use crate::command::EnvOp;
-use crate::lookup::env::{debug_assert_no_nul_wide, EnvKey, EnvSnapshot};
+use crate::lookup::env::{debug_assert_no_nul_wide, Env, EnvKey};
 
-/// A child's environment: a snapshot of this process's, with ops applied.
+/// A child's environment: one reading of this process's, with ops applied.
 pub(crate) enum ChildEnv {
-    /// The snapshot's block verbatim, duplicates and order included, as std's NULL block hands a
+    /// The block read, verbatim, duplicates and order included, as std's NULL block hands a
     /// child this process's own.
     Inherited { block: Vec<u16> },
-    /// Rebuilt from the snapshot's variables, as std's `CommandEnv::capture` rebuilds from
+    /// Rebuilt from the variables read, as std's `CommandEnv::capture` rebuilds from
     /// `vars_os`.
     Captured(BTreeMap<EnvKey, OsString>),
 }
 
 impl ChildEnv {
-    /// The environment of a child that inherits `snapshot` unchanged.
-    pub(crate) fn inherit(snapshot: &EnvSnapshot) -> Self {
-        Self::Inherited {
-            block: snapshot.block().to_vec(),
-        }
+    /// The environment of a child that inherits `block` unchanged.
+    pub(crate) fn inherit(block: &[u16]) -> Self {
+        Self::Inherited { block: block.to_vec() }
     }
 
-    /// Capture the environment `ops` give a child that inherits `snapshot`, rebuilt even when
+    /// Capture the environment `ops` give a child that inherits `base`, rebuilt even when
     /// `ops` is empty.
     ///
     /// With ops, keys collide when [`EnvKey`] says they are equal and the last write wins.
@@ -40,7 +38,7 @@ impl ChildEnv {
     /// - With a `Clear`, `base` and every op before the last `Clear` are dropped, and
     ///   a `Remove` deletes the variable's entry, so the name is that of the first
     ///   `Set` after both the last `Clear` and the variable's last `Remove`.
-    pub(crate) fn capture(snapshot: &EnvSnapshot, ops: &[EnvOp]) -> Self {
+    pub(crate) fn capture(base: &Env, ops: &[EnvOp]) -> Self {
         // std records the ops; `get_envs` yields its first-name keys and pending values.
         // What std does not expose is `capture`, the merge with `base`, replayed here.
         let mut changes = std::process::Command::new("");
@@ -48,9 +46,9 @@ impl ChildEnv {
         let mut vars: BTreeMap<EnvKey, OsString> = BTreeMap::new();
         // std's `clear` flag is only ever set, never reset, so any `Clear` drops `base`.
         if !ops.iter().any(|op| matches!(op, EnvOp::Clear)) {
-            for (key, val) in snapshot.vars() {
+            for (key, val) in base.raw() {
                 // `BTreeMap::insert` keeps an existing equal key: the first name sticks.
-                vars.insert(EnvKey::new(&key), val);
+                vars.insert(EnvKey::new(key), val.clone());
             }
         }
         for (key, change) in changes.get_envs() {

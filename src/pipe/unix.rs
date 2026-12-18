@@ -15,7 +15,7 @@ pub(super) type Writer = std::io::PipeWriter;
 /// `std::io::pipe` is `pipe()` and then `FD_CLOEXEC` there, so another cosca fork between the two
 /// would inherit an end. Linux's `pipe2(O_CLOEXEC)` needs no lock.
 pub(crate) fn pair() -> io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
-    #[cfg(all(target_os = "macos", any(test, debug_assertions)))]
+    #[cfg(target_os = "macos")]
     debug_assert!(
         crate::child::spawn::spawn_lock_held_by_this_thread(),
         "a pipe is made under spawn_lock on macOS"

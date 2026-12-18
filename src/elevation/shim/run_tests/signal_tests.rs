@@ -179,17 +179,11 @@ fn exit_racing_kill_reports_the_programs_own_status() {
     let program = run.program_pidfd();
     run.wait_for("gate: waiting at before-loop");
     // The program has exited (its pidfd is readable) before the shim looks, and `K` arrives too.
-    wait_until_exited(&program);
+    crate::child::front_cgroup_tests::wait_until_exited(&program);
     assert_eq!(rig.link.link.kill().unwrap(), KillOutcome::Delivered);
     run.release(Gate::BeforeLoop);
     assert_eq!(rig.link.link.wait().unwrap(), LinkOutcome::Exited(42 << 8));
     assert_eq!(run.finish().code, Some(42));
-}
-
-/// Blocks until the process behind `pidfd` has exited.
-fn wait_until_exited(pidfd: &rustix::fd::OwnedFd) {
-    let mut fds = [rustix::event::PollFd::new(pidfd, rustix::event::PollFlags::IN)];
-    crate::wait::poll_ready(&mut fds).expect("poll the pidfd");
 }
 
 #[skuld::test]

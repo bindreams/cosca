@@ -99,6 +99,17 @@ pub(crate) fn tokio_command(console: Console) -> crate::tokio::Command {
     cmd
 }
 
+/// An async command whose program makes `marker`, so that its absence says the program never ran.
+#[cfg(feature = "tokio")]
+pub(crate) fn marking_command(marker: &std::path::Path) -> crate::tokio::Command {
+    let mut cmd = tokio_command(Console::Hidden);
+    #[cfg(unix)]
+    cmd.arg("/usr/bin/touch").arg(marker);
+    #[cfg(windows)]
+    cmd.args(["cmd", "/C", "mkdir"]).arg(marker);
+    cmd
+}
+
 /// The path of the package's `[[bin]]` target `name`. A lib test has no `CARGO_BIN_EXE_*`, so it is
 /// read from beside the test binary's own `deps` directory, where cargo puts them (a `--lib`-only
 /// build does not make them).
@@ -2327,8 +2338,8 @@ pub(crate) const PATH_TOOL_EXIT: i32 = 22;
 ///
 /// Each write is serialized against every other spawn's `fork` and the guard dropped before the
 /// caller's spawn: a `fork` while a script's writable descriptor is open leaves the forked child
-/// holding it until it execs, and `execve` of that script then fails with `ETXTBSY`. The lock is
-/// not reentrant, so holding it across a `spawn()` would deadlock.
+/// holding it until it execs, and `execve` of that script then fails with `ETXTBSY`. A cosca
+/// spawn under the lock panics.
 #[cfg(unix)]
 pub(crate) fn cwd_and_path_tools() -> (tempfile::TempDir, tempfile::TempDir) {
     use std::os::unix::fs::PermissionsExt;

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::identity::{ProcessId, RawPid};
+use crate::tokio::wait::{require_drivers, require_drivers_within, WaitKind};
 
 #[path = "process/graceful.rs"]
 mod graceful;
@@ -59,20 +60,23 @@ impl Process {
     ///
     /// # Runtime
     ///
-    /// Needs a runtime with the IO driver enabled on Unix (the `#[tokio::main]` /
-    /// `#[tokio::test]` defaults) — missing it, tokio panics rather than returning a typed
-    /// error. On Windows the watch holds no thread.
+    /// On Unix it needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
+    /// `#[tokio::test]` defaults), on every call: missing either, tokio panics rather than returning a
+    /// typed error, also when the process has already exited. On Windows the watch holds no thread and
+    /// needs neither.
     pub async fn wait(&self) -> Result<(), Error> {
+        require_drivers(WaitKind::Exit);
         let exited = crate::tokio::drive::exited_held(self.inner.os(), None).await?;
         debug_assert!(exited);
         Ok(())
     }
 
     /// Wait up to `timeout` for the process to exit. `Ok(true)` = exited; `Ok(false)` =
-    /// still alive at expiry. `Duration::ZERO` polls once. Non-reaping; cancellation and
-    /// runtime requirements as on [`wait`](Process::wait) (Unix additionally needs the time
-    /// driver). Errors as for [`wait`](Process::wait).
+    /// still alive at expiry. `Duration::ZERO` polls once, and needs no driver. Non-reaping;
+    /// cancellation and runtime requirements as on [`wait`](Process::wait). Errors as for
+    /// [`wait`](Process::wait).
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<bool, Error> {
+        require_drivers_within(WaitKind::Exit, timeout);
         crate::tokio::drive::exited_held(self.inner.os(), Some(timeout)).await
     }
 
@@ -103,8 +107,9 @@ impl Process {
     ///
     /// # Runtime
     ///
-    /// As [`wait`](Process::wait).
+    /// As [`wait`](Process::wait); the panic comes before anything is sent.
     pub async fn kill_tree(&self) -> Result<(), Error> {
+        require_drivers(WaitKind::Exit);
         self.inner
             .kill_tree_with_async("kill_tree", &crate::identity::HostKernel, None)
             .await
@@ -116,6 +121,7 @@ impl Process {
     ///
     /// As [`wait_timeout`](Process::wait_timeout).
     pub async fn kill_tree_timeout(&self, timeout: Duration) -> Result<(), Error> {
+        require_drivers_within(WaitKind::Exit, timeout);
         let deadline = crate::stop::Deadline::tokio(timeout);
         self.inner
             .kill_tree_with_async("kill_tree_timeout", &crate::identity::HostKernel, deadline)

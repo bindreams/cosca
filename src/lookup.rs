@@ -72,8 +72,8 @@
 // Maintainer notes.
 //
 // The one search is the private `search`, which the host's `find` drives; every spawn that searches
-// calls `find`. A spawn checks its command's pairs once, at its entry, and `find` checks the pairs it
-// is handed. Each host's `find` first makes the name's `refusal`, before
+// calls `find`. A spawn checks its command's pairs once, at its entry, and `find` checks the entries of
+// the `Env` it is handed. Each host's `find` first makes the name's `refusal`, before
 // it reads or completes the base, then `check_base`, which makes the refusals that depend on the base
 // before it probes the base; `search` asserts the refusals were made and reads no base. `classify`
 // makes the name's refusal. `search` is byte-level and takes its grammar as `ResolveInput::windows`
@@ -95,6 +95,7 @@
 // unresolved, held to `.exe`/`.com` by `reject_unloadable_image`.
 
 use crate::error::Error;
+use env::{ensure_child_pair, Env};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -185,10 +186,9 @@ pub struct Target {
 /// - On both hosts a relative name's base that is missing or not a directory is the base's own
 ///   error, never `None`; a bare or absolute name's directory is left to the spawn.
 ///
-/// `env` is the child's whole environment, as name and value pairs: `PATH` is the first pair named
-/// exactly `PATH` on POSIX, and the first that Windows' own comparison matches there, as are the
-/// `=X:` entries a Windows drive-relative name is completed from. A pair no child can be given (see
-/// [`Command::env`](crate::Command::env)) is `InvalidInput`, before the search.
+/// `env` is the child's whole environment. The `PATH` searched is the one [`Env::get`] answers, as are
+/// the `=X:` entries a Windows drive-relative name is completed from. An entry no child can be given
+/// (see [`Command::env`](crate::Command::env)) is `InvalidInput`, before the search.
 ///
 /// # Errors
 ///
@@ -203,11 +203,12 @@ pub struct Target {
 /// use std::path::Path;
 ///
 /// use cosca::lookup::{self, ErrorPolicy, NameKind};
+/// use cosca::Env;
 ///
 /// # fn main() -> Result<(), cosca::error::Error> {
 /// let program = OsStr::new("tool");
 /// let base = Path::new("/srv/app");
-/// match lookup::find(program, Some(base), std::env::vars_os(), &ErrorPolicy::default())? {
+/// match lookup::find(program, Some(base), &Env::from_process()?, &ErrorPolicy::default())? {
 ///     Some(target) if target.kind == NameKind::Bare => println!("found on PATH: {:?}", target.file),
 ///     Some(target) => println!("named: {:?}", target.file),
 ///     None => match lookup::classify(program)? {
@@ -218,12 +219,10 @@ pub struct Target {
 /// # Ok(())
 /// # }
 /// ```
-pub fn find(
-    program: &OsStr,
-    base: Option<&Path>,
-    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
-    policy: &ErrorPolicy,
-) -> Result<Option<Target>, Error> {
+pub fn find(program: &OsStr, base: Option<&Path>, env: &Env, policy: &ErrorPolicy) -> Result<Option<Target>, Error> {
+    for (name, value) in env.raw() {
+        ensure_child_pair(name, value)?;
+    }
     host::find(program, base, env, policy)
 }
 
