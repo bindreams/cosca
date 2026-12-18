@@ -6,7 +6,7 @@
 //! child's lifetime is therefore moved to 3 or above.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 /// `fd`, moved to 3 or above, close-on-exec. A descriptor already at 3 or above is returned as it
 /// is, so it must already be close-on-exec.
@@ -25,19 +25,15 @@ pub(crate) fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     allow(dead_code, reason = "only the Linux spawn keeps a pidfd it could not move")
 )]
 pub(crate) fn above_stdio_keeping(fd: OwnedFd) -> Result<OwnedFd, (io::Error, OwnedFd)> {
-    if fd.as_raw_fd() >= 3 {
+    if fd.as_raw_fd() >= FIRST_ABOVE_STDIO {
         return Ok(fd);
     }
-    match rustix::io::fcntl_dupfd_cloexec(&fd, 3) {
-        Ok(moved) => Ok(moved),
-        Err(e) => Err((e.into(), fd)),
-    }
+    dup_cloexec(fd.as_fd(), FIRST_ABOVE_STDIO).map_err(|e| (e, fd))
 }
 
 /// `fd`, moved to 3 or above and off every number in `avoid` (sorted ascending), close-on-exec:
 /// [`above_stdio`]'s, then a [`dup_avoiding`] dup when its number is one to avoid. A dup shares the
-/// open file description. `Err` is the move's (`EMFILE` when no number below the descriptor limit
-/// is left), after which `fd` is closed.
+/// open file description. `Err` is the move's, after which `fd` is closed.
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "only Linux code keeps a descriptor off given numbers")
@@ -54,17 +50,34 @@ pub(crate) fn above_stdio_avoiding(fd: OwnedFd, avoid: &[RawFd]) -> io::Result<O
     Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
+/// The first descriptor number above the stdio slots. Every `min` passed below is this or above it.
+pub(crate) const FIRST_ABOVE_STDIO: RawFd = 3;
+// A negative `min` would make `EINVAL` mean a bad argument, not a full table. A compile-time check:
+// the forked child calls these, and an assertion there would format.
+const _: () = assert!(FIRST_ABOVE_STDIO >= 0);
+
 /// `fcntl(fd, F_DUPFD_CLOEXEC, min)` — a fresh, `FD_CLOEXEC`-set duplicate of `fd`, at the
-/// lowest available number `>= min`. Retries `EINTR`.
+/// lowest available number `>= min`. Retries `EINTR`. Async-signal-safe.
+///
+/// `EMFILE` when no number from `min` up is left. The kernel answers `EINVAL` for a `min` at or above
+/// the descriptor limit; `min` is never negative here, so that is the only `EINVAL` and it is mapped to
+/// `EMFILE`.
 pub(crate) fn dup_fd_cloexec_at_or_above(fd: RawFd, min: RawFd) -> io::Result<RawFd> {
     // SAFETY: the caller keeps `fd` open for the call.
-    let from = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
-    rustix::io::retry_on_intr(|| rustix::io::fcntl_dupfd_cloexec(from, min))
-        .map(IntoRawFd::into_raw_fd)
-        .map_err(io::Error::from)
+    let from = unsafe { BorrowedFd::borrow_raw(fd) };
+    dup_cloexec(from, min).map(IntoRawFd::into_raw_fd)
 }
 
-/// A `FD_CLOEXEC` duplicate of `fd`, at 3 or above and at a number not in `forbidden` (sorted
+/// [`dup_fd_cloexec_at_or_above`] for a caller that wants an owned descriptor: the one mapping of the
+/// errnos.
+fn dup_cloexec(from: BorrowedFd<'_>, min: RawFd) -> io::Result<OwnedFd> {
+    rustix::io::retry_on_intr(|| rustix::io::fcntl_dupfd_cloexec(from, min)).map_err(|e| match e {
+        rustix::io::Errno::INVAL => io::Error::from_raw_os_error(libc::EMFILE),
+        e => io::Error::from(e),
+    })
+}
+
+/// A `FD_CLOEXEC` duplicate of `fd`, at [`FIRST_ABOVE_STDIO`] or above and at a number not in `forbidden` (sorted
 /// ascending). Re-requests above any candidate that lands on a forbidden number, closing the
 /// collision first so its number is free again for whoever wants it.
 ///
@@ -72,12 +85,14 @@ pub(crate) fn dup_fd_cloexec_at_or_above(fd: RawFd, min: RawFd) -> io::Result<Ra
 /// nothing in this loop ever frees a lower number back up, so the same forbidden number can
 /// never be returned twice — each retry permanently rules out one more element of `forbidden`.
 ///
-/// Async-signal-safe: no allocation. `dup_fd_cloexec_at_or_above`'s `?` can propagate an ordinary
-/// OS failure (e.g. `EMFILE` — too many open files) as-is. Separately, `min`'s `checked_add` can
-/// overflow, but only if `forbidden` contains `i32::MAX` AND the process has enough open-file
-/// headroom for `F_DUPFD_CLOEXEC` to actually hand back `i32::MAX` — not reachable in practice.
+/// `EMFILE` when no number below the descriptor limit is left, including when the last one is
+/// forbidden, so that the next `min` is the limit itself ([`dup_fd_cloexec_at_or_above`]). The
+/// overflow of `min` is the same answer: no number is left above `i32::MAX`.
+///
+/// Async-signal-safe: no allocation. `dup_fd_cloexec_at_or_above`'s `?` propagates any other OS
+/// failure as-is.
 pub(crate) fn dup_avoiding(fd: RawFd, forbidden: &[RawFd]) -> io::Result<RawFd> {
-    let mut min: RawFd = 3;
+    let mut min = FIRST_ABOVE_STDIO;
     loop {
         let tmp = dup_fd_cloexec_at_or_above(fd, min)?;
         if forbidden.binary_search(&tmp).is_err() {
@@ -101,7 +116,7 @@ pub(crate) fn dup_avoiding(fd: RawFd, forbidden: &[RawFd]) -> io::Result<RawFd> 
         let _ = unsafe { libc::close(tmp) };
         min = tmp
             .checked_add(1)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EMFILE))?;
     }
 }
 
