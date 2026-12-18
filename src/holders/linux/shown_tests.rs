@@ -1,27 +1,55 @@
 use super::{Mounts, Shown};
 
-/// Mutant: take any `ino:` line.
+/// Mutants: read the flags as decimal; unreadable flags mean `O_PATH`; take any `flags:` line; take any `ino:`
+/// line.
 #[skuld::test]
-fn fdinfo_gives_the_mount_and_the_inode() {
-    for (text, mount, ino) in [
+fn fdinfo_gives_the_flag_the_mount_and_the_inode() {
+    let o_path = format!("flags:\t0{:o}\n", libc::O_PATH);
+    let o_path_closing = format!("flags:\t0{:o}\n", libc::O_PATH | libc::O_CLOEXEC);
+    for (text, path_only, mount, ino) in [
         // Linux 5.6.
-        ("pos:\t0\nflags:\t0100000\nmnt_id:\t29\n", Some(29), None),
+        (
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\n".to_owned(),
+            false,
+            Some(29),
+            None,
+        ),
         // Linux 5.14.
         (
-            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nino:\t524846\n",
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nino:\t524846\n".to_owned(),
+            false,
             Some(29),
             Some(524_846),
         ),
         // A driver's own line.
         (
-            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nstate:\tidle\nino:\t7\n",
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nstate:\tidle\nino:\t7\n".to_owned(),
+            false,
             Some(29),
             None,
         ),
         // No mount id.
-        ("flags:\t0100000\n", None, None),
+        ("flags:\t0100000\n".to_owned(), false, None, None),
+        // Opened with `O_PATH`.
+        (
+            format!("pos:\t0\n{o_path}mnt_id:\t29\nino:\t7\n"),
+            true,
+            Some(29),
+            Some(7),
+        ),
+        (
+            format!("pos:\t0\n{o_path_closing}mnt_id:\t29\nino:\t7\n"),
+            true,
+            Some(29),
+            Some(7),
+        ),
+        // No flags, flags that do not parse, and a driver's own `flags:` line below the mount id.
+        ("pos:\t0\nmnt_id:\t29\n".to_owned(), false, Some(29), None),
+        ("pos:\t0\nflags:\tx\nmnt_id:\t29\n".to_owned(), false, Some(29), None),
+        (format!("pos:\t0\nmnt_id:\t29\n{o_path}"), false, Some(29), None),
     ] {
-        assert_eq!(Shown::parse(text.as_bytes()), Shown { mount, ino }, "{text:?}");
+        let expected = Shown { path_only, mount, ino };
+        assert_eq!(Shown::parse(text.as_bytes()), expected, "{text:?}");
     }
 }
 

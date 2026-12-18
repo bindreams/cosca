@@ -6,6 +6,8 @@ use std::collections::HashMap;
 /// What a descriptor's `fdinfo` shows of the file it has open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Shown {
+    /// Opened with `O_PATH`: it names the file and has not opened it. `false` where the flags cannot be read.
+    pub(super) path_only: bool,
     /// The id of the mount it was opened through.
     pub(super) mount: Option<i32>,
     /// The inode number as the kernel has it, from Linux 5.14 on. Comparable with another `ino:` only:
@@ -14,12 +16,18 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    /// The kernel prints `ino:` right after `mnt_id:`. The lines below are the file's driver's own, and
-    /// may have an `ino:` too.
+    /// The kernel prints `flags:` above `mnt_id:`, and `ino:` right after it. The lines below are the file's
+    /// driver's own, and may have the same names.
     pub(super) fn parse(fdinfo: &[u8]) -> Shown {
         let text = String::from_utf8_lossy(fdinfo);
+        let flags = text
+            .lines()
+            .take_while(|line| !line.starts_with("mnt_id:"))
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|octal| u32::from_str_radix(octal.trim(), 8).ok());
         let mut lines = text.lines().skip_while(|line| !line.starts_with("mnt_id:"));
         Shown {
+            path_only: flags.is_some_and(|flags| flags & libc::O_PATH as u32 != 0),
             mount: field(lines.next(), "mnt_id:"),
             ino: field(lines.next(), "ino:"),
         }

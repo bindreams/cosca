@@ -49,7 +49,7 @@ pub(super) struct Question<'k> {
 enum SearchOutcome {
     /// This thread has the file open.
     Found(RawPid),
-    /// Every descriptor was looked at, and none is the file.
+    /// Every descriptor listed was looked at, and none is the file.
     Absent,
     /// None of those looked at is the file, and some could not be.
     Incomplete,
@@ -166,6 +166,11 @@ impl<'k> Question<'k> {
             let file = match self.kernel.read(&self.dir, &format!("{thread}/fdinfo/{fd}")) {
                 Ok(fdinfo) => {
                     let shown = Shown::parse(&fdinfo);
+                    // The copies of this question's own descriptor in a forked child, and another program's
+                    // question.
+                    if shown.path_only {
+                        continue;
+                    }
                     let device = || mounts.get_or_init(|| self.mounts(&thread)).device(shown.mount?);
                     if !self.target.may_be(&shown, device) {
                         continue;
@@ -177,8 +182,7 @@ impl<'k> Question<'k> {
             match file {
                 Ok(id) if id == self.target.id => return SearchOutcome::Found(tid),
                 Ok(_) => {}
-                // Closed since the listing.
-                Err(failure) if is_gone(&failure) => {}
+                // Also one that is gone since the listing: closed, or moved to a number already passed.
                 Err(_) => outcome = SearchOutcome::Incomplete,
             }
         }

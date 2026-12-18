@@ -25,6 +25,7 @@ fn target() -> Target {
     Target {
         id: FILE,
         shown: Shown {
+            path_only: false,
             mount: Some(30),
             ino: Some(7),
         },
@@ -107,7 +108,11 @@ fn only_a_descriptor_shown_to_be_another_file_is_ruled_out() {
         (Some(41), Some(7), Read(None), true),
         (None, None, NotRead, true),
     ] {
-        let shown = Shown { mount, ino };
+        let shown = Shown {
+            path_only: false,
+            mount,
+            ino,
+        };
         let may_be = target.may_be(&shown, || match device {
             NotRead => panic!("{shown:?}: the device is read"),
             Read(device) => device,
@@ -136,26 +141,17 @@ fn a_threads_mounts_are_read_once() {
     assert_eq!(kernel.reads_of("41/task/41/mountinfo"), 1);
 }
 
-/// Either read of it.
+/// Either read of it. A descriptor gone since the listing may have been closed or moved to a number already
+/// passed, and a moved file looks like a closed one.
 ///
-/// Mutant: every error is a refusal.
-#[skuld::test]
-fn a_descriptor_closed_since_the_listing_is_not_a_refusal() {
-    for errno in [libc::ENOENT, libc::ESRCH] {
-        assert_left_out(look(&one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(errno))));
-        let shown = one_thread(&[3]).on_read("41/task/41/fdinfo/3", Ok(FDINFO));
-        assert_left_out(look(&shown.on_descriptor_file(TABLE, 3, Err(errno))));
-    }
-}
-
-/// Either read of it.
-///
-/// Mutant: every error is a closed descriptor.
+/// Mutants: a descriptor that is gone is skipped; every error is skipped.
 #[skuld::test]
 fn a_descriptor_that_does_not_answer_counts_the_process() {
-    assert_counted(look(&one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(libc::EIO))));
-    let shown = one_thread(&[3]).on_read("41/task/41/fdinfo/3", Ok(FDINFO));
-    assert_counted(look(&shown.on_descriptor_file(TABLE, 3, Err(libc::EIO))));
+    for errno in [libc::EIO, libc::ENOENT, libc::ESRCH] {
+        assert_counted(look(&one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(errno))));
+        let shown = one_thread(&[3]).on_read("41/task/41/fdinfo/3", Ok(FDINFO));
+        assert_counted(look(&shown.on_descriptor_file(TABLE, 3, Err(errno))));
+    }
 }
 
 /// Mutant: return at the first error.

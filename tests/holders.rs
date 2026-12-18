@@ -106,6 +106,19 @@ fn a_holder_of_a_fifo_is_named() {
     kill_release_reap(&child, sock);
 }
 
+/// `O_PATH` names the file and does not open it: such a descriptor can neither read nor write it.
+///
+/// Mutant: the flag is not looked at.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_process_that_opened_the_file_with_o_path_is_not_named() {
+    let (_dir, path) = file();
+    let (child, sock) = hold_file(&path, &["path-only"]);
+
+    assert!(holder(&path, child.pid()).is_none(), "the child only names the file");
+    kill_release_reap(&child, sock);
+}
+
 /// A thread's own descriptor table is shown under that thread alone.
 ///
 /// Mutant: read the main thread's table only.

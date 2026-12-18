@@ -51,10 +51,10 @@ fn a_report_prints_one_line() {
     assert_eq!(report(two(), 0), "/t/f is used by 41 (/usr/bin/a), 57");
     assert_eq!(
         report(vec![], 3),
-        "no process was found using /t/f; 3 processes could not be looked at"
+        "no process was found using /t/f; 3 processes could not be looked at completely"
     );
     assert_eq!(
         report(two(), 1),
-        "/t/f is used by 41 (/usr/bin/a), 57; 1 process could not be looked at"
+        "/t/f is used by 41 (/usr/bin/a), 57; 1 process could not be looked at completely"
     );
 }

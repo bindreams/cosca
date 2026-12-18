@@ -636,7 +636,8 @@ fn main() {
         "hold-file" => {
             // control-block that has `args[4]` (a file or a directory) open for reading before it sends its
             // tag. A word after it changes how: `exclusive` (Windows), the open shares nothing; `read-write`,
-            // which opens a FIFO without waiting for another end; and on Linux those of `hold_file.rs`.
+            // which opens a FIFO without waiting for another end; `path-only` (Linux), the open is `O_PATH`;
+            // and on Linux those of `hold_file.rs`.
             let how = args.get(5).map(String::as_str);
             let (addr, tag) = (args[2].clone(), args[3].clone());
             let report_and_hold = move || {
@@ -652,6 +653,11 @@ fn main() {
             }
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(how == Some("read-write"));
+            #[cfg(target_os = "linux")]
+            if how == Some("path-only") {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_PATH);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt as _;
