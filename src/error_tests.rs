@@ -208,8 +208,8 @@ fn io_context_over_an_io_error_is_io_context() {
     assert_eq!(first_os_code(&e), Some(libc::ENOENT));
 }
 
-/// A list cause stays a layer of the chain, so every member is reported: std's `io::Error` would
-/// skip a list held as its payload and show the first member only. Mutant: "the list is held as
+/// A list cause stays a layer of the chain, so a `source()` walk reaches every member: std's `io::Error`
+/// would skip a list held as its payload and show the first member only. Mutant: "the list is held as
 /// the `io::Error`'s payload".
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -1249,6 +1249,58 @@ fn report_of_a_may_have_started_prints_the_cause_then_every_cleanup_failure() {
     let [a, b, c] = CODES.map(coded_text);
     let e = may_have_started(coded(CODES[0]), Some(failures_of([coded(CODES[1]), coded(CODES[2])])));
     assert_eq!(said(&e), format!("{e}: {a}; cleanup: [(1) {b}; (2) {c}]"));
+}
+
+/// A row name and a builder of an error whose members are not all in its `source()` chain.
+type ListRow = (&'static str, fn() -> Error);
+
+fn lists() -> [ListRow; 3] {
+    [
+        ("Several", || several(&[CODES[0], CODES[1]])),
+        ("MembersLeft with others", || Error::MembersLeft {
+            members: failures_of([not_killed(7, coded(CODES[0])), not_killed(9, coded(CODES[1]))]),
+            others: Some(walk_not_made()),
+        }),
+        ("MayHaveStarted with cleanup", || {
+            may_have_started(coded(CODES[0]), Some(failures_of([coded(CODES[1]), coded(CODES[2])])))
+        }),
+    ]
+}
+
+/// A consumer's `io::Error::other(e)` over a cosca error says what the bare error says.
+///
+/// Mutant: `Report` does not look at the payload of an `io::Error` layer, so it ends at the first member.
+#[skuld::test]
+fn a_report_of_an_io_error_over_a_list_names_every_member() {
+    for (row, build) in lists() {
+        let wrapped = std::io::Error::other(build());
+        assert_eq!(said(&wrapped), said(&build()), "{row}");
+    }
+}
+
+/// The same list held by `shared_io` (an `Arc<io::Error>` payload) and under an `io_context`, whose words
+/// come first.
+///
+/// Mutant: as above, or a payload that is itself an `io::Error` is not followed.
+#[skuld::test]
+fn a_report_of_a_shared_or_contextualised_io_error_over_a_list_names_every_member() {
+    for (row, build) in lists() {
+        let bare = said(&build());
+        let shared = crate::error::shared_io(&Arc::new(std::io::Error::other(build())));
+        assert_eq!(said(&shared), bare, "{row}: shared_io");
+        let context = crate::error::io_context("ctx", std::io::Error::other(build()));
+        assert_eq!(said(&context), format!("ctx: {bare}"), "{row}: io_context");
+    }
+}
+
+/// An `io::Error` over an `Error::Io` reads as it did: that layer holds no list.
+#[skuld::test]
+fn a_report_of_an_io_error_over_an_error_io_is_unchanged() {
+    let build = || Error::Io(std::io::Error::from_raw_os_error(CODES[0]));
+    assert_eq!(
+        said(&std::io::Error::other(build())),
+        format!("{}: {}", build(), os_text(CODES[0]))
+    );
 }
 
 /// `Display` and `source()` do not reach `cleanup`, so the layer's own words say that the teardown

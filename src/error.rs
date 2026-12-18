@@ -743,8 +743,8 @@ pub(crate) fn io_context(context: impl Into<String>, source: std::io::Error) -> 
 /// [`io_context`] over a cause that is an [`Error`]. An [`Error::Io`] is its `io::Error`, as
 /// [`io_context`] holds it: its kind is kept and no layer of a cosca `Error` is added. Any other
 /// cause, a list above all, is a layer of the chain, of kind [`Other`](std::io::ErrorKind::Other), so
-/// [`Report`] prints every member: std's `io::Error` skips its payload as a layer, and a list held
-/// as that payload would show its first member only.
+/// a `source()` walk reaches every member: std's `io::Error` skips its payload as a layer, so a
+/// list held as that payload would show its first member only.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn io_context_over(context: impl Into<String>, cause: Error) -> std::io::Error {
     match cause {
@@ -851,7 +851,7 @@ fn io_error<'a>(layer: &'a (dyn std::error::Error + 'static)) -> Option<&'a std:
 /// and lends as its `source()`. The `Arc` forwards its `Display` and `source()` to the error it
 /// holds, so it is that error's layer; so does a [`StopError`](crate::stop::StopError), which is
 /// transparent.
-fn cosca_error<'a>(layer: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
+fn layer_error<'a>(layer: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
     layer
         .downcast_ref::<Error>()
         .or_else(|| layer.downcast_ref::<Arc<Error>>().map(|held| &**held))
@@ -862,13 +862,20 @@ fn cosca_error<'a>(layer: &'a (dyn std::error::Error + 'static)) -> Option<&'a E
         })
 }
 
+/// The [`Error`] whose words a layer prints: its [`layer_error`], or the payload of a layer that is an
+/// `io::Error` (`io::Error::other(e)`, [`shared_io`]).
+fn cosca_error<'a>(layer: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
+    layer_error(layer).or_else(|| io_error(layer)?.get_ref().and_then(|payload| cosca_error(payload)))
+}
+
 /// An error as one line: every layer of its `source()` chain, each layer's `Display` joined with
 /// `": "`. It is the way to print a whole cosca [`Error`]: `{e}` says one layer, and a `source()`
 /// walk shows only the first member of a list and never `cleanup`.
 ///
 /// It takes any error, including a consumer's own whose chain holds a cosca error. A list is found
-/// only on a layer held as an [`Error`] or an `Arc<Error>`, not behind a `Box<Error>`: such a layer
-/// prints as its `Display` and its `source()`.
+/// only on a layer held as an [`Error`] or an `Arc<Error>`, or as the payload of an `io::Error`
+/// (`io::Error::other(e)`), not behind a `Box<Error>`: such a layer prints as its `Display` and its
+/// `source()`.
 ///
 /// ```
 /// use cosca::error::{Error, Report};
@@ -969,7 +976,7 @@ pub(crate) fn said(error: &(dyn std::error::Error + 'static)) -> String {
 /// Test-only: the members of the first [`Error::Several`] layer of `error`'s chain, if it has one.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn several_in<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Vec<&'a Error>> {
-    chain(error).find_map(|layer| match cosca_error(layer)? {
+    chain(error).find_map(|layer| match layer_error(layer)? {
         Error::Several(list) => Some(list.iter().map(|member| &**member).collect()),
         _ => None,
     })
@@ -1121,7 +1128,7 @@ impl Error {
     /// [`Error::Several`], or its one cause; none when it has no cause.
     #[cfg(test)]
     pub(crate) fn failures_below(&self) -> Vec<&Error> {
-        match std::error::Error::source(self).and_then(cosca_error) {
+        match std::error::Error::source(self).and_then(layer_error) {
             Some(Error::Several(list)) => list.iter().map(|member| &**member).collect(),
             Some(cause) => vec![cause],
             None => Vec::new(),
