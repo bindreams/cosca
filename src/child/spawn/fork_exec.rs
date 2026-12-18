@@ -1,4 +1,4 @@
-//! The Linux spawn core: one fork that execs, on [`fork_with_pidfd`].
+//! The Linux spawn core: one fork that execs, on [`fork_with_pidfd`](crate::os_process::linux::fork::fork_with_pidfd).
 //!
 //! The parent builds everything the child needs ([`Program`]: the path to execute, argv and the env
 //! block) and a status channel, clones the child, and gets its pidfd from the clone. The
@@ -60,7 +60,7 @@
 //!
 //! # The child's contract
 //!
-//! The child comes from a raw clone ([`fork_with_pidfd`]): no atfork handler ran, and a lock any other
+//! The child comes from a raw clone ([`fork_with_pidfd`](crate::os_process::linux::fork::fork_with_pidfd)): no atfork handler ran, and a lock any other
 //! thread held at the clone, `malloc`'s included, is held for ever in the child. From the clone to the
 //! `execve` the child makes raw system calls and async-signal-safe libc wrappers only: no allocation,
 //! no formatting, no panic and no `debug_assert!` (both format), no `getenv`, no std I/O, nothing that

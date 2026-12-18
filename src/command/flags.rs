@@ -3,7 +3,7 @@
 //!
 //! # What the composed word is, and is not
 //!
-//! [`windows_spawn`] returns **what cosca supplies** for a given backend — never what
+//! `windows_spawn` returns **what cosca supplies** for a given backend — never what
 //! `CreateProcessW` receives. On the std backend those differ: std stores the word verbatim and
 //! then ORs `CREATE_UNICODE_ENVIRONMENT` into it at spawn, plus `EXTENDED_STARTUPINFO_PRESENT`
 //! when it holds a proc-thread attribute list. No predicate may read the returned word as a fact

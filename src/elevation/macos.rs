@@ -3,7 +3,7 @@
 //!
 //! Everything here is PURE — no `cfg!`, and no syscalls — so the whole module is compiled and
 //! unit-tested on every platform, exactly like [`super::plan`]. The one exception is
-//! [`build_shim_script`], which is `cfg(unix)` because the shim's `ShimArgs` is.
+//! `build_shim_script`, which is `cfg(unix)` because the shim's `ShimArgs` is.
 //!
 //! # The two quoting layers
 //!
@@ -167,7 +167,7 @@ pub(crate) fn wrap_do_shell_script(shell_command: &[u8], arg_max: Option<usize>)
 /// The AppleScript that runs the elevation shim (`shim_exe`, told `shim`) in place of the program,
 /// with the helper variable that makes the process the shim set by `/usr/bin/env`
 /// ([`env_launch`](super::posix::env_launch), which refuses a `shim_exe` that holds a `=`). The shim's
-/// arguments are always hex ([`ShimArgs::to_argv`]), so the script is ASCII whenever `shim_exe` and `cwd`
+/// arguments are always hex ([`ShimArgs::to_argv`](crate::elevation::shim::protocol::ShimArgs::to_argv)), so the script is ASCII whenever `shim_exe` and `cwd`
 /// are.
 ///
 /// Precondition: `shim_exe` is POSIX-absolute and `cwd` is as [`build_shell_command`] requires.

@@ -493,7 +493,7 @@ impl Child {
     /// `kill_tree` over the gone root is `Unassessable`, and the drop warns.
     ///
     /// On the Unix process-group and session mechanisms this returns
-    /// [`Error::Containment`](crate::error::Error::Containment) when a live member of the
+    /// [`Error::Containment`] when a live member of the
     /// group refused the signal — a setuid binary in the tree is the ordinary cause. The
     /// tree is still running and this process cannot bring it down.
     ///
@@ -519,7 +519,7 @@ impl Child {
     /// number runs: no `killpg`, no walk from its pid, and no kill of the root. An fd marker still
     /// kills its marker holders, which are named by identity (an `Unpinned` root is an exited zombie
     /// and is left alone), and the call is
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) saying what was skipped even when
+    /// [`Error::Unassessable`] saying what was skipped even when
     /// every holder was reached; a holder that could not be reached is that holder's error. Any other
     /// mechanism has nothing left to send, and the call returns `Unassessable` saying that nothing
     /// was sent and what was skipped.
@@ -535,9 +535,9 @@ impl Child {
     /// **A root reaped by something else.** A process group, and a macOS fd marker's group and
     /// walk, are named by the root's pid. If the root's own handle shows it was reaped by another
     /// reaper in the process, that pid may name another process: nothing is sent by it, and the call
-    /// returns [`Error::Unassessable`](crate::error::Error::Unassessable), with a `warn` naming what
+    /// returns [`Error::Unassessable`], with a `warn` naming what
     /// it skipped, or the error of a failed marker holders' sweep (below), such as
-    /// [`Error::Containment`](crate::error::Error::Containment). A root whose handle cannot say is
+    /// [`Error::Containment`]. A root whose handle cannot say is
     /// answered the same way, except that on Linux the root itself is still signalled through its
     /// pidfd, which names it exactly, and the `warn` says so: `kill_tree` kills it,
     /// [`terminate_tree`](Child::terminate_tree) sends it the `SIGTERM`, and
@@ -573,7 +573,7 @@ impl Child {
     /// **`Ok` means every member the kill reached has exited**, and so has the root when the kill
     /// reached it: the call waits for them, with no deadline. A process group's root that moved itself
     /// to another group is not reached, and not waited for (see
-    /// [`Containment::ProcessGroup`](crate::Containment::ProcessGroup)). On macOS "exited" is a zombie or gone, not
+    /// [`Containment::ProcessGroup`]). On macOS "exited" is a zombie or gone, not
     /// merely a fired exit edge, so [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive) never reads
     /// `Alive` for a member afterwards. What it waits on is what its mechanism's
     /// kill reached, and a member forked after the kill's listing is not seen. On a cgroup leaf, a
@@ -586,7 +586,7 @@ impl Child {
     /// member that was killed and reaped, and whose pid was taken again within its own start tick, is
     /// waited for in its successor's place (a documented limit of the by-identity open there). A
     /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
-    /// looked at) is an [`Error::Unassessable`](crate::error::Error::Unassessable) naming it, returned
+    /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
     /// that only sends.
     pub fn kill_tree(&self) -> Result<(), Error> {
@@ -730,7 +730,7 @@ impl Child {
     /// action of the caller's own answers as it chooses: the call does nothing else.
     ///
     /// **What a failure says of the send.** The error is a [`StopError`](crate::stop::StopError): the
-    /// [`Error`](crate::error::Error) the action answered, and its
+    /// [`Error`] the action answered, and its
     /// [`outcome`](crate::stop::StopError::outcome), how the action's last prepared send went
     /// ([`SendOutcome`](crate::stop::SendOutcome)):
     /// - [`Sent`](crate::stop::SendOutcome::Sent): the signal went out to at least one process, whatever the error says of what a check after it found;
@@ -755,7 +755,7 @@ impl Child {
     /// see [`terminate`](Child::terminate).
     ///
     /// **What an error of the default says on Windows.** As for [`terminate`](Child::terminate). One more
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) says the opposite of the proxy's: a root
+    /// [`Error::Unassessable`] says the opposite of the proxy's: a root
     /// the default sends through the proxy had exited when the call looked, and nothing was sent (the proxy
     /// cannot name a member that outlived the root), with no proxy started. The variant alone cannot tell
     /// the two apart; the [`outcome`](crate::stop::StopError::outcome) does ([`NotSent`](crate::stop::SendOutcome::NotSent)
@@ -771,13 +771,13 @@ impl Child {
     /// to route around by ignoring the `Result`.
     ///
     /// On the Unix process-group and session mechanisms this returns
-    /// [`Error::Containment`](crate::error::Error::Containment) when a live member of the
+    /// [`Error::Containment`] when a live member of the
     /// group refused the signal — a setuid binary in the tree is the ordinary cause. The
     /// tree is still running and this process cannot bring it down.
     ///
     /// In a cgroup v2 leaf, a listed member that got no `SIGTERM` makes this
-    /// [`Error::Containment`](crate::error::Error::Containment) if its send failed, else
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) (it could not be pinned or shown to
+    /// [`Error::Containment`] if its send failed, else
+    /// [`Error::Unassessable`] (it could not be pinned or shown to
     /// be in the leaf: a `hidepid`-hidden member of another user before Linux 6.13 or without a
     /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
     /// the leaf and pids. [`kill_tree`](Child::kill_tree) still reaches them.
@@ -791,18 +791,18 @@ impl Child {
     /// number runs: no `killpg`, no walk from its pid. An fd marker still signals its marker holders,
     /// which are named by identity (an `Unpinned` root is left alone), and the call is `Ok` only if
     /// every holder was reached. Any other mechanism has nothing left to send, and the call returns
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) saying that nothing was sent and what
+    /// [`Error::Unassessable`] saying that nothing was sent and what
     /// was skipped.
     ///
     /// **Linux, a root whose handle cannot say whether it was reaped.** On 6.9+ a process group
     /// that still has a member is signalled as usual through the root's pidfd, and the call is
     /// `Ok`. Otherwise the root is sent the `SIGTERM` through its pidfd, which names it exactly,
     /// nothing goes out by its number, and the call returns
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable), with one `warn` saying so.
+    /// [`Error::Unassessable`], with one `warn` saying so.
     ///
     /// **`TreeWalk`: a root whose exit has begun** (reaped, a zombie, or still exiting), or whose exit
     /// flag cannot be read, and whose walk finds no member, is
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) with nothing sent: its children were
+    /// [`Error::Unassessable`] with nothing sent: its children were
     /// reparented at its exit, so the walk says nothing of the tree. A walk that finds members signals
     /// them and is `Ok`, but the handle does not take them for the whole tree. The handle holds the
     /// members the walk reached, and a later [`kill_tree`](Child::kill_tree) or the drop kills them by
@@ -836,7 +836,7 @@ impl Child {
         ))
     }
 
-    /// A tree call on this child's tree that skipped what the root's number names ([`SkipCall`]).
+    /// A tree call on this child's tree that skipped what the root's number names ([`SkipCall`](crate::containment::SkipCall)).
     #[cfg(unix)]
     pub(crate) fn skip_call<'a>(
         &self,

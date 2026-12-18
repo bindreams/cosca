@@ -131,9 +131,9 @@ pub(crate) fn unexecuted_past(id: Option<ProcessId>) -> Past {
 
 /// The failure of a spawn whose attach failed as `failure` says, after `child` was torn down: as
 /// [`tear_down_unexecuted`] ends it (with `unexecuted`) when the attach proved the program never ran
-/// ([`failed_attach`] then answers not started), and as `otherwise` ends it for any other failure.
+/// ([`failed_attach`](crate::child::spawn::failure::failed_attach) then answers not started), and as `otherwise` ends it for any other failure.
 /// `otherwise` returns what the teardown did beyond its fate (the `detail` of
-/// [`Error::MayHaveStarted`](crate::Error::MayHaveStarted)) and the child's [`Torn`]; it is each
+/// [`Error::MayHaveStarted`](crate::error::Error::MayHaveStarted)) and the child's [`Torn`]; it is each
 /// platform's own teardown of a child that may have run.
 pub(crate) fn tear_down_after_failed_attach(
     child: OwnedChild,

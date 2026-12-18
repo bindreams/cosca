@@ -3,7 +3,7 @@
 //! ([`super::program`]) and the child share it, so the `PATH` that is searched is the `PATH` the child has.
 //!
 //! The reading drops an `environ` entry with no `=`, so no Unix child gets one. A Linux child gets every
-//! entry; [`one_per_name`] says what a macOS child gets. [`child_env_over`] says which entry of a
+//! entry; `one_per_name` says what a macOS child gets. [`child_env_over`] says which entry of a
 //! duplicated name a child gets.
 
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ pub(super) fn child_env_of(cmd: &Command, inherited: Vec<(OsString, OsString)>) 
 /// `inherited` with `ops` applied in order, then `marker`.
 ///
 /// When nothing changes it, this is `inherited` as it is, in its order with duplicates kept: a Linux child
-/// gets every entry, and a macOS child the first entry of a duplicated name ([`one_per_name`]). When
+/// gets every entry, and a macOS child the first entry of a duplicated name (`one_per_name`). When
 /// anything changes it (an op, or a `marker` other than `Keep`), it is in name order with one entry per
 /// name, the last, on both.
 pub(super) fn child_env_over(

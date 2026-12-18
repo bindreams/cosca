@@ -50,7 +50,7 @@ pub enum FrontState<F = PathBuf> {
     #[default]
     Absent,
     /// The file the search found. Carrying the ABSOLUTE path is what closes the CWD-hijack hole:
-    /// the validated path is exactly the one argv[0] emits.
+    /// the validated path is exactly the one `argv[0]` emits.
     #[cfg_attr(not(unix), allow(dead_code, reason = "only the POSIX detection finds a front"))]
     Found(F),
     /// The search stopped on an entry it could not examine (`error`), so whether the front is there
@@ -170,7 +170,7 @@ pub enum Transition {
     ElevateMacosGui {
         /// The absolute path of `/usr/bin/osascript`, carried for the same reason
         /// the POSIX backends carry theirs: the validated path is exactly the one
-        /// argv[0] emits, so nothing on PATH can be substituted for it.
+        /// `argv[0]` emits, so nothing on PATH can be substituted for it.
         osascript: PathBuf,
         /// The detected `kern.argmax`, carried so the effect layer stays pure.
         arg_max: Option<usize>,

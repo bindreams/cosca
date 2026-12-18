@@ -1,6 +1,6 @@
 //! What a contained tree is made of: the contract every way of naming a tree meets ([`Contains`]),
 //! the closed set of them ([`Mechanism`]), and what a mechanism hands out: the end of its resource
-//! ([`Release`]). Its drain edge is [`DrainEdge`](crate::containment::drain_edge::DrainEdge).
+//! (`Release`). Its drain edge is [`DrainEdge`].
 
 use std::fmt;
 
@@ -70,8 +70,8 @@ pub(crate) trait Contains: fmt::Debug {
     /// - A tree walk names it by parentage: `Ok` says every descendant of the root at the walk's
     ///   snapshot was killed. A process already reparented away from the root (an orphan), or one the
     ///   snapshot did not list, is not a descendant to it and is not killed. A descendant it left
-    ///   running is a [`Error::MemberNotKilled`](crate::error::Error::MemberNotKilled), and the
-    ///   `kill_tree` that returns them returns an [`Error::MembersLeft`](crate::error::Error::MembersLeft).
+    ///   running is a [`Error::MemberNotKilled`], and the
+    ///   `kill_tree` that returns them returns an [`Error::MembersLeft`].
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_>;
 
     /// [`kill`](Self::kill) for a caller that waits for nothing: the kill is sent, and what it reached is
@@ -527,7 +527,7 @@ impl Release {
     }
 
     /// Drop the resource: a cgroup leaf is killed through if it is armed and occupied, drained
-    /// (blocking, warned past the leaf's threshold) and removed. After [`wait_async`](Self::wait_async)
+    /// (blocking, warned past the leaf's threshold) and removed. After `wait_async`
     /// it finds nothing left to wait for. It has no deadline: no caller needs one yet.
     pub(crate) fn wait(self) {
         match self.held {
@@ -538,7 +538,7 @@ impl Release {
     }
 
     /// The awaitable steps of [`wait`](Self::wait), through the resource's
-    /// [`awaitable_release`](Contains::awaitable_release); a future dropped mid-await leaves the rest
+    /// `awaitable_release`; a future dropped mid-await leaves the rest
     /// to `wait`. `child` names it in debug lines.
     #[cfg(feature = "tokio")]
     #[cfg_attr(

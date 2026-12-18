@@ -1412,12 +1412,12 @@ pub(crate) fn build_std_command(
     build_std_command_with(cmd, env, |_| ()).map(|(std_cmd, ())| std_cmd)
 }
 
-/// [`build_std_command`], running `first` on the command before anything else is set on it, so a
+/// `build_std_command`, running `first` on the command before anything else is set on it, so a
 /// hook `first` registers runs first in the child. Returns what `first` returned. On Unix this
 /// registers no hook: the child's own steps go into `steps`, for the caller to register last; `env` is
-/// the child's environment ([`child_env::child_env_of`]). On Windows `env` is the spawn's one reading
+/// the child's environment (`child_env::child_env_of`). On Windows `env` is the spawn's one reading
 /// of this process's environment, which gives the command the child's
-/// ([`EnvReading::apply_to_std`](windows_raw::EnvReading::apply_to_std)).
+/// (`EnvReading::apply_to_std`).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn build_std_command_with<R>(
     cmd: &Command,

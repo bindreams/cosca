@@ -2,11 +2,11 @@
 //! identity-verified pidfd is registered with the reactor (`AsyncFd`); macOS: a kqueue
 //! `EVFILT_PROC|NOTE_EXIT` filter is armed and its kqueue fd registered; Windows has no pollable
 //! process handle, so the wait registers the handle with the OS's wait pool
-//! ([`crate::os_process::windows::registered_wait`]). No exit wait occupies the blocking pool, which
+//! (`crate::os_process::windows::registered_wait`). No exit wait occupies the blocking pool, which
 //! is for bounded work; a dropped wait releases what it registered on every platform. The
 //! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. Unix async waits need
 //! the runtime's time and IO drivers (tokio panics otherwise); what the Windows waits need is in
-//! [`registered_wait`](crate::os_process::windows::registered_wait). Documented on the public
+//! `registered_wait`. Documented on the public
 //! graceful methods.
 
 use std::time::Duration;

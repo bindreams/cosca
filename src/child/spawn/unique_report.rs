@@ -7,7 +7,7 @@
 //!
 //! The hook is async-signal-safe: it reads atomics, makes one `proc_pidinfo` call (a direct
 //! `__proc_info` syscall) and one `write` of at most `PIPE_BUF` bytes, which is atomic. The pipe is
-//! made on the shared [`fd_channel`](super::fd_channel) skeleton, and the hook is registered
+//! made on the shared [`fd_channel`] skeleton, and the hook is registered
 //! before every other so `fd_map`'s `dup2` onto its number cannot come first.
 //!
 //! A refused read is reported, then the hook fails: `exec` never runs, the spawn is an `Err`, and

@@ -264,7 +264,7 @@ impl Listing {
 /// `Drop` removes the leaf directory, but only if the child reported entering it. If the leaf is
 /// still occupied, it fires `cgroup.kill` itself — but only while still armed (not
 /// [`disarm`](Self::disarm)ed) — then, either way a kill is now in flight (its own, or one the
-/// caller already made through [`kill_tree`](Self::kill_tree)/[`hard_kill`](Self::hard_kill)),
+/// caller already made through [`kill`](crate::containment::Contains::kill)/[`hard_kill`](Self::hard_kill)),
 /// waits for the leaf to drain, removes its child cgroups, and tries the `rmdir` once more.
 #[cfg(target_os = "linux")]
 pub(crate) struct CgroupLeaf {
@@ -479,7 +479,7 @@ impl CgroupLeaf {
         })
     }
 
-    /// The leaf's cgroup id (see [`cgroup_id`](super::cgroup_id)).
+    /// The leaf's cgroup id (see [`cgroup_id`]).
     pub(crate) fn id(&self) -> io::Result<u64> {
         #[cfg(test)]
         if let Some(errno) = fault::cgroup_id_fails() {
@@ -663,7 +663,7 @@ impl CgroupLeaf {
     }
 
     /// The first step of the leaf's teardown, which [`Drop`] and an awaited teardown both take: the
-    /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write ([`kill_unless_written`])
+    /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write ([`kill_unless_written`](Self::kill_unless_written))
     /// when the child entered the leaf and it is armed. A leaf that is empty is removed and records
     /// no kill. The awaited teardown awaits the drain this kill bounds before it drops the leaf, so
     /// the drop finds it drained. `Err` is the `rmdir`'s failure; a failed write is the teardown's

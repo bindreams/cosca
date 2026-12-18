@@ -17,7 +17,7 @@
 //! and a program stuck in uninterruptible sleep can outlive it. Only `wait_tree()` observes the
 //! program's own end.
 //!
-//! A cooperative signal is gated by what the front relays to the program ([`Front::relayed`]): a signal
+//! A cooperative signal is gated by what the front relays to the program (`Front::relayed`): a signal
 //! it does not relay would end the front, or do nothing, and leave the program running, so it is refused
 //! and nothing is sent. osascript relays none, so `terminate()` on it is refused like a kill. With
 //! direct exec the tracked process is the root program itself, which refuses a signal it may not be
@@ -46,7 +46,7 @@ pub(crate) fn front_named(pid: Option<u32>) -> String {
 
 /// Who the process an [`OwnedChild`] tracks is, as the spawn left it. It is derived from the spawn's
 /// elevation report ([`TrackedKind::of`]). The box's [`kill_root`](OwnedChild::kill_root) and
-/// [`terminate_by`](OwnedChild::terminate_by) apply the rule this module states.
+/// `terminate_by` apply the rule this module states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackedKind {
     /// This process's own child: a plain spawn, an already-elevated parent's child.

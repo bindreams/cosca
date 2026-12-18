@@ -50,22 +50,22 @@
 //! unseen, which is the race of any parent below the root (see the parent read below). Windows never
 //! reparents; nothing changes there.
 //!
-//! A kill or [`terminate`] whose root's exit had begun when its walk ended, or whose flag could not be
+//! A kill or `terminate` whose root's exit had begun when its walk ended, or whose flag could not be
 //! read, never answers `Ok`:
 //!
-//! - **No member found:** [`TreeKillOutcome::NoRoot`] and [`SendAnswer::RootExited`], nothing sent. With
-//!   the flag unreadable, [`TreeKillOutcome::Unwalked`] (a [`terminate`]'s [`SendAnswer::NotSent`]):
+//! - **No member found:** [`TreeKillOutcome::NoRoot`] and `SendAnswer::RootExited`, nothing sent. With
+//!   the flag unreadable, [`TreeKillOutcome::Unwalked`] (a `terminate`'s `SendAnswer::NotSent`):
 //!   nothing is sent, and a retry can read it.
 //! - **Members found:** they are killed or signalled all the same. A [`hard_kill`] that left nothing is
 //!   [`TreeKillOutcome::RootExiting`], settled as a gone root is (a graceful call's own complete
 //!   `SIGTERM` listing may vouch for the tree, as it does a moment later, when the root is a zombie); one
 //!   that left anything (a member, a candidate it could not read, the root's own kill) adds an
-//!   [`Error::Unassessable`] that names no member. A [`terminate`]'s [`Listing`] is not complete.
+//!   [`Error::Unassessable`] that names no member. A `terminate`'s [`Listing`] is not complete.
 //! - **Flag unreadable, members found:** a [`hard_kill`] that left nothing else is
 //!   [`TreeKillOutcome::ExitUnread`], not a member seen running; one that left something holds the read's
-//!   error in its [`Unkilled`]. A [`terminate`]'s [`Listing`] is not complete.
+//!   error in its [`Unkilled`]. A `terminate`'s [`Listing`] is not complete.
 //!
-//! Members a [`terminate`] walk reached while the root ran are held by identity (`TreeKilled::hold`).
+//! Members a `terminate` walk reached while the root ran are held by identity (`TreeKilled::hold`).
 //!
 //! # The parent-order rule (Windows only)
 //!
@@ -105,7 +105,7 @@
 //! members, so no caller takes a short list for the whole tree: [`hard_kill`] returns each as a
 //! member left behind, the fd marker's sweep reports itself incomplete, and `ProcessId::children`
 //! is an error ([`Walk::complete_members`]). The walk logs nothing: its caller reports, once. A
-//! caller with no error to return for them says each ([`warn_unassessed`]).
+//! caller with no error to return for them says each (`warn_unassessed`).
 //!
 //! A process the walk cannot read is not a member only when the listing's order shows it. On Windows
 //! that includes a process it cannot open (one the caller may not query), whose creator pid is never
@@ -282,7 +282,7 @@ pub(crate) enum KillOutcome {
     AlreadyGone,
     /// A live-or-unassessable process we did not signal, with why. The only outcome that can leave a
     /// process running. Warns of nothing: the caller that reports it ([`hard_kill`]) or cannot
-    /// ([`warn_if_not_attempted`]) says it.
+    /// (`warn_if_not_attempted`) says it.
     NotAttempted(Error),
 }
 
@@ -846,7 +846,7 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 /// was refused. Everything else was killed. The [`Unkilled`] holds every member left, the root
 /// apart: the candidates the walk could not read, in the order it found them, then the descendants
 /// whose kill sent nothing, in the order they were tried. It reports none of them: the caller does,
-/// once, after the root's death by its handle has had its say ([`Tree::settle`]).
+/// once, after the root's death by its handle has had its say (`Tree::settle`).
 ///
 /// The root's kill goes through [`Root::signal`] of `held`, which must name `root`
 /// ([`ByIdentity`] where the caller holds no handle on it). Each descendant is killed through a
@@ -857,8 +857,6 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 /// ([`TreeKillOutcome::NoRoot`], [`RootExiting`](TreeKillOutcome::RootExiting),
 /// [`ExitUnread`](TreeKillOutcome::ExitUnread), or an [`Unkilled`] that holds an [`Error::Unassessable`]
 /// naming no member beside what is left).
-///
-/// [`Tree::settle`]: crate::containment::Tree::settle
 pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn Root) -> TreeKill<'a> {
     debug_assert_eq!(held.pid(), root.pid(), "the held root is not the walk's root");
     let table = match crate::containment::enumerate::process_table(kernel) {
@@ -1483,7 +1481,7 @@ pub(crate) fn kill_tree<'a>(kernel: &'a dyn Kernel, root: ProcessId, owner: Opti
     }
 }
 
-/// [`terminate`] from `kernel`'s process table, as [`kill_tree`] decides it, with the listing of the
+/// `terminate` from `kernel`'s process table, as [`kill_tree`] decides it, with the listing of the
 /// walk that went out.
 pub(crate) fn terminate_tree(
     kernel: &dyn Kernel,

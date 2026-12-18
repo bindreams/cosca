@@ -23,7 +23,7 @@ pub(crate) enum LeafError {
     ReadProcSelfCgroup(#[source] io::Error),
     /// `/proc/self/cgroup` has no `0::` line: a v1-only host, or no unified hierarchy.
     ///
-    /// Carries a summary of the file, never the file. See [`summarize_cgroup_controllers`].
+    /// Carries a summary of the file, never the file. See [`summarize_cgroup_controllers`](super::parse::summarize_cgroup_controllers).
     #[error(
         "/proc/self/cgroup has no cgroup v2 unified (`0::`) line — a v1-only host, or the \
          unified hierarchy is not mounted; the file has {line_count} line(s), naming \
@@ -134,7 +134,7 @@ impl LeafError {
 /// core's status channel (see `child::spawn::fork_exec`), which this enum names.
 ///
 /// The report belongs to the LEAF, not to a child: the spawn records what it read on the leaf of
-/// the spawn ([`CgroupLeaf::record_placement`]). Production creates one leaf per spawn.
+/// the spawn (`CgroupLeaf::record_placement`). Production creates one leaf per spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -224,7 +224,7 @@ impl fmt::Display for NotEntered {
 
 /// Why a spawned child is not in its leaf, with every fact the diagnosis rests on.
 ///
-/// The child's own report decides membership (see [`CgroupLeaf::take_placement`]).
+/// The child's own report decides membership (see `CgroupLeaf::take_placement`).
 /// `cgroup.procs` and the child's `/proc` state are read only to diagnose a child that
 /// reported no successful write.
 #[derive(Debug)]

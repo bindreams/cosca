@@ -1,4 +1,4 @@
-//! Layer 1 of the process stack: one OS-facing object per process, found by [`open`] and driven
+//! Layer 1 of the process stack: one OS-facing object per process, found by [`open_with`] and driven
 //! by [`drive`].
 //!
 //! An [`OsProcess`] answers two questions about a process, "did it exit" and "signal it", and
@@ -116,7 +116,7 @@ macro_rules! exit_unobserved {
 #[cfg(target_os = "macos")]
 pub(crate) const EXIT_CONSEQUENCE: &str = exit_unobserved!();
 
-/// What is left undone when an [`open`] cannot go ahead, for the errors it returns: the one open
+/// What is left undone when an [`open_with`] cannot go ahead, for the errors it returns: the one open
 /// serves every act on the process.
 #[cfg(unix)]
 pub(crate) const OPEN_CONSEQUENCE: &str = concat!(exit_unobserved!(), " and no signal was sent");
@@ -157,7 +157,7 @@ impl From<Error> for OpenFailure {
 
 impl OpenFailure {
     /// The error [`Process::open`](crate::Process::open) documents: a failed call is
-    /// [`open_error`](linux::open::open_error), the rest as they are.
+    /// `open_error`, the rest as they are.
     pub(crate) fn into_open_error(self) -> Error {
         match self {
             #[cfg(target_os = "linux")]
@@ -167,7 +167,7 @@ impl OpenFailure {
     }
 }
 
-/// [`open`] through `kernel`: the one entry to the open, on every platform. The open checks `id`
+/// Open `id` through `kernel`: the one entry to the open, on every platform. It checks `id`
 /// through `kernel`, and the process it returns owns the same `kernel`, so every later read of it asks
 /// that one. The kernel is as long-lived as the process: a borrow (what the walks pass, of one kernel
 /// they open every member from) gives a process that lives inside the walk.

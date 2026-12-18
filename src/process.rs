@@ -150,7 +150,7 @@ impl Process {
 }
 
 /// The root of a tree walk that signals it through this handle. Never reaped by this handle, so
-/// nothing is sent by its pid on its word ([`RootState::unheld`](crate::signal::RootState::unheld)).
+/// nothing is sent by its pid on its word (`RootState::unheld`).
 impl crate::containment::Root for Process {
     fn pid(&self) -> u32 {
         self.id.pid()

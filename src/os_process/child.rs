@@ -55,7 +55,7 @@ pub(crate) trait OsChild: OsProcess {
     fn try_observe(&self) -> Result<TryObserveOutcome<'_>, Error>;
 
     /// Consume the exit record if there is one, once and without blocking: the end of the child's
-    /// handle, which is where every reap of a child happens. [`Reap::Running`] when there was
+    /// handle, which is where every reap of a child happens. [`Reap::Running`](crate::wait::exit_only::Reap::Running) when there was
     /// nothing to consume (the child has not exited, or a tracer holds its zombie).
     #[cfg(unix)]
     fn try_reap(&self) -> Result<crate::wait::exit_only::Reap, Error>;

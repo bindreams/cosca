@@ -53,7 +53,7 @@ fn preserve_env_flag(env: &[(OsString, OsString)]) -> OsString {
     flag
 }
 
-/// Build the full elevated argv. argv[0] is the injected ABSOLUTE `backend_path`.
+/// Build the full elevated argv. `argv[0]` is the injected ABSOLUTE `backend_path`.
 /// `env` MUST be [`sanitized_env`]'s `kept`. `pkexec` is told to run the program in the directory
 /// it is started in, as `sudo` and `doas` do unasked.
 pub(crate) fn build_argv(
@@ -625,7 +625,7 @@ impl PendingPassword {
 
 /// Outcome of a POSIX rewrite. `derived` is the command to spawn (the backend wrapper, or
 /// — when already elevated — the sanitized original). `password_write` is delivered after spawn.
-/// `backend_path` is the resolved argv[0] the spawn arm passes to `remap_derived_spawn_error`
+/// `backend_path` is the resolved `argv[0]` the spawn arm passes to `remap_derived_spawn_error`
 /// (`None` when no backend wraps the child, i.e. already elevated).
 pub(crate) struct PosixRewrite {
     pub derived: Command,
