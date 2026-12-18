@@ -212,6 +212,7 @@ fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
         cmd.stdin(stdin).expect("stdin");
         let mut child = cmd.spawn().expect("spawn");
         let pid = child.pid();
+        let exit = crate::test_child::ExitGuard::new(Some(writer), child.id().expect(crate::test_child::IDENTITY_READ));
         child.proc.script_over(|f| {
             f.signals([Err(io::Error::new(io::ErrorKind::PermissionDenied, REFUSED))])
                 .reaps([look])
@@ -233,8 +234,7 @@ fn a_not_started_resumes_teardown_says_every_failure_in_its_one_warn() {
         for part in [format!("child {pid}"), REFUSED.to_owned(), said.to_owned()] {
             assert!(warns[0].contains(&part), "{said}: the warn names {part:?}: {warns:#?}");
         }
-        // The blocker exits on EOF.
-        drop(writer);
+        drop(exit);
     }
 }
 
