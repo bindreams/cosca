@@ -465,7 +465,7 @@ pub(crate) fn register_alone<R>(cmd: &mut std::process::Command, add: impl FnOnc
 /// Linux: `/bin/sh -c script`, spawned through the ordinary spawn's own entry ([`super::fork_spawn::start`]) with
 /// `steps` as the child's steps, in this process's environment. The spawn's error is the `io::Error` of its errno.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn spawn_sh(script: &str, steps: &mut InChild) -> io::Result<super::fork_spawn::Started> {
+pub(super) fn spawn_sh(script: &str, steps: InChild) -> io::Result<super::fork_spawn::Started> {
     spawn_sh_placed(script, steps, None)
 }
 
@@ -473,7 +473,7 @@ pub(super) fn spawn_sh(script: &str, steps: &mut InChild) -> io::Result<super::f
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn spawn_sh_placed(
     script: &str,
-    steps: &mut InChild,
+    steps: InChild,
     leaf: Option<&mut crate::containment::cgroup::CgroupLeaf>,
 ) -> io::Result<super::fork_spawn::Started> {
     let mut cmd = crate::Command::new();
@@ -490,7 +490,7 @@ pub(super) fn spawn_sh_placed(
             placement: leaf,
             refusing_placement: false,
         },
-        &lock,
+        lock,
     )
     .map_err(|failure| failure.expect_not_started().into_io())
 }

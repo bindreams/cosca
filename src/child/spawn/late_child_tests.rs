@@ -592,6 +592,7 @@ fn abandon_as(elevation: Option<ElevationReport>, fake: &FakeProcess, pid: u32) 
         mode: None,
         is_root: true,
         marker: None,
+        marker_failure: None,
         kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
     };
     let error = crate::error::Error::Io(std::io::Error::other("the late child was not adopted"));

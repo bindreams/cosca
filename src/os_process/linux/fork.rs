@@ -93,7 +93,6 @@ const CLONE_VFORK: u64 = 0x4000;
 ///
 /// [`spawn_lock`]: crate::child::spawn::spawn_lock
 pub(crate) unsafe fn fork_with_pidfd(kind: CloneKind) -> Result<Fork, i32> {
-    #[cfg(any(test, debug_assertions))]
     debug_assert!(
         crate::child::spawn::spawn_lock_held_by_this_thread(),
         "a fork runs under spawn_lock"

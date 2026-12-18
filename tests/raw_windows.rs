@@ -586,12 +586,11 @@ fn uncontained_raw_child_has_no_containment() {
 /// post-fix code apart (both fail `NotFound`, for different reasons).
 ///
 /// That process cannot be THIS test process, though: it cannot mutate its own cwd under
-/// `cosca::test_spawn_lock()` while it also calls `cosca::Command::spawn()`, because that spawn
-/// takes the exact same non-reentrant mutex internally (see `tests/common/locked.rs`'s
-/// docs and `src/test_child.rs`) — holding the guard across the
-/// call self-deadlocks the test process forever. Instead, this test plants the decoy in a tempdir
-/// and spawns the `cosca_testbin` helper's `report-bare-argv0-cwd-spawn` mode via one ordinary,
-/// single-level `cosca::Command::spawn()` call, passing the decoy directory as an argument. THAT
+/// `cosca::spawn_lock()` while it also calls `cosca::Command::spawn()`, because that spawn
+/// takes the exact same non-reentrant mutex internally — holding the guard across the call panics.
+/// Instead, this test plants the decoy in a tempdir and spawns the `cosca_testbin` helper's
+/// `report-bare-argv0-cwd-spawn` mode via one ordinary, single-level `cosca::Command::spawn()` call,
+/// passing the decoy directory as an argument. THAT
 /// helper process — a fresh, isolated process with its own cwd and no lock contention with this
 /// one — does the chdir and the vulnerable/fixed spawn itself, and reports the outcome on stdout.
 ///

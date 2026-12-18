@@ -1,7 +1,8 @@
 //! The link's system calls: its sockets and descriptors.
 //!
 //! Every descriptor is created `CLOEXEC`. macOS cannot do it atomically, so creation runs under
-//! `spawn_lock`: a cosca spawn never inherits one, though a spawn outside cosca can.
+//! `spawn_lock`: a cosca spawn never inherits one, but a program started without cosca can: see
+//! [`spawn_lock`](crate::spawn_lock).
 
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::{AsFd, BorrowedFd};

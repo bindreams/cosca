@@ -37,8 +37,8 @@
 //!   below.
 //! - The ends are inheritable between the mark and the close. Another spawner in this process
 //!   that passes `bInheritHandles` TRUE with no list (an application's or library's own
-//!   `CreateProcessW`) can take them in that window: `spawn_lock` orders cosca's spawns only
-//!   ([Raymond Chen, 2026]). His remedy, which cosca does not adopt, keeps the handles
+//!   `CreateProcessW`) can take them in that window unless its caller holds
+//!   `cosca::spawn_lock` ([Raymond Chen, 2026]). His remedy, which cosca does not adopt, keeps the handles
 //!   non-inheritable here, duplicates them into a helper process, and creates the child with
 //!   that helper as its parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`).
 //!
@@ -173,12 +173,13 @@ pub(crate) fn spawn_raw(
 
     // UNDER THE LOCK: mark the listed child ends inheritable, spawn, then CLOSE the child ends and
     // the attribute list BEFORE the guard releases on EVERY path.
-    let spawned = {
+    let spawned = without_error_box(|off| {
         let _guard = spawn_lock();
         // Rebound after the guard: locals drop in reverse order, so on success, an error or a panic
         // the inheritable ends close before the lock is released.
         let (_child_ends, mut startup) = (child_ends, startup);
         spawn_step(
+            off,
             &all_handles,
             &app_name,
             &mut cmdline,
@@ -188,7 +189,7 @@ pub(crate) fn spawn_raw(
             flags,
             *cmd.flags_request(),
         )
-    };
+    });
     let (proc, pid) = spawned.not_started()?;
 
     // Identity read + attach BEFORE building `Child`, with the SAME kill+reap teardown as the std
@@ -473,6 +474,7 @@ fn child_ops(ops: &[EnvOp], marker_env: bool) -> Vec<EnvOp> {
     reason = "mirrors CreateProcessW's own parameter list plus the request its failure is classified against"
 )]
 fn spawn_step(
+    off: &proc::ErrorBoxOff,
     handles: &[HANDLE],
     app: &[u16],
     cmdline: &mut [u16],
@@ -498,7 +500,7 @@ fn spawn_step(
     // See [`target`] for why NULL is a security boundary and not a convenience. `env` is
     // non-optional for the same reason: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
-    proc::without_error_box(|off| proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags))
+    proc::create_process(off, Some(app), cmdline, si, Some(env), cwd, flags)
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 

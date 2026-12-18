@@ -27,6 +27,52 @@ fn teardown_unlinks_before_the_final_drain() {
     assert_eq!(queued.read_byte(), Some(b'N'), "the backlog is answered N");
 }
 
+/// Drops a link whose start is pending while this thread holds `spawn_lock`, in `drop_it`. Returns the
+/// message of the panic that came out of it, and the start state it left.
+#[cfg(target_os = "macos")]
+fn dropped_under_the_spawn_lock(drop_it: fn(super::super::ShimLink)) -> (String, StartState) {
+    let Rig {
+        link,
+        probe: _probe,
+        events: _events,
+        tmp: _tmp,
+    } = Rig::new();
+    let shared = std::sync::Arc::clone(&link.shared);
+    let dir = link.dir().to_owned();
+    let guard = crate::spawn_lock();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop_it(link)))
+        .expect_err("a panic comes out of the drop");
+    let start = shared.observe().start;
+    drop(guard);
+    assert!(!dir.exists(), "the private directory is removed");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .expect("the panic has a message");
+    (message, start)
+}
+
+/// Mutants: the lock is checked before the start is refused, which leaves it `Pending`; the directory is left.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_drop_under_the_spawn_lock_refuses_the_start_and_panics() {
+    let (message, start) = dropped_under_the_spawn_lock(drop);
+
+    assert_eq!(start, StartState::Refused);
+    assert!(message.contains("spawn_lock re-entered"), "{message}");
+}
+
+/// Mutant: the check panics here too, which aborts the process.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_drop_under_the_spawn_lock_keeps_the_panic_under_way() {
+    let (message, start) = dropped_under_the_spawn_lock(|_link| panic!("the first panic"));
+
+    assert_eq!(start, StartState::Refused);
+    assert_eq!(message, "the first panic");
+}
+
 #[skuld::test]
 fn wait_then_drop_does_not_report_shim_lost() {
     let rig = Rig::new();

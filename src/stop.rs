@@ -245,9 +245,12 @@ use crate::error::Error;
 /// itself. That is a broken contract of the program, not a refusal, so it is a panic in every build
 /// profile.
 ///
-/// The check is the first thing the proxy route does, before it looks at whether the child has exited,
-/// so the missing call shows by the route alone and not by the child's timing. It does not panic for a stop
-/// that starts no copy of this program: a child on our console (which gets the direct send or its refusal),
+/// Also panics when the stop would start a proxy, this program or the named executable, on a thread that holds the
+/// guard of [`spawn_lock`](crate::spawn_lock).
+///
+/// Both checks are the first things the proxy route does, before it looks at whether the child has exited,
+/// so the mistake shows by the route alone and not by the child's timing. The missing call does not panic for a
+/// stop that starts no copy of this program: a child on our console (which gets the direct send or its refusal),
 /// a child cosca did not create or one without an identity, and a command that sets
 /// `Command::ctrl_proxy(CtrlProxy::Executable(..))`. Call `cosca::init_helpers()` first thing in `main`, or
 /// set the `Executable` proxy to the `cosca-ctrl-proxy` executable. Other platforms have no proxy and
@@ -651,6 +654,9 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// Panics when this call would start this program as the proxy and `init_helpers` was never called; see
 /// [`default`](crate::stop::default#panics) for the condition.
+///
+/// Also panics when it would start a proxy, this program or the named executable, on a thread that holds the guard
+/// of [`spawn_lock`](crate::spawn_lock).
 #[cfg(windows)]
 pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -> Result<(), Error> {
     crate::child::graceful::shutdown::run_ready(proxy::send(

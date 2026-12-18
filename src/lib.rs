@@ -242,12 +242,12 @@
 //! `Command::ctrl_proxy`. A Windows stop that would start the host as the proxy panics in a host that did
 //! neither; see [`stop::default`](stop::default#panics).
 //!
-//! # Windows: handles another spawner can take
+//! # Programs started without cosca
 //!
-//! A cosca spawn marks the child's pipe ends inheritable and closes them again under a lock that
-//! orders cosca's own spawns only. A `CreateProcessW` elsewhere in the process with `bInheritHandles`
-//! TRUE and no handle list (`std::process::Command`, another crate) can inherit those ends in that
-//! window. Its child then holds a pipe end, so the pipe never reaches EOF while that child lives.
+//! On macOS and Windows, a program this process starts without cosca while a cosca spawn runs on another
+//! thread can inherit that spawn's pipe ends: see [`spawn_lock`].
+//!
+//! ## Windows: what a child of cosca inherits
 //!
 //! What a child of a cosca spawn inherits from this process, by route. Spawning suspended, and a spawn
 //! from async code, take the same routes.
@@ -329,34 +329,15 @@ pub use init::init_helpers_with_test_hooks;
 pub use init::{helpers_initialized, init_helpers};
 
 mod child;
+pub use child::spawn::{spawn_lock, SpawnLockGuard};
 pub use child::{Child, SuspendMode, SuspendedChild, Suspension, Unreaped};
 
 mod pipe;
 pub use pipe::{PipeReader, PipeWriter};
 
-// Lets `tests/common/locked.rs`, which names `cosca::test_spawn_lock`, compile into the lib's tests.
+// Lets files of `tests/common` that name `cosca::` (`locked.rs`, `raw_spawn.rs`) compile into the lib's tests.
 #[cfg(test)]
 extern crate self as cosca;
-
-/// Test-only: the same process-wide lock production spawns take internally
-/// (`child::spawn::spawn_lock`), exposed so this crate's OWN integration tests
-/// (`tests/*.rs`, a separate compilation unit that cannot name a `pub(crate)` item) can
-/// serialize a raw `std::process::Command` spawn against it too — closing the same
-/// fork-bystander-inherits-a-live-marker window `containment::fdmarker`'s module docs
-/// describe, for a raw spawn that bypasses `cosca::Command` entirely. `#[doc(hidden)]`: not
-/// public API, present only for this crate's own `tests/` binaries to link against.
-///
-/// Returns a guard: hold it for the raw spawn. Re-taking the lock on the same thread (a
-/// `cosca::Command::spawn` under it, say) panics under `debug_assertions` instead of deadlocking.
-#[doc(hidden)]
-pub fn test_spawn_lock() -> TestSpawnLockGuard {
-    TestSpawnLockGuard(child::spawn::spawn_lock())
-}
-
-/// Holds [`test_spawn_lock`]'s lock until dropped.
-#[doc(hidden)]
-#[must_use = "if unused the spawn lock is released immediately; bind the guard for the whole window"]
-pub struct TestSpawnLockGuard(#[allow(dead_code, reason = "held only for its Drop")] child::spawn::SpawnLockGuard);
 
 mod command;
 // Not cfg-gated: keeping the policy platform-independent is what makes it testable from any host.

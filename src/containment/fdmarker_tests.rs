@@ -9,7 +9,7 @@
 //! another thread would leak it into an unrelated child); never key a log assertion on the
 //! shared pid alone (every test shares it) — key on the marker handle; and every test that
 //! calls `install()` (opening a write-end fd this process holds, CLOEXEC or not) holds
-//! `test_spawn_lock()` for its WHOLE body, WHETHER OR NOT that test itself goes on to spawn.
+//! `crate::spawn_lock()` for its WHOLE body, WHETHER OR NOT that test itself goes on to spawn.
 //! The exposure is not "this test's own fork races its own write end" — it is "ANY sibling
 //! test's fork, anywhere in this shared process, can land while THIS test's write end happens
 //! to be open" — so the guard is owed by every test that opens one, not only the ones that also
@@ -17,21 +17,7 @@
 //! is open, transiently inheriting it; if that sibling is mid-`hard_kill()`/`holders()` at that
 //! exact moment, its sweep would find and SIGKILL the bystander child.
 //!
-//! `test_spawn_lock()` is `crate::child::spawn::spawn_lock()` ITSELF, not a private mutex — a
-//! separate lock would only serialize these tests against each other, not against every OTHER
-//! fork in the same test binary. `cosca::Command::spawn()` (used by tests throughout this
-//! crate) already takes `spawn_lock()` internally, so reusing it here gets those tests'
-//! serialization for free.
-//!
-//! This reuse is what makes the guard effective crate-wide, not just within this module:
-//! `crate::test_child::spawn_a_process_that_exits` (used by unrelated tests, e.g.
-//! `identity/persist_tests.rs`) and every other `--lib`-binary fork site that could race a
-//! marker-holding test here also take `spawn_lock()` around their own
-//! `std::process::Command::spawn()`/`.output()` calls, for exactly the reason the paragraph
-//! above states: any of those forking while THIS module's tests hold a marker write end open
-//! could otherwise transiently inherit it, and a
-//! concurrently-running `hard_kill()`/`holders()` scan in THIS module could then find and
-//! SIGKILL that bystander.
+//! The lock excludes every cosca spawn, and every raw spawn of this test binary takes it too.
 
 use crate::test_child::{await_member_ready, member_command};
 use crate::test_groups::{setuid, Group};
@@ -73,15 +59,6 @@ fn reading_through(
 
 fn all_pids() -> Vec<crate::identity::RawPid> {
     crate::containment::enumerate::snapshot(&crate::identity::HostKernel).0
-}
-
-/// See the module docs above: held for the WHOLE body of every test that both installs a
-/// marker and spawns a real child, so no such test's fork can land inside another's marker
-/// window when trials overlap (`--nocapture` with `--test-threads` > 1). Delegates to the SAME lock production code
-/// uses, not a private one, so it also excludes every other cosca-originated spawn elsewhere
-/// in this test binary.
-fn test_spawn_lock() -> crate::child::spawn::SpawnLockGuard {
-    crate::child::spawn::spawn_lock()
 }
 
 // No standalone layout test: the layout is guarded at compile time by the
@@ -308,7 +285,7 @@ fn the_marker_fd_is_chosen_clear_of_reserved_child_fds_stdio_and_the_conventiona
 /// spawning, only on the write end being open while ANY sibling test forks.
 #[skuld::test]
 fn install_places_the_marker_above_every_reserved_child_fd() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let reserved = [3, 4, 5, 6, 7, 8, 9, 10];
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &reserved).expect("install");
@@ -323,7 +300,7 @@ fn install_places_the_marker_above_every_reserved_child_fd() {
 /// mapping on the number the marker would naturally have taken, and must still be a holder.
 #[skuld::test]
 fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     use crate::child::spawn::fd_map;
     use std::collections::BTreeMap;
 
@@ -371,7 +348,7 @@ fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
 /// must not be — it hands the write end away, so it is never a member of its own tree.
 #[skuld::test]
 fn install_hands_the_marker_to_the_child_and_keeps_the_supervisor_out() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c")
         .arg("echo $$; read _ignored")
@@ -419,7 +396,7 @@ fn install_hands_the_marker_to_the_child_and_keeps_the_supervisor_out() {
 /// too makes that bystander unable to satisfy or spoil the assertion.
 #[skuld::test]
 fn a_child_holding_a_non_cloexec_marker_produces_no_exec_warning() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     crate::log_capture::install();
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c")
@@ -511,7 +488,7 @@ fn a_cloexec_holder_is_reported_and_warned_about() {
 /// to run while the descriptor is still open, not merely likely to.
 #[skuld::test]
 fn a_child_that_closes_the_marker_leaves_the_holder_set() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = high_fd_shell();
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
@@ -581,7 +558,7 @@ fn a_child_that_closes_the_marker_leaves_the_holder_set() {
 fn each_install_failure_arm_fails_and_says_which_step_failed() {
     use super::fault::{set_fault, Fault};
     // `install` makes its pipe under `spawn_lock`, as a spawn does.
-    let _spawn_lock = test_spawn_lock();
+    let _spawn_lock = crate::spawn_lock();
     for (fault, marker) in [
         (Fault::Pipe, "fd marker: pipe() failed"),
         (Fault::Place, "fd marker: could not place the marker descriptor"),
@@ -640,7 +617,7 @@ fn the_kill_filter_excludes_this_process_and_pid_one() {
 /// backgrounding idiom), so only `hard_kill()` can end it.
 #[skuld::test]
 fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/bin/sh");
     // `cat` inherits the marker across sh's fork and its own exec; `echo $!` publishes it.
     cmd.arg("-c")
@@ -727,7 +704,7 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
 /// test writes to it AFTER `hard_kill()` returns.
 #[skuld::test]
 fn hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = high_fd_shell();
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
@@ -793,7 +770,7 @@ fn hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep() {
 /// whole reason no separate liveness check is needed — see the function's doc).
 #[skuld::test]
 fn pid_is_live_group_member_confirms_membership_and_rejects_mismatch_or_death() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     #[allow(
         clippy::disallowed_methods,
         reason = "the test holds spawn_lock for its whole body via `_serialize`"
@@ -875,7 +852,7 @@ fn high_fd_shell() -> std::process::Command {
 /// it.
 #[skuld::test]
 fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_member() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     crate::log_capture::install();
 
     let mut p_cmd = member_command(0); // pgid == P's own pid.
@@ -1000,7 +977,7 @@ fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_
 fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
     use std::os::unix::process::ExitStatusExt;
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
 
     let mut p_cmd = member_command(0); // pgid == P's own pid.
     let prepared = install_on(&mut p_cmd, &[]).expect("install the marker on P");
@@ -1052,7 +1029,7 @@ fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
 fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
     use crate::identity::{FakeKernel, HostKernel};
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (holder, prepared) = held_child();
     let pid = holder.id();
     let kernel = FakeKernel::over(&HostKernel)
@@ -1093,7 +1070,7 @@ fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
 /// on, not quietly skip past.
 #[skuld::test]
 fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
     let marker = super::Marker::new(prepared, inert_root(), None);
@@ -1128,7 +1105,7 @@ fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
 /// marker) is what opens the gate for the re-fire.
 #[skuld::test]
 fn a_refired_group_signal_that_fails_again_keeps_both_failures() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut p_cmd = member_command(0); // pgid == P's own pid.
     let prepared = install_on(&mut p_cmd, &[]).expect("install marker on P");
     #[allow(
@@ -1228,7 +1205,7 @@ fn a_sweep_that_failed_twice_leads_with_the_groups_failure() {
 /// Mutant: the count includes an identity already in `seen`.
 #[skuld::test]
 fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/bin/sh");
     // `cat` inherits the marker across sh's fork; `echo $!` publishes it, and `wait` keeps `sh` alive.
     cmd.arg("-c")
@@ -1281,7 +1258,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
 /// pass is the ONLY source of `incomplete` — no real process is signalled by this test at all.
 #[skuld::test]
 fn hard_kill_reports_err_on_a_genuinely_blind_pass() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
     // The write end closes with the command: pass 1 finds the root, so a second, seeing pass
@@ -1318,7 +1295,7 @@ fn hard_kill_reports_err_on_a_genuinely_blind_pass() {
 /// recorded before the root is proved.
 #[skuld::test]
 fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     crate::log_capture::install();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
@@ -1363,7 +1340,7 @@ fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
 #[skuld::test]
 fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
     let bystander = crate::test_child::blocker();
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
     drop(cmd);
@@ -1394,7 +1371,7 @@ fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
 #[skuld::test]
 fn a_holders_only_pass_is_complete_though_the_snapshot_is_denied_a_parent() {
     let bystander = crate::test_child::blocker();
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
     drop(cmd);
@@ -1429,7 +1406,7 @@ fn a_pass_with_a_child_that_cannot_be_read_does_not_signal_it_and_is_incomplete(
     use std::io::Read as _;
     use std::os::unix::process::ExitStatusExt as _;
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = install_on(&mut cmd, &[]).expect("install");
     drop(cmd);
@@ -1495,7 +1472,7 @@ fn a_pass_with_a_child_that_cannot_be_read_does_not_signal_it_and_is_incomplete(
 }
 
 /// A [`member_command`] child that holds a marker installed on it, with the marker's parts. The caller
-/// holds `test_spawn_lock()` for its whole body.
+/// holds `crate::spawn_lock()` for its whole body.
 fn held_child() -> (std::process::Child, super::PreparedMarker) {
     let mut cmd = member_command(0);
     let prepared = install_on(&mut cmd, &[]).expect("install the marker on the child");
@@ -1518,7 +1495,7 @@ fn held_child() -> (std::process::Child, super::PreparedMarker) {
 /// signals it; the snapshot reads through `HostKernel`: the row is left.
 #[skuld::test]
 fn a_holder_its_kernel_cannot_read_is_not_signalled_and_the_sweep_is_incomplete() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (holder, prepared) = held_child();
     let pid = holder.id();
     let kernel = std::sync::Arc::new(crate::identity::unreadable_anchor(pid));
@@ -1554,7 +1531,7 @@ fn a_holder_its_kernel_cannot_read_is_not_signalled_and_the_sweep_is_incomplete(
 fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kernel() {
     use crate::identity::{FakeKernel, HostKernel};
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (member, prepared) = held_child();
     let pid = member.id();
     let root = crate::identity::ProcessId::of(pid)
@@ -1591,7 +1568,7 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
 fn a_holders_kill_reads_its_identity_through_the_markers_kernel() {
     use crate::identity::{FakeKernel, HostKernel};
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (holder, prepared) = held_child();
     let pid = holder.id();
     let id = crate::identity::ProcessId::of(pid)
@@ -1631,7 +1608,7 @@ fn a_holders_kill_reads_its_identity_through_the_markers_kernel() {
 fn a_markers_kill_waits_through_the_kernel_the_marker_holds() {
     use crate::identity::{FakeKernel, HostKernel, Key, ProcessId, UniqRead};
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let member = ProcessId::from_parts_for_test(999_999, Key::for_test(1));
     let kernel =
         std::sync::Arc::new(FakeKernel::over(&HostKernel).on_unique_info(member.pid(), UniqRead::Refused(libc::EPERM)));
@@ -1739,7 +1716,7 @@ fn host_kernel() -> crate::identity::SpawnKernel {
 /// Mutant: the refusal folds into `Sent { result: Err(..) }`, which `graceful_shutdown_tree` holds for.
 #[skuld::test]
 fn a_terminate_whose_group_cannot_be_signalled_says_nothing_was_sent() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let marker = marker_without_holders(inert_root(), Some(0), host_kernel());
     let root = crate::test_support::stated_root::StatedRoot::unreaped();
     match marker.terminate_tree(Some(&root), crate::containment::TreeStop::default()) {
@@ -1755,7 +1732,7 @@ fn a_terminate_whose_group_cannot_be_signalled_says_nothing_was_sent() {
 /// Mutant: `NotSent` carries the group's refusal alone, dropping the members the pass could not reach.
 #[skuld::test]
 fn a_terminate_that_sent_nothing_keeps_the_members_it_could_not_reach() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let root_id = inert_root();
     let marker = marker_without_holders(
         root_id,
@@ -1792,7 +1769,7 @@ fn a_terminate_that_sent_nothing_keeps_the_members_it_could_not_reach() {
 #[skuld::test]
 fn a_group_send_that_fails_while_a_holder_is_signalled_is_sent() {
     use std::os::unix::process::ExitStatusExt;
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let mut holder_cmd = member_command(0);
     let prepared = install_on(&mut holder_cmd, &[]).expect("install the marker on the holder");
     #[allow(
@@ -1830,7 +1807,7 @@ fn a_holders_only_terminate_that_finds_no_holder_sent_nothing() {
     use crate::signal::RootState;
     use crate::stop::SendOutcome;
 
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let unpinned = crate::test_support::stated_root::StatedRoot::with_state(4242, || RootState::Unpinned);
     let marker = marker_without_holders(
         crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1)),
@@ -1910,7 +1887,7 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
 /// root's number: the walk always, and the group only when the mode made one.
 #[skuld::test]
 fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let reaped = crate::test_support::stated_root::StatedRoot::with_state(4242, || crate::signal::RootState::Reaped);
     let skipped = |marker| {
         let kill = crate::containment::Tree::contained(crate::containment::Mechanism::Marker(marker))

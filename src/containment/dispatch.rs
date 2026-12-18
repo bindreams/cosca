@@ -27,6 +27,10 @@ pub(crate) struct Prepared {
     /// (which degrades to the process group, or the tree walk for `TreeWalk`).
     #[cfg(target_os = "macos")]
     pub marker: Option<crate::containment::fdmarker::PreparedMarker>,
+    /// Why a root that wanted a marker has none, in any mode but `Strongest`: owed to
+    /// [`warn_if_unmarked`](Prepared::warn_if_unmarked), because `prepare` runs under `spawn_lock` and must not log.
+    #[cfg(target_os = "macos")]
+    pub marker_failure: Option<Error>,
     /// What the creation-flag word this spawn passed to `CreateProcessW` says about the child's console,
     /// and whether this process had one. Set by whichever backend chose that word, so the derivation reads
     /// what the OS was actually given.
@@ -86,6 +90,18 @@ pub(crate) enum GroupUnkilled {
 }
 
 impl Prepared {
+    /// macOS: says at `warn`, once, that this spawn's marker could not be installed, if it could not. For
+    /// the spawn to call with `spawn_lock` released and no child started.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn warn_if_unmarked(&mut self) {
+        if let Some(e) = self.marker_failure.take() {
+            log::warn!(
+                "{report}; falling back to the pre-existing containment channel for this mode",
+                report = crate::error::Report(&e)
+            );
+        }
+    }
+
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
     /// placement report on.
     #[cfg(target_os = "linux")]
@@ -1682,6 +1698,8 @@ pub(crate) fn prepare(
             unplaceable: None,
             #[cfg(target_os = "macos")]
             marker: None,
+            #[cfg(target_os = "macos")]
+            marker_failure: None,
             #[cfg(windows)]
             console,
             #[cfg(windows)]
@@ -1791,20 +1809,14 @@ pub(crate) fn prepare(
     // does not). `marker_wanted` gates on root/mode/suppression. A failed install fails a
     // `Strongest` spawn; every other mode degrades to the mechanism the marker outranks.
     #[cfg(target_os = "macos")]
-    let marker = if crate::containment::fdmarker::marker_wanted(mode, is_root, marker_suppressed) {
+    let (marker, marker_failure) = if crate::containment::fdmarker::marker_wanted(mode, is_root, marker_suppressed) {
         match crate::containment::fdmarker::install(steps, reserved_fds, kernel) {
-            Ok(marker) => Some(marker),
+            Ok(marker) => (Some(marker), None),
             Err(e) if mode.is_some_and(ContainMode::is_strict) => return Err(e),
-            Err(e) => {
-                log::warn!(
-                    "{report}; falling back to the pre-existing containment channel for this mode",
-                    report = crate::error::Report(&e)
-                );
-                None
-            }
+            Err(e) => (None, Some(e)),
         }
     } else {
-        None
+        (None, None)
     };
 
     // Windows: stop the child inheriting this process's std handles. Contained spawns only, and
@@ -1829,6 +1841,8 @@ pub(crate) fn prepare(
         unplaceable: None,
         #[cfg(target_os = "macos")]
         marker,
+        #[cfg(target_os = "macos")]
+        marker_failure,
         #[cfg(windows)]
         console,
         #[cfg(windows)]

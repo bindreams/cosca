@@ -53,6 +53,7 @@ pub(super) async fn on_pool<R: Send + 'static>(
     what: &'static str,
     run: impl FnOnce(&mut Command) -> R + Send + 'static,
 ) -> Result<R, Unjoined> {
+    crate::child::spawn::assert_spawn_lock_not_held();
     let hop = Hop::enter(what)?;
     let mut moved = std::mem::take(cmd);
     let (moved, made) = hop

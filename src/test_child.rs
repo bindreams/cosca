@@ -2324,8 +2324,8 @@ pub(crate) const PATH_TOOL_EXIT: i32 = 22;
 ///
 /// Each write is serialized against every other spawn's `fork` and the guard dropped before the
 /// caller's spawn: a `fork` while a script's writable descriptor is open leaves the forked child
-/// holding it until it execs, and `execve` of that script then fails with `ETXTBSY`. The lock is
-/// not reentrant, so holding it across a `spawn()` would deadlock.
+/// holding it until it execs, and `execve` of that script then fails with `ETXTBSY`. A cosca
+/// spawn under the lock panics.
 #[cfg(unix)]
 pub(crate) fn cwd_and_path_tools() -> (tempfile::TempDir, tempfile::TempDir) {
     use std::os::unix::fs::PermissionsExt;

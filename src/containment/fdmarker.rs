@@ -26,13 +26,10 @@
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` drops it unless the fd is passed to
 //! `posix_spawn_file_actions_addinherit_np`. Elevation wrappers drop it too: `sudo` closes
 //! every descriptor >= 3 by default (`closefrom`), which is why the marker is not installed on
-//! an elevation-derived spawn. A concurrent, unrelated `fork()` in THIS process — outside
-//! cosca's own spawn path, which serialises itself via `spawn_lock` and drops its
-//! supervisor-side copy before releasing that lock, fully excluding every OTHER cosca spawn —
-//! can still transiently inherit the marker write end into its own not-yet-`exec`'d child,
-//! since `fork()` copies the whole fd table regardless of `FD_CLOEXEC` (that flag only takes
-//! effect at THAT child's own `exec`). This residual cannot be closed to zero: no local code
-//! change can control a third party's fork timing in the same process.
+//! an elevation-derived spawn.
+//!
+//! A program started in THIS process outside cosca while a spawn makes its marker can inherit the write end,
+//! and is then a holder like any other: see [`spawn_lock`](crate::spawn_lock).
 //!
 //! **A tree member that `exec`s a setuid binary, or otherwise changes credentials, becomes
 //! unqueryable via `PROC_PIDLISTFDS` (`EPERM`).** If the ppid-walk channel can still place it as
@@ -416,10 +413,10 @@ pub(crate) struct PreparedMarker {
 ///
 /// The step clears `FD_CLOEXEC` on the descriptor **in the forked child only**, so the
 /// supervisor's copy stays CLOEXEC and is never inherited by a concurrent, unrelated spawn's
-/// EXEC'D process image. `steps`, then the `Command` it is registered on, own the write end until
-/// that `Command` drops, so the CALLER must drop it promptly after `.spawn()` returns to bound the
-/// (documented, non-zero) window where a concurrent `fork()` in this process could see this fd
-/// before its own `exec`; see the module docs.
+/// EXEC'D process image once it is marked. `steps`, then the `Command` it is registered on, own the
+/// write end until that `Command` drops, so the CALLER must drop it promptly after `.spawn()` returns
+/// to bound the (documented, non-zero) window where a concurrent `fork()` in this process could see
+/// this fd before its own `exec`; see the module docs.
 ///
 /// `Err` on any failure: [`Error::Containment`] naming the step that failed, with the OS error that
 /// failed it as its source. Nothing is logged here: [`ContainMode::Strongest`] returns it, and any
@@ -662,7 +659,7 @@ pub(crate) mod fault {
         });
     }
 
-    /// The fallback line `prepare` logs for a failed `install` (`"fd marker: pipe() failed"`, etc.)
+    /// The fallback line `Prepared::warn_if_unmarked` logs for a failed `install` (`"fd marker: pipe() failed"`, etc.)
     /// carries no per-call discriminator — there is no handle yet to key on, since `install` hasn't
     /// succeeded. A test asserting on that literal text via `log_capture` (`dispatch_tests.rs`'s
     /// `a_failed_marker_install_leaves_prepare_without_one_unless_strongest`) could otherwise be

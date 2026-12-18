@@ -102,6 +102,9 @@ pub enum Containment {
     /// `detach()` a write raises `SIGPIPE` instead. A spawn elevated THROUGH a `sudo`/`doas`/
     /// `pkexec` wrapper never reports this variant, since that wrapper closes every descriptor
     /// >= 3 before exec; an already-elevated caller's spawn has no such wrapper and can.
+    ///
+    /// A program started without cosca during the spawn can inherit the marker too: see
+    /// [`spawn_lock`](crate::spawn_lock).
     FdMarker,
     /// Identity-aware descendant enumeration at teardown. Misses reparented orphans, and the children
     /// of a parent that exits during the call, the root included. It names the

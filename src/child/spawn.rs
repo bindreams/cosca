@@ -84,6 +84,7 @@ fn spawn_over(
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
+    assert_spawn_lock_not_held();
     // Once, before the routes split (elevated or not, then the backends): routes whose search reads
     // no pair would otherwise skip the check.
     ensure_child_pairs(cmd)?;
@@ -639,6 +640,7 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     policy: SpawnPolicy,
     kernel: K,
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
+    assert_spawn_lock_not_held();
     debug_assert!(!cmd.elevation_request().enabled, "a held spawn is never elevated");
     ensure_child_pairs(cmd)?;
     let kill_on_drop = cmd.kill_on_drop_flag();
@@ -664,8 +666,8 @@ trait Start {
     #[cfg(target_os = "linux")]
     const HOLDS: bool;
 
-    /// Linux: starts the child of `program` after `steps`, under `guard`, the spawn's `spawn_lock`. The
-    /// child's ends of its descriptors (`steps`) are closed before this returns.
+    /// Linux: starts the child of `program` after `steps`, cloned under `guard`, the spawn's `spawn_lock`.
+    /// The child's ends of its descriptors (`steps`) are closed, and the lock released, right after the clone.
     #[cfg(target_os = "linux")]
     fn start(
         self,
@@ -693,18 +695,12 @@ impl Start for Ordinary {
     fn start(
         self,
         program: &program::Program,
-        mut steps: in_child::InChild,
+        steps: in_child::InChild,
         kernel: crate::identity::SpawnKernel,
         on_failure: fork_spawn::OnFailure<'_>,
         guard: SpawnLockGuard,
     ) -> Result<(fork_spawn::Started, ()), SpawnFailure> {
-        let started = fork_spawn::start(program, &mut steps, kernel, on_failure, &guard);
-        // The child's ends of its pipes and fd-map sources close under the lock, started or not: a
-        // fork-without-exec on another thread would hold a copy of an end. The held spawn closes them
-        // itself right after its clone.
-        drop(steps);
-        drop(guard);
-        Ok((started?, ()))
+        Ok((fork_spawn::start(program, steps, kernel, on_failure, guard)?, ()))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -788,14 +784,14 @@ fn spawn_reported<S: Start>(
     // is widened on macOS to enclose `prepare` through `drop(std_cmd)`, closing that window
     // against every other cosca-originated spawn; `install`'s doc comment names the residual
     // (a spawn racing this one via a path outside cosca's own spawn functions) that no local
-    // code can close.
+    // code can close. It is let go in between only for a spawn that has no marker.
     #[cfg(target_os = "macos")]
     let (mut prepared, child, unique, parent_ends) = {
         let (prepared, spawned, first, parent_ends) = {
-            let _guard = spawn_lock();
+            let mut guard = spawn_lock();
             // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
             let parent_ends = resolve_into_std(&mut std_cmd, &mut steps, &fds).not_started()?;
-            let prepared = crate::containment::prepare(
+            let mut prepared = crate::containment::prepare(
                 &mut std_cmd,
                 &mut steps,
                 &cmd.contain_request(),
@@ -807,12 +803,20 @@ fn spawn_reported<S: Start>(
                 &kernel,
             )
             .not_started()?;
-            let report = report.open(&_guard).not_started()?;
+            if prepared.marker_failure.is_some() {
+                // Logged with the lock released and no child yet: the logger is the application's code, and may
+                // take the lock or panic. The lock can be let go here: there is no marker, and every descriptor made
+                // so far is close-on-exec.
+                drop(guard);
+                prepared.warn_if_unmarked();
+                guard = spawn_lock();
+            }
+            let report = report.open(&guard).not_started()?;
             steps.register(&mut std_cmd);
 
             #[allow(
                 clippy::disallowed_methods,
-                reason = "spawn_lock is held by `_guard`, taken at the top of this block"
+                reason = "spawn_lock is held by `guard`, which lives to the end of this block"
             )]
             let (spawned, first) = report.run(|| std_cmd.spawn().map_err(Error::Io), |c| Some(c.id()));
             drop(std_cmd);
@@ -827,8 +831,8 @@ fn spawn_reported<S: Start>(
             .not_started()?;
         (prepared, c, unique, parent_ends)
     };
-    // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone
-    // and the reads are under `spawn_lock`.
+    // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone is
+    // under `spawn_lock`, the reads are not.
     #[cfg(target_os = "linux")]
     let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
@@ -900,11 +904,14 @@ fn spawn_reported<S: Start>(
         // spawn against the raw backend's inheritable-handle window via the shared spawn lock: std's
         // own handle-inheritance marking must not overlap a raw spawn on another thread.
         let c = {
-            let lock = spawn_lock();
+            // Around the lock: it logs, and nothing may log under the lock.
+            let spawned = windows_raw::without_error_box(|off| {
+                let lock = spawn_lock();
+                windows_raw::spawn_std(&mut std_cmd, &lock, off)
+            })
+            .map_err(Error::Io);
             // Classified at the SYSCALL, not around the whole spawn: an access-denied from stdio
             // resolution or the post-spawn attach has nothing to do with a breakaway request.
-            let spawned = windows_raw::without_error_box(|off| windows_raw::spawn_std(&mut std_cmd, &lock, off))
-                .map_err(Error::Io);
             let spawned =
                 spawned.map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, *cmd.flags_request()));
             spawned.not_started()?
@@ -1381,52 +1388,114 @@ fn unwatched_child_fate(
     }
 }
 
-/// Serializes spawns against the process-global inheritable-handle window: on Windows both the std
-/// path and the raw `CreateProcessW` backend must mark child-side handles inheritable, spawn, then
-/// un-mark/close without a concurrent spawn inheriting them. Held across that window on both paths.
-/// It orders cosca's own spawns only: another spawner in the process that passes `bInheritHandles`
-/// TRUE with no handle list is not under it, and can take those handles while they are inheritable
-/// (see the module doc of `child::spawn::windows_raw`).
-/// **Poison-tolerant:** a panic mid-spawn must not wedge every future spawn, so a poisoned lock is
-/// recovered rather than propagated (the guarded data is unit — there is no invariant to protect).
-pub(crate) fn spawn_lock() -> SpawnLockGuard {
+/// Takes the lock every cosca spawn takes, so that a program this process starts without cosca does not
+/// inherit a cosca spawn's descriptors or handles.
+///
+/// A spawn through cosca takes it itself. Take it around a start made any other way
+/// (`std::process::Command`, a C library), and drop it once the program has started:
+///
+/// ```no_run
+/// use std::process::{Command, Stdio};
+///
+/// # fn main() -> std::io::Result<()> {
+/// let child = {
+///     let _guard = cosca::spawn_lock();
+///     Command::new("git").arg("--version").stdout(Stdio::piped()).spawn()?
+/// };
+/// let output = child.wait_with_output()?;
+/// # drop(output);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Call `spawn` under it, not `output` or `status`: those wait for the program to exit, and every cosca
+/// spawn in the process would wait too.
+///
+/// # What it prevents
+///
+/// - **macOS:** a new descriptor is inheritable until a second call marks it close-on-exec. A program
+///   started in between keeps it. With a pipe of a child's stdio, the pipe does not close until that
+///   program exits, so [`Command::output`] can hang. With the marker of a contained child
+///   ([`Containment::FdMarker`](crate::Containment::FdMarker)), the program counts as part of the child's
+///   tree, and is killed with it.
+/// - **Windows:** the child's pipe ends are inheritable while the child is created. A program started then
+///   by a `CreateProcessW` with `bInheritHandles` TRUE and no handle list keeps them, and the pipe does not
+///   close until it exits.
+/// - **Linux:** nothing. cosca's descriptors are close-on-exec from the moment they exist, so a program
+///   started there needs no guard. Do not rely on the guard to hold off a cosca spawn on Linux.
+///
+/// On macOS and Windows it works the other way too: a descriptor or handle of your own that is inheritable
+/// only while you hold the guard is not inherited by a child cosca starts.
+///
+/// # What it does not prevent
+///
+/// - Only starts made under the guard are covered. A library that starts programs on its own is not.
+/// - A cosca spawn on another thread may be unfinished while you hold the guard. The guard says only that
+///   none is at a point where a program started now could inherit its descriptors or handles.
+/// - A `fork` that never calls `exec` has a copy of every open descriptor, with the guard or without.
+/// - The lock belongs to one copy of cosca. Two incompatible versions in one program have two locks.
+///
+/// # Waiting
+///
+/// This blocks while a spawn on another thread holds the lock, which can last until that spawn's child has
+/// reached its `exec`. While you hold the guard, every cosca spawn in the process may wait for you, so do
+/// not wait for anything under it, above all not for a thread that spawns through cosca.
+///
+/// In async code, take the guard and start the program in one `tokio::task::spawn_blocking` closure, and do
+/// not hold the guard across an `.await`.
+///
+/// # Panics
+///
+/// Panics if this thread already holds the guard. So does every cosca spawn on a thread that holds it, and on
+/// Windows a stop that sends its console event through the proxy, whether or not the child still runs (see
+/// [`stop::default`](crate::stop::default)).
+///
+/// cosca writes no log message while a spawn of its own holds the lock, so a logger may take the guard or
+/// start a program, unless the thread that logs holds the guard already. The global allocator and, on
+/// macOS, `pthread_atfork` handlers do run while a cosca spawn holds it: they must do neither.
+pub fn spawn_lock() -> SpawnLockGuard {
     acquire_spawn_lock(|| {
         #[cfg(all(test, target_os = "macos"))]
         fault::spawn_lock_contended();
     })
 }
 
+// Nothing in cosca logs under this lock: a logger is the application's code, and may take it.
 static SPAWN_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Holds [`spawn_lock`]. Under `debug_assertions` (and in test builds) it also records that this
-/// thread holds the non-reentrant mutex, so a nested acquire fails with a named panic instead of
-/// deadlocking.
+/// Holds [`spawn_lock`]'s lock until dropped. Not `Send`: it is dropped on the thread that took it.
+#[derive(Debug)]
 #[must_use = "if unused the spawn lock is released immediately; bind the guard for the whole window"]
-pub(crate) struct SpawnLockGuard {
+pub struct SpawnLockGuard {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 thread_local! {
     /// Whether THIS thread holds `SPAWN_MUTEX`; set and cleared only by [`SpawnLockGuard`].
     /// `const`-initialized with no destructor, so reading it in a forked child is safe.
-    #[cfg(any(test, debug_assertions))]
     static SPAWN_LOCK_HELD_BY_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(any(test, debug_assertions))]
 impl Drop for SpawnLockGuard {
     fn drop(&mut self) {
         SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.set(false));
     }
 }
 
-/// Takes `SPAWN_MUTEX`. `on_contended` runs first if it is already held, before this blocks.
-fn acquire_spawn_lock(on_contended: impl FnOnce()) -> SpawnLockGuard {
-    #[cfg(any(test, debug_assertions))]
+/// Panics if this thread holds [`spawn_lock`]'s guard. Called where a spawn starts, before it changes
+/// anything, and on tokio before the hop: the pool thread would wait for a guard this thread holds.
+#[track_caller]
+pub(crate) fn assert_spawn_lock_not_held() {
     assert!(
         !spawn_lock_held_by_this_thread(),
-        "spawn_lock re-entered: the mutex is not reentrant; drop the outer spawn_lock() (fork_running and cosca spawns take it themselves)"
+        "spawn_lock re-entered: this thread holds the guard of cosca::spawn_lock(), which is not reentrant \
+         and which every cosca spawn takes itself; drop the guard first"
     );
+}
+
+/// Takes `SPAWN_MUTEX`. `on_contended` runs first if it is already held, before this blocks.
+fn acquire_spawn_lock(on_contended: impl FnOnce()) -> SpawnLockGuard {
+    assert_spawn_lock_not_held();
     let guard = match SPAWN_MUTEX.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1435,7 +1504,6 @@ fn acquire_spawn_lock(on_contended: impl FnOnce()) -> SpawnLockGuard {
             SPAWN_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
-    #[cfg(any(test, debug_assertions))]
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.set(true));
     SpawnLockGuard { _guard: guard }
 }
@@ -1448,7 +1516,6 @@ pub(crate) fn spawn_lock_tracked(on_contended: impl FnOnce()) -> SpawnLockGuard 
 }
 
 /// Whether THIS thread currently holds `spawn_lock`'s mutex.
-#[cfg(any(test, debug_assertions))]
 pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.get())
 }

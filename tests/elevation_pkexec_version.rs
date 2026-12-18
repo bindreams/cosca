@@ -97,7 +97,7 @@ fn elevate_with_fake_pkexec(version_line: &str, launch: Launch, env: &[&str]) ->
     drop(log_file);
     {
         // No fork in this binary may hold the fake open for writing when it is exec'd.
-        let _guard = cosca::test_spawn_lock();
+        let _guard = cosca::spawn_lock();
         let testbin = std::fs::read(common::testbin()).expect("read testbin");
         let mut fake = create_in(&real_dir, c"pkexec-impl", 0o755);
         fake.write_all(&testbin).expect("write the fake pkexec");

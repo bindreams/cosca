@@ -186,7 +186,6 @@ impl FirstRead {
     /// [`Report::Late`]. May block without a bound, so `spawn_lock` must be released first. The wait's
     /// reads of the child's place and tracer ask `kernel`, the spawn's.
     pub(crate) fn finish(self, kernel: &dyn crate::identity::Kernel) -> Report {
-        #[cfg(any(test, debug_assertions))]
         debug_assert!(
             !super::spawn_lock_held_by_this_thread(),
             "the wait for a unique-id report must not hold spawn_lock"

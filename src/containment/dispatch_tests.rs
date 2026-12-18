@@ -509,6 +509,8 @@ fn attach_trivial(
         unplaceable: None,
         #[cfg(target_os = "macos")]
         marker: None,
+        #[cfg(target_os = "macos")]
+        marker_failure: None,
         #[cfg(windows)]
         console: crate::containment::windows::ConsoleFacts::of(
             crate::command::flags::flags_tests::word(
@@ -2991,7 +2993,8 @@ fn prepare_with_a_failing_marker_install(
 }
 
 /// A failed install degrades every mode but `Strongest` to the pre-existing mechanism rather than
-/// failing the spawn, and says so at `warn`: `BestEffort`, and an explicit `Session` or `TreeWalk`.
+/// failing the spawn: `BestEffort`, and an explicit `Session` or `TreeWalk`. `prepare` keeps the failure,
+/// which [`warn_if_unmarked`](super::Prepared::warn_if_unmarked) says at `warn`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_failed_marker_install_leaves_prepare_without_one_unless_strongest() {
@@ -3002,12 +3005,14 @@ fn a_failed_marker_install_leaves_prepare_without_one_unless_strongest() {
     crate::log_capture::install();
     for mode in [ContainMode::BestEffort, ContainMode::Session, ContainMode::TreeWalk] {
         let mark = crate::log_capture::mark();
-        let prepared =
+        let mut prepared =
             prepare_with_a_failing_marker_install(mode).unwrap_or_else(|e| panic!("{mode:?} degrades, got {e:?}"));
         assert!(
             prepared.marker.is_none(),
             "{mode:?}: the forced failure must yield no marker"
         );
+        assert!(prepared.marker_failure.is_some(), "{mode:?}: the failure is kept");
+        prepared.warn_if_unmarked();
         assert!(
             crate::log_capture::contains_since(mark, "fd marker: pipe() failed"),
             "{mode:?}: the fallback is logged"

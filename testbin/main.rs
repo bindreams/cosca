@@ -990,17 +990,12 @@ fn main() {
             // Set OUR OWN cwd to the decoy directory given as argv[2], then attempt — from
             // inside this fully isolated process — the exact vulnerable/fixed spawn shape B2
             // covers: a bare argv[0] with no `.executable()`/`.current_dir()`, routed to the raw
-            // backend purely via an fd >= 3. Running the scenario HERE, rather than in the
-            // PARENT test process, avoids mutating (and having to restore) the parent's own
-            // process-global cwd under `cosca::test_spawn_lock()` — that lock is the exact SAME
-            // non-reentrant mutex `cosca::Command::spawn()` already takes internally (see
-            // `tests/common/locked.rs`'s docs and
-            // `src/test_child.rs`), so holding it across a `spawn()` call self-deadlocks. A
-            // fresh, separately-cwd'd process sidesteps that entirely: no shared mutable state,
-            // no lock held across a spawn, and the discrimination is unchanged —
-            // `CreateProcessW`'s own NULL-`lpApplicationName` search visits, at step 2 of its
-            // documented order, the CALLING process's own cwd (this process, right here), never
-            // the child's `lpCurrentDirectory`.
+            // backend purely via an fd >= 3. `CreateProcessW`'s own NULL-`lpApplicationName` search
+            // visits, at step 2 of its documented order, the CALLING process's own cwd (this process,
+            // right here), never the child's `lpCurrentDirectory`.
+            //
+            // A fresh process, so no parent cwd is mutated and no spawn runs under `spawn_lock()` (a
+            // spawn under it panics).
             //
             // argv[3] is the BARE program name to attempt — the caller's decoy filename stem.
             // Deliberately NOT the literal "cosca_testbin": that name can legitimately resolve

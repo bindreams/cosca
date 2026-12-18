@@ -55,7 +55,7 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
   teardown does);
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
-  ([`conclude`](../src/child/spawn/fork_spawn.rs));
+  ([`conclude`](../src/child/spawn/fork_spawn.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
   exists (`tear_down_held` in [`held_teardown.rs`](../src/child/spawn/held_teardown.rs));
 - on Linux, the wait for a cgroup leaf's drain, in the leaf's `Drop`, in `finish_elevated`'s

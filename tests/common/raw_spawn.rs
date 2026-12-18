@@ -1,7 +1,7 @@
 //! The ONE raw `CreateProcessW` spawn a test uses: for a test that needs a flag word `std` cannot
 //! express, a console of its own, `lpApplicationName`, or a suspended start.
 //!
-//! It takes `cosca::test_spawn_lock()` around the spawn only, like the wrappers in `locked.rs`, and
+//! It takes `cosca::spawn_lock()` around the spawn only, like the wrappers in `locked.rs`, and
 //! the same rules apply: the lock is not reentrant, so never call it while holding the lock or from
 //! inside a `cosca::Command` spawn.
 //!
@@ -162,7 +162,7 @@ pub fn spawn_locked_raw(
     spawn_locked_raw_with(exe, args, env, flags, console, RawOptions::default())
 }
 
-/// Spawn `exe` with `args` (argv[1..]) through `CreateProcessW` under `cosca::test_spawn_lock()`,
+/// Spawn `exe` with `args` (argv[1..]) through `CreateProcessW` under `cosca::spawn_lock()`,
 /// with our environment plus `env`, the standard handles `options.stdio` names, and `flags` combined
 /// with `console` as the creation word. When the flags create a console (`CREATE_NEW_CONSOLE`) it
 /// sets `SW_HIDE` in `STARTUPINFO` (which `std` cannot), so that console opens no window;
@@ -260,7 +260,7 @@ pub fn spawn_locked_raw_with(
     let mut pi = PROCESS_INFORMATION::default();
     // The inheritable duplicates exist only under the lock, so no other spawn in this process
     // inherits them; `_duplicates` drops (closes them) before the guard does.
-    let _guard = cosca::test_spawn_lock();
+    let _guard = cosca::spawn_lock();
     let null = HANDLE::default();
     let (_duplicates, [stdin, stdout, stderr]): (Vec<OwnedHandle>, [HANDLE; 3]) = match options.stdio {
         RawStdio::Inherit => {

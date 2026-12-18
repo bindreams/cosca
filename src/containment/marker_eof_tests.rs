@@ -4,15 +4,8 @@
 //! ZERO-deadline check, which is exact rather than timed. The deadline contract and no-spin
 //! claim get their own tests, in `deadline` — see that module's own doc.
 //!
-//! Every test that opens a `marker_pipe()` write end holds `test_spawn_lock()` for its WHOLE
-//! body, whether or not that test itself spawns — the same rule `fdmarker_tests.rs` documents:
-//! a sibling test's `fork()` elsewhere in this shared, parallel test binary can land while THIS
-//! test's write end happens to be open, transiently inheriting a duplicate into a not-yet-`exec`ed
-//! child (CLOEXEC only closes it AT exec, not at fork), which then reads as an extra holder and
-//! delays the EOF this module exists to detect. `test_spawn_lock()` is `spawn_lock()` itself, not
-//! a private mutex, because `crate::Command::spawn()` already takes it on macOS around its own
-//! fork+exec — reusing it serializes against every cosca-originated spawn in this binary, not
-//! just the ones in this file.
+//! Every test that opens a `marker_pipe()` write end holds `crate::spawn_lock()` for its whole body;
+//! see `fdmarker_tests.rs` for why.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
@@ -21,10 +14,6 @@ use std::time::{Duration, Instant};
 
 use super::{arm, block_until_drained, drain_kqueue, probe, DrainOutcome};
 use crate::containment::TreeDrain;
-
-fn test_spawn_lock() -> crate::child::spawn::SpawnLockGuard {
-    crate::child::spawn::spawn_lock()
-}
 
 /// A marker pipe: `(read_end, write_end)`, both owned by this process. Built with
 /// `std::io::pipe()` (CLOEXEC by default, matching `fdmarker::create_pipe`'s own convention) —
@@ -88,7 +77,7 @@ mod deadline;
 
 #[skuld::test]
 fn probe_reports_drained_when_the_last_write_end_is_gone() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     drop(w); // the last holder's descriptor closed
     assert_eq!(probe(r.as_fd()).expect("probe"), TreeDrain::AllMarkersClosed);
@@ -101,7 +90,7 @@ fn probe_reports_drained_even_with_bytes_still_buffered() {
     // does NOT exercise `drain_pending`'s discard path (that needs bytes past the NOTE_LOWAT
     // clamp). What this pins: bytes must never change the verdict — the marker pipe is not a
     // data channel — regardless of which branch produces it.
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     nix::unistd::write(&w, b"noise from a member").expect("write");
     drop(w);
@@ -201,7 +190,7 @@ fn block_until_drained_with_a_past_deadline_still_reports_an_already_drained_tre
     // before the (already past) deadline is even passed in, so only a real check of the
     // sticky, level-triggered `EV_EOF` — not an assumption keyed on "deadline elapsed" — can
     // produce the right verdict.
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     let already_past = Instant::now();
     drop(w); // drained before the deadline below is even evaluated
@@ -225,7 +214,7 @@ fn arm_on_an_invalid_descriptor_reports_an_io_error() {
 
 #[skuld::test]
 fn holds_write_end_finds_a_write_end_this_process_holds() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     assert!(super::holds_write_end(r.as_fd()));
     drop(w);
@@ -236,7 +225,7 @@ fn holds_write_end_finds_a_write_end_this_process_holds() {
 fn holds_write_end_ignores_unrelated_pipes_this_process_holds() {
     // The check must key on the marker's own kernel object, not on "this process holds some
     // pipe write end": a supervisor holds many (every child's stdin).
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, w) = marker_pipe();
     let (_other_r, _other_w) = marker_pipe();
     drop(w);
@@ -247,7 +236,7 @@ fn holds_write_end_ignores_unrelated_pipes_this_process_holds() {
 #[skuld::test]
 #[should_panic(expected = "the supervisor still holds a copy of the marker write end")]
 fn arm_debug_asserts_this_process_holds_no_write_end() {
-    let _serialize = test_spawn_lock();
+    let _serialize = crate::spawn_lock();
     let (r, _w) = marker_pipe();
     _ = arm(r.as_fd());
 }

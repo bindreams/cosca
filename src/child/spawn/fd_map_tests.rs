@@ -53,10 +53,8 @@ fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
 /// `Command::fd()` caller would, and return its captured stdout as a `String`.
 #[cfg(target_os = "linux")]
 fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
-    let (mut stdout_read, mut steps) = sh_steps(mappings);
-    let started = crate::child::spawn::in_child::spawn_sh(script, &mut steps).expect("spawn /bin/sh");
-    // The parent's copy of the stdout pipe's write end: it reads EOF once the child is done with its own.
-    drop(steps);
+    let (mut stdout_read, steps) = sh_steps(mappings);
+    let started = crate::child::spawn::in_child::spawn_sh(script, steps).expect("spawn /bin/sh");
     let mut stdout = String::new();
     stdout_read.read_to_string(&mut stdout).expect("read the stdout");
     assert_eq!(
@@ -217,8 +215,8 @@ fn an_i32_max_child_fd_fails_at_spawn_not_at_install() {
 /// The error of the spawn of `true` with `mappings` installed, which must fail.
 #[cfg(target_os = "linux")]
 fn failed_spawn_of_true(mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Error {
-    let (_stdout, mut steps) = sh_steps(mappings);
-    match crate::child::spawn::in_child::spawn_sh("true", &mut steps) {
+    let (_stdout, steps) = sh_steps(mappings);
+    match crate::child::spawn::in_child::spawn_sh("true", steps) {
         Err(err) => err,
         Ok(started) => panic!("the spawn succeeded (child {})", started.pid),
     }
@@ -465,8 +463,7 @@ fn a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it() 
         "if test -f /dev/fd/3; then {} >&1; else printf %s fd3-is-not-a-regular-file; fi; echo unrelated-stderr >&2",
         read_fd(3)
     );
-    let started = crate::child::spawn::in_child::spawn_sh(&script, &mut steps).expect("spawn /bin/sh");
-    drop(steps);
+    let started = crate::child::spawn::in_child::spawn_sh(&script, steps).expect("spawn /bin/sh");
     let (mut stdout, mut stderr) = (String::new(), String::new());
     stdout_read.read_to_string(&mut stdout).expect("read the stdout");
     stderr_read.read_to_string(&mut stderr).expect("read the stderr");

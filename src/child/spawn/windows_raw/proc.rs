@@ -153,11 +153,9 @@ pub(crate) fn create_process(
     .map_err(|e| Error::Io(win32_io_error(e)))?;
     // SAFETY: `CreateProcessW` succeeded, so `hProcess` is a valid handle we now own.
     let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
-    // SAFETY: `hThread` is owned and unneeded; close it. This runs under the spawn lock, so a
-    // panic here (debug_assert) would poison the lock and cascade to every future spawn — log only.
-    if let Err(e) = unsafe { CloseHandle(pi.hThread) } {
-        log::debug!("CloseHandle(hThread): {report}", report = crate::error::Report(&e));
-    }
+    // SAFETY: as `hProcess`. The thread's handle is unneeded, so it is closed here, once.
+    let closed = unsafe { CloseHandle(pi.hThread) };
+    debug_assert!(closed.is_ok(), "closing the new thread's handle: {closed:?}");
     Ok((proc, pi.dwProcessId))
 }
 

@@ -1113,6 +1113,15 @@ impl Command {
     /// # Errors
     ///
     /// Every error says whether the program could have started; see [`Error::MayHaveStarted`].
+    ///
+    /// # Programs started without cosca
+    ///
+    /// On macOS and Windows, a program another thread starts without cosca during this call can inherit the
+    /// child's pipe ends: see [`spawn_lock`](crate::spawn_lock).
+    ///
+    /// # Panics
+    ///
+    /// If this thread holds the guard of [`spawn_lock`](crate::spawn_lock).
     pub fn spawn(&mut self) -> Result<Child, Error> {
         Ok(spawn::spawn(self)?)
     }

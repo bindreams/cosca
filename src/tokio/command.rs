@@ -324,6 +324,10 @@ impl Command {
     ///
     /// The errors are the sync [`Command::spawn`](SyncCommand::spawn)'s: this is the same spawn, and
     /// every error says whether the program could have started.
+    ///
+    /// # Panics
+    ///
+    /// If this thread holds the guard of [`spawn_lock`](crate::spawn_lock).
     pub async fn spawn(&mut self) -> Result<Child, Error> {
         Ok(super::spawn::spawn(&mut self.inner).await?)
     }

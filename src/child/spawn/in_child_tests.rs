@@ -136,12 +136,11 @@ fn every_in_child_step_takes_effect() {
 
     let started = super::spawn_sh_placed(
         &format!("pwd -P; echo mapped > /dev/fd/{mapped_fd}"),
-        &mut steps,
+        steps,
         Some(&mut leaf),
     )
     .expect("spawn");
-    // The parent's copies: each pipe reads EOF once the child is done with its own.
-    drop(steps);
+    // The parent's copy: the pipe reads EOF once the child is done with its own.
     drop(procs_write);
 
     let mut written = String::new();
@@ -191,14 +190,13 @@ fn a_failing_enter_step_stops_the_child_before_placement() {
     unsafe { steps.place(procs_write.as_raw_fd(), false) };
     steps.enter(std::ffi::CString::new(missing.as_os_str().as_bytes()).expect("no NUL"));
 
-    let err = match super::spawn_sh("true", &mut steps) {
+    let err = match super::spawn_sh("true", steps) {
         Err(err) => err,
         Ok(started) => panic!("the child entered a missing directory (pid {})", started.pid),
     };
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
 
-    // The parent's copies: the pipe reads EOF once the failed child's own is closed.
-    drop(steps);
+    // The parent's copy: the pipe reads EOF once the failed child's own is closed.
     drop(procs_write);
     let mut written = String::new();
     procs_read.read_to_string(&mut written).expect("read the placement");
@@ -392,9 +390,8 @@ fn a_mapping_on_its_own_number_survives_the_mark() {
     {
         let mut steps = InChild::default();
         add(&mut steps);
-        let started = super::spawn_sh(&script, &mut steps).expect("spawn");
-        // The parent's copy: the pipe reads EOF once the child is done with its own.
-        drop(steps);
+        // The spawn closes the parent's copy: the pipe reads EOF once the child is done with its own.
+        let started = super::spawn_sh(&script, steps).expect("spawn");
         assert_eq!(super::exit_code(&started), Some(0));
     }
     #[cfg(target_os = "macos")]

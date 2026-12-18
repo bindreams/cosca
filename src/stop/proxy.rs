@@ -152,6 +152,10 @@ fn require_helpers_initialized(plan: &Plan<'_>, helpers_initialized: bool) {
 pub(crate) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>, event: CtrlEvent) -> Result<(), Error> {
     let plan = plan(target);
     require_helpers_initialized(&plan, crate::helpers_initialized());
+    // Here, not at the start of the proxy: the panic follows the route, not the child's timing.
+    if matches!(plan, Plan::StartHost(_) | Plan::StartExecutable(..)) {
+        crate::child::spawn::assert_spawn_lock_not_held();
+    }
     // An exited child is answered before any refusal.
     match driver.root_exited(Duration::ZERO).await {
         Ok(false) => {}

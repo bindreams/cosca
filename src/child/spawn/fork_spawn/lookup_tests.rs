@@ -375,7 +375,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     let lock = crate::child::spawn::spawn_lock();
     let started = fork_spawn::start(
         &program,
-        &mut InChild::default(),
+        InChild::default(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         fork_spawn::OnFailure {
             policy: SpawnPolicy::SYNC,
@@ -383,9 +383,8 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
             placement: None,
             refusing_placement: false,
         },
-        &lock,
+        lock,
     );
-    drop(lock);
     let failure = match started {
         Err(failure) => failure,
         Ok(started) => panic!(

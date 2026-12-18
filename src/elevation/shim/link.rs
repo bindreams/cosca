@@ -271,14 +271,9 @@ impl ShimLink {
 
     /// Refuse a start still pending (which removes the path), stop the acceptor so its final drain
     /// answers the backlog, join it, close the connection, remove the directory.
+    ///
+    /// Panics on macOS if this thread holds `spawn_lock`, once all but the join is done.
     fn teardown(&mut self) {
-        // On macOS the acceptor takes `spawn_lock` to accept, so joining it from a thread that holds
-        // the lock would deadlock.
-        #[cfg(all(target_os = "macos", any(test, debug_assertions)))]
-        debug_assert!(
-            !crate::child::spawn::spawn_lock_held_by_this_thread(),
-            "a ShimLink must not be dropped while holding spawn_lock"
-        );
         {
             let mut inner = self.shared.lock();
             self.shared.refuse_pending(&mut inner);
@@ -296,6 +291,23 @@ impl ShimLink {
             debug_assert!(false, "writing the stop byte failed: {}", crate::error::Report(&e));
             return;
         }
+        // On macOS the acceptor takes `spawn_lock` to accept, so joining it from a thread that holds the
+        // lock would deadlock. It stops by itself once the lock is free. Checked in every build: an
+        // application can hold the lock.
+        #[cfg(target_os = "macos")]
+        if crate::child::spawn::spawn_lock_held_by_this_thread() {
+            drop(self.acceptor.take());
+            self.remove_dir();
+            if std::thread::panicking() {
+                // A second panic would abort the process.
+                log::error!(
+                    "the link for {} was dropped while its thread holds spawn_lock; not waiting for its acceptor",
+                    self.shared.sock_path.display()
+                );
+                return;
+            }
+            crate::child::spawn::assert_spawn_lock_not_held();
+        }
         if let Some(thread) = self.acceptor.take() {
             if thread.join().is_err() {
                 log::warn!("the acceptor thread for {} panicked", self.shared.sock_path.display());
@@ -305,6 +317,11 @@ impl ShimLink {
         if let Some(shared) = Arc::get_mut(&mut self.shared) {
             drop(shared.conn.take());
         }
+        self.remove_dir();
+    }
+
+    /// Removes the private directory. Only the original may.
+    fn remove_dir(&mut self) {
         if let Some(dir) = self.dir.take() {
             // `remove` logs what it finds.
             let removed = dir.remove(Origin::Original);
