@@ -1488,6 +1488,7 @@ mod on_linux {
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
+    use rustix::event::{PollFd, PollFlags};
     use rustix::process::{pidfd_open, Pid, PidfdFlags};
 
     use super::{answered_at_once, Console, SuspendedChild};
@@ -1526,15 +1527,19 @@ mod on_linux {
         after_name.trim_start().starts_with('T')
     }
 
+    fn pidfd_of(held: &SuspendedChild) -> OwnedFd {
+        pidfd_open(
+            Pid::from_raw(held.pid() as i32).expect("a positive pid"),
+            PidfdFlags::empty(),
+        )
+        .expect("pidfd_open of the held child")
+    }
+
     /// A held spawn of `touch marker` made on `rt`, stopped (`SIGSTOP`) and seen stopped, and a pidfd of
     /// it.
     fn held_and_stopped(rt: &::tokio::runtime::Runtime, cmd: &mut Command) -> (SuspendedChild, OwnedFd) {
         let held = rt.block_on(cmd.spawn_suspended()).expect("the held spawn");
-        let pidfd = pidfd_open(
-            Pid::from_raw(held.pid() as i32).expect("a positive pid"),
-            PidfdFlags::empty(),
-        )
-        .expect("pidfd_open of the held child");
+        let pidfd = pidfd_of(&held);
         signal(&pidfd, libc::SIGSTOP);
         let pid = held.pid();
         until(|| stopped(pid).then_some(()));
@@ -1583,35 +1588,48 @@ mod on_linux {
         assert!(marker.exists(), "the program ran after resume");
     }
 
-    /// The wait for the program's start, on a runtime built without the IO driver, panics as tokio does whether
-    /// the released child has started its program already (it has exited) or not (it is stopped). It needs no
-    /// time driver.
+    /// `resume` on a runtime built without the IO driver panics as tokio does, before the release: the program
+    /// never runs. The child is not killed on drop, so its end tells what it was sent: a released child runs its
+    /// program, and one whose gate closed exits without it.
     ///
-    /// Mutant: `program_started` does not ask for the driver (the started row answers).
+    /// Mutant: `resume` asks for the driver after the release, or not at all (the marker exists).
     #[skuld::test]
-    fn the_wait_for_the_program_is_refused_without_io_whether_or_not_it_started() {
+    fn a_resume_without_io_is_refused_before_the_release() {
         use crate::tokio::wait::wait_drivers_tests::LACKING;
 
-        let rt = runtime();
         for lacking in LACKING.iter().filter(|lacking| !lacking.io) {
-            for started in [true, false] {
-                let (_dir, marker) = marker();
-                let (held, pidfd) = held_and_stopped(&rt, &mut touch(&marker));
-                let SuspendedChild { child, hold, .. } = held;
-                let wait = crate::child::suspended::platform::release(&child.inner, hold).expect("the release");
-                if started {
-                    signal(&pidfd, libc::SIGCONT);
-                    crate::test_child::wait_until_zombie(child.pid());
-                }
+            let (_dir, marker) = marker();
+            let mut held = runtime()
+                .block_on(touch(&marker).spawn_suspended())
+                .expect("the held spawn");
+            held.child.inner.kill_on_drop = false;
+            let pidfd = pidfd_of(&held);
 
-                let case = format!("program_started, started: {started}");
-                lacking.assert_refuses(&case, super::super::program_started(wait));
+            lacking.assert_refuses("resume", held.resume());
 
-                assert_eq!(marker.exists(), started);
-                child.inner.kill().expect("kill the child");
-                child.inner.wait().expect("reap the child");
-            }
+            crate::wait::poll_ready(&mut [PollFd::new(&pidfd, PollFlags::IN)]).expect("wait for the child's end");
+            assert!(!marker.exists(), "the program ran");
         }
+    }
+
+    /// `resume` waits for no exit, so it needs no time driver.
+    ///
+    /// Mutant: `resume` asks for both drivers.
+    #[skuld::test]
+    fn a_resume_needs_no_time_driver() {
+        let (_dir, marker) = marker();
+        let held = runtime()
+            .block_on(touch(&marker).spawn_suspended())
+            .expect("the held spawn");
+        let io_alone = ::tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("build the runtime");
+
+        let child = io_alone.block_on(held.resume()).expect("resume");
+
+        assert!(child.inner.wait().expect("wait").success());
+        assert!(marker.exists(), "the program ran after resume");
     }
 
     /// Outside any runtime, the wait for the held child's `execve` blocks the calling thread, and the

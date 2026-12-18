@@ -155,9 +155,9 @@ impl Tree {
         edge
     }
 
-    /// What a call that needs the tree's drain edge answers when it has none.
-    fn no_drain_edge(&self) -> Error {
-        Error::Unsupported {
+    /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers.
+    pub(crate) fn require_drain_edge(&self) -> Result<DrainEdge<'_>, Error> {
+        self.drain_edge().ok_or_else(|| Error::Unsupported {
             op: "wait for the contained tree to drain (wait_tree / wait_tree_timeout)".into(),
             platform: std::env::consts::OS,
             detail: format!(
@@ -167,7 +167,7 @@ impl Tree {
                 containment = self.containment()
             ),
             source: None,
-        }
+        })
     }
 
     /// Block until every member has exited, or until `deadline`, through the tree's drain edge
@@ -176,20 +176,7 @@ impl Tree {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<crate::containment::TreeDrain, Error> {
-        self.drain_edge().ok_or_else(|| self.no_drain_edge())?.wait(deadline)
-    }
-
-    /// [`wait_drained`](Self::wait_drained), awaited ([`DrainEdge::wait_async`]). A tree with a drain edge
-    /// needs the runtime's drivers ([`require_drivers`](crate::tokio::wait::require_drivers)) on every
-    /// call, drained or not: the wait for the root's exit that follows needs them.
-    #[cfg(feature = "tokio")]
-    pub(crate) async fn wait_drained_async(
-        &self,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<crate::containment::TreeDrain, Error> {
-        let edge = self.drain_edge().ok_or_else(|| self.no_drain_edge())?;
-        crate::tokio::wait::require_drivers();
-        edge.wait_async(deadline).await
+        self.require_drain_edge()?.wait(deadline)
     }
 
     /// The one kill of this tree: the mechanism's, as it decides it from `root`, sent once and settled

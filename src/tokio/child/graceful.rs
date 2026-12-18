@@ -13,6 +13,7 @@ use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline, StopTarget, StopWaits};
 use crate::tokio::stop::AsyncDriver;
+use crate::tokio::wait::require_drivers;
 
 impl Child {
     /// Send the child its cooperative shutdown signal — a request to exit, not an order.
@@ -93,8 +94,8 @@ impl Child {
     /// # Runtime
     ///
     /// As [`terminate`](Child::terminate): an action that awaits
-    /// [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) needs, on Unix, a runtime with the IO **and**
-    /// time drivers enabled, and the deadline is read on tokio's clock.
+    /// [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace needs, on Unix, a
+    /// runtime with the IO **and** time drivers enabled, and the deadline is read on tokio's clock.
     ///
     /// # Panics
     ///
@@ -152,9 +153,10 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// Needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
-    /// `#[tokio::test]` defaults) — on a hand-built runtime missing either, tokio panics
-    /// rather than returning a typed error.
+    /// On Unix, needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
+    /// `#[tokio::test]` defaults), also at a zero `grace`: on a hand-built runtime missing either, tokio
+    /// panics before anything is signalled, rather than returning a typed error. On Windows the waits hold
+    /// no thread and need neither driver.
     ///
     /// Behaves as the sync [`graceful_shutdown`](crate::Child::graceful_shutdown), awaiting each wait. The wait for
     /// the killed root has no bound: a caller that cannot wait without one uses
@@ -164,6 +166,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
+        require_drivers();
         crate::child::graceful::shutdown::shutdown_lone(self, grace, None).await
     }
 
@@ -178,6 +181,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown_timeout(&mut self, grace: Duration, timeout: Duration) -> Result<ExitStatus, Error> {
+        require_drivers();
         crate::child::graceful::shutdown::shutdown_lone(self, grace, Deadline::tokio(timeout)).await
     }
 
@@ -253,9 +257,9 @@ impl Child {
     /// # Runtime
     ///
     /// On Unix, needs a runtime with the IO **and** time drivers enabled (the
-    /// `#[tokio::main]` / `#[tokio::test]` defaults) — missing either, tokio panics rather
-    /// than returning a typed error. On Windows the grace-wait holds no thread and needs
-    /// neither driver.
+    /// `#[tokio::main]` / `#[tokio::test]` defaults), also at a zero `grace`: missing either, tokio
+    /// panics before anything is signalled, rather than returning a typed error. On Windows the
+    /// grace-wait holds no thread and needs neither driver. A call that answers `Unsupported` needs none.
     ///
     /// **A root reaped by something else, a root its handle cannot vouch for, one launchd
     /// holds, one the kill's listing did not find in the tree, and a cgroup root whose place cannot be read
@@ -271,6 +275,8 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub async fn graceful_shutdown_tree(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
+        self.inner.require_contained()?;
+        require_drivers();
         crate::child::graceful::shutdown::shutdown_tree(self, grace, None).await
     }
 
@@ -289,6 +295,8 @@ impl Child {
         grace: Duration,
         timeout: Duration,
     ) -> Result<ExitStatus, Error> {
+        self.inner.require_contained()?;
+        require_drivers();
         crate::child::graceful::shutdown::shutdown_tree(self, grace, Deadline::tokio(timeout)).await
     }
 }
@@ -340,7 +348,8 @@ impl Waits for Child {
     async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error> {
         self.inner
             .tree
-            .wait_drained_async(Deadline::grace_end(deadline, grace, ClockKind::Tokio))
+            .require_drain_edge()?
+            .wait_async(Deadline::grace_end(deadline, grace, ClockKind::Tokio))
             .await
     }
 

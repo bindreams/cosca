@@ -257,15 +257,13 @@ pub(crate) async fn shutdown_lone<W: Waits>(
 
 /// [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), for any [`Waits`]: the signal,
 /// the grace, the sweep unless the tree drained, and the reap. Every wait ends by `deadline` (`None`: no
-/// bound), as for [`shutdown_lone`].
+/// bound), as for [`shutdown_lone`]. The caller has checked
+/// [`require_contained`](Child::require_contained): the cooperative stop and the sweep need a contained tree.
 pub(crate) async fn shutdown_tree<W: Waits>(
     w: &mut W,
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
-    // Before any signal: the cooperative stop and the sweep need a contained tree.
-    w.child().require_contained()?;
-
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
     let (term, earlier, walk) = match signal_tree_cooperatively(&*w, deadline).await {

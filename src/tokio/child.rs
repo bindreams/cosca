@@ -16,6 +16,7 @@ use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::pipe::ParentEnd;
 use crate::stdio::Fd;
+use crate::tokio::wait::require_drivers;
 
 /// Parent ends of the child's pipes (0/1/2 and fd >= 3), keyed by descriptor: the raw sync
 /// `ParentEnd`, converted to a reactor pipe at take time.
@@ -287,9 +288,10 @@ impl Child {
     /// # Runtime
     ///
     /// On Unix it needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
-    /// `#[tokio::test]` defaults), on every call: missing either, tokio panics, also when the child has
-    /// already exited. On Windows the wait holds no thread and needs neither.
+    /// `#[tokio::test]` defaults), on every call: missing either, tokio panics before stdin is closed, also
+    /// when the child has already exited. On Windows the wait holds no thread and needs neither.
     pub async fn wait(&mut self) -> Result<ExitStatus, Error> {
+        require_drivers();
         drop(self.inner.pipes.remove(&Fd::STDIN));
         self.inner.wait_async().await
     }
@@ -369,9 +371,11 @@ impl Child {
     ///
     /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, and on
     /// Windows the watch of a member or of a Job holds no thread. Where they are missing the panic comes
-    /// after the kill was sent.
+    /// before anything is sent. A call that answers `Unsupported` needs none, and neither does
+    /// [`send_kill_tree`](Self::send_kill_tree).
     pub async fn kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
+        require_drivers();
         self.kill_tree_after("kill_tree", None).wait_async(None).await
     }
 
@@ -457,7 +461,9 @@ impl Child {
     /// when the tree has already drained, and on Windows neither. A call that answers `Unsupported`
     /// needs none.
     pub async fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
-        let drain = self.inner.tree.wait_drained_async(None).await?;
+        let edge = self.inner.tree.require_drain_edge()?;
+        require_drivers();
+        let drain = edge.wait_async(None).await?;
         if self.inner.root_report_follows(drain)? {
             super::drive::exited_until(self.inner.proc.os_process(), None).await?;
         }
@@ -474,18 +480,20 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// As [`wait_tree`](Child::wait_tree), also for a zero `timeout`.
+    /// As [`wait_tree`](Child::wait_tree). A zero `timeout` is one look and needs no driver.
     pub async fn wait_tree_timeout(
         &self,
         timeout: std::time::Duration,
     ) -> Result<crate::containment::TreeDrain, Error> {
         use crate::stop::ClockKind;
 
+        let edge = self.inner.tree.require_drain_edge()?;
+        if !timeout.is_zero() {
+            require_drivers();
+        }
         let deadline = crate::stop::Deadline::tokio(timeout);
-        let drain = self
-            .inner
-            .tree
-            .wait_drained_async(deadline.and_then(|d| d.at_on(ClockKind::Tokio)))
+        let drain = edge
+            .wait_async(deadline.and_then(|d| d.at_on(ClockKind::Tokio)))
             .await?;
         if !self.inner.root_report_follows(drain)?
             || super::drive::exited_until(

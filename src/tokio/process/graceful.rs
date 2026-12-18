@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use super::Process;
 use crate::error::Error;
+use crate::tokio::drive::exited_held;
+use crate::tokio::wait::require_drivers;
 
 impl Process {
     /// Cooperative-then-forced lone shutdown of the foreign process: `SIGTERM`, wait up to
@@ -20,13 +22,18 @@ impl Process {
     /// # Runtime
     ///
     /// Needs the IO **and** time drivers on Unix (the `#[tokio::main]`/`#[tokio::test]`
-    /// defaults) — missing either, tokio panics rather than returning a typed error.
+    /// defaults): missing either, tokio panics before anything is signalled, rather than returning a
+    /// typed error. A zero `grace` needs neither: nothing is waited for.
     pub async fn graceful_shutdown(&self, grace: Duration) -> Result<(), Error> {
+        if !grace.is_zero() {
+            require_drivers();
+        }
         self.terminate()?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
         let call = || format!("graceful_shutdown({})", self.id().pid());
-        crate::graceful::after_grace(call, self.wait_timeout(grace).await, || self.kill())?.map_or(Ok(()), Err)
+        let watch = exited_held(self.inner.os(), Some(grace)).await;
+        crate::graceful::after_grace(call, watch, || self.kill())?.map_or(Ok(()), Err)
     }
 
     /// Cooperative-then-forced shutdown of the foreign process's tree: `SIGTERM`-walk, wait
@@ -37,14 +44,19 @@ impl Process {
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
     /// failure joins it as a peer, as for the sync call. Dropping this
-    /// future mid-grace cancels the watch and performs no further signalling. Runtime
-    /// requirements as on [`graceful_shutdown`](Process::graceful_shutdown).
+    /// future mid-grace cancels the watch and performs no further signalling.
+    ///
+    /// # Runtime
+    ///
+    /// Needs the IO **and** time drivers on Unix, also at a zero `grace`, because the sweep waits for what
+    /// it killed: missing either, tokio panics before anything is signalled.
     pub async fn graceful_shutdown_tree(&self, grace: Duration) -> Result<(), Error> {
+        require_drivers();
         let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
         let settling = self.inner.begin_graceful(&kernel)?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
-        let watch = self.wait_timeout(grace).await;
+        let watch = exited_held(self.inner.os(), Some(grace)).await;
         let swept = self
             .inner
             .kill_tree_settling_async("graceful_shutdown_tree", &settling)

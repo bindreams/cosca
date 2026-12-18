@@ -5,8 +5,8 @@
 //! (`crate::os_process::windows::registered_wait`). No exit wait occupies the blocking pool, which
 //! is for bounded work; a dropped wait releases what it registered on every platform. The
 //! process-exit wait itself, and its deadline, are in [`crate::tokio::drive`]. Unix async waits need
-//! the runtime's time and IO drivers, which [`require_drivers`] asks for before a wait looks at
-//! anything; what the Windows waits need is in `registered_wait`. Documented on the public methods.
+//! the runtime's time and IO drivers, which the public call asks for at its entry ([`require_drivers`]);
+//! what the Windows waits need is in `registered_wait`. Documented on the public methods.
 
 use std::time::Duration;
 
@@ -45,12 +45,16 @@ pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std:
     to_real_clock_at(deadline, tokio_now(), crate::wait::now())
 }
 
-/// Panics, as tokio does, unless the current runtime has the IO and the time driver. Each async wait
-/// calls it at its first poll, before it looks: the wait reaches for a driver only if what it waits for
-/// has not happened yet, so without this a wrong runtime would fail or not by timing.
+/// Panics, as tokio does, unless the current runtime has the IO and the time driver.
 ///
-/// Every wait for a process asks for both: an unbounded one pauses on tokio's timer when its look
-/// answers [`Step::Recheck`](crate::os_process::drive::Step::Recheck).
+/// A public async call that can wait for a process calls this once, at its entry: after its `Unsupported`
+/// refusal, which the handle alone decides, and before its first look, signal or kill. A wait reaches for
+/// a driver only if what it waits for has not happened yet, so without this a wrong runtime would fail or
+/// not by timing, and after the signal. A call whose own `Duration` is zero, as the caller passed it, and
+/// that makes no other wait does not call it. Nothing below the public call does.
+///
+/// Both drivers, also for an unbounded wait: it pauses on tokio's timer when its look answers
+/// [`Step::Recheck`](crate::os_process::drive::Step::Recheck).
 #[cfg(unix)]
 #[track_caller]
 pub(crate) fn require_drivers() {
@@ -66,7 +70,7 @@ pub(crate) fn require_drivers() {
 #[cfg(windows)]
 pub(crate) fn require_drivers() {}
 
-/// [`require_drivers`] for the IO driver alone.
+/// [`require_drivers`] for the IO driver alone, for a call that waits for no exit.
 #[cfg(unix)]
 #[track_caller]
 pub(crate) fn require_io_driver() {
@@ -226,8 +230,8 @@ pub(crate) async fn watch_pidfd<F: std::os::fd::AsRawFd>(pidfd: F) -> Result<(),
     use ::tokio::io::Interest;
     // The pidfd becomes readable (POLLIN) when the task becomes a zombie; POLLHUP once
     // reaped. Either readiness is terminal. A registration failure here (reactor at
-    // capacity, etc.) is a genuine I/O error; a missing IO driver panicked at the wait's start
-    // (`require_drivers`).
+    // capacity, etc.) is a genuine I/O error; a missing IO driver panicked at the public call's
+    // entry (`require_drivers`).
     let afd = AsyncFd::with_interest(pidfd, Interest::READABLE | Interest::ERROR).map_err(Error::Io)?;
     // ready() may complete with an empty/unclassified set (tokio's documented false
     // positive) — the same re-await discipline as the macOS watch_readable loop.

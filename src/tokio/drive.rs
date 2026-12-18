@@ -15,7 +15,6 @@ use crate::error::Error;
 use crate::os_process::drive::pause_end;
 use crate::os_process::drive::{exit_wait, wait_ended, Control, Next, RunOutcome, Step, Waitable};
 use crate::os_process::{OsProcess, WaitFor};
-use crate::tokio::wait::require_drivers;
 
 /// What the entry point does before any open or look: the watch-fault seam.
 fn enter() -> Result<(), Error> {
@@ -30,24 +29,14 @@ fn enter() -> Result<(), Error> {
 /// exited, `Ok(false)` = still running after the deadline's final look. `None` = until exit;
 /// `Some(ZERO)` = one look, no wait; a `Duration` too large for the clock is unbounded.
 /// Non-reaping. The watch-fault seam and the deadline come before the first look, so the timeout
-/// counts from the call. Needs the runtime's drivers ([`require_drivers`]), except at `Some(ZERO)`.
+/// counts from the call.
 pub(crate) async fn exited_held(p: &dyn OsProcess, timeout: Option<Duration>) -> Result<bool, Error> {
-    if timeout != Some(Duration::ZERO) {
-        require_drivers();
-    }
-    look_until(p, absolute(timeout)).await
+    exited_until(p, absolute(timeout)).await
 }
 
 /// [`exited_held`] against an absolute `deadline` (`None`: unbounded), on the clock [`absolute`]
-/// names. It needs the runtime's drivers even at a deadline that has passed: whether one has is a
-/// matter of timing.
+/// names.
 pub(crate) async fn exited_until(p: &dyn OsProcess, deadline: Option<std::time::Instant>) -> Result<bool, Error> {
-    require_drivers();
-    look_until(p, deadline).await
-}
-
-/// The wait of [`exited_held`] and [`exited_until`], once the runtime is known to carry it.
-async fn look_until(p: &dyn OsProcess, deadline: Option<std::time::Instant>) -> Result<bool, Error> {
     enter()?;
     let mut wait = exit_wait(p, remaining(deadline))?;
     Ok(matches!(run(&mut *wait, deadline).await?, RunOutcome::Done(())))

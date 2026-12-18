@@ -8,6 +8,7 @@ use crate::error::Error;
 use crate::Output;
 
 use super::child::Child;
+use super::wait::require_drivers;
 
 impl Child {
     /// Writes `input` to stdin, then closes it, and reads stdout and stderr to EOF while waiting
@@ -17,7 +18,13 @@ impl Child {
     /// [`Error::Io`] of kind `InvalidInput`; no pipe is taken then. A stdin the reactor refuses to
     /// register fails with the reactor's error, with or without input; its end is closed, so the
     /// child sees EOF, and stdout and stderr stay in place.
+    ///
+    /// # Runtime
+    ///
+    /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, and
+    /// where either is missing tokio panics before a pipe is taken. On Windows the pipes need the IO driver.
     pub async fn communicate(&mut self, input: Option<Vec<u8>>) -> Result<Output, Error> {
+        require_drivers();
         #[cfg(test)]
         if let Some(error) = crate::child::spawn::failure::seams::take_pump_failure() {
             return Err(error);

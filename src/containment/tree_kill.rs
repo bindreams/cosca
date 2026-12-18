@@ -316,11 +316,9 @@ impl<'a> KillWait<'a> {
 
     /// [`wait`](Self::wait), awaited: the same members in the same order, with no runtime thread
     /// blocked, and the same answer. Dropping the future stops the wait only; the kill was sent
-    /// before it. Needs the runtime's drivers ([`require_drivers`](crate::tokio::wait::require_drivers)),
-    /// also with nobody to wait for: whom a kill still finds running is a matter of timing.
+    /// before it.
     #[cfg(feature = "tokio")]
     pub(crate) async fn wait_async(self, deadline: Option<Deadline>) -> Result<(), Error> {
-        crate::tokio::wait::require_drivers();
         let KillWait {
             members,
             unobserved: unnamed,
