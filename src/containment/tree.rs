@@ -305,8 +305,10 @@ impl Tree {
         self.killed.root_ended_record()
     }
 
-    /// Records what a drain of the tree, seen before any kill, showed of the root: `root_shown`, the root
-    /// was in the tree that drained, so it has exited too. A drain kills nothing: the state stays as it
+    /// Records what a drain of the tree showed of the root, whatever kill came before it: `root_shown`, the root
+    /// was in the tree that drained, so it has exited too. That holds while no other process moves the
+    /// root across the leaf around the read of its place (a stated limit: see
+    /// [`Child::wait_tree`](crate::Child::wait_tree)). A drain kills nothing: the state stays as it
     /// was ([`TreeStatus::NotKilled`] for a tree no kill settled).
     pub(crate) fn drained(&self, root_shown: bool) {
         if root_shown {

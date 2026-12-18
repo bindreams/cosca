@@ -509,6 +509,17 @@ impl Child {
     /// the `cgroup.kill` fork-race fix: see [`Command::kill_on_drop`](crate::Command::kill_on_drop).
     /// Without it, `wait_tree` also waits for a child that escaped the kill.
     ///
+    /// **A root `/proc` hides** under `CgroupV2` (when, see [`wait_tree`](Child::wait_tree)'s limit) is
+    /// counted as reached by the kill: if it has left its leaf, the call waits until it exits. A caller
+    /// that needs a deadline uses [`send_kill_tree`](Child::send_kill_tree), then
+    /// [`wait_tree_timeout`](Child::wait_tree_timeout), which answers `MembersRemain` at it; a
+    /// [`kill`](Child::kill) from another thread reaches the root through its pidfd wherever this
+    /// process may signal it. A live elevated front that hides is not counted reached: the call is
+    /// [`ElevationErrorKind::Unkillable`](crate::error::ElevationErrorKind::Unkillable), as
+    /// [`Command::contain`](crate::Command::contain) states for a front no kill is shown to have reached.
+    /// A root whose place cannot be read for another reason is not waited for, and the call is
+    /// [`Error::Unassessable`] naming it.
+    ///
     /// **An elevated child behind a front** (see [`kill`](Child::kill)) is reached only through a
     /// cgroup that holds it, and nothing is signalled after its kill. Under any other mechanism, or
     /// once it has left the cgroup, this sends nothing and returns
@@ -598,8 +609,9 @@ impl Child {
     /// returns once the kill is sent, with the same errors for a kill that could not be sent. `Ok`
     /// says every member was reached, not that any has exited. A caller that needs the members gone
     /// uses [`kill_tree`](Self::kill_tree), or [`wait_tree`](Child::wait_tree) after a send-only
-    /// kill, which waits for the tree's drain (on Windows, for each job member a system process
-    /// snapshot still names, within the limit stated at [`wait_tree`](Child::wait_tree)).
+    /// kill, which waits for the tree's drain and the root's exit report (on Windows, for each job
+    /// member a system process snapshot still names; the limits are stated at
+    /// [`wait_tree`](Child::wait_tree)).
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.send_kill_tree_after("send_kill_tree", None)
@@ -638,24 +650,22 @@ impl Child {
         None
     }
 
-    /// Records in the tree what a drain of it, seen before any kill, showed of the root
-    /// ([`Tree::drained`](crate::containment::Tree::drained)): the one place that decides it. The root is
-    /// placed in the tree through its handle ([`Reach::would_reach`]), and one placed outside, or whose
-    /// place cannot be read, is not shown. A Job Object's drain shows the root, which cannot leave its job.
-    pub(crate) fn record_drain(&self) {
-        let shown = match self.reach().map(|reach| reach.would_reach(&self.proc)) {
-            Some(Ok(placed)) => placed,
-            Some(Err(error)) => {
-                log::debug!(
-                    "pid {}: the root's place after the tree drained could not be read ({}); the drain does not show it",
-                    self.pid(),
-                    crate::error::Report(&error)
-                );
-                false
-            }
-            None => true,
+    /// Records in the tree what a drain of it showed of the root
+    /// ([`Tree::drained`](crate::containment::Tree::drained)), as the drain edge reads it
+    /// ([`DrainEdge::showed_root`](crate::containment::drain_edge::DrainEdge::showed_root)). Every caller
+    /// that sees a drain calls this and then reads
+    /// [`Tree::root_ended`](crate::containment::Tree::root_ended). A failed read records nothing, so the
+    /// next caller reads again; a root already recorded ended is not read.
+    pub(crate) fn record_drain(&self) -> Result<(), Error> {
+        if self.tree.root_ended() {
+            return Ok(());
+        }
+        let Some(edge) = self.tree.drain_edge() else {
+            debug_assert!(false, "a drain was seen on a tree with no drain edge");
+            return Ok(());
         };
-        self.tree.drained(shown);
+        self.tree.drained(edge.showed_root(&self.proc)?);
+        Ok(())
     }
 
     /// Whether launchd holds the root's zombie now (macOS; `false` elsewhere, where the state is not

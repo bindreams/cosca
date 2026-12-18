@@ -258,7 +258,8 @@ impl Child {
     /// neither driver.
     ///
     /// **A root reaped by something else, a root its handle cannot vouch for, one launchd
-    /// holds, and one the kill's listing did not find in the tree** are answered as for the sync
+    /// holds, one the kill's listing did not find in the tree, and a cgroup root whose place cannot be read
+    /// or `/proc` hides** are answered as for the sync
     /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), with the grace awaited.
     ///
     /// The wait for the members the sweep killed, and for the root, has no bound: a caller that cannot wait for

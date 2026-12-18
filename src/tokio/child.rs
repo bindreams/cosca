@@ -435,31 +435,51 @@ impl Child {
     /// Windows job with no member left, a macOS marker with no holder left. A status is never
     /// collected by this call, only the root's own `wait`/`try_wait` does that. On Windows an empty
     /// process list is not the drain, within the limit stated at
-    /// [`Child::wait_tree`](crate::Child::wait_tree). Requires a mechanism with a real
-    /// kernel drain edge (`Unsupported` otherwise — cgroup v2, a Windows job object, and the macOS
-    /// fd marker have one; `ProcessGroup`/`Session`/`TreeWalk` and an uncontained or
+    /// [`Child::wait_tree`](crate::Child::wait_tree). Once the drain is seen it awaits the root's exit
+    /// report, as [`Child::wait_tree`](crate::Child::wait_tree) says. Requires a mechanism with a real
+    /// kernel drain edge (`Unsupported` otherwise — cgroup v2, a Windows job object, and the macOS fd
+    /// marker have one; `ProcessGroup`/`Session`/`TreeWalk` and an uncontained or
     /// nested-`Delegated` child do not). No polling interval: macOS waits on the reactor; Linux
     /// awaits a broadcast from a thread the leaf owns, started by the first wait that blocks and
     /// joined when the child is dropped; Windows awaits waits on the job's members (job objects have no
     /// pollable handle), which a dropped future releases. No wait occupies the blocking pool.
     pub async fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
-        self.inner.tree.wait_drained_async(None).await
+        let drain = self.inner.tree.wait_drained_async(None).await?;
+        if self.inner.root_report_follows(drain)? {
+            super::drive::exited_until(self.inner.proc.os_process(), None).await?;
+        }
+        Ok(drain)
     }
 
     /// Like [`wait_tree`](Child::wait_tree) but bounded by `timeout`.
     /// `TreeDrain::MembersRemain` at expiry is not an error. A `timeout` so large it would
     /// overflow `Instant` is treated as unbounded, matching [`wait_tree`](Child::wait_tree).
-    /// `MembersRemain` means the tree was not seen drained by the deadline; on Windows the wait
-    /// answers from the job's list as of its last look, in which a member that has just exited can
-    /// still appear. The Windows limit stated at [`Child::wait_tree`](crate::Child::wait_tree) holds.
+    /// `MembersRemain` means the tree was not seen drained, or the root's exit not reported, by the
+    /// deadline; on Windows the wait answers from the job's list as of its last look, in which a
+    /// member that has just exited can still appear. The limits stated at
+    /// [`Child::wait_tree`](crate::Child::wait_tree) hold.
     pub async fn wait_tree_timeout(
         &self,
         timeout: std::time::Duration,
     ) -> Result<crate::containment::TreeDrain, Error> {
-        self.inner
+        use crate::stop::ClockKind;
+
+        let deadline = crate::stop::Deadline::tokio(timeout);
+        let drain = self
+            .inner
             .tree
-            .wait_drained_async(super::wait::deadline_from(timeout))
-            .await
+            .wait_drained_async(deadline.and_then(|d| d.at_on(ClockKind::Tokio)))
+            .await?;
+        if !self.inner.root_report_follows(drain)?
+            || super::drive::exited_until(
+                self.inner.proc.os_process(),
+                deadline.and_then(|d| d.at_on(ClockKind::ASYNC_PROCESS_WAIT)),
+            )
+            .await?
+        {
+            return Ok(drain);
+        }
+        Ok(crate::containment::TreeDrain::MembersRemain)
     }
 
     /// Leave the child (and its contained tree) running after this handle drops (opt out of

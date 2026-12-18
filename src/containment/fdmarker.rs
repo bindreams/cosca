@@ -1040,6 +1040,33 @@ impl Marker {
         self.root
     }
 
+    /// Whether the exit of this marker's root has begun (`P_WEXIT`), read through the marker's kernel.
+    /// An exit past its beginning (the pid holds no such process) has begun. `Unassessable` when it
+    /// cannot be read, or the marker has no root.
+    pub(crate) fn root_exit_begun(&self) -> Result<bool, Error> {
+        use crate::identity::UnknownCause;
+
+        let subject = self
+            .root
+            .map_or_else(|| "the marker's root".to_owned(), |id| format!("pid {}", id.pid()));
+        let unassessable = |cause: UnknownCause| Error::Unassessable {
+            detail: format!(
+                "{subject}: the tree drained, and whether the root's exit has begun could not be read, so whether its \
+                 exit is still to be reported is not known"
+            ),
+            source: cause.into_error(&subject).map(std::sync::Arc::new),
+        };
+        let Some(id) = self.root else {
+            return Err(unassessable(UnknownCause::default()));
+        };
+        let (read, cause) = id.exit_begun_with(&*self.kernel);
+        match read {
+            Resolved::Found(begun) => Ok(begun),
+            Resolved::Gone => Ok(true),
+            Resolved::Unknown => Err(unassessable(cause)),
+        }
+    }
+
     /// The group `killpg` targets, if this mode created one.
     #[cfg(test)]
     pub(crate) fn pgid(&self) -> Option<i32> {

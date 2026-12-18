@@ -1,7 +1,8 @@
-//! Whether a tree's drain edge proves its members gone ([`DrainEdge::proves_exit`]): a kill of a tree
-//! already killed waits for the members the earlier kill reached wherever it does not.
+//! What a tree's drain edge says once it has drained: whether it proves its members gone
+//! ([`DrainEdge::proves_exit`]; a kill of a tree already killed waits for the members the earlier kill
+//! reached wherever it does not), and what it says of its root.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::DrainEdge;
 
 /// A cgroup leaf's `populated` is kernel-owned membership: its drain proves the members gone.
@@ -39,4 +40,124 @@ fn a_job_drain_proves_its_members_exited_and_a_markers_does_not() {
     assert_eq!(proves, expected);
     drop(writer);
     _ = child.wait();
+}
+
+/// macOS: when a marker's drain fires for a root that exits on its own, the marker's edge shows the
+/// root (its exit reported, or begun: `P_WEXIT`), never taking it for one that closed its marker and
+/// left the tree. macOS 14's order of the exit steps can differ from 15's (see
+/// `ProcessId::exit_begun_with`); this measures it on each lane.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn marker_a_root_that_exits_on_its_own_is_shown_when_the_drain_fires() {
+    const ROOTS: usize = 1000;
+    let mut unseen = Vec::new();
+    for _ in 0..ROOTS {
+        let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+        cmd.args(["true"]);
+        _ = cmd.contain();
+        let child = cmd.spawn().expect("spawn true");
+        assert_eq!(child.containment(), crate::Containment::FdMarker);
+        let edge = child.tree.drain_edge().expect("a marker has a drain edge");
+
+        edge.wait(None).expect("the marker drains");
+        let shown = edge.showed_root(&child.proc);
+
+        if !matches!(shown, Ok(true)) {
+            unseen.push((child.pid(), format!("{shown:?}")));
+        }
+        child.wait().expect("reap true");
+    }
+    assert!(
+        unseen.is_empty(),
+        "{} of {ROOTS} roots were not shown when the drain fired: {unseen:?}",
+        unseen.len()
+    );
+}
+
+/// macOS: a root that closed its marker and runs on left the tree, so the marker's edge does not show it.
+/// The root (`bash`, which recognizes the marker's two-digit fd) is told the fd on its stdin.
+///
+/// Mutant: the marker's edge shows a root whose exit has not begun.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn marker_a_root_that_closed_its_marker_is_not_shown() {
+    use std::io::Write as _;
+
+    let (stdin, mut writer) = crate::test_child::held_writer_stdin();
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args(["/bin/bash", "-c", "read fd; eval \"exec ${fd}>&-\"; exec cat"]);
+    cmd.stdin(stdin).expect("set stdin");
+    _ = cmd.contain();
+    let child = cmd.spawn().expect("spawn bash");
+    assert_eq!(child.containment(), crate::Containment::FdMarker);
+    let fd = child.test_fdmarker_fd().expect("a marker's fd");
+    writeln!(writer, "{fd}").expect("tell the root its marker's fd");
+    let edge = child.tree.drain_edge().expect("a marker has a drain edge");
+
+    edge.wait(None).expect("the marker drains when the root closes it");
+    let shown = edge.showed_root(&child.proc);
+    drop(writer);
+    child.wait().expect("reap the root");
+
+    assert!(matches!(shown, Ok(false)), "a root that left the tree: {shown:?}");
+}
+
+/// macOS: where the marker's edge cannot read whether the root's exit has begun, it says so: a marker
+/// with no root to read (made `without_root`), and one whose kernel refuses the root's read. The root
+/// runs throughout, so no look sees its exit reported.
+///
+/// Mutant: an unreadable root is taken as shown, or as not shown.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn marker_a_root_whose_exit_cannot_be_read_is_unassessable() {
+    use crate::containment::fdmarker::{fdmarker_tests, Marker};
+
+    let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
+    let id = child.id.expect("the root's identity");
+    let rootless = {
+        let mut cmd = std::process::Command::new("true");
+        let prepared = fdmarker_tests::install_on(&mut cmd, &[]).expect("install a scratch marker");
+        drop(cmd);
+        Marker::without_root(prepared)
+    };
+    let refused = fdmarker_tests::marker_without_holders(
+        id,
+        None,
+        crate::identity::spawn_kernel(crate::identity::unreadable(id.pid())),
+    );
+
+    let shown = [
+        ("no root", DrainEdge::Marker(&rootless).showed_root(&child.proc)),
+        ("refused", DrainEdge::Marker(&refused).showed_root(&child.proc)),
+    ];
+    drop(writer);
+    child.wait().expect("reap the blocker");
+
+    for (name, shown) in shown {
+        assert!(
+            matches!(shown, Err(crate::error::Error::Unassessable { .. })),
+            "{name}: {shown:?}"
+        );
+    }
+}
+
+/// Windows: a process cannot leave its Job, so a Job's edge shows the root with no look at it: a running
+/// root is shown.
+///
+/// Mutant: the Job's edge looks at the root's exit.
+#[cfg(windows)]
+#[skuld::test]
+fn a_job_shows_its_root_with_no_look() {
+    let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
+    assert_eq!(child.containment(), crate::Containment::JobObject);
+
+    let shown = child
+        .tree
+        .drain_edge()
+        .expect("a Job has a drain edge")
+        .showed_root(&child.proc);
+    drop(writer);
+    child.wait().expect("reap the blocker");
+
+    assert!(matches!(shown, Ok(true)), "{shown:?}");
 }

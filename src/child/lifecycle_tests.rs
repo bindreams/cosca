@@ -35,19 +35,35 @@ fn kill_then_release(child: crate::Child, stdin: crate::PipeWriter) {
     crate::test_child::assert_killed("the blocker", child.wait().expect("reap the blocker"));
 }
 
-/// An unbounded `wait_tree()` against a tree that fully exits on its own reports the
-/// mechanism-correct drained verdict (`expected_drained_verdict`) of the `expected` mechanism the
-/// caller's `.contain()` must get.
+/// `wait_tree()`, and `wait_tree_timeout` with no deadline it can reach, against a tree that fully
+/// exits on its own report the mechanism-correct drained verdict (`expected_drained_verdict`) of the
+/// `expected` mechanism the caller's `.contain()` must get, and the root's exit is reported by then:
+/// `try_wait` sees it.
+///
+/// Mutant: `wait_tree` does not wait for the root's report (caught only when the kernel reports the
+/// exit after the drain, which no test can hold open).
 fn wait_tree_drained_verdict(expected: Containment) {
-    let child = quick_child(|cmd| _ = cmd.contain());
-    assert_eq!(child.containment(), expected);
-    let result = child.wait_tree();
-    assert_eq!(
-        result.expect("a fully-exited tree must report a drained verdict"),
-        expected_drained_verdict(expected)
-    );
-    // wait_tree never reaps — the root's exit still needs collecting.
-    _ = child.wait();
+    type Call = fn(&crate::Child) -> Result<crate::containment::TreeDrain, crate::error::Error>;
+    let calls: [(&str, Call); 2] = [
+        ("wait_tree", crate::Child::wait_tree),
+        ("wait_tree_timeout", |child| child.wait_tree_timeout(Duration::MAX)),
+    ];
+    for (name, call) in calls {
+        let child = quick_child(|cmd| _ = cmd.contain());
+        assert_eq!(child.containment(), expected);
+        let result = call(&child);
+        assert_eq!(
+            result.expect("a fully-exited tree must report a drained verdict"),
+            expected_drained_verdict(expected),
+            "{name}"
+        );
+        assert!(
+            child.try_wait().expect("look at the root").is_some(),
+            "{name}: the root's exit is reported once the call returns"
+        );
+        // wait_tree never reaps — the root's exit still needs collecting.
+        _ = child.wait();
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

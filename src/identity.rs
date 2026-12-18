@@ -631,14 +631,16 @@ impl ProcessId {
     /// [`Liveness::Unknown`] when the OS refuses the query, or answers ambiguously — never
     /// `Dead` on a process we could not assess.
     ///
-    /// **On macOS the exit *edge* precedes that bookkeeping.** A pipe or socket EOF on the dying
-    /// process's own descriptors fires while the kernel is still tearing the process down —
-    /// before it is marked a zombie, which is the state this reads. So `Alive` is briefly
-    /// reachable for a process that has already exited; Linux and Windows signal only after their
-    /// equivalent transition. cosca's own waits ([`Process::wait`](crate::Process::wait),
-    /// `kill_tree`) return only once the process is a zombie or gone, so this never reads `Alive`
-    /// after one. Confirm a process is finished after any
-    /// other exit event by reaping it, or by `waitid(WEXITED | WNOWAIT)` — never by asking this.
+    /// **An exit *edge* can precede that bookkeeping.** On macOS a pipe or socket EOF on the dying
+    /// process's own descriptors fires while the kernel is still tearing the process down, before
+    /// it is marked a zombie, which is the state this reads. On Linux a cgroup's drain (`populated
+    /// 0`, the edge [`Child::wait_tree`](crate::Child::wait_tree) waits for) comes once a member has
+    /// released its memory and files, before its exit is reported to its pidfd. So `Alive` is
+    /// briefly reachable for a process that has already exited. cosca's own waits
+    /// ([`Process::wait`](crate::Process::wait), `kill_tree`, and `wait_tree` for the root) return
+    /// only once the process is a zombie or gone, so this never reads `Alive` after one. Confirm a
+    /// process is finished after any other exit event by reaping it, or by
+    /// `waitid(WEXITED | WNOWAIT)` — never by asking this.
     pub fn is_alive(&self) -> Liveness {
         self.is_alive_with(&HostKernel)
     }

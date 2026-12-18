@@ -1690,7 +1690,7 @@ fn two_group_errors_fold_into_one_variant_with_both_below_it() {
 
 /// A marker nothing was spawned under, its write end closed with the command, whose sweeps read
 /// through `kernel`.
-fn marker_without_holders(
+pub(crate) fn marker_without_holders(
     root: crate::identity::ProcessId,
     pgid: Option<i32>,
     kernel: crate::identity::SpawnKernel,

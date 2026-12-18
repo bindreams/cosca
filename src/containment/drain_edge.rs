@@ -80,6 +80,29 @@ impl DrainEdge<'_> {
         self.drained_verdict().permits_skipping_sweep()
     }
 
+    /// Whether the drain this edge saw showed `root`, so the root has exited with the rest and its report
+    /// to its handle follows. A cgroup leaf answers by where the root is
+    /// (`CgroupLeaf::drain_showed_root`, Linux). A marker cannot place: a root whose exit a look sees
+    /// reported, or whose exit has begun (`P_WEXIT`, `Marker::root_exit_begun`, macOS), was shown; one
+    /// whose exit has not begun closed its marker and left the tree. A process cannot leave its Job:
+    /// `true`, with no look.
+    #[cfg_attr(windows, allow(unused_variables, reason = "a Job shows its root with no look"))]
+    pub(crate) fn showed_root(&self, root: &crate::child::owned::OwnedChild) -> Result<bool, Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            DrainEdge::Cgroup(leaf) => leaf.drain_showed_root(root),
+            #[cfg(windows)]
+            DrainEdge::Job(_) => Ok(true),
+            #[cfg(target_os = "macos")]
+            DrainEdge::Marker(marker) => {
+                if root.exited_by(crate::wait::deadline_from(std::time::Duration::ZERO))? {
+                    return Ok(true);
+                }
+                marker.root_exit_begun()
+            }
+        }
+    }
+
     /// [`wait`](Self::wait), awaited, with no thread blocked: macOS is reactor-native (`AsyncFd`);
     /// Linux awaits a broadcast from the pump thread its leaf owns (an `event_listener` future, no
     /// reactor registration); Windows awaits registered waits on the job's members (job objects

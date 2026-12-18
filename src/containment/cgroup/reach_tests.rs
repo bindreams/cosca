@@ -4,7 +4,7 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
-use super::{dying_in, front_placement, proc_names, CheckFailure, Subtree, TaskKind};
+use super::{dying_in, front_placement, proc_names, CheckFailure, ProcPlace, Subtree, TaskKind};
 use super::{ProbeEnd, SetupStep};
 use crate::containment::cgroup::fault;
 use crate::containment::cgroup::test_support::{alone, kill_record};
@@ -78,6 +78,7 @@ fn holds_hidden(leaf: &Subtree, id: u64) -> Result<bool, crate::error::Error> {
     let hiding = FakeKernel::hidepid(&HostKernel);
     let pidfd = own_pidfd();
     leaf.holds(&hiding, std::process::id(), Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside)
 }
 
 /// A task is in the leaf only when all 64 bits of its cgroup id are the leaf's: an id equal in
@@ -89,18 +90,27 @@ fn a_subtree_compares_all_64_bits_of_a_cgroup_id() {
     let leaf = subtree(HIGH, false);
     {
         let _id = fault::force_pidfd_cgroup_id(HIGH);
-        assert!(leaf.holds(&HostKernel, pid, Some(pidfd.as_fd())).expect("a forced id"));
+        assert!(leaf
+            .holds(&HostKernel, pid, Some(pidfd.as_fd()))
+            .and_then(ProcPlace::shown_inside)
+            .expect("a forced id"));
     }
     {
         let _id = fault::force_pidfd_cgroup_id(HIGH & u64::from(u32::MAX));
         assert!(
-            !leaf.holds(&HostKernel, pid, Some(pidfd.as_fd())).expect("a forced id"),
+            !leaf
+                .holds(&HostKernel, pid, Some(pidfd.as_fd()))
+                .and_then(ProcPlace::shown_inside)
+                .expect("a forced id"),
             "an id equal only in its low 32 bits is another cgroup"
         );
     }
     let low = subtree(HIGH & u64::from(u32::MAX), false);
     let _id = fault::force_pidfd_cgroup_id(HIGH);
-    assert!(!low.holds(&HostKernel, pid, Some(pidfd.as_fd())).expect("a forced id"));
+    assert!(!low
+        .holds(&HostKernel, pid, Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside)
+        .expect("a forced id"));
 }
 
 /// A kill reached a task only if the leaf's own kill landed: a task in the leaf whose kill failed
@@ -112,12 +122,15 @@ fn a_subtree_reached_a_task_only_once_its_kill_landed() {
     let _id = fault::force_pidfd_cgroup_id(HIGH);
     assert!(subtree(HIGH, false)
         .holds(&HostKernel, pid, Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside)
         .expect("a forced id"));
     assert!(!subtree(HIGH, false)
         .reached_by(&HostKernel, pid, Some(pidfd.as_fd()), None)
+        .and_then(ProcPlace::shown_inside)
         .expect("a forced id"));
     assert!(subtree(HIGH, true)
         .reached_by(&HostKernel, pid, Some(pidfd.as_fd()), None)
+        .and_then(ProcPlace::shown_inside)
         .expect("a forced id"));
 }
 
@@ -390,10 +403,14 @@ fn a_leaf_whose_first_read_was_answered_absent_places_a_later_read_by_the_ioctl_
     let (leaf, _dir) = stand_in_subtree(None);
     let pidfd = own_pidfd();
     let pid = std::process::id();
-    let first = leaf.holds(&kernel, pid, Some(pidfd.as_fd()));
+    let first = leaf
+        .holds(&kernel, pid, Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside);
     assert!(!first.expect("the first read is placed by /proc"));
     let _shown = kernel.state_pidfd_info(Support::Present(Ok(HIGH)));
-    let second = leaf.holds(&kernel, pid, Some(pidfd.as_fd()));
+    let second = leaf
+        .holds(&kernel, pid, Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside);
     assert!(
         second.expect("the ioctl places the second read"),
         "the id is the leaf's"
@@ -411,6 +428,7 @@ fn a_known_id_leaf_whose_pidfd_info_ask_is_refused_places_by_proc() {
     let pid = std::process::id();
     let placed = where_pidfd_info_is_refused(|| {
         leaf.holds(&HostKernel, pid, Some(held.as_fd()))
+            .and_then(ProcPlace::shown_inside)
             .map_err(|e| format!("{e:?}"))
     });
     assert_eq!(placed, Ok(false), "this process is not in the stand-in leaf");
@@ -638,6 +656,47 @@ fn a_task_the_walk_cannot_place_is_placed_through_proc() {
     }
 }
 
+/// A root `/proc` hides is outside only when its pidfd's cgroup id proves it: the leaf's id is known
+/// and the walk finds the id nowhere under the leaf. Where the walk cannot tell (a cgroup under the
+/// leaf removed but not freed, which may hold the root mid-exit; an unreadable `cgroup.stat`; a
+/// directory the walk cannot list) or the leaf's id is unknown, it is counted inside.
+///
+/// Mutant: a hidden root whose pidfd gave another cgroup than the leaf's is outside, whatever the walk
+/// told.
+#[skuld::test]
+fn a_hidden_root_is_outside_only_where_its_pidfd_proves_it() {
+    let (no_dying, dying) = (Some("nr_dying_descendants 0\n"), Some("nr_dying_descendants 1\n"));
+    for (row, stat, sub, leaf_id, expected) in [
+        ("proven outside", no_dying, false, Some(HIGH), false),
+        ("a dying cgroup", dying, false, Some(HIGH), true),
+        ("no cgroup.stat", None, false, Some(HIGH), true),
+        ("an unlistable cgroup", no_dying, true, Some(HIGH), true),
+        ("the leaf's id unknown", no_dying, false, None, true),
+    ] {
+        let (stand_in, dir) = stand_in_subtree(stat);
+        if sub {
+            std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        }
+        let leaf = Subtree::new(
+            leaf_id,
+            stand_in.dir.clone(),
+            stand_in.path.clone(),
+            crate::containment::cgroup::Swept::default(),
+            super::PlacedAtRemoval::default(),
+            kill_record(true),
+        );
+        let _id = fault::force_pidfd_cgroup_id(HIGH + 1);
+        let hiding = FakeKernel::hidepid(&HostKernel);
+        let pidfd = own_pidfd();
+
+        let inside = leaf
+            .holds(&hiding, std::process::id(), Some(pidfd.as_fd()))
+            .map(ProcPlace::root_inside);
+
+        assert!(matches!(inside, Ok(i) if i == expected), "{row}: {inside:?}");
+    }
+}
+
 /// A task whose cgroup id is the one it had when it was found in the subtree is still where it was:
 /// it is placed with no walk and no `/proc`. One whose id differs is placed as any other.
 ///
@@ -652,6 +711,7 @@ fn a_task_still_in_the_cgroup_it_was_seen_in_is_placed_without_a_walk() {
 
     let (inside, by) = leaf
         .holds_seen(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 1))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect("no walk and no /proc read");
     assert!(inside);
     assert_eq!(
@@ -661,10 +721,13 @@ fn a_task_still_in_the_cgroup_it_was_seen_in_is_placed_without_a_walk() {
     );
     assert!(leaf
         .reached_by(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 1))
+        .and_then(ProcPlace::shown_inside)
         .expect("no walk and no /proc read"));
     leaf.holds_seen(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 2))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("a task that moved is placed by the walk, which cannot tell here");
     leaf.holds_seen(&hiding, pid, Some(pidfd.as_fd()), None)
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("a task not seen before is placed by the walk");
 }
 
@@ -690,13 +753,16 @@ fn a_task_still_in_the_cgroup_it_was_seen_in_is_placed_without_the_leafs_id() {
 
     let (inside, by) = leaf
         .holds_seen(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 1))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect("no walk and no /proc read");
     assert!(inside);
     assert_eq!(by, Some(HIGH + 1), "the id that placed it is named");
     assert!(leaf
         .reached_by(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 1))
+        .and_then(ProcPlace::shown_inside)
         .expect("no walk and no /proc read"));
     leaf.holds_seen(&hiding, pid, Some(pidfd.as_fd()), Some(HIGH + 2))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("a task that moved is placed through the hidden /proc");
 }
 
@@ -729,12 +795,14 @@ fn cgroup_a_task_in_a_known_cgroup_is_placed_without_the_leafs_id(#[fixture(cgro
         let _id = fault::force_pidfd_cgroup_id(known_id);
         let (inside, by) = leaf
             .holds_seen(&hiding, pid, Some(pidfd.as_fd()), None)
+            .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
             .expect("no walk and no /proc read");
         assert!(inside);
         assert_eq!(by, Some(known_id), "the known cgroup's id placed it");
     }
     let _id = fault::force_pidfd_cgroup_id(known_id + 1);
     leaf.holds_seen(&hiding, pid, Some(pidfd.as_fd()), None)
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("a task in no known cgroup is placed through the hidden /proc");
 }
 
@@ -776,6 +844,7 @@ fn an_unreadable_pidfd_id_places_a_seen_task_through_proc_without_the_leafs_id()
 
     let e = leaf
         .holds_seen(&hiding, std::process::id(), Some(pidfd.as_fd()), Some(HIGH))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("the hidden /proc places nothing");
     assert_eq!(
         crate::error::first_os_code(&e),
@@ -805,6 +874,7 @@ fn an_exited_task_has_no_pidfd_id_and_is_not_placed_through_proc_without_the_lea
 
     let e = leaf
         .holds_seen(&hiding, std::process::id(), Some(pidfd.as_fd()), Some(HIGH))
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect_err("the task's exit is the answer");
     assert_eq!(
         crate::error::first_os_code(&e),
@@ -821,6 +891,7 @@ fn a_placement_by_the_leafs_own_id_names_it() {
 
     let (inside, by) = subtree(HIGH, true)
         .holds_seen(&HostKernel, std::process::id(), Some(pidfd.as_fd()), None)
+        .and_then(|(place, by)| Ok((place.shown_inside()?, by)))
         .expect("the leaf's own id");
     assert!(inside);
     assert_eq!(by, Some(HIGH), "the leaf's own id placed it");
@@ -1028,7 +1099,9 @@ fn a_refused_views_errors_carry_the_refusals_chain() {
 fn a_refused_view_is_a_refusal_where_it_is_read() {
     let kernel = refused_view_kernel();
 
-    let err = proc_names(&kernel, "/leaf", 7, || None, false).expect_err("a refused view reads no cgroup");
+    let err = proc_names(&kernel, "/leaf", 7, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect_err("a refused view reads no cgroup");
     assert!(matches!(err, crate::error::Error::Unsupported { .. }), "{err:?}");
     assert!(
         crate::error::said(&err).contains("cosca requires openat2"),
@@ -1950,7 +2023,9 @@ fn proc_names_reads_the_cgroup_through_the_kernel_it_is_given() {
     let kernel = FakeKernel::over(&HostKernel)
         .same_view()
         .on_every_pid_read("cgroup", Ok(b"0::/leaf/sub\n"));
-    assert!(proc_names(&kernel, "/leaf", 2_000_000_000, || None, false).expect("the row places the pid"));
+    assert!(proc_names(&kernel, "/leaf", 2_000_000_000, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect("the row places the pid"));
 }
 
 /// `proc_names` keeps the failure that came with the unreadable cgroup: `EPERM` whose re-check
@@ -1963,7 +2038,9 @@ fn proc_names_keeps_the_pids_eperm_beside_a_failed_recheck() {
         .same_view()
         .on_read(&format!("{pid}/cgroup"), Err(libc::EPERM))
         .on_read("self/stat", Err(libc::EIO));
-    let err = proc_names(&kernel, "/leaf", pid, || None, false).expect_err("an unreadable cgroup");
+    let err = proc_names(&kernel, "/leaf", pid, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect_err("an unreadable cgroup");
     let said = crate::error::Report(&err).to_string();
     let members = crate::error::several_in(&err).unwrap_or_else(|| panic!("a list of both failures: {said}"));
     let codes: Vec<_> = members.iter().map(|m| crate::error::first_os_code(*m)).collect();
@@ -1986,7 +2063,9 @@ fn proc_names_says_an_unreadable_cgroup_once() {
     let kernel = FakeKernel::over(&HostKernel)
         .same_view()
         .on_read(&format!("{pid}/cgroup"), Err(libc::EIO));
-    let err = proc_names(&kernel, "/leaf", pid, || None, false).expect_err("an unreadable cgroup");
+    let err = proc_names(&kernel, "/leaf", pid, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect_err("an unreadable cgroup");
     assert!(matches!(err, crate::error::Error::Io(_)), "{err:?}");
     let eio = std::io::Error::from_raw_os_error(libc::EIO);
     assert_eq!(
@@ -2019,6 +2098,7 @@ fn a_refused_cgroup_read_of_a_task_says_what_cosca_requires() {
         let refusing = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Err(errno));
         let err = leaf
             .holds(&refusing, std::process::id(), None)
+            .and_then(ProcPlace::shown_inside)
             .expect_err("a refused read");
         assert!(matches!(err, crate::error::Error::Unsupported { .. }), "{errno}: {err}");
         assert_eq!(crate::error::first_os_code(&err), Some(errno), "{err:?}");
@@ -2038,6 +2118,7 @@ fn a_refused_cgroup_read_after_the_pidfd_placed_the_task_elsewhere_is_still_a_re
     let pidfd = own_pidfd();
     let err = leaf
         .holds(&refusing, std::process::id(), Some(pidfd.as_fd()))
+        .and_then(ProcPlace::shown_inside)
         .expect_err("a refused read");
     assert!(matches!(err, crate::error::Error::Unsupported { .. }), "{err:?}");
     assert!(crate::error::said(&err).contains("requires openat2"), "{err:?}");
@@ -2053,6 +2134,7 @@ fn a_cgroup_read_of_a_task_that_is_no_refusal_is_no_refusal_in_the_error() {
         let failing = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Err(errno));
         let err = leaf
             .holds(&failing, std::process::id(), None)
+            .and_then(ProcPlace::shown_inside)
             .expect_err("a failed read");
         assert!(
             !matches!(err, crate::error::Error::Unsupported { .. }),

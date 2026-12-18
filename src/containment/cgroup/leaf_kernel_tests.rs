@@ -61,9 +61,9 @@ fn a_leaf_pins_the_members_it_lists_through_the_kernel_it_was_given() {
 }
 
 /// The leaf's kill does not report a root its listing could not pin as a member whose exit cannot be
-/// observed: the root has a handle, and its reach is its place after the kill, which no row states here,
-/// so it is not reached and its status is that handle's. A member the listing could not pin is still
-/// reported.
+/// observed: the root has a handle, and its reach is its place after the kill, which the row states
+/// outside the leaf, so it is not reached and its status is that handle's. A member the listing could
+/// not pin is still reported.
 ///
 /// Mutant: the root's pin failure stays among the members whose exit cannot be observed.
 #[skuld::test]
@@ -72,6 +72,8 @@ fn a_root_the_kills_listing_could_not_pin_is_not_reached_and_not_unobserved() {
     let member = STATED + 1;
     std::fs::write(dir.path().join("cgroup.procs"), format!("{STATED}\n{member}\n")).expect("state the leaf's members");
     let kernel = FakeKernel::over(&HostKernel)
+        .same_view()
+        .on_read(&format!("{STATED}/cgroup"), Ok(b"0::/elsewhere\n"))
         .on_pidfd_open(STATED, Err(rustix::io::Errno::MFILE))
         .on_pidfd_open(member, Err(rustix::io::Errno::MFILE));
     let leaf = leaf_over(kernel, dir.path());
@@ -119,6 +121,72 @@ fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf(
             String::from_utf8_lossy(place)
         );
     }
+}
+
+/// The leaf's kill reached a root `/proc` hides (`ENOENT` under `hidepid=2`, `EACCES` under
+/// `hidepid=1`): its handle holds it unreaped, so it is counted in the leaf and its exit is waited for.
+/// A root whose place cannot be read otherwise is not reached, and the kill's wait names it among the
+/// processes whose exit cannot be observed. Each row states an empty `cgroup.procs` and the root's
+/// `/proc/<pid>/cgroup`.
+///
+/// Mutants: a hidden root is not reached (the hidden rows); a read error is dropped, so nothing is
+/// unobserved (the `EIO` row).
+#[skuld::test]
+fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
+    for (errno, reached, unobserved) in [
+        (libc::ENOENT, true, &[][..]),
+        (libc::EACCES, true, &[][..]),
+        (libc::EIO, false, &[Some(STATED)][..]),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{STATED}/cgroup"), Err(errno));
+        let leaf = leaf_over(kernel, dir.path());
+        let root =
+            crate::test_support::stated_root::StatedRoot::with_state(STATED, || crate::signal::RootState::Unreaped);
+
+        let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
+
+        assert!(
+            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            "the kill landed: {sent:?}"
+        );
+        assert_eq!(wait.root_killed(), reached, "errno {errno}");
+        let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+        assert_eq!(named, unobserved, "errno {errno}");
+    }
+}
+
+/// The leaf's kill reached a root another reaper took: its place reads `ESRCH` (`PIDFD_GET_INFO`) or
+/// fails (`/proc`), and its pidfd polls readable, so it exited in the tree and nothing is unobserved.
+///
+/// Mutant: the root's place error is returned without asking its pidfd whether it exited.
+#[skuld::test]
+fn the_leafs_kill_reached_a_root_reaped_by_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+    let kernel = FakeKernel::over(&HostKernel)
+        .same_view()
+        .on_read(&format!("{STATED}/cgroup"), Err(libc::EIO));
+    let leaf = leaf_over(kernel, dir.path());
+    let mut reaped = crate::test_spawn::spawn(&mut std::process::Command::new("true")).expect("spawn true");
+    let pidfd = pidfd_of(reaped.id());
+    reaped.wait().expect("reap true");
+    let _esrch = crate::containment::cgroup::fault::fail_pidfd_info_with(libc::ESRCH);
+    let root = crate::test_support::stated_root::StatedRoot::with_state(STATED, || crate::signal::RootState::Unreaped)
+        .with_pidfd(std::os::fd::AsFd::as_fd(&pidfd), &HostKernel);
+
+    let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
+
+    assert!(
+        matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+        "the kill landed: {sent:?}"
+    );
+    assert!(wait.root_killed(), "a reaped root was in the tree");
+    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    assert!(named.is_empty(), "nothing is unobserved: {named:?}");
 }
 
 /// A member `terminate` is to signal is pinned through the leaf's kernel: its row refuses the pidfd,

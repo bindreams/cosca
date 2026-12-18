@@ -384,6 +384,31 @@ impl Child {
     /// a Windows job object, and the macOS fd marker have one; `ProcessGroup`/`Session`/`TreeWalk` and
     /// an uncontained or nested-`Delegated` child do not).
     ///
+    /// On Linux the drain is the leaf's `populated 0`. Once the drain is seen, the call waits for the
+    /// root's exit to be reported to this handle, so a [`try_wait`](Child::try_wait) or a drop right
+    /// after sees it; a root found outside the tree by the one read the drain makes of its place (moved
+    /// out of the leaf, or closed its marker) is not waited for, unless a kill through this handle
+    /// reached it. Only the root's report is waited for
+    /// (see [`ProcessId::is_alive`] for a member's). Where the root is (on macOS, whether its exit has
+    /// begun) is read only when no kill through this handle reached it.
+    ///
+    /// # Limit (Linux)
+    ///
+    /// On a `/proc` mounted with `hidepid`, a root whose pidfd cannot place it (below 6.13, where the
+    /// leaf's cgroup id cannot be read, or where a cgroup under the leaf is removed but not yet freed or
+    /// cannot be listed) hides when it is non-dumpable, or is an elevated front (another
+    /// user's) whatever its dumpability. It is counted inside its leaf: if it has left the leaf, this
+    /// call waits until it exits. [`wait_tree_timeout`](Child::wait_tree_timeout) answers
+    /// `MembersRemain` at its deadline instead.
+    ///
+    /// On a cgroup leaf the root's place is read once, when the drain is seen, and the answer is kept. A
+    /// root another process moves across the leaf's boundary around that read is a stated limit: one moved
+    /// into the leaf before the read is waited for until it exits, though nothing killed it, and so is one
+    /// moved out again after the read. The answer is kept, so later calls on this handle (this one,
+    /// [`kill_tree`](Child::kill_tree), [`graceful_shutdown_tree`](Child::graceful_shutdown_tree)) wait for
+    /// that root too. [`kill`](Child::kill) from another thread reaches the root through its pidfd;
+    /// [`wait_tree_timeout`](Child::wait_tree_timeout) answers `MembersRemain` at its deadline.
+    ///
     /// # Limit (Windows)
     ///
     /// A Job member that refuses the caller query access is not seen once the Job's list is empty.
@@ -395,17 +420,38 @@ impl Child {
     /// member is not looked for again. [`kill_tree`](Child::kill_tree) reports such a member as
     /// unobserved; a caller that needs one named uses it.
     pub fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
-        self.tree.wait_drained(None)
+        let drain = self.tree.wait_drained(None)?;
+        if self.root_report_follows(drain)? {
+            self.proc.exited_by(None)?;
+        }
+        Ok(drain)
+    }
+
+    /// Whether, after `drain`, the root's exit report is to be waited for: the drain's answer is
+    /// recorded ([`record_drain`](Child::record_drain)), and the tree's record then says whether the root
+    /// ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), whose report always follows.
+    /// `MembersRemain` records nothing.
+    pub(crate) fn root_report_follows(&self, drain: crate::containment::TreeDrain) -> Result<bool, Error> {
+        if drain == crate::containment::TreeDrain::MembersRemain {
+            return Ok(false);
+        }
+        self.record_drain()?;
+        Ok(self.tree.root_ended())
     }
 
     /// Like [`wait_tree`](Child::wait_tree) but bounded by `timeout`. `TreeDrain::MembersRemain`
     /// at expiry is not an error. A `timeout` so large it would overflow `Instant` is treated as
     /// unbounded, matching [`wait_timeout`](Child::wait_timeout). `MembersRemain` means the tree was
-    /// not seen drained by the deadline; on Windows the wait answers from the job's list as of its
-    /// last look, in which a member that has just exited can still appear. The Windows limit stated at
-    /// [`wait_tree`](Child::wait_tree) holds.
+    /// not seen drained, or the root's exit not reported, by the deadline; on Windows the wait answers
+    /// from the job's list as of its last look, in which a member that has just exited can still
+    /// appear. The limits stated at [`wait_tree`](Child::wait_tree) hold.
     pub fn wait_tree_timeout(&self, timeout: Duration) -> Result<crate::containment::TreeDrain, Error> {
-        self.tree.wait_drained(crate::wait::deadline_from(timeout))
+        let deadline = crate::wait::deadline_from(timeout);
+        let drain = self.tree.wait_drained(deadline)?;
+        if !self.root_report_follows(drain)? || self.proc.exited_by(deadline)? {
+            return Ok(drain);
+        }
+        Ok(crate::containment::TreeDrain::MembersRemain)
     }
 }
 

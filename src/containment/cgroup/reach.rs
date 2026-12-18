@@ -45,13 +45,51 @@ pub(crate) fn pidfd_cgroup_id(kernel: &dyn crate::identity::Kernel, pidfd: Borro
     }
 }
 
+/// What a read of a task's place said: whether it is in the subtree, or that `/proc` does not show it.
+#[derive(Debug)]
+pub(crate) enum ProcPlace {
+    /// Whether the task is in the subtree.
+    Names(bool),
+    /// `/proc` does not show the task (e.g. `hidepid`); carries the read's error (see
+    /// [`ReadOutcome::Hidden`](crate::identity::pid_file::ReadOutcome::Hidden)).
+    Hidden(io::Error),
+}
+
+impl ProcPlace {
+    /// Whether the task is in the subtree, for a caller that does not count a hidden task either way: a
+    /// hidden one is the read's error, an [`Error::Io`].
+    pub(crate) fn shown_inside(self) -> Result<bool, Error> {
+        match self {
+            ProcPlace::Names(inside) => Ok(inside),
+            ProcPlace::Hidden(e) => Err(Error::Io(e)),
+        }
+    }
+
+    /// Whether a root, which its handle holds unreaped, is in the subtree: a hidden root is counted
+    /// inside, so its exit is waited for, even after it left its leaf. A root its pidfd places is never
+    /// read from `/proc`, so it is never hidden; when one hides is the limit stated at
+    /// [`Child::wait_tree`](crate::Child::wait_tree).
+    pub(crate) fn root_inside(self) -> bool {
+        match self {
+            ProcPlace::Names(inside) => inside,
+            ProcPlace::Hidden(e) => {
+                log::debug!(
+                    "the root's place is hidden by /proc ({report}); it is counted inside its leaf",
+                    report = crate::error::Report(&e)
+                );
+                true
+            }
+        }
+    }
+}
+
 /// Whether `/proc/<pid>/cgroup` names `leaf_path` (a unified-hierarchy path) or a cgroup under it
 /// (see [`names_leaf`]): `other_id` says the task's pidfd gave a cgroup id other than the leaf's,
 /// and `recorded` answers for the leaf's own path with ` (deleted)` after it.
 ///
-/// Reads `pid`'s cgroup through `kernel`. A refusal is an
-/// [`Error::Unsupported`](crate::error::Error::Unsupported); a pid that is not there for us fails with the
-/// read's own error; any other failure is an [`Error::Io`](crate::error::Error::Io) of the
+/// Reads `pid`'s cgroup through `kernel`. A pid `/proc` does not show is [`ProcPlace::Hidden`]. A
+/// refusal is an [`Error::Unsupported`](crate::error::Error::Unsupported); a pid that exited fails with
+/// the read's own error; any other failure is an [`Error::Io`](crate::error::Error::Io) of the
 /// [`Unreadable`](crate::identity::pid_file::Unreadable), which names the pid and its file.
 pub(crate) fn proc_names(
     kernel: &dyn crate::identity::Kernel,
@@ -59,7 +97,7 @@ pub(crate) fn proc_names(
     pid: u32,
     recorded: impl FnOnce() -> Option<bool>,
     other_id: bool,
-) -> Result<bool, Error> {
+) -> Result<ProcPlace, Error> {
     use crate::identity::pid_file::ReadOutcome;
 
     let proc_dir = match crate::identity::proc_view_with(kernel) {
@@ -74,13 +112,16 @@ pub(crate) fn proc_names(
     };
     let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
-        Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => return Err(Error::Io(e)),
+        Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
+        Ok(ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
         Ok(ReadOutcome::Refused(refusal)) => return Err(refusal.unsupported(format!("reading pid {pid}'s cgroup"))),
         Err(unreadable) => return Err(Error::Io(unreadable.into_io())),
     };
     let path = parse_v2_relative_path(&text)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 `0::` line"))?;
-    names_leaf(path, leaf_path, other_id, recorded).map_err(Error::Io)
+    names_leaf(path, leaf_path, other_id, recorded)
+        .map(ProcPlace::Names)
+        .map_err(Error::Io)
 }
 
 /// The error of reading `pid`'s cgroup through a `/proc` view that could not be established, `why`:
@@ -199,14 +240,25 @@ impl Subtree {
     /// nothing that read would place.
     ///
     /// Reads `/proc` through `kernel`, the spawn's, which the caller lends: a subtree outlives the leaf
-    /// it was taken from and holds none.
+    /// it was taken from and holds none. A task `/proc` does not show is [`ProcPlace::Hidden`].
     pub(crate) fn holds(
         &self,
         kernel: &dyn crate::identity::Kernel,
         pid: u32,
         pidfd: Option<BorrowedFd<'_>>,
-    ) -> Result<bool, Error> {
-        self.holds_seen(kernel, pid, pidfd, None).map(|(inside, _)| inside)
+    ) -> Result<ProcPlace, Error> {
+        self.holds_seen(kernel, pid, pidfd, None).map(|(place, _)| place)
+    }
+
+    /// [`holds`](Self::holds), asked with `child`'s pid and pidfd, through `child`'s kernel. A child with
+    /// no pid cannot be placed: it has no number to ask `/proc` with.
+    pub(crate) fn place(&self, child: &crate::child::owned::OwnedChild) -> Result<ProcPlace, Error> {
+        match child.pid() {
+            Some(pid) => self.holds(child.kernel(), pid, child.pidfd()),
+            None => Err(Error::Io(io::Error::other(
+                "the child's pid is not known, so it cannot be placed",
+            ))),
+        }
     }
 
     /// [`holds`](Self::holds), also giving the cgroup id that placed the task (the leaf's, a known
@@ -224,7 +276,7 @@ impl Subtree {
         pid: u32,
         pidfd: Option<BorrowedFd<'_>>,
         seen: Option<u64>,
-    ) -> Result<(bool, Option<u64>), Error> {
+    ) -> Result<(ProcPlace, Option<u64>), Error> {
         let mut elsewhere = false;
         let id = match pidfd {
             Some(pidfd) if self.leaf_id.is_some() || seen.is_some() || !self.swept.is_empty() => {
@@ -246,30 +298,33 @@ impl Subtree {
         };
         if let Some(id) = id {
             if self.leaf_id == Some(id) || self.swept.holds(id) || seen == Some(id) {
-                return Ok((true, Some(id)));
+                return Ok((ProcPlace::Names(true), Some(id)));
             }
             if self.leaf_id.is_some() {
                 if let Some(under) = self.walk_places(id) {
-                    return Ok((under, under.then_some(id)));
+                    return Ok((ProcPlace::Names(under), under.then_some(id)));
                 }
                 elsewhere = true;
             }
         }
         let Some(path) = &self.path else {
-            return Ok((false, None));
+            return Ok((ProcPlace::Names(false), None));
         };
-        proc_names(kernel, path, pid, || self.placed.of(pid), elsewhere)
-            .map(|inside| (inside, None))
-            .map_err(|e| match e {
-                Error::Io(e) if elsewhere => Error::Io(crate::error::io_context(
-                    format!(
-                        "pid {pid} is in another cgroup than its leaf, maybe one under it, and that cgroup's path \
-                         cannot be read"
-                    ),
-                    e,
-                )),
-                other => other,
-            })
+        let unread_elsewhere = |e| {
+            crate::error::io_context(
+                format!(
+                    "pid {pid} is in another cgroup than its leaf, maybe one under it, and that cgroup's path cannot \
+                     be read"
+                ),
+                e,
+            )
+        };
+        match proc_names(kernel, path, pid, || self.placed.of(pid), elsewhere) {
+            Ok(ProcPlace::Hidden(e)) if elsewhere => Ok((ProcPlace::Hidden(unread_elsewhere(e)), None)),
+            Ok(place) => Ok((place, None)),
+            Err(Error::Io(e)) if elsewhere => Err(Error::Io(unread_elsewhere(e))),
+            Err(other) => Err(other),
+        }
     }
 
     /// Whether the cgroup `id`, not the leaf's own, is under the leaf, by a walk of the leaf's
@@ -341,35 +396,32 @@ impl Subtree {
         pid: u32,
         pidfd: Option<BorrowedFd<'_>>,
         seen: Option<u64>,
-    ) -> Result<bool, Error> {
+    ) -> Result<ProcPlace, Error> {
         if !self.killed.landed() {
-            return Ok(false);
+            return Ok(ProcPlace::Names(false));
         }
-        self.holds_seen(kernel, pid, pidfd, seen).map(|(inside, _)| inside)
+        self.holds_seen(kernel, pid, pidfd, seen).map(|(place, _)| place)
     }
 }
 
 impl Reach for Subtree {
     /// [`Subtree::reached_by`], asked with the child's pid and pidfd, through the child's kernel. A
     /// child with no pid cannot be placed: it has no number to ask `/proc` with, so whether the kill
-    /// reached it is not known.
+    /// reached it is not known; nor can a hidden one ([`ProcPlace::shown_inside`]).
     fn reached(&self, child: &crate::child::owned::OwnedChild) -> Result<bool, Error> {
         match child.pid() {
-            Some(pid) => self.reached_by(child.kernel(), pid, child.pidfd(), None),
+            Some(pid) => self
+                .reached_by(child.kernel(), pid, child.pidfd(), None)
+                .and_then(ProcPlace::shown_inside),
             None => Err(Error::Io(io::Error::other(
                 "the child's pid is not known, so it cannot be placed",
             ))),
         }
     }
 
-    /// [`Subtree::holds`], asked with the child's pid and pidfd, through the child's kernel.
+    /// [`Subtree::place`], with a hidden child the read's error ([`ProcPlace::shown_inside`]).
     fn would_reach(&self, child: &crate::child::owned::OwnedChild) -> Result<bool, Error> {
-        match child.pid() {
-            Some(pid) => self.holds(child.kernel(), pid, child.pidfd()),
-            None => Err(Error::Io(io::Error::other(
-                "the child's pid is not known, so it cannot be placed",
-            ))),
-        }
+        self.place(child).and_then(ProcPlace::shown_inside)
     }
 }
 

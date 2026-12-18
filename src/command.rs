@@ -654,7 +654,9 @@ impl Command {
     /// escape the kill and keep running. [`wait_tree`](crate::Child::wait_tree) then waits for it,
     /// and so does the drop, which waits for that child's whole life (the async drop warns once past
     /// 1 s).
-    /// The same holds for a process that migrated into the leaf after a landed kill:
+    /// The same holds for a process that migrated into the leaf after a landed kill, or for the root
+    /// when it is moved around the read a drain makes of its place (see the limit at
+    /// [`wait_tree`](crate::Child::wait_tree)):
     /// [`kill_tree`](crate::Child::kill_tree), [`wait_tree`](crate::Child::wait_tree) and the drop
     /// each wait for it until it exits, though the kill did not reach it. Neither raises
     /// an event cosca could re-kill on: `populated` does not change, and a fork writes no file.

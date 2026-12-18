@@ -553,7 +553,9 @@ impl CgroupLeaf {
             let opened = self.dir.open("cgroup.events", rustix::fs::OFlags::PATH);
             opened.ok().map(|_| false)
         };
-        match super::proc_names(&*self.kernel, path, pid, outside_if_live, false) {
+        match super::proc_names(&*self.kernel, path, pid, outside_if_live, false)
+            .and_then(super::ProcPlace::shown_inside)
+        {
             Ok(inside) => self.placed.record(pid, inside),
             Err(e) => {
                 log::debug!(
@@ -1079,7 +1081,9 @@ impl CgroupLeaf {
             Err(rustix::io::Errno::SRCH) => return Ok(None),
             Err(e) => return Err(Error::Io(io::Error::from_raw_os_error(e.raw_os_error()))),
         };
-        let held = subtree.holds_seen(&*self.kernel, pid, Some(pidfd.as_fd()), None);
+        let held = subtree
+            .holds_seen(&*self.kernel, pid, Some(pidfd.as_fd()), None)
+            .and_then(|(place, seen)| Ok((place.shown_inside()?, seen)));
         let seen = match placed_or_exited(pidfd.as_fd(), held)? {
             PlacedOrExitedOutcome::Placed((true, seen)) => seen,
             _ => return Ok(None),
@@ -1123,27 +1127,25 @@ impl CgroupLeaf {
     /// `exit_notify` (`kernel/exit.c:959`), which makes it waitable. The task keeps its cgroup until it is
     /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
     /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
-    /// whose place cannot be read is logged and not reached.
+    /// `/proc` hides was reached ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and so was
+    /// one whose place cannot be read because it was reaped. `Err` is the error of a place that cannot
+    /// otherwise be read.
     pub(crate) fn root_reached_by_kill(
         &self,
         sent: &crate::containment::dispatch::TreeKillOutcome,
-        root: Option<&dyn crate::containment::Root>,
-    ) -> bool {
-        let (crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())), Some(root)) = (sent, root) else {
-            return false;
+        root: &dyn crate::containment::Root,
+    ) -> Result<bool, crate::error::Error> {
+        let crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) = sent else {
+            return Ok(false);
         };
-        let pid = root.pid();
         let pidfd = root.pidfd().map(|pidfd| pidfd.fd);
-        match self.listing_subtree().reached_by(&*self.kernel, pid, pidfd, None) {
-            Ok(reached) => reached,
-            Err(e) => {
-                log::debug!(
-                    "cgroup kill: the root's place in the leaf could not be read, so the kill is not said to have reached it: {report}",
-                    report = crate::error::Report(&e)
-                );
-                false
-            }
-        }
+        let placed = self
+            .listing_subtree()
+            .reached_by(&*self.kernel, root.pid(), pidfd, None);
+        let Some(pidfd) = pidfd else {
+            return placed.map(super::ProcPlace::root_inside);
+        };
+        root_in_tree(pidfd, placed)
     }
 
     /// [`terminate`](Self::terminate)'s `signal` to the listed `pid`, if it is still a running
@@ -1176,7 +1178,9 @@ impl CgroupLeaf {
         fault::run_after_terminate_pin();
         // The exit check follows the read: a process still running after it held `pid` throughout,
         // so the read was its own and not a reused pid's.
-        let held = subtree.holds(&*self.kernel, pid, Some(pidfd.as_fd()));
+        let held = subtree
+            .holds(&*self.kernel, pid, Some(pidfd.as_fd()))
+            .and_then(super::ProcPlace::shown_inside);
         let inside = match placed_or_exited(pidfd.as_fd(), held) {
             Ok(PlacedOrExitedOutcome::Placed(inside)) => inside,
             Ok(PlacedOrExitedOutcome::Exited(placement)) => {
@@ -1228,6 +1232,31 @@ impl CgroupLeaf {
             ))),
         }
     }
+
+    /// Whether the leaf's drain showed `root`, so the root has exited with the rest and its report
+    /// follows: a task keeps the cgroup it dies in until it is reaped. `true` for a root in the leaf or
+    /// under it, one `/proc` hides ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and one
+    /// whose placement failed because it was reaped; `false` for a root outside, which left the tree.
+    /// `Err` when the place cannot otherwise be read.
+    pub(crate) fn drain_showed_root(
+        &self,
+        root: &crate::child::owned::OwnedChild,
+    ) -> Result<bool, crate::error::Error> {
+        root_in_tree(root.os_handle(), self.listing_subtree().place(root))
+    }
+}
+
+/// Whether the root that `pidfd` pins is in the tree, by its place `placed`
+/// ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), or, where that failed, because it was
+/// reaped. The leaf's kill and its drain read the root's place through this.
+fn root_in_tree(
+    pidfd: std::os::fd::BorrowedFd<'_>,
+    placed: Result<super::ProcPlace, crate::error::Error>,
+) -> Result<bool, crate::error::Error> {
+    match placed_or_exited(pidfd, placed)? {
+        PlacedOrExitedOutcome::Placed(place) => Ok(place.root_inside()),
+        PlacedOrExitedOutcome::Exited(_) => Ok(true),
+    }
 }
 
 /// Whether a `cgroup.kill` that landed reached the listed `member`: it is opened by identity and asked
@@ -1245,7 +1274,10 @@ fn kill_reached(
         return Ok(true);
     };
     let pidfd = os.os_handle();
-    match placed_or_exited(pidfd, subtree.reached_by(kernel, pid, Some(pidfd), member.seen))? {
+    let reached = subtree
+        .reached_by(kernel, pid, Some(pidfd), member.seen)
+        .and_then(super::ProcPlace::shown_inside);
+    match placed_or_exited(pidfd, reached)? {
         PlacedOrExitedOutcome::Placed(false) => {
             log::debug!(
                 "cgroup kill: pid {pid} is outside the leaf after the kill, so it is taken to have left it before, \
@@ -2089,6 +2121,10 @@ mod leaf_state_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "leaf_kernel_tests.rs"]
 mod leaf_kernel_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "leaf_drained_root_tests.rs"]
+mod leaf_drained_root_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "placement_reuse_tests.rs"]

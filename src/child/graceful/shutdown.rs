@@ -307,7 +307,14 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         (false, root_exited_within(&*w, deadline, grace).await.err())
     };
     if drained {
-        w.child().record_drain();
+        // The handle keeps the root, as after a failed sweep.
+        if let Err(unread) = w.child().record_drain() {
+            return Err(crate::graceful::joined(
+                &call(),
+                unread,
+                term.err().into_iter().chain(watch_err),
+            ));
+        }
     } else {
         // A test forces this sweep to fail to prove it is skipped when `drained`.
         let sweep_result = match take_forced_sweep() {

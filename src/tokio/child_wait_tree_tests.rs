@@ -32,15 +32,28 @@ async fn kill_then_release(mut child: crate::tokio::Child, stdin: crate::tokio::
     crate::test_child::assert_killed("the blocker", child.wait().await.expect("reap the blocker"));
 }
 
+/// Async twin of `child::lifecycle_tests::wait_tree_drained_verdict`: the root's exit is reported once
+/// `wait_tree`, or `wait_tree_timeout` with no deadline it can reach, returns.
 async fn wait_tree_drained_verdict(expected: Containment) {
-    let mut child = quick_child(|cmd| _ = cmd.contain()).await;
-    assert_eq!(child.containment(), expected);
-    let result = child.wait_tree().await;
-    assert_eq!(
-        result.expect("a fully-exited tree must report a drained verdict"),
-        expected_drained_verdict(expected)
-    );
-    _ = child.wait().await;
+    for timed in [false, true] {
+        let mut child = quick_child(|cmd| _ = cmd.contain()).await;
+        assert_eq!(child.containment(), expected);
+        let result = if timed {
+            child.wait_tree_timeout(Duration::MAX).await
+        } else {
+            child.wait_tree().await
+        };
+        assert_eq!(
+            result.expect("a fully-exited tree must report a drained verdict"),
+            expected_drained_verdict(expected),
+            "timed: {timed}"
+        );
+        assert!(
+            child.try_wait().expect("look at the root").is_some(),
+            "timed: {timed}: the root's exit is reported once the call returns"
+        );
+        _ = child.wait().await;
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

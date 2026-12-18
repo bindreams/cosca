@@ -448,13 +448,30 @@ impl Child {
     /// is not this process's to reap.
     ///
     /// **A root the kill's listing did not find in the tree** is not waited for: no kill bounds its exit.
-    /// That is a root the sweep's kill did not reach (a process group's root that moved itself to another
-    /// group, see [`Containment::ProcessGroup`](crate::Containment::ProcessGroup); a cgroup root whose place
-    /// could not be read), and, where the tree drained before the sweep, a cgroup root the drain did not
-    /// show in the leaf (moved out of it, or whose place could not be read). The call looks at it once. A
-    /// root that has exited is collected and its status is the answer; otherwise the answer is
-    /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the listing did not
-    /// find it, and the root stays with this handle.
+    /// That is a process group's root that moved itself to another group (see
+    /// [`Containment::ProcessGroup`](crate::Containment::ProcessGroup)), or a cgroup root moved out of its
+    /// leaf, whether before the sweep or before a drain that skipped it. The call looks at it once. A root
+    /// that has exited is collected and its status is the answer; otherwise the answer is
+    /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the listing did
+    /// not find it, and the root stays with this handle.
+    ///
+    /// **A cgroup root whose place cannot be read**, where no kill through this handle has reached it yet:
+    /// where the tree drained before the sweep, the call ends with the read's error and the root stays with
+    /// this handle (a later call reads again); at the sweep, the root is not counted as reached and the
+    /// call is [`Error::Unassessable`](crate::error::Error::Unassessable) naming it. A root `/proc` hides
+    /// (when, see [`wait_tree`](Child::wait_tree)'s limit) is neither: it is counted inside its leaf and its
+    /// reap is awaited, until it exits if it has left its leaf. A caller that needs a deadline uses
+    /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout), which answers
+    /// [`Error::TimedOut`](crate::error::Error::TimedOut) naming the root at it. A live elevated front that
+    /// hides is not counted reached by the sweep: the call is
+    /// [`ElevationErrorKind::Unkillable`](crate::error::ElevationErrorKind::Unkillable), as
+    /// [`Command::contain`](crate::Command::contain) states for a front no kill is shown to have reached.
+    ///
+    /// **A cgroup root another process moved across the leaf's boundary** around the drain's one read of its
+    /// place is a stated limit of [`wait_tree`](Child::wait_tree). The drain was seen, so the sweep is skipped
+    /// and such a root is not killed: the call waits until it exits, and
+    /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout) answers
+    /// [`Error::TimedOut`](crate::error::Error::TimedOut) naming it.
     ///
     /// **The wait for the members the sweep killed, and for the root, has no bound.** A caller that cannot wait
     /// for them without one (a Windows service that is stopping, say) uses
