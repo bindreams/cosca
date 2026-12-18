@@ -2,21 +2,21 @@
 //! process group's), each sized, filled and grown until the kernel reports fewer pids than the buffer
 //! holds. [`host_pids`] and [`host_group_pids`] are `HostKernel`'s reads.
 //!
-//! One thing worth knowing:
+//! The kernel can cut the list of every pid without saying so. It reads the number of processes, adds 20,
+//! and only then takes the list lock; if more processes than that start in between, it stops at the
+//! number (`proc_listpids`, xnu `bsd/kern/proc_info.c`; seen in 76 of 2,000,000 listings under fork bursts
+//! on macOS 26, #75). It lists the processes whose exit has not begun first, newest first, and after them
+//! the exiting ones and the zombies. Its own process, pid 0, is the oldest of the first kind. So
+//! `fill_all` lists again until pid 0 is in the answer, and then every process whose exit had not begun is
+//! in it. This order is not documented; `pids_tests/live_pid_list.rs` pins it.
 //!
-//! - `proc_listallpids`' fill path caps its walk at `min(nprocs + 20, our buffer capacity)`,
-//!   using an UNLOCKED read of `nprocs` taken before the process list locks (confirmed
-//!   against XNU's `bsd/kern/proc_info.c`). Our buffer capacity is the sizing call's answer
-//!   (itself `nprocs + 20`, at sizing time) plus `HEADROOM`; the `+ 20` term is on both sides
-//!   of the comparison and cancels, so our buffer exceeds the kernel's fill-time cap only
-//!   while fewer than `HEADROOM` net new processes are created between the sizing call and
-//!   the fill call. Above that threshold OUR buffer is the binding limit instead, the fill
-//!   saturates, and `collect_pids`'s grow loop doubles and retries — exactly the case it
-//!   exists for. `written < cap` is therefore not an airtight completeness proof: even once
-//!   the buffer has grown past being the limit, a narrow, kernel-internal, userspace-invisible
-//!   race remains on every fill — ≥20 net new processes inside THAT fill's own
-//!   unlocked-read-to-locked-walk window. Nothing in this module can close it without
-//!   changing the underlying syscall.
+//! A list with pid 0 can still lack zombies and processes whose exit has begun. They leave no new child
+//! running, so there is nothing to kill. A walk does not wait for one it did not see, and does not reach
+//! the children still under it, as for any parent that exits during a walk.
+//!
+//! `proc_listpids(PROC_PGRP_ONLY)` has the same cap, but counts the group's members alone: a cut needs the
+//! group to gain more members in that moment than there are other processes, plus 20. A cut answer is
+//! never empty.
 
 /// Extra pid slots asked for on top of the kernel's sizing answer, so the common case
 /// needs exactly one fill: the process set can grow between the sizing call and the fill.
@@ -178,19 +178,40 @@ fn allocate_pids(cap: usize) -> std::io::Result<PidBuffer> {
     Ok(PidBuffer { pids, size_argument })
 }
 
+/// The kernel's own process. It never exits and is the oldest, so it is the last process listed whose exit
+/// has not begun.
+const KERNEL_PID: libc::c_int = 0;
+
+/// Takes `list` again until its answer holds [`KERNEL_PID`]: then every process whose exit had not begun
+/// is in it (see the module doc). The contract: the kernel always lists its own process.
+fn list_until_uncut(mut list: impl FnMut() -> std::io::Result<Filled>) -> std::io::Result<Filled> {
+    loop {
+        let listed = list()?;
+        if listed.pids.contains(&KERNEL_PID) {
+            return Ok(listed);
+        }
+        log::debug!(
+            "the kernel cut its list of every pid at {}; listing again",
+            listed.pids.len()
+        );
+    }
+}
+
 /// The two live syscalls wired together. Separate from [`host_pids`] so tests can see the
 /// round count and the error.
 fn fill_all() -> std::io::Result<Filled> {
-    // The sizing form (null buffer, zero size) answers in PIDS — see `capacity_for`. Its
-    // return is interpreted by the same rule as a fill's: `<= 0` is a failure (measured —
-    // see `interpret_written`), never a legitimate "0 processes" answer. The kernel always
-    // sizes for at least itself and launchd, so a `0` here is unreachable in practice; if it
-    // ever fires, `interpret_written` reports it as an `Err` instead of silently proceeding
-    // with a zero-sized buffer.
-    // SAFETY: the sizing form of proc_listallpids takes a null buffer and a zero size.
-    let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let needed = interpret_written(needed)?;
-    collect_pids(capacity_for(needed), fill_from_kernel, allocate_pids)
+    list_until_uncut(|| {
+        // The sizing form (null buffer, zero size) answers in PIDS — see `capacity_for`. Its
+        // return is interpreted by the same rule as a fill's: `<= 0` is a failure (measured —
+        // see `interpret_written`), never a legitimate "0 processes" answer. The kernel always
+        // sizes for at least itself and launchd, so a `0` here is unreachable in practice; if it
+        // ever fires, `interpret_written` reports it as an `Err` instead of silently proceeding
+        // with a zero-sized buffer.
+        // SAFETY: the sizing form of proc_listallpids takes a null buffer and a zero size.
+        let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let needed = interpret_written(needed)?;
+        collect_pids(capacity_for(needed), fill_from_kernel, allocate_pids)
+    })
 }
 
 /// Every pid the real kernel will list, or why it would not: [`HostKernel::pids`](crate::identity::HostKernel)'s read.

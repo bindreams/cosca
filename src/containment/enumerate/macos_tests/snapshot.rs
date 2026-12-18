@@ -1,6 +1,6 @@
 //! Completeness of the macOS host snapshot, pinned against two independent sources.
 
-use crate::identity::HostKernel;
+use crate::identity::{HostKernel, Resolved};
 
 use super::super::snapshot;
 
@@ -43,11 +43,11 @@ fn the_pid_list_contains_launchd_and_this_process() {
     );
 }
 
-/// `ps` is an independent implementation of "list every pid". Every pid it reports that is
-/// STILL alive when the snapshot is taken must be in ours. A pid that exited in between is
-/// legitimately absent, and so is one whose number was reused: the identity read before the snapshot
-/// is compared with the identity read after it, and only the SAME identity still there is a pid the
-/// listing missed.
+/// `ps` is an independent implementation of "list every pid". Every pid it reports whose process
+/// has not begun to exit when the snapshot is taken must be in ours. A process that exited in
+/// between is legitimately absent, and so is one whose number was reused, and so is a zombie or one
+/// exiting (`Kernel::pids`): the identity read before the snapshot is read again after it, and only
+/// the SAME process, its exit not begun, is a pid the listing missed.
 ///
 /// `.output()` forks+execs `/bin/ps`, so it takes production's `spawn_lock()` for the same
 /// reason every fdmarker test that spawns does: an unlocked fork here is a bystander that could
@@ -72,8 +72,8 @@ fn every_still_live_pid_that_ps_reports_is_in_the_snapshot() {
         if set.contains(&pid) {
             continue;
         }
-        // Not in our list: it must be because that process has since exited, or its pid was reused.
-        let missed = crate::identity::ProcessId::of(pid).found() == Some(id);
+        // Not in our list: it must be because that process has since begun to exit, or its pid was reused.
+        let missed = matches!(id.exit_begun_with(&HostKernel).0, Resolved::Found(false));
         assert!(
             !missed,
             "pid {pid} is live and reported by ps but missing from the snapshot"

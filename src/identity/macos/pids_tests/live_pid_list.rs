@@ -9,7 +9,7 @@
 //! `snapshot_count_agrees_with_the_kernels_sizing_answer` checks the delivered LIST against
 //! a second source.
 
-use super::super::{allocate_pids, capacity_for, collect_pids, fill_from_kernel, host_pids};
+use super::super::{allocate_pids, capacity_for, collect_pids, fill_from_kernel, host_pids, HEADROOM, KERNEL_PID};
 
 fn sizing_answer() -> usize {
     // SAFETY: the sizing form of proc_listallpids takes a null buffer and a zero size.
@@ -111,5 +111,49 @@ fn collect_pids_grows_against_the_live_kernel() {
         "the live grow loop delivered {} pids against a sizing answer of {expected} - lost \
          more than half, consistent with a units or growth regression",
         filled.pids.len()
+    );
+}
+
+/// The order `list_until_uncut` relies on, pinned in the kernel: the answer holds pid 0 only if it holds
+/// every process whose exit has not begun. A kernel that lists in another order brings the silent miss of
+/// a cut list back.
+///
+/// A buffer of every size from 1 up to past the table cuts the list at every place. Wherever pid 0 is in
+/// such a list, a process that runs for the whole test must be in it too: the blocker, this process and
+/// launchd. No counts are compared, so processes that start and end meanwhile cannot fail it. The list
+/// cut at one pid is a sure cut: it must not hold pid 0.
+#[skuld::test]
+fn pid_0_is_listed_only_with_every_running_process() {
+    let blocker = crate::test_child::blocker();
+    let running = [blocker.id() as libc::c_int, std::process::id() as libc::c_int, 1];
+    let whole_if_pid_0 = |pids: &[libc::c_int], what: &str| {
+        if pids.contains(&KERNEL_PID) {
+            for pid in running {
+                assert!(
+                    pids.contains(&pid),
+                    "{what}: pid 0 is listed but running pid {pid} is not ({} pids)",
+                    pids.len()
+                );
+            }
+        }
+    };
+
+    let whole = host_pids().expect("the live pid listing");
+    assert!(whole.contains(&KERNEL_PID), "host_pids lacks pid 0");
+    whole_if_pid_0(&whole, "host_pids");
+
+    let mut one = Vec::new();
+    for cap in 1..=whole.len() + HEADROOM {
+        let mut buf = allocate_pids(cap).expect("a buffer");
+        let written = fill_from_kernel(&mut buf).expect("one fill");
+        buf.pids.truncate(written);
+        whole_if_pid_0(&buf.pids, &format!("a buffer of {cap}"));
+        if cap == 1 {
+            one = buf.pids;
+        }
+    }
+    assert!(
+        !one.contains(&KERNEL_PID),
+        "the list cut at one pid holds pid 0: the test has not seen a cut"
     );
 }
