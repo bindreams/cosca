@@ -64,44 +64,35 @@ fn host_filesystem_treats_what_the_os_reports_as_absence(#[fixture(non_root)] _n
     let fails = |what: &str, path: &std::path::Path| std::fs::metadata(path).expect_err(what);
 
     // What the OS says for each case; for absence, with the raw code it says it with, where one code
-    // is the same on every build. A file with a trailing separator is 267 on build 26100 and 123 on
-    // build 20348, so only that the code is absence is asserted.
+    // is the same on every build. A file with a trailing separator is not listed: hosts differ on it.
     #[cfg(windows)]
-    let (absent, present) = {
-        let with_separator = std::path::PathBuf::from(format!("{}\\", file.display()));
-        (
-            [
-                ("a missing file", fails("a missing file", &under("missing")), Some(2)),
-                (
-                    "a missing directory",
-                    fails("a missing directory", &under("missing").join("x")),
-                    Some(3),
-                ),
-                (
-                    "a file with a trailing separator",
-                    fails("a file with a separator", &with_separator),
-                    None,
-                ),
-                // `|` is not a Windows name character.
-                (
-                    "a name no filesystem accepts",
-                    fails("a bad name", &under("bad|name")),
-                    Some(123),
-                ),
-                (
-                    "a UNC path with no share",
-                    fails("a UNC path with no share", std::path::Path::new(r"\\?\UNC\x")),
-                    Some(161),
-                ),
-            ],
-            // `localhost` resolves without network traffic; its missing share is BAD_NET_NAME, or
-            // BAD_NETPATH where no server answers.
-            [(
-                "an unreachable share",
-                fails("a share", std::path::Path::new(r"\\localhost\cosca-no-such-share\x")),
-            )],
-        )
-    };
+    let (absent, present) = (
+        [
+            ("a missing file", fails("a missing file", &under("missing")), Some(2)),
+            (
+                "a missing directory",
+                fails("a missing directory", &under("missing").join("x")),
+                Some(3),
+            ),
+            // `|` is not a Windows name character.
+            (
+                "a name no filesystem accepts",
+                fails("a bad name", &under("bad|name")),
+                Some(123),
+            ),
+            (
+                "a UNC path with no share",
+                fails("a UNC path with no share", std::path::Path::new(r"\\?\UNC\x")),
+                Some(161),
+            ),
+        ],
+        // `localhost` resolves without network traffic; its missing share is BAD_NET_NAME, or
+        // BAD_NETPATH where no server answers.
+        [(
+            "an unreachable share",
+            fails("a share", std::path::Path::new(r"\\localhost\cosca-no-such-share\x")),
+        )],
+    );
     #[cfg(unix)]
     let (absent, present) = {
         use std::os::unix::fs::PermissionsExt;
@@ -149,6 +140,242 @@ fn host_filesystem_treats_what_the_os_reports_as_absence(#[fixture(non_root)] _n
     // An error with no OS code is judged by its kind.
     assert!(is_absence(&io::Error::from(io::ErrorKind::NotFound)));
     assert!(!is_absence(&io::Error::from(io::ErrorKind::PermissionDenied)));
+}
+
+fn with_separator(p: &std::path::Path) -> PathBuf {
+    host(std::path::Path::new(&format!(
+        "{}{}",
+        p.display(),
+        std::path::MAIN_SEPARATOR
+    )))
+}
+
+/// A path that ends in a separator names a directory: for a file, `HostFilesystem` reports it
+/// absent in `is_file`, `is_dir` and `same_file`, whichever answer this host's OS gives for it; a
+/// directory stays one.
+///
+/// Mutants: the rule dropped from `is_file` or `same_file` (red only where the OS answers `Ok` for
+/// `file\`); a directory with the separator reported absent.
+#[skuld::test]
+fn host_filesystem_reads_a_file_with_a_trailing_separator_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let (file_p, file_sep, dir_p, dir_sep) = (
+        host(&file),
+        with_separator(&file),
+        host(dir.path()),
+        with_separator(dir.path()),
+    );
+    let fs = HostFilesystem;
+
+    assert!(!fs.is_file(&file_sep).unwrap());
+    assert!(!fs.is_dir(&file_sep).unwrap());
+    assert_eq!(
+        fs.same_file(&file_sep, &file_p).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs.same_file(&file_p, &file_sep).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    assert!(fs.is_dir(&dir_sep).unwrap());
+    assert!(!fs.is_file(&dir_sep).unwrap());
+    assert_eq!(fs.canonical(&dir_sep).unwrap(), fs.canonical(&dir_p).unwrap());
+    assert!(fs.same_file(&dir_sep, &dir_p).unwrap());
+}
+
+/// Given an OS answer of `Ok` for a path that ends in a separator, `metadata` is `None` unless the
+/// target is a directory; a path without the separator keeps the answer. The `Ok` is stated, so
+/// the test does not depend on what this host's OS says for `file\`.
+///
+/// Mutants: the rule dropped; the rule applied to a path with no trailing separator; the directory
+/// refused.
+#[skuld::test]
+fn a_trailing_separator_makes_a_stated_ok_for_a_file_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let (file_meta, dir_meta) = (
+        std::fs::metadata(&file).unwrap(),
+        std::fs::metadata(dir.path()).unwrap(),
+    );
+    let says_ok = |meta: &std::fs::Metadata| {
+        let meta = meta.clone();
+        move |_: &super::Path| Ok(meta)
+    };
+
+    let answer = |p: &PathBuf, meta: &std::fs::Metadata| super::metadata_using(p, says_ok(meta)).unwrap();
+    assert!(answer(&with_separator(&file), &file_meta).is_none());
+    assert!(answer(&host(&file), &file_meta).is_some_and(|m| m.is_file()));
+    assert!(answer(&with_separator(dir.path()), &dir_meta).is_some_and(|m| m.is_dir()));
+}
+
+/// `same_file` applies the trailing-separator rule to the object it opened, not to the name: the file
+/// opened for `x/` is absent although `x` has become a directory since, and the directory opened for
+/// `y/` is one although `y` has become a file. The files are opened without the separator.
+///
+/// Mutants: the rule dropped from `named`; the rule asked of the path again.
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[skuld::test]
+fn same_file_applies_the_separator_rule_to_the_open_file() {
+    use super::identity::named;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y) = (dir.path().join("x"), dir.path().join("y"));
+    std::fs::write(&x, b"").unwrap();
+    std::fs::create_dir(&y).unwrap();
+    let open = |p: &std::path::Path| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // A directory opens only with this flag.
+            options
+                .access_mode(0)
+                .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0);
+        }
+        options.open(p).unwrap()
+    };
+    let (file, directory) = (open(&x), open(&y));
+    std::fs::rename(&x, dir.path().join("was-x")).unwrap();
+    std::fs::rename(&y, dir.path().join("was-y")).unwrap();
+    std::fs::create_dir(&x).unwrap();
+    std::fs::write(&y, b"").unwrap();
+
+    let answer = |f: &std::fs::File, p: &PathBuf| named(f.try_clone().unwrap(), p);
+    let absent = answer(&file, &with_separator(&x)).expect_err("a file is not what `x/` names");
+    assert_eq!(absent.kind(), io::ErrorKind::NotFound, "{absent:?}");
+    answer(&file, &host(&x)).expect("without the separator the file answers");
+    answer(&directory, &with_separator(&y)).expect("the open directory is what `y/` names");
+}
+
+/// The stat comparison applies the trailing-separator rule to the metadata it read.
+///
+/// Mutant: the rule dropped from `stamp_of`.
+#[cfg(unix)]
+#[skuld::test]
+fn same_file_by_stat_applies_the_separator_rule_to_the_metadata() {
+    use super::identity::stamp_of;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let born = |_: &std::fs::Metadata| Ok(std::time::UNIX_EPOCH);
+
+    let file_meta = std::fs::metadata(&file).unwrap();
+    let absent = stamp_of(&file_meta, &with_separator(&file), born).expect_err("a file is not what `file/` names");
+    assert_eq!(absent.kind(), io::ErrorKind::NotFound, "{absent:?}");
+    stamp_of(&file_meta, &host(&file), born).expect("without the separator the file answers");
+    let dir_meta = std::fs::metadata(dir.path()).unwrap();
+    stamp_of(&dir_meta, &with_separator(dir.path()), born).expect("a directory is what the separator names");
+}
+
+/// `same_file` answers `NotFound` for a path that names nothing whatever the other one fails with, in
+/// either order. The other one fails to open, has no Win32 string (Windows' relative `tool.`), or
+/// (Windows' `NUL`) opens and has no file id.
+///
+/// Mutant: the first path's error returned before the second is looked at.
+#[skuld::test]
+fn host_filesystem_same_file_answers_absence_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    #[cfg(windows)]
+    let failing = {
+        let nul = std::path::Path::new(r"\\.\NUL");
+        let no_share = std::path::Path::new(r"\\localhost\cosca-no-such-share\x");
+        [
+            host(nul),
+            with_separator(nul),
+            host(no_share),
+            host(std::path::Path::new("tool.")),
+        ]
+    };
+    #[cfg(unix)]
+    let failing = {
+        let looped = dir.path().join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        [host(&looped)]
+    };
+    let fs = HostFilesystem;
+
+    for failing in &failing {
+        let alone = fs.same_file(failing, failing).unwrap_err();
+        assert_ne!(alone.kind(), io::ErrorKind::NotFound, "{failing:?}: {alone:?}");
+        for absent in [host(&dir.path().join("missing")), with_separator(&file)] {
+            for (a, b) in [(failing, &absent), (&absent, failing)] {
+                let e = fs.same_file(a, b).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{a:?}, {b:?}: {e:?}");
+            }
+        }
+    }
+}
+
+/// `same_file` answers a first path that names nothing at once: the second path is not opened, so
+/// one on a dead server is not waited for.
+///
+/// Mutant: the early return dropped.
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[skuld::test]
+fn same_file_answers_a_first_absent_path_before_it_opens_the_second() {
+    use super::identity::same_file_pinned_with;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let second_reached = std::cell::Cell::new(false);
+
+    let e = same_file_pinned_with(&host(&dir.path().join("missing")), &host(&file), || {
+        second_reached.set(true)
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e:?}");
+    assert!(!second_reached.get(), "the second path was opened");
+}
+
+/// The stat comparison answers a first path that names nothing at once: the second is not read.
+///
+/// Mutant: the early return dropped.
+#[cfg(unix)]
+#[skuld::test]
+fn same_file_by_stat_answers_a_first_absent_path_before_it_reads_the_second() {
+    use super::identity::same_file_by_stat_with;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let second_reached = std::cell::Cell::new(false);
+
+    let e = same_file_by_stat_with(&host(&dir.path().join("missing")), &host(&file), || {
+        second_reached.set(true)
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e:?}");
+    assert!(!second_reached.get(), "the second path was read");
+}
+
+/// The stat comparison answers absence in either order, as `same_file` does.
+///
+/// Mutant: `a`'s error returned before `b` is read.
+#[cfg(unix)]
+#[skuld::test]
+fn same_file_by_stat_answers_absence_in_either_order() {
+    use super::identity::same_file_by_stat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let looped = dir.path().join("loop");
+    std::os::unix::fs::symlink(&looped, &looped).unwrap();
+    let (looped, missing) = (host(&looped), host(&dir.path().join("missing")));
+
+    for (a, b) in [(&looped, &missing), (&missing, &looped)] {
+        let e = same_file_by_stat(a, b).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{a:?}, {b:?}: {e:?}");
+    }
 }
 
 /// `HostFilesystem` answers for a directory the test creates.
@@ -428,16 +655,16 @@ fn same_file_by_stat_opens_nothing(#[fixture(non_root)] _non_root: &()) {
 
     let dir = tempfile::tempdir().unwrap();
     let (tool, other) = unreadable_tool(dir.path());
-    let (tool, other) = (tool.as_std_path(), other.as_std_path());
-    assert!(same_file_by_stat(tool, tool).unwrap());
-    assert!(!same_file_by_stat(tool, other).unwrap());
+    assert!(same_file_by_stat(&tool, &tool).unwrap());
+    assert!(!same_file_by_stat(&tool, &other).unwrap());
 
     let fifo = dir.path().join("fifo");
     let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+    let fifo = host(&fifo);
     assert!(same_file_by_stat(&fifo, &fifo).unwrap());
-    assert!(!same_file_by_stat(&fifo, dir.path()).unwrap());
+    assert!(!same_file_by_stat(&fifo, &host(dir.path())).unwrap());
 }
 
 /// A change to a file's metadata between the two `stat`s does not make it two files: here a
@@ -461,13 +688,17 @@ fn same_file_by_stat_ignores_ctime_changes() {
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
     std::fs::write(&a, b"").unwrap();
     std::fs::hard_link(&a, &b).unwrap();
-    assert!(same_file_by_stat(&a, &b).unwrap(), "the control: no change, one file");
+    let (a_p, b_p) = (host(&a), host(&b));
+    assert!(
+        same_file_by_stat(&a_p, &b_p).unwrap(),
+        "the control: no change, one file"
+    );
 
     let ctime = |p: &std::path::Path| {
         let meta = std::fs::metadata(p).unwrap();
         (meta.ctime(), meta.ctime_nsec())
     };
-    let same = same_file_by_stat_with(&a, &b, || {
+    let same = same_file_by_stat_with(&a_p, &b_p, || {
         let before = ctime(&a);
         let mut mode = 0o600;
         while ctime(&a) == before {
@@ -498,7 +729,7 @@ fn same_file_by_stat_without_a_birth_time_is_unsupported() {
     let no_birth_time = |_: &std::fs::Metadata| Err(io::ErrorKind::Unsupported.into());
 
     for (x, y) in [(&a, &a), (&a, &b)] {
-        let err = same_file_by_stat_using(x, y, || {}, no_birth_time)
+        let err = same_file_by_stat_using(&host(x), &host(y), || {}, no_birth_time)
             .expect_err("one file by (st_dev, st_ino) alone is not an answer");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(
@@ -526,7 +757,7 @@ fn host_filesystem_same_file_holds_both_files_while_comparing() {
     std::fs::write(&a, b"").unwrap();
     std::fs::hard_link(&a, &b).unwrap();
 
-    let same = same_file_pinned_with(&a, &b, || {
+    let same = same_file_pinned_with(&host(&a), &host(&b), || {
         std::fs::remove_file(&a).unwrap();
         std::fs::remove_file(&b).unwrap();
     });
@@ -621,7 +852,8 @@ fn host_filesystem_same_file_identifies_by_file_id() {
 /// Mutants: a fallback to `GetFileInformationByHandle`'s 64-bit index, which answers for the pipe
 /// root (`Ok(true)`); `Ok(false)` when only the second path has no id; the query's error returned
 /// as it is; the query's error converted through `From<windows::core::Error>`, whose code is the
-/// `HRESULT`; `ERROR_INVALID_FUNCTION` left out of the codes that mean "no id".
+/// `HRESULT`; `ERROR_INVALID_FUNCTION` left out of the codes that mean "no id"; the trailing-separator
+/// rule returning its own metadata error for a device (`\\.\NUL\`).
 #[cfg(windows)]
 #[skuld::test]
 fn host_filesystem_same_file_without_a_file_id_is_unsupported() {
@@ -635,12 +867,17 @@ fn host_filesystem_same_file_without_a_file_id_is_unsupported() {
     // ERROR_INVALID_FUNCTION (measured on build 26100).
     let pipes = r"\\.\pipe\".to_owned();
     let volume = format!(r"\\.\{}", std::env::var("SystemDrive").unwrap());
-    let (pipes_p, volume_p) = (PathBuf::parse(&pipes).unwrap(), PathBuf::parse(&volume).unwrap());
+    // `NUL` has neither an id (ERROR_INVALID_PARAMETER) nor metadata (ERROR_INVALID_FUNCTION).
+    let (nul, nul_sep) = (r"\\.\NUL".to_owned(), r"\\.\NUL\".to_owned());
+    let [pipes_p, volume_p, nul_p, nul_sep_p] = [&pipes, &volume, &nul, &nul_sep].map(|p| PathBuf::parse(p).unwrap());
 
     for (a, b, named, code) in [
         (&pipes_p, &pipes_p, &pipes, 87),
         (&file, &pipes_p, &pipes, 87),
         (&volume_p, &volume_p, &volume, 1),
+        (&nul_p, &nul_p, &nul, 87),
+        (&nul_sep_p, &nul_sep_p, &nul_sep, 1),
+        (&file, &nul_sep_p, &nul_sep, 1),
     ] {
         let err = HostFilesystem
             .same_file(a, b)

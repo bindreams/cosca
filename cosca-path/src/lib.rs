@@ -78,6 +78,11 @@ pub trait PurePath: Eq + Ord + Hash + Debug + ToOwned<Owned = Self::Buf> {
     /// Whether the path is a name an OS's program search looks up, rather than a location.
     fn is_bare_name(&self) -> bool;
 
+    /// Whether the spelling ends in a separator: `/` on POSIX, `\` or `/` on Windows, as in `a/`,
+    /// `C:\` or `a//`. A path that does names a directory (see
+    /// [`HostFilesystem`](fs::HostFilesystem)).
+    fn ends_in_separator(&self) -> bool;
+
     /// Removes `.` components, `name/..` pairs and repeated separators, as C++'s
     /// `lexically_normal` does, except that separators alone collapse to the root. Names stay,
     /// trailing dots included. On POSIX, a path that ended in a separator, `.` or `name/..` ends in

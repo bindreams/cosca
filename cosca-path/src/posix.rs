@@ -312,6 +312,10 @@ impl PurePath for Path {
         !self.as_bytes().is_empty() && !self.as_bytes().contains(&b'/')
     }
 
+    fn ends_in_separator(&self) -> bool {
+        self.as_bytes().last().is_some_and(is_separator)
+    }
+
     fn lexically_normal(&self) -> PathBuf {
         if self.as_bytes().is_empty() {
             return PathBuf::new();

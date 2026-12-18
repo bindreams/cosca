@@ -440,6 +440,19 @@ fn a_bare_name_has_no_slash() {
     }
 }
 
+/// A path ends in a separator when its last byte is `/`, the root included.
+///
+/// Mutant: a root alone, or a `.` or `..` last component, is read as ending in one.
+#[skuld::test]
+fn a_path_ends_in_a_separator_when_its_last_byte_is_a_slash() {
+    for yes in ["/", "a/", "a//", "/a/", "a/./"] {
+        assert!(p(yes).ends_in_separator(), "{yes:?}");
+    }
+    for no in ["", "a", "a/.", "a/..", "/a", r"a\"] {
+        assert!(!p(no).ends_in_separator(), "{no:?}");
+    }
+}
+
 // Conversion ==========================================================================================================
 
 /// A C string refuses a NUL byte and nothing else.

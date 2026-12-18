@@ -561,6 +561,19 @@ fn a_bare_name_has_no_separator_or_drive() {
     }
 }
 
+/// A path ends in a separator when its last character is `\` or `/`, an anchor included.
+///
+/// Mutant: only `\` counts, or a `.` or `..` last component is read as ending in one.
+#[skuld::test]
+fn a_path_ends_in_a_separator_when_its_last_character_is_one() {
+    for yes in [r"a\", "a/", r"a\\", r"C:\", r"\\s\h\", r"a\.\"] {
+        assert!(p(yes).ends_in_separator(), "{yes:?}");
+    }
+    for no in ["", "a", r"a\.", r"a\..", r"\a", "C:", "C:a"] {
+        assert!(!p(no).ends_in_separator(), "{no:?}");
+    }
+}
+
 /// `as_unc` views a UNC path's server, share and the rooted path within the share, from the last
 /// of the separators after the share, as Win32 collapses them.
 ///

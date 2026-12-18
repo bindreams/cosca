@@ -535,6 +535,10 @@ impl PurePath for Path {
         !self.bytes().is_empty() && !self.bytes().iter().any(is_separator) && self.anchor() == Anchor::None
     }
 
+    fn ends_in_separator(&self) -> bool {
+        self.bytes().last().is_some_and(is_separator)
+    }
+
     /// As for POSIX, and as Win32 reads `.` and `..`: the anchor is kept as written; `\` goes
     /// between components; a final `.` or `..` leaves no trailing separator, and only one written
     /// last stays, after `.` and `..` too (`C:\a\b\..` is `C:\a`, `C:\a\.\` is `C:\a\`, `a\..\` is

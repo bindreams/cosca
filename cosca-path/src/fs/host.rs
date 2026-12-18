@@ -5,6 +5,7 @@ use super::Filesystem;
 use crate::posix::{Path, PathBuf};
 #[cfg(windows)]
 use crate::windows::{Path, PathBuf};
+use crate::PurePath;
 
 /// This machine's filesystem: [`windows::Path`](crate::windows::Path)s on Windows,
 /// [`posix::Path`](crate::posix::Path)s on Unix.
@@ -18,6 +19,12 @@ use crate::windows::{Path, PathBuf};
 /// Win32 `\\?\` prefix is not in the result (see the [`windows`](crate::windows) module docs). A
 /// UNC server and share keep the case the redirector holds, which may differ from the query's, so
 /// two results for one directory can differ in case.
+///
+/// A path that [ends in a separator](crate::PurePath::ends_in_separator) names a directory, so for a
+/// file [`is_file`](Filesystem::is_file), [`is_dir`](Filesystem::is_dir) and
+/// [`same_file`](Filesystem::same_file) report it absent (`file\` is not `file`), whatever `std`
+/// answers: a Windows build has answered `Ok` for it. [`canonical`](Filesystem::canonical) returns
+/// the OS's answer: on a Windows machine that accepts `file\`, the file's path.
 ///
 /// An `Err` of kind [`NotFound`](io::ErrorKind::NotFound) is absence and nothing else: an
 /// unreachable server or share (`ERROR_BAD_NETPATH`, `ERROR_BAD_NET_NAME`), which `std` also calls
@@ -38,9 +45,9 @@ use crate::windows::{Path, PathBuf};
 ///   128-bit file id (`FileIdInfo`). Both stay open until the comparison is made, so no change to
 ///   either path can change it. An object with no such id is an
 ///   [`Unsupported`](io::ErrorKind::Unsupported) error naming the path, with the query's OS error
-///   as its source: a device such as `\\.\NUL`, and any path on a WSL share (`\\wsl.localhost`,
-///   `\\wsl$`) or a WinFsp/FUSE mount (such as rclone's). The comparison never falls back to the
-///   64-bit index of `GetFileInformationByHandle`, which is not unique.
+///   as its source: a device such as `\\.\NUL`, and any path on a FAT32 or exFAT volume, a WSL
+///   share (`\\wsl.localhost`, `\\wsl$`) or a WinFsp/FUSE mount (such as rclone's). The comparison
+///   never falls back to the 64-bit index of `GetFileInformationByHandle`, which is not unique.
 /// - **Linux and Android:** both files are opened with `O_PATH` and `(st_dev, st_ino)` is read from
 ///   the open files, so no change to either path while it runs can change the answer. A FIFO is not
 ///   opened.
@@ -124,7 +131,22 @@ fn std_path(p: &Path) -> io::Result<&std::path::Path> {
 
 /// The metadata of `p`, or `None` where there is definitely nothing.
 fn metadata(p: &Path) -> io::Result<Option<std::fs::Metadata>> {
-    match std::fs::metadata(std_path(p)?) {
+    metadata_using(p, |p| std::fs::metadata(std_path(p)?))
+}
+
+/// Whether the object the OS found for `p`, with metadata `meta`, is one `p` can name: a path that
+/// ends in a separator names a directory ([`PurePath::ends_in_separator`]).
+fn is_named_by(meta: &std::fs::Metadata, p: &Path) -> bool {
+    meta.is_dir() || !p.ends_in_separator()
+}
+
+/// [`metadata`] with the OS's answer given, so a test can state one this host does not give.
+fn metadata_using(
+    p: &Path,
+    stat: impl FnOnce(&Path) -> io::Result<std::fs::Metadata>,
+) -> io::Result<Option<std::fs::Metadata>> {
+    match stat(p) {
+        Ok(meta) if !is_named_by(&meta, p) => Ok(None),
         Ok(meta) => Ok(Some(meta)),
         Err(e) if is_absence(&e) => Ok(None),
         Err(e) => Err(not_absence(e)),
@@ -151,51 +173,113 @@ impl Filesystem for HostFilesystem {
     }
 
     fn same_file(&self, a: &Path, b: &Path) -> io::Result<bool> {
-        identity::same_file(std_path(a)?, std_path(b)?).map_err(absence_as_not_found)
+        identity::same_file(a, b).map_err(absence_as_not_found)
     }
 }
 
 /// File identity: see [`HostFilesystem`] for what is compared on each platform.
 mod identity {
     use std::io;
-    use std::path::Path;
+
+    use super::{is_absence, is_named_by, std_path, Path};
+
+    /// What each path's query answered, or the error: a path that names nothing is the answer, whatever
+    /// the other one failed with.
+    pub(super) fn both<T>(a: io::Result<T>, b: io::Result<T>) -> io::Result<(T, T)> {
+        match (a, b) {
+            (Ok(a), Ok(b)) => Ok((a, b)),
+            (Err(a), Err(b)) => Err(if is_absence(&b) { b } else { a }),
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    /// `NotFound` unless `meta`, read from the object `p` led to, is of one `p` names.
+    fn require_named_by(meta: &std::fs::Metadata, p: &Path) -> io::Result<()> {
+        if is_named_by(meta, p) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
 
     /// `(dev, ino)` of two files that are both open while they are compared, so that neither can be
     /// deleted and its number reused by the other path between the two reads. Links are followed.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
+    pub(super) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
         same_file_pinned_with(a, b, || {})
     }
 
     /// `(dev, ino, birth time)` of each path, from `stat`. Nothing is opened.
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    pub(super) fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
+    pub(super) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
         same_file_by_stat(a, b)
     }
 
     /// [`same_file`] with `between` run once both files are open and before either is
     /// compared, so a test can change the paths there.
     ///
-    /// Each is opened with `O_PATH` ([`open`]), which needs no permission on the file and does not
-    /// open a FIFO.
+    /// Each is opened by [`open`] and must be [`named`] by its path; a path with no `std` form fails as
+    /// an open does. A first path that names nothing is the answer at once: the second is not opened,
+    /// as it may be on a server that does not answer. Both files stay open until [`same_open_file`] has
+    /// read both ids.
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    pub(super) fn same_file_pinned_with(a: &Path, b: &Path, between: impl FnOnce()) -> io::Result<bool> {
+        let opened = |p: &Path| named(open(std_path(p)?)?, p);
+        let a_file = match opened(a) {
+            Err(e) if is_absence(&e) => return Err(e),
+            a_file => a_file,
+        };
+        let b_file = opened(b);
+        between();
+        same_open_file((a_file, a), (b_file, b))
+    }
+
+    /// `f`, opened from `p`, or `NotFound` where `f` is not what `p` names.
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    pub(super) fn named(f: std::fs::File, p: &Path) -> io::Result<std::fs::File> {
+        use crate::PurePath;
+
+        if p.ends_in_separator() {
+            let meta = f.metadata();
+            // A device has no metadata, as it has no file id.
+            #[cfg(windows)]
+            let meta = meta.map_err(|e| match std_path(p) {
+                Ok(name) => file_id_error(e, &name),
+                Err(no_name) => no_name,
+            });
+            require_named_by(&meta?, p)?;
+        }
+        Ok(f)
+    }
+
+    /// `(dev, ino)` of `f`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) fn same_file_pinned_with(
-        a: impl AsRef<Path>,
-        b: impl AsRef<Path>,
-        between: impl FnOnce(),
-    ) -> io::Result<bool> {
+    fn file_id(f: &std::fs::File, _opened_from: &Path) -> io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
 
-        let (a, b) = (open(a.as_ref())?, open(b.as_ref())?);
-        between();
-        let (a, b) = (a.metadata()?, b.metadata()?);
-        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+        let meta = f.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// Whether the files opened for two paths are one, by [`file_id`]. Each stays open until both ids
+    /// are read.
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    pub(super) fn same_open_file(
+        (a_file, a): (io::Result<std::fs::File>, &Path),
+        (b_file, b): (io::Result<std::fs::File>, &Path),
+    ) -> io::Result<bool> {
+        let identified = |file: io::Result<std::fs::File>, p| {
+            let file = file?;
+            Ok((file_id(&file, p)?, file))
+        };
+        let ((a, _a_file), (b, _b_file)) = both(identified(a_file, a), identified(b_file, b))?;
+        Ok(a == b)
     }
 
     /// `p` opened for nothing but its identity: `open(2)` `O_PATH` ignores the access mode and
     /// `fstat` works on the result.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn open(p: &Path) -> io::Result<std::fs::File> {
+    fn open(p: impl AsRef<std::path::Path>) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
 
         std::fs::OpenOptions::new()
@@ -206,18 +290,14 @@ mod identity {
 
     /// The stat comparison, kept on every Unix under `cfg(test)` so that Linux CI runs it too.
     #[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
-    pub(super) fn same_file_by_stat(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
+    pub(super) fn same_file_by_stat(a: &Path, b: &Path) -> io::Result<bool> {
         same_file_by_stat_with(a, b, || {})
     }
 
     /// [`same_file_by_stat`] with `between` run after `a` is read and before `b` is, so a test can
     /// change the paths there.
     #[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
-    pub(super) fn same_file_by_stat_with(
-        a: impl AsRef<Path>,
-        b: impl AsRef<Path>,
-        between: impl FnOnce(),
-    ) -> io::Result<bool> {
+    pub(super) fn same_file_by_stat_with(a: &Path, b: &Path, between: impl FnOnce()) -> io::Result<bool> {
         same_file_by_stat_using(a, b, between, |m| m.created())
     }
 
@@ -225,34 +305,46 @@ mod identity {
     /// report none.
     #[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
     pub(super) fn same_file_by_stat_using(
-        a: impl AsRef<Path>,
-        b: impl AsRef<Path>,
+        a: &Path,
+        b: &Path,
         between: impl FnOnce(),
         created: impl Fn(&std::fs::Metadata) -> io::Result<std::time::SystemTime>,
     ) -> io::Result<bool> {
+        let stamp = |p: &Path| stamp_of(&std::fs::metadata(std_path(p)?)?, p, &created);
+        let a = match stamp(a) {
+            Err(e) if is_absence(&e) => return Err(e),
+            a => a,
+        };
+        between();
+        let (a, b) = both(a, stamp(b))?;
+        Ok(a == b)
+    }
+
+    /// `(dev, ino, birth time)` from `meta`, read for `p`. `NotFound` where it is not of what `p` names.
+    #[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+    pub(super) fn stamp_of(
+        meta: &std::fs::Metadata,
+        p: &Path,
+        created: impl Fn(&std::fs::Metadata) -> io::Result<std::time::SystemTime>,
+    ) -> io::Result<(u64, u64, std::time::SystemTime)> {
         use std::os::unix::fs::MetadataExt;
 
-        let stamp = |p: &Path| -> io::Result<_> {
-            let m = std::fs::metadata(p)?;
-            let born = created(&m).map_err(|e| {
-                // A volume with no birth time is an error, not a weaker comparison.
-                if e.kind() == io::ErrorKind::Unsupported {
-                    io::Error::new(
-                        e.kind(),
-                        format!(
-                            "{} has no birth time, so its identity cannot be told from a replacement's",
-                            p.display()
-                        ),
-                    )
-                } else {
-                    e
-                }
-            })?;
-            Ok((m.dev(), m.ino(), born))
-        };
-        let a = stamp(a.as_ref())?;
-        between();
-        Ok(a == stamp(b.as_ref())?)
+        require_named_by(meta, p)?;
+        let born = created(meta).map_err(|e| {
+            // A volume with no birth time is an error, not a weaker comparison.
+            if e.kind() == io::ErrorKind::Unsupported {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} has no birth time, so its identity cannot be told from a replacement's",
+                        p.as_std_path().display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok((meta.dev(), meta.ino(), born))
     }
 
     /// The volume serial number and 128-bit file id of two handles opened with no data access.
@@ -260,11 +352,8 @@ mod identity {
     /// until the comparison is made, so neither file can be deleted and its id reused between the
     /// two queries.
     #[cfg(windows)]
-    pub(super) fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> io::Result<bool> {
-        let (a, b) = (a.as_ref(), b.as_ref());
-        let (a_file, b_file) = (open(a)?, open(b)?);
-        let (a, b) = (file_id(&a_file, a)?, file_id(&b_file, b)?);
-        Ok(a.VolumeSerialNumber == b.VolumeSerialNumber && a.FileId.Identifier == b.FileId.Identifier)
+    pub(super) fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+        same_file_pinned_with(a, b, || {})
     }
 
     /// The error inside an [`Unsupported`](io::ErrorKind::Unsupported) `same_file`: `path`'s
@@ -298,7 +387,7 @@ mod identity {
     /// directory open): only its identity can be asked of the handle, and no other holder's share
     /// mode refuses it.
     #[cfg(windows)]
-    fn open(p: &Path) -> io::Result<std::fs::File> {
+    fn open(p: impl AsRef<std::path::Path>) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
 
         use windows::Win32::Storage::FileSystem::{
@@ -323,15 +412,17 @@ mod identity {
         }
     }
 
-    /// The 128-bit file id of `f`, opened from `p`. Where the object or its volume has none, an
-    /// [`Unsupported`](io::ErrorKind::Unsupported) [`NoFileId`]; any other failure as its Win32 code.
+    /// The volume serial number and 128-bit file id of `f`, opened from `p`. Where the object or its
+    /// volume has no id, an [`Unsupported`](io::ErrorKind::Unsupported) [`NoFileId`]; any other failure
+    /// as its Win32 code.
     #[cfg(windows)]
-    fn file_id(f: &std::fs::File, p: &Path) -> io::Result<windows::Win32::Storage::FileSystem::FILE_ID_INFO> {
+    fn file_id(f: &std::fs::File, p: &Path) -> io::Result<(u64, [u8; 16])> {
         use std::os::windows::io::AsRawHandle;
 
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
 
+        let name = std_path(p)?;
         let mut info = FILE_ID_INFO::default();
         // SAFETY: the handle is open for the call, and the buffer is a `FILE_ID_INFO` of the size passed.
         unsafe {
@@ -342,14 +433,14 @@ mod identity {
                 size_of::<FILE_ID_INFO>() as u32,
             )
         }
-        .map_err(|e| file_id_error(win32_error(e), p))?;
-        Ok(info)
+        .map_err(|e| file_id_error(win32_error(e), &name))?;
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
     }
 
-    /// `e`, a failed `FileIdInfo` query of `p`: an [`Unsupported`](io::ErrorKind::Unsupported)
+    /// `e`, a failed `FileIdInfo` or metadata query of `p`'s handle: an [`Unsupported`](io::ErrorKind::Unsupported)
     /// [`NoFileId`] where its code says the object or its volume has no id, else `e` unchanged.
     #[cfg(windows)]
-    pub(super) fn file_id_error(e: io::Error, p: &Path) -> io::Error {
+    pub(super) fn file_id_error(e: io::Error, p: &std::path::Path) -> io::Error {
         // INVALID_FUNCTION (a volume handle), NOT_SUPPORTED (a WSL share), INVALID_PARAMETER (a
         // device, the pipe root, a WinFsp mount).
         if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
