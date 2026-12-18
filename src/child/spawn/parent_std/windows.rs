@@ -29,3 +29,34 @@ pub(super) fn replaced_live(configs: [&ResolvedStdio; 3]) -> bool {
     let [cin, cout, cerr] = configs;
     live(cin, &std::io::stdin()) || live(cout, &std::io::stdout()) || live(cerr, &std::io::stderr())
 }
+
+/// Whether `end` is a handle of a console, by its device type. `GetConsoleMode` is no test: it fails for a
+/// console handle opened write-only, and for every console handle once this process has freed its console.
+/// `GetFileType` is none either: it answers "character" for the null device too. False for an absent end
+/// and for a query that fails.
+pub(super) fn is_console(end: &ChildEnd) -> bool {
+    use windows::Wdk::Storage::FileSystem::{FileFsDeviceInformation, NtQueryVolumeInformationFile};
+    use windows::Wdk::System::SystemServices::FILE_FS_DEVICE_INFORMATION;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Ioctl::FILE_DEVICE_CONSOLE;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let handle = end.as_raw_handle();
+    if handle.is_null() {
+        return false;
+    }
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let mut info = FILE_FS_DEVICE_INFORMATION::default();
+    // SAFETY: `handle` is open for as long as `end` is borrowed; `io_status` and `info` are live out-parameters
+    // of the size passed. The query reads the handle's device and waits for no pending read on it.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            HANDLE(handle),
+            &mut io_status,
+            (&raw mut info).cast(),
+            size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    status.is_ok() && info.DeviceType == FILE_DEVICE_CONSOLE
+}

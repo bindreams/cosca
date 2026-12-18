@@ -258,17 +258,6 @@ fn file_from_fd(fd: i32) -> std::fs::File {
     unsafe { std::fs::File::from_raw_fd(fd as RawFd) }
 }
 
-#[cfg(windows)]
-fn install_ignore_break() {
-    use windows::core::BOOL;
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
-    unsafe extern "system" fn ignore(_event: u32) -> BOOL {
-        BOOL(1) // handled — do not die
-    }
-    // SAFETY: installing a console ctrl handler has no preconditions.
-    unsafe { SetConsoleCtrlHandler(Some(ignore), true) }.expect("install ctrl handler");
-}
-
 /// `set_current_dir`s THIS process — never a spawned child — to `dir`. The one legitimate call
 /// site `clippy.toml`'s `disallowed-methods` exempts here: `cosca_testbin` is a freshly spawned,
 /// single-purpose PROCESS per invocation, never the shared multithreaded `cargo test` binary, so
@@ -969,7 +958,7 @@ fn main() {
         #[cfg(windows)]
         "control-block-ignore-break" => {
             // Ignore CTRL_BREAK, then behave exactly like control-block — only a hard kill ends us.
-            install_ignore_break();
+            console_identity::install_ignore_break();
             let addr = &args[2];
             let tag = args.get(3).map(String::as_str).unwrap_or("?");
             let mut sock = crate::ack::connect_control(addr).unwrap();
@@ -981,7 +970,7 @@ fn main() {
         "spawn-grandchild-ignore-break" => {
             // spawn-grandchild where BOTH members ignore CTRL_BREAK: whether or not the soft
             // group signal reaches this console group, only the hard sweep tears them down.
-            install_ignore_break();
+            console_identity::install_ignore_break();
             let addr = args[2].clone();
             let exe = std::env::current_exe().unwrap();
             let _gc = spawn_reported_grandchild(&exe, &["control-block-ignore-break", &addr, "G"]);
@@ -1142,7 +1131,7 @@ fn main() {
             exit(((thread << 16) | process) as i32);
         }
         #[cfg(windows)]
-        "spawn-console-child" => new_console::run(&args[2], &args[3], &args[4..]),
+        "spawn-console-child" => new_console::run(&args[2], &args[3], &args[4], &args[5..]),
         #[cfg(windows)]
         "report-console-identity" => {
             let caller_pid: u32 = args[3].parse().expect("argv[3]: the spawning process's pid");

@@ -85,10 +85,11 @@
 //!   only some signals and an `osascript` front none: `send_signal` lists them.
 //! - **Ctrl+C in place of Ctrl+Break (Windows).**
 //!   `stop::send_console_event_via_proxy(target, CtrlEvent::CtrlC)`. A child created with a console
-//!   process group starts with Ctrl+C ignored, and `contain` creates one: give the child none with
+//!   process group starts with Ctrl+C ignored, and `contain` creates one, except a child with
+//!   `new_console()`, which inherits this process's state: give the child none with
 //!   `Command::new_process_group(false)`, and see `send_console_event_via_proxy` for when Ctrl+C then
 //!   reaches it. The proxy sends to a whole console and refuses one that is this process's own, so this
-//!   suits a child with a console of its own (`no_window()`) or a caller with no console.
+//!   suits a child with a console of its own (`no_window()` or `new_console()`) or a caller with no console.
 //! - **A GUI child (Windows).** `stop::send_wm_close(target)` posts `WM_CLOSE` to the child's visible
 //!   top-level windows that have no owner, which is what asks a program with no console to close: pick it
 //!   with `Command::graceful_stop(stop::send_wm_close)`. It never posts to a console's window, and a program
@@ -347,8 +348,8 @@ pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(),
 /// The event reaches every process in the group, so a descendant that stayed in the group is told to stop
 /// too, and a nested contained descendant, which by default leads a group of its own, is not. Windows reports
 /// success for an event aimed at a group in another console and delivers nothing, and this process
-/// cannot rule that case out: a child created with `no_window` has a console of its own, and the send
-/// answers `Ok` and reaches nobody; so does a child created with `detached`, which has none. Each call
+/// cannot rule that case out: a child created with `no_window` or `new_console` has a console of its own,
+/// and the send answers `Ok` and reaches nobody; so does a child created with `detached`, which has none. Each call
 /// also leaves a dead entry in the caller's console process list.
 ///
 /// The caller must have a console: [`Error::NoConsole`] otherwise (a GUI program, a service, a detached
@@ -495,7 +496,10 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// ends a process that has no handler for it. A child created with the process-group flag
 /// ([`Command::new_process_group`](crate::Command::new_process_group), which `contain` sets) starts
 /// with Ctrl+C ignored, and so do its descendants unless one re-enables it, so [`CtrlEvent::CtrlC`]
-/// does nothing to such a child. A child created without the flag inherits this process's own state, which
+/// does nothing to such a child, except one created with
+/// [`Command::new_console`](crate::Command::new_console), contained or not, which inherits this process's
+/// state whether it leads a group or not: [`CtrlEvent::CtrlC`] reaches it without
+/// `new_process_group(false)` if this process does not ignore Ctrl+C. A child created without the flag inherits this process's own state, which
 /// is ignored when this process was itself created with the flag (a contained cosca child is, by default).
 /// [`CtrlEvent::CtrlC`] therefore reaches a child only when its Ctrl+C is not ignored: a child created
 /// without the flag by a process whose own is not ignored, or one that re-enables it itself. The proxy

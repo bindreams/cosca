@@ -81,6 +81,9 @@ enum StdioKind {
 impl Stdio {
     /// Pass the parent's matching descriptor through to the child.
     ///
+    /// On Windows, a child with [`Command::new_console`](crate::Command::new_console) gets its new
+    /// console's stream instead of a console handle of this process.
+    ///
     /// A descriptor >= 3 has no parent stream: `inherit` on one is refused at spawn with
     /// [`Error::Unsupported`].
     pub fn inherit() -> Stdio {
@@ -111,8 +114,10 @@ impl Stdio {
     ///
     /// On Windows, if the target is inherited and this process's own handle for it is null (a GUI
     /// program or a service), the child gets null for this descriptor too; for a descriptor >= 3,
-    /// that means it is closed in the child. If the target is a pipe, a file or the null device,
-    /// the child gets that. The child keeps the null even while another of this process's std
+    /// that means it is closed in the child. The same holds for a child with
+    /// [`Command::new_console`](crate::Command::new_console) whose target inherits a console handle of
+    /// this process: the target is the new console's own stream, which a descriptor >= 3 cannot be given.
+    /// If the target is a pipe, a file or the null device, the child gets that. The child keeps the null even while another of this process's std
     /// handles is live, except on the `std::process::Command` route (argv-only commands): there,
     /// when the merge leaves all three of the child's std ends null, `std` sets no flag and the
     /// child gets this process's live handles instead. Issue #156, which moves every Windows spawn

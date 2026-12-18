@@ -883,7 +883,7 @@ fn spawn_reported<S: Start>(
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
         // Before `prepare`, which mutates this process.
-        let parent_ends = resolve_into_std(&mut std_cmd, &fds).not_started()?;
+        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.flags_request().new_console).not_started()?;
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
@@ -1795,7 +1795,13 @@ pub(crate) struct ResolvedStdioEnds {
 /// `Stdio` assignment, the Windows raw backend's handle table) stay with each spawn.
 ///
 /// On macOS the caller holds `spawn_lock` (see `pipe::unix::child_pipe`).
-pub(crate) fn resolve_stdio(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<ResolvedStdioEnds, Error> {
+///
+/// On Windows, `new_console` is whether the child gets a console of its own. A stream that would inherit one
+/// of this process's console handles is then absent, and the new console's own stream is the child's.
+pub(crate) fn resolve_stdio(
+    fds: &BTreeMap<Fd, ResolvedStdio>,
+    #[cfg(windows)] new_console: bool,
+) -> Result<ResolvedStdioEnds, Error> {
     // Each slot's configuration, decided here alone: 0/1/2 inherit when unconfigured, and an fd >= 3
     // has a slot only when configured.
     let std_slots = [Fd::STDIN, Fd::STDOUT, Fd::STDERR].map(|slot| fds.get(&slot).unwrap_or(&ResolvedStdio::Inherit));
@@ -1831,6 +1837,14 @@ pub(crate) fn resolve_stdio(fds: &BTreeMap<Fd, ResolvedStdio>) -> Result<Resolve
             continue; // second pass
         }
         let (child_end, parent) = resolve_non_merge(slot, r)?;
+        // A console handle that was opened by name is dead in a child with a console of its own, and the
+        // copy would hide the child's own stream. This runs before the merges copy the end.
+        #[cfg(windows)]
+        let child_end = if new_console && matches!(r, ResolvedStdio::Inherit) && parent_std::is_console(&child_end) {
+            ChildEnd::absent()
+        } else {
+            child_end
+        };
         if let Some(p) = parent {
             parent_ends.insert(slot, p);
         }
@@ -1900,6 +1914,7 @@ pub(crate) fn resolve_into_std(
     cmd: &mut std::process::Command,
     #[cfg(unix)] steps: &mut in_child::InChild,
     fds: &BTreeMap<Fd, ResolvedStdio>,
+    #[cfg(windows)] new_console: bool,
 ) -> Result<BTreeMap<Fd, ParentEnd>, Error> {
     #[cfg(windows)]
     debug_assert!(
@@ -1910,7 +1925,11 @@ pub(crate) fn resolve_into_std(
         mut child_ends,
         parent_ends,
         ..
-    } = resolve_stdio(fds)?;
+    } = resolve_stdio(
+        fds,
+        #[cfg(windows)]
+        new_console,
+    )?;
     for slot in [Fd::STDIN, Fd::STDOUT, Fd::STDERR] {
         let end = child_ends
             .remove(&slot)

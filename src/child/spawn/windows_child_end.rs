@@ -5,7 +5,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::process::Stdio;
 
 /// A child-side handle. It is absent when the parent's matching std handle is null (a GUI process's
-/// or a service's), or when it is a dup of such an end: the child gets null there.
+/// or a service's), when the child has a console of its own (`new_console()`) and the handle is a console
+/// handle of this process, or when it is a dup of such an end: the child gets null there, which under
+/// `CREATE_NEW_CONSOLE` is the new console's own stream.
 ///
 /// `std` allows a null `OwnedHandle`, but dropping one calls `CloseHandle(NULL)`, which raises an
 /// invalid-handle exception under a debugger or Application Verifier. An absent end holds no

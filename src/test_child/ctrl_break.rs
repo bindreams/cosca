@@ -494,14 +494,50 @@ pub(crate) fn drive_reporter(test: &str, addr_env: &str, configure: impl FnOnce(
     configure(&mut cmd);
     let child = cmd.spawn().expect("spawn the reporter");
     let mut sock = accept_or_die(&listener, child.id().expect(IDENTITY_READ));
+    assert_done(&mut sock);
+    let status = child.wait().expect("reap the reporter");
+    assert!(status.success(), "the reporter failed: {status:?}");
+}
+
+/// [`drive_reporter`] for a reporter started on the desktop `desktop` of this process's window station
+/// ([`Desktop`](super::desktop::Desktop)), so a window it or its members open is not on the screen.
+/// [`Command`](crate::Command) has no desktop setter and production code does not grow one for a test, so
+/// the reporter is started with `CreateProcessW`.
+pub(crate) fn drive_reporter_on_desktop(test: &str, addr_env: &str, desktop: &str) {
+    use crate::test_reexec::SCRUBBED_ENV;
+    use crate::test_spawn::raw_spawn::{spawn_locked_raw_with, RawOptions};
+
+    let (listener, addr) = crate::test_child::registration_rendezvous();
+    let child = spawn_locked_raw_with(
+        std::env::current_exe().expect("current_exe"),
+        // `[1..]`: skip `fixture_argv`'s slot-0 placeholder; the command line's first token is the image.
+        &fixture_argv(test)[1..],
+        &[(addr_env, addr.as_str()), (ack::ACK_ENV, "1")],
+        0,
+        Console::Hidden,
+        RawOptions {
+            desktop: Some(std::ffi::OsStr::new(desktop)),
+            env_remove: &SCRUBBED_ENV,
+            ..Default::default()
+        },
+    )
+    .expect("spawn the reporter on the desktop");
+    let id = crate::identity::ProcessId::of(child.id())
+        .found()
+        .expect("the reporter's identity");
+    let mut sock = accept_or_die(&listener, id);
+    assert_done(&mut sock);
+    assert_eq!(child.wait().expect("reap the reporter"), 0, "the reporter failed");
+}
+
+/// Reads a reporter's report to its end, which must be [`DONE`].
+fn assert_done(sock: &mut TcpStream) {
     let mut report = Vec::new();
     sock.read_to_end(&mut report).expect("read the report");
     assert_eq!(
         report, DONE,
         "the reporter did not finish its checks; its panic is in its stderr"
     );
-    let status = child.wait().expect("reap the reporter");
-    assert!(status.success(), "the reporter failed: {status:?}");
 }
 
 /// Is `pid` attached to our console? `None` when the probe found no console at all. A break to a

@@ -83,12 +83,10 @@ shared_child = { version = "1", features = ["timeout"] }
 static_assertions = "1"
 
 [target.'cfg(windows)'.dev-dependencies]
-# Every feature below except `Wdk_System_SystemServices`, `Win32_Security_Authorization` and the Task
+# Every feature below except `Win32_Security_Authorization` and the Task
 # Scheduler ones is already enabled on the main `windows` dependency further down this file —
 # integration tests reach that dependency directly, they are not walled off from it. Those are the
 # genuine additions:
-# - `Wdk_System_SystemServices`: only `windows_path_resolution`'s `provenance.rs` needs it, for
-#   `RtlGetVersion` (stamps each measurement with its OS build).
 # - `Win32_Security_Authorization`: only `lookup_windows_tests.rs` needs it, for
 #   `SetNamedSecurityInfoW`, `GetNamedSecurityInfoW`, `SetEntriesInAclW`, `EXPLICIT_ACCESS_W` and
 #   `TRUSTEE_W`, to build a real deny ACE on a real Windows host rather than simulate one. (Its
@@ -154,11 +152,15 @@ windows = { version = "0.62", features = [
     "Wdk_Storage_FileSystem",
     # `NtQuerySystemInformation`, for the process list.
     "Wdk_System_SystemInformation",
+    # `FILE_FS_DEVICE_INFORMATION`, and with `Win32_System_Ioctl`'s `FILE_DEVICE_CONSOLE` the device type
+    # that tells a console handle from any other, for a `new_console()` spawn's inherited streams.
+    "Wdk_System_SystemServices",
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",

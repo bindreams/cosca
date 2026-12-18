@@ -20,11 +20,10 @@ use std::io::{BufRead as _, BufReader};
 use std::os::windows::io::AsHandle as _;
 use std::time::Duration;
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{SetLastError, ERROR_ALREADY_EXISTS, GENERIC_ALL, HWND};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{SetLastError, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW, GetProcessWindowStation,
-    SetProcessWindowStation, SetThreadDesktop, DESKTOP_CONTROL_FLAGS, HDESK, HWINSTA,
+    CloseWindowStation, CreateWindowStationW, GetProcessWindowStation, SetProcessWindowStation, HWINSTA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WINSTA_ALL_ACCESS};
 
@@ -35,6 +34,7 @@ use crate::error::Error;
 use crate::identity::{spawn_kernel, FakeKernel};
 use crate::os_process::fake::{Answer, FakeProcess};
 use crate::stop;
+use crate::test_child::desktop::Desktop;
 use crate::test_child::over_fake::child_with;
 use crate::test_child::wm_close_gui::{Gui, Mode, Plan};
 use crate::test_child::wm_close_station::{asked_lines, on_an_interactive_station, ROLE as HOST};
@@ -217,49 +217,6 @@ fn graceful_shutdown_tree_closes_the_parent_and_its_copy(#[fixture(wm_close)] _g
     assert_eq!(status.code(), Some(0), "{status:?}");
     // Every process of the tree is gone when the stdout they share ends.
     assert_eq!(gui.lines_until_gone(), Vec::<String>::new());
-}
-
-/// The handle is held as a number, so the guard can be shared with the thread that is assigned the desktop.
-struct Desktop(isize);
-
-impl Desktop {
-    /// A fresh, empty desktop named `name` on this process's window station.
-    fn create(name: &str) -> Desktop {
-        let name = HSTRING::from(name);
-        // SAFETY: a NUL-terminated name; no device, mode or security attributes. The handle is closed by `drop`.
-        let desktop = unsafe {
-            CreateDesktopW(
-                &name,
-                PCWSTR::null(),
-                None,
-                DESKTOP_CONTROL_FLAGS(0),
-                GENERIC_ALL.0,
-                None,
-            )
-        }
-        .expect("create a desktop");
-        Desktop(desktop.0 as isize)
-    }
-
-    fn handle(&self) -> HDESK {
-        HDESK(self.0 as *mut c_void)
-    }
-
-    /// Makes the calling thread, which must own no window, run on this desktop.
-    fn assign_to_this_thread(&self) {
-        // SAFETY: the handle is live; the calling thread owns no window or hook.
-        unsafe { SetThreadDesktop(self.handle()) }.expect("assign the desktop to a thread that owns no window");
-    }
-}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        // SAFETY: the handle `create` made, closed once.
-        let closed = unsafe { CloseDesktop(self.handle()) };
-        if !std::thread::panicking() {
-            closed.expect("close the desktop");
-        }
-    }
 }
 
 /// A window station made for a test, named for this process and closed on every way out of the test, after the

@@ -436,7 +436,7 @@ impl HiddenDesktop {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             String::from_utf16_lossy(&buf[..len])
         };
-        let name = format!("claude-cosca-58-{}", std::process::id());
+        let name = format!("cosca-test-{}", std::process::id());
         // SAFETY: a NUL-terminated name; no device, mode or security attributes. The handle is closed by
         // `drop`.
         let handle = unsafe {
@@ -469,16 +469,17 @@ impl Drop for HiddenDesktop {
 }
 
 #[cfg(windows)]
-/// The helper (`spawn-console-child`) started on `desktop`, with `how` and `console` as the mode takes
-/// them and `child_argv` for the child it runs. The helper's own console is windowless.
+/// The helper (`spawn-console-child`) started on `desktop`, with `how`, `console` and `streams` as the mode
+/// takes them and `child_argv` for the child it runs. The helper's own console is windowless.
 fn start_console_helper(
     desktop: &HiddenDesktop,
     how: &str,
     console: &str,
+    streams: &str,
     child_argv: &[&str],
     stdio: common::RawStdio<'_>,
 ) -> common::RawChild {
-    let args: Vec<&str> = ["spawn-console-child", how, console]
+    let args: Vec<&str> = ["spawn-console-child", how, console, streams]
         .into_iter()
         .chain(child_argv.iter().copied())
         .collect();
@@ -499,8 +500,10 @@ fn start_console_helper(
 
 #[cfg(windows)]
 /// What a `report-console-identity` child says about itself when the helper runs it as `console` through
-/// `how`. The helper's pid is the caller the child looks for in its console list.
-fn console_report(how: &str, console: &str) -> String {
+/// `how`, with `streams` for its standard streams. The helper's pid is the caller the child looks for in its
+/// console list. The helper starts on the null device with a console of its own and then puts handles it
+/// opened as `CONIN$` and `CONOUT$` in its standard handles, as Git Bash does for the programs it starts.
+fn console_report(how: &str, console: &str, streams: &str) -> String {
     let desktop = HiddenDesktop::create();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
     let addr = listener.local_addr().unwrap().to_string();
@@ -508,8 +511,9 @@ fn console_report(how: &str, console: &str) -> String {
         &desktop,
         how,
         console,
+        streams,
         &["report-console-identity", addr.as_str(), "{parent}"],
-        common::RawStdio::Inherit,
+        common::RawStdio::Null,
     );
     let sock = common::accept_or_die(&listener, &mut helper);
     let report = read_report_line(&sock);
@@ -520,10 +524,12 @@ fn console_report(how: &str, console: &str) -> String {
 }
 
 #[cfg(windows)]
-/// `new_console()` gives the child a console that is not its spawner's, through each of the four spawn
-/// shapes. Mutant: the setter records the request and the word never carries `CREATE_NEW_CONSOLE`.
+/// `new_console()` gives the child a console that is not its spawner's, and that console's standard
+/// streams, through each of the four spawn shapes. Mutants: the setter records the request and the word
+/// never carries `CREATE_NEW_CONSOLE`; the spawner's inherited handles are passed on, and those it opened as
+/// `CONIN$` and `CONOUT$` are dead in the child.
 fn assert_new_console(how: &str) {
-    let report = console_report(how, "new");
+    let report = console_report(how, "new", "inherit");
     assert_eq!(
         field(&report, "console"),
         "1",
@@ -534,17 +540,28 @@ fn assert_new_console(how: &str) {
         "0",
         "{how}: the new console is not the spawner's: {report}"
     );
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,console,console",
+        "{how}: the streams are the new console's: {report}"
+    );
 }
 
 #[cfg(windows)]
 /// The control: the same helper and child without `new_console()` share the helper's console, so the
-/// `sees_caller=0` above is the flag's doing and not the harness's.
+/// `sees_caller=0` above is the flag's doing and not the harness's, and the streams are the shared console's.
+/// Mutant: an inherited console handle is dropped whatever the flag.
 fn assert_plain_shares_the_console(how: &str) {
-    let report = console_report(how, "plain");
+    let report = console_report(how, "plain", "inherit");
     assert_eq!(
         field(&report, "sees_caller"),
         "1",
         "{how}: without new_console() the child shares the spawner's console: {report}"
+    );
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,console,console",
+        "{how}: without new_console() the child gets the spawner's console streams: {report}"
     );
 }
 
@@ -585,6 +602,79 @@ fn a_child_without_new_console_shares_the_spawners_console_via_async_argv() {
 }
 
 #[cfg(windows)]
+/// A stream the command gives a pipe is the pipe, and the streams it leaves inherited are the new console's:
+/// one pipe neither loses the others' console nor brings back the dead copies. Mutants: every inherited
+/// stream is dropped when any is configured, or none is.
+fn assert_mixed_streams(how: &str) {
+    let report = console_report(how, "new", "mixed");
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,pipe,console",
+        "{how}: stdout is the pipe, the others the new console's: {report}"
+    );
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_argv() {
+    assert_mixed_streams("sync");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_executable() {
+    assert_mixed_streams("sync-raw");
+}
+
+#[cfg(windows)]
+/// A merge copies the end it names after the new console's rule ran, so stderr merged onto an inherited
+/// stdout is the new console's too. Mutant: the rule runs after the merges, so stderr keeps the dead copy.
+#[skuld::test]
+fn a_stream_merged_onto_a_new_consoles_stream_is_its_console_too_via_sync_executable() {
+    let report = console_report("sync-raw", "new", "merged");
+    assert_eq!(
+        field(&report, "stdio"),
+        "pipe,console,console",
+        "stdin is the pipe, stdout and the stream merged onto it the new console's: {report}"
+    );
+}
+
+#[cfg(windows)]
+/// Whether the child leads a process group that a Ctrl+Break to its pid reaches, as the child measures it:
+/// `1` for a group, `0` for none.
+fn assert_group(how: &str, console: &str, expected: &str, why: &str) {
+    let report = console_report(how, console, "inherit");
+    assert_eq!(field(&report, "group"), expected, "{how}: {why}: {report}");
+}
+
+#[cfg(windows)]
+/// `new_process_group(true)` beside `new_console()` gives the child a group: Windows documents the flag as
+/// ignored there, and measured it is not. Mutant: the group bit is dropped beside a new console.
+#[skuld::test]
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_argv() {
+    assert_group("sync", "new-group", "1", "the group was asked for");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_executable() {
+    assert_group("sync-raw", "new-group", "1", "the group was asked for");
+}
+
+#[cfg(windows)]
+/// `new_console()` alone gives no group. Mutant: the group bit is always set beside a new console.
+#[skuld::test]
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_argv() {
+    assert_group("sync", "new", "0", "no group was asked for");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_executable() {
+    assert_group("sync-raw", "new", "0", "no group was asked for");
+}
+
+#[cfg(windows)]
 /// The line `echo-argv marker` writes to its stdout, read from the pipe that is the helper's stdout, when
 /// the helper runs the child as `console`.
 fn stdout_line(how: &str, console: &str) -> String {
@@ -597,6 +687,7 @@ fn stdout_line(how: &str, console: &str) -> String {
         &desktop,
         how,
         console,
+        "piped",
         &["echo-argv", "marker"],
         common::RawStdio::Given {
             stdin: None,

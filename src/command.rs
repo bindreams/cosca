@@ -990,12 +990,21 @@ impl Command {
     ///
     /// # Standard streams
     ///
-    /// The child's standard streams are the ones the command gives it, as for any spawn, and not the
-    /// new console's. A stream that is a pipe (one the command makes, or an inherited one) reaches
-    /// that pipe, as for a child on this console. An inherited stream that is a *console* of
-    /// this process does not reach the new window, or this process's console: the child's handle is
-    /// not a console handle, and what it writes is lost (measured on Windows 11, and the same through
-    /// `std::process::Command`). The child can still open `CONOUT$` and `CONIN$` itself.
+    /// A standard stream that this process would pass on from its own console (the default, or
+    /// [`Stdio::inherit`](crate::Stdio::inherit)) is the new console's instead: the child writes to its
+    /// window and reads what is typed there. That holds however this process came by its handle.
+    /// `std::process::Command` with `CREATE_NEW_CONSOLE` passes the handle on, and one that was opened as
+    /// `CONOUT$` or `CONIN$`, as Git Bash does for the programs it starts, is dead in the child.
+    ///
+    /// Every other stream goes where the command says: a pipe, a file, the null device, and an inherited
+    /// stream that is a pipe or a file here. So a program whose own output is redirected passes that on,
+    /// and the window stays empty; the child can still open `CONOUT$` and `CONIN$` itself. A `File` the
+    /// caller opened on a console is this process's console, and the child cannot use it.
+    ///
+    /// # Ctrl+C
+    ///
+    /// A person can press Ctrl+C in the window, contained or not, unless this process ignores Ctrl+C
+    /// itself.
     ///
     /// # Consequence for cooperative shutdown
     ///
@@ -1035,7 +1044,10 @@ impl Command {
     /// console-event proxy, which reaches it with everything else there.
     ///
     /// A child created with the group starts with `Ctrl+C` ignored, which its descendants inherit
-    /// unless one re-enables it. `Ctrl+Break` is the event that reaches such a child.
+    /// unless one re-enables it. `Ctrl+Break` is the event that reaches such a child. With
+    /// [`new_console`](Self::new_console) it does not: the child leads the group, and Ctrl+C reaches it as
+    /// it would without one (measured on Windows 11; Microsoft's reference says the group flag is ignored
+    /// there, which holds for Ctrl+C only).
     ///
     /// A bit set here is not a request for the raw hatch: [`creation_flags`](Self::creation_flags)
     /// refuses `CREATE_NEW_PROCESS_GROUP`.
