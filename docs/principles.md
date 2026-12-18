@@ -89,8 +89,9 @@ a wrong runtime fails every such call before it does anything. On Unix that is t
 On Windows it is the IO driver for a call that uses the child's pipes (`output`, `read`, `communicate`), a
 runtime for one that watches a Job drain, also for one look, or whose stop can start the console-event
 proxy, and nothing for the wait for an exit. A call given a zero duration that makes no other wait looks
-once and starts no proxy, so it needs no driver, and no runtime but for that drain look. Outside any runtime a call that spawns answers with its spawn's typed
-error, and any other that needs a driver or the runtime panics as tokio does.
+once and starts no proxy, so it needs no driver, and no runtime but for that drain look. Outside any
+runtime a call that spawns answers with its spawn's typed error, and any other that needs a driver or the
+runtime panics as tokio does.
 
 Unix registers the wait with the reactor. Windows registers the wait with the OS's wait pool
 (`RegisterWaitForSingleObject`, as tokio's own child wait does, in

@@ -313,6 +313,26 @@ fn a_stop_through_the_proxy_outside_a_runtime_is_refused_before_it_looks() {
     assert!(status.success(), "a refused call reached the root: {status:?}");
 }
 
+/// Inside a runtime a stop through the proxy needs no driver: the proxy has no pipe of cosca's, and its exit is
+/// awaited through the OS. The proxy is a fixture, which answers that it sent and attaches to nothing.
+///
+/// Mutant: the proxy's ask is for the IO driver.
+#[skuld::test]
+fn a_stop_through_the_proxy_needs_no_driver() {
+    use crate::stop::proxy::protocol::ProxyAnswer;
+    use crate::stop::proxy::proxy_tests::Fixture;
+
+    for lacking in LACKING.iter().filter(|lacking| lacking.runtime) {
+        let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+        let (inner, _stdin) = held_blocker(crate::Stdio::null(), Console::Hidden, |cmd| {
+            cmd.ctrl_proxy(fixture.setting());
+        });
+        let polled = first_poll(async { lacking.block_on(Child { inner }.terminate()) });
+        assert!(matches!(polled, Ok(Poll::Ready(Ok(())))), "{lacking}: {polled:?}");
+        assert!(fixture.ran().is_some(), "{lacking}: no proxy was started");
+    }
+}
+
 /// A stop on the proxy route that can start no proxy needs no runtime: a call with no time, which is past its
 /// deadline before the start, and a child whose handle says the proxy is refused.
 ///

@@ -73,8 +73,7 @@ impl Child {
     /// through the console-event proxy, it needs a runtime and neither driver: it starts the proxy on the
     /// blocking pool and awaits its exit through a wait registered with the OS. Outside a runtime it then panics
     /// before it looks at the child, as [`tokio::stop::default`](crate::tokio::stop::default) says. An action that
-    /// awaits
-    /// [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace needs, on Unix, a
+    /// awaits [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace needs, on Unix, a
     /// runtime with the IO **and** time drivers enabled, as that function documents.
     ///
     /// # Panics
