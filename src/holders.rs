@@ -1,0 +1,187 @@
+//! Which processes use a file: [`of`] names them, to tell a person who is in the way of a sharing
+//! violation, an `ETXTBSY` or an `EBUSY`.
+//!
+//! The answer is out of date when it returns, so it does not decide whether a file is free.
+//!
+//! # What the answer promises
+//!
+//! - Every process named was using the file while the question was asked. A process that has it open
+//!   throughout is named, unless the OS would not let cosca look at that process; those are counted in
+//!   [`HolderReport::refused`].
+//! - **An empty answer never means nobody holds the file.**
+//! - The calling process is never named, even when it holds the file.
+//! - Windows also names a process that runs the file, loaded it as a library or has it mapped, and the
+//!   answer cannot say which. On Linux and macOS such a process is named only if it also has the file open.
+//!
+//! # Windows
+//!
+//! A file already marked for deletion cannot be asked about: the answer is the error of opening it.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::error::Error;
+use crate::identity::{HostKernel, Kernel, ProcessId, RawPid};
+
+#[cfg(windows)]
+#[path = "holders/windows.rs"]
+mod backend;
+
+use backend::Question;
+
+/// The processes, other than the calling one, that use the file at `path`. The
+/// [module docs](self) say what the answer promises.
+///
+/// Blocks the calling thread while it asks the OS; async code runs it on a blocking thread.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the file cannot be opened to ask about it
+/// ([`NotFound`](std::io::ErrorKind::NotFound) when there is none), or when the OS refuses the question.
+///
+/// # Examples
+///
+/// ```no_run
+/// use cosca::error::Report;
+///
+/// fn explain(path: &std::path::Path) {
+///     match cosca::holders::of(path) {
+///         Ok(report) => eprintln!("{report}"),
+///         Err(e) => eprintln!("could not ask who uses {}: {}", path.display(), Report::new(&e)),
+///     }
+/// }
+/// ```
+#[doc(alias = "lsof")]
+#[doc(alias = "sharing_violation")]
+#[doc(alias = "ETXTBSY")]
+pub fn of(path: impl AsRef<Path>) -> Result<HolderReport, Error> {
+    of_with(&HostKernel, path.as_ref())
+}
+
+/// What [`of`] found. Its `Display` is one line, for a person.
+#[derive(Debug, Clone)]
+pub struct HolderReport {
+    path: PathBuf,
+    holders: Vec<Holder>,
+    refused: usize,
+}
+
+impl HolderReport {
+    /// The path asked about, as it was given.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The processes found using the file, each once, sorted by pid. Empty does not mean the file is free.
+    pub fn holders(&self) -> &[Holder] {
+        &self.holders
+    }
+
+    /// How many processes the OS would not let cosca look at; any of them may use the file. Always 0 on
+    /// Windows, which is asked about the file and not about each process.
+    pub fn refused(&self) -> usize {
+        self.refused
+    }
+}
+
+impl fmt::Display for HolderReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path.display();
+        if self.holders.is_empty() {
+            write!(f, "no process was found using {path}")?;
+        } else {
+            write!(f, "{path} is used by ")?;
+        }
+        for (i, holder) in self.holders.iter().enumerate() {
+            let separator = if i == 0 { "" } else { ", " };
+            write!(f, "{separator}{}", holder.pid)?;
+            if let Some(image) = &holder.image {
+                write!(f, " ({})", image.display())?;
+            }
+        }
+        match self.refused {
+            0 => Ok(()),
+            1 => write!(f, "; 1 process could not be looked at"),
+            refused => write!(f, "; {refused} processes could not be looked at"),
+        }
+    }
+}
+
+/// A process that was using the file.
+#[derive(Debug, Clone)]
+pub struct Holder {
+    pid: RawPid,
+    id: Option<ProcessId>,
+    image: Option<PathBuf>,
+}
+
+impl Holder {
+    /// The pid the OS named. Without an [`id`](Holder::id), another process may have it by now.
+    pub fn pid(&self) -> RawPid {
+        self.pid
+    }
+
+    /// The process's identity, or `None` when it was not proved that one process had the pid throughout the
+    /// question.
+    pub fn id(&self) -> Option<ProcessId> {
+        self.id
+    }
+
+    /// The full path of the program the process runs, or `None` when it could not be read or
+    /// [`id`](Holder::id) is `None`.
+    pub fn image(&self) -> Option<&Path> {
+        self.image.as_deref()
+    }
+}
+
+/// What a look at one candidate found.
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows names the users itself, so every candidate uses the file"
+    )
+)]
+pub(crate) enum Look {
+    Uses(Holder),
+    /// Linux and macOS: the process does not have the file open.
+    NotUsing,
+    /// Linux and macOS: the OS would not let cosca look.
+    Refused,
+}
+
+fn of_with(kernel: &dyn Kernel, path: &Path) -> Result<HolderReport, Error> {
+    let question = Question::ask(kernel, path)?;
+    let mut holders = Vec::new();
+    let mut refused = 0;
+    for pid in others(question.candidates(), std::process::id()) {
+        match question.look(pid) {
+            Look::Uses(holder) => holders.push(holder),
+            Look::NotUsing => {}
+            Look::Refused => refused += 1,
+        }
+    }
+    Ok(HolderReport {
+        path: path.to_owned(),
+        holders,
+        refused,
+    })
+}
+
+/// The candidates to look at: each once, in order, without the calling process `own`.
+fn others(mut pids: Vec<RawPid>, own: RawPid) -> Vec<RawPid> {
+    pids.retain(|pid| *pid != own);
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The identity rule: an id read before the question and again after it is of one process that had the pid
+/// the whole time, so it is the one the question met.
+fn proved(before: Option<ProcessId>, after: Option<ProcessId>) -> Option<ProcessId> {
+    before.filter(|_| before == after)
+}
+
+#[cfg(test)]
+#[path = "holders_tests.rs"]
+mod holders_tests;

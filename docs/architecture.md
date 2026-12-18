@@ -41,11 +41,16 @@ tests pass a `FakeKernel` of stated answers). The trait exists on every platform
 takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and Windows's has
 `terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
-`identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
-Job's drain both read). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
+`identity/windows/peb.rs`), `processes` (the system's process list, the one the tree walk, the
+Job's drain and the file-holder query all read) and `file_users` (the pids of the processes that use a file the
+caller holds open). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
 that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
 method too (`pidfd_info`, `send_with_group_flag`), and its call is the ask (`pidfd_info` is the cgroup id's read): `HostKernel` keeps no capability, so no call's answer depends on what another thread has seen (an elevated spawn asks `PIDFD_GET_INFO` on its placement probe's pidfd, before it has a child, and where the ask is refused or answered absent reads `/proc` in its place, one compound placement; every later read of a task's place is that compound again, and so is every group send: a send through the pidfd, then by the number where it is answered `EINVAL`; no route is stored); an answer that says the kernel lacks it (`EINVAL`, `ENOTTY`) is that call's answer, and a filter on the calling thread gives the same, so it keeps nothing; a refused call is that call's answer and is not kept; a test
 states it. A path takes the route the answer names, with no fallback when that route fails (the compounds are the exception: a placement read asks the ioctl and, where that is not answered present, `/proc`, and a group send goes through the pidfd and, where that is answered `EINVAL`, by the number).
+
+`holders::of` (which processes use a file) is one driver over a per-OS `Question` (`src/holders/`), which says
+which pids to look at and what a look at one found. The driver leaves out the calling process, and the one identity
+rule, `holders::proved`, gives an id only where a read before the question and one after it agree.
 
 The OS layer owns the kernel it asks, on every platform. `os_process::open_with(kernel, id)` checks
 `id` through `&kernel` and moves the same kernel into the process it returns (`LinuxProcess<K>`,

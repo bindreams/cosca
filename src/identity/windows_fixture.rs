@@ -22,13 +22,12 @@
 //! test pass for the wrong reason.
 
 use std::mem::size_of;
-use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 
 use crate::test_child::FixtureJob;
 use crate::test_own_process::Completion;
 use crate::test_spawn::console_flags::Console;
 use crate::test_spawn::raw_spawn::{spawn_locked_raw_with, RawChild, RawOptions, RawStdio};
-use windows::core::PWSTR;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
@@ -38,10 +37,9 @@ use windows::Win32::Security::{
     SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, INFINITE,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_WRITE_DAC,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, INFINITE, PROCESS_CREATION_FLAGS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_WRITE_DAC,
 };
 
 /// Remove `SeDebugPrivilege` from THIS process's token.
@@ -112,23 +110,20 @@ pub(crate) fn deny_every_open_by_pid(pid: u32) {
 /// `Err` when it cannot be opened or its image cannot be read while it is live. A process that exits
 /// with 259 reads as live (the fixtures' never do, see `is_running`).
 pub(crate) fn image_of(pid: u32) -> windows::core::Result<Option<String>> {
-    use super::backend::{close, open_classified, Opened};
+    use super::backend::{close, image_path, open_classified, Opened};
     let handle = match open_classified(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
         Opened::Found(handle) => handle,
         Opened::Gone => return Ok(None),
         Opened::Denied(e) => return Err(e),
     };
-    // 32 767 UTF-16 units and a terminator: the longest path Windows has.
-    let mut buffer = vec![0u16; 32_768];
-    let mut len = buffer.len() as u32;
-    // SAFETY: `handle` is a live handle with the query right, and `len` is `buffer`'s length in units.
-    let read = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) };
+    // SAFETY: `handle` is live and is closed only below.
+    let read = image_path(unsafe { BorrowedHandle::borrow_raw(handle.0) });
     let mut exit_code = 0u32;
     // SAFETY: `handle` is live and owned here.
     let exit = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     close(handle);
     match (read, exit) {
-        (Ok(()), _) => Ok(Some(String::from_utf16_lossy(&buffer[..len as usize]))),
+        (Ok(image), _) => Ok(Some(image.to_string_lossy().into_owned())),
         (Err(_), Err(e)) => Err(e),
         (Err(e), Ok(())) if exit_code == STILL_ACTIVE.0 as u32 => Err(e),
         (Err(_), Ok(())) => Ok(None),

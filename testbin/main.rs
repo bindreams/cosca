@@ -628,6 +628,26 @@ fn main() {
             sock.flush().unwrap();
             hold(&mut sock);
         }
+        "hold-file" => {
+            // control-block that has `args[4]` (a file or a directory) open for reading before it sends its
+            // tag. With `exclusive` after it (Windows) the open shares nothing.
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+                if args.get(5).map(String::as_str) == Some("exclusive") {
+                    options.share_mode(0);
+                }
+            }
+            let _file = options.open(&args[4]).unwrap();
+            let mut sock = crate::ack::connect_control(&args[2]).unwrap();
+            sock.write_all(args[3].as_bytes()).unwrap();
+            sock.flush().unwrap();
+            hold(&mut sock);
+        }
         #[cfg(target_os = "linux")]
         "report-tid-block-stdin" => {
             // Report the tid of a parked worker thread (live, and not the thread-group leader) as

@@ -710,7 +710,7 @@ impl ProcessId {
 pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRead};
 #[cfg(windows)]
 pub(crate) use backend::{
-    exit_look as windows_exit_look, granted_access as windows_granted_access,
+    exit_look as windows_exit_look, granted_access as windows_granted_access, image_path as windows_image_path,
     open_dropping_refused as windows_open_dropping_refused, terminate_held as windows_terminate_held, Look, Opened,
     Termination,
 };
@@ -771,6 +771,9 @@ pub(crate) use backend::kernel::fake::FakeKernel;
 
 #[cfg(all(windows, test))]
 pub(crate) use backend::kernel::fake::{refusing_the_next_terminate, refusing_the_process_list};
+
+#[cfg(all(windows, test))]
+pub(crate) use backend::processes::ListedProcess;
 
 #[cfg(all(target_os = "macos", test))]
 pub(crate) use backend::kernel::fake::{exit_record, short_info, short_info_held_by, short_info_with_exit};

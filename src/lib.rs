@@ -299,6 +299,8 @@ pub mod containment;
 pub mod elevation;
 pub mod error;
 mod graceful;
+#[cfg(windows)]
+pub mod holders;
 pub mod identity;
 pub mod quote;
 pub mod stdio;

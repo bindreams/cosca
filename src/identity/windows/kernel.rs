@@ -2,12 +2,14 @@
 //! `identity::linux::kernel`. [`HostKernel`] makes the call; the test `FakeKernel` answers from
 //! stated rows and models no kernel. Methods enter with their first caller.
 
+use std::os::windows::io::BorrowedHandle;
+
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::TerminateProcess;
 
 use super::peb::StartupRead;
 use super::processes::ListedProcess;
-use crate::identity::Key;
+use crate::identity::{Key, RawPid};
 
 pub(crate) trait Kernel: Sync {
     /// The creation time of the process `handle` names, as its start token (`GetProcessTimes`): the
@@ -28,6 +30,11 @@ pub(crate) trait Kernel: Sync {
     /// Every process the system lists now, in the order it lists them (`NtQuerySystemInformation`). The
     /// caller decides what a failure means.
     fn processes(&self) -> std::io::Result<Vec<ListedProcess>>;
+
+    /// The pids of the processes that use the file `file` names, this one among them: each that has it open,
+    /// runs it, loaded it as a library or has it mapped (`NtQueryInformationFile`). `file` is a synchronous
+    /// handle with `FILE_READ_ATTRIBUTES`. The caller decides what a failure means.
+    fn file_users(&self, file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>>;
 }
 
 pub(crate) struct HostKernel;
@@ -49,6 +56,10 @@ impl Kernel for HostKernel {
     fn processes(&self) -> std::io::Result<Vec<ListedProcess>> {
         super::processes::list()
     }
+
+    fn file_users(&self, file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>> {
+        super::file_users::of(file)
+    }
 }
 
 forward_kernel! {
@@ -56,6 +67,7 @@ forward_kernel! {
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()>;
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead>;
     fn processes(&self) -> std::io::Result<Vec<ListedProcess>>;
+    fn file_users(&self, file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>>;
 }
 
 #[cfg(test)]

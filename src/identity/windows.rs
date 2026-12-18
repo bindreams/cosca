@@ -16,8 +16,13 @@
 //! OS saying "no such pid" and is the ONLY failure that means absence. Everything else —
 //! `ERROR_ACCESS_DENIED` above all — means we were not allowed to ask.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt as _;
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use windows::core::PWSTR;
 use windows::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, PROCESSINFOCLASS};
 use windows::Win32::Foundation::{
@@ -25,13 +30,16 @@ use windows::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS,
-    PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
 use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 
+#[path = "windows/file_users.rs"]
+mod file_users;
 #[path = "windows/kernel.rs"]
 pub(crate) mod kernel;
 #[path = "windows/nt_query.rs"]
@@ -110,6 +118,23 @@ pub(crate) fn open_dropping_refused(
     }
     let (e, rights) = denied.expect("the empty subset is always tried");
     (Opened::Denied(e), rights)
+}
+
+/// The full path of the program `process` runs. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub(crate) fn image_path(process: BorrowedHandle<'_>) -> windows::core::Result<PathBuf> {
+    // 32 767 UTF-16 units and a terminator: the longest path Windows has.
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: `process` is a live handle, and `len` is `buffer`'s length in units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            HANDLE(process.as_raw_handle()),
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }?;
+    Ok(OsString::from_wide(&buffer[..len as usize]).into())
 }
 
 pub(crate) fn close(handle: HANDLE) {

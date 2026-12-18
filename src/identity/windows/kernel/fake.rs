@@ -7,13 +7,14 @@
 //! them in that order.
 
 use std::collections::VecDeque;
+use std::os::windows::io::BorrowedHandle;
 use std::sync::Mutex;
 
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
 
 use super::{Kernel, ListedProcess, StartupRead};
-use crate::identity::Key;
+use crate::identity::{Key, RawPid};
 
 pub(crate) struct FakeKernel {
     /// The answers of the `creation_token` calls, in call order; `Err` is the failure's `HRESULT`.
@@ -26,6 +27,8 @@ pub(crate) struct FakeKernel {
     start_states: Mutex<VecDeque<std::io::Result<StartupRead>>>,
     /// The answers of the `processes` calls, in call order.
     process_lists: Mutex<VecDeque<std::io::Result<Vec<ListedProcess>>>>,
+    /// The answers of the `file_users` calls, in call order.
+    file_users: Mutex<VecDeque<std::io::Result<Vec<RawPid>>>>,
 }
 
 /// The refusal `TerminateProcess` gives a process that is exiting, or a handle without
@@ -53,6 +56,7 @@ impl FakeKernel {
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
             process_lists: Mutex::new(VecDeque::new()),
+            file_users: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -92,6 +96,15 @@ impl FakeKernel {
         self
     }
 
+    /// The next `file_users` call not yet answered gets `answer`.
+    pub(crate) fn on_file_users(mut self, answer: std::io::Result<Vec<RawPid>>) -> Self {
+        self.file_users
+            .get_mut()
+            .expect("no thread holds the rows")
+            .push_back(answer);
+        self
+    }
+
     /// The raw handles the `creation_token` calls were asked of, in call order.
     pub(crate) fn creation_token_handles(&self) -> Vec<isize> {
         self.creation_token_handles
@@ -119,6 +132,11 @@ impl FakeKernel {
                 .is_empty()
             && self
                 .process_lists
+                .lock()
+                .expect("no thread panics holding the rows")
+                .is_empty()
+            && self
+                .file_users
                 .lock()
                 .expect("no thread panics holding the rows")
                 .is_empty()
@@ -169,5 +187,14 @@ impl Kernel for FakeKernel {
             .expect("no thread panics holding the rows")
             .pop_front();
         row.expect("the fake kernel has no row left for processes")
+    }
+
+    fn file_users(&self, _file: BorrowedHandle<'_>) -> std::io::Result<Vec<RawPid>> {
+        let row = self
+            .file_users
+            .lock()
+            .expect("no thread panics holding the rows")
+            .pop_front();
+        row.expect("the fake kernel has no row left for file_users")
     }
 }
