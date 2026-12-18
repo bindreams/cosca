@@ -148,6 +148,12 @@ impl Command {
     ///   death (as when this process leads a session of its own); a shared group that another member
     ///   still ties to its session.
     ///
+    /// In a group led by a launchd job's main program, the kernel loses count when a member that launchd
+    /// had adopted exits. If one exited before the child was frozen, this process's death may send the
+    /// child nothing. If one exits while the child is frozen, the whole group, this process included, may
+    /// be sent `SIGHUP` and `SIGCONT`. A child in its own group ([`Strongest`], [`BestEffort`]) is not
+    /// affected.
+    ///
     /// A child sent nothing **stays frozen until someone kills or continues it**;
     /// its recorded [`id`](SuspendedChild::id) names it.
     ///
