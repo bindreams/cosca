@@ -10,7 +10,7 @@ use super::spawn_suspended_with_kernel;
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{
     catch_in_children, install, ran_in_a_child, refusing, set_action,
 };
-use crate::child::spawn::hold::hold_tests::until;
+use crate::child::spawn::hold::hold_tests::{until, POLLS};
 use crate::error::{Error, Report};
 use crate::identity::{FakeKernel, HostKernel};
 use crate::test_child::Console;
@@ -94,6 +94,13 @@ fn another_spawns_output_finishes_while_a_child_is_held() {
     let (_dir, marker) = marker();
     let held = touch(&marker).spawn_suspended().expect("the held spawn");
 
+    // The child closes its copy of the channel it sent only after its "held" message: list its
+    // descriptors once it waits in the hold's `poll`.
+    until(|| {
+        crate::test_support::blocked_in(&format!("/proc/{}", held.pid()), POLLS)
+            .expect("read the held child's syscall")
+            .then_some(())
+    });
     let named = descriptors_of(held.pid() as libc::pid_t);
     assert!(
         !named.values().any(|name| *name == writer_pipe),

@@ -28,9 +28,9 @@ use crate::test_support::{blocked_in, exit_status};
 /// The system calls a thread blocked in `poll(2)` shows: glibc's `poll` is `ppoll` where there is no
 /// `poll` call.
 #[cfg(target_arch = "x86_64")]
-const POLLS: &[libc::c_long] = &[libc::SYS_poll, libc::SYS_ppoll];
+pub(crate) const POLLS: &[libc::c_long] = &[libc::SYS_poll, libc::SYS_ppoll];
 #[cfg(not(target_arch = "x86_64"))]
-const POLLS: &[libc::c_long] = &[libc::SYS_ppoll];
+pub(crate) const POLLS: &[libc::c_long] = &[libc::SYS_ppoll];
 
 type Before<'a> = &'a dyn Fn(Reporter) -> Result<(), StepFailure>;
 type After<'a> = &'a dyn Fn() -> Result<(), StepFailure>;
