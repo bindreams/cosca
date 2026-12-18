@@ -1,24 +1,26 @@
-//! Windows: [`cosca::holders::of`] names a real process that uses a file.
+//! [`cosca::holders::of`] names a real process that uses a file.
 //!
 //! Each test asserts on the holder it looks for, never on the whole list: a virus scanner may have the file
 //! open too.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "common/mod.rs"]
 mod common;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::net::TcpStream;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-use common::{kill_release_reap, spawn_blocker, spawn_control, testbin};
-#[cfg(windows)]
+use common::spawn_blocker;
+#[cfg(any(windows, target_os = "linux"))]
+use common::{kill_release_reap, spawn_control, testbin};
+#[cfg(any(windows, target_os = "linux"))]
 use cosca::holders::Holder;
 
 /// A file in a directory of its own, which goes with the returned guard.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn file() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("held");
@@ -27,14 +29,14 @@ fn file() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// A child that has `path` open when this returns; `extra` follows the path in its arguments.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn hold_file(path: &Path, extra: &[&str]) -> (cosca::Child, TcpStream) {
     let path = path.to_str().expect("a UTF-8 temporary path");
     spawn_control("hold-file", &[&["R", path], extra].concat(), false)
 }
 
 /// The holder of `path` that has pid `pid`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[track_caller]
 fn holder(path: &Path, pid: u32) -> Option<Holder> {
     let report = cosca::holders::of(path).expect("ask who uses the file");
@@ -42,7 +44,7 @@ fn holder(path: &Path, pid: u32) -> Option<Holder> {
 }
 
 /// Expects the holder of `path` with `child`'s pid to have `child`'s identity too, and returns it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[track_caller]
 fn assert_named(path: &Path, child: &cosca::Child) -> Holder {
     let found = holder(path, child.pid()).expect("the child is named");
@@ -52,7 +54,7 @@ fn assert_named(path: &Path, child: &cosca::Child) -> Holder {
 }
 
 /// Mutants: no holder is listed; the image is never read.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn a_process_that_has_the_file_open_is_named() {
     let (_dir, path) = file();
@@ -66,7 +68,7 @@ fn a_process_that_has_the_file_open_is_named() {
 }
 
 /// Mutant: compare paths.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn a_holder_is_found_through_a_hard_link() {
     let (dir, path) = file();
@@ -78,8 +80,63 @@ fn a_holder_is_found_through_a_hard_link() {
     kill_release_reap(&child, sock);
 }
 
-/// Mutant: drop `FILE_FLAG_BACKUP_SEMANTICS`.
-#[cfg(windows)]
+/// Mutant: follow no symlink.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_holder_is_found_through_a_symlink() {
+    let (dir, path) = file();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).expect("a symlink");
+    let (child, sock) = hold_file(&path, &[]);
+
+    assert_named(&link, &child);
+    kill_release_reap(&child, sock);
+}
+
+/// Mutant: ask about the `/proc` link of the descriptor and not about what it names.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_holder_of_a_fifo_is_named() {
+    let (dir, _path) = file();
+    let fifo = dir.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("a FIFO");
+    let (child, sock) = hold_file(&fifo, &["read-write"]);
+
+    assert_named(&fifo, &child);
+    kill_release_reap(&child, sock);
+}
+
+/// A thread's own descriptor table is shown under that thread alone.
+///
+/// Mutant: read the main thread's table only.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_file_opened_by_a_thread_with_its_own_table_is_named() {
+    let (_dir, path) = file();
+    let (child, sock) = hold_file(&path, &["own-table"]);
+
+    assert_named(&path, &child);
+    kill_release_reap(&child, sock);
+}
+
+/// The ended main thread has no table and no program.
+///
+/// Mutants: stop at the main thread's `EACCES`; read the program of the main thread.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_holder_whose_main_thread_ended_is_named() {
+    let (_dir, path) = file();
+    let (child, sock) = hold_file(&path, &["leader-exits"]);
+
+    let found = assert_named(&path, &child);
+
+    let image = found.image().expect("the child's program is read");
+    assert_eq!(image.file_name(), Path::new(testbin()).file_name());
+    kill_release_reap(&child, sock);
+}
+
+/// Mutant: drop `FILE_FLAG_BACKUP_SEMANTICS` (Windows).
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn a_holder_of_a_directory_is_named() {
     let (dir, _path) = file();
@@ -176,8 +233,8 @@ fn a_holder_that_shares_nothing_is_named() {
     kill_release_reap(&child, sock);
 }
 
-/// No mutant in cosca: this pins what the docs say. It fails if Windows stops naming the processes that run a
-/// file, and then the docs are wrong.
+/// No mutant in cosca: this pins the documented difference from Linux. It fails if Windows stops naming the
+/// processes that run a file, and then the docs are wrong.
 #[cfg(windows)]
 #[skuld::test]
 fn a_program_that_is_running_is_named() {
@@ -188,7 +245,7 @@ fn a_program_that_is_running_is_named() {
 }
 
 /// Mutant: any cached answer.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn a_holder_that_exited_is_no_longer_named() {
     let (_dir, path) = file();
@@ -202,7 +259,7 @@ fn a_holder_that_exited_is_no_longer_named() {
 }
 
 /// Mutant: no filter for the caller.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn the_caller_is_not_named_though_it_holds_the_file() {
     let (_dir, path) = file();
@@ -215,7 +272,7 @@ fn the_caller_is_not_named_though_it_holds_the_file() {
 }
 
 /// Mutant: an empty report.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[skuld::test]
 fn a_missing_file_is_not_found() {
     let (dir, _path) = file();
@@ -233,7 +290,7 @@ fn a_missing_file_is_not_found() {
 mod test_harness;
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     common::temp_root::apply();
     let mut runner = skuld::TestRunner::new();
     runner.libtest_names();

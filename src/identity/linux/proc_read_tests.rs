@@ -1,6 +1,6 @@
 use std::io;
 
-use super::{collect_pids, read_own, OwnUnreadable, ProcDir, ReadFailure};
+use super::{collect_numbers, read_own, FileId, OwnUnreadable, ProcDir, ReadFailure};
 use crate::identity::{FakeKernel, HostKernel, Kernel};
 
 /// What a failed read of an own file is, by the call that failed and its errno: the `openat2`'s
@@ -170,7 +170,7 @@ fn names(list: &[&[u8]]) -> Vec<io::Result<Vec<u8>>> {
 /// Non-pid names are excluded, not errors. Mutant: "keep every name that parses" / "abort on the
 /// first name that is not a pid".
 #[skuld::test]
-fn collect_pids_excludes_names_that_are_not_pids() {
+fn collect_numbers_excludes_names_that_are_not_numbers() {
     let listed: &[&[u8]] = &[
         b"1",
         b"self",
@@ -185,15 +185,15 @@ fn collect_pids_excludes_names_that_are_not_pids() {
         b"\xff\xfe",
         b"4194304",
     ];
-    assert_eq!(collect_pids(names(listed)).expect("list"), vec![1, 4_194_304]);
+    assert_eq!(collect_numbers(names(listed)).expect("list"), vec![1, 4_194_304]);
 }
 
 /// An all-digit name that is no `u32` is a corrupt listing, never a member dropped in silence.
 /// Mutant: "`.parse().ok()` drops it".
 #[skuld::test]
-fn collect_pids_is_an_error_for_an_all_digit_name_that_overflows() {
+fn collect_numbers_is_an_error_for_an_all_digit_name_that_overflows() {
     for name in [&b"4294967296"[..], b"99999999999999999999"] {
-        let err = collect_pids(names(&[b"1", name])).expect_err("a corrupt listing is an error");
+        let err = collect_numbers(names(&[b"1", name])).expect_err("a corrupt listing is an error");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(err.to_string().contains(std::str::from_utf8(name).unwrap()), "{err}");
         let cause = crate::error::chain(&err).last().expect("a chain").to_string();
@@ -204,8 +204,39 @@ fn collect_pids_is_an_error_for_an_all_digit_name_that_overflows() {
 
 /// A listing failure part-way is the listing's failure, not a shorter list.
 #[skuld::test]
-fn collect_pids_propagates_a_listing_error() {
+fn collect_numbers_propagates_a_listing_error() {
     let items = vec![Ok(b"1".to_vec()), Err(io::Error::from_raw_os_error(libc::EIO))];
-    let err = collect_pids(items).expect_err("listing error");
+    let err = collect_numbers(items).expect_err("listing error");
     assert_eq!(err.raw_os_error(), Some(libc::EIO));
+}
+
+/// A descriptor has no limit of its own below `u32`'s: `fs.nr_open` may be set above the pid limit.
+///
+/// Mutant: the pid limit is asserted in the shared listing.
+#[skuld::test]
+fn a_descriptor_number_above_the_pid_limit_is_listed() {
+    assert_eq!(collect_numbers(names(&[b"4194305"])).expect("list"), [4_194_305]);
+}
+
+// Descriptors =====
+
+/// Mutant: the link is not followed.
+#[skuld::test]
+fn a_descriptor_gives_the_file_it_has_open() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let file = tempfile::NamedTempFile::new().expect("a temporary file");
+    let fd = u32::try_from(file.as_file().as_raw_fd()).expect("a descriptor");
+    let stat = std::fs::metadata(file.path()).expect("stat the file");
+    let expected = FileId {
+        dev: (libc::major(stat.dev()), libc::minor(stat.dev())),
+        ino: stat.ino(),
+    };
+    let dir = ProcDir::open().expect("/proc opens");
+
+    let listed = dir.descriptors("thread-self/fd").expect("list the descriptors");
+
+    assert!(listed.contains(&fd), "{fd} in {listed:?}");
+    assert_eq!(dir.descriptor_file("thread-self/fd", fd).expect("statx"), expected);
 }

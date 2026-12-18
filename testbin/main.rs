@@ -51,6 +51,11 @@ mod accept;
 #[path = "../tests/common/handle_snapshot.rs"]
 mod handle_snapshot;
 
+/// What `hold-file`'s threads do.
+#[cfg(target_os = "linux")]
+#[path = "hold_file.rs"]
+mod hold_file;
+
 #[cfg(unix)]
 #[path = "shim_hooks.rs"]
 mod shim_hooks;
@@ -630,23 +635,38 @@ fn main() {
         }
         "hold-file" => {
             // control-block that has `args[4]` (a file or a directory) open for reading before it sends its
-            // tag. With `exclusive` after it (Windows) the open shares nothing.
+            // tag. A word after it changes how: `exclusive` (Windows), the open shares nothing; `read-write`,
+            // which opens a FIFO without waiting for another end; and on Linux those of `hold_file.rs`.
+            let how = args.get(5).map(String::as_str);
+            let (addr, tag) = (args[2].clone(), args[3].clone());
+            let report_and_hold = move || {
+                let mut sock = crate::ack::connect_control(&addr).unwrap();
+                sock.write_all(tag.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                hold(&mut sock);
+            };
+            #[cfg(target_os = "linux")]
+            if how == Some("own-table") {
+                hold_file::open_in_a_thread_with_its_own_table(&args[4]);
+                return report_and_hold();
+            }
             let mut options = std::fs::OpenOptions::new();
-            options.read(true);
+            options.read(true).write(how == Some("read-write"));
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt as _;
                 use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
                 options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
-                if args.get(5).map(String::as_str) == Some("exclusive") {
+                if how == Some("exclusive") {
                     options.share_mode(0);
                 }
             }
             let _file = options.open(&args[4]).unwrap();
-            let mut sock = crate::ack::connect_control(&args[2]).unwrap();
-            sock.write_all(args[3].as_bytes()).unwrap();
-            sock.flush().unwrap();
-            hold(&mut sock);
+            #[cfg(target_os = "linux")]
+            if how == Some("leader-exits") {
+                hold_file::end_the_main_thread(report_and_hold);
+            }
+            report_and_hold();
         }
         #[cfg(target_os = "linux")]
         "report-tid-block-stdin" => {

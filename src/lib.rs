@@ -299,7 +299,7 @@ pub mod containment;
 pub mod elevation;
 pub mod error;
 mod graceful;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod holders;
 pub mod identity;
 pub mod quote;

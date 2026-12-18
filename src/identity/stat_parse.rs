@@ -48,6 +48,9 @@ pub(crate) fn parse_flags(stat: &[u8]) -> Option<u32> {
 /// zombie keeps it. The exit also sets `0x8` and, once a zombie, `0x8000`; the test is the bit.
 pub(crate) const PF_EXITING: u32 = 0x4;
 
+/// `PF_KTHREAD`: the task is a kernel thread.
+pub(crate) const PF_KTHREAD: u32 = 0x0020_0000;
+
 /// Whether the task whose raw `stat` this is has begun to exit ([`PF_EXITING`] in its flags), and so
 /// stays after it became a zombie. `None` for a record without a flags field.
 pub(crate) fn exiting_from_stat(stat: &[u8]) -> Option<bool> {

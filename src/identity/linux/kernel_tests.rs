@@ -322,3 +322,24 @@ fn host_pidfd_open_opens_this_process_and_says_esrch_for_i32_max() {
         Err(Errno::SRCH)
     );
 }
+
+/// Needs `kcmp`, which Docker's default seccomp profile refuses.
+///
+/// Mutant: compare the address spaces (`KCMP_VM`, 1), which every thread of a process shares.
+#[skuld::test]
+fn threads_share_descriptors_until_one_unshares_them() {
+    let pid = std::process::id();
+    std::thread::spawn(move || {
+        let tid = rustix::thread::gettid().as_raw_nonzero().get().unsigned_abs();
+        assert_eq!(HostKernel.share_descriptors(pid, tid), Ok(true), "a thread shares them");
+        // SAFETY: the rest of the process relies on no descriptor this thread opens or closes after.
+        unsafe { rustix::thread::unshare_unsafe(rustix::thread::UnshareFlags::FILES) }.expect("unshare(CLONE_FILES)");
+        assert_eq!(
+            HostKernel.share_descriptors(pid, tid),
+            Ok(false),
+            "this thread has its own"
+        );
+    })
+    .join()
+    .expect("the thread's assertions");
+}

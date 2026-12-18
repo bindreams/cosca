@@ -14,7 +14,9 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags};
 
 use super::{GroupSent, Kernel, Support};
-use crate::identity::{pidfd_pid_in, HostKernel, PidfdTarget, ProcDir, ProcOpenFailure, ReadFailure, Record};
+use crate::identity::{
+    pidfd_pid_in, FileId, HostKernel, PidfdTarget, ProcDir, ProcOpenFailure, RawPid, ReadFailure, Record,
+};
 
 pub(crate) struct FakeKernel<'a> {
     /// What answers a call the tables have nothing for. `None`: such a call panics.
@@ -33,6 +35,11 @@ pub(crate) struct FakeKernel<'a> {
     pids: Mutex<Option<Listing>>,
     /// A pid, the number of earlier listings of its threads before the row answers, and the answer.
     tids: Mutex<Vec<TidsRow>>,
+    /// A descriptor table (`<pid>/task/<tid>/fd`) and what listing it answers.
+    descriptors: Vec<(String, Listing)>,
+    /// A descriptor table, a number in it, and the file behind it or the raw errno of the `statx`.
+    descriptor_files: Vec<(String, u32, Result<FileId, i32>)>,
+    share_descriptors: Vec<(RawPid, RawPid, Result<bool, Errno>)>,
     signal_probes: Vec<(Pid, OpenWait, Result<(), Errno>)>,
     /// How many times `signal_probe` has been asked, whoever answered.
     signal_probe_calls: AtomicUsize,
@@ -220,6 +227,9 @@ impl<'a> FakeKernel<'a> {
             read_counts: Mutex::new(Vec::new()),
             pids: Mutex::new(None),
             tids: Mutex::new(Vec::new()),
+            descriptors: Vec::new(),
+            descriptor_files: Vec::new(),
+            share_descriptors: Vec::new(),
             signal_probes: Vec::new(),
             signal_probe_calls: AtomicUsize::new(0),
             pidfd_opens: Vec::new(),
@@ -505,6 +515,26 @@ impl<'a> FakeKernel<'a> {
     /// raw `errno`.
     pub(crate) fn on_tids_failing_after_open(self, pid: u32, errno: i32) -> Self {
         self.push_tids(pid, 0, Err((ReadCall::Read, errno)));
+        self
+    }
+
+    /// Listing the descriptor table `table` answers `answer`: the numbers, or the raw errno of its
+    /// `openat2`.
+    pub(crate) fn on_descriptors(mut self, table: &str, answer: Result<&[u32], i32>) -> Self {
+        let answer = answer.map(<[u32]>::to_vec).map_err(|errno| (ReadCall::Open, errno));
+        self.descriptors.push((table.to_owned(), answer));
+        self
+    }
+
+    /// The file behind descriptor `fd` of `table` is `answer`, or the raw errno of its `statx`.
+    pub(crate) fn on_descriptor_file(mut self, table: &str, fd: u32, answer: Result<FileId, i32>) -> Self {
+        self.descriptor_files.push((table.to_owned(), fd, answer));
+        self
+    }
+
+    /// Whether the threads `a` and `b`, in this order, share a descriptor table is `answer`.
+    pub(crate) fn on_share_descriptors(mut self, a: RawPid, b: RawPid, answer: Result<bool, Errno>) -> Self {
+        self.share_descriptors.push((a, b, answer));
         self
     }
 
@@ -804,6 +834,37 @@ impl Kernel for FakeKernel<'_> {
             Some(Ok(tids)) => Ok(tids),
             Some(Err((call, errno))) => Err(call.failure(errno)),
             None => self.real(&format!("tids of {pid}")).tids(dir, pid),
+        }
+    }
+
+    fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure> {
+        match self.descriptors.iter().rev().find(|(t, _)| t == table) {
+            Some((_, answer)) => answer.clone().map_err(|(call, errno)| call.failure(errno)),
+            None => self.real(&format!("descriptors of {table}")).descriptors(dir, table),
+        }
+    }
+
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+        let row = self
+            .descriptor_files
+            .iter()
+            .rev()
+            .find(|(t, n, _)| t == table && *n == fd);
+        match row {
+            Some((_, _, answer)) => answer.map_err(|errno| ReadCall::Read.failure(errno)),
+            None => self
+                .real(&format!("descriptor_file of {table}/{fd}"))
+                .descriptor_file(dir, table, fd),
+        }
+    }
+
+    fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno> {
+        let row = self.share_descriptors.iter().rev().find(|(x, y, _)| (*x, *y) == (a, b));
+        match row {
+            Some((_, _, answer)) => *answer,
+            None => self
+                .real(&format!("share_descriptors of {a} and {b}"))
+                .share_descriptors(a, b),
         }
     }
 
