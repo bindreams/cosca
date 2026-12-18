@@ -140,8 +140,8 @@ impl Command {
     /// this process's, as for `spawn`. A child sent nothing **stays frozen until someone kills or
     /// continues it**; its recorded [`id`](SuspendedChild::id) names it. Its process group decides:
     ///
-    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): it is sent both signals, if this
-    ///   process has not called `setsid` since the spawn.
+    /// - **A group of its own** (a [`Strongest`] or [`BestEffort`] root): it is sent both signals when
+    ///   this process dies, or already when this process calls `setsid`.
     /// - **A session of its own** ([`Session`]): it is sent nothing.
     /// - **A group it shares with this process** (a [`TreeWalk`] root, no containment, any other member
     ///   of an enclosing cosca tree): do not rely on either. It depends on other processes and on the
