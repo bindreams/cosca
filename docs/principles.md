@@ -69,7 +69,11 @@ ended within the threshold.
 What the spawn waits for on the pool is bounded by the child's own progress: the clone itself (the
 kernel holds the parent until the child's `exec` or exit) completes at `exec`, so a child stopped or
 stuck in D state between the clone and `exec` holds the pool thread. Cosca's placement report is a
-record on the status channel the spawn reads when the clone returns: it waits for nothing. The wait
+record on the status channel the spawn reads when the clone returns: it waits for nothing. A Linux
+held spawn's clone does not wait for `exec`: the spawn waits instead for the child to reach its hold
+([`await_held`](../src/child/spawn/hold.rs)), bounded by the child's progress through its steps as
+the clone is, after `spawn_lock` is released, and reads the placement report once the child is
+held. The wait
 for macOS's unique-id report
 ([`unique_report::await_report`](../src/child/spawn/unique_report.rs)) is bounded the same way, with
 accepted residuals: if something else reaps the child and another child of this process takes its
@@ -95,9 +99,11 @@ running has returned.
 [`SuspendedChild::resume`](../src/tokio/child/suspended.rs) is an `async fn` on the same terms. On
 the calling thread it does bounded work that waits for no process exit: on Windows it walks one
 snapshot of the system's threads to resume the child's initial thread, and asks the job to disarm
-for `kill_on_drop` the same way; on macOS it sends one `SIGCONT`. So a resume that needs no teardown
-needs no runtime. Only a teardown of the child (after a failed resume or a refused disarm) runs on
-the pool, as the spawn's does. With no
+for `kill_on_drop` the same way; on macOS it sends one `SIGCONT`. On Linux it sends the release and
+then waits for the child's `execve`, which the child's progress bounds as it bounds the spawn's wait:
+inside a runtime through the reactor, without blocking a runtime thread, and outside one on the
+calling thread. So a resume that needs no teardown needs no runtime. Only a teardown of the child
+(after a failed resume or a refused disarm) runs on the pool, as the spawn's does. With no
 runtime a refused disarm is torn down on the calling thread, as the child's drop would be, and
 reports the teardown's real fate. Otherwise, with no runtime or when the runtime is shutting down and
 cancels the hop, the teardown does not run: its closure is dropped, and the child it held is dropped
