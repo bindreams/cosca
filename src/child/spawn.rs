@@ -2089,24 +2089,17 @@ impl Diagnosis {
     /// `text`, led by the kept check and the diagnosis if either is still owed, which they then no
     /// longer are.
     pub(crate) fn fold(&mut self, text: impl std::fmt::Display) -> String {
-        let mut parts = self.take_parts();
-        parts.push(text.to_string());
-        parts.join("; ")
-    }
-
-    /// What is owed, as a warn of its own for a teardown with no clause to fold it into: `None` if
-    /// nothing is. What is returned is no longer owed.
-    pub(crate) fn take_owed(&mut self) -> Option<String> {
-        let parts = self.take_parts();
-        (!parts.is_empty()).then(|| parts.join("; "))
-    }
-
-    /// The kept check and the diagnosis, in the order a fold leads with them.
-    fn take_parts(&mut self) -> Vec<String> {
-        [self.kept_check.take(), self.owed.take()]
+        [self.kept_check.take(), self.owed.take(), Some(text.to_string())]
             .into_iter()
             .flatten()
-            .collect()
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The diagnosis owed, as a warn of its own for a teardown with no clause to fold it into: `None`
+    /// if none is. The kept check is not taken: with no clause it stays for the drop, at `debug`.
+    pub(crate) fn take_owed(&mut self) -> Option<String> {
+        self.owed.take()
     }
 }
 
