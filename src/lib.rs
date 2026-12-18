@@ -343,6 +343,7 @@ mod command;
 // Not cfg-gated: keeping the policy platform-independent is what makes it testable from any host.
 pub mod lookup;
 pub use command::Command;
+pub use lookup::env::Env;
 
 mod wait;
 

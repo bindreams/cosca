@@ -275,9 +275,7 @@ fn a_clean_unelevated_request_plans_a_launch() {
 #[skuld::test]
 fn a_drive_relative_current_dir_is_completed_for_the_launch() {
     assert_eq!(
-        crate::lookup::env::EnvSnapshot::read()
-            .unwrap()
-            .var(std::ffi::OsStr::new("=Q:")),
+        crate::Env::from_process().unwrap().get("=Q:"),
         None,
         "precondition: this process has no =Q:"
     );
@@ -1511,9 +1509,7 @@ fn a_percent_in_a_drives_variable_is_refused_naming_it() {
     };
     let var = format!("={drive}");
     assert_eq!(
-        crate::lookup::env::EnvSnapshot::read()
-            .unwrap()
-            .var(std::ffi::OsStr::new(&var)),
+        crate::Env::from_process().unwrap().get(&var),
         None,
         "precondition: this process has no {var}"
     );

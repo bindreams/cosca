@@ -1,15 +1,11 @@
 use super::*;
 use crate::command::EnvOp;
+use crate::lookup::env::env_of;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 
-/// A snapshot holding `base` in order.
-fn snapshot(base: &[(OsString, OsString)]) -> EnvSnapshot {
-    EnvSnapshot::from_pairs(base.iter().map(|(key, val)| (key, val))).unwrap()
-}
-
 fn build_env_block_from(base: &[(OsString, OsString)], ops: &[EnvOp]) -> Vec<u16> {
-    ChildEnv::capture(&snapshot(base), ops).into_block()
+    ChildEnv::capture(&env_of(base.to_vec()), ops).into_block()
 }
 
 /// No ops still passes an explicit block, never NULL: the child must get exactly the snapshot its
@@ -243,20 +239,17 @@ fn an_inherited_key_keeps_its_casing() {
 /// The `PATH` that resolution searches is the one the child reads from its block: the first entry.
 #[skuld::test]
 fn path_is_the_one_the_child_reads_from_its_block() {
-    let base = [
-        (OsString::from("PATH"), OsString::from("a")),
-        (OsString::from("Path"), OsString::from("b")),
-    ];
+    let base = env_of([("PATH", "a"), ("Path", "b")]);
     for (env, want) in [
-        (ChildEnv::inherit(&snapshot(&base)), "a"),
-        (ChildEnv::capture(&snapshot(&base), &[]), "b"),
         (
-            ChildEnv::capture(&snapshot(&base), &[EnvOp::Set("K".into(), "1".into())]),
-            "b",
+            ChildEnv::inherit(&"PATH=a\0Path=b\0\0".encode_utf16().collect::<Vec<_>>()),
+            "a",
         ),
+        (ChildEnv::capture(&base, &[]), "b"),
+        (ChildEnv::capture(&base, &[EnvOp::Set("K".into(), "1".into())]), "b"),
     ] {
-        let block = EnvSnapshot::from_block(env.into_block());
-        assert_eq!(block.var(OsStr::new("PATH")).as_deref(), Some(OsStr::new(want)));
+        let child = Env::from_block(&env.into_block());
+        assert_eq!(child.get("PATH"), Some(OsStr::new(want)));
     }
 }
 
@@ -269,7 +262,7 @@ fn inherit_passes_the_snapshot_verbatim() {
         .flat_map(|e| e.encode_utf16().chain([0]))
         .chain([0])
         .collect();
-    let env = ChildEnv::inherit(&EnvSnapshot::from_block(block.clone()));
+    let env = ChildEnv::inherit(&block);
     assert_eq!(env.into_block(), block);
 }
 
@@ -277,10 +270,7 @@ fn inherit_passes_the_snapshot_verbatim() {
 /// as std's `capture` rebuilds it, since std cannot pass a block verbatim.
 #[skuld::test]
 fn capture_rebuilds_even_with_no_ops() {
-    let env = ChildEnv::capture(
-        &snapshot(&[("Path".into(), "a".into()), ("PATH".into(), "b".into())]),
-        &[],
-    );
+    let env = ChildEnv::capture(&env_of([("Path", "a"), ("PATH", "b")]), &[]);
     assert_eq!(block_entries(&env.into_block()), [("Path".into(), "b".into())]);
 }
 
@@ -293,7 +283,7 @@ fn ops_rebuild_from_the_snapshot_as_std_does() {
         .flat_map(|e| e.encode_utf16().chain([0]))
         .chain([0])
         .collect();
-    let env = ChildEnv::capture(&EnvSnapshot::from_block(block), &[EnvOp::Set("K".into(), "1".into())]);
+    let env = ChildEnv::capture(&Env::from_block(&block), &[EnvOp::Set("K".into(), "1".into())]);
     let got = block_entries(&env.into_block());
     assert_eq!(got, [("K".into(), "1".into()), ("Path".into(), "b".into())]);
 }

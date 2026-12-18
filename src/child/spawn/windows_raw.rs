@@ -63,7 +63,7 @@ pub(crate) use proc::exit_status;
 pub(crate) use proc::{spawn_std, without_error_box};
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ use crate::child::spawn::{
 use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
-use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, EnvSnapshot};
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
     complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Origin,
 };
@@ -184,7 +184,7 @@ pub(crate) fn spawn_raw(
             &app_name,
             &mut cmdline,
             &mut startup.si,
-            spawn_env.child.block(),
+            &spawn_env.block,
             &cwd_w,
             flags,
             *cmd.flags_request(),
@@ -279,9 +279,11 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
 pub(crate) struct SpawnEnv {
     /// The reading the std route builds its child's environment from.
     pub(crate) reading: EnvReading,
-    /// The child's own environment. A snapshot, so a read is the child's: the first entry of a name,
-    /// as `GetEnvironmentVariableW` reads it.
-    pub(crate) child: EnvSnapshot,
+    /// The child's own environment, as the block a raw spawn hands it.
+    block: Vec<u16>,
+    /// The variables of `block`. A read is the child's: the first entry of a name, as
+    /// `GetEnvironmentVariableW` reads it.
+    pub(crate) child: Env,
     /// Where the child runs: `current_dir` completed by [`complete_base`] against `child`, else this
     /// process's cwd, from this spawn's one read of it. A refusal is reported by each route where it
     /// judges the directory, after the program, so a request with several bad fields names the same
@@ -353,8 +355,8 @@ impl SpawnEnv {
             Ok(Some(Completed {
                 origin: Origin::DriveRoot { var },
                 ..
-            })) => match self.child.var(var) {
-                Some(value) => EnvOp::Set(var.clone(), value),
+            })) => match self.child.get(var) {
+                Some(value) => EnvOp::Set(var.clone(), value.to_os_string()),
                 None => EnvOp::Remove(var.clone()),
             },
             _ => return,
@@ -382,19 +384,21 @@ pub(crate) fn spawn_env_with(
 ) -> Result<SpawnEnv, Error> {
     let reading = EnvReading::read(cmd)?;
     // Verbatim only when nothing reads the environment for a decision: a contained spawn's
-    // environment must be the one std would build from the same snapshot, and std cannot pass a
+    // environment must be the one std would build from the same reading, and std cannot pass a
     // block verbatim.
     let child_env = if reading.ops.is_empty() && !reading.contained {
-        env_block::ChildEnv::inherit(&reading.snapshot)
+        env_block::ChildEnv::inherit(&reading.block)
     } else {
         reading.captured()
     };
-    let child = EnvSnapshot::from_block(child_env.into_block());
+    let block = child_env.into_block();
+    let child = Env::from_block(&block);
     let drive_dirs = DriveDirs::with_probe(&child, Path::is_dir);
     let run_dir = complete_base(cmd.cwd(), process_cwd, &drive_dirs).map_err(Refusal::of);
     let probed = drive_dirs.probed();
     Ok(SpawnEnv {
         reading,
+        block,
         child,
         run_dir,
         named: cmd.cwd().is_some(),
@@ -406,8 +410,11 @@ pub(crate) fn spawn_env_with(
 /// made from it. Both backends build the child's environment from it: the raw one in
 /// [`spawn_env_with`], the std one in [`EnvReading::apply_to_std`].
 pub(crate) struct EnvReading {
-    snapshot: EnvSnapshot,
-    /// Whether the snapshot carries the nesting marker: this process is inside a contained root's tree.
+    /// The block as it was read, which an unchanged child is handed.
+    block: Vec<u16>,
+    /// The variables of `block`.
+    env: Env,
+    /// Whether `env` carries the nesting marker: this process is inside a contained root's tree.
     pub(crate) marker_present: bool,
     /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
     is_root: bool,
@@ -419,13 +426,15 @@ pub(crate) struct EnvReading {
 impl EnvReading {
     /// Read this process's environment for a spawn of `cmd`.
     fn read(cmd: &Command) -> Result<Self, Error> {
-        let snapshot = EnvSnapshot::read()?;
-        let marker_present = snapshot.var(OsStr::new(crate::containment::NESTED_ENV)).is_some();
+        let block = read_block()?;
+        let env = Env::from_block(&block);
+        let marker_present = env.get(crate::containment::NESTED_ENV).is_some();
         let req = cmd.contain_request();
         let is_root = crate::containment::dispatch::is_root_spawn(marker_present, req.mode);
         let marker_env = crate::containment::dispatch::windows_contain_setup(&req, is_root).marker_env;
         Ok(Self {
-            snapshot,
+            block,
+            env,
             marker_present,
             is_root,
             contained: req.mode.is_some(),
@@ -433,13 +442,13 @@ impl EnvReading {
         })
     }
 
-    /// The snapshot with the ops applied, rebuilt.
+    /// The reading with the ops applied, rebuilt.
     fn captured(&self) -> env_block::ChildEnv {
-        env_block::ChildEnv::capture(&self.snapshot, &self.ops)
+        env_block::ChildEnv::capture(&self.env, &self.ops)
     }
 
     /// Give the std backend's command the child's environment. A contained child gets the whole of
-    /// it, from the snapshot, so std does not read this process's environment again at
+    /// it, from this reading, so std does not read this process's environment again at
     /// `CreateProcessW`. An uncontained child gets this process's environment as of
     /// `CreateProcessW`, with the ops merged in by std.
     pub(crate) fn apply_to_std(&self, std_cmd: &mut std::process::Command) {

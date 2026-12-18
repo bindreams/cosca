@@ -1,5 +1,5 @@
-//! Which environment pairs a child can be given, on every host, and the `PATH` a search reads from them.
-//! On Windows also the environment block and its key comparison, and the wide strings handed to Win32.
+//! An environment ([`Env`]), which of its pairs a child can be given, and the `PATH` a search reads from
+//! pairs. On Windows also the environment block, and the wide strings handed to Win32.
 
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -8,16 +8,26 @@ use std::ffi::OsString;
 use crate::error::Error;
 
 #[cfg(windows)]
-mod key;
+mod block;
+mod entries;
 #[cfg(windows)]
-mod snapshot;
+mod key;
+#[cfg(unix)]
+mod posix;
 #[cfg(windows)]
 mod wide;
 
 #[cfg(windows)]
-pub(crate) use key::EnvKey;
+use block::process_entries;
 #[cfg(windows)]
-pub(crate) use snapshot::EnvSnapshot;
+pub(crate) use block::read_block;
+#[cfg(all(test, windows))]
+pub(crate) use entries::entries_tests::env_of;
+pub use entries::Env;
+#[cfg(windows)]
+pub(crate) use key::EnvKey;
+#[cfg(unix)]
+use posix::{process_entries, EnvKey};
 #[cfg(windows)]
 pub(crate) use wide::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul};
 

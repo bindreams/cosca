@@ -25,7 +25,7 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWi
 use super::drive_relative::DriveBase;
 use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
 use crate::error::Error;
-use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, EnvKey, EnvSnapshot};
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_child_pair, ensure_no_nul_wide, to_wide_nul, Env, EnvKey};
 
 // The lookup =====
 
@@ -54,18 +54,23 @@ impl<'a> Host<'a> {
 
 /// [`crate::lookup::find`] on Windows: [`find_with`] on the real host, over `env` as the child's
 /// environment. `InvalidInput` for an `env` pair no child can be given, which a spawn refuses too
-/// ([`EnvSnapshot::from_pairs`]).
+/// ([`ensure_child_pair`]).
 pub(crate) fn find(
     program: &OsStr,
     base: Option<&Path>,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     policy: &ErrorPolicy,
 ) -> Result<Option<Target>, Error> {
-    let env = EnvSnapshot::from_pairs(env)?;
+    let mut child = Env::new();
+    for (key, value) in env {
+        let (key, value) = (key.as_ref(), value.as_ref());
+        ensure_child_pair(key, value)?;
+        child.raw_mut().push((key.into(), value.into()));
+    }
     find_with(
         program,
         base,
-        &env,
+        &child,
         policy,
         Host::live(&mut || std::env::current_dir().map_err(Error::Io)),
     )
@@ -78,7 +83,7 @@ pub(crate) fn find(
 pub(crate) fn find_with(
     program: &OsStr,
     base: Option<&Path>,
-    env: &EnvSnapshot,
+    env: &Env,
     policy: &ErrorPolicy,
     host: Host<'_>,
 ) -> Result<Option<Target>, Error> {
@@ -107,7 +112,7 @@ pub(crate) fn find_with(
 pub(crate) fn find_in(
     program: &OsStr,
     dir: impl FnOnce() -> Result<PathBuf, Error>,
-    env: &EnvSnapshot,
+    env: &Env,
     drive_dirs: &DriveDirs<'_>,
     policy: &ErrorPolicy,
     system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
@@ -116,12 +121,11 @@ pub(crate) fn find_in(
         return Err(refused);
     }
     let dir = dir()?;
-    let path_var = env.var(OsStr::new("PATH"));
     let input = ResolveInput {
         program: Path::new(program),
         cwd: Some(&dir),
         system_dirs,
-        path_var: path_var.as_deref(),
+        path_var: env.get("PATH"),
         windows: true,
         policy,
         normalise: &normalise_candidate,
@@ -537,7 +541,7 @@ fn anchor(
     Ok(done)
 }
 
-/// Each drive's own directory for one spawn: the `=Q:` value in the child's environment snapshot
+/// Each drive's own directory for one spawn: the `=Q:` value in the child's environment
 /// when all of these hold, else none, so the drive's root is used:
 ///
 /// - it is [`DriveAbsolute`](crate::lookup::PathType::DriveAbsolute) (`Q:\x`), so not UNC, verbatim
@@ -557,7 +561,7 @@ fn anchor(
 /// Each directory is probed at most once, so every step of one spawn completes against the same
 /// answer even if the directory appears or vanishes meanwhile.
 pub(crate) struct DriveDirs<'a> {
-    snapshot: &'a EnvSnapshot,
+    env: &'a Env,
     is_dir: fn(&Path) -> bool,
     probed: std::cell::RefCell<DriveProbes>,
 }
@@ -566,17 +570,17 @@ pub(crate) struct DriveDirs<'a> {
 pub(crate) type DriveProbes = Vec<(OsString, bool)>;
 
 impl<'a> DriveDirs<'a> {
-    /// The drive directories `snapshot` names, each found to be one by `is_dir`.
-    pub(crate) fn with_probe(snapshot: &'a EnvSnapshot, is_dir: fn(&Path) -> bool) -> Self {
-        Self::resumed(snapshot, is_dir, Vec::new())
+    /// The drive directories `env` names, each found to be one by `is_dir`.
+    pub(crate) fn with_probe(env: &'a Env, is_dir: fn(&Path) -> bool) -> Self {
+        Self::resumed(env, is_dir, Vec::new())
     }
 
     /// [`with_probe`](Self::with_probe), with the answers [`probed`](Self::probed) took from an
-    /// earlier view over the same snapshot, so a step later in one spawn sees what an earlier step
+    /// earlier view over the same environment, so a step later in one spawn sees what an earlier step
     /// saw.
-    pub(crate) fn resumed(snapshot: &'a EnvSnapshot, is_dir: fn(&Path) -> bool, probed: DriveProbes) -> Self {
+    pub(crate) fn resumed(env: &'a Env, is_dir: fn(&Path) -> bool, probed: DriveProbes) -> Self {
         Self {
-            snapshot,
+            env,
             is_dir,
             probed: std::cell::RefCell::new(probed),
         }
@@ -590,11 +594,11 @@ impl<'a> DriveDirs<'a> {
     /// `drive`'s own directory, or `None` for its root. The value's length and spelling are checked
     /// before it is probed, so a relative value never reads this process's cwd.
     pub(crate) fn get(&self, drive: &OsStr) -> Option<OsString> {
-        let dir = self.snapshot.var(&drive_cwd_var(drive)).filter(|dir| {
+        let dir = self.env.get(drive_cwd_var(drive)).filter(|dir| {
             dir.encode_wide().count() <= MAX_PATH_UNITS
                 && crate::lookup::path_type(dir) == crate::lookup::PathType::DriveAbsolute
                 // A drive-absolute path is normalised without reading any process state.
-                && full_path_name(Path::new(dir)).is_ok_and(|full| full.as_os_str() == dir.as_os_str())
+                && full_path_name(Path::new(dir)).is_ok_and(|full| full.as_os_str() == *dir)
         })?;
         let known = self
             .probed
@@ -604,10 +608,10 @@ impl<'a> DriveDirs<'a> {
             .map(|&(_, is_dir)| is_dir);
         let is_dir = known.unwrap_or_else(|| {
             let is_dir = (self.is_dir)(Path::new(&dir));
-            self.probed.borrow_mut().push((dir.clone(), is_dir));
+            self.probed.borrow_mut().push((dir.to_os_string(), is_dir));
             is_dir
         });
-        is_dir.then_some(dir)
+        is_dir.then(|| dir.to_os_string())
     }
 }
 

@@ -7,8 +7,9 @@
 use super::*;
 use crate::command::Command;
 use crate::error::Error;
+use crate::lookup::env::env_of;
 use crate::test_child::Console;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 
 /// A token carrying an interior NUL — `PCWSTR` truncates at it, so `prefix` is what Win32 acts on.
@@ -181,10 +182,10 @@ fn the_containment_marker_is_named_as_std_names_it() {
     let std_name: Vec<_> = std_cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
     assert_eq!(std_name, [OsString::from(removed)], "std control");
 
-    let snapshot = EnvSnapshot::from_block("A=1\0\0".encode_utf16().collect());
+    let env = env_of([("A", "1")]);
     let user_ops = [EnvOp::Remove(removed.into())];
     let ops = child_ops(&user_ops, true);
-    let block = env_block::ChildEnv::capture(&snapshot, &ops).into_block();
+    let block = env_block::ChildEnv::capture(&env, &ops).into_block();
     assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
 }
 
@@ -194,9 +195,10 @@ fn the_containment_marker_is_named_as_std_names_it() {
 /// `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
 #[skuld::test]
 fn a_contained_std_command_carries_the_readings_environment() {
-    let snapshot = EnvSnapshot::from_block("COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect());
+    let block: Vec<u16> = "COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect();
     let reading = EnvReading {
-        snapshot,
+        env: Env::from_block(&block),
+        block,
         marker_present: false,
         is_root: true,
         contained: true,
@@ -555,7 +557,7 @@ fn a_drive_relative_current_dir_is_completed_from_the_childs_environment() {
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     let var = format!("={drive}");
     assert_eq!(
-        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
+        Env::from_process().unwrap().get(&var),
         None,
         "precondition: this process has no {var}"
     );
@@ -618,8 +620,8 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
     let var = format!("={drive}");
     let inherited = dir.display().to_string();
     assert_eq!(
-        EnvSnapshot::read().unwrap().var(OsStr::new(&var)),
-        Some(OsString::from(&inherited)),
+        Env::from_process().unwrap().get(&var),
+        Some(OsStr::new(&inherited)),
         "precondition: the parent set {var}"
     );
     let other = tempfile::tempdir().unwrap();
@@ -751,8 +753,8 @@ fn fixture_the_std_route_is_handed_the_drive_variable_its_directory_came_from() 
     let drive = std::env::var(FIXTURE_PIN_DRIVE).unwrap();
     let var = OsString::from(format!("={drive}"));
     assert_eq!(
-        EnvSnapshot::read().unwrap().var(&var),
-        Some(dir.clone().into_os_string()),
+        Env::from_process().unwrap().get(&var),
+        Some(dir.as_os_str()),
         "precondition: the parent set {var:?}"
     );
     let own = &dir.to_str().unwrap()[..2];
