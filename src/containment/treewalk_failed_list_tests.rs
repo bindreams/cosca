@@ -33,7 +33,7 @@ fn every_walk_over_a_failed_list_errors_and_terminates_nothing() {
                 .into_result()
                 .map_err(crate::containment::dispatch::Unkilled::into_error)
         }),
-        ("kill_tree", |k, p| p.kill_tree_with("kill_tree", k)),
+        ("kill_tree", |k, p| p.kill_tree_with("kill_tree", k, None)),
     ];
     for (name, walk) in walks {
         let (child, id) = live_member();

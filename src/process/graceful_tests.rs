@@ -11,6 +11,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
 use crate::graceful_hooks::{at, release_at, HookPoint};
+use crate::process::process_tests::held_root;
 use crate::send_log::Capture;
 use crate::test_child::foreign::{self, survivor_tree, tree_of};
 use crate::test_child::{blocker, StdChild};
@@ -211,7 +212,7 @@ fn foreign_graceful_sweep_whose_walk_is_not_made_kills_the_members_its_sigterm_w
 
     let err = tree
         .process
-        .kill_tree_settling("graceful_shutdown_tree", &settling)
+        .kill_tree_settling("graceful_shutdown_tree", &settling, None)
         .expect_err("the walk was not made");
 
     assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
@@ -262,7 +263,7 @@ fn foreign_graceful_sweep_whose_walk_is_not_made_over_a_live_root_kills_the_held
 
     let err = tree
         .process
-        .kill_tree_settling("graceful_shutdown_tree", &settling)
+        .kill_tree_settling("graceful_shutdown_tree", &settling, None)
         .expect_err("the walk was not made");
 
     assert!(matches!(err, crate::error::Error::Unassessable { .. }), "{err:?}");
@@ -398,4 +399,356 @@ fn foreign_terminate_tree_over_an_exited_root_with_an_empty_walk_is_unassessable
     );
     assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent, "{err:?}");
     assert_eq!(sends.entries(), vec![], "nothing was sent");
+}
+
+/// The timeout bounds the whole call: a grace of an hour under a timeout of 10 s arms its wait for 10 s, on a frozen
+/// clock that the block moves on by what it is armed for. The deadline has then passed, so the sweep is sent, the
+/// root is looked at once, and the answer names it.
+///
+/// Mutants: the grace is not cut (its block is armed for the hour); the sweep's wait gets no deadline (a second
+/// block, and `Ok`); the kill is not sent once the deadline has passed.
+#[skuld::test]
+fn process_graceful_shutdown_tree_timeout_cuts_the_grace_to_the_timeout() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::wait::block_probe;
+    use crate::wait::test_clock::{advance, FrozenClockGuard};
+
+    let timeout = Duration::from_secs(10);
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)]);
+    let held = crate::Process {
+        id,
+        os: Box::new(fake.clone()),
+    };
+    let (_clock, _) = FrozenClockGuard::install();
+    let _blocks = block_probe::on_each_block(|block| {
+        if let Some(armed) = block.armed {
+            advance(armed);
+        }
+    });
+    block_probe::take();
+
+    let answer = held.graceful_shutdown_tree_timeout(Duration::from_secs(3600), timeout);
+
+    assert_eq!(
+        block_probe::take(),
+        [Some(timeout)],
+        "the grace is cut to the timeout, and nothing blocks past it: {answer:?}"
+    );
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members, &[id]);
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill],
+        "the kill is always sent"
+    );
+}
+
+/// [`process_graceful_shutdown_tree_timeout_cuts_the_grace_to_the_timeout`] for
+/// [`tokio::Process`](crate::tokio::Process), on a paused runtime: the first wait is armed for the instant 10 s after
+/// the call's start. The fake's waits are held, so only the timer ends the grace.
+///
+/// Mutants: the grace is not cut (armed for the hour); the sweep's wait gets no deadline (`Ok`).
+#[cfg(feature = "tokio")]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn tokio_process_graceful_shutdown_tree_timeout_cuts_the_grace_to_the_timeout() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
+    /// The index of the sweep's look, after the grace's two.
+    const SWEEP_LOOK: usize = 2;
+
+    let timeout = Duration::from_secs(10);
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)])
+        .held_until_woken();
+    let waker = fake.clone();
+    fake.on_look(move |look| {
+        if look == SWEEP_LOOK {
+            waker.wake();
+        }
+    });
+    let held = crate::tokio::Process::from(crate::Process {
+        id,
+        os: Box::new(fake.clone()),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _seam = install(tx);
+    let start = crate::tokio::wait::tokio_now();
+
+    let answer = held
+        .graceful_shutdown_tree_timeout(Duration::from_secs(3600), timeout)
+        .await;
+
+    let armed: Vec<_> = rx.try_iter().collect();
+    assert_eq!(armed, [Armed::At(start + timeout)], "{answer:?}");
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members, &[id]);
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill],
+        "the kill is always sent"
+    );
+}
+
+/// A frozen clock that each block moves on by what it is armed for: a wait ends at its deadline exactly, and the
+/// blocks it made are what [`block_probe::take`](crate::wait::block_probe::take) reads.
+fn clock_moved_by_its_blocks() -> (
+    crate::wait::test_clock::FrozenClockGuard,
+    crate::wait::block_probe::Armed,
+) {
+    use crate::wait::block_probe;
+    use crate::wait::test_clock::{advance, FrozenClockGuard};
+
+    let (clock, _) = FrozenClockGuard::install();
+    let blocks = block_probe::on_each_block(|block| {
+        if let Some(armed) = block.armed {
+            advance(armed);
+        }
+    });
+    block_probe::take();
+    (clock, blocks)
+}
+
+/// A grace shorter than the timeout stays whole, and the sweep's wait gets what the timeout has left: 3 s of grace
+/// under 10 s arms a block for 3 s, then the sweep's for the other 7 s, after which the root, still running, is named.
+///
+/// Mutants: the grace is cut to the whole timeout (the first block is armed for 10 s); the sweep's wait gets the
+/// whole timeout, or a new one (its block is armed for 10 s); the sweep's wait gets no deadline (no second block).
+#[skuld::test]
+fn process_graceful_shutdown_tree_timeout_leaves_the_sweep_what_the_grace_left() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let (grace, timeout) = (Duration::from_secs(3), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running, Answer::Running])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let (_clock, _blocks) = clock_moved_by_its_blocks();
+
+    let answer = held.graceful_shutdown_tree_timeout(grace, timeout);
+
+    // The frozen clock also moves on by the real time a block took, so the sweep's wait is armed for what is left
+    // of the timeout less a few microseconds.
+    let blocks = crate::wait::block_probe::take();
+    assert!(
+        matches!(blocks[..], [Some(first), Some(second)] if first == grace && second <= timeout - grace),
+        "the grace whole, then at most the rest of the timeout: {blocks:?}, {answer:?}"
+    );
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&held.id()), "the root is named");
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
+    assert_eq!(fake.looks(), 4, "two looks at the grace, two at the sweep");
+}
+
+/// A timeout equal to the grace is spent when the grace is: the kill is sent, the root is looked at once and no
+/// block is made for the sweep.
+///
+/// Mutants: the sweep's wait gets a deadline of its own, or none (a second block).
+#[skuld::test]
+fn process_graceful_shutdown_tree_timeout_equal_to_the_grace_sends_the_kill_and_looks_once() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let (grace, timeout) = (Duration::from_secs(10), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let (_clock, _blocks) = clock_moved_by_its_blocks();
+
+    let answer = held.graceful_shutdown_tree_timeout(grace, timeout);
+
+    assert_eq!(
+        crate::wait::block_probe::take(),
+        [Some(grace)],
+        "only the grace blocked: {answer:?}"
+    );
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&held.id()), "the root is named");
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
+    assert_eq!(fake.looks(), 3, "two looks at the grace, one at the sweep");
+}
+
+/// A root that exits within the grace ends the call `Ok`, and the grace was waited for as the grace, not the
+/// timeout. The sweep still runs, as for `graceful_shutdown_tree`, and a kill sent to the exited root is answered
+/// `Gone`.
+///
+/// Mutants: the timeout is read as passed (the grace is not waited: no block); the grace is cut to nothing.
+#[skuld::test]
+fn process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let (grace, timeout) = (Duration::from_secs(3), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Gone)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let (_clock, _blocks) = clock_moved_by_its_blocks();
+
+    held.graceful_shutdown_tree_timeout(grace, timeout)
+        .expect("the root exited in the grace");
+
+    assert_eq!(crate::wait::block_probe::take(), [Some(grace)]);
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
+}
+
+/// [`process_graceful_shutdown_tree_timeout_leaves_the_sweep_what_the_grace_left`] for
+/// [`tokio::Process`](crate::tokio::Process), on a paused runtime, polled by hand: each wait is read parked on its
+/// timer before the clock is moved to it.
+///
+/// Mutants: the grace is cut to the whole timeout (the first timer is armed 10 s out); the sweep's wait gets the whole
+/// timeout, or a new one (its timer is armed 13 s or 10 s after the start), or none (no second timer).
+#[cfg(feature = "tokio")]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn tokio_process_graceful_shutdown_tree_timeout_leaves_the_sweep_what_the_grace_left() {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
+    let (grace, timeout) = (Duration::from_secs(3), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running, Answer::Running])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)])
+        .held_until_woken();
+    let (held, _child, _stdin) = held_root(&fake);
+    let id = held.id();
+    let held = crate::tokio::Process::from(held);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _seam = install(tx);
+    let start = crate::tokio::wait::tokio_now();
+    let mut call = std::pin::pin!(held.graceful_shutdown_tree_timeout(grace, timeout));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(call.as_mut().poll(&mut cx).is_pending(), "the held root is running");
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Armed::At(start + grace)],
+        "the grace is parked on a timer at its own end"
+    );
+    ::tokio::time::advance(grace).await;
+    assert!(call.as_mut().poll(&mut cx).is_pending(), "the held root is running");
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Armed::At(start + timeout)],
+        "the sweep's wait is parked on a timer at the call's deadline"
+    );
+    ::tokio::time::advance(timeout - grace).await;
+    let Poll::Ready(answer) = call.as_mut().poll(&mut cx) else {
+        panic!("the deadline passed, and the call ends with one look");
+    };
+
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&id), "the root is named");
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
+    assert_eq!(fake.looks(), 4, "two looks at the grace, two at the sweep");
+}
+
+/// [`process_graceful_shutdown_tree_timeout_equal_to_the_grace_sends_the_kill_and_looks_once`] for
+/// [`tokio::Process`](crate::tokio::Process), on a paused runtime, polled by hand.
+///
+/// Mutants: the sweep's wait gets a deadline of its own, or none (a second timer, and the call parks).
+#[cfg(feature = "tokio")]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn tokio_process_graceful_shutdown_tree_timeout_equal_to_the_grace_sends_the_kill_and_looks_once() {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
+    let (grace, timeout) = (Duration::from_secs(10), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Running, Answer::Running])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)])
+        .held_until_woken();
+    let (held, _child, _stdin) = held_root(&fake);
+    let id = held.id();
+    let held = crate::tokio::Process::from(held);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _seam = install(tx);
+    let start = crate::tokio::wait::tokio_now();
+    let mut call = std::pin::pin!(held.graceful_shutdown_tree_timeout(grace, timeout));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(call.as_mut().poll(&mut cx).is_pending(), "the held root is running");
+    ::tokio::time::advance(grace).await;
+    let Poll::Ready(answer) = call.as_mut().poll(&mut cx) else {
+        panic!("the grace and the timeout ended together, and the sweep looks once");
+    };
+
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Armed::At(start + grace)],
+        "only the grace armed a timer"
+    );
+    let Err(crate::error::Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&id), "the root is named");
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
+    assert_eq!(fake.looks(), 3, "two looks at the grace, one at the sweep");
+}
+
+/// [`process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok`] for
+/// [`tokio::Process`](crate::tokio::Process), on a paused runtime.
+///
+/// Mutants: the timeout is read as passed (no timer is armed for the grace); the grace is cut to nothing.
+#[cfg(feature = "tokio")]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn tokio_process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_the_grace_is_ok() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
+    let (grace, timeout) = (Duration::from_secs(3), Duration::from_secs(10));
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Gone)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let held = crate::tokio::Process::from(held);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _seam = install(tx);
+    let start = crate::tokio::wait::tokio_now();
+
+    held.graceful_shutdown_tree_timeout(grace, timeout)
+        .await
+        .expect("the root exited in the grace");
+
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Armed::At(start + grace)]);
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
+    );
 }
