@@ -1,59 +1,58 @@
-//! A tree walk over a failed ToolHelp snapshot errors and terminates nothing, and never walks from
-//! a root that no longer holds its pid. Windows only: the seam is `enumerate::backend_fault`.
+//! A tree walk over a process list that failed errors and terminates nothing, and never walks from
+//! a root that no longer holds its pid.
 
-use crate::containment::enumerate::backend_fault::force_snapshot_failure;
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
 use crate::error::Error;
-use crate::identity::ProcessId;
+use crate::identity::{refusing_the_process_list, FakeKernel, Kernel, ProcessId};
 use crate::test_child::{live_findstr_blocker as live_member, open_live, release_findstr_unterminated as release};
 use crate::Recursive;
 
-fn assert_names_toolhelp(result: Result<(), Error>, what: &str) {
+fn assert_names_the_list(kernel: &FakeKernel, result: Result<(), Error>, what: &str) {
     match result {
         Err(Error::Unassessable { detail, .. }) => {
-            assert!(detail.contains("CreateToolhelp32Snapshot"), "{what}: {detail}")
+            assert!(
+                detail.contains("the process list could not be read"),
+                "{what}: {detail}"
+            )
         }
         other => panic!("{what}: expected Unassessable, got {other:?}"),
     }
+    assert!(kernel.all_rows_taken(), "{what} did not read the kernel's list");
 }
 
 /// Mutants: "the walk reads an empty snapshot for a failed one" (`Ok`); "terminate the root, then
 /// return the error".
 #[skuld::test]
-fn every_walk_over_a_failed_snapshot_errors_and_terminates_nothing() {
-    type Walk = fn(&crate::Process) -> Result<(), Error>;
+fn every_walk_over_a_failed_list_errors_and_terminates_nothing() {
+    type Walk = fn(&dyn Kernel, &crate::Process) -> Result<(), Error>;
     let walks: [(&str, Walk); 2] = [
-        ("hard_kill", |p| {
-            let hk = &crate::identity::HostKernel;
-            super::hard_kill(hk, p.id(), &super::ByIdentity::new(hk, p.id()))
+        ("hard_kill", |k, p| {
+            super::hard_kill(k, p.id(), &super::ByIdentity::new(k, p.id()))
                 .outcome()
                 .into_result()
                 .map_err(crate::containment::dispatch::Unkilled::into_error)
         }),
-        ("kill_tree", |p| p.kill_tree()),
+        ("kill_tree", |k, p| p.kill_tree_with("kill_tree", k)),
     ];
     for (name, walk) in walks {
         let (child, id) = live_member();
         let process = open_live(id);
-        let forced = force_snapshot_failure();
-        let result = walk(&process);
-        drop(forced);
-        assert_names_toolhelp(result, name);
+        let kernel = refusing_the_process_list();
+        let result = walk(&kernel, &process);
+        assert_names_the_list(&kernel, result, name);
         release(child);
     }
 }
 
 /// Mutant: "`children` maps the snapshot's error to `Ok(vec![])`".
 #[skuld::test]
-fn children_over_a_failed_snapshot_are_unassessable() {
+fn children_over_a_failed_list_are_unassessable() {
     let me = ProcessId::current();
-    let forced = force_snapshot_failure();
-    let results = [
-        ("children(No)", me.children(Recursive::No).map(|_| ())),
-        ("children(Yes)", me.children(Recursive::Yes).map(|_| ())),
-    ];
-    drop(forced);
-    for (name, result) in results {
-        assert_names_toolhelp(result, name);
+    for (name, recursive) in [("children(No)", Recursive::No), ("children(Yes)", Recursive::Yes)] {
+        let kernel = refusing_the_process_list();
+        let result = me.children_with(&kernel, recursive).map(|_| ());
+        assert_names_the_list(&kernel, result, name);
     }
 }
 
@@ -79,15 +78,12 @@ fn a_walk_from_a_root_that_lost_its_pid_terminates_nothing() {
     release(child);
 }
 
-/// The `Unassessable` source of a failed snapshot is the plain Win32 code (here the seam's
-/// `ERROR_ACCESS_DENIED`), so `kind()` classifies it. Mutant: `snapshot_failed` converts with the
-/// `windows` crate's own `io::Error` conversion, which keeps the HRESULT (`0x80070005`).
+/// The `Unassessable` source of a failed list is the list's own error with its Win32 code, so `kind()`
+/// classifies it. Mutant: the source is dropped, or is a new error with the failure's text.
 #[skuld::test]
-fn a_failed_snapshot_is_unassessable_with_its_win32_code() {
+fn a_failed_list_is_unassessable_with_its_win32_code() {
     let me = ProcessId::current();
-    let forced = force_snapshot_failure();
-    let result = me.children(Recursive::No);
-    drop(forced);
+    let result = me.children_with(&refusing_the_process_list(), Recursive::No);
     let Err(Error::Unassessable {
         detail,
         source: Some(source),
@@ -100,13 +96,9 @@ fn a_failed_snapshot_is_unassessable_with_its_win32_code() {
     };
     assert_eq!(
         detail,
-        "the process snapshot could not be taken: CreateToolhelp32Snapshot failed"
+        "the process snapshot could not be taken: the process list could not be read"
     );
-    assert_eq!(
-        source.raw_os_error(),
-        Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32),
-        "{source:?}"
-    );
+    assert_eq!(source.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32), "{source:?}");
     assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied, "{source:?}");
 }
 

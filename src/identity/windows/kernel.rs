@@ -6,6 +6,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::TerminateProcess;
 
 use super::peb::StartupRead;
+use super::processes::ListedProcess;
 use crate::identity::Key;
 
 pub(crate) trait Kernel: Sync {
@@ -23,6 +24,10 @@ pub(crate) trait Kernel: Sync {
     /// `ErrorKind::Unsupported`; on an ARM64 build the read needs Windows 11. The caller decides what the
     /// state means.
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead>;
+
+    /// Every process the system lists now, in the order it lists them (`NtQuerySystemInformation`). The
+    /// caller decides what a failure means.
+    fn processes(&self) -> std::io::Result<Vec<ListedProcess>>;
 }
 
 pub(crate) struct HostKernel;
@@ -40,12 +45,17 @@ impl Kernel for HostKernel {
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead> {
         super::peb::start_state(handle)
     }
+
+    fn processes(&self) -> std::io::Result<Vec<ListedProcess>> {
+        super::processes::list()
+    }
 }
 
 forward_kernel! {
     fn creation_token(&self, handle: HANDLE) -> windows::core::Result<Key>;
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()>;
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead>;
+    fn processes(&self) -> std::io::Result<Vec<ListedProcess>>;
 }
 
 #[cfg(test)]

@@ -1105,8 +1105,8 @@ fn an_unreadable_candidate_is_placed_by_the_live_creator_and_key_reads_on_window
 }
 
 /// A root that exits while its handle is held is walked, and its running child is killed. Windows
-/// does not reparent: the child's creator pid is still the root's. Toolhelp does not list an exited
-/// process whose handle is held (measured on Windows 11 26100.9711), so the snapshot has no row for
+/// does not reparent: the child's creator pid is still the root's. Windows does not list an exited
+/// process whose handle is held (measured on Windows 11 26100.10251), so the snapshot has no row for
 /// the root while the walk's edges, which name it as the child's parent, are intact: a missing root
 /// row says nothing about them. The root's order key and creator are read from its own handle, which
 /// is held.
@@ -1197,8 +1197,9 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
 }
 
 /// A walk sends each descendant's kill through the kernel it was given: one `creation_token` row (the
-/// open by identity) and one `terminate` row per descendant, taken by its kill. The root's kill is the
-/// host's (a `ByIdentity` over the host kernel) and ends the root.
+/// open by identity) and one `terminate` row per descendant, taken by its kill. The process list it states is
+/// the host's, which has those descendants. The root's kill is the host's (a `ByIdentity` over the host
+/// kernel) and ends the root.
 ///
 /// Mutant: `kill_one` asks the host kernel instead of the walk's.
 #[cfg(windows)]
@@ -1206,7 +1207,7 @@ fn a_root_that_exited_while_its_handle_is_held_is_walked_and_its_child_killed() 
 fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
     use std::process::Stdio;
 
-    use crate::identity::{FakeKernel, HostKernel};
+    use crate::identity::{FakeKernel, HostKernel, Kernel as _};
     use crate::Recursive;
 
     let more = crate::test_child::windows_more();
@@ -1226,7 +1227,8 @@ fn a_walk_kills_each_descendant_through_its_kernel_on_windows() {
     assert_eq!(read, 1, "the root closed its output before its child echoed");
     let descendants = root.children(Recursive::Yes).expect("the root's descendants");
     assert!(!descendants.is_empty(), "precondition: the root has descendants");
-    let kernel = descendants.iter().fold(FakeKernel::new(), |kernel, descendant| {
+    let listed = FakeKernel::new().on_processes(HostKernel.processes());
+    let kernel = descendants.iter().fold(listed, |kernel, descendant| {
         kernel.on_creation_token(Ok(descendant.key())).on_terminate(Ok(()))
     });
 

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
 
-use super::{Kernel, StartupRead};
+use super::{Kernel, ListedProcess, StartupRead};
 use crate::identity::Key;
 
 pub(crate) struct FakeKernel {
@@ -24,6 +24,8 @@ pub(crate) struct FakeKernel {
     terminates: Mutex<VecDeque<Result<(), HRESULT>>>,
     /// The answers of the `start_state` calls, in call order.
     start_states: Mutex<VecDeque<std::io::Result<StartupRead>>>,
+    /// The answers of the `processes` calls, in call order.
+    process_lists: Mutex<VecDeque<std::io::Result<Vec<ListedProcess>>>>,
 }
 
 /// The refusal `TerminateProcess` gives a process that is exiting, or a handle without
@@ -37,6 +39,12 @@ pub(crate) fn refusing_the_next_terminate() -> FakeKernel {
     FakeKernel::new().on_terminate(Err(access_denied()))
 }
 
+/// A kernel whose one process list is refused with `ERROR_ACCESS_DENIED`. Any other call panics.
+pub(crate) fn refusing_the_process_list() -> FakeKernel {
+    let refused = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32);
+    FakeKernel::new().on_processes(Err(refused))
+}
+
 impl FakeKernel {
     pub(crate) fn new() -> Self {
         FakeKernel {
@@ -44,6 +52,7 @@ impl FakeKernel {
             creation_token_handles: Mutex::new(Vec::new()),
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
+            process_lists: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -74,6 +83,15 @@ impl FakeKernel {
         self
     }
 
+    /// The next `processes` call not yet answered gets `answer`.
+    pub(crate) fn on_processes(mut self, answer: std::io::Result<Vec<ListedProcess>>) -> Self {
+        self.process_lists
+            .get_mut()
+            .expect("no thread holds the rows")
+            .push_back(answer);
+        self
+    }
+
     /// The raw handles the `creation_token` calls were asked of, in call order.
     pub(crate) fn creation_token_handles(&self) -> Vec<isize> {
         self.creation_token_handles
@@ -96,6 +114,11 @@ impl FakeKernel {
                 .is_empty()
             && self
                 .start_states
+                .lock()
+                .expect("no thread panics holding the rows")
+                .is_empty()
+            && self
+                .process_lists
                 .lock()
                 .expect("no thread panics holding the rows")
                 .is_empty()
@@ -137,5 +160,14 @@ impl Kernel for FakeKernel {
             .expect("no thread panics holding the rows")
             .pop_front()
             .expect("the fake kernel has no row left for start_state")
+    }
+
+    fn processes(&self) -> std::io::Result<Vec<ListedProcess>> {
+        let row = self
+            .process_lists
+            .lock()
+            .expect("no thread panics holding the rows")
+            .pop_front();
+        row.expect("the fake kernel has no row left for processes")
     }
 }

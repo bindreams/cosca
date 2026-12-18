@@ -508,31 +508,64 @@ fn wait_drained_raw_waits_for_a_member_it_never_opened_past_the_wait_set() {
 
 /// A system snapshot that cannot be taken is the drain's failure, with its cause: an empty listing
 /// of a job that has had a process is never answered `AllMembersExited` without it.
+///
+/// Mutants: a failed snapshot is an empty job; the drain lists through a host kernel (the member runs, so
+/// the elapsed deadline answers `MembersRemain`).
 #[skuld::test]
 fn wait_drained_raw_fails_when_the_snapshot_for_an_empty_listing_cannot_be_taken() {
-    let (_child, job) = spawn_job_member();
-    let _snapshot = crate::containment::enumerate::backend_fault::force_snapshot_failure();
+    let (_child, mut job) = spawn_job_member();
+    job.kernel = crate::identity::spawn_kernel(crate::identity::refusing_the_process_list());
+    let zero = crate::wait::deadline_from(std::time::Duration::ZERO);
     let forced = super::fault::force_job_pid_list(Vec::new());
 
-    let verdict = super::wait_drained_raw(&job, None);
+    let verdict = super::wait_drained_raw(&job, zero);
 
     drop(forced);
     job.hard_kill().expect("end the member");
+    assert_the_list_was_refused(verdict);
+}
+
+/// The async drain, whose snapshot is taken on the blocking pool, fails as the sync one does.
+///
+/// Mutant: the pool task lists through a host kernel (the elapsed deadline answers `MembersRemain`).
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn an_awaited_drain_fails_when_the_snapshot_for_an_empty_listing_cannot_be_taken() {
+    let (_child, mut job) = spawn_job_member();
+    job.kernel = crate::identity::spawn_kernel(crate::identity::refusing_the_process_list());
+    let zero = crate::tokio::wait::deadline_from(std::time::Duration::ZERO);
+    let forced = super::fault::force_job_pid_list(Vec::new());
+
+    let verdict = crate::containment::drain_edge::DrainEdge::Job(&job)
+        .wait_async(zero)
+        .await;
+
+    drop(forced);
+    job.hard_kill().expect("end the member");
+    assert_the_list_was_refused(verdict);
+}
+
+fn assert_the_list_was_refused(verdict: Result<crate::containment::TreeDrain, crate::error::Error>) {
     let error = verdict.expect_err("an empty listing with no snapshot is not a drain");
     assert!(
         matches!(&error, crate::error::Error::Unassessable { source: Some(_), .. }),
         "{error:?}"
     );
+    assert_eq!(
+        crate::error::first_os_code(&error),
+        Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32),
+        "{error:?}"
+    );
 }
 
 /// A job that has never had a process has none to wait for: an empty listing answers
-/// `AllMembersExited` with no snapshot (a forced failure of it is never met).
+/// `AllMembersExited` with no snapshot.
 ///
 /// Mutant: the stored count starts at a value no count equals.
 #[skuld::test]
 fn an_empty_listing_of_a_job_that_never_had_a_process_takes_no_snapshot() {
-    let job = super::JobHandle::create_empty_for_test();
-    let _snapshot = crate::containment::enumerate::backend_fault::force_snapshot_failure();
+    let mut job = super::JobHandle::create_empty_for_test();
+    job.kernel = crate::identity::spawn_kernel(crate::identity::FakeKernel::new());
     let forced = super::fault::force_job_pid_list(Vec::new());
 
     let verdict = super::wait_drained_raw(&job, None);
@@ -545,18 +578,20 @@ fn an_empty_listing_of_a_job_that_never_had_a_process_takes_no_snapshot() {
 }
 
 /// A drain that confirmed every member leaves nothing to confirm while no process joins the job: the
-/// next empty listing answers `AllMembersExited` with no snapshot (a forced failure of it is never met).
+/// next empty listing answers `AllMembersExited` with no snapshot.
 ///
 /// Mutant: the count of the confirmed drain is not stored, so every empty listing scans.
 #[skuld::test]
 fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
-    let (child, job) = spawn_job_member();
+    let (child, mut job) = spawn_job_member();
+    let kernel = std::sync::Arc::new(crate::identity::FakeKernel::new().on_processes(Ok(Vec::new())));
+    job.kernel = kernel.clone();
     let_member_exit(child);
     assert_eq!(
         job.wait_drained(None).expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
-    let _snapshot = crate::containment::enumerate::backend_fault::force_snapshot_failure();
+    assert!(kernel.all_rows_taken(), "the first drain took its snapshot");
 
     let verdict = job.wait_drained(None);
 

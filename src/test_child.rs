@@ -2362,8 +2362,8 @@ pub(crate) fn exited_through_open(
     }
 }
 
-/// The first Toolhelp snapshot that no longer lists `pid`, an exited process whose handle is held.
-/// Toolhelp can still list such a process for a moment after its exit; poll until it drops the row.
+/// The first process snapshot that no longer lists `pid`, an exited process whose handle is held.
+/// Windows can still list such a process for a moment after its exit; poll until it drops the row.
 #[cfg(windows)]
 pub(crate) fn parents_once_unlisted(
     pid: crate::identity::RawPid,

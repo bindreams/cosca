@@ -1,4 +1,4 @@
-//! The ToolHelp snapshot's row order, which the tree walk's anchor-row rule relies on.
+//! The process snapshot's row order, which the tree walk's anchor-row rule relies on.
 
 use std::collections::HashMap;
 
@@ -37,7 +37,7 @@ fn describe_key(read: Option<KeyRead>) -> String {
 /// names a pid listed in the snapshot, whose holder is older than the row's process (so it is the
 /// creator, not a later holder of its pid), the creator's row comes first. The tree walk's anchor rows
 /// rest on it; the order between unrelated processes is pinned by
-/// `the_toolhelp_snapshot_lists_unrelated_processes_in_creation_order`.
+/// `the_snapshot_lists_unrelated_processes_in_creation_order`.
 ///
 /// A pid counts only if it reads the same key before and after the snapshot, so a recycled pid fakes
 /// no pair. The test spawns a child, so the pair of this process and its child is always among them.
@@ -46,7 +46,7 @@ fn describe_key(read: Option<KeyRead>) -> String {
 ///
 /// Mutant: the rows are returned in another order (pid order, reversed).
 #[skuld::test]
-fn the_toolhelp_snapshot_lists_a_process_after_its_creator() {
+fn the_snapshot_lists_a_process_after_its_creator() {
     let (_child, _stdin, child) = crate::test_child::live_blocker();
     let before = keys_of(
         super::process_parents(&HostKernel)
@@ -116,7 +116,7 @@ fn the_toolhelp_snapshot_lists_a_process_after_its_creator() {
 ///
 /// Mutant: the rows are returned in pre-order by creator.
 #[skuld::test]
-fn the_toolhelp_snapshot_lists_unrelated_processes_in_creation_order() {
+fn the_snapshot_lists_unrelated_processes_in_creation_order() {
     use std::io::{BufRead as _, BufReader, Write as _};
 
     // A reads one line from its stdin, then runs A1, which reports "ready" and blocks on the rest

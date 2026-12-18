@@ -351,8 +351,8 @@ pub(crate) async fn cgroup_wait_tree_drained(
 
 /// The members of `job` a system snapshot names ([`unsignalled_members_of`](super::windows::unsignalled_members_of)), found on tokio's
 /// blocking pool: the scan opens every process on the system, which a runtime thread must not do.
-/// The task owns a duplicate of the job's handle, because it can outlive the future that asked for
-/// it. The scan is bounded work that waits for no exit, as the pool is for.
+/// The task owns a duplicate of the job's handle and a clone of its kernel, because it can outlive the
+/// future that asked for it. The scan is bounded work that waits for no exit, as the pool is for.
 #[cfg(all(feature = "tokio", windows))]
 async fn snapshot_members_on_pool(
     job: &crate::containment::windows::JobHandle,
@@ -364,8 +364,9 @@ async fn snapshot_members_on_pool(
         detail: "the job's handle could not be duplicated for the snapshot of its members".to_owned(),
         source: Some(Error::io_cause(e)),
     })?;
+    let kernel = job.shared_kernel();
     crate::tokio::wait::on_blocking_pool("the snapshot of a job's members", move || {
-        unsignalled_members_of(held.as_handle())
+        unsignalled_members_of(&*kernel, held.as_handle())
     })
     .await
     .map_err(|unjoined| {

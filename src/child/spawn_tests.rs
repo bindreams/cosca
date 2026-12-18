@@ -550,11 +550,14 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);
+    // An armed drop would walk once more, after the rows were counted.
+    cmd.kill_on_drop(false);
     let kernel = Arc::new(
         FakeKernel::new()
             .on_terminate(Ok(()))
             .on_creation_token(Ok(Key::from_raw(1)))
-            .on_creation_token(Ok(Key::from_raw(1))),
+            .on_creation_token(Ok(Key::from_raw(1)))
+            .on_processes(Ok(Vec::new())),
     );
     let child = super::spawn_with(&mut cmd, Arc::clone(&kernel)).expect("spawn");
     child.kill().expect("the stated kill was delivered");

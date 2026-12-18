@@ -1,6 +1,6 @@
 //! A `(pid, ppid)` snapshot of every process on the host — the raw material the
 //! tree-walk mechanism filters by identity. Per-OS backends reuse the same
-//! infrastructure as `identity`: ToolHelp on Windows, `/proc` on Linux,
+//! infrastructure as `identity`: the kernel's process list on Windows, `/proc` on Linux,
 //! `proc_listallpids` on macOS. `sysinfo` is deliberately NOT used: its
 //! 1-second start-time granularity is useless as an ordering key, and it pulls a
 //! second major `windows` version.
@@ -77,7 +77,3 @@ impl Table {
 pub(crate) fn snapshot(kernel: &dyn Kernel) -> (Vec<RawPid>, Vec<(RawPid, RawPid)>, usize) {
     backend::snapshot(kernel)
 }
-
-/// Test-only re-export of the backend's fault seams, for the tree-walk propagation tests.
-#[cfg(all(test, windows))]
-pub(crate) use backend::fault as backend_fault;

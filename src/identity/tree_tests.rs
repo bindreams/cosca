@@ -213,8 +213,8 @@ fn a_candidate_is_unknown_when_its_parent_cannot_be_proved() {
     assert_eq!(cause.blamed_parent(), Some(me));
 }
 
-/// A process that has exited while its handle is held still has its creator: Toolhelp does not list
-/// it (measured on Windows 11 26100.9711), so `parent` reads the number from the process's own
+/// A process that has exited while its handle is held still has its creator: Windows does not list
+/// it (measured on Windows 11 26100.10251), so `parent` reads the number from the process's own
 /// handle, not from the snapshot, and is not an error for a row that is not there.
 ///
 /// Mutant: `parent` takes the parent number from the snapshot row.

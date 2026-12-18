@@ -39,9 +39,10 @@ A question about a _pid_ and a question about a _process you hold_ go to differe
 The identity module asks the kernel through one interface, `Kernel` (`HostKernel` makes the calls;
 tests pass a `FakeKernel` of stated answers). The trait exists on every platform, so shared code
 takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and Windows's has
-`terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds) and
+`terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
-`identity/windows/peb.rs`). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
+`identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
+Job's drain both read). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
 that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
 method too (`pidfd_info`, `send_with_group_flag`), and its call is the ask (`pidfd_info` is the cgroup id's read): `HostKernel` keeps no capability, so no call's answer depends on what another thread has seen (an elevated spawn asks `PIDFD_GET_INFO` on its placement probe's pidfd, before it has a child, and where the ask is refused or answered absent reads `/proc` in its place, one compound placement; every later read of a task's place is that compound again, and so is every group send: a send through the pidfd, then by the number where it is answered `EINVAL`; no route is stored); an answer that says the kernel lacks it (`EINVAL`, `ENOTTY`) is that call's answer, and a filter on the calling thread gives the same, so it keeps nothing; a refused call is that call's answer and is not kept; a test
 states it. A path takes the route the answer names, with no fallback when that route fails (the compounds are the exception: a placement read asks the ioctl and, where that is not answered present, `/proc`, and a group send goes through the pidfd and, where that is answered `EINVAL`, by the number).
@@ -56,8 +57,9 @@ Send>`, so the spawn body below the entry is not generic. The child's box owns i
 leaf, the placement probe's box, the macOS fd marker, the tree walk (`Walker`), the process group
 (`Group`) and the Job Object (`JobHandle`) each own a clone of the `Arc`: a tree outlives the box.
 A mechanism's `TreeKill` is built over its kernel, so the wait for the members it reached re-opens
-them through that kernel. The Group's listing and the Job's listing and drain still read the host
-(the next units move them). The spawn's own reads ask it as `&dyn Kernel`. A foreign
+them through that kernel. The Job's drain takes the process list through its kernel. The Group's listing,
+the Job's listing and the drain's other reads still read the host. The
+spawn's own reads ask it as `&dyn Kernel`. A foreign
 `Process`'s graceful call makes one kernel for the call and every read of it goes through that. A
 borrow, a `Box` and an `Arc` of a kernel are kernels, so the walks, which open one process per
 member from one borrowed kernel, pass `&dyn Kernel`, and tests move a `FakeKernel` in. `Process` and `OwnedChild` hold a `Box<dyn

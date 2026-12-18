@@ -679,7 +679,7 @@ impl<'a> Anchors<'a> {
 /// [`Error::Unassessable`] (or `Unsupported`) when the anchor cannot be proved.
 ///
 /// `root` needs no row in `parents`: the walk reads only the rows that name it as their parent, and
-/// a missing row of `root` says nothing about those. Toolhelp, for one, drops the row of an exited
+/// a missing row of `root` says nothing about those. Windows, for one, drops the row of an exited
 /// process whose handle is held (at once, or a moment after its exit), though its children, which
 /// Windows does not reparent, run on. The candidates of such a root that cannot be read are placed
 /// by the anchor rows instead, one of which is its creator's row, named by the root's handle
@@ -1547,5 +1547,5 @@ mod treewalk_pidfs_tests;
 mod treewalk_blind_tests;
 
 #[cfg(all(test, windows))]
-#[path = "treewalk_toolhelp_tests.rs"]
-mod treewalk_toolhelp_tests;
+#[path = "treewalk_failed_list_tests.rs"]
+mod treewalk_failed_list_tests;

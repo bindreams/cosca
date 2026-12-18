@@ -770,7 +770,7 @@ pub(crate) fn spawn_kernel(kernel: impl Kernel + Send + 'static) -> SpawnKernel 
 pub(crate) use backend::kernel::fake::FakeKernel;
 
 #[cfg(all(windows, test))]
-pub(crate) use backend::kernel::fake::refusing_the_next_terminate;
+pub(crate) use backend::kernel::fake::{refusing_the_next_terminate, refusing_the_process_list};
 
 #[cfg(all(target_os = "macos", test))]
 pub(crate) use backend::kernel::fake::{exit_record, short_info, short_info_held_by, short_info_with_exit};

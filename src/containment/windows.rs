@@ -86,6 +86,12 @@ impl JobHandle {
         unsafe { BorrowedHandle::borrow_raw(self.raw.0) }
     }
 
+    /// The kernel the job asks, for a task that can outlive the borrow of `self`.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn shared_kernel(&self) -> SpawnKernel {
+        std::sync::Arc::clone(&self.kernel)
+    }
+
     /// Terminate every process in the job. The handle stays open, so the job can still be
     /// waited on ([`wait_drained`](JobHandle::wait_drained)) and disarmed; it closes in `Drop`.
     ///
@@ -1360,11 +1366,15 @@ impl JobHandle {
 }
 
 /// The members an empty listing leaves to be waited for ([`Round::Confirm`]) in the job `job` is a
-/// handle to: see [`confirm_drained`]. A handle, not `&JobHandle`, so the async drain can run it on
-/// the blocking pool with a duplicate of the job's handle: the scan opens every process on the system.
+/// handle to, found in the list `kernel` gives: see [`confirm_drained`]. A handle, not `&JobHandle`, so
+/// the async drain can run it on the blocking pool with a duplicate of the job's handle: the scan opens
+/// every process on the system.
 #[cfg(feature = "tokio")]
-pub(crate) fn unsignalled_members_of(job: BorrowedHandle<'_>) -> Result<Vec<Found>, crate::error::Error> {
-    unsignalled_members(HANDLE(job.as_raw_handle()))
+pub(crate) fn unsignalled_members_of(
+    kernel: &dyn crate::identity::Kernel,
+    job: BorrowedHandle<'_>,
+) -> Result<Vec<Found>, crate::error::Error> {
+    unsignalled_members(kernel, HANDLE(job.as_raw_handle()))
 }
 
 /// What the job's list naming a pid amounts to once the caller has tried to open it.
@@ -1699,7 +1709,7 @@ fn confirm_drained(
         return Ok(TreeDrain::AllMembersExited);
     };
     walk_confirm(
-        ConfirmWalk::new(job, count, unsignalled_members(job.raw), settled),
+        ConfirmWalk::new(job, count, unsignalled_members(&*job.kernel, job.raw), settled),
         deadline,
     )
 }
@@ -1851,12 +1861,11 @@ impl<'a> ConfirmWalk<'a> {
 /// `IsProcessInJob` fails (logged), is skipped: the stated limit at
 /// [`Child::wait_tree`](crate::Child::wait_tree). A member whose start time cannot be
 /// read is in the result as the pid and the cause ([`Found`]), for the walk to report unless it is
-/// settled. A failed snapshot is an error: it is not an empty job.
-fn unsignalled_members(job: HANDLE) -> Result<Vec<Found>, crate::error::Error> {
-    use crate::identity::HostKernel;
-
+/// settled. A failed snapshot is an error: it is not an empty job. Only the snapshot is read through
+/// `kernel`: the opens and the reads of each process ask the host.
+fn unsignalled_members(kernel: &dyn crate::identity::Kernel, job: HANDLE) -> Result<Vec<Found>, crate::error::Error> {
     let mut members = Vec::new();
-    for (pid, _parent) in crate::containment::enumerate::process_parents(&HostKernel)? {
+    for (pid, _parent) in crate::containment::enumerate::process_parents(kernel)? {
         // Dropped on purpose: a non-member such as a system process always refuses, and a member that
         // refuses is the stated limit.
         let Ok(handle) = open_for_membership(pid) else {

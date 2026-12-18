@@ -34,8 +34,12 @@ use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, 
 
 #[path = "windows/kernel.rs"]
 pub(crate) mod kernel;
+#[path = "windows/nt_query.rs"]
+mod nt_query;
 #[path = "windows/peb.rs"]
 pub(crate) mod peb;
+#[path = "windows/processes.rs"]
+pub(crate) mod processes;
 
 use self::kernel::Kernel;
 
@@ -302,7 +306,7 @@ fn creator_pid(handle: HANDLE) -> Result<usize, NTSTATUS> {
 /// The id key and the order key of `pid`, read on one `PROCESS_QUERY_LIMITED_INFORMATION` handle,
 /// so both describe the same process. `expected`: see
 /// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with). `ask_parent`: also read the creator
-/// pid on that handle, never a fall back to the snapshot's `th32ParentProcessID`; a refused creator
+/// pid on that handle, never a fall back to the process list's `ListedProcess::creator`; a refused creator
 /// query is [`ParentRead::Unreadable`] with its `NTSTATUS` in the cause ([`creator_read`]).
 pub(super) fn ordered_read(pid: RawPid, expected: Option<Key>, ask_parent: bool) -> OrderedRead {
     let (read, parent, cause) = open_and_read(pid, expected, ask_parent);
