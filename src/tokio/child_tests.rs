@@ -261,6 +261,35 @@ mod leaf_drain {
         assert!(!leaf.fake.leaf.exists(), "the drained leaf is removed");
     }
 
+    /// A refused `cgroup.kill` is no kill: the awaited teardown does not await a drain that the leaf's
+    /// members may never allow.
+    ///
+    /// Mutant: the awaited teardown awaits the leaf's drain after a refused kill write.
+    #[skuld::test]
+    async fn a_teardown_whose_leafs_kill_is_refused_does_not_await_its_drain() {
+        crate::tokio::test_runtime::assert_current_thread();
+        crate::log_capture::install();
+        let leaf = UndrainedLeaf::new("cosca-awaited-refused-kill");
+        let _failing = leaf_fault::fail_kill_writes();
+        let (mut child, stdin) = leaf.spawn().await;
+        drop(stdin);
+        child.wait().await.expect("the blocker ends at EOF");
+        let mark = crate::log_capture::mark();
+
+        let torn = child.tear_down_awaiting().await;
+
+        assert_eq!(torn.fate, crate::error::ChildFate::Reaped);
+        assert!(torn.unreaped.is_none());
+        leaf.assert_never_blocked();
+        assert!(leaf.fake.leaf.exists(), "the leaf holds its members, so it stays");
+        let left = crate::log_capture::warns_since(mark, "was not removed");
+        assert_eq!(left.len(), 1, "the leaf's drop reports it left behind: {left:?}");
+        assert!(
+            left[0].contains("cosca-awaited-refused-kill"),
+            "names the leaf: {left:?}"
+        );
+    }
+
     /// A drain that cannot be watched is left to the leaf's drop: the teardown ends, says at debug
     /// that it did not wait, and the leaf's own drop reports the leaf left behind. The leaf's
     /// `cgroup.events` is unreadable as a state, so neither wait for the drain can run.
