@@ -141,12 +141,12 @@ impl Command {
     /// - **Orphaned:** the child's own group (a [`Strongest`] or [`BestEffort`] root), or a group it
     ///   shares with this process (a [`TreeWalk`] root, no containment, a member of an enclosing cosca
     ///   tree) that only this process tied to its session, as it ties the lone job an interactive shell
-    ///   started. The child dies of the `SIGHUP` before its program runs. **A child that inherited
-    ///   `SIGHUP` ignored is only continued: its program runs.** The program's `SIGHUP` disposition is
-    ///   this process's, as for `spawn`.
+    ///   started, or the group it leads as a launchd job's main program. The child dies of the `SIGHUP`
+    ///   before its program runs. **A child that inherited `SIGHUP` ignored is only continued: its
+    ///   program runs.** The program's `SIGHUP` disposition is this process's, as for `spawn`.
     /// - **Sent nothing:** a [`Session`] root; a shared group that was already orphaned before the
-    ///   death (as a service manager's or a container's main program leaves its group); a shared group
-    ///   that another member still ties to its session.
+    ///   death (as when this process leads a session of its own); a shared group that another member
+    ///   still ties to its session.
     ///
     /// A child sent nothing **stays frozen until someone kills or continues it**;
     /// its recorded [`id`](SuspendedChild::id) names it.
