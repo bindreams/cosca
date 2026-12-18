@@ -57,10 +57,11 @@ zeroize = "1"
 # Only ProcessIdRecord is (de)serializable; `derive` is for its field attributes.
 serde = { version = "1", optional = true, features = ["derive"] }
 # `macros` is required by the library, not only tests: `communicate` uses `tokio::try_join!`,
-# which is gated behind tokio's `macros` feature. `net` is solely for `AsyncFd` (the
-# reactor-native death-watch); `time` solely for the grace bound on it. `sync` backs the
+# which is gated behind tokio's `macros` feature. `net`: `AsyncFd` (the death-watch
+# and the IO-driver probe); `time`: the grace bound and the time-driver probe. `sync` backs the
 # per-instance wait observer (a `#[cfg(test)]` oneshot seam) the raw async backend is tested with.
-tokio = { version = "1", optional = true, features = ["process", "rt", "io-util", "macros", "net", "sync", "time"] }
+# 1.37: `AsyncFd::try_with_interest`, which `tokio::wait::require_io_driver` asks the driver with.
+tokio = { version = "1.37", optional = true, features = ["process", "rt", "io-util", "macros", "net", "sync", "time"] }
 # The wait loop's backoff schedule (`os_process::drive`). No default features: only the iterator.
 backon = { version = "=1.6.0", default-features = false }
 
@@ -72,7 +73,7 @@ dotenvy = "0.15"
 serde_json = "1"
 # `test-util`: `start_paused` virtual clock for the deadline tests. `rt-multi-thread`: the multi-thread
 # runtimes the tests build. Dev-only.
-tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
+tokio = { version = "1.37", features = ["test-util", "rt-multi-thread"] }
 # The test harness for `harness = false` targets.
 skuld = { workspace = true, features = ["tokio"] }
 # Only tests/block_on_socket.rs: an integration test cannot reach the crate-private `OwnedChild`,

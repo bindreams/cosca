@@ -487,6 +487,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub fn graceful_shutdown_tree(&self, grace: Duration) -> Result<ExitStatus, Error> {
+        self.require_contained()?;
         shutdown::run_ready(shutdown::shutdown_tree(
             &mut shutdown::BlockingDriver(self),
             grace,
@@ -543,6 +544,7 @@ impl Child {
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
     pub fn graceful_shutdown_tree_timeout(&self, grace: Duration, timeout: Duration) -> Result<ExitStatus, Error> {
+        self.require_contained()?;
         shutdown::run_ready(shutdown::shutdown_tree(
             &mut shutdown::BlockingDriver(self),
             grace,

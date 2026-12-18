@@ -231,15 +231,14 @@ fn async_spawn_on_io_disabled_runtime_panics_at_the_first_wait_on_unix() {
         rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
         "the child must be torn down and reaped by its drop"
     );
-    // Pin tokio's specific driver-absent panic (IO driver on Linux, signal driver on macOS), not
-    // merely "something, somewhere, panicked".
+    // Pin tokio's specific driver-absent panic, not merely "something, somewhere, panicked".
     let msg = payload
         .downcast_ref::<String>()
         .map(String::as_str)
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("");
     assert!(
-        msg.contains("IO is disabled") || msg.contains("signal driver"),
+        msg.contains("IO is disabled"),
         "expected tokio's driver-absent panic, got: {msg:?}"
     );
 }

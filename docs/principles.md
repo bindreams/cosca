@@ -83,7 +83,17 @@ holding the child's zombie keeps it waiting until the tracer hands the zombie ba
 
 The pool holds bounded work only: no exit wait of cosca's own occupies it, because a wait for a child
 that exits only after another wait returned would queue behind it for ever on a pool of any size.
-Unix registers the wait with the reactor. Windows registers it with the OS's wait pool
+A public async call that waits asks for what it needs of the runtime at its entry, before its first look,
+signal or kill and before its program starts (`require_drivers` in [`wait.rs`](../src/tokio/wait.rs)), so
+a wrong runtime fails every such call before it does anything. On Unix that is the IO and the time driver.
+On Windows it is the IO driver for a call that uses the child's pipes (`output`, `read`, `communicate`), a
+runtime for one that watches a Job drain, also for one look, or whose stop can start the console-event
+proxy, and nothing for the wait for an exit. A call given a zero duration that makes no other wait looks
+once and starts no proxy, so it needs no driver, and no runtime but for that drain look. Outside any
+runtime a call that spawns answers with its spawn's typed error, and any other that needs a driver or the
+runtime panics as tokio does.
+
+Unix registers the wait with the reactor. Windows registers the wait with the OS's wait pool
 (`RegisterWaitForSingleObject`, as tokio's own child wait does, in
 [`registered_wait.rs`](../src/os_process/windows/registered_wait.rs)): one registration per
 process handle, one per handle of a job's drain round (at most 63) and, once the list is empty, one

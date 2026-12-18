@@ -96,6 +96,17 @@ pub(crate) fn tokio_command(console: Console) -> crate::tokio::Command {
     cmd
 }
 
+/// An async command whose program makes `marker`, so that its absence says the program never ran.
+#[cfg(feature = "tokio")]
+pub(crate) fn marking_command(marker: &std::path::Path) -> crate::tokio::Command {
+    let mut cmd = tokio_command(Console::Hidden);
+    #[cfg(unix)]
+    cmd.arg("/usr/bin/touch").arg(marker);
+    #[cfg(windows)]
+    cmd.args(["cmd", "/C", "mkdir"]).arg(marker);
+    cmd
+}
+
 /// The path of the package's `[[bin]]` target `name`. A lib test has no `CARGO_BIN_EXE_*`, so it is
 /// read from beside the test binary's own `deps` directory, where cargo puts them (a `--lib`-only
 /// build does not make them).

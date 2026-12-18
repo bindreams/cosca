@@ -1488,6 +1488,7 @@ mod on_linux {
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
+    use rustix::event::{PollFd, PollFlags};
     use rustix::process::{pidfd_open, Pid, PidfdFlags};
 
     use super::{answered_at_once, Console, SuspendedChild};
@@ -1526,15 +1527,19 @@ mod on_linux {
         after_name.trim_start().starts_with('T')
     }
 
+    fn pidfd_of(held: &SuspendedChild) -> OwnedFd {
+        pidfd_open(
+            Pid::from_raw(held.pid() as i32).expect("a positive pid"),
+            PidfdFlags::empty(),
+        )
+        .expect("pidfd_open of the held child")
+    }
+
     /// A held spawn of `touch marker` made on `rt`, stopped (`SIGSTOP`) and seen stopped, and a pidfd of
     /// it.
     fn held_and_stopped(rt: &::tokio::runtime::Runtime, cmd: &mut Command) -> (SuspendedChild, OwnedFd) {
         let held = rt.block_on(cmd.spawn_suspended()).expect("the held spawn");
-        let pidfd = pidfd_open(
-            Pid::from_raw(held.pid() as i32).expect("a positive pid"),
-            PidfdFlags::empty(),
-        )
-        .expect("pidfd_open of the held child");
+        let pidfd = pidfd_of(&held);
         signal(&pidfd, libc::SIGSTOP);
         let pid = held.pid();
         until(|| stopped(pid).then_some(()));
@@ -1580,6 +1585,50 @@ mod on_linux {
         signal(&pidfd, libc::SIGCONT);
         let mut child = rt.block_on(resume).expect("resume");
         assert!(rt.block_on(child.wait()).expect("wait").success());
+        assert!(marker.exists(), "the program ran after resume");
+    }
+
+    /// `resume` on a runtime built without the IO driver panics as tokio does, before the release: the program
+    /// never runs. The child is not killed on drop, so its end tells what it was sent: a released child runs its
+    /// program, and one whose gate closed exits without it.
+    ///
+    /// Mutant: `resume` asks for the driver after the release, or not at all (the marker exists).
+    #[skuld::test]
+    fn a_resume_without_io_is_refused_before_the_release() {
+        use crate::tokio::test_runtime::LACKING;
+
+        for lacking in LACKING.iter().filter(|lacking| lacking.runtime && !lacking.io) {
+            let (_dir, marker) = marker();
+            let mut held = runtime()
+                .block_on(touch(&marker).spawn_suspended())
+                .expect("the held spawn");
+            held.child.inner.kill_on_drop = false;
+            let pidfd = pidfd_of(&held);
+
+            lacking.assert_refuses("resume", held.resume());
+
+            crate::wait::poll_ready(&mut [PollFd::new(&pidfd, PollFlags::IN)]).expect("wait for the child's end");
+            assert!(!marker.exists(), "the program ran");
+        }
+    }
+
+    /// `resume` waits for no exit, so it needs no time driver.
+    ///
+    /// Mutant: `resume` asks for both drivers.
+    #[skuld::test]
+    fn a_resume_needs_no_time_driver() {
+        let (_dir, marker) = marker();
+        let held = runtime()
+            .block_on(touch(&marker).spawn_suspended())
+            .expect("the held spawn");
+        let io_alone = ::tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("build the runtime");
+
+        let child = io_alone.block_on(held.resume()).expect("resume");
+
+        assert!(child.inner.wait().expect("wait").success());
         assert!(marker.exists(), "the program ran after resume");
     }
 
