@@ -257,11 +257,19 @@ fn deny_syscall_on_this_thread(nr: libc::c_long, errno: i32) {
 /// starts threads.
 pub fn deny_pidfd_clones_on_this_thread(errno: i32) {
     const CLONE_PIDFD: u32 = 0x0000_1000;
-    // `seccomp_data`: `nr` at offset 0, `args[0]` (`clone`'s flags) at offset 16.
+    // `seccomp_data.args[n]` is at 16 + 8n; read its low word. `clone`'s flags are `args[0]`, but `args[1]` on
+    // s390x (stack pointer first).
+    const FLAGS: u32 = if cfg!(target_arch = "s390x") {
+        28
+    } else if cfg!(target_endian = "big") {
+        20
+    } else {
+        16
+    };
     install_on_this_thread(&[
         load(0),
         jump(libc::BPF_JEQ, libc::SYS_clone as u32, 0, 3),
-        load(16),
+        load(FLAGS),
         jump(libc::BPF_JSET, CLONE_PIDFD, 0, 1),
         ret(libc::SECCOMP_RET_ERRNO | errno as u32),
         ret(libc::SECCOMP_RET_ALLOW),

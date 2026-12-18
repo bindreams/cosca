@@ -13,6 +13,7 @@
 
 use std::io::BufRead as _;
 
+use crate::child::front_cgroup_tests::release_after_cgroup_kill;
 use crate::child::spawn::fault::{self, SpawnPoint};
 use crate::containment::cgroup::fault as leaf_fault;
 use crate::test_groups::{cgroup, tracer_group, Group};
@@ -72,21 +73,12 @@ fn assert_front_or_child_teardown_warns_once_before_blocking(fail: FailAt, front
         names,
         move || {
             // A front is ended by its leaf's kill, not by a send to it: the release comes after the
-            // `cgroup.kill` write, and before the wait for the front's exit.
-            let held = std::rc::Rc::new(std::cell::Cell::new(Some(stdin_writer)));
-            let release = || {
-                let held = std::rc::Rc::clone(&held);
-                move || drop(held.take())
-            };
-            let (_after_leaf_kill, _between_kill_and_wait);
-            let blocker = if front {
-                _after_leaf_kill = Some(leaf_fault::set_after_kill_write(release()));
-                _between_kill_and_wait = Some(fault::set_between_kill_and_wait(release()));
-                None
+            // `cgroup.kill` write, and before the wait for the front's exit. `kill_release` records
+            // which point released it, so a leaf kill that wrote nothing is seen below.
+            let (kill_release, blocker) = if front {
+                (Some(release_after_cgroup_kill(stdin_writer)), None)
             } else {
-                _after_leaf_kill = None;
-                _between_kill_and_wait = None;
-                Some(fault::release_between_kill_and_wait(held.take()))
+                (None, Some(fault::release_between_kill_and_wait(Some(stdin_writer))))
             };
             // Kept open until the teardown is done: the tracee's later writes must not stop it on a
             // `SIGPIPE` that only the tracer, which is released at the teardown's first block or
@@ -126,6 +118,9 @@ fn assert_front_or_child_teardown_warns_once_before_blocking(fail: FailAt, front
             cmd.stdout(crate::stdio::Stdio::from_file(out)).expect("set stdout");
             let spawned = spawn_on_this_thread(&mut cmd);
             (fail.disarm)();
+            if let Some(kill_release) = &kill_release {
+                kill_release.assert_killed();
+            }
             (spawned, blocker.map(|blocker| blocker.recorded()).unwrap_or_default())
         },
         || tracer_rx.recv().expect("the tracer seized the child"),
@@ -158,7 +153,8 @@ fn a_teardown_after_a_vanished_identity_warns_once_while_the_child_is_held(#[fix
 /// the front, which is sent nothing itself, and the teardown waits for its exit through its pidfd
 /// (`OwnedChild::look_at_front`).
 ///
-/// Mutant: the front's wait has no warn.
+/// Mutants: the front's wait has no warn; the leaf's kill writes nothing, so the front is released at a
+/// wait and not by the write.
 #[skuld::test]
 fn a_front_teardown_after_a_failed_attach_warns_once_while_the_front_is_held(
     #[fixture(tracer_group)] _tracer: &Group,

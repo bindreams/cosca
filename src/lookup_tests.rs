@@ -1065,6 +1065,25 @@ fn a_program_with_no_stem_is_refused() {
 }
 
 #[skuld::test]
+fn a_program_with_a_nul_is_refused_as_the_program_path_on_both_host_shapes() {
+    // The lookup words this refusal the same for both shapes: a caller reads it as "my program", not as
+    // a generic complaint about some byte string.
+    for windows in [false, true] {
+        match refusal(OsStr::new("to\0ol"), windows) {
+            Some(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "windows={windows}");
+                assert_eq!(
+                    e.to_string(),
+                    "the program path contains an embedded NUL, so it names no file",
+                    "windows={windows}"
+                );
+            }
+            other => panic!("windows={windows}: a NUL must be refused as InvalidInput, got {other:?}"),
+        }
+    }
+}
+
+#[skuld::test]
 fn a_stemless_program_is_refused_on_posix_too() {
     // The rule is not a Windows one: `execvp("bin/")`, `execvp(".")` and `execvp("..")` fail for
     // the same reason. Only the separator set is platform-dependent, so `bin\` stays a legitimate

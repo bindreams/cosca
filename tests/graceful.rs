@@ -91,10 +91,9 @@ fn process_lone_graceful_unsupported_on_windows() {
     common::kill_release_reap(&child, sock);
 }
 
-#[skuld::test]
-fn process_kill_tree_tears_down_tree() {
-    // An UNcontained 2-level tree (root R + grandchild G). Take the root foreign and kill_tree
-    // it: the identity-walk (snapshot-then-kill) reaches both. All OSes.
+/// An UNcontained 2-level tree (root R + grandchild G), taken foreign and stopped by `stop`, which must leave both
+/// dead: the identity-walk (snapshot-then-kill) reaches both. All OSes.
+fn foreign_tree_stopped_by(stop: impl FnOnce(&cosca::Process)) {
     let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
     });
@@ -104,10 +103,37 @@ fn process_kill_tree_tears_down_tree() {
         common::Member::new(grand, common::last_reported_grandchild().expect("the grandchild's pid")),
     );
     let p = cosca::Process::open_pid(child.pid()).expect("open").expect("running");
-    p.kill_tree().expect("kill_tree");
+    stop(&p);
     // A kill that sent nothing fails here by assertion.
     common::assert_members_killed(vec![(root, "the root"), (grand, "the grandchild")]);
     let _ = child.wait(); // reap the owned root (grandchild is reaped by init)
+}
+
+#[skuld::test]
+fn process_kill_tree_tears_down_tree() {
+    foreign_tree_stopped_by(|p| p.kill_tree().expect("kill_tree"));
+}
+
+/// `kill_tree_timeout` on a real foreign tree: the members are dead and the call is `Ok`. The timeout is only the
+/// failure bound of a kill that never lands.
+#[skuld::test]
+fn process_kill_tree_timeout_tears_down_tree() {
+    foreign_tree_stopped_by(|p| {
+        p.kill_tree_timeout(std::time::Duration::from_secs(60))
+            .expect("kill_tree_timeout")
+    });
+}
+
+/// `graceful_shutdown_tree_timeout` on a real foreign tree: `SIGTERM` ends the root within the grace, the sweep
+/// ends the rest, and the call is `Ok`. The grace and the timeout are only the failure bounds.
+#[cfg(unix)]
+#[skuld::test]
+fn process_graceful_shutdown_tree_timeout_tears_down_tree() {
+    use std::time::Duration;
+    foreign_tree_stopped_by(|p| {
+        p.graceful_shutdown_tree_timeout(Duration::from_secs(30), Duration::from_secs(60))
+            .expect("graceful_shutdown_tree_timeout")
+    });
 }
 
 #[cfg(windows)]
@@ -126,6 +152,10 @@ fn process_soft_tree_unsupported_on_windows() {
     assert_eq!(refused.outcome(), cosca::stop::SendOutcome::NotSent, "{refused:?}");
     assert!(matches!(
         p.graceful_shutdown_tree(Duration::from_secs(1)),
+        Err(cosca::error::Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        p.graceful_shutdown_tree_timeout(Duration::from_secs(1), Duration::from_secs(2)),
         Err(cosca::error::Error::Unsupported { .. })
     ));
     common::kill_release_reap(&child, sock);

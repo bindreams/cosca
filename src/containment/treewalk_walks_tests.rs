@@ -39,7 +39,7 @@ pub(super) fn walks() -> [(&'static str, Walk); 4] {
     [
         hard_kill,
         terminate,
-        ("kill_tree", |k, id| open_live(id).kill_tree_with("kill_tree", k)),
+        ("kill_tree", |k, id| open_live(id).kill_tree_with("kill_tree", k, None)),
         ("terminate_tree", |k, id| {
             open_live(id).terminate_tree_with(k).map_err(|stop| {
                 assert_eq!(stop.outcome(), SendOutcome::NotSent, "{stop:?}");

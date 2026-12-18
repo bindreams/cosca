@@ -63,7 +63,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use crate::above_stdio::{dup_avoiding, dup_fd_cloexec_at_or_above};
+use crate::above_stdio::{dup_avoiding, dup_fd_cloexec_at_or_above, FIRST_ABOVE_STDIO};
 
 use super::in_child::InChild;
 
@@ -112,7 +112,7 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd
     for parent_fd in mappings.values_mut() {
         let parent_raw = parent_fd.as_raw_fd();
         if parent_raw < 3 {
-            let tmp = dup_fd_cloexec_at_or_above(parent_raw, 3)?;
+            let tmp = dup_fd_cloexec_at_or_above(parent_raw, FIRST_ABOVE_STDIO)?;
             // SAFETY: `tmp` was just returned by a successful F_DUPFD_CLOEXEC — a fresh,
             // uniquely-owned descriptor nothing else references yet.
             let relocated = unsafe { OwnedFd::from_raw_fd(tmp) };

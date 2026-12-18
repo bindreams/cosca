@@ -638,7 +638,7 @@ fn a_descendant_that_cannot_be_read_makes_hard_kill_and_kill_tree_err_naming_it_
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let cause = format!("pid {} identity could not be read", descendant.pid());
     assert_not_killed(
-        open_live(root).kill_tree_with("kill_tree", &kernel),
+        open_live(root).kill_tree_with("kill_tree", &kernel, None),
         descendant.pid(),
         &[&cause],
     );

@@ -124,6 +124,11 @@ fn assert_process_waits_refused(lacking: &Lacking, state: &str, process: &Proces
         );
     }
     lacking.assert_refuses(&case("kill_tree"), process.kill_tree());
+    lacking.assert_refuses(&case("kill_tree_timeout"), process.kill_tree_timeout(FAR));
+    lacking.assert_refuses(
+        &case("graceful_shutdown_tree_timeout, no grace"),
+        process.graceful_shutdown_tree_timeout(Duration::ZERO, FAR),
+    );
     lacking.assert_refuses(&case("graceful_shutdown"), process.graceful_shutdown(FAR));
     for grace in [FAR, Duration::ZERO] {
         lacking.assert_refuses(
@@ -460,4 +465,37 @@ fn a_graceful_shutdown_of_an_open_process_with_no_grace_needs_no_driver() {
 
     let status = child.wait().expect("reap the process");
     assert!(status.signal().is_some(), "{status:?}");
+}
+
+/// The timed tree kills of an open process wait for nothing when the whole call has no time: they kill and look
+/// once. Whether that look already sees the exit is the OS's timing.
+///
+/// Mutant, per call: it asks for the drivers at a zero timeout.
+#[skuld::test]
+fn a_tree_kill_of_an_open_process_with_no_time_needs_no_driver() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let runtime = no_driver();
+    let _entered = runtime.enter();
+    for graceful in [false, true] {
+        let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+        let id = child.id().expect(crate::test_child::IDENTITY_READ);
+        let process = Process::from(crate::test_child::open_live(id));
+
+        let ended = if graceful {
+            answered(
+                "a graceful kill",
+                process.graceful_shutdown_tree_timeout(FAR, Duration::ZERO),
+            )
+        } else {
+            answered("a kill", process.kill_tree_timeout(Duration::ZERO))
+        };
+
+        assert!(
+            matches!(ended, Ok(()) | Err(crate::error::Error::TimedOut { .. })),
+            "graceful={graceful}: {ended:?}"
+        );
+        let status = child.wait().expect("reap the process");
+        assert!(status.signal().is_some(), "graceful={graceful}: {status:?}");
+    }
 }

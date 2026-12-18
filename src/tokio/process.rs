@@ -104,7 +104,8 @@ impl Process {
     /// only sends.
     ///
     /// Dropping the future after the kills were sent leaves the members killed and stops only the
-    /// wait.
+    /// wait. A caller that cannot wait without a bound uses
+    /// [`kill_tree_timeout`](Process::kill_tree_timeout).
     ///
     /// # Runtime
     ///
@@ -112,7 +113,22 @@ impl Process {
     pub async fn kill_tree(&self) -> Result<(), Error> {
         require_drivers(WaitKind::Exit);
         self.inner
-            .kill_tree_with_async("kill_tree", &crate::identity::HostKernel)
+            .kill_tree_with_async("kill_tree", &crate::identity::HostKernel, None)
+            .await
+    }
+
+    /// [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout), awaited.
+    ///
+    /// # Runtime
+    ///
+    /// As [`wait_timeout`](Process::wait_timeout).
+    pub async fn kill_tree_timeout(&self, timeout: Duration) -> Result<(), Error> {
+        if !timeout.is_zero() {
+            require_drivers(WaitKind::Exit);
+        }
+        let deadline = crate::stop::Deadline::tokio(timeout);
+        self.inner
+            .kill_tree_with_async("kill_tree_timeout", &crate::identity::HostKernel, deadline)
             .await
     }
 

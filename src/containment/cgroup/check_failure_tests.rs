@@ -453,8 +453,8 @@ fn a_refused_own_step_is_the_hosts() {
 
 /// A step of the check's own, the leaf's id included, that answers an errno neither a shortage nor a
 /// policy gives fails the check, in a debug build as in a release one: cosca cannot tell its own broken
-/// argument from a host state by the errno alone (`EINVAL` is both a stray descriptor and
-/// `RLIMIT_NOFILE` of 3 or less; `EOVERFLOW`, `ESTALE` and `ENOENT` are a filesystem's).
+/// argument (`EBADF`, `ECHILD`, `EINVAL`) from a host state (`EOVERFLOW`, `ESTALE` and `ENOENT` are a
+/// filesystem's) by the errno alone.
 ///
 /// Mutant: such an errno asserts, or is classed as the host's.
 #[skuld::test]

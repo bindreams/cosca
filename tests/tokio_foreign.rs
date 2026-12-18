@@ -140,9 +140,10 @@ async fn async_foreign_graceful_shutdown_escalates() {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
 }
 
+/// An UNcontained 2-level tree (root R + grandchild G), taken foreign and stopped by `stop`, which must leave both
+/// dead.
 #[cfg(feature = "tokio")]
-#[skuld::test]
-async fn async_foreign_kill_tree_tears_down_tree() {
+async fn foreign_tree_stopped_by(stop: impl AsyncFnOnce(&Process)) {
     let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
     });
@@ -153,11 +154,45 @@ async fn async_foreign_kill_tree_tears_down_tree() {
     );
     let p = Process::open_pid(child.pid()).expect("open").expect("running");
     let grand_id = common::last_reported_grandchild_id().expect("the grandchild's identity");
-    p.kill_tree().await.expect("kill_tree");
+    stop(&p).await;
     common::assert_exited(grand_id, "the grandchild");
     // A kill that sent nothing fails here by assertion.
     common::assert_members_killed(vec![(root, "the root"), (grand, "the grandchild")]);
     let _ = child.wait();
+}
+
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn async_foreign_kill_tree_tears_down_tree() {
+    foreign_tree_stopped_by(async |p| p.kill_tree().await.expect("kill_tree")).await;
+}
+
+/// `kill_tree_timeout` on a real foreign tree: the members are dead and the call is `Ok`. The timeout is only the
+/// failure bound of a kill that never lands.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn async_foreign_kill_tree_timeout_tears_down_tree() {
+    foreign_tree_stopped_by(async |p| {
+        p.kill_tree_timeout(std::time::Duration::from_secs(60))
+            .await
+            .expect("kill_tree_timeout")
+    })
+    .await;
+}
+
+/// `graceful_shutdown_tree_timeout` on a real foreign tree: `SIGTERM` ends the root within the grace, the sweep ends
+/// the rest, and the call is `Ok`. The grace and the timeout are only the failure bounds.
+#[cfg(feature = "tokio")]
+#[cfg(unix)]
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_timeout_tears_down_tree() {
+    use std::time::Duration;
+    foreign_tree_stopped_by(async |p| {
+        p.graceful_shutdown_tree_timeout(Duration::from_secs(30), Duration::from_secs(60))
+            .await
+            .expect("graceful_shutdown_tree_timeout")
+    })
+    .await;
 }
 
 #[cfg(feature = "tokio")]
@@ -182,6 +217,11 @@ async fn async_foreign_unix_only_ops_are_unsupported_on_windows() {
     assert_eq!(refused.outcome(), cosca::stop::SendOutcome::NotSent, "{refused:?}");
     assert!(matches!(
         p.graceful_shutdown_tree(Duration::from_secs(1)).await,
+        Err(cosca::error::Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        p.graceful_shutdown_tree_timeout(Duration::from_secs(1), Duration::from_secs(2))
+            .await,
         Err(cosca::error::Error::Unsupported { .. })
     ));
     common::kill_release_reap(&child, sock);

@@ -637,8 +637,7 @@ const REFUSING: [i32; 4] = [libc::ENOSYS, libc::EPERM, libc::EACCES, libc::EOPNO
 /// - The check's own steps ([`Unplaced::LeafId`], [`Unplaced::Unasked`]) by their first OS code: a
 ///   [`PASSING`] errno is `Failed`; a [`REFUSING`] one, or none (a handle that is not a cgroup's), is
 ///   `HostCannot`; any other is `Failed`, with no assertion: the errno alone cannot tell cosca's own
-///   broken argument (`EBADF`, `ECHILD`) from a host state (`EINVAL` under `RLIMIT_NOFILE` of 3 or less,
-///   `EOVERFLOW`, `ESTALE`).
+///   broken argument (`EBADF`, `ECHILD`, `EINVAL`) from a host state (`EOVERFLOW`, `ESTALE`).
 /// - A `/proc` that hides the task, a refused read and an outer namespace's view are `HostCannot`.
 /// - Any other `/proc` failure is `Failed` with a [`PASSING`] errno, else `HostCannot`; a probe's child
 ///   that ended before it reported is `Failed` only for a signal it did not raise on itself

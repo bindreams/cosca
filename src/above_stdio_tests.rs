@@ -87,12 +87,18 @@ fn fixture_above_stdio_keeping_at_the_limit() {
         Ok(_) => None,
         Err((_, fd)) => Some(fd.as_raw_fd()),
     };
+    let errno = kept.as_ref().err().and_then(|(e, _)| e.raw_os_error());
     drop(kept);
     drop(w);
     drop(saved);
     assert_eq!(set, 0, "lower the limit");
     assert!(low < 3, "the precondition: the pipe landed in a stdio slot");
     assert_eq!(outcome, Some(low), "the failed move hands the same descriptor back");
+    assert_eq!(
+        errno,
+        Some(libc::EMFILE),
+        "a limit with no number at 3 or above is a full table"
+    );
 }
 
 /// A descriptor on a number to avoid moves to a close-on-exec dup on another, above stdio; one on
@@ -139,6 +145,49 @@ fn fixture_above_stdio_avoiding_at_the_limit() {
     let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
     assert_eq!(read, 0, "read the limit");
     limit.rlim_cur = libc::rlim_t::try_from(at + 1).expect("a descriptor number is positive");
+    // SAFETY: lowers this fixture process's own descriptor limit.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0, "lower the limit");
+    let moved = above_stdio_avoiding(r, &avoid);
+    assert_eq!(
+        moved.map(|fd| fd.as_raw_fd()).map_err(|e| e.raw_os_error()),
+        Err(Some(libc::EMFILE))
+    );
+}
+
+/// A move whose only number left below the descriptor limit is one to avoid is also `EMFILE`: the
+/// minimum for the next try is the limit itself, which `F_DUPFD_CLOEXEC` answers `EINVAL`.
+///
+/// Mutant: the error of that last try is returned as the kernel gave it.
+#[skuld::test]
+fn a_move_whose_last_free_number_is_avoided_is_emfile() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(
+        fixture_above_stdio_avoiding_the_last_free_number
+    ));
+}
+
+#[skuld::test]
+fn fixture_above_stdio_avoiding_the_last_free_number() {
+    if !crate::test_child::is_fixture_reexec() {
+        return;
+    }
+    let (r, w) = pipe();
+    // The write end took the lowest number free after the read end's, so every number below it but the
+    // read end's is taken: freeing it leaves it the only free number below a limit just above it.
+    let last = w.as_raw_fd();
+    drop(w);
+    // SAFETY: `fcntl` on a number this process may not hold: `EBADF` says it is free.
+    let free = unsafe { libc::fcntl(last, libc::F_GETFD) } == -1;
+    assert!(free, "the precondition: {last} is free");
+    let avoid: Vec<RawFd> = (3..=last).collect();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads this fixture process's own descriptor limit into `limit`.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0, "read the limit");
+    limit.rlim_cur = libc::rlim_t::try_from(last + 1).expect("a descriptor number is positive");
     // SAFETY: lowers this fixture process's own descriptor limit.
     let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
     assert_eq!(set, 0, "lower the limit");

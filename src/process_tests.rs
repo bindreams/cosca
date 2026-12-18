@@ -266,7 +266,7 @@ fn kill_tree_sends_the_roots_kill_through_the_held_handle() {
     #[cfg(unix)]
     let sends = crate::send_log::Capture::start();
 
-    held.kill_tree_with("kill_tree", &crate::identity::HostKernel)
+    held.kill_tree_with("kill_tree", &crate::identity::HostKernel, None)
         .expect("the held handle took the kill and the root has no descendant");
 
     // A walk that killed the root by its identity would send the held handle nothing. (On Windows the
@@ -332,4 +332,320 @@ fn a_tokio_send_kill_tree_sends_the_roots_kill_and_waits_for_nothing() {
 
     assert_eq!(fake.signal_calls(), vec![Sig::Kill]);
     assert_eq!(fake.looks(), 0, "the call looked at the root it sent its kill to");
+}
+
+/// With time left, `kill_tree_timeout` waits for what its kill reached, as `kill_tree` does: the held fake states a
+/// root running at its first look and gone at the next, the call blocks between the two and answers `Ok`, and no
+/// block is armed for longer than the timeout. The root stands for what the kill reached, because no test can hold
+/// a real member once its `SIGKILL` is sent.
+///
+/// Mutants: the deadline is dropped (a block is armed for ever); a set deadline counts as passed (`TimedOut`).
+#[skuld::test]
+fn process_kill_tree_timeout_with_time_left_waits_for_what_the_kill_reached() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let timeout = std::time::Duration::from_secs(3600);
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
+    let held = Process {
+        id,
+        os: Box::new(fake.clone()),
+    };
+    crate::wait::block_probe::take();
+
+    held.kill_tree_timeout(timeout)
+        .expect("what the kill reached exited within the timeout");
+
+    let armed = crate::wait::block_probe::take();
+    assert!(
+        !armed.is_empty() && armed.iter().all(|armed| armed.is_some_and(|armed| armed <= timeout)),
+        "the call blocked, armed within the timeout: {armed:?}"
+    );
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// [`process_kill_tree_timeout_with_time_left_waits_for_what_the_kill_reached`] for
+/// [`tokio::Process`](crate::tokio::Process). What the awaited wait is armed for is read where each platform reports
+/// it: the timer on Unix, the registered wait's reads of the time left on Windows.
+///
+/// Mutants: the async call passes no deadline (no timer is armed; an unbounded read); a set deadline counts as
+/// passed (`TimedOut`).
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn tokio_process_kill_tree_timeout_with_time_left_waits_for_what_the_kill_reached() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    crate::tokio::test_runtime::assert_current_thread();
+    let timeout = std::time::Duration::from_secs(3600);
+    let (child, _stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
+    let held = crate::tokio::Process::from(Process {
+        id,
+        os: Box::new(fake.clone()),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(unix)]
+    let _seam = crate::tokio::wait::armed_deadline_seam::install(tx);
+    #[cfg(windows)]
+    let _log = crate::wait::read_probe::install(tx);
+    #[cfg(unix)]
+    let before = crate::tokio::wait::tokio_now();
+
+    held.kill_tree_timeout(timeout)
+        .await
+        .expect("what the kill reached exited within the timeout");
+
+    let armed: Vec<_> = rx.try_iter().collect();
+    #[cfg(unix)]
+    {
+        use crate::tokio::wait::armed_deadline_seam::Armed;
+
+        assert!(!armed.is_empty(), "no timer was armed");
+        let after = crate::tokio::wait::tokio_now();
+        let within = before + timeout..=after + timeout;
+        assert!(
+            armed
+                .iter()
+                .all(|armed| matches!(armed, Armed::At(at) if within.contains(at))),
+            "every timer was armed at the call's deadline: {armed:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use crate::wait::read_probe::Event;
+
+        let left: Vec<_> = armed.iter().map(|Event::Read { remaining, .. }| *remaining).collect();
+        assert!(
+            !left.is_empty() && left.iter().all(|left| left.is_some_and(|left| left <= timeout)),
+            "every wait was bounded by the timeout: {left:?}"
+        );
+    }
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "the call waited until the root's exit showed");
+}
+
+/// The root a `kill_tree_timeout` test holds: a fake over a real process's identity, so the walk finds the root
+/// and its kill goes to the fake. The child and its stdin end are kept to the test's end.
+pub(super) fn held_root(fake: &crate::os_process::fake::FakeProcess) -> (Process, crate::Child, crate::PipeWriter) {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(true);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let held = Process {
+        id,
+        os: Box::new(fake.clone()),
+    };
+    (held, child, stdin)
+}
+
+/// A timeout of zero is the call's expiry at once: the kill is sent, the root is looked at once with no block, and
+/// the answer is `TimedOut` naming it.
+///
+/// Mutants: the deadline is dropped (the call blocks, then looks a second time, which the fake refuses); the kill is
+/// skipped at a passed deadline (no `Sig::Kill`).
+#[skuld::test]
+fn process_kill_tree_timeout_of_zero_sends_the_kill_and_looks_once() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    let fake = FakeProcess::new([Answer::Running]).signals([Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    crate::wait::block_probe::take();
+
+    let answer = held.kill_tree_timeout(std::time::Duration::ZERO);
+
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running at the one look: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&held.id()), "the root, waited for last, is named");
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill], "the kill is always sent");
+    assert_eq!(fake.looks(), 1, "one look");
+    assert_eq!(crate::wait::block_probe::take(), [], "and no block");
+}
+
+/// A root still running when the deadline passes during the wait is `TimedOut` naming it, after one more look. The
+/// clock is frozen and each block moves it on by what it is armed for, so the wait is armed for the whole timeout
+/// and ends exactly at the deadline.
+///
+/// Mutants: the deadline is dropped (the block is armed for ever, and the clock does not move); the call answers
+/// `TimedOut` without the look after the deadline (one look).
+#[skuld::test]
+fn process_kill_tree_timeout_that_runs_out_in_the_wait_names_the_root_still_running() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::wait::block_probe;
+    use crate::wait::test_clock::{advance, FrozenClockGuard};
+
+    let timeout = std::time::Duration::from_secs(10);
+    let fake = FakeProcess::new([Answer::Running, Answer::Running]).signals([Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let (_clock, _) = FrozenClockGuard::install();
+    let _blocks = block_probe::on_each_block(|block| {
+        if let Some(armed) = block.armed {
+            advance(armed);
+        }
+    });
+    block_probe::take();
+
+    let answer = held.kill_tree_timeout(timeout);
+
+    let blocks = block_probe::take();
+    assert_eq!(
+        blocks.first(),
+        Some(&Some(timeout)),
+        "the first wait is armed for the whole timeout: {answer:?}"
+    );
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&held.id()), "the root, waited for last, is named");
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill]);
+    // Windows: a descendant the walk found has the first block, and the root gets its one look at the passed deadline.
+    #[cfg(unix)]
+    {
+        assert_eq!(blocks, [Some(timeout)], "one wait, for the root");
+        assert_eq!(fake.looks(), 2, "a look after the block, at the deadline");
+    }
+}
+
+/// A timeout too large for the clock is no bound: the wait is armed for ever and ends on the root's exit.
+///
+/// Mutants: the deadline is a far instant (a block is armed for a time); the overflow counts as a passed deadline
+/// (`TimedOut`).
+#[skuld::test]
+fn process_kill_tree_timeout_too_large_for_the_clock_is_no_bound() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::Sent;
+
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    crate::wait::block_probe::take();
+
+    held.kill_tree_timeout(std::time::Duration::MAX)
+        .expect("the root exited, and the timeout bounded nothing");
+
+    let armed = crate::wait::block_probe::take();
+    assert!(
+        !armed.is_empty() && armed.iter().all(Option::is_none),
+        "every block was unbounded: {armed:?}"
+    );
+    assert_eq!(fake.looks(), 2);
+}
+
+/// [`process_kill_tree_timeout_of_zero_sends_the_kill_and_looks_once`] for [`tokio::Process`](crate::tokio::Process).
+///
+/// Mutants: the async call drops the deadline (a second look, which the fake refuses); the kill is skipped at a
+/// passed deadline.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn tokio_process_kill_tree_timeout_of_zero_sends_the_kill_and_looks_once() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+
+    crate::tokio::test_runtime::assert_current_thread();
+    let fake = FakeProcess::new([Answer::Running]).signals([Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let id = held.id();
+    let held = crate::tokio::Process::from(held);
+
+    let answer = held.kill_tree_timeout(std::time::Duration::ZERO).await;
+
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running at the one look: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&id), "the root, waited for last, is named");
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill], "the kill is always sent");
+    assert_eq!(fake.looks(), 1, "one look");
+}
+
+/// A timer that runs out under the awaited wait ends it with a look at the deadline: `TimedOut` naming the root.
+/// The runtime's clock is paused and the fake's wait held, and the call is polled by hand, so it is read parked on its
+/// timer before the clock is moved by the timeout.
+///
+/// Mutants: the async call passes no deadline (nothing is armed); the timer is armed for another instant.
+#[cfg(all(feature = "tokio", unix))]
+#[skuld::test(runtime = crate::tokio::test_runtime::paused)]
+async fn tokio_process_kill_tree_timeout_that_runs_out_in_the_wait_names_the_root_still_running() {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::{Sent, Sig};
+    use crate::tokio::wait::armed_deadline_seam::{install, Armed};
+
+    let timeout = std::time::Duration::from_secs(10);
+    let fake = FakeProcess::new([Answer::Running, Answer::Running])
+        .signals([Ok(Sent::Delivered)])
+        .held_until_woken();
+    let (held, _child, _stdin) = held_root(&fake);
+    let id = held.id();
+    let held = crate::tokio::Process::from(held);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _seam = install(tx);
+    let start = crate::tokio::wait::tokio_now();
+    let mut call = std::pin::pin!(held.kill_tree_timeout(timeout));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(call.as_mut().poll(&mut cx).is_pending(), "the held root is running");
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Armed::At(start + timeout)],
+        "the wait is parked on a timer at the deadline"
+    );
+    ::tokio::time::advance(timeout).await;
+    let Poll::Ready(answer) = call.as_mut().poll(&mut cx) else {
+        panic!("the timer ran out, and the call ends with one look");
+    };
+
+    let Err(Error::TimedOut { members, .. }) = &answer else {
+        panic!("the root was running when the timeout ran out: {answer:?}");
+    };
+    assert_eq!(members.last(), Some(&id), "the root, waited for last, is named");
+    assert_eq!(fake.signal_calls(), vec![Sig::Kill]);
+    assert_eq!(fake.looks(), 2, "a look at the deadline");
+}
+
+/// [`process_kill_tree_timeout_too_large_for_the_clock_is_no_bound`] for [`tokio::Process`](crate::tokio::Process).
+/// What the awaited wait is armed for is read where each platform reports it: the timer on Unix, the registered
+/// wait's reads of the time left on Windows.
+///
+/// Mutants: the async deadline for a timeout past the clock is a far instant (a timer is armed; a read says a time);
+/// it is a passed deadline (`TimedOut`).
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn tokio_process_kill_tree_timeout_too_large_for_the_clock_is_no_bound() {
+    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::signal::Sent;
+
+    crate::tokio::test_runtime::assert_current_thread();
+    let fake = FakeProcess::new([Answer::Running, Answer::Exited]).signals([Ok(Sent::Delivered)]);
+    let (held, _child, _stdin) = held_root(&fake);
+    let held = crate::tokio::Process::from(held);
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(unix)]
+    let _seam = crate::tokio::wait::armed_deadline_seam::install(tx);
+    #[cfg(windows)]
+    let _log = crate::wait::read_probe::install(tx);
+
+    held.kill_tree_timeout(std::time::Duration::MAX)
+        .await
+        .expect("the root exited, and the timeout bounded nothing");
+
+    let armed: Vec<_> = rx.try_iter().collect();
+    #[cfg(unix)]
+    assert_eq!(armed, [], "no timer is armed");
+    #[cfg(windows)]
+    {
+        use crate::wait::read_probe::Event;
+
+        assert!(!armed.is_empty(), "the wait reads the clock");
+        assert!(
+            armed.iter().all(|Event::Read { remaining, .. }| remaining.is_none()),
+            "every wait is unbounded: {armed:?}"
+        );
+    }
+    assert_eq!(fake.looks(), 2);
 }

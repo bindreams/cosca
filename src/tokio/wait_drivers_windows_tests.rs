@@ -164,6 +164,13 @@ fn a_kill_that_waits_for_exits_alone_needs_no_runtime() {
         let process = Process::from(crate::test_child::open_live(id));
         lacking.block_on(process.kill_tree()).expect("Process::kill_tree");
 
+        let (child, _stdin) = held_uncontained_blocker(true);
+        let id = child.id().expect(crate::test_child::IDENTITY_READ);
+        let process = Process::from(crate::test_child::open_live(id));
+        lacking
+            .block_on(process.kill_tree_timeout(FAR))
+            .expect("Process::kill_tree_timeout");
+
         let (child, _stdin) = walked();
         lacking.block_on(child.kill_tree()).expect("kill_tree");
         let (mut child, _stdin) = walked();

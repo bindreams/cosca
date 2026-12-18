@@ -366,7 +366,7 @@ fn a_graceful_sweep_over_a_root_caught_exiting_stands_on_its_own_listing() {
     state_exiting_root(&kernel, process.id());
 
     process
-        .kill_tree_settling("graceful_shutdown_tree", &settling)
+        .kill_tree_settling("graceful_shutdown_tree", &settling, None)
         .expect("every member the call's own listing reached is killed");
 
     for member in &members {

@@ -13,6 +13,7 @@ use crate::containment::treewalk::{Listing, WalkToken, Walker};
 use crate::containment::{SendAnswer, Tree};
 use crate::error::Error;
 use crate::identity::SpawnKernel;
+use crate::stop::{ClockKind, Deadline};
 
 impl Process {
     /// Send `SIGTERM` to the process — a cooperative request to exit. Signal-only. Bound to the
@@ -70,8 +71,25 @@ impl Process {
     /// below 6.9 a member that was killed and reaped, and whose pid was taken again within its own
     /// start tick, is waited for in its successor's place. A member whose exit cannot be observed is
     /// an [`Error::Unassessable`] naming it, returned once the others have been waited for. [`send_kill_tree`](Process::send_kill_tree) only sends.
+    /// A caller that cannot wait without a bound uses [`kill_tree_timeout`](Process::kill_tree_timeout).
     pub fn kill_tree(&self) -> Result<(), Error> {
-        self.kill_tree_with("kill_tree", &crate::identity::HostKernel)
+        self.kill_tree_with("kill_tree", &crate::identity::HostKernel, None)
+    }
+
+    /// [`kill_tree`](Process::kill_tree) in which the wait for what the kill reached (each member, and the
+    /// root) ends by `timeout` from the call's start. A timeout too large for the clock is no bound, as for
+    /// [`wait_timeout`](Process::wait_timeout).
+    ///
+    /// **The kill is always sent.** `Duration::ZERO` sends it and looks once.
+    ///
+    /// **`Ok` promises what `kill_tree`'s `Ok` does.**
+    ///
+    /// **When the timeout runs out the answer is [`Error::TimedOut`]**: `members` are the members and the root
+    /// that were running at their final look, and the walk's other failures are below it. This handle keeps
+    /// nothing of them: they were sent the kill.
+    pub fn kill_tree_timeout(&self, timeout: Duration) -> Result<(), Error> {
+        let deadline = Deadline::real(timeout);
+        self.kill_tree_with("kill_tree_timeout", &crate::identity::HostKernel, deadline)
     }
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait: `Ok` says every member the walk
@@ -81,15 +99,25 @@ impl Process {
     }
 
     /// [`kill_tree`](Self::kill_tree) for the call `op`, which a warn about its failed wait names,
-    /// reading through `kernel`.
-    pub(crate) fn kill_tree_with(&self, op: &str, kernel: &dyn crate::identity::Kernel) -> Result<(), Error> {
-        self.kill_tree_swept(op, kernel, None)
+    /// reading through `kernel`. Its wait ends by `deadline` (`None`: no bound).
+    pub(crate) fn kill_tree_with(
+        &self,
+        op: &str,
+        kernel: &dyn crate::identity::Kernel,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Error> {
+        self.kill_tree_swept(op, kernel, None, deadline)
     }
 
     /// [`kill_tree_with`](Self::kill_tree_with) for a graceful call, which keeps the members its
     /// `SIGTERM` walk reached in a settlement of its own (see [`sweep`](Self::sweep)).
-    pub(crate) fn kill_tree_settling(&self, op: &str, settling: &Settling) -> Result<(), Error> {
-        self.kill_tree_swept(op, settling.kernel(), Some(settling))
+    pub(crate) fn kill_tree_settling(
+        &self,
+        op: &str,
+        settling: &Settling,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Error> {
+        self.kill_tree_swept(op, settling.kernel(), Some(settling), deadline)
     }
 
     fn kill_tree_swept(
@@ -97,9 +125,10 @@ impl Process {
         op: &str,
         kernel: &dyn crate::identity::Kernel,
         call: Option<&Settling>,
+        deadline: Option<Deadline>,
     ) -> Result<(), Error> {
         let (answer, wait) = self.sweep(kernel, call);
-        let waited = wait.wait(None);
+        let waited = wait.wait(deadline);
         crate::containment::tree_kill::answer_after_wait(op, answer, waited)
     }
 
@@ -109,14 +138,21 @@ impl Process {
         &self,
         op: &str,
         kernel: &dyn crate::identity::Kernel,
+        deadline: Option<Deadline>,
     ) -> Result<(), Error> {
-        self.kill_tree_swept_async(op, kernel, None).await
+        self.kill_tree_swept_async(op, kernel, None, deadline).await
     }
 
     /// [`kill_tree_settling`](Self::kill_tree_settling), awaited, with no runtime thread blocked.
     #[cfg(feature = "tokio")]
-    pub(crate) async fn kill_tree_settling_async(&self, op: &str, settling: &Settling) -> Result<(), Error> {
-        self.kill_tree_swept_async(op, settling.kernel(), Some(settling)).await
+    pub(crate) async fn kill_tree_settling_async(
+        &self,
+        op: &str,
+        settling: &Settling,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Error> {
+        self.kill_tree_swept_async(op, settling.kernel(), Some(settling), deadline)
+            .await
     }
 
     #[cfg(feature = "tokio")]
@@ -125,9 +161,10 @@ impl Process {
         op: &str,
         kernel: &dyn crate::identity::Kernel,
         call: Option<&Settling>,
+        deadline: Option<Deadline>,
     ) -> Result<(), Error> {
         let (answer, wait) = self.sweep(kernel, call);
-        let waited = wait.wait_async(None).await;
+        let waited = wait.wait_async(deadline).await;
         crate::containment::tree_kill::answer_after_wait(op, answer, waited)
     }
 
@@ -306,15 +343,37 @@ impl Process {
     /// reparented ones included, and the call is the walk's error. Children one of them forked after
     /// that walk are not seen (the limit of [`kill_tree`](Process::kill_tree)). The root is not
     /// killed, and a retry walks from it.
+    ///
+    /// A caller that cannot wait without a bound uses
+    /// [`graceful_shutdown_tree_timeout`](Process::graceful_shutdown_tree_timeout).
     pub fn graceful_shutdown_tree(&self, grace: Duration) -> Result<(), Error> {
+        self.shutdown_tree(grace, None)
+    }
+
+    /// [`graceful_shutdown_tree`](Process::graceful_shutdown_tree) in which every wait the call makes ends by
+    /// `timeout` from the call's start: the grace, and the wait for what the sweep killed.
+    ///
+    /// **The kill is always sent:** a timeout that runs out during the grace cuts it short, to nothing if it
+    /// has passed, and the sweep is sent.
+    ///
+    /// `Ok` and the expiry answer are those of [`kill_tree_timeout`](Process::kill_tree_timeout). Windows:
+    /// `Unsupported`, as for `graceful_shutdown_tree`.
+    pub fn graceful_shutdown_tree_timeout(&self, grace: Duration, timeout: Duration) -> Result<(), Error> {
+        self.shutdown_tree(grace, Deadline::real(timeout))
+    }
+
+    /// Both graceful tree shutdowns: every wait ends by `deadline` (`None`: no bound).
+    fn shutdown_tree(&self, grace: Duration, deadline: Option<Deadline>) -> Result<(), Error> {
         let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
         let settling = self.begin_graceful(&kernel)?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
 
         let call = format!("graceful_shutdown_tree({})", self.id.pid());
-        crate::graceful::after_tree_grace(&call, self.wait_timeout(grace), || {
-            self.kill_tree_settling("graceful_shutdown_tree", &settling)
+        let grace_end = Deadline::grace_end(deadline, grace, ClockKind::Real);
+        let watch = crate::os_process::drive::exited_until(&*self.os, grace_end);
+        crate::graceful::after_tree_grace(&call, watch, || {
+            self.kill_tree_settling("graceful_shutdown_tree", &settling, deadline)
         })
     }
 }
