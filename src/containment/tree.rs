@@ -179,16 +179,17 @@ impl Tree {
         self.drain_edge().ok_or_else(|| self.no_drain_edge())?.wait(deadline)
     }
 
-    /// [`wait_drained`](Self::wait_drained), awaited ([`DrainEdge::wait_async`]).
+    /// [`wait_drained`](Self::wait_drained), awaited ([`DrainEdge::wait_async`]). A tree with a drain edge
+    /// needs the runtime's drivers ([`require_drivers`](crate::tokio::wait::require_drivers)) on every
+    /// call, drained or not: the wait for the root's exit that follows needs them.
     #[cfg(feature = "tokio")]
     pub(crate) async fn wait_drained_async(
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<crate::containment::TreeDrain, Error> {
-        self.drain_edge()
-            .ok_or_else(|| self.no_drain_edge())?
-            .wait_async(deadline)
-            .await
+        let edge = self.drain_edge().ok_or_else(|| self.no_drain_edge())?;
+        crate::tokio::wait::require_drivers();
+        edge.wait_async(deadline).await
     }
 
     /// The one kill of this tree: the mechanism's, as it decides it from `root`, sent once and settled

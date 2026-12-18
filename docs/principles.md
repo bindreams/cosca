@@ -83,7 +83,9 @@ holding the child's zombie keeps it waiting until the tracer hands the zombie ba
 
 The pool holds bounded work only: no exit wait of cosca's own occupies it, because a wait for a child
 that exits only after another wait returned would queue behind it for ever on a pool of any size.
-Unix registers the wait with the reactor. Windows registers it with the OS's wait pool
+Unix registers the wait with the reactor, and asks for the runtime's IO and time drivers before its
+first look (`require_drivers` in [`wait.rs`](../src/tokio/wait.rs)), so a runtime without them fails
+every such wait and not only one whose exit is not reported yet. Windows registers it with the OS's wait pool
 (`RegisterWaitForSingleObject`, as tokio's own child wait does, in
 [`registered_wait.rs`](../src/os_process/windows/registered_wait.rs)): one registration per
 process handle, one per handle of a job's drain round (at most 63) and, once the list is empty, one

@@ -233,6 +233,9 @@ impl SuspendedChild {
 /// on the calling thread, which is then no runtime thread.
 async fn program_started(mut wait: ExecWait) -> Result<(), ResumeFailure> {
     if ::tokio::runtime::Handle::try_current().is_ok() {
+        // Asked for before the first look, so a program that has started already makes no difference.
+        #[cfg(target_os = "linux")]
+        crate::tokio::wait::require_io_driver();
         exec_outcome(crate::tokio::drive::run_until_done(&mut wait).await)
     } else {
         exec_outcome(drive::run_until_done(&mut wait))

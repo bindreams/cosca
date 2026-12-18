@@ -731,8 +731,9 @@ pub(crate) async fn root_exited_within<D: StopWaits>(
 ) -> Result<(bool, Bound), Error> {
     let cut = Deadline::cut(deadline, grace);
     let exited = match cut {
-        Some((by, _)) => driver.root_exited_by(by).await?,
-        None => driver.root_exited(grace).await?,
+        Some((by, _)) if !grace.is_zero() => driver.root_exited_by(by).await?,
+        // A zero grace is one look under a deadline too, and needs no runtime driver.
+        _ => driver.root_exited(grace).await?,
     };
     Ok((exited, cut.map_or(Bound::Grace, |(_, bound)| bound)))
 }

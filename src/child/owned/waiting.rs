@@ -94,9 +94,11 @@ impl OwnedChild {
     /// running is [`DeadlinePassed`](ChildWaitOutcome::DeadlinePassed), after one final look. `&mut self` means
     /// no other holder or waiter exists, so the state is written through `Mutex::get_mut`, with no lock and no
     /// wake. A dropped future leaves the state `N`: a record is written only by the look that sees it, and the
-    /// future ends in the same poll.
+    /// future ends in the same poll. Needs the runtime's drivers
+    /// ([`require_drivers`](crate::tokio::wait::require_drivers)), also for an exit already recorded.
     #[cfg(feature = "tokio")]
     pub(crate) async fn wait_async(&mut self, deadline: Option<Instant>) -> Result<ChildWaitOutcome, Error> {
+        crate::tokio::wait::require_drivers();
         if let State::Exited(record) = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner).state {
             return Ok(ChildWaitOutcome::Exited(record));
         }

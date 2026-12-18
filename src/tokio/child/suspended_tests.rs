@@ -1583,6 +1583,37 @@ mod on_linux {
         assert!(marker.exists(), "the program ran after resume");
     }
 
+    /// The wait for the program's start, on a runtime built without the IO driver, panics as tokio does whether
+    /// the released child has started its program already (it has exited) or not (it is stopped). It needs no
+    /// time driver.
+    ///
+    /// Mutant: `program_started` does not ask for the driver (the started row answers).
+    #[skuld::test]
+    fn the_wait_for_the_program_is_refused_without_io_whether_or_not_it_started() {
+        use crate::tokio::wait::wait_drivers_tests::LACKING;
+
+        let rt = runtime();
+        for lacking in LACKING.iter().filter(|lacking| !lacking.io) {
+            for started in [true, false] {
+                let (_dir, marker) = marker();
+                let (held, pidfd) = held_and_stopped(&rt, &mut touch(&marker));
+                let SuspendedChild { child, hold, .. } = held;
+                let wait = crate::child::suspended::platform::release(&child.inner, hold).expect("the release");
+                if started {
+                    signal(&pidfd, libc::SIGCONT);
+                    crate::test_child::wait_until_zombie(child.pid());
+                }
+
+                let case = format!("program_started, started: {started}");
+                lacking.assert_refuses(&case, super::super::program_started(wait));
+
+                assert_eq!(marker.exists(), started);
+                child.inner.kill().expect("kill the child");
+                child.inner.wait().expect("reap the child");
+            }
+        }
+    }
+
     /// Outside any runtime, the wait for the held child's `execve` blocks the calling thread, and the
     /// resume succeeds: the hook continues the child at the block.
     ///

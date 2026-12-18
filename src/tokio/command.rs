@@ -263,14 +263,13 @@ impl Command {
     ///
     /// # Runtime
     ///
-    /// Must be called from within a Tokio runtime, and one with the IO driver enabled (the default
-    /// `#[tokio::main]` / `#[tokio::test]`, or a builder with `enable_io()`/`enable_all()`) for the
-    /// child's waits and pipes. Called outside any runtime, `spawn` returns
-    /// [`Error::Io`](crate::error::Error::Io). `spawn` itself does not need the IO driver: on a
-    /// runtime built without it, the child starts, and on Unix its first wait panics if the child
-    /// is still running (the wait registers it with the reactor: IO on Linux, signal on macOS), as
-    /// taking a pipe does on any platform. tokio exposes no way to preflight
-    /// the driver, so the panic cannot be turned into a typed error.
+    /// Must be called from within a Tokio runtime, and one with the drivers enabled that the child's
+    /// pipes (IO) and, on Unix, its waits (IO and time) need: the default `#[tokio::main]` /
+    /// `#[tokio::test]`, or a builder with `enable_all()`. Called outside any runtime, `spawn` returns
+    /// [`Error::Io`](crate::error::Error::Io). `spawn` itself needs no driver: on a runtime built
+    /// without one, the child starts, and on Unix its first wait panics, whether or not the child has
+    /// exited, as taking a pipe does on any platform without the IO driver. tokio has no query for a
+    /// driver, only its panic, so this is no typed error.
     /// `status`/`output`/`read` and the [`run`](crate::tokio::run)/[`run_line`](crate::tokio::run_line)
     /// free functions spawn eagerly, so the same applies to them.
     ///

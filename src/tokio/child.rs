@@ -283,6 +283,12 @@ impl Child {
     ///
     /// Closes the stdin pipe first if it was not taken, so a child that reads stdin to EOF can
     /// exit. That includes a stdin that is a merge target.
+    ///
+    /// # Runtime
+    ///
+    /// On Unix it needs a runtime with the IO **and** time drivers enabled (the `#[tokio::main]` /
+    /// `#[tokio::test]` defaults), on every call: missing either, tokio panics, also when the child has
+    /// already exited. On Windows the wait holds no thread and needs neither.
     pub async fn wait(&mut self) -> Result<ExitStatus, Error> {
         drop(self.inner.pipes.remove(&Fd::STDIN));
         self.inner.wait_async().await
@@ -361,8 +367,9 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO driver enabled, and on Windows
-    /// the watch of a member or of a Job holds no thread.
+    /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, and on
+    /// Windows the watch of a member or of a Job holds no thread. Where they are missing the panic comes
+    /// after the kill was sent.
     pub async fn kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
         self.kill_tree_after("kill_tree", None).wait_async(None).await
@@ -443,6 +450,12 @@ impl Child {
     /// awaits a broadcast from a thread the leaf owns, started by the first wait that blocks and
     /// joined when the child is dropped; Windows awaits waits on the job's members (job objects have no
     /// pollable handle), which a dropped future releases. No wait occupies the blocking pool.
+    ///
+    /// # Runtime
+    ///
+    /// As [`wait`](Self::wait): on Unix it needs a runtime with the IO **and** time drivers enabled, also
+    /// when the tree has already drained, and on Windows neither. A call that answers `Unsupported`
+    /// needs none.
     pub async fn wait_tree(&self) -> Result<crate::containment::TreeDrain, Error> {
         let drain = self.inner.tree.wait_drained_async(None).await?;
         if self.inner.root_report_follows(drain)? {
@@ -458,6 +471,10 @@ impl Child {
     /// deadline; on Windows the wait answers from the job's list as of its last look, in which a
     /// member that has just exited can still appear. The limits stated at
     /// [`Child::wait_tree`](crate::Child::wait_tree) hold.
+    ///
+    /// # Runtime
+    ///
+    /// As [`wait_tree`](Child::wait_tree), also for a zero `timeout`.
     pub async fn wait_tree_timeout(
         &self,
         timeout: std::time::Duration,
