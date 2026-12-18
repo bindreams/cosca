@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use rustix::io::Errno;
+use rustix::process::Pid;
 
 use super::{Question, Shown, Target};
 use crate::error::{first_os_code, Error};
@@ -438,6 +439,71 @@ fn a_process_that_ended_during_the_look_is_neither_named_nor_counted() {
         .on_read("41/stat", Ok(&stat("X", PF_EXITING, 0)))
         .on_pidfd_open_after_reads(PID, "41/stat", 1, Err(Errno::SRCH));
     assert_left_out(look(&released));
+}
+
+/// Where `pidfd_open` is refused there is no identity, and `kill(pid, 0)` says whether the pid is still held.
+/// `hidepid` answers the reads of a live process as those of one that is gone.
+///
+/// Mutants: do not ask; no identity means ended; ask only when `41/stat` cannot be read.
+#[skuld::test]
+fn without_an_identity_a_process_is_left_out_only_when_no_process_has_its_pid() {
+    let released = stat("X", PF_EXITING, 0);
+    for refusal in [Errno::PERM, Errno::NOSYS, Errno::MFILE] {
+        for (listing, main_stat, while_held) in [
+            (libc::ENOENT, Err(libc::ENOENT), assert_changed as fn(Look)),
+            (libc::ESRCH, Err(libc::ESRCH), assert_changed),
+            (libc::ENOENT, Ok(released.as_slice()), assert_changed),
+            (libc::EACCES, Err(libc::EACCES), assert_refused),
+        ] {
+            for (kill, counted) in [
+                (Err(Errno::SRCH), assert_left_out as fn(Look)),
+                (Ok(()), while_held),
+                (Err(Errno::PERM), while_held),
+            ] {
+                let kernel = process(&[PID])
+                    .on_pidfd_open(PID, Err(refusal))
+                    .on_tids(PID, Err(listing))
+                    .on_read("41/stat", main_stat)
+                    .on_signal_probe(Pid::from_raw(PID as i32).expect("a pid"), kill);
+                counted(look(&kernel));
+            }
+        }
+    }
+}
+
+/// The real kernel's answers about a pid above `PID_MAX_LIMIT`, with `pidfd_open` refused.
+///
+/// Mutant: do not ask `kill(pid, 0)`.
+#[skuld::test]
+fn a_pid_no_process_has_is_not_counted_where_pidfd_open_is_refused() {
+    let unheld = i32::MAX as u32;
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(unheld, Err(Errno::PERM));
+    let question = Question {
+        kernel: &kernel,
+        dir: HostKernel.open_proc().expect("/proc opens"),
+        pids: Vec::new(),
+        target: target(),
+    };
+    assert_left_out(question.look(unheld));
+}
+
+/// Every table was read and none has the file, then the threads cannot be listed again.
+///
+/// Mutants: a second listing that fails says nothing; it is always a change; it is always a refusal.
+#[skuld::test]
+fn a_second_listing_of_the_threads_that_fails_counts_the_process() {
+    let listed_again = |errno| one_thread(&[]).on_tids_after(PID, 1, Err(errno));
+    for errno in [libc::EACCES, libc::EPERM, libc::EMFILE] {
+        assert_refused(look(&listed_again(errno)));
+    }
+    for errno in [libc::ENOENT, libc::ESRCH] {
+        assert_changed(look(&listed_again(errno)));
+
+        let gone = listed_again(errno)
+            .on_read("41/stat", Err(errno))
+            .on_pidfd_open_after_reads(PID, "41/stat", 1, Err(Errno::SRCH));
+        assert_left_out(look(&gone));
+    }
 }
 
 /// What the real kernel shows of a process that exited and has not been reaped, and of this one, which runs.

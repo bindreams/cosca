@@ -29,7 +29,9 @@ use self::shown::{Mounts, Shown};
 use super::{proved, Holder, Look};
 use crate::error::{Error, Report};
 use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_state, PF_EXITING, PF_KTHREAD};
-use crate::identity::{read_own, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId};
+use crate::identity::{
+    read_own, signal_says_no_such_process, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId,
+};
 use crate::identity::{RawPid, ReadFailure, Resolved};
 
 const SCAN: ProcScan = ProcScan {
@@ -138,6 +140,9 @@ impl<'k> Question<'k> {
                 match (before, self.identity(pid)) {
                     (_, Resolved::Gone) => Look::NotUsing,
                     (Some(before), Resolved::Found(after)) if before != after => Look::NotUsing,
+                    // Where `pidfd_open` is refused. `/proc` cannot say it: `hidepid` answers for a live
+                    // process as for one that is gone.
+                    (_, Resolved::Unknown) if signal_says_no_such_process(self.kernel, pid) => Look::NotUsing,
                     _ if unfinished == SearchOutcome::Changed => Look::Changed,
                     _ => Look::Refused,
                 }
