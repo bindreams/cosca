@@ -395,8 +395,8 @@ path = "tests/windows_suspended.rs"
 harness = false
 
 [[test]]
-name = "macos_suspended"
-path = "tests/macos_suspended.rs"
+name = "suspended"
+path = "tests/suspended.rs"
 harness = false
 
 [[test]]

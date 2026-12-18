@@ -32,7 +32,8 @@ mod platform;
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
 /// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
-/// Linux the held child never runs its program.
+/// Linux the held child exits without running its program; one stopped at that moment is left to its
+/// process group, as on macOS, and never runs its program either.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,

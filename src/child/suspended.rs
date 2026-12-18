@@ -66,7 +66,8 @@ pub enum Suspension {
 ///
 /// If this process dies while the child is frozen, what happens to the child is what the child's
 /// containment gives, and on macOS its process group (see [`Command::spawn_suspended_with`]). On
-/// Linux the held child never runs its program.
+/// Linux the held child exits without running its program; one stopped at that moment is left to its
+/// process group, as on macOS, and never runs its program either.
 #[derive(Debug)]
 pub struct SuspendedChild {
     child: Child,
@@ -159,12 +160,26 @@ impl Command {
     /// environment, directory, descriptors and signal dispositions, mask and pending signals that
     /// `spawn` gives it.
     ///
-    /// **If this process dies while the child is held, the child never runs its program.**
+    /// **If this process dies while the child is held, the child exits before its `execve`, under
+    /// every containment and whatever its `SIGHUP` disposition: its program never runs.**
     ///
     /// A signal sent to a held child acts as it would on the program at its first instruction: one
     /// whose default ends a process ends it, even if this process catches it. A held child that ends
     /// so fails `resume`. A held child that something stops (`SIGSTOP`, or `SIGTSTP` from a terminal)
     /// holds `spawn_suspended_with`, or `resume`, until it is continued.
+    ///
+    /// A held child stopped when this process dies sees that death only once continued. Its process
+    /// group decides, as on macOS:
+    ///
+    /// - **A group this death orphans** is sent `SIGHUP` and `SIGCONT` by the kernel: the child dies
+    ///   of the `SIGHUP`, or, ignoring it, is continued and exits. That is the child's own group (a
+    ///   [`Strongest`] or [`BestEffort`] root), or the group it shares with this process (a
+    ///   [`TreeWalk`] root, no containment) when this process was what tied that group to its
+    ///   session.
+    /// - **A session of its own** (a [`Session`] root), or **a shared group that another member still
+    ///   ties to its session**, is sent nothing. The child **stays stopped until someone continues or
+    ///   kills it**; continued, it exits without running its program. Its recorded
+    ///   [`id`](SuspendedChild::id) names it.
     ///
     /// A held child is a copy-on-write image of this process: its memory grows with every page this
     /// process writes while it is held.

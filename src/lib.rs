@@ -192,6 +192,14 @@
 //!   earlier read answered is kept. An elevated command's front is checked at spawn the same way: a
 //!   `/proc` that fails too refuses the spawn, [`Error::Unsupported`](error::Error::Unsupported) naming
 //!   both.
+//! - A held spawn ([`Command::spawn_suspended_with`] on Linux) also needs `pidfd_open` of this
+//!   process and `/proc` (through `openat2`), which a refusal makes
+//!   [`Error::Unsupported`](error::Error::Unsupported) with no child made. Its child then calls,
+//!   under the spawning thread's seccomp filter, `openat2`, `getdents64`, `fcntl`, `lseek`, `pipe2`,
+//!   `sendmsg`, `dup3`, `poll` and `recv`. A refused `openat2` there is
+//!   [`Error::Unsupported`](error::Error::Unsupported) too, any other refused call is
+//!   [`Error::Io`](error::Error::Io) naming the call, and a filter that kills the child fails the
+//!   spawn as for a child that died before its `execve`: not started, the program never run.
 //! - The elevation shim (`cosca::init_helpers`) runs on Linux. macOS has no shim; `init_helpers` reports that
 //!   and does not start the program. Windows has none. It needs `/proc` mounted: it reaches cosca's socket through
 //!   `/proc/thread-self/fd`. Without it the shim refuses, saying so, and the program is not started.
