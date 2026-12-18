@@ -1,6 +1,6 @@
 //! The grow loop: `collect_pids` driven with synthetic `fill`/`allocate` seams.
 
-use super::super::{allocate_pids, collect_pids, PidBuffer};
+use super::super::{allocate_pids, collect_pids, list_until_uncut, Filled, PidBuffer};
 
 /// A kernel holding `total` pids that fills whatever buffer it is handed and reports how
 /// many it wrote — the real `proc_listallpids` contract, including its silence about
@@ -49,6 +49,22 @@ fn a_failing_fill_is_an_error_not_a_short_list() {
     )
     .expect_err("a denied fill must not look like an empty process table");
     assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+}
+
+/// A list the kernel cut short has no pid 0, which it lists last among the processes whose exit has not
+/// begun. The first answer here is such a cut; only the second may be returned, and only two were taken.
+#[skuld::test]
+fn a_listing_without_the_kernels_process_is_taken_again() {
+    let mut script = [vec![9, 8], vec![9, 8, 1, 0]].into_iter();
+    let mut taken = 0;
+    let listed = list_until_uncut(|| {
+        taken += 1;
+        let pids = script.next().expect("a list was taken that the script does not hold");
+        Ok(Filled { pids, rounds: 1 })
+    })
+    .expect("the second list is whole");
+    assert_eq!(listed.pids, [9, 8, 1, 0], "a list without pid 0 must not be returned");
+    assert_eq!(taken, 2, "the cut list is taken again, once");
 }
 
 /// Proves the size-argument refusal without ever allocating - the ROUND-1 case:

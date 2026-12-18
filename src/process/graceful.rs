@@ -67,9 +67,10 @@ impl Process {
     ///
     /// **`Ok` means every member the walk killed has exited**, and so has the root: the call waits
     /// for each, with no deadline. A member forked after the walk's snapshot is not seen, and a parent
-    /// that exits during the call, the root included, hides its children from the walk. On Linux
-    /// below 6.9 a member that was killed and reaped, and whose pid was taken again within its own
-    /// start tick, is waited for in its successor's place. A member whose exit cannot be observed is
+    /// that exits during the call, the root included, hides its children from the walk. On macOS a
+    /// member whose own exit had begun before the snapshot may not be seen either: it needs no kill.
+    /// On Linux below 6.9 a member that was killed and reaped, and whose pid was taken again within
+    /// its own start tick, is waited for in its successor's place. A member whose exit cannot be observed is
     /// an [`Error::Unassessable`] naming it, returned once the others have been waited for. [`send_kill_tree`](Process::send_kill_tree) only sends.
     /// A caller that cannot wait without a bound uses [`kill_tree_timeout`](Process::kill_tree_timeout).
     pub fn kill_tree(&self) -> Result<(), Error> {

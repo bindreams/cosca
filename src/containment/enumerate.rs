@@ -17,9 +17,9 @@ mod backend;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 compile_error!("cosca::containment::enumerate is implemented only for Windows, Linux, and macOS");
 
-/// A `(pid, ppid)` pair for every currently-listable process. Best-effort: a
-/// process that vanishes mid-snapshot is simply absent. Only pid/ppid are read;
-/// each candidate's high-res start token is resolved later via `ProcessId::of`.
+/// A `(pid, ppid)` pair for every currently-listable process (on macOS, see `Kernel::pids` for what
+/// may be left out). Best-effort: a process that vanishes mid-snapshot is simply absent. Only pid/ppid
+/// are read; each candidate's high-res start token is resolved later via `ProcessId::of`.
 ///
 /// # Errors
 ///

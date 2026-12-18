@@ -41,10 +41,11 @@ pub(crate) trait Kernel: Sync {
     /// watch, reap waiter, tracer arm) goes here.
     fn subscribe(&self, kq: &Kqueue, what: Subscription) -> io::Result<()>;
 
-    /// `proc_listallpids`: every pid the kernel lists, in one answer. The sizing call, the fill and the
-    /// growth of the buffer until the kernel reports fewer pids than it holds are steps of the real
-    /// kernel's read, behind this one. The list holds the pids as the kernel gave them, the kernel
-    /// process's (not positive) included.
+    /// `proc_listallpids`: the kernel's list of every pid, in one answer. The sizing call, the fill, the
+    /// growth of the buffer until the kernel reports fewer pids than it holds, and a new listing when the
+    /// kernel cut one short are steps of the real kernel's read, behind this one. Every process whose exit
+    /// had not begun is in it; a zombie or an exiting process may be missing. The list holds the pids as
+    /// the kernel gave them, the kernel process's (not positive) included.
     fn pids(&self) -> io::Result<Vec<libc::c_int>>;
 
     /// `proc_listpids(PROC_PGRP_ONLY, pgid)`: every pid the kernel lists in process group `pgid`, a
