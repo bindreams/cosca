@@ -679,8 +679,8 @@ fn an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_ex
 }
 
 /// A `requires` precondition: this process holds an elevated token, so an `elevate()` spawn is
-/// already-elevated and raises no UAC prompt. An unelevated process leaves the test unavailable, and the
-/// spawn is never made.
+/// already-elevated and raises no UAC prompt. An unelevated process leaves the test ignored; skuld runs its
+/// body all the same when ignored tests are included, so the body checks this again before it spawns.
 #[cfg(windows)]
 fn elevated_token() -> Result<(), String> {
     cosca::elevation::is_elevated()
@@ -699,6 +699,7 @@ fn elevated_token() -> Result<(), String> {
 /// elevated route loses `close_fds()` (the byte arrives).
 #[skuld::test(requires = [elevated_token])]
 fn an_unlisted_inheritable_handle_does_not_reach_an_already_elevated_close_fds_child() {
+    elevated_token().expect("this test must run elevated: from an unelevated caller it would raise a UAC prompt");
     let (mut reader, writer) = common::inheritable_pipe();
     let value = std::os::windows::io::AsRawHandle::as_raw_handle(&writer) as usize;
     let mut c = common::command(common::Console::Hidden);
