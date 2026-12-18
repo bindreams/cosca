@@ -188,6 +188,40 @@ fn cgroup_a_sweep_whose_traversal_fails_removes_what_it_found_then_fails(#[fixtu
     );
 }
 
+/// A sweep whose traversal failed, and whose removal then fails too, fails with the traversal's
+/// `errno`, the first met. Mutant: "the removal's error replaces the traversal's".
+#[skuld::test]
+fn cgroup_a_sweep_whose_traversal_and_removal_fail_answers_the_traversal_error(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("sweep-fails-twice");
+    scratch.make("a/x");
+    scratch.make("b");
+    let leaf = LeafDir::open_for_test(scratch.path());
+    // The traversal cannot list `b`; then, at the first removal, the open of `a/x`'s parent fails.
+    let failing = std::rc::Rc::new(std::cell::RefCell::new(Some(fail_walk_step(
+        "./b",
+        WalkStep::List,
+        libc::EACCES,
+    ))));
+    let _hook = set_before_sweep_remove({
+        let failing = std::rc::Rc::clone(&failing);
+        move |path| {
+            if path == Path::new("./a/x") {
+                // The old guard's drop clears the fault, so it goes before the new one is armed.
+                drop(failing.borrow_mut().take());
+                *failing.borrow_mut() = Some(fail_walk_step("./a", WalkStep::Open, libc::EIO));
+            }
+        }
+    });
+    let swept = leaf.remove_children();
+    failing.borrow_mut().take();
+    assert_eq!(
+        swept.as_ref().map_err(std::io::Error::raw_os_error),
+        Err(Some(libc::EACCES)),
+        "{swept:?}"
+    );
+    assert!(scratch.path().join("a/x").exists(), "the removal stopped at `a/x`");
+}
+
 /// A root that is gone has nothing to remove: `Ok(0)`, whichever step found it gone. Mutant: "a gone
 /// root fails the sweep".
 #[skuld::test]
@@ -210,9 +244,9 @@ fn cgroup_a_sweep_of_a_gone_root_removes_nothing(#[fixture(cgroup)] _group: &Gro
     assert!(scratch.path().join("a").exists());
 }
 
-/// `openat2` never answers `ENODEV` for a removal (measured on 6.12), so an `ENODEV` from the
-/// sweep's open of its root, or of a cgroup's parent before the removal, fails the sweep with it:
-/// no removal is taken for one. Mutant: "the sweep's opens count `ENODEV` as gone".
+/// An `ENODEV` from the sweep's open of its root, or of a cgroup's parent before the removal, fails
+/// the sweep with it: no removal is taken for one. Mutant: "the sweep's opens count `ENODEV` as
+/// gone".
 #[skuld::test]
 fn cgroup_a_sweep_whose_open_answers_enodev_fails(#[fixture(cgroup)] _group: &Group) {
     let scratch = Scratch::new("sweep-open-enodev");

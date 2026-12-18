@@ -3780,9 +3780,8 @@ fn cgroup_terminate_sends_a_member_its_sigterm(#[fixture(cgroup)] _group: &Group
     result.expect("terminate");
 }
 
-/// `terminate` signals a member in a cgroup under the leaf, as `cgroup.kill` reaches it. The member
-/// ends at its stdin's EOF after the call, so only a `SIGTERM` sent shows as its death by that signal.
-/// Mutant: "the listing reads only the leaf's own `cgroup.procs`".
+/// `terminate` signals a member in a cgroup under the leaf, as `cgroup.kill` reaches it. Mutant:
+/// "the listing reads only the leaf's own `cgroup.procs`".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_terminate_signals_a_member_in_a_cgroup_under_the_leaf(#[fixture(cgroup)] _group: &Group) {
@@ -3897,9 +3896,8 @@ fn cgroup_terminate_walks_past_a_cgroup_under_the_leaf_it_cannot_list(#[fixture(
 /// A cgroup under the leaf whose `cgroup.procs` cannot be read is still walked under: a member in a
 /// cgroup under it gets its `SIGTERM`, and the call answers `Unassessable` with that read's `errno`.
 /// The read fails for real: `a`'s write-only `cgroup.kill` is bind-mounted over its `cgroup.procs`,
-/// whose read then fails with `EINVAL` (measured on Linux 6.12, as root). The thread has its own
-/// mount namespace, in which it makes the leaf; the mount is gone with the thread. Mutant: "the walk
-/// passes over what is under a cgroup whose `cgroup.procs` it cannot read".
+/// whose read then fails with `EINVAL` (measured on Linux 6.12, as root). Mutant: "the walk passes
+/// over what is under a cgroup whose `cgroup.procs` it cannot read".
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn cgroup_terminate_walks_under_a_cgroup_whose_procs_it_cannot_read(#[fixture(cgroup)] _group: &Group) {

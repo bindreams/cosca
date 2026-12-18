@@ -249,15 +249,15 @@ fn a_leaf_that_cannot_be_held_fails_strongest_and_leaves_no_leaf() {
     assert!(left_in(&root.path().join("own")).is_empty(), "the leaf is removed");
 }
 
-/// A host that refuses `openat2` (`ENOSYS` before 5.6 or under a seccomp filter, `EPERM` under
-/// one) offers no cgroup: every step past the leaf's creation, its removal included, goes through
-/// it. The hold of the new leaf is the setup call that finds out: `Strongest` gets a process group,
-/// and the leaf it made is removed. The error a cgroup that was asked for would get is
-/// `Unsupported` naming `openat2`. Mutants: "the leaf is held with plain `openat`" (a leaf is made
-/// and kept); "a refused hold fails the spawn"; "the leaf is left behind".
+/// A host that refuses `openat2` (`ENOSYS` before 5.6 or under a seccomp filter, `EPERM` or
+/// `ENODEV` under one) offers no cgroup: every step past the leaf's creation, its removal
+/// included, goes through it. The hold of the new leaf is the setup call that finds out:
+/// `Strongest` gets a process group, and the leaf it made is removed. The error a cgroup that was
+/// asked for would get is `Unsupported` naming `openat2`. Mutants: "the leaf is held with plain
+/// `openat`" (a leaf is made and kept); "a refused hold fails the spawn"; "the leaf is left behind".
 #[skuld::test]
 fn a_refused_openat2_offers_no_cgroup_for_strongest_and_leaves_no_leaf() {
-    for errno in [libc::ENOSYS, libc::EPERM] {
+    for (errno, _) in crate::test_seccomp::OPENAT2_REFUSALS {
         let root = tempfile::tempdir().expect("tempdir");
         crate::containment::cgroup::fault::set_force_leaf_open_failure(errno);
 

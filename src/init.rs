@@ -28,7 +28,8 @@ static HELPERS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// is started with it set never runs as the program: it plays the role the value names, or, for a role
 /// this build does not have or arguments the role cannot use, writes one line to stderr and exits
 /// with an error code. Every line a helper writes while it plays its role begins `<name>: started with
-/// __COSCA_HELPER=<value>: `, so a person who finds a program exiting learns why. Its arguments are the role's data and are read only once the variable has said so.
+/// __COSCA_HELPER=<value>: `. Its arguments are the role's data and are read only once the variable has
+/// said so.
 ///
 /// A program's own arguments never decide it: a program whose first argument is `--cosca-ctrl-proxy` or
 /// `--cosca-elevation-shim=1` runs as itself.

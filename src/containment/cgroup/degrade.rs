@@ -49,12 +49,14 @@ pub(crate) enum LeafError {
     },
     /// The new leaf could not be held: the host refuses `openat2`, which every later step on the
     /// leaf needs, its removal included. Such a host offers no cgroup. The leaf is removed.
-    #[error("could not hold the leaf cgroup {}", path.display())]
+    #[error("could not hold the leaf cgroup {}: {requirement}", path.display())]
     HoldLeafDir {
         path: PathBuf,
-        /// [`Error::Unsupported`](crate::error::Error::Unsupported) naming `openat2`.
+        /// What cosca requires of the kernel, naming `openat2` and its errno.
+        requirement: String,
+        /// The errno `openat2` answered.
         #[source]
-        source: crate::error::Error,
+        source: io::Error,
     },
     /// The leaf exists but exposes no `cgroup.kill`, so there is no atomic, fork-proof kill
     /// and the mechanism would not be what `Containment::CgroupV2` promises.
@@ -102,7 +104,16 @@ impl LeafError {
     pub(crate) fn into_containment(self) -> crate::error::Error {
         let detail = format!("cgroup v2: {self}");
         let source = match self {
-            LeafError::HoldLeafDir { source, .. } => return source,
+            LeafError::HoldLeafDir {
+                requirement, source, ..
+            } => {
+                return crate::error::Error::Unsupported {
+                    op: "holding a cgroup leaf".to_owned(),
+                    platform: "linux",
+                    detail: requirement,
+                    source: Some(std::sync::Arc::new(crate::error::Error::Io(source))),
+                }
+            }
             LeafError::ReadProcSelfCgroup(source)
             | LeafError::OpenOwnCgroup { source, .. }
             | LeafError::CreateLeafDir { source, .. }

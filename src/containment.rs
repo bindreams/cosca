@@ -231,11 +231,12 @@ pub enum ContainMode {
     ///   `EROFS`) when the own cgroup is opened, the leaf is made, or the leaf's `cgroup.procs` is
     ///   opened, or an own cgroup its mount does not show) gets a process group, with no error; so
     ///   does a host whose new leaf has no `cgroup.kill` (a kernel before Linux 5.14), or that
-    ///   refuses the `openat2` that holds the new leaf, and the leaf is removed. Every other failure fails the spawn: a limit such as `cgroup.max.depth`,
-    ///   the inotify watch, and the child's own placement write, whose failure stops the child
-    ///   before `exec`. A child whose placement the spawn cannot learn (its status channel cannot
-    ///   be read) is not trusted to be in its leaf: the spawn fails as [`Error::MayHaveStarted`],
-    ///   with the child torn down and the leaf killed through.
+    ///   refuses the `openat2` that holds the new leaf, and the leaf is removed. Every other
+    ///   failure fails the spawn: a limit such as `cgroup.max.depth`, the inotify watch, and the
+    ///   child's own placement write, whose failure stops the child before `exec`. A child whose
+    ///   placement the spawn cannot learn (its status channel cannot be read) is not trusted to be
+    ///   in its leaf: the spawn fails as [`Error::MayHaveStarted`], with the child torn down and
+    ///   the leaf killed through.
     /// - **macOS:** the inherited-fd marker, always offered. A failure to install it fails the
     ///   spawn. An explicit [`Session`](ContainMode::Session) or [`TreeWalk`](ContainMode::TreeWalk)
     ///   installs the marker too, and degrades when it fails.

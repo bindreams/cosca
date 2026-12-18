@@ -99,6 +99,35 @@ fn a_strongest_spawn_on_a_host_with_a_delegated_cgroup_gets_a_leaf(#[fixture(cgr
     assert!(marker.exists(), "the program ran");
 }
 
+/// A host with a delegated cgroup whose `openat2` a seccomp filter refuses offers no cgroup: the
+/// leaf's hold is refused, so a `Strongest` spawn gets a process group, not an error, the program
+/// runs, and the leaf made before the hold is removed (the `cgroup` group's end-of-test check).
+/// Only the spawn runs on the filtered thread. Mutants: "a refused hold fails the spawn"; "the leaf
+/// is left behind".
+#[skuld::test]
+fn a_strongest_spawn_whose_openat2_is_refused_gets_a_process_group(#[fixture(cgroup)] _group: &Group) {
+    for (errno, name) in crate::test_seccomp::OPENAT2_REFUSALS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let mut cmd = writes_marker(&marker, ContainMode::Strongest);
+
+        let spawned = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::test_seccomp::deny_openat2_on_this_thread(errno);
+                    cmd.spawn()
+                })
+                .join()
+                .expect("the filtered thread")
+        });
+
+        let child = spawned.unwrap_or_else(|e| panic!("{name}: a process group, not an error: {e}"));
+        assert_eq!(child.containment(), Containment::ProcessGroup, "{name}");
+        child.wait().expect("wait");
+        assert!(marker.exists(), "{name}: the program ran");
+    }
+}
+
 /// A host that offers no cgroup this process can use is a process group for a `Strongest` spawn,
 /// not an error, and the program runs. The own cgroup is one the mount does not show (the setup
 /// call answers `ENOENT`, whoever runs it), in a directory standing for the cgroup filesystem, so

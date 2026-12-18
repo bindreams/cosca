@@ -1,6 +1,6 @@
 use std::os::fd::AsRawFd;
 
-use super::{fd_path, id_of_handle, CreateError, LeafDir};
+use super::{fd_path, id_of_handle, CreateError, LeafDir, Openat2Failure};
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 
@@ -62,7 +62,7 @@ fn a_leaf_that_cannot_be_held_after_its_mkdir_is_removed() {
         "the seam must be consumed"
     );
     assert!(
-        matches!(err, CreateError::Hold(rustix::io::Errno::MFILE)),
+        matches!(err, CreateError::Hold(Openat2Failure::Other(rustix::io::Errno::MFILE))),
         "got {err:?}"
     );
     assert!(

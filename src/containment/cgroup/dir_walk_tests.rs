@@ -340,10 +340,8 @@ fn cgroup_a_walk_of_a_root_gone_at_any_step_cannot_tell(#[fixture(cgroup)] _grou
     }
 }
 
-/// `openat2` answers `ENOENT` for a removed cgroup and for any name under a removed one, never
-/// `ENODEV` (measured on 6.12), and its refusal table calls `ENODEV` a refusal. So an `ENODEV` from
-/// the walk's open of a cgroup is no removal: `Unknown`, with its `errno`, where a gone cgroup is
-/// skipped. Mutant: "the open counts `ENODEV` as gone".
+/// An `ENODEV` from the walk's open of a cgroup is no removal: `Unknown`, with its `errno`. Mutant:
+/// "the open counts `ENODEV` as gone".
 #[skuld::test]
 fn cgroup_a_walk_open_that_answers_enodev_cannot_tell(#[fixture(cgroup)] _group: &Group) {
     let scratch = Scratch::new("walk-open-enodev");
@@ -512,6 +510,104 @@ fn cgroup_a_walk_that_fails_after_entries_were_queued_visits_them(#[fixture(cgro
         Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// An entry of a listing whose type cannot be told (its `statat` fails) is passed over and the walk
+/// goes on: a later sibling's cgroup is `Found`, and one under the entry, or nowhere, is `Unknown`
+/// with that `errno`. The failure is said at debug, naming the cgroup listed. Mutants: "an entry
+/// whose type cannot be told ends the walk"; "its failure is dropped"; "it is kept unsaid".
+#[skuld::test]
+fn cgroup_a_walk_passes_over_an_entry_whose_type_it_cannot_tell(#[fixture(cgroup)] _group: &Group) {
+    crate::log_capture::install();
+    let scratch = Scratch::new("walk-is-dir");
+    let ids = [id_at(&scratch.make("isdir-p/a/x")), id_at(&scratch.make("isdir-p/b/x"))];
+    let root = scratch.fd();
+    // The walk lists `isdir-p` in `read_dir`'s order: the first of `a` and `b` fails, and the other
+    // is the later sibling.
+    let names: Vec<_> = std::fs::read_dir(scratch.path().join("isdir-p"))
+        .expect("list `isdir-p`")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    let first = names
+        .iter()
+        .find(|n| *n == "a" || *n == "b")
+        .expect("`a` or `b` is listed")
+        .to_string_lossy()
+        .into_owned();
+    let (failed, later) = if first == "a" {
+        (ids[0], ids[1])
+    } else {
+        (ids[1], ids[0])
+    };
+    let at = format!("./isdir-p/{first}");
+    let arm = || fail_walk_step(&at, WalkStep::IsDir, libc::EIO);
+
+    let mark = crate::log_capture::mark();
+    let walked = {
+        let _failing = arm();
+        find_descendant(root.as_fd(), later)
+    };
+    assert!(matches!(walked, Walked::Found), "{names:?}: {walked:?}");
+    assert_eq!(
+        crate::log_capture::levels_since(mark, "cgroup v2: ./isdir-p:"),
+        vec![log::Level::Debug],
+        "{names:?}"
+    );
+    for sought in [failed, 1] {
+        let _failing = arm();
+        match find_descendant(root.as_fd(), sought) {
+            Walked::Unknown(e) => assert_eq!(e.raw_os_error(), Some(libc::EIO), "{names:?}: {e}"),
+            other => panic!("{names:?}: {other:?}"),
+        }
+    }
+}
+
+/// A cgroup that is not threaded and whose `cgroup.procs` answers `EOPNOTSUPP` is not listed: the
+/// listing fails with that `errno`, and still goes under it. Mutant: "any `EOPNOTSUPP` is an empty
+/// listing".
+#[skuld::test]
+fn cgroup_a_listing_fails_at_a_domain_cgroup_whose_procs_answer_eopnotsupp(#[fixture(cgroup)] _group: &Group) {
+    let scratch = Scratch::new("procs-eopnotsupp");
+    let under = id_at(&scratch.make("a/b"));
+    let root = scratch.fd();
+    let known = Swept::default();
+    let (_, failure) = {
+        let _failing = fail_walk_step("./a", WalkStep::Procs, libc::EOPNOTSUPP);
+        procs_under(root.as_fd(), &known)
+    };
+    let failure = failure.expect("`a` was not listed");
+    assert_eq!(failure.raw_os_error(), Some(libc::EOPNOTSUPP), "{failure}");
+    assert!(known.holds(under), "the listing went under `a`");
+}
+
+/// A threaded cgroup whose `cgroup.type` cannot be read fails the listing with its `cgroup.procs`'
+/// `EOPNOTSUPP`, not with the `cgroup.type` read's error. The read fails for real: `t`'s write-only
+/// `cgroup.kill` is bind-mounted over its `cgroup.type`, whose read then fails.
+/// Mutant: "the `cgroup.type` read's error replaces the `cgroup.procs` one".
+#[skuld::test]
+fn cgroup_a_listing_whose_type_read_fails_answers_the_procs_error(#[fixture(cgroup)] _group: &Group) {
+    let failure = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                enter_private_mount_ns();
+                let scratch = Scratch::new("type-read-fails");
+                let threaded = scratch.make("t");
+                std::fs::write(threaded.join("cgroup.type"), "threaded").expect("make `t` threaded");
+                let kind = rustix::fs::open(
+                    threaded.join("cgroup.type"),
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .expect("hold `t`'s cgroup.type");
+                let root = scratch.fd();
+                let _unreadable = BindOver::new(&threaded.join("cgroup.kill"), &kind);
+                procs_under(root.as_fd(), &Swept::default()).1
+            })
+            .join()
+            .expect("the listing thread")
+    });
+    let failure = failure.expect("`t` was not listed");
+    assert_eq!(failure.raw_os_error(), Some(libc::EOPNOTSUPP), "{failure}");
 }
 
 /// A cgroup behind a mount cannot be listed, so a walk that meets one cannot tell what is under

@@ -76,8 +76,8 @@ pub(crate) fn decimal<T: std::str::FromStr>(a: &[u8]) -> Option<T> {
 }
 
 /// Writes `<name>: started with __COSCA_HELPER=<value>: <args>` and a newline to stderr. The value is escaped
-/// (a newline is `\n`), so a line is always one line. Every line a process writes while playing `role` goes
-/// through here, whatever step of its run wrote it; the one that does not is [`unstarted_line`].
+/// (a newline is `\n`), so a line is always one line. A process not started in `role` writes through
+/// [`unstarted_line`].
 pub(crate) fn line(role: Role<'_>, args: Arguments<'_>) {
     write_line(
         role.name,
