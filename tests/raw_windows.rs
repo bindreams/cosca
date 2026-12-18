@@ -678,6 +678,45 @@ fn an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_ex
     assert_eq!(got, b"", "the child inherited the unlisted handle {value:x}");
 }
 
+/// A `requires` precondition: this process holds an elevated token, so an `elevate()` spawn is
+/// already-elevated and raises no UAC prompt. An unelevated process leaves the test unavailable, and the
+/// spawn is never made.
+#[cfg(windows)]
+fn elevated_token() -> Result<(), String> {
+    cosca::elevation::is_elevated()
+        .then_some(())
+        .ok_or_else(|| "this process holds no elevated token".into())
+}
+
+#[cfg(windows)]
+/// The `Command::spawn` of an `elevate()` and `close_fds()` command from an elevated process runs as
+/// an ordinary spawn on cosca's own route, and its child holds only what `cosca` lists: it reports
+/// `AlreadyElevated`, and an inheritable write end it was not handed does not reach it (the probe of
+/// `an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable`). The
+/// Windows CI runners hold an elevated token; the `elevation` lane's administrator does not, so
+/// this runs in the `Test (windows/...)` jobs.
+/// Mutants: the elevated route builds its child without the report; the command derived for the
+/// elevated route loses `close_fds()` (the byte arrives).
+#[skuld::test(requires = [elevated_token])]
+fn an_unlisted_inheritable_handle_does_not_reach_an_already_elevated_close_fds_child() {
+    let (mut reader, writer) = common::inheritable_pipe();
+    let value = std::os::windows::io::AsRawHandle::as_raw_handle(&writer) as usize;
+    let mut c = common::command(common::Console::Hidden);
+    c.args([common::testbin(), "write-handle", &format!("{value:x}")])
+        .close_fds()
+        .elevate();
+    let child = c.spawn().expect("spawn");
+    assert_eq!(
+        child.elevation().map(|report| report.via),
+        Some(cosca::elevation::ElevatedVia::AlreadyElevated)
+    );
+    drop(writer);
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut got).expect("read the pipe");
+    child.wait().unwrap();
+    assert_eq!(got, b"", "the child inherited the unlisted handle {value:x}");
+}
+
 #[cfg(windows)]
 /// A child end left inheritable after a spawn would reach any spawner in this process that passes
 /// `bInheritHandles` TRUE with no list. After one spawn per kind of child end
