@@ -2,7 +2,7 @@
 //! started as the helpers cosca starts a copy of the host program for, and tells the host's own code
 //! ([`helpers_initialized`]) that it has.
 //!
-//! The helpers are the elevation shim ([`elevation::shim`](crate::elevation::shim), Unix) and the
+//! The helpers are the elevation shim (`elevation::shim`, Unix) and the
 //! console-event proxy ([`stop::proxy`](crate::stop::proxy)). Each is told it is one by the environment
 //! variable [`role::HELPER_ENV`], and by nothing else.
 

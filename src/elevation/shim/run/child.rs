@@ -1,6 +1,6 @@
 //! Creating the program's process, Linux.
 //!
-//! The child is made by the spawn core ([`fork_exec`](crate::child::spawn::fork_exec)), on
+//! The child is made by the spawn core ([`fork_exec`]), on
 //! [`fork_with_pidfd`](crate::os_process::linux::fork::fork_with_pidfd); every signal and reap
 //! afterwards goes through its pidfd. The clone is [`CloneKind::Plain`]: the child waits on the shim
 //! (the release pipe below), which a vfork child must never do.

@@ -1,7 +1,7 @@
 //! Windows raw `CreateProcessW` spawn backend.
 //!
 //! [`spawn_raw`] is the entry point: it loads an `executable()` file
-//! independently of argv[0] (the case std cannot express on Windows), wiring the
+//! independently of `argv[0]` (the case std cannot express on Windows), wiring the
 //! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
 //! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
@@ -416,7 +416,7 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 /// `current_dir` completed, else that read. `process_cwd` is that read for an `Exact` program;
 /// [`find_in`] makes its own.
 ///
-/// A command with no program (neither setter, and no argv[0] or command-line first token) is
+/// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
 /// refused here, so `lpApplicationName` is never NULL. A NULL makes `CreateProcessW` search for
 /// the image itself, the calling process's current directory included: the binary-planting hole
 /// (CWE-426/427) this lookup closes.
@@ -430,7 +430,7 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 ///   process's cwd, from the same read, as `CreateProcessW` would complete it: no `PATH`, no `.exe`,
 ///   no existence check.
 /// - neither setter — a route here never implies either was called (it can be reached purely by
-///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies argv[0] or the command
+///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies `argv[0]` or the command
 ///   line's first token, and THAT is looked up as `Search` is.
 ///
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
@@ -570,7 +570,7 @@ fn set_inherit(h: HANDLE) -> Result<(), Error> {
 }
 
 /// Reject a `.bat`/`.cmd` program by the token that determines the loaded image: `executable()` or
-/// `raw_executable()` if set, else the argv[0] / command-line first token. Runs before resolution.
+/// `raw_executable()` if set, else the `argv[0]` / command-line first token. Runs before resolution.
 /// The shared gate refuses an interior NUL in the token too, first.
 pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
     let token = cmd.executable_path().map(PathBuf::from).or_else(|| program_token(cmd));
@@ -580,7 +580,7 @@ pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
     Ok(())
 }
 
-/// The program token (argv[0] / command-line first token) when `executable()` is unset. `None`
+/// The program token (`argv[0]` / command-line first token) when `executable()` is unset. `None`
 /// for no input, an empty argv, or a `commandline()` with no usable first token (see
 /// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input), which
 /// [`target_with`] refuses when `executable()` is unset too.
@@ -595,9 +595,9 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
     }
 }
 
-/// Build the child's command line, for a command [`target_with`] found a program for. argv[0] is
+/// Build the child's command line, for a command [`target_with`] found a program for. `argv[0]` is
 /// always the user's name (independent of the loaded `executable()`); each token is NUL-checked.
-/// `commandline()` is passed through verbatim (the OS parses argv[0] as its first token); `argv` is
+/// `commandline()` is passed through verbatim (the OS parses `argv[0]` as its first token); `argv` is
 /// joined via the MSVCRT quoter.
 fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     debug_assert!(

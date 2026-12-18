@@ -268,7 +268,7 @@ pub(crate) fn now() -> Instant {
 /// Remaining time until `deadline` (`None` = unbounded). Saturates to ZERO once past. Shared by
 /// the backends to recompute the per-syscall timeout after an `EINTR` retry.
 ///
-/// Reads the clock via [`now`], which honours [`test_clock`] in test builds.
+/// Reads the clock via [`now`], which honours `test_clock` in test builds.
 pub(crate) fn remaining(deadline: Option<Instant>) -> Option<Duration> {
     remaining_at(deadline, now())
 }
@@ -442,13 +442,13 @@ pub(crate) fn win32_timeout_ms(remaining: Option<Duration>) -> u32 {
 
 /// Run `round` until it yields `Some` or the real `deadline` has passed (`None` then). A `None`
 /// from a round is never trusted before the deadline: the remaining time is recomputed from
-/// `deadline` (on the test clock, see [`test_clock`]) immediately before every round, which must
+/// `deadline` (on the test clock, see `test_clock`) immediately before every round, which must
 /// arm its blocking call with it, and the loop goes round again. At least one round runs, so a
 /// deadline already past still polls once. `None` is unbounded. A round's `Err` ends
 /// the loop.
 ///
 /// Owns the frozen-clock advance: a round must not advance it itself. Under a frozen clock a
-/// round that follows one with no advance panics ([`test_clock::RoundCheck`]).
+/// round that follows one with no advance panics (`test_clock::RoundCheck`).
 #[cfg_attr(
     not(any(test, target_os = "linux", windows)),
     allow(
@@ -527,7 +527,7 @@ pub(crate) fn clamp_block(remaining: Duration) -> Duration {
 }
 
 /// The clamp [`win32_timeout_ms`] applies to a finite `remaining` (production:
-/// `WIN32_INFINITE - 1`); [`wait_clamp_seam`] lowers it so tests reach the re-arm path quickly.
+/// `WIN32_INFINITE - 1`); `wait_clamp_seam` lowers it so tests reach the re-arm path quickly.
 #[cfg_attr(
     not(any(test, windows)),
     allow(

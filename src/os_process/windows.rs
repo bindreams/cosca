@@ -1,5 +1,5 @@
 //! Windows: an [`OsProcess`] over a verified process handle. The handle pins the kernel object, so
-//! a pid reused after [`open`](super::open) can be neither signalled nor mistaken for the original.
+//! a pid reused after [`open_with`](super::open_with) can be neither signalled nor mistaken for the original.
 //!
 //! Opening asks for `PROCESS_QUERY_LIMITED_INFORMATION` and for `SYNCHRONIZE` and `PROCESS_TERMINATE`,
 //! and drops each of the two that the process refuses. Without `SYNCHRONIZE` a look reads the exit

@@ -231,7 +231,7 @@ pub(crate) async fn wait_tree_drained_for_test(
 }
 
 /// The ONE call site for [`wait_tree_drained`]'s own "always unbounded" choice — shared with
-/// [`wait_tree_drained_for_test`].
+/// `wait_tree_drained_for_test`.
 #[cfg(all(feature = "tokio", target_os = "macos"))]
 async fn wait_tree_drained_watched(
     read_end: std::os::fd::BorrowedFd<'_>,
@@ -245,8 +245,8 @@ async fn wait_tree_drained_watched(
 /// threaded through to `drain_kqueue`.
 ///
 /// `armed`, if given, receives the raw fd of the kqueue this call just armed (test-only; see
-/// [`wait_tree_drained_for_test`]). That fd is valid only while this future is alive.
-/// `DrainOutcome::Declined` fires [`declined_hook::notify`] in test builds only.
+/// `wait_tree_drained_for_test`). That fd is valid only while this future is alive.
+/// `DrainOutcome::Declined` fires `declined_hook::notify` in test builds only.
 #[cfg(all(feature = "tokio", target_os = "macos"))]
 async fn wait_tree_drained_inner(
     read_end: std::os::fd::BorrowedFd<'_>,
@@ -326,7 +326,7 @@ pub(crate) async fn cgroup_wait_tree_drained(
     }
 }
 
-/// The members of `job` a system snapshot names ([`unsignalled_members_of`]), found on tokio's
+/// The members of `job` a system snapshot names ([`unsignalled_members_of`](super::windows::unsignalled_members_of)), found on tokio's
 /// blocking pool: the scan opens every process on the system, which a runtime thread must not do.
 /// The task owns a duplicate of the job's handle, because it can outlive the future that asked for
 /// it. The scan is bounded work that waits for no exit, as the pool is for.

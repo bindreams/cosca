@@ -19,7 +19,7 @@
 //!
 //! This module ports `command-fds`' actual algorithm (the collision-avoiding temporary-fd
 //! shuffle, and the `FD_CLOEXEC`-clearing `preserved_fds` the macOS fd marker uses, here
-//! [`preserve`]) but:
+//! `preserve`) but:
 //!  - picks each temporary with its own `F_DUPFD_CLOEXEC(fd, 3)` search, re-requesting above any
 //!    result that lands on another mapping's `child_fd`, instead of one global floor computed
 //!    from the highest fd anywhere in the set — so one distant `child_fd` no longer inflates
@@ -80,7 +80,7 @@ use super::in_child::InChild;
 ///
 /// Before building the plan, relocates (in the parent, before any fork) any mapping whose
 /// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by platform: on
-/// Linux the stdio plan ([`Plan::stdio`]) is the first step of the child, and its `dup2`s onto 0 to
+/// Linux the stdio plan (`Plan::stdio`) is the first step of the child, and its `dup2`s onto 0 to
 /// 2 would clobber a source left there before this plan ran; on macOS std's own stdio `dup2`s run
 /// before any `pre_exec` hook. That relocation is the only parent-side failure mode left: an
 /// ordinary `Err` (e.g. `EMFILE`) if the duplicate itself cannot be made.

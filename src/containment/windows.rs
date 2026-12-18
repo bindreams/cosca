@@ -1301,7 +1301,7 @@ impl JobHandle {
     /// anywhere in this path: every round blocks in one `WaitForMultipleObjects` call for exactly
     /// the caller's own remaining time. What a deadline answers is stated at [`wait_drained_raw`].
     ///
-    /// The async drain runs the same rounds ([`drain_round`](JobHandle::drain_round)) and awaits each
+    /// The async drain runs the same rounds (`drain_round`) and awaits each
     /// round's handles where this blocks on them.
     pub(crate) fn wait_drained(
         &self,

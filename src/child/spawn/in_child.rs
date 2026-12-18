@@ -13,7 +13,7 @@
 //!    into the caller's descriptor;
 //! 6. keep the fd marker open across `exec` (macOS);
 //! 7. the fd map's `dup2`s, so they cannot replace a descriptor an earlier step still needs;
-//! 8. macOS, a start-suspended spawn only: the exec, last ([`SuspendedExec`]);
+//! 8. macOS, a start-suspended spawn only: the exec, last (`SuspendedExec`);
 //! 9. Linux, a held spawn only: the hold, last (`child::spawn::hold`). It closes the close-on-exec
 //!    descriptors the `execve` would, so it runs after every step that uses one, and waits for the
 //!    release.

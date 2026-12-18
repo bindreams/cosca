@@ -1,9 +1,9 @@
 //! The exit-only discipline: peek at a child's exit and reap it, and never mistake a stop for an
 //! exit. Every function takes a [`Target`], the handle that names the child, never a bare pid.
 //!
-//! - [`peek`] looks without consuming: a non-blocking `waitid(WEXITED | WNOHANG | WNOWAIT)` on
+//! - `peek` looks without consuming: a non-blocking `waitid(WEXITED | WNOHANG | WNOWAIT)` on
 //!   Unix, `WaitForSingleObject(h, 0)` on Windows.
-//! - [`try_reap`] (Unix) peeks, then consumes only an exit record. It is the end of a child's handle:
+//! - `try_reap` (Unix) peeks, then consumes only an exit record. It is the end of a child's handle:
 //!   a waiter's look is the peek.
 //!
 //! An exit record is an `si_code` of `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`. A ptrace stop
@@ -12,7 +12,7 @@
 //! Peeking first reads that as "running" and consumes nothing.
 //!
 //! **No panic between a consuming reap and the caller recording its status.** The `si_code`
-//! mapping is total; a code that is not an exit record becomes [`ExitRecord::Unreadable`].
+//! mapping is total; a code that is not an exit record becomes `ExitRecord::Unreadable`.
 
 use std::io;
 #[cfg(unix)]
@@ -115,7 +115,7 @@ impl<'a> Target<'a> {
 
 /// Look at `target` without consuming anything. The handle `target` holds answers; macOS has no
 /// handle, so its target carries the kernel that does. Linux looks through its pidfd by
-/// [`linux::peek`].
+/// `linux::peek`.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn peek(target: &Target<'_>) -> io::Result<PeekOutcome> {
     backend::peek(target)
@@ -136,7 +136,7 @@ pub(crate) fn peek_traced(target: &Target<'_>) -> io::Result<(PeekOutcome, Optio
     backend::peek_holder(target, false)
 }
 
-/// [`peek`], then consume `target`'s exit record if it has one. Unix only: Windows has no record to
+/// `peek`, then consume `target`'s exit record if it has one. Unix only: Windows has no record to
 /// consume, and the peek is the whole look.
 #[cfg(unix)]
 pub(crate) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {

@@ -35,7 +35,7 @@ pub(crate) const UNKNOWN_HELPER_ROLE: i32 = 100;
 pub(crate) const HELPER: &str = "cosca-helper";
 
 /// A role a process was started in: the name its stderr lines carry, and the value of [`HELPER_ENV`] that
-/// started it. [`line`] writes both, so every line a helper writes while playing its role says what made it
+/// started it. [`line`](fn@line) writes both, so every line a helper writes while playing its role says what made it
 /// one.
 pub(crate) struct Role<'a> {
     /// The name the role's stderr lines carry.

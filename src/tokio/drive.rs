@@ -5,7 +5,7 @@
 //! The deadline differs per platform, and when it passes there is one final look. Unix arms tokio's
 //! timer on [`tokio_now`](crate::tokio::wait::tokio_now)'s clock against a descriptor registered with
 //! the reactor. Windows has no pollable process handle: the wait is a
-//! [`registered_wait`](crate::os_process::windows::registered_wait) on it, which carries the
+//! `registered_wait` on it, which carries the
 //! deadline itself. No wait occupies the blocking pool.
 
 use std::time::Duration;

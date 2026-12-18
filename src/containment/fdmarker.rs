@@ -1268,7 +1268,7 @@ impl Marker {
     /// Returns how many identities this pass found that no earlier pass of the sweep had seen
     /// (`new_walk` and `new_holders`; on pass 1 that includes the root and the members still
     /// visible). `hard_kill` loops on it through
-    /// [`run_passes`](crate::containment::sweep_passes::run_passes), which is pure.
+    /// [`run_passes`], which is pure.
     ///
     /// **Termination.** The sweep stops on a count that does not fall; the rule and why are in
     /// [`after_pass`](crate::containment::sweep_passes::after_pass). Processes forked during the

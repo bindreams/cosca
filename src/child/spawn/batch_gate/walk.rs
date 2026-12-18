@@ -31,7 +31,7 @@ use super::streams::is_batch_program;
 /// or popped its own components away. That last case did NOT collapse to nothing — a relative
 /// path goes on popping into the ancestors of the current directory, so `x\..` resolves to
 /// whatever the cwd is and `.` resolves to the cwd itself, while a rooted one clamps at its root.
-/// The name is real, this gate just cannot see it, which is why [`reject_batch_path_on`] refuses
+/// The name is real, this gate just cannot see it, which is why [`reject_batch_path_on`](super::reject_batch_path_on) refuses
 /// `None` rather than accepting it. A data-stream spelling is not that — `x.bat:` names a file and
 /// comes back as one.
 ///
@@ -69,7 +69,7 @@ use super::streams::is_batch_program;
 /// `\\?/`, `/\?\` and `\/?\` resolve like `\\?\` in `GetFullPathNameW`, and `//?/` and `\\?/` open
 /// `x.bat` through `x.bat.` like a plain path (measured, `verbatim_marker_spellings_resolve_alike`
 /// and `a_trailing_dot_or_space_reaches_the_batch_file_only_when_plain`). Only the literal `\\?\`
-/// is verbatim to std, and it never arrives: [`verbatim_refusal`] owns it.
+/// is verbatim to std, and it never arrives: [`verbatim_refusal`](super::verbatim_refusal) owns it.
 ///
 /// # The token, not the resolved path
 ///

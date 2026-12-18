@@ -1,5 +1,5 @@
 //! macOS: an [`OsProcess`] over an exit watch and the kernel's audit-token signal, and the kqueue
-//! behind [`WaitFor::Readable`](super::WaitFor::Readable).
+//! behind [`WaitFor::Readable`].
 //!
 //! macOS has no pidfd. A signal goes through `proc_signal_with_audittoken` instead, with a token
 //! that names the pid and the process's `p_idversion`: the kernel checks the version and signals

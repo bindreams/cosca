@@ -1,5 +1,5 @@
 //! Linux: an [`OsProcess`] over a verified pidfd. The pidfd names the process for good, so a pid
-//! reused after [`open`](super::open) can be neither signalled nor mistaken for the original.
+//! reused after [`open_with`](super::open_with) can be neither signalled nor mistaken for the original.
 
 use std::os::fd::{AsFd, OwnedFd};
 

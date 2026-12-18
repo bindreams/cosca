@@ -131,7 +131,7 @@ impl Job {
     }
 
     /// Like [`wait_tree`](Job::wait_tree), but give up and report
-    /// [`TreeDrain::MembersRemain`](crate::containment::TreeDrain::MembersRemain) once `timeout`
+    /// [`TreeDrain::MembersRemain`] once `timeout`
     /// elapses, the tree not having been seen drained. The answer is the job's process list as of
     /// its last look, in which a member that has just exited can still appear. The limit stated at
     /// [`Child::wait_tree`](crate::Child::wait_tree) holds.

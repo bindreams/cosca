@@ -42,10 +42,10 @@ impl Child {
     /// prepared send went ([`outcome`](crate::stop::StopError::outcome), a [`SendOutcome`](crate::stop::SendOutcome)).
     ///
     /// **Every error means nothing was killed, and that nothing was sent or that a check after the send failed,
-    /// except on Windows through the proxy:** an [`Error::Unassessable`](crate::error::Error::Unassessable) and an
-    /// [`Error::MayHaveStarted`](crate::error::Error::MayHaveStarted) from the proxy's start say whether
+    /// except on Windows through the proxy:** an [`Error::Unassessable`] and an
+    /// [`Error::MayHaveStarted`] from the proxy's start say whether
     /// it was sent is unknown ([`Unknown`](crate::stop::SendOutcome::Unknown)). On Linux that includes a refused `pidfd_open`, which is `Unsupported` (see
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported)).
+    /// [`Error::Unsupported`]).
     ///
     /// **Windows, before the child has run.** As for the sync [`Child::terminate`](crate::Child::terminate) and
     /// [`stop::default`](crate::stop::default).
@@ -243,7 +243,7 @@ impl Child {
     /// returns `Ok` after its last prepared send was refused goes on the same way, and the refusal is logged at
     /// `debug`.
     ///
-    /// A refused Linux `pidfd_open` while watching the root is `Unsupported` (see [`Error::Unsupported`](crate::error::Error::Unsupported)); it is a
+    /// A refused Linux `pidfd_open` while watching the root is `Unsupported` (see [`Error::Unsupported`]); it is a
     /// watch failure where the grace watches the root (a mechanism with no drain edge), so the sweep still runs.
     ///
     /// An untaken stdin pipe stays open through the grace, as for
