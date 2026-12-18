@@ -17,7 +17,9 @@
 //!
 //! A file already marked for deletion cannot be asked about: the answer is the error of opening it.
 //!
-//! On a network share a process can be missing from the answer.
+//! On a network share a process can be missing from the answer: a process that opened the file by its
+//! local path is not named when the file is asked about through the share, and one that opened it through
+//! the share shows as the system process (pid 4), which serves it, when asked by the local path.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
