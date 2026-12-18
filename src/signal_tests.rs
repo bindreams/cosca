@@ -93,16 +93,7 @@ mod macos {
         let live = unique_id_of(child.id());
         drop(child.stdin.take());
         // The exit, seen without consuming it: the child is a zombie.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id() as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        assert_eq!(r, 0, "waitid(WNOWAIT): {}", io::Error::last_os_error());
+        crate::test_child::wait_until_zombie(child.id());
         assert_eq!(unique_id_of(child.id()), live);
     }
 
@@ -194,16 +185,7 @@ mod macos {
         let identity = unique_id_of(child.id());
         drop(child.stdin.take());
         // The exit, seen without consuming it: the child is a zombie.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id() as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        assert_eq!(r, 0, "waitid(WNOWAIT): {}", io::Error::last_os_error());
+        crate::test_child::wait_until_zombie(child.id());
         assert_eq!(
             via_audit_token(&HostKernel, child.id(), identity, Sig::Kill).expect("send"),
             Sent::Exited
