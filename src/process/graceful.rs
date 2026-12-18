@@ -149,7 +149,7 @@ impl Process {
     ) -> (Result<(), Error>, crate::containment::KillWait<'a>) {
         let (outcome, mut wait) = crate::containment::treewalk::hard_kill(kernel, self.id, self).split();
         let landed = wait.root_killed();
-        // No handle backstop: the root is left as any member is, and the error holds every member.
+        // The root is left as any member is, and the error holds every member.
         let answer = match call {
             Some(Settling { tree, walk, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.

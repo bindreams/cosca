@@ -180,10 +180,6 @@ impl Contains for Walker {
         kill_tree(&*self.kernel, self.root, root)
     }
 
-    fn root_left(&self, root: Error) -> Error {
-        Error::members_left(crate::error::Failures::new(Arc::new(root), []), None)
-    }
-
     /// Kills again the members an earlier kill left ([`with_earlier`]), and holds the ones this one
     /// leaves.
     fn kill_left(&self, result: Result<(), Unkilled>, left: Vec<Left>) -> KillLeftOutcome {
@@ -228,6 +224,10 @@ impl Contains for Walker {
     /// No kernel object says "every member has exited".
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
         None
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
     }
 
     fn kind(&self) -> Containment {
@@ -861,11 +861,6 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 /// [`Tree::settle`]: crate::containment::Tree::settle
 pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn Root) -> TreeKill<'a> {
     debug_assert_eq!(held.pid(), root.pid(), "the held root is not the walk's root");
-    // Test-only fault seam: skip the root's kill (take semantics — see `fault`).
-    #[cfg(test)]
-    let skip_root = fault::take_force_root_kill_noop();
-    #[cfg(not(test))]
-    let skip_root = false;
     let table = match crate::containment::enumerate::process_table(kernel) {
         Ok(table) => table,
         Err(error) => return TreeKill::of(TreeKillOutcome::Unwalked(error), kernel),
@@ -922,14 +917,17 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     };
     let mut resolved = Vec::new();
     let mut killed = Vec::new();
-    let mut root_killed = false;
+    #[cfg(not(any(unix, windows)))]
+    let root_killed = false;
+    #[cfg(any(unix, windows))]
+    let root_killed = {
+        let outcome = KillOutcome::of(held.signal(Sig::Kill));
+        let root_killed = !matches!(outcome, KillOutcome::NotAttempted(_));
+        root_left = left_behind(root, outcome).or(root_left);
+        root_killed
+    };
     #[cfg(any(unix, windows))]
     {
-        if !skip_root {
-            let outcome = KillOutcome::of(held.signal(Sig::Kill));
-            root_killed = !matches!(outcome, KillOutcome::NotAttempted(_));
-            root_left = left_behind(root, outcome).or(root_left);
-        }
         for id in descendants {
             let outcome = kill_one(kernel, id);
             if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
@@ -942,7 +940,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (kernel, root, descendants, skip_root, held);
+    let _ = (kernel, root, descendants, held);
     let nothing_left = left.is_empty() && root_left.is_none();
     let outcome = if nothing_left {
         match unread {
@@ -1196,14 +1194,13 @@ impl Root for ByIdentity<'_> {
     }
 }
 
-/// Test-only: force the NEXT `hard_kill` on THIS thread to skip the root's kill
-/// (makes the `kill_tree` handle backstop forcible). Take semantics: `hard_kill` consumes the
-/// flag — arm and call on one thread; assert consumption via [`armed`].
+/// Test-only faults of the walk, each armed on one thread and taken by the next walk there.
 #[cfg(test)]
 pub(crate) mod fault {
-    use std::cell::{Cell, RefCell};
+    #[cfg(unix)]
+    use std::cell::Cell;
+    use std::cell::RefCell;
     thread_local! {
-        static FORCE_ROOT_KILL_NOOP: Cell<bool> = const { Cell::new(false) };
         static WALKS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
         #[cfg(unix)]
         static FORCE_INCOMPLETE: Cell<Option<LeftBehind>> = const { Cell::new(None) };
@@ -1305,33 +1302,6 @@ pub(crate) mod fault {
                 walked.push(root_pid);
             }
         });
-    }
-    // On macOS, a walk tree (and so `hard_kill`) is only reached when the fd marker
-    // failed to install or is suppressed (decision 2: the marker otherwise takes priority) —
-    // dispatch_tests.rs's backstop tests exercise the always-installed `fdmarker::fault` seam
-    // there instead, leaving these two callers-only-on-other-platforms.
-    #[cfg_attr(
-        target_os = "macos",
-        allow(
-            dead_code,
-            reason = "dispatch_tests.rs uses the fdmarker::fault seam on macOS instead"
-        )
-    )]
-    pub(crate) fn set_force_root_kill_noop(on: bool) {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.set(on));
-    }
-    pub(crate) fn take_force_root_kill_noop() -> bool {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.replace(false))
-    }
-    #[cfg_attr(
-        target_os = "macos",
-        allow(
-            dead_code,
-            reason = "dispatch_tests.rs uses the fdmarker::fault seam on macOS instead"
-        )
-    )]
-    pub(crate) fn armed() -> bool {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.get())
     }
 }
 

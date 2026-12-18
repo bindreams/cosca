@@ -493,7 +493,7 @@ fn a_cgroup_listing_names_the_members_of_the_cgroups_under_the_leaf(#[fixture(cg
     place(&under, &nested);
     place(&deeper, &deepest);
 
-    let (members, unobserved) = leaf.list_members(None);
+    let (members, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "every member can be named: {unobserved:?}");
     for (id, who) in [
@@ -523,7 +523,7 @@ fn a_member_placed_through_proc_is_listed_with_no_cgroup_id(#[fixture(cgroup)] _
     let _read = fault::force_pidfd_cgroup_id(u64::MAX);
     let _walk = fault::fail_walk_step("./nested", WalkStep::Id, libc::EIO);
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(
@@ -602,7 +602,7 @@ fn the_listing_walks_the_leafs_descendants_once_however_many_members_are_nested(
     let _read = fault::force_pidfd_cgroup_id(nested_id);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     let mut named: Vec<_> = listed.iter().map(|m| (m.id, m.seen)).collect();
@@ -636,7 +636,7 @@ fn a_member_that_moved_into_a_cgroup_under_the_leaf_is_placed_without_a_walk(#[f
     let _read = fault::force_pidfd_cgroup_id(nested_id);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(
@@ -671,7 +671,7 @@ fn a_member_of_a_cgroup_whose_id_cannot_be_read_is_placed_through_proc_after_one
     let _walk = fault::fail_walk_step("./nested", WalkStep::Id, libc::EIO);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(
@@ -703,7 +703,7 @@ fn a_member_of_a_readable_cgroup_is_placed_without_a_walk_beside_an_unreadable_o
     let _walk = fault::fail_walk_step("./readable/unreadable", WalkStep::Id, libc::EIO);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(
@@ -731,7 +731,7 @@ fn a_member_two_cgroups_down_is_placed_without_a_walk(#[fixture(cgroup)] _group:
     let _read = fault::force_pidfd_cgroup_id(deeper_id);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(
@@ -773,7 +773,7 @@ fn a_member_in_a_cgroup_made_after_the_listing_is_placed_by_one_walk(#[fixture(c
         }
     });
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     let late_id = made.borrow().as_ref().expect("the cgroup was made mid-listing").1;
     assert!(unobserved.is_empty(), "{unobserved:?}");
@@ -802,7 +802,7 @@ fn a_member_in_a_cgroup_outside_the_leaf_is_not_listed_after_one_walk(#[fixture(
     let _read = fault::force_pidfd_cgroup_id(outside);
     let (walks, _count) = count_walks();
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert!(listed.is_empty(), "outside the leaf: {listed:?}");
@@ -832,7 +832,7 @@ fn a_member_moved_into_a_cgroup_under_the_leaf_before_it_is_pinned_is_listed(#[f
         }
     });
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(unobserved.is_empty(), "{unobserved:?}");
     assert_eq!(listed.iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
@@ -866,11 +866,7 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
     let (sent, wait) = leaf.kill(None).split();
 
     sent.into_result().expect("the leaf's kill");
-    assert_eq!(
-        wait.members_for_test(),
-        [id],
-        "the member was named before the kill ended it"
-    );
+    assert_eq!(wait.members(), [id], "the member was named before the kill ended it");
 }
 
 /// A cgroup kill is waited for through the kernel the leaf holds: the member the test adds to the wait
@@ -892,7 +888,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
 
     let (sent, mut wait) = leaf.kill(None).split();
     sent.into_result().expect("the leaf's kill");
-    assert_eq!(wait.members_for_test(), [id], "the leaf's own member was reached");
+    assert_eq!(wait.members(), [id], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
 
@@ -1053,7 +1049,7 @@ fn a_member_of_another_uid_still_in_the_leaf_is_reached_by_the_kill(#[fixture(cg
     let leaf = lane_leaf();
     let (mut other, other_id) = cat_member_as(Some(65534));
     place(&other, &leaf.leaf_path);
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
     assert_eq!(
         listed.iter().map(|m| m.id).collect::<Vec<_>>(),
         [other_id],
@@ -1131,7 +1127,7 @@ fn the_wait_over_a_leafs_listed_members_blocks_on_a_running_member(#[fixture(cgr
     let (mut member, id) = cat_member();
     place(&member, &leaf.leaf_path);
     let pid = member.id();
-    let (members, unobserved) = leaf.list_members(None);
+    let (members, unobserved) = leaf.list_members();
     assert_eq!(
         members.iter().map(|m| m.id).collect::<Vec<_>>(),
         [id],
@@ -1406,7 +1402,7 @@ fn hard_kill_propagates_a_kill_the_kernel_refused() {
 
     let tree = crate::containment::Tree::contained(crate::containment::Mechanism::Cgroup(leaf));
     assert!(
-        tree.kill(None).outcome().into_result().is_err(),
+        tree.kill_unsettled(None).outcome().into_result().is_err(),
         "a cgroup tree must propagate like every sibling mechanism; swallowing it makes \
          kill_tree() report a completed teardown over a live tree"
     );
@@ -1460,7 +1456,7 @@ fn terminate_reads_an_already_removed_leaf_as_a_completed_teardown() {
         ),
         "terminate and hard_kill must agree about an already-gone leaf"
     );
-    assert!(tree.kill(None).outcome().into_result().is_ok());
+    assert!(tree.kill_unsettled(None).outcome().into_result().is_ok());
 }
 
 // Drop's leaf-removal reporting -----

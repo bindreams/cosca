@@ -379,9 +379,43 @@ impl DropView {
 ///
 /// A drop that skips a number-named kill reads it to see whether it has anything to warn about
 /// ([`DropView`]); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
+///
+/// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
+/// whatever the state: a kill can end the root and leave a member running; and the members the kills
+/// reached on a tree whose drain edge does not prove them gone, or that has none
+/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge.
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
-    state: std::sync::Mutex<TreeState>,
+    state: std::sync::Mutex<Locked>,
+    /// Notified when a claimed kill ends ([`claim`](Self::claim)).
+    kill_ended: std::sync::Condvar,
+    /// Set once the root is known not to run, and never cleared: an ended root does not run again.
+    root_ended: RootEnded,
+    /// Every member a kill of this handle reached by identity, on a tree whose drain edge does not prove
+    /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
+    /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
+    /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
+    /// an exit already caused.
+    reached: std::sync::Mutex<Vec<crate::identity::ProcessId>>,
+}
+
+/// The record that the root does not run: one flag, set and never cleared, shared by the tree
+/// ([`TreeKilled::root_ended`]) and the handle that sends the root its kill
+/// ([`OwnedChild`](crate::child::owned::OwnedChild)). The handle writes it at its one send of `SIGKILL`,
+/// when that send made the root's exit certain, so every caller that kills the root through it is
+/// covered; the tree writes it for what a mechanism's kill or a drain showed
+/// ([`Tree::kill`](crate::containment::Tree::kill), [`Tree::drained`](crate::containment::Tree::drained)).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RootEnded(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl RootEnded {
+    pub(crate) fn record(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// The settlement of a tree ([`TreeKilled`]): two facts the handle knows, the [`Vouching`] and the
@@ -426,6 +460,32 @@ struct TreeState {
     /// `Unread` are leftovers of a kill that did not kill them, `Termed` members of a `SIGTERM` walk,
     /// which nothing has refused.
     held: Vec<crate::containment::treewalk::Left>,
+}
+
+/// What [`TreeKilled`]'s lock guards: the settlement, and whether a kill of the tree is under way.
+#[derive(Debug, Default)]
+struct Locked {
+    state: TreeState,
+    /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
+    killing: bool,
+}
+
+/// How a kill of the tree may go ([`TreeKilled::claim`]).
+pub(crate) enum KillClaim<'a> {
+    /// The tree is killed: the kill sends nothing.
+    Killed,
+    /// The kill is this caller's to send and settle; it ends when the claim drops.
+    Claimed(ClaimedKill<'a>),
+}
+
+/// A kill of the tree that one caller sends and settles while every other kill waits for it.
+pub(crate) struct ClaimedKill<'a>(&'a TreeKilled);
+
+impl Drop for ClaimedKill<'_> {
+    fn drop(&mut self) {
+        self.0.lock().killing = false;
+        self.0.kill_ended.notify_all();
+    }
 }
 
 /// Whether a walk has vouched for a tree.
@@ -511,19 +571,90 @@ fn next(
 }
 
 impl TreeKilled {
-    fn lock(&self) -> std::sync::MutexGuard<'_, TreeState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Locked> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the tree is killed. Only a Unix drop reads it (`DropView`), and the tests.
-    #[cfg(any(unix, test))]
+    /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
+    /// claim, which this caller settles before it drops. While another caller's claim is held, it waits
+    /// for that kill to end and decides from what it settled: a kill that failed leaves the tree to this
+    /// caller.
+    pub(crate) fn claim(&self) -> KillClaim<'_> {
+        let mut locked = self.lock();
+        while locked.killing {
+            #[cfg(test)]
+            crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Condvar);
+            locked = self
+                .kill_ended
+                .wait(locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if locked.state.vouching == Vouching::Killed {
+            return KillClaim::Killed;
+        }
+        locked.killing = true;
+        KillClaim::Claimed(ClaimedKill(self))
+    }
+
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only the Unix drop reads the state outside a kill")
+    )]
+    pub(crate) fn status(&self) -> TreeStatus {
+        match self.lock().state.vouching {
+            Vouching::Never => TreeStatus::NotKilled,
+            Vouching::Killed => TreeStatus::Killed,
+            Vouching::Unvouched(kind) => TreeStatus::Unvouched(kind),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_set(&self) -> bool {
-        self.lock().vouching == Vouching::Killed
+        self.status() == TreeStatus::Killed
+    }
+
+    /// Records that the root does not run: a kill of this handle reached it, or a drain of the tree
+    /// showed it in the tree.
+    pub(crate) fn record_root_ended(&self) {
+        self.root_ended.record();
+    }
+
+    pub(crate) fn root_ended_record(&self) -> RootEnded {
+        self.root_ended.clone()
+    }
+
+    /// Whether the root is recorded as not running ([`record_root_ended`](Self::record_root_ended)): a
+    /// wait for it waits for an exit already caused. Set, it stays set.
+    pub(crate) fn root_ended(&self) -> bool {
+        self.root_ended.is_recorded()
+    }
+
+    /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
+    /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
+    /// members gone, before the kill's settlement.
+    pub(crate) fn record_reached(&self, members: &[crate::identity::ProcessId]) {
+        if members.is_empty() {
+            return;
+        }
+        self.reached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(members);
+    }
+
+    /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
+    /// that finds the tree `Killed` sends nothing and waits for these, as the kill that reached them
+    /// would have.
+    pub(crate) fn reached(&self) -> Vec<crate::identity::ProcessId> {
+        self.reached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether the tree holds members: what a refused kill left, or a `SIGTERM` walk reached.
     pub(crate) fn holds_members(&self) -> bool {
-        !self.lock().held.is_empty()
+        !self.lock().state.held.is_empty()
     }
 
     /// Holds `members`, which a `SIGTERM` walk found and reached, as members a later kill answers first
@@ -543,7 +674,8 @@ impl TreeKilled {
         use crate::containment::treewalk::Left;
 
         let walk = call.filter(|_| complete).cloned();
-        let mut state = self.lock();
+        let mut locked = self.lock();
+        let state = &mut locked.state;
         let mut held = state.held.clone();
         for id in members {
             match held.iter_mut().find(|member| match member {
@@ -646,6 +778,23 @@ impl From<Error> for Unkilled {
             resolved: Vec::new(),
         }
     }
+}
+
+/// What a handle knows of its tree ([`TreeKilled::status`]), read without sending anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix drop reads the state outside a kill")
+)]
+pub(crate) enum TreeStatus {
+    /// Not killed by this handle, or killed and seen running on. A tree that drained with no kill is
+    /// here too: a drain kills nothing, and what it showed of the root is
+    /// [`TreeKilled::root_ended`]'s.
+    NotKilled,
+    /// Killed by this handle: a later kill sends nothing.
+    Killed,
+    /// A kill ran, and the tree cannot be vouched for: the kind says why.
+    Unvouched(UnvouchedKind),
 }
 
 /// How a [`Tree::settle`] that found nothing left came out, by the state it left ([`TreeKilled`]):
@@ -754,10 +903,10 @@ impl UnvouchedKind {
 pub(crate) enum TreeKillOutcome {
     /// The kill ran; `Err` is what it left.
     Ran(Result<(), Unkilled>),
-    /// The mechanism answered without a kill that goes on to the root's backstop: its tree is empty
-    /// (a Linux process group with no member left), so
-    /// there is nothing to kill, or only the marker holders a macOS fd marker names by identity were.
-    /// The call that sent it ends with this answer; a drop goes on to the root. `Err` is what it left.
+    /// The mechanism answered without a kill: its tree is empty (a Linux process group with no member
+    /// left), so there is nothing to kill, or only the marker holders a macOS fd marker names by
+    /// identity were. The call that sent it ends with this answer; a drop goes on to the root. `Err`
+    /// is what it left.
     #[cfg_attr(
         not(unix),
         allow(dead_code, reason = "only a Unix mechanism answers by the root's number")
@@ -799,7 +948,8 @@ pub(crate) enum TreeKillOutcome {
     )]
     ExitUnread(Error),
     /// The root's number is untrusted, so the kill skipped what names the tree by it. The tree is
-    /// not killed. The caller that has the root's handle acts on [`Skip::root_alone`].
+    /// not killed. A kill of the root through its handle follows when [`Skip::root_alone`]
+    /// ([`Tree::kill`](crate::containment::Tree::kill)).
     #[cfg_attr(
         not(unix),
         allow(dead_code, reason = "only a Unix mechanism skips by the root's number")
@@ -1017,37 +1167,20 @@ impl<A> Settled<A> {
     }
 }
 
-/// A `kill_tree` sweep that failed, and `root_ended`: the root is not running, because its kill landed (so the
-/// sweep's wait waited for it, and its answer covers it), or because launchd holds its zombie. A graceful
-/// shutdown's look after a failed sweep names a running root only when this is false.
-pub(crate) struct SweepFailure {
-    pub(crate) error: Error,
-    pub(crate) root_ended: bool,
-}
-
-/// A failure before the backstop ran, or that sent it nowhere: the root is not known dead.
-impl From<Error> for SweepFailure {
-    fn from(error: Error) -> SweepFailure {
-        SweepFailure {
-            error,
-            root_ended: false,
-        }
-    }
-}
-
 /// A `kill_tree` sweep's answer, with the wait for what it killed: a caller that returns once the
 /// members have exited [`wait`](Self::wait)s, and one that sends alone takes the [`answer`](Self::answer).
+/// Whether the kill ended the root is the tree's record ([`TreeKilled::root_ended`]), not the sweep's.
 pub(crate) struct Swept<'a> {
     /// The call the sweep is a step of, which a warn about its wait names.
     op: &'static str,
-    answer: Result<(), SweepFailure>,
+    answer: Result<(), Error>,
     wait: crate::containment::KillWait<'a>,
 }
 
 impl<'a> Swept<'a> {
     pub(crate) fn new(
         op: &'static str,
-        answer: Result<(), SweepFailure>,
+        answer: Result<(), Error>,
         wait: crate::containment::KillWait<'a>,
     ) -> Swept<'a> {
         Swept { op, answer, wait }
@@ -1056,117 +1189,47 @@ impl<'a> Swept<'a> {
     /// The answer of a call that killed nothing, so it waits for nothing.
     pub(crate) fn unwaited(
         op: &'static str,
-        answer: Result<(), SweepFailure>,
+        answer: Result<(), Error>,
         kernel: &'a dyn crate::identity::Kernel,
     ) -> Swept<'a> {
         Swept::new(op, answer, crate::containment::KillWait::none(kernel))
     }
 
     /// The sweep's answer, for a caller that sends and does not wait.
-    pub(crate) fn answer(self) -> Result<(), SweepFailure> {
+    pub(crate) fn answer(self) -> Result<(), Error> {
         self.answer
     }
 
     /// The sweep's answer once every member it killed has exited, or `deadline` has passed (`None`: for
     /// ever). Which of the kill's and the wait's failures is the answer is
-    /// [`answer_after_wait`](crate::containment::tree_kill::answer_after_wait)'s rule. A failure keeps the
-    /// record of the root's kill.
-    pub(crate) fn wait(self, deadline: Option<crate::stop::Deadline>) -> Result<(), SweepFailure> {
-        let root_ended = self.wait.waits_for_root();
+    /// [`answer_after_wait`](crate::containment::tree_kill::answer_after_wait)'s rule.
+    pub(crate) fn wait(self, deadline: Option<crate::stop::Deadline>) -> Result<(), Error> {
         let waited = self.wait.wait(deadline);
-        Self::after_wait(self.op, self.answer, waited, root_ended)
+        crate::containment::tree_kill::answer_after_wait(self.op, self.answer, waited)
     }
 
     /// [`wait`](Self::wait), awaited, with no runtime thread blocked.
     #[cfg(feature = "tokio")]
-    pub(crate) async fn wait_async(self, deadline: Option<crate::stop::Deadline>) -> Result<(), SweepFailure> {
-        let root_ended = self.wait.waits_for_root();
+    pub(crate) async fn wait_async(self, deadline: Option<crate::stop::Deadline>) -> Result<(), Error> {
         let waited = self.wait.wait_async(deadline).await;
-        Self::after_wait(self.op, self.answer, waited, root_ended)
-    }
-
-    fn after_wait(
-        op: &str,
-        answer: Result<(), SweepFailure>,
-        waited: Result<(), Error>,
-        root_ended: bool,
-    ) -> Result<(), SweepFailure> {
-        let (answer, root_ended) = match answer {
-            Ok(()) => (Ok(()), root_ended),
-            Err(failure) => (Err(failure.error), failure.root_ended || root_ended),
-        };
-        crate::containment::tree_kill::answer_after_wait(op, answer, waited)
-            .map_err(|error| SweepFailure { error, root_ended })
+        crate::containment::tree_kill::answer_after_wait(self.op, self.answer, waited)
     }
 }
 
-impl SweepFailure {
-    /// Whether the root is not running after a kill of it through its handle: it was killed, or was
-    /// already dead ([`ChildFate::not_running`](crate::error::ChildFate::not_running)'s meaning).
-    pub(crate) fn killed_root(sent: &Result<crate::signal::Sent, Error>) -> bool {
-        use crate::signal::Sent;
-        match sent {
-            Ok(Sent::Delivered | Sent::Exited | Sent::Gone) => true,
-            Err(_) => false,
-        }
-    }
-
-    /// The handle backstop's answer from its root kill's `sent`, and whether it ended the root.
-    pub(crate) fn backstop_of(sent: Result<crate::signal::Sent, Error>) -> (Result<(), Error>, bool) {
-        let ended = Self::killed_root(&sent);
-        (sent.map(drop), ended)
-    }
-
-    /// The answer of a `kill_tree` sweep: the mechanism's error, settled by the root's death
-    /// ([`Tree::settle`]), with the failure of the backstop, the handle's own kill of `root`. The
-    /// backstop is part of the kill, so its failure is a member left like the walk's; the contract is
-    /// [`Child::kill_tree`](crate::Child::kill_tree)'s. `root_ended`: the backstop ended the root.
-    pub(crate) fn of(
-        tree: &Tree,
-        walk: TreeKillOutcome,
-        backstop: Result<(), Error>,
-        root: u32,
-        root_ended: bool,
-    ) -> Settled<Result<(), SweepFailure>> {
-        // The walk was made (an unwalked one never reaches the backstop): nothing is kept for a retry.
-        tree.settle_for_kill_tree(walk, root_ended, Keeping::Nothing)
-            .map(|walk| {
-                let error = match (walk, backstop) {
-                    (Ok(()), Ok(())) => return Ok(()),
-                    (Err(walk), Ok(())) => walk,
-                    (walk, Err(backstop)) => Self::with_backstop(tree, walk.err(), backstop, root),
-                };
-                Err(SweepFailure { error, root_ended })
-            })
-    }
-
-    /// What the mechanism left, `walk`, with the failed `backstop` of `root` (see [`of`](Self::of)).
-    fn with_backstop(tree: &Tree, walk: Option<Error>, backstop: Error, root: u32) -> Error {
-        let backstop = Arc::new(backstop);
-        let root_member = |source| Error::MemberNotKilled { pid: root, source };
-        match walk {
-            Some(Error::MembersLeft { members, others }) => {
-                let mut root_seen = false;
-                let mut members: Vec<Arc<Error>> = members
-                    .iter()
-                    .map(|member| match &**member {
-                        Error::MemberNotKilled { pid, source } if *pid == root => {
-                            root_seen = true;
-                            Arc::new(root_member(
-                                Failures::new(Arc::clone(&backstop), [Arc::clone(source)]).into_cause(),
-                            ))
-                        }
-                        _ => Arc::clone(member),
-                    })
-                    .collect();
-                if !root_seen {
-                    members.push(Arc::new(root_member(backstop)));
-                }
-                Error::members_left(Failures::collect(members).expect("a member was left"), others)
-            }
-            Some(other) => other.with_peers([Arc::new(root_member(backstop))]),
-            None => tree.root_left(root_member(backstop)),
-        }
+/// `answer` with the `root` its own kill left: one more member of a `MembersLeft`, a peer of any other
+/// error, or a `MembersLeft` of the root alone.
+fn with_root_left(answer: Result<(), Error>, root: Error) -> Error {
+    let root = Arc::new(root);
+    match answer {
+        Ok(()) => Error::members_left(Failures::new(root, []), None),
+        Err(Error::MembersLeft { members, others }) => Error::members_left(
+            Failures::new(
+                Arc::clone(members.first()),
+                members.iter().skip(1).cloned().chain([root]),
+            ),
+            others,
+        ),
+        Err(other) => other.with_peers([root]),
     }
 }
 
@@ -1186,13 +1249,12 @@ impl TreeKilled {
     /// an unvouched one (held members that are all gone, or left so earlier) it is
     /// [`TreeKillOutcome::no_root_after_kills_error`].
     ///
-    /// A `Child`'s `kill_tree` reads `root_ended` from its backstop. The backstop does not run for
-    /// an [`Answered`](TreeKillOutcome::Answered) or [`Skipped`](TreeKillOutcome::Skipped) outcome
-    /// (the sweep's own sends decide the root), for a tree held by a cgroup front, for a macOS root
-    /// launchd holds, or for a walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)): ending the
-    /// root would reparent its descendants out of a retry's walk, so the root stays. A foreign
-    /// `Process`'s sweep has no backstop, and a drop or a failed spawn's cleanup reads `root_ended`
-    /// from the fate of the root kill it made after the walk. The held members are killed by
+    /// A `Child`'s `kill_tree` reads `root_ended` from the tree's own kill
+    /// ([`Tree::kill`](crate::containment::Tree::kill)): the mechanism's kill reached the root. A
+    /// walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) kills nothing: ending the root would
+    /// reparent its descendants out of a retry's walk, so the root stays. A foreign `Process`'s sweep
+    /// reads it from its walk, and a drop or a failed spawn's cleanup from the fate of the root kill
+    /// it made after the walk. The held members are killed by
     /// identity, whichever the caller and whether the walk was made: a walk reaches only what is
     /// still under the root, and a member the handle holds may not be (a kill's refusal left it, or
     /// its parent or the root exited). The one exception is made before `settle`, by
@@ -1213,8 +1275,26 @@ impl TreeKilled {
         outcome: impl Into<TreeKillOutcome>,
         root_ended: bool,
     ) -> Settled {
-        let outcome = outcome.into();
-        let mut state = self.lock();
+        self.settle_with_root(mechanism, outcome.into(), root_ended, None)
+    }
+
+    /// [`settle`](Self::settle), with `root_left`: the root's own kill through its handle, which a walk that
+    /// found no root ([`TreeKillOutcome::NoRoot`]) made, failed with this error, so the root may run. It is
+    /// something left running: the tree is not vouched for, even where the call's own walk listed it, and
+    /// the answer names the root beside what the walk came to.
+    fn settle_with_root(
+        &self,
+        mechanism: Option<&Mechanism>,
+        outcome: TreeKillOutcome,
+        root_ended: bool,
+        root_left: Option<Error>,
+    ) -> Settled {
+        debug_assert!(
+            root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..)),
+            "only a walk with no root kills the root through its handle"
+        );
+        let mut locked = self.lock();
+        let state = &mut locked.state;
         let was_killed = state.vouching == Vouching::Killed;
         // Copied, not taken: the state is written once, at the end, so an unwind between leaves it as it was.
         let held = state.held.clone();
@@ -1256,11 +1336,11 @@ impl TreeKilled {
         };
         // A member the walk saw running un-vouches the tree, whatever ended it afterwards: it may have
         // forked first. Only the answer follows the root's end.
-        let running = result.is_err() && !looked_for_no_member;
+        let running = (result.is_err() && !looked_for_no_member) || root_left.is_some();
         let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
-        let after = next(&state, ran, left_now, running, root_seen_running, exit_unread);
+        let after = next(state, ran, left_now, running, root_seen_running, exit_unread);
         let listing_clear = listing_stands && result.is_ok();
-        let after = if listing_clear {
+        let after = if listing_clear && root_left.is_none() {
             TreeState::new(Vouching::Killed, Vec::new())
         } else {
             after
@@ -1284,6 +1364,10 @@ impl TreeKilled {
             Ok(()) => Ok(()),
             Err(left) => left.unsettled(root_ended),
         };
+        let unsettled = match root_left {
+            Some(root) => Err(with_root_left(unsettled, root)),
+            None => unsettled,
+        };
         // The answer follows the state left: `Killed` only over a vouched tree. A gone root answers
         // `Ok` only over a killed tree.
         let answer = unsettled.map(|()| match after.vouching {
@@ -1296,6 +1380,12 @@ impl TreeKilled {
                 over_killed: was_killed,
             },
         });
+        // Record before settling: a reader that sees `Killed` must see these.
+        debug_assert!(
+            killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
+            "only a mechanism with no drain edge kills again"
+        );
+        self.record_reached(&killed_again);
         *state = after;
         Settled { answer, killed_again }
     }
@@ -1308,18 +1398,21 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says.
+    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
+    /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
         mechanism: Option<&Mechanism>,
         outcome: impl Into<TreeKillOutcome>,
         root_ended: bool,
         keeping: Keeping,
+        root_left: Option<Error>,
     ) -> Settled<Result<(), Error>> {
         match (outcome.into(), keeping) {
             (TreeKillOutcome::Unwalked(error), Keeping::ForWalkFromRunningRoot) => {
                 let mut members = {
-                    let state = self.lock();
+                    let locked = self.lock();
+                    let state = &locked.state;
                     match mechanism {
                         Some(mechanism) => mechanism.refused_still(&state.held),
                         None => {
@@ -1342,7 +1435,7 @@ impl TreeKilled {
                 )
             }
             (outcome, _) => self
-                .settle(mechanism, outcome, root_ended)
+                .settle_with_root(mechanism, outcome, root_ended, root_left)
                 .map(|answer| answer.map(drop)),
         }
     }

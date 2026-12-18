@@ -208,14 +208,13 @@ fn drop_closes_the_childs_untaken_stdout() {
     teardown.assert_killed();
 }
 
-/// A `TreeWalk` child's `kill_tree` sends the root's kill through the child's own handle, with no
-/// second open of the root's identity: the walk's send, then the backstop's. The scripted handle
-/// answers both. On Unix the sends log shows none by identity, and the live process behind the handle
+/// A `TreeWalk` child's `kill_tree` sends the root's kill through the child's own handle, once, with
+/// no open of the root's identity. The scripted handle answers it. On Unix the sends log shows none by identity, and the live process behind the handle
 /// still runs, which a kill by its number or identity would end.
 /// Not macOS, where a `TreeWalk` root is an fd marker. Gap: on Windows no row shows the real root was
 /// not killed by its identity, because the walk's console-host kill ends the root either way.
 ///
-/// Mutant: the walk opens its root by identity (the handle is sent only the backstop's kill).
+/// Mutant: the walk opens its root by identity (the handle is sent nothing).
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
 fn a_tree_walk_kill_tree_sends_the_roots_kill_through_the_childs_handle() {
@@ -229,22 +228,21 @@ fn a_tree_walk_kill_tree_sends_the_roots_kill_through_the_childs_handle() {
     let mut child = cmd.spawn().expect("spawn");
     // The kill is delivered, so the call waits for the root through the same handle: it states its exit.
     let fake = child.proc.script_over(|f| {
-        f.signals([Ok(Sent::Delivered), Ok(Sent::Delivered)])
+        f.signals([Ok(Sent::Delivered)])
             .exits([crate::os_process::fake::Answer::Exited])
     });
 
     #[cfg(unix)]
     let sends = crate::send_log::Capture::start();
 
-    child.kill_tree().expect("the handle took both kills");
+    child.kill_tree().expect("the handle took the kill");
 
-    // A walk that opened the root by identity would leave the handle only the backstop's kill. (On
-    // Windows the real root's own state is not asserted: the walk also kills its console host, which
-    // ends the root of its own accord.)
+    // (On Windows the real root's own state is not asserted: the walk also kills its console host,
+    // which ends the root of its own accord.)
     assert_eq!(
         fake.signal_calls(),
-        vec![Sig::Kill, Sig::Kill],
-        "the walk's, then the backstop's"
+        vec![Sig::Kill],
+        "the walk's kill, through the handle"
     );
     // On Unix the root was sent nothing by its identity, and the real root still runs: its kills went
     // to the fake handle.

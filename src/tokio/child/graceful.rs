@@ -8,7 +8,7 @@ use super::Child;
 use crate::child::graceful::shutdown::Waits;
 #[cfg(unix)]
 use crate::child::graceful::HoldersShutdown;
-use crate::containment::dispatch::{SweepFailure, Swept};
+use crate::containment::dispatch::Swept;
 use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline, StopTarget, StopWaits};
@@ -205,7 +205,7 @@ impl Child {
     /// The grace-wait is **non-reaping** (watches exit without collecting it), so a subsequent
     /// hard sweep runs while the root's pid — and thus the `killpg` group id — is still valid;
     /// reaping first could let `killpg` hit a recycled group. A skipped or no-op sweep alike
-    /// preserve a graceful exit's status (the lone backstop no-ops on an already-dead root).
+    /// preserve a graceful exit's status.
     ///
     /// Dropping this future mid-grace cancels the exit watch (on all platforms) and performs no
     /// further signalling — the
@@ -257,8 +257,8 @@ impl Child {
     /// than returning a typed error. On Windows the grace-wait holds no thread and needs
     /// neither driver.
     ///
-    /// **A root reaped by something else, a root its handle cannot vouch for, and one launchd
-    /// holds** are answered as for the sync
+    /// **A root reaped by something else, a root its handle cannot vouch for, one launchd
+    /// holds, and one the kill's listing did not find in the tree** are answered as for the sync
     /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), with the grace awaited.
     ///
     /// The wait for the members the sweep killed, and for the root, has no bound: a caller that cannot wait for
@@ -343,7 +343,7 @@ impl Waits for Child {
             .await
     }
 
-    async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), SweepFailure> {
+    async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error> {
         swept.wait_async(deadline).await
     }
 

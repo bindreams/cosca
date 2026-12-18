@@ -477,7 +477,7 @@ fn drop_after_an_incomplete_tree_walk_kill_and_wait_still_warns(#[fixture(stray_
     assert_eq!(records[0].0, log::Level::Warn);
 }
 
-/// The handle remembers a member a walk left: its backstop killed the root, which stays a zombie
+/// The handle remembers a member a walk left: the walk killed the root, which stays a zombie
 /// until it is reaped, so a second walk from it finds no member. The member's identity was never
 /// read, so the second `kill_tree` reports it again instead of settling the tree as killed.
 ///
@@ -573,19 +573,19 @@ fn a_drop_after_a_kill_tree_that_left_a_member_and_a_wait_warns_of_it(#[fixture(
     assert_eq!(records[0].0, log::Level::Warn);
 }
 
-/// A walk that saw the root running and left it, whose backstop then killed it, is `Ok` for the
+/// A walk that saw the root running and named it left, whose own kill of it then ended it, is `Ok` for the
 /// caller but leaves the tree unvouched (the root may have forked first). The drop walks as a tree
 /// call does and finds no root, so it warns that the tree could not be walked from the gone root and
 /// what it forked is unknown, and speaks of no members. Mutant: the tree is marked killed.
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
-fn drop_after_a_walk_that_left_only_the_root_and_a_backstop_kill_warns_of_an_unvouched_tree(
+fn drop_after_a_walk_that_left_only_the_root_and_killed_it_warns_of_an_unvouched_tree(
     #[fixture(stray_signal)] _stray: &Group,
 ) {
     use crate::containment::treewalk::fault::LeftBehind;
     crate::log_capture::install();
     let (child, stdin) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Root);
-    child.kill_tree().expect("the backstop killed the only member left");
+    child.kill_tree().expect("the walk's kill ended the only member left");
     drop(stdin);
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 

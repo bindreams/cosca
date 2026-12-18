@@ -203,8 +203,10 @@ fn a_spawn_dropped_after_its_task_finished_drops_the_child_off_the_runtime_threa
     assert_eq!(id.is_alive(), Liveness::Dead, "the dropped child is killed and reaped");
 }
 
-/// An awaited kill of a Windows raw tree-walk spawn settles the exited root through the kernel the spawn
-/// was started with: the settlement reads the root's `creation_token` through the wait's kernel.
+/// An awaited kill of a Windows raw tree-walk spawn settles the exited root, which a delivered kill
+/// recorded as ended, through the kernel the spawn was started with: the settlement reads the root's
+/// `creation_token` through the wait's kernel. The handle's kill is a stated `terminate` that ends
+/// nothing; the root exits once its stdin closes.
 ///
 /// Mutant: `KillWait::wait_async` settles the root through a host kernel.
 #[cfg(windows)]
@@ -214,13 +216,16 @@ async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_start
 
     use crate::identity::{FakeKernel, Key};
 
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = tokio_command(Console::Hidden);
-    cmd.args(["cmd", "/C", "exit 0"]);
+    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
     // The raw backend: `CreateProcessW`, not std's spawn.
-    cmd.executable("cmd");
+    cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
+    cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);
     let kernel = Arc::new(
         FakeKernel::new()
+            .on_terminate(Ok(()))
             .on_creation_token(Ok(Key::from_raw(1)))
             .on_creation_token(Ok(Key::from_raw(1))),
     );
@@ -232,7 +237,9 @@ async fn an_awaited_kill_settles_the_root_through_the_kernel_the_spawn_was_start
     .and_then(crate::child::Child::commit_kill_on_drop)
     .expect("spawn");
     let mut child = crate::tokio::child::Child::from_sync(child);
-    assert!(child.wait().await.expect("wait").success());
+    child.kill().expect("the stated kill was delivered");
+    drop(writer);
+    child.wait().await.expect("the root exits once its stdin closes");
 
     // Its answer (an exited root names no process of the tree) is not the row's subject.
     _ = child.kill_tree().await;

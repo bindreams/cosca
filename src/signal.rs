@@ -65,11 +65,8 @@ pub(crate) enum Sent {
     /// The signal was handed to the OS for the child.
     Delivered,
     /// Nothing was delivered: the process's exit has begun or finished and it is not reaped, so its pid still
-    /// names it (macOS: a signal answered `ESRCH` by a zombie, or `EPERM` with `P_WEXIT` set).
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only macOS's token send finds an exit under way")
-    )]
+    /// names it (macOS: a signal answered `ESRCH` by a zombie, or `EPERM` with `P_WEXIT` set; every platform: the
+    /// refused kill of an elevation front found exited).
     Exited,
     /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it. Not
     /// an error; logged at `debug`.
@@ -110,20 +107,6 @@ pub(crate) enum RootState {
     allow(dead_code, reason = "only macOS reports an unpinned root")
 )]
 pub(crate) const UNPINNED_WHY: &str = "launchd holds its zombie (its tracer died), so it is not ours to reap";
-
-/// Whether the root's own handle says this process does not pin it: launchd holds its zombie, so
-/// its pid is not ours. macOS only: no other platform reports an unpinned root, and `state` is not
-/// read there.
-#[cfg(unix)]
-pub(crate) fn is_unpinned(state: impl FnOnce() -> RootState) -> bool {
-    #[cfg(target_os = "macos")]
-    return matches!(state(), RootState::Unpinned);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = state;
-        false
-    }
-}
 
 /// The root of `op` is [`RootState::Unpinned`] at the end of it: the exit status of a zombie launchd
 /// holds cannot be collected.

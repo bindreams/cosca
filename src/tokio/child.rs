@@ -365,10 +365,7 @@ impl Child {
     /// the watch of a member or of a Job holds no thread.
     pub async fn kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
-        self.kill_tree_after("kill_tree", None)
-            .wait_async(None)
-            .await
-            .map_err(|failure| failure.error)
+        self.kill_tree_after("kill_tree", None).wait_async(None).await
     }
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait, as the sync
@@ -377,16 +374,13 @@ impl Child {
     /// waits where the mechanism has a drain edge.
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.inner.require_contained()?;
-        self.inner
-            .send_kill_tree_after("send_kill_tree", None)
-            .map_err(|failure| failure.error)
+        self.inner.send_kill_tree_after("send_kill_tree", None)
     }
 
     /// [`kill_tree`](Self::kill_tree) for the operation `op`, as a step of it that already sent
     /// `earlier`, so an error never claims the whole operation sent nothing. `op` names the call in
-    /// what it reports. The [`Swept`] has the answer, which says whether the root is dead all the same
-    /// on a failure (`SweepFailure`), and the wait for what the kill reached, which the caller
-    /// awaits ([`wait_async`](Swept::wait_async)). The caller has checked that the tree is contained.
+    /// what it reports. The [`Swept`] has the answer and the wait for what the kill reached, which the
+    /// caller awaits ([`wait_async`](Swept::wait_async)). The caller has checked that the tree is contained.
     pub(crate) fn kill_tree_after(&self, op: &'static str, earlier: Option<&str>) -> Swept<'_> {
         self.inner.kill_tree_after(op, earlier, None)
     }

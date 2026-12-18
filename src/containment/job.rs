@@ -93,7 +93,7 @@ impl Job {
     /// while it runs.
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         use crate::containment::Contains as _;
-        Self::answer(self.0.send_kill(None))
+        Self::answer(self.0.send_kill(None).outcome())
     }
 
     /// The job's kill, with the wait for what it reached.

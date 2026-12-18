@@ -33,11 +33,11 @@ pub(crate) fn take_forced_watch_error() -> Option<Error> {
 /// [`fault::set_force_kill_tree_error`]), taken once; the sweep is not sent when it is `Some`. Outside test
 /// builds it is a constant `None`.
 #[cfg(test)]
-fn take_forced_sweep() -> Option<crate::containment::dispatch::SweepFailure> {
-    fault::take_force_kill_tree_error().then(|| fault::forced_kill_tree_error().into())
+fn take_forced_sweep() -> Option<Error> {
+    fault::take_force_kill_tree_error().then(fault::forced_kill_tree_error)
 }
 #[cfg(not(test))]
-fn take_forced_sweep() -> Option<crate::containment::dispatch::SweepFailure> {
+fn take_forced_sweep() -> Option<Error> {
     None
 }
 
@@ -360,7 +360,7 @@ impl Child {
     /// The grace-wait is **non-reaping** (watches exit without collecting it), so a subsequent
     /// hard sweep runs while the root's pid — and thus the `killpg` group id — is still valid;
     /// reaping first could let `killpg` hit a recycled group. A skipped or no-op sweep alike
-    /// preserve a graceful exit's status (the lone backstop no-ops on an already-dead root).
+    /// preserve a graceful exit's status.
     ///
     /// A watch failure never skips the sweep and reap. A sweep error is the call's error over it
     /// — and over a graceful root exit (survivors may remain). A reap error once the sweep succeeded
@@ -447,6 +447,15 @@ impl Child {
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) instead of waiting on a zombie that
     /// is not this process's to reap.
     ///
+    /// **A root the kill's listing did not find in the tree** is not waited for: no kill bounds its exit.
+    /// That is a root the sweep's kill did not reach (a process group's root that moved itself to another
+    /// group, see [`Containment::ProcessGroup`](crate::Containment::ProcessGroup); a cgroup root whose place
+    /// could not be read), and, where the tree drained before the sweep, a cgroup root the drain did not
+    /// show in the leaf (moved out of it, or whose place could not be read). The call looks at it once. A
+    /// root that has exited is collected and its status is the answer; otherwise the answer is
+    /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the listing did not
+    /// find it, and the root stays with this handle.
+    ///
     /// **The wait for the members the sweep killed, and for the root, has no bound.** A caller that cannot wait
     /// for them without one (a Windows service that is stopping, say) uses
     /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout), which bounds every wait of the
@@ -498,7 +507,8 @@ impl Child {
     /// sweep found it. One that exits after its look is still named (see [`Error::TimedOut`]). A mechanism that
     /// names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's drain was
     /// not seen, and `detail` says so. The call's other failures (the sweep's, that look's, the refused
-    /// cooperative signal's, the grace wait's) are below it, as for the untimed call.
+    /// cooperative signal's, the grace wait's) are below it, as for the untimed call. A root the kill's listing
+    /// did not find in the tree is answered by one look, as for the untimed call, whatever time is left.
     ///
     /// **What was not seen to exit stays with this handle.** The named members were sent the kill and had not
     /// finished exiting; a root whose kill was refused was not, and may run on. A later [`wait`](Child::wait) or
@@ -598,7 +608,7 @@ impl Child {
     pub(crate) fn holders_shutdown(&self, call: &SkipCall<'_>, skip: Skip) -> HoldersShutdown<'_> {
         let (kill, mut wait) = {
             let root_handle = self.proc.hold(self.pid());
-            self.tree.kill(Some(&root_handle)).split()
+            self.tree.kill_unsettled(Some(&root_handle)).split()
         };
         let settled = call.holders_settled(&self.tree, skip, kill);
         wait.reaching(settled.killed_again);

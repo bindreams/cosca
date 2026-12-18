@@ -114,8 +114,8 @@ fn kill_of_an_exited_front_returns_any_other_failure() {
     assert!(child.wait().expect("wait").success());
 }
 
-/// An exited front's tree is killed as any child's. An exited front needs no backstop, so the
-/// root's own signal, which would be refused, is not sent.
+/// An exited front's tree is killed as any child's, and the root is sent nothing after the tree's
+/// kill.
 #[skuld::test]
 fn kill_tree_of_an_exited_front_is_ok() {
     let mut cmd = cat();
@@ -164,7 +164,7 @@ fn kill_tree_of_an_exited_front_whose_group_is_skipped_counts_its_refused_kill_a
     match result {
         Err(Error::Unassessable { detail, .. }) => assert!(
             detail.contains("it did not kill its process group")
-                && detail.ends_with("and killed the root through its pidfd, which names it exactly"),
+                && detail.ends_with("and sent nothing to the root: its pidfd shows it is gone"),
             "{detail}"
         ),
         other => panic!("expected the skip's Unassessable, got {other:?}"),

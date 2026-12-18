@@ -908,7 +908,7 @@ mod windows {
             })
             .collect();
 
-        job.send_kill(None).into_result().expect("terminate the job");
+        job.send_kill(None).outcome().into_result().expect("terminate the job");
         let verdict = drain(&job, None).await;
 
         assert_eq!(verdict, TreeDrain::AllMembersExited);

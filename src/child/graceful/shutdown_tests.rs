@@ -435,7 +435,7 @@ fn a_timed_tree_shutdown_past_its_timeout_still_sweeps_and_names_what_it_did_not
     _ = member.wait();
 }
 
-/// A tree shutdown whose sweep ran out of time while the root's own kill was refused (so the sweep's wait does not
+/// A tree shutdown whose sweep ran out of time while its kill of the root was refused (so the sweep's wait does not
 /// wait for the root) answers for the root by one look after the sweep. The sweep's `TimedOut` is the answer, with the
 /// refusal below it. A root the look finds running joins `members`, once, after the member the kill reached, and
 /// `detail` says the look found it. A root it sees exit is collected and not named. A look that fails names nothing,
@@ -447,7 +447,7 @@ fn a_timed_tree_shutdown_past_its_timeout_still_sweeps_and_names_what_it_did_not
 fn a_timed_tree_shutdown_whose_root_kill_was_refused_answers_for_the_root_by_one_look() {
     use crate::containment::fake::FakeContains;
     use crate::containment::Containment;
-    use crate::test_child::over_fake::{child_with, live_member};
+    use crate::test_child::over_fake::{child_with, live_member, ABSENT_PID};
 
     #[cfg(unix)]
     const REFUSED: i32 = libc::EPERM;
@@ -460,11 +460,19 @@ fn a_timed_tree_shutdown_whose_root_kill_was_refused_answers_for_the_root_by_one
         ReapAnswer::Err(std::io::ErrorKind::PermissionDenied),
     ] {
         let (member, writer, id) = live_member();
-        let root = root_looking([Answer::Running, Answer::Running])
-            .signals([Err(std::io::Error::from_raw_os_error(REFUSED))])
-            .reaps([look]);
+        let root = root_looking([Answer::Running, Answer::Running]).reaps([look]);
+        // The kill reached the member, and its kill of the root was refused: the root is not known dead.
+        let refused = crate::containment::dispatch::Unkilled::from(Error::MemberNotKilled {
+            pid: ABSENT_PID,
+            source: std::sync::Arc::new(Error::Io(std::io::Error::from_raw_os_error(REFUSED))),
+        });
         let (fake, _) = FakeContains::new(Containment::Session, false);
-        let child = child_with(&root, fake.reaching([id]));
+        let child = child_with(
+            &root,
+            fake.reaching([id])
+                .answering_kills([crate::containment::dispatch::TreeKillOutcome::Ran(Err(refused))]),
+        );
+        assert_eq!(child.pid(), ABSENT_PID);
 
         let error = child
             .graceful_shutdown_tree_timeout(Duration::from_secs(3600), Duration::ZERO)
@@ -628,4 +636,142 @@ fn a_tree_shutdown_ends_with_an_action_timeout_the_deadline_did_not_cut() {
         "{error:?}"
     );
     assert!(!sends.lock().unwrap().contains(&"kill"), "nothing was swept");
+}
+
+/// A tree shutdown whose sweep did not reach the root (a process group's root that moved to another group) looks
+/// at the root once instead of reaping it: a root still running is `Containment` naming it, with no wait, timed or
+/// not, and stays with the handle; a root that had exited is collected and its status is the answer.
+///
+/// Mutants: the root is reaped with the call's deadline whatever the sweep reached (the reap waits out the running
+/// look and answers the status, or with a timeout answers `TimedOut`); an unreached root is an error even when it had
+/// exited.
+#[skuld::test]
+fn a_tree_shutdown_whose_sweep_did_not_reach_the_root_answers_by_one_look_at_it() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::child_with;
+
+    type Call = fn(&crate::Child) -> Result<std::process::ExitStatus, Error>;
+    let calls: [(&str, Call); 2] = [
+        ("graceful_shutdown_tree", |child| {
+            child.graceful_shutdown_tree(Duration::ZERO)
+        }),
+        ("graceful_shutdown_tree_timeout", |child| {
+            child.graceful_shutdown_tree_timeout(Duration::ZERO, Duration::from_secs(3600))
+        }),
+    ];
+    for (name, call) in calls {
+        // The look finds the root running; a reap that waited would find it exited next.
+        let root = root_looking([Answer::Running]).reaps([ReapAnswer::Running, exited()]);
+        let (fake, sends) = FakeContains::new(Containment::ProcessGroup, false);
+        let child = child_with(&root, fake.missing_the_root());
+
+        let error = call(&child).expect_err(name);
+
+        assert!(
+            matches!(&error, Error::Containment { detail, source: None }
+            if *detail == format!(
+                "pid {}: graceful_shutdown_tree: the kill's listing did not find the root in the tree; its status is \
+                 on the handle",
+                child.pid()
+            )),
+            "{name}: {error:?}"
+        );
+        assert!(sends.lock().unwrap().contains(&"kill"), "{name}: the sweep was sent");
+        assert_eq!(
+            child.wait().expect("the root stays with the handle"),
+            std::process::ExitStatus::default(),
+            "{name}"
+        );
+
+        // A root that had exited by the look is collected, as the grace's signal may have made it.
+        let root = root_looking([Answer::Running]).reaps([exited()]);
+        let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+        let child = child_with(&root, fake.missing_the_root());
+
+        assert_eq!(call(&child).expect(name), std::process::ExitStatus::default(), "{name}");
+    }
+}
+
+/// A tree shutdown after a send-only kill that reached the root reaps the root: the send recorded it, so the call
+/// does not answer that the kill's listing missed it.
+///
+/// Mutant: the send-only kill drops the mechanism's word that it reached the root.
+#[skuld::test]
+fn a_tree_shutdown_after_a_send_only_kill_that_reached_the_root_reaps_it() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::child_with;
+
+    // A Job Object's send records the root as these do (`a_send_only_kill_tree_of_a_job_records_the_root_ended`).
+    for kind in [Containment::ProcessGroup, Containment::Session, Containment::TreeWalk] {
+        // The grace's look finds the root running, the sweep's wait for it sees it exit, and the reap collects it.
+        let root = root_looking([Answer::Running, Answer::Exited]).reaps([exited()]);
+        let (fake, sends) = FakeContains::new(kind, false);
+        let child = child_with(&root, fake);
+
+        child.send_kill_tree().expect("the mechanism's kill completed");
+        let status = child
+            .graceful_shutdown_tree(Duration::ZERO)
+            .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
+
+        assert_eq!(status, std::process::ExitStatus::default(), "{kind:?}");
+        assert_eq!(
+            *sends.lock().unwrap(),
+            ["kill", "terminate"],
+            "{kind:?}: the shutdown sent no second kill"
+        );
+    }
+}
+
+/// A `kill_tree` after a timed tree shutdown that ran out with a member the kill reached still running waits for that
+/// member, and only then answers `Ok`; it sends no second kill. The member is ended at the block, so a call that does
+/// not wait for it never blocks.
+///
+/// Mutant: a tree already killed waits for nothing its kill reached.
+#[skuld::test]
+fn a_kill_tree_after_a_timed_out_tree_shutdown_waits_for_the_members_its_kill_reached() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::identity::Liveness;
+    use crate::test_child::over_fake::{child_with, live_member};
+
+    for kind in [Containment::ProcessGroup, Containment::Session, Containment::TreeWalk] {
+        let (member, writer, id) = live_member();
+        let root = root_looking([Answer::Running, Answer::Running, Answer::Exited]).reaps([ReapAnswer::Running]);
+        let (fake, sends) = FakeContains::new(kind, false);
+        let child = child_with(&root, fake.reaching([id]));
+
+        let error = child
+            .graceful_shutdown_tree_timeout(Duration::from_secs(3600), Duration::ZERO)
+            .expect_err("the member was not seen to exit");
+        assert!(
+            matches!(&error, Error::TimedOut { members, .. } if members.contains(&id)),
+            "{kind:?}: {error:?}"
+        );
+
+        let writer = Rc::new(Cell::new(Some(writer)));
+        let blocked = Rc::new(Cell::new(false));
+        let _blocking = block_probe::on_blocking({
+            let (writer, blocked) = (writer.clone(), blocked.clone());
+            move || {
+                blocked.set(true);
+                drop(writer.take());
+            }
+        });
+        child.kill_tree().expect("every member exited");
+
+        assert!(blocked.get(), "{kind:?}: kill_tree did not wait for the member");
+        assert_eq!(id.is_alive(), Liveness::Dead, "{kind:?}: the member has exited");
+        assert_eq!(
+            sends.lock().unwrap().iter().filter(|&&send| send == "kill").count(),
+            1,
+            "{kind:?}: no second kill"
+        );
+        drop(_blocking);
+        _ = member.wait();
+    }
 }

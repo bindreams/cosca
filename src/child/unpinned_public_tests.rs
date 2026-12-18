@@ -634,7 +634,7 @@ fn terminate_tree_decides_on_one_look_at_the_root() {
 }
 
 /// `kill_tree`'s twin of [`terminate_tree_decides_on_one_look_at_the_root`]: one look decides the
-/// sweep, and the backstop's own look takes the second.
+/// sweep. The recorder sends nothing and reaches no root, so nothing waits for the root.
 ///
 /// Mutant: as there.
 #[skuld::test]
@@ -642,13 +642,9 @@ fn kill_tree_decides_on_one_look_at_the_root() {
     let groups = crate::containment::unix::fault::record_kill_group();
     let (mut child, writer) = group_blocker();
     let pid = child.pid();
-    let fake = child.proc.script_over(|f| {
-        f.peeks([
-            Ok(PeekOutcome::Running),
-            Ok(PeekOutcome::Foreign(Foreign::Orphaned)),
-            Ok(PeekOutcome::Foreign(Foreign::Orphaned)),
-        ])
-    });
+    let fake = child
+        .proc
+        .script_over(|f| f.peeks([Ok(PeekOutcome::Running), Ok(PeekOutcome::Foreign(Foreign::Orphaned))]));
 
     child.kill_tree().expect("a running root's group is killed");
 
@@ -658,15 +654,15 @@ fn kill_tree_decides_on_one_look_at_the_root() {
     drop(writer);
 }
 
-// The backstop =====
+// A root orphaned during the sweep =====
 
-/// The tree kill reads the root's state again before its handle backstop. A root orphaned during
-/// the sweep is an exited zombie launchd holds, so there is nothing for the backstop to kill: it is
-/// skipped, and the sweep's answer stands.
+/// The tree kill reads the root's state again before it waits for the root its kill reached. A root
+/// orphaned during the sweep is an exited zombie launchd holds, so it is not this process's to wait on:
+/// the call is `Ok` without that wait, and nothing more is sent to the root.
 ///
-/// Mutants: the backstop does not read the state again; it reads it and refuses.
+/// Mutants: the sweep does not read the state again before the wait; it reads it and refuses.
 #[skuld::test]
-fn kill_tree_skips_its_backstop_for_a_root_orphaned_during_the_sweep() {
+fn kill_tree_does_not_wait_for_a_root_orphaned_during_the_sweep() {
     crate::log_capture::install();
     let (mut child, writer) = walked_blocker();
     let pid = child.pid();
@@ -678,43 +674,15 @@ fn kill_tree_skips_its_backstop_for_a_root_orphaned_during_the_sweep() {
 
     child
         .kill_tree()
-        .expect("the sweep killed the tree; the backstop has nothing to do");
+        .expect("the walk killed the tree; the orphaned root is not waited for");
 
     fake.assert_peeks_exhausted();
-    // The walk kills the root through the handle, as the backstop would: one kill through it is the
-    // walk's, and a second would be the backstop's.
     assert_eq!(
         sends.via(Via::Handle),
         vec![(pid, Sig::Kill, Via::Handle)],
-        "the backstop must send nothing after the walk's own kill of the root"
+        "the walk's own kill of the root is the only send through the handle"
     );
     assert_eq!(warns_since(mark, ""), Vec::<String>::new());
-    drop(writer);
-}
-
-/// An `Unknown` root at the backstop is still our unreaped child, killed through its handle as the
-/// lone `kill` does.
-///
-/// Mutant: the backstop is skipped for an `Unknown` root too.
-#[skuld::test]
-fn kill_tree_keeps_its_backstop_for_an_unknown_root() {
-    crate::log_capture::install();
-    let (mut child, writer) = walked_blocker();
-    let pid = child.pid();
-    let sends = Capture::start();
-    let fake = child
-        .proc
-        .script_over(|f| f.peeks([Ok(PeekOutcome::Running), Err(std::io::Error::other("unreadable"))]));
-
-    child.kill_tree().expect("the backstop kills through the handle");
-
-    fake.assert_peeks_exhausted();
-    // The walk's own kill of the root and the backstop's go through the same handle: the second kill
-    // through it is the backstop's.
-    assert_eq!(
-        sends.via(Via::Handle),
-        vec![(pid, Sig::Kill, Via::Handle), (pid, Sig::Kill, Via::Handle)]
-    );
     drop(writer);
 }
 

@@ -20,6 +20,11 @@ impl std::fmt::Debug for CgroupLeaf {
 }
 
 impl CgroupLeaf {
+    /// The `cgroup.kill` that [`kill`](Contains::kill) and [`send_kill`](Contains::send_kill) send.
+    fn bare_kill(&self) -> TreeKillOutcome {
+        TreeKillOutcome::Ran(self.hard_kill().map_err(Unkilled::from))
+    }
+
     /// The steps of the leaf's drop that can be awaited instead of blocked on: its first step, the
     /// one its drop takes first ([`remove_else_kill`](Self::remove_else_kill)), then the drain a
     /// landed kill bounds, so that the drop finds it drained. A drain that cannot be watched is left
@@ -62,9 +67,18 @@ impl Contains for CgroupLeaf {
     /// ([`reached_by_kill`](CgroupLeaf::reached_by_kill)): one still in the leaf was reached whatever
     /// its credentials, and is waited for; one found outside is not waited for (see there); one that
     /// cannot be placed is an error saying its exit cannot be observed.
+    ///
+    /// The root is not a listed member: its owner waits for it. It is reported killed when the kill
+    /// reached it ([`TreeKill::root_killed`]), as its place after the kill says
+    /// ([`root_reached_by_kill`](CgroupLeaf::root_reached_by_kill)), not as the listing does. A root moved
+    /// out of the leaf before the kill, or one whose place cannot be read, is not reached, and not waited
+    /// for: its status is its handle's, so it is no error here.
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
-        let (listed, mut unobserved) = self.list_members(root.map(Root::pid));
-        let sent = self.send_kill(root);
+        let root_pid = root.map(Root::pid);
+        let (mut listed, mut unobserved) = self.list_members();
+        listed.retain(|member| Some(member.id.pid()) != root_pid);
+        unobserved.retain(|unnamed| root_pid.is_none() || unnamed.pid != root_pid);
+        let sent = self.bare_kill();
         let members = match sent {
             TreeKillOutcome::Ran(Ok(())) => {
                 let (reached, unplaced) = self.reached_by_kill(listed);
@@ -73,12 +87,16 @@ impl Contains for CgroupLeaf {
             }
             _ => listed.into_iter().map(|member| member.id).collect(),
         };
-        TreeKill::listed(sent, members, unobserved, DrainEdge::Cgroup(self), &*self.kernel)
+        let root_reached = self.root_reached_by_kill(&sent, root);
+        TreeKill::listed(sent, members, unobserved, DrainEdge::Cgroup(self), &*self.kernel).root_killed(root_reached)
     }
 
-    /// The bare `cgroup.kill`: no member is listed, for a caller that waits for none.
-    fn send_kill(&self, _root: Option<&dyn Root>) -> TreeKillOutcome {
-        TreeKillOutcome::Ran(self.hard_kill().map_err(Unkilled::from))
+    /// The bare `cgroup.kill`: no member is listed, for a caller that waits for none. It reached the root
+    /// as [`kill`](Self::kill) decides it.
+    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
+        let sent = self.bare_kill();
+        let root_reached = self.root_reached_by_kill(&sent, root);
+        TreeKill::of(sent, &*self.kernel).root_killed(root_reached)
     }
 
     fn send_terminate(
@@ -93,6 +111,10 @@ impl Contains for CgroupLeaf {
 
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
         Some(DrainEdge::Cgroup(self))
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
     }
 
     fn kind(&self) -> Containment {

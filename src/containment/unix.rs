@@ -17,9 +17,12 @@
 //! on a session leader fails with `EPERM`. Therefore Session mode applies
 //! `setsid` *instead of* `process_group(0)` — never both.
 //!
-//! **Self-`setsid` escape:** a child that calls `setsid` itself exits the
-//! parent's session/group; containment is then best-effort. This applies to
-//! both mechanisms and is documented as a known limitation (not a sandbox).
+//! **The tree is the group.** A process that moves itself to another group or
+//! session (`setpgid`, `setsid`) is outside it, a `ProcessGroup` root
+//! included: the kill does not reach it and does not wait for it. The kill
+//! reports the root reached only when its listing after the send finds the root
+//! in the group, or the leader's own `SIGKILL` was delivered ([`KillReach`]).
+//! Not a sandbox.
 //!
 //! Parent-side signals use `nix` (not hand-rolled `libc`).
 //!
@@ -113,6 +116,10 @@ impl Contains for Group {
         None
     }
 
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
+    }
+
     fn kind(&self) -> Containment {
         if self.session {
             Containment::Session
@@ -172,6 +179,20 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
     steps.session();
 }
 
+/// What a group's `SIGKILL` reached: the members its listing after the send found in the group, and
+/// whether the root was one of them.
+#[derive(Debug, Default)]
+pub(crate) struct KillReach {
+    /// The listed members, the root left out, whose `SIGKILL` resend was delivered: the kill's wait
+    /// waits for them. Not a member that was already gone.
+    pub(crate) members: Vec<crate::identity::ProcessId>,
+    /// Whether the kill reached the root: the listing found it in the group and it was not left among
+    /// the refused or the unassessed, or the leader's own `SIGKILL` after the group's refusal was
+    /// delivered. The root's owner waits for it then ([`TreeKill::root_killed`]); a root that moved to
+    /// another group is in no listing of this one, and is neither killed nor waited for.
+    pub(crate) root: bool,
+}
+
 /// Hard-kill the whole process group, then confirm the group actually came
 /// down. See [`signal_group`]. `Ok(())` means every member the ONE listing pass saw was
 /// either reached or already gone — not an atomic, ongoing guarantee: a member that forks a
@@ -180,13 +201,8 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 /// verdict. A cgroup (Linux cgroup v2, `cgroup.kill`) is fork-proof where this
 /// mechanism structurally cannot be; prefer it when that atomicity matters.
 ///
-/// `killed` gets the listed members whose `SIGKILL` resend was delivered, which the kill's wait waits
-/// for; never the root (its owner waits for it), and not a member that was already gone.
-pub(crate) fn kill_group(
-    pgid: i32,
-    root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
-) -> Result<(), Error> {
+/// `killed` gets what the kill reached ([`KillReach`]).
+pub(crate) fn kill_group(pgid: i32, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
     #[cfg(test)]
     if let Some(outcome) = fault::intercept_kill_group(pgid) {
         return outcome;
@@ -363,7 +379,7 @@ pub(crate) fn term_group_sent(pgid: i32, root: Option<&dyn Root>, signal: crate:
         return SendAnswer::Sent(Ok(()));
     }
     // A cooperative signal is only probed, never resent: no member is reached by a handle of its own.
-    signal_group_sent(pgid, signal.as_nix(), root, &mut Vec::new())
+    signal_group_sent(pgid, signal.as_nix(), root, &mut KillReach::default())
 }
 
 /// What a process group's kill or terminate sends by the root's number, from one look at `root`
@@ -413,7 +429,7 @@ fn log_empty_group(pgid: i32) {
 /// caller kills the root alone through its handle when [`Skip::root_alone`]). A group kill is given
 /// its `root`, as [`check_number`] needs it.
 pub(crate) fn kill_group_tree<'a>(kernel: &'a dyn Kernel, pgid: i32, root: Option<&dyn Root>) -> TreeKill<'a> {
-    let mut killed = Vec::new();
+    let mut killed = KillReach::default();
     let ran = |sent: Result<(), Error>| TreeKillOutcome::Ran(sent.map_err(Unkilled::from));
     let outcome = match root {
         None => {
@@ -429,7 +445,9 @@ pub(crate) fn kill_group_tree<'a>(kernel: &'a dyn Kernel, pgid: i32, root: Optio
             look => TreeKillOutcome::Skipped(skipped_group(pgid, "kill", look)),
         },
     };
-    TreeKill::of(outcome, kernel).reaching(killed)
+    TreeKill::of(outcome, kernel)
+        .reaching(killed.members)
+        .root_killed(killed.root)
 }
 
 /// [`term_group`] as a tree call decides it, on one look at `root` ([`kill_group_tree`]). A skip ends
@@ -463,12 +481,7 @@ pub(crate) fn term_group_tree(pgid: i32, root: Option<&dyn Root>, how: TreeStop)
 /// Signal the group and report what was actually achieved. `killpg`'s return value is a
 /// best-effort first delivery attempt, never the final verdict — see the module docs and
 /// `verify` for why none of `Ok`/`ESRCH`/`EPERM` can be trusted alone on either platform.
-fn signal_group(
-    pgid: i32,
-    signal: Signal,
-    root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
-) -> Result<(), Error> {
+fn signal_group(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
     signal_group_sent(pgid, signal, root, killed).into_tree_result()
 }
 
@@ -483,12 +496,7 @@ fn signal_group(
 /// A `pgid` of `0` signals the CALLER's own process group (per POSIX); a negative one risks
 /// the broadcast/double-negation hazard this file's Background measures. A check placed after
 /// the dangerous syscall it claims to guard is not a guard.
-fn signal_group_sent(
-    pgid: i32,
-    signal: Signal,
-    root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
-) -> SendAnswer {
+fn signal_group_sent(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> SendAnswer {
     // NOT a debug_assert!: an invalid `pgid` reaching this function is a directly and deliberately
     // TESTED, ordinary input-validation outcome, not a "should never happen" internal contract —
     // `kill_group_and_term_group_reject_non_positive_pgid` (this file) calls this path with
@@ -523,6 +531,8 @@ fn signal_group_sent(
         // for the sudo-wrapper case (sibling #54 territory — do not remove or reshape).
         Err(nix::errno::Errno::EPERM) => {
             reached = matches!(signal_direct(pgid, signal, root), Ok(crate::signal::Sent::Delivered));
+            // The leader is the root: its own kill reached it wherever its group now is.
+            killed.root |= reached && signal == Signal::SIGKILL;
         }
         Err(e) => {
             return SendAnswer::NotSent(
@@ -686,12 +696,7 @@ pub(crate) fn group_send(
 /// Turn the group's actual membership into a contract answer — the single source of truth
 /// regardless of what `killpg` reported. See `group`'s module docs for the listing and
 /// signal-delivery design (one pass; `SIGKILL` resends for real, `SIGTERM` only probes).
-fn verify(
-    pgid: i32,
-    signal: Signal,
-    root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
-) -> Result<(), Error> {
+fn verify(pgid: i32, signal: Signal, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
     answer_of(
         group::state(&crate::identity::HostKernel, pgid, signal, root, killed),
         pgid,

@@ -991,13 +991,13 @@ fn graceful_tree_members_remain_still_reaps_an_already_exited_root_in_a_process_
     });
 }
 
-/// A sweep that left a descendant behind but whose backstop killed the root has killed the root: it
+/// A sweep that left a descendant behind but whose walk killed the root has killed the root: it
 /// is reaped, its status is kept, and the sweep's error is what returns. The root ignores `SIGTERM`,
 /// so the grace ends with it running and the sweep is what kills it. A reap of a root nothing
 /// killed would not return. Mutant: the error is returned before the root is reaped.
 #[cfg(all(unix, not(target_os = "macos")))]
 #[skuld::test]
-fn graceful_tree_that_left_a_descendant_reaps_the_root_the_backstop_killed_and_returns_the_error() {
+fn graceful_tree_that_left_a_descendant_reaps_the_root_the_walk_killed_and_returns_the_error() {
     use std::io::Read as _;
 
     use crate::containment::treewalk::fault::{self, LeftBehind};
@@ -1030,7 +1030,7 @@ fn graceful_tree_that_left_a_descendant_reaps_the_root_the_backstop_killed_and_r
     assert!(matches!(err, crate::error::Error::MembersLeft { .. }), "{err:?}");
     assert!(
         child.proc.exit_seen(),
-        "the root the backstop killed must have its exit seen before the error returns"
+        "the root the walk killed must have its exit seen before the error returns"
     );
     crate::test_child::assert_killed("the root", child.wait().expect("the root's status is kept"));
 }

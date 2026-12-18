@@ -1,6 +1,7 @@
 // Unit tests for dispatch root-detection and mechanism-selection logic.
 // These test pure functions directly — no process-env mutation required.
 
+#[cfg(unix)]
 use crate::test_child::Console;
 #[cfg(unix)]
 use crate::test_groups::setuid;
@@ -217,6 +218,7 @@ fn a_kill_that_left_several_members_warns_of_none_of_them_by_itself() {
             })),
             false,
             super::Keeping::Nothing,
+            None,
         )
         .answer
         .expect_err("members were left");
@@ -422,7 +424,7 @@ fn an_untrusted_root_skips_the_walk_and_leaves_a_marker_its_holders() {
     let unpinned = || rooted(|| RootState::Unpinned);
     let unknown = || rooted(|| RootState::Unknown(std::sync::Arc::new(std::io::Error::other("a failed peek"))));
     for (name, root) in [("unpinned", unpinned()), ("unknown", unknown())] {
-        let killed = walk().kill(Some(&root)).outcome();
+        let killed = walk().kill_unsettled(Some(&root)).outcome();
         assert!(
             matches!(&killed, TreeKillOutcome::Skipped(skip) if matches!(skip.why, Why::Untrusted { .. }) && skip.holders.is_none()),
             "{name}: {killed:?}"
@@ -453,7 +455,7 @@ fn an_untrusted_root_skips_the_walk_and_leaves_a_marker_its_holders() {
     };
     for (name, root) in [("unpinned", unpinned()), ("unknown", unknown())] {
         let (marker, mut holder) = held();
-        let killed = marker.kill(Some(&root)).outcome();
+        let killed = marker.kill_unsettled(Some(&root)).outcome();
         assert!(
             matches!(&killed, TreeKillOutcome::Skipped(skip) if matches!(skip.why, Why::Untrusted { .. }) && matches!(skip.holders, Some(Ok(())))),
             "{name}: {killed:?}"
@@ -847,147 +849,6 @@ fn a_spawns_fd_marker_sweep_lists_processes_through_the_kernel_the_spawn_started
     );
 }
 
-// kill_tree handle-backstop (treewalk / macOS fd-marker fault seam) =====
-
-// A long-lived TreeWalk-contained child; no descendants, so with the root identity-kill
-// seam-disabled the ONLY killer is kill_tree's handle backstop. Armed AFTER the fallible
-// spawn so a spawn panic cannot leak the flag.
-//
-// On macOS, `ContainMode::TreeWalk` still attaches `Containment::FdMarker` (decision 2: the
-// marker installs for every contained root regardless of requested mode) — its `sweep` calls
-// `treewalk::kill_by_identity` directly, never `treewalk::hard_kill`, so `treewalk::fault`'s
-// seam is never consumed there; `fdmarker::fault` provides the matching seam instead.
-#[skuld::test]
-fn sync_kill_tree_backstop_is_load_bearing() {
-    #[cfg(not(target_os = "macos"))]
-    use super::super::treewalk::fault;
-    #[cfg(target_os = "macos")]
-    use crate::containment::fdmarker::fault;
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-    #[cfg(windows)]
-    cmd.stdout(crate::Stdio::null()).expect("set stdout null");
-    cmd.contain_with(crate::ContainMode::TreeWalk);
-    let mut child = cmd.spawn().expect("spawn");
-    // Closed right after the kill: a no-op backstop exits 0.
-    let stdin = child.stdin().expect("piped stdin");
-    fault::set_force_root_kill_noop(true);
-    let result = child.kill_tree();
-    assert!(
-        !fault::armed(),
-        "seam not consumed — hard_kill did not run on the arming thread"
-    );
-    result.expect("kill_tree via backstop");
-    drop(stdin);
-    let status = child.wait().expect("reap");
-    assert!(
-        !status.success(),
-        "the handle backstop must be what killed the root, got {status:?}"
-    );
-}
-
-#[cfg(feature = "tokio")]
-#[skuld::test]
-async fn async_kill_tree_backstop_is_load_bearing() {
-    #[cfg(not(target_os = "macos"))]
-    use super::super::treewalk::fault;
-    #[cfg(target_os = "macos")]
-    use crate::containment::fdmarker::fault;
-    let mut cmd = crate::test_child::tokio_command(Console::Hidden);
-    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-    #[cfg(windows)]
-    cmd.stdout(crate::Stdio::null()).expect("set stdout null");
-    cmd.contain_with(crate::ContainMode::TreeWalk);
-    let mut child = cmd.spawn().await.expect("spawn");
-    // Closed right after the kill: a no-op backstop exits 0.
-    let stdin = child.stdin().expect("piped stdin");
-    fault::set_force_root_kill_noop(true);
-    let result = child.kill_tree().await;
-    assert!(
-        !fault::armed(),
-        "seam not consumed — hard_kill did not run on the arming thread"
-    );
-    result.expect("kill_tree via backstop");
-    drop(stdin);
-    let status = child.wait().await.expect("reap");
-    assert!(
-        !status.success(),
-        "the handle backstop must be what killed the root, got {status:?}"
-    );
-}
-
-/// A `TreeWalk` walk that killed what it could and left a member is not a refusal to walk: the
-/// handle backstop still runs and kills the root. A walk that left only the root is settled by that
-/// backstop (`Ok`, the tree marked killed); one that left a descendant is still the error naming it.
-/// (macOS `TreeWalk` mode is an fd marker, which has no such walk. The fault seam is Unix's; the
-/// settling code is shared.)
-/// Mutants: the incomplete walk's error is taken for a refusal to walk, so `kill_tree` returns it
-/// without the backstop; the backstop's kill of the root does not settle a walk that left only the
-/// root; it settles a walk that left a descendant.
-#[cfg(all(unix, not(target_os = "macos")))]
-#[skuld::test]
-fn sync_kill_tree_after_an_incomplete_walk_still_runs_the_handle_backstop() {
-    use super::super::treewalk::fault::{self, LeftBehind};
-    for left in [LeftBehind::Root, LeftBehind::Descendant, LeftBehind::RootAndDescendant] {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.args(["cat"]);
-        cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-        cmd.contain_with(crate::ContainMode::TreeWalk);
-        let mut child = cmd.spawn().expect("spawn");
-        // Closed right after the kill: a no-op backstop exits 0.
-        let stdin = child.stdin().expect("piped stdin");
-        fault::set_force_root_kill_noop(true);
-        fault::force_incomplete_once(left);
-        let result = child.kill_tree();
-        match left {
-            LeftBehind::Root => result.expect("only the root was left, and the backstop killed it"),
-            LeftBehind::Descendant | LeftBehind::RootAndDescendant => {
-                let err = result.expect_err("a descendant was left");
-                assert!(matches!(err, crate::error::Error::MembersLeft { .. }), "{err:?}");
-            }
-        }
-        drop(stdin);
-        let status = child.wait().expect("reap");
-        assert!(
-            !status.success(),
-            "{left:?}: the handle backstop must be what killed the root, got {status:?}"
-        );
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos"), feature = "tokio"))]
-#[skuld::test]
-async fn async_kill_tree_after_an_incomplete_walk_still_runs_the_handle_backstop() {
-    use super::super::treewalk::fault::{self, LeftBehind};
-    for left in [LeftBehind::Root, LeftBehind::Descendant, LeftBehind::RootAndDescendant] {
-        let mut cmd = crate::test_child::tokio_command(Console::Hidden);
-        cmd.args(["cat"]);
-        cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
-        cmd.contain_with(crate::ContainMode::TreeWalk);
-        let mut child = cmd.spawn().await.expect("spawn");
-        // Closed right after the kill: a no-op backstop exits 0.
-        let stdin = child.stdin().expect("piped stdin");
-        fault::set_force_root_kill_noop(true);
-        fault::force_incomplete_once(left);
-        let result = child.kill_tree().await;
-        match left {
-            LeftBehind::Root => result.expect("only the root was left, and the backstop killed it"),
-            LeftBehind::Descendant | LeftBehind::RootAndDescendant => {
-                let err = result.expect_err("a descendant was left");
-                assert!(matches!(err, crate::error::Error::MembersLeft { .. }), "{err:?}");
-            }
-        }
-        drop(stdin);
-        let status = child.wait().await.expect("reap");
-        assert!(
-            !status.success(),
-            "{left:?}: the handle backstop must be what killed the root, got {status:?}"
-        );
-    }
-}
-
 // What a tree kill comes to =====
 
 /// `settle` over every kind of outcome, with and without a member or the root left, and with the
@@ -998,8 +859,8 @@ async fn async_kill_tree_after_an_incomplete_walk_still_runs_the_handle_backstop
 /// have forked first), but the answer follows the root's end.
 ///
 /// Mutants: a skipped kill marks; a skip drops its sweep's error; the root is dropped from the report
-/// whatever the root's end; the root is kept when the root is not running; a root the backstop ended
-/// marks the tree killed.
+/// whatever the root's end; the root is kept when the root is not running; a root ended after the
+/// walk marks the tree killed.
 #[skuld::test]
 fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
     use super::{SettleOutcome, TreeKillOutcome, TreeKilled, Unkilled, UnvouchedKind};
@@ -1147,7 +1008,7 @@ enum Standing {
 
 /// The state of `killed`.
 fn standing(killed: &super::TreeKilled) -> Standing {
-    standing_of(&killed.lock())
+    standing_of(&killed.lock().state)
 }
 
 /// `state`, as a `Standing`.
@@ -1814,7 +1675,7 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
 /// fake's looks answer on every platform, the exited one included: the rule reads `exited_by`, not a
 /// peek.
 ///
-/// Mutants: the sweep runs the root's backstop over an unwalked walk; it answers that walk with another
+/// Mutants: the sweep kills the root over an unwalked walk; it answers that walk with another
 /// error; it kills the held member whatever the look says, or never kills it; a look that fails is
 /// taken as an exit.
 #[cfg(unix)]
@@ -1848,14 +1709,10 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
         let swept = child.kill_tree_after("kill_tree", None, None);
 
         let failure = swept.answer.as_ref().expect_err("the walk was not made");
-        assert!(
-            matches!(failure.error, Error::Unassessable { .. }),
-            "{:?}",
-            failure.error
-        );
+        assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
         let waited_for: &[crate::identity::ProcessId] = if killed_in_call { &[id] } else { &[] };
         assert_eq!(
-            swept.wait.members_for_test(),
+            swept.wait.members(),
             waited_for,
             "a root that looks {root_looks}: the held member is killed in the call only when no walk can reach it"
         );
@@ -1888,11 +1745,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_looks_at_no_root_when_the_tree_holds_
     let swept = child.kill_tree_after("kill_tree", None, None);
 
     let failure = swept.answer.as_ref().expect_err("the walk was not made");
-    assert!(
-        matches!(failure.error, Error::Unassessable { .. }),
-        "{:?}",
-        failure.error
-    );
+    assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
     assert_eq!(root.looks(), 0, "no look at the root");
     assert!(root.signal_calls().is_empty(), "the root is not killed");
 }
@@ -2052,7 +1905,7 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
         assert_eq!(standing(&killed), held);
 
         let (error, killed_again) = if by_kill_tree {
-            let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), false, Keeping::Nothing);
+            let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), false, Keeping::Nothing, None);
             (settled.answer.expect_err("a walk not made"), settled.killed_again)
         } else {
             let settled = killed.settle(Some(&walker()), unwalked(), false);
@@ -2145,7 +1998,13 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
     gone.wait().expect("the member exits on its own and is reaped");
     let held = standing(&killed);
 
-    let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), false, Keeping::ForWalkFromRunningRoot);
+    let settled = killed.settle_for_kill_tree(
+        Some(&walker()),
+        unwalked(),
+        false,
+        Keeping::ForWalkFromRunningRoot,
+        None,
+    );
 
     let error = settled.answer.expect_err("a walk not made");
     assert_eq!(
@@ -2208,6 +2067,7 @@ fn a_kept_settlement_asks_the_walkers_kernel_whether_a_refused_member_still_runs
         unwalked(),
         false,
         Keeping::ForWalkFromRunningRoot,
+        None,
     );
 
     let error = settled.answer.expect_err("a walk not made");
@@ -2257,6 +2117,7 @@ fn a_kept_settlement_names_a_refused_member_its_walkers_kernel_shows_running() {
         unwalked(),
         false,
         Keeping::ForWalkFromRunningRoot,
+        None,
     );
 
     let error = settled.answer.expect_err("a walk not made");
@@ -2823,7 +2684,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
 }
 
 /// A walk that saw the root running and left it un-vouches the tree, from any state and whatever
-/// ended the root afterwards (the root may have forked between the snapshot and the backstop): a kill
+/// ended the root afterwards (the root may have forked between the snapshot and its kill): a kill
 /// happened, so a gone root afterwards says the tree could not be walked, not that nothing was
 /// killed. The answer follows the root's end: `Ok` once it ended, the root's error while it runs. The
 /// kind the state stores is the root seen running, whatever the kind it had and whether or not the
@@ -2831,7 +2692,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
 /// not that members an earlier kill left are gone.
 ///
 /// Mutants: the state goes to or stays never settled, after which a gone root says nothing was
-/// killed; the state stays or becomes killed once the backstop ended the root; an unvouched tree keeps
+/// killed; the state stays or becomes killed once the root ended; an unvouched tree keeps
 /// its kind over the walk that saw the root running.
 #[skuld::test]
 fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwards() {
@@ -2968,241 +2829,6 @@ fn a_member_that_exited_since_it_was_left_stops_failing_the_call() {
         .expect("a member that is gone is not left");
 
     assert!(killed.is_set());
-}
-
-// A sweep's answer over the root's backstop =====
-
-/// The answer of `SweepFailure::of` for a root `1`: `walk` is what the mechanism's kill left, and
-/// `backstop` the handle's own kill of the root, which ended it when it is `Ok`.
-fn swept(walk: super::TreeKillOutcome, backstop: Result<(), crate::error::Error>) -> crate::error::Error {
-    swept_in(walker(), walk, backstop)
-}
-
-/// [`swept`] over a tree of `mechanism`.
-fn swept_in(
-    mechanism: crate::containment::mechanism::Mechanism,
-    walk: super::TreeKillOutcome,
-    backstop: Result<(), crate::error::Error>,
-) -> crate::error::Error {
-    let root_ended = backstop.is_ok();
-    let tree = crate::containment::Tree::contained(mechanism);
-    super::SweepFailure::of(&tree, walk, backstop, 1, root_ended)
-        .answer
-        .expect_err("a member was left")
-        .error
-}
-
-fn io_error(code: i32) -> crate::error::Error {
-    crate::error::Error::Io(std::io::Error::from_raw_os_error(code))
-}
-
-/// A kill through the root's handle ended the root when it was delivered, found the exit begun
-/// (`Exited`, macOS) or found the root gone; one that failed may have left it running.
-///
-/// Mutant: `Exited` is not among the kills that ended the root.
-#[skuld::test]
-fn a_root_kill_ended_the_root_when_it_delivered_found_the_exit_begun_or_found_it_gone() {
-    use crate::signal::Sent;
-
-    let ended = |sent| super::SweepFailure::killed_root(&sent);
-    assert!(ended(Ok(Sent::Delivered)));
-    assert!(ended(Ok(Sent::Exited)));
-    assert!(ended(Ok(Sent::Gone)));
-    assert!(!ended(Err(io_error(CODES[0]))));
-    for sent in [Ok(Sent::Exited), Ok(Sent::Delivered)] {
-        let (answer, root_ended) = super::SweepFailure::backstop_of(sent);
-        assert!(answer.is_ok() && root_ended);
-    }
-}
-
-/// A root that the walk left and the backstop could not kill either is one member, whose cause holds
-/// both failures, the backstop's first. Mutants: the backstop's failure is dropped, or kept beside
-/// the member as a second one; the walk's cause is dropped; the other members are lost.
-#[skuld::test]
-fn a_root_the_walk_left_and_the_backstop_failed_to_kill_is_one_member_with_both_causes() {
-    use super::{TreeKillOutcome, Unkilled};
-    let [a, b, c] = CODES;
-    let error = swept(
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: vec![left_by(2, a)],
-            root: Some(Box::new(left_by(1, c))),
-            resolved: Vec::new(),
-        })),
-        Err(io_error(b)),
-    );
-
-    assert_eq!(members_of(&error), [(2, Some(a)), (1, Some(b))]);
-    let crate::error::Error::MembersLeft { members, .. } = &error else {
-        unreachable!()
-    };
-    let crate::error::Error::MemberNotKilled { source, .. } = &**members.iter().nth(1).expect("the root") else {
-        panic!("{members:?}");
-    };
-    let crate::error::Error::Several(causes) = &**source else {
-        panic!("expected Several, got {source:?}");
-    };
-    let codes: Vec<_> = causes
-        .iter()
-        .map(|cause| crate::error::first_os_code(&**cause))
-        .collect();
-    assert_eq!(codes, [Some(b), Some(c)], "the backstop's first");
-}
-
-/// A backstop that fails after a walk that left nothing is a `MembersLeft` of the root alone, not the
-/// bare error of the kill.
-#[skuld::test]
-fn a_backstop_failure_after_a_walk_that_left_nothing_is_a_members_left_of_the_root() {
-    let error = swept(super::TreeKillOutcome::Ran(Ok(())), Err(io_error(CODES[1])));
-
-    assert_eq!(members_of(&error), [(1, Some(CODES[1]))]);
-}
-
-/// A member the walk left, with a root it did not leave and the backstop could not kill: the root is
-/// another member, after those the walk named.
-#[skuld::test]
-fn a_backstop_failure_adds_the_root_to_the_members_the_walk_left() {
-    use super::{TreeKillOutcome, Unkilled};
-    let [a, b, _] = CODES;
-    let error = swept(
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: vec![left_by(2, a)],
-            root: None,
-            resolved: Vec::new(),
-        })),
-        Err(io_error(b)),
-    );
-
-    assert_eq!(members_of(&error), [(2, Some(a)), (1, Some(b))]);
-}
-
-/// A walk that left a member and then could not be made again keeps its `others` error; the root the
-/// backstop failed to kill joins the members.
-/// Mutant: the root is dropped, or put in `others`, or `others` is lost.
-#[skuld::test]
-fn a_backstop_failure_adds_the_root_to_the_members_and_keeps_the_unwalked_error() {
-    use super::{TreeKillOutcome, Unkilled};
-    let [a, b, _] = CODES;
-    let error = swept(
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: vec![
-                left_by(2, a),
-                crate::error::Error::Unassessable {
-                    detail: "the walk could not be made".into(),
-                    source: None,
-                },
-            ],
-            root: None,
-            resolved: Vec::new(),
-        })),
-        Err(io_error(b)),
-    );
-
-    assert_eq!(members_of(&error), [(2, Some(a)), (1, Some(b))]);
-    assert!(
-        matches!(unwalked_of(&error), Some(crate::error::Error::Unassessable { detail, .. }) if detail == "the walk could not be made"),
-        "{error:?}"
-    );
-}
-
-/// A mechanism that is no walk answers one error that names no member, and keeps its variant when the
-/// backstop fails too: the root, as a `MemberNotKilled`, comes below it after its own cause.
-///
-/// Mutants: the error becomes a `MembersLeft`; the root's failure is dropped; it comes before the
-/// error's own cause.
-#[skuld::test]
-fn a_backstop_failure_keeps_the_error_of_a_mechanism_that_is_no_walk_with_the_root_below_it() {
-    use super::TreeKillOutcome;
-    use crate::error::Error;
-    let [a, b, _] = CODES;
-    let swept = |source| {
-        swept_in(
-            non_walk(),
-            TreeKillOutcome::Ran(Err(super::Unkilled::from(Error::Containment {
-                detail: "a member refused".into(),
-                source,
-            }))),
-            Err(io_error(b)),
-        )
-    };
-
-    let alone = swept(None);
-    assert!(
-        matches!(&alone, Error::Containment { detail, source: Some(source) }
-            if detail == "a member refused" && matches!(&**source, Error::MemberNotKilled { pid: 1, .. })),
-        "{alone:?}"
-    );
-    assert_eq!(crate::error::first_os_code(&alone), Some(b));
-
-    let with_cause = swept(Some(Error::io_cause(std::io::Error::from_raw_os_error(a))));
-    let Error::Containment {
-        source: Some(source), ..
-    } = &with_cause
-    else {
-        panic!("{with_cause:?}");
-    };
-    let Error::Several(list) = &**source else {
-        panic!("expected Several, got {source:?}");
-    };
-    assert!(matches!(
-        &**list.iter().nth(1).expect("the root"),
-        Error::MemberNotKilled { pid: 1, .. }
-    ));
-    assert_eq!(crate::error::first_os_code(&**list.first()), Some(a));
-}
-
-/// A backstop that fails after a kill that left nothing, on a mechanism that is no walk, is a
-/// `Containment` over the root as a `MemberNotKilled`: `MembersLeft` is the walk's variant.
-///
-/// Mutant: the answer is a `MembersLeft`.
-#[skuld::test]
-fn a_backstop_failure_after_a_clean_kill_of_a_mechanism_that_is_no_walk_is_a_containment_over_the_root() {
-    use super::TreeKillOutcome;
-    use crate::error::Error;
-    let error = swept_in(non_walk(), TreeKillOutcome::Ran(Ok(())), Err(io_error(CODES[1])));
-
-    let Error::Containment {
-        source: Some(source), ..
-    } = &error
-    else {
-        panic!("{error:?}");
-    };
-    assert!(matches!(&**source, Error::MemberNotKilled { pid: 1, .. }), "{source:?}");
-    assert_eq!(crate::error::first_os_code(&error), Some(CODES[1]));
-}
-
-/// A backstop that fails after a walk that left nothing is a `MembersLeft` of the root alone.
-/// Mutant: the answer is the `Containment` of every other mechanism.
-#[skuld::test]
-fn a_backstop_failure_after_a_clean_walk_is_a_members_left_of_the_root_alone() {
-    use super::TreeKillOutcome;
-    use crate::error::Error;
-    let error = swept(TreeKillOutcome::Ran(Ok(())), Err(io_error(CODES[1])));
-
-    let Error::MembersLeft { members, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(members.iter().len(), 1);
-    assert!(
-        matches!(&**members.first(), Error::MemberNotKilled { pid: 1, .. }),
-        "{error:?}"
-    );
-    assert_eq!(crate::error::first_os_code(&error), Some(CODES[1]));
-}
-
-/// With the root ended by the backstop, the answer is what the walk left, as it was.
-#[skuld::test]
-fn a_walk_that_left_members_stays_the_answer_when_the_backstop_killed_the_root() {
-    use super::{TreeKillOutcome, Unkilled};
-    let error = swept(
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: vec![left_by(2, CODES[0])],
-            root: Some(Box::new(left_by(1, CODES[2]))),
-            resolved: Vec::new(),
-        })),
-        Ok(()),
-    );
-
-    assert_eq!(members_of(&error), [(2, Some(CODES[0]))]);
 }
 
 // fd marker install policy (macOS) =====

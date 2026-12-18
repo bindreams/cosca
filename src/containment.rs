@@ -53,9 +53,18 @@ pub enum Containment {
     CgroupV2,
     /// Windows Job Object + `KILL_ON_JOB_CLOSE`. Kernel-enforced for direct descendants.
     JobObject,
-    /// Unix process group (`setpgid`/`process_group(0)`) + `killpg`. A `setsid` child escapes.
+    /// Unix process group (`setpgid`/`process_group(0)`) + `killpg`.
+    ///
+    /// The tree is the group: the processes in it when the kill is sent, and those a listing of it
+    /// after the send finds, which are sent `SIGKILL` again. [`kill_tree`](crate::Child::kill_tree)
+    /// waits for those, the root among them. A process that moved itself to another group or session
+    /// (`setpgid`, `setsid`), the root included, is outside the tree: it is neither killed nor waited
+    /// for. On Linux, a root whose own move to another group is under way during the send is killed
+    /// but not listed, so `kill_tree` does not wait for it.
     ProcessGroup,
-    /// Unix session (`setsid`) + `killpg`. A nested-`setsid` child escapes.
+    /// Unix session (`setsid`) + `killpg` of the session's first group, which the root leads. Its kill
+    /// covers that group as for [`ProcessGroup`](Containment::ProcessGroup). The root, a session leader,
+    /// cannot leave it; a member that moved itself to another group or session is outside the tree.
     Session,
     /// macOS inherited-fd marker: every descendant carries an inherited pipe descriptor, so
     /// membership survives `setsid`, `setpgid`, double-fork reparenting to launchd and `exec`.
@@ -79,6 +88,8 @@ pub enum Containment {
     /// walk or the marker scan finds; a member of the group that the walk or the scan also finds is sent
     /// it twice. Two sends of one signal pending together merge, so a handler that keeps its process
     /// running runs once or twice.
+    ///
+    /// See [`ProcessGroup`](Containment::ProcessGroup) for which roots `kill_tree` waits for.
     ///
     /// Naive-child containment, not a sandbox. A member leaves the set by closing the
     /// descriptor, by being spawned through a path that scrubs inherited descriptors (Python's
@@ -145,9 +156,11 @@ impl Containment {
 /// `AllMembersExited` and `AllMarkersClosed` are NOT interchangeable evidence, despite both
 /// meaning "nothing more to wait for from this channel". [`Containment::CgroupV2`]'s
 /// `cgroup.events` `populated` field and [`Containment::JobObject`]'s job membership count are
-/// KERNEL-OWNED: a live process cannot leave either set without exiting, so `AllMembersExited`
-/// from either is positive, sufficient proof the whole tree is gone — safe to skip a hard sweep
-/// on. [`Containment::FdMarker`]'s pipe EOF is ADVISORY, not membership-owning: a live process
+/// KERNEL-OWNED: a live process cannot leave a job, and leaves a cgroup only when a process allowed
+/// to write the cgroup tree moves it to another cgroup, which takes it out of the tree. So
+/// `AllMembersExited` from either is positive, sufficient proof that every process still in the tree
+/// has exited — safe to skip a hard sweep on. A process moved out of a cgroup, the root included, is
+/// not covered by it. [`Containment::FdMarker`]'s pipe EOF is ADVISORY, not membership-owning: a live process
 /// can leave the marker's holder set early by closing its own copy of the inherited descriptor
 /// (deliberately, or as a side effect of something else it does) while remaining alive —
 /// undetectable by this edge alone. Treat `AllMarkersClosed` as "no more evidence of survivors
@@ -155,8 +168,8 @@ impl Containment {
 /// skip a hard sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeDrain {
-    /// Every member of the tree has exited, confirmed by a kernel-owned membership count a live
-    /// process cannot leave without exiting. Statuses have NOT been collected.
+    /// Every member of the tree has exited, confirmed by a kernel-owned membership count. Statuses have
+    /// NOT been collected.
     AllMembersExited,
     /// The macOS fd marker's last held copy of the marker descriptor closed. Advisory, not
     /// authoritative — see this type's own doc.
@@ -274,10 +287,10 @@ pub enum ContainMode {
     /// session leader fails with `EPERM`. Therefore `Session` applies `setsid`
     /// *instead of* `process_group(0)` — never both.
     ///
-    /// **Self-`setsid` escape:** a child that calls `setsid` itself (or
-    /// `setpgid`) can leave the session. This is documented and applies equally
-    /// to `ProcessGroup` containment. `Session` provides TTY detach and
-    /// session grouping; it is not a security sandbox.
+    /// **The tree is the session's first group:** a member that calls `setsid` or `setpgid` itself
+    /// leaves it, and is neither killed nor waited for, as under
+    /// [`Containment::ProcessGroup`]. `Session` provides TTY detach and session grouping; it is not
+    /// a security sandbox.
     ///
     /// On macOS this request installs the fd marker as well, and still degrades to the session
     /// when that fails. On Windows this request is treated as `Strongest`, failures included.
@@ -425,7 +438,7 @@ pub(crate) use skip::earlier_of;
 pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
 #[cfg(unix)]
 pub(crate) use skip::{SkipCall, Why};
-pub(crate) use tree::Tree;
+pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow};
 #[allow(
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"

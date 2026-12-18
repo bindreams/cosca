@@ -7,10 +7,12 @@ use std::time::Instant;
 use crate::child::owned::teardown::{Disposition, Reach};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::command::Command;
-use crate::containment::dispatch::{Keeping, SweepFailure, Swept, TeardownCaller, TreeKillOutcome};
+use crate::containment::dispatch::{Swept, TeardownCaller};
 use crate::containment::treewalk::WalkToken;
-use crate::containment::Containment;
-use crate::elevation::front::{AloneStep, KillNeed, KillRootOutcome, RootStep};
+use crate::containment::{Call, Containment, KillTree, TreeKilledNow};
+use crate::elevation::front::Gated;
+#[cfg(unix)]
+use crate::elevation::front::{AloneStep, KillRootOutcome, RootStep};
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::stdio::Fd;
@@ -73,16 +75,24 @@ mod root_number_matrix_tests;
 mod reap_at_drop_tests;
 
 #[cfg(all(test, unix))]
-#[path = "child/killed_tree_tests.rs"]
-mod killed_tree_tests;
-
-#[cfg(all(test, unix))]
 #[path = "child/foreign_reap_after_look_tests.rs"]
 pub(crate) mod foreign_reap_after_look_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/group_route_tests.rs"]
 mod group_route_tests;
+
+#[cfg(test)]
+#[path = "child/root_kill_record_tests.rs"]
+mod root_kill_record_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "child/root_left_group_tests.rs"]
+mod root_left_group_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "child/root_left_leaf_tests.rs"]
+mod root_left_leaf_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/group_exact_tests.rs"]
@@ -127,45 +137,6 @@ pub(crate) mod front_kill_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/front_cgroup_tests.rs"]
 pub(crate) mod front_cgroup_tests;
-
-/// Whether a tree kill reads the members its kill will reach, for the wait that follows it.
-#[derive(Clone, Copy)]
-enum KillTree {
-    Waiting,
-    SendOnly,
-}
-
-/// What a sweep's kill of the tree leaves for the rest of the sweep when the root's own kill follows
-/// it ([`Child::sweep_tree`]).
-enum Followed<'a> {
-    /// The mechanism skipped the kill: the root's own kill is part of the skip's answer.
-    #[cfg(unix)]
-    Skipped(crate::containment::Skip, crate::containment::KillWait<'a>),
-    /// The root's own kill is the backstop of a walk that was made.
-    Backstop {
-        walked: TreeKillOutcome,
-        wait: crate::containment::KillWait<'a>,
-    },
-}
-
-/// What a sweep's kill of the tree leaves for the rest of the sweep when no kill of the root follows
-/// it ([`Child::sweep_tree`]).
-enum Unsent<'a> {
-    /// No backstop: `outcome` is settled with what `keeping` says.
-    NoBackstop {
-        outcome: TreeKillOutcome,
-        keeping: Keeping,
-        wait: crate::containment::KillWait<'a>,
-    },
-    /// The mechanism skipped the kill, and the skip leaves the root's handle no kill to send.
-    #[cfg(unix)]
-    Skipped(crate::containment::Skip, crate::containment::KillWait<'a>),
-    /// A walk was made, and launchd holds the root's zombie, so no backstop was sent.
-    Unpinned {
-        walked: TreeKillOutcome,
-        wait: crate::containment::KillWait<'a>,
-    },
-}
 
 /// A spawned child process the crate owns.
 ///
@@ -216,7 +187,7 @@ impl Child {
         reason = "the one construction of a child: each fact a spawn leaves is a parameter, as at every spawn route"
     )]
     pub(crate) fn from_parts(
-        proc: OwnedChild,
+        mut proc: OwnedChild,
         id: Option<ProcessId>,
         pipes: BTreeMap<Fd, ParentEnd>,
         kill_on_drop: bool,
@@ -230,6 +201,8 @@ impl Child {
             id.is_none_or(|id| proc.pid() == Some(id.pid())),
             "a child's process and identity name one pid"
         );
+        // The root's handle writes the tree's record at its one send of the root's kill.
+        proc.link_tree(attachment.tree.root_ended_record());
         Child {
             proc: ChildSlot::new(proc),
             id,
@@ -427,8 +400,14 @@ impl Child {
                         "a front the rule leaves to its containment is in a cgroup"
                     );
                     // A cgroup kill names no group by the root's pid, so no root is given.
+                    let call = Call {
+                        op: "kill",
+                        earlier: None,
+                        walk: None,
+                        root_exited: &|| false,
+                    };
                     AloneStep::<(), std::convert::Infallible>::Killed {
-                        result: self.tree.kill_settled(None),
+                        result: self.tree.kill(None, call, KillTree::SendOnly).answer,
                         carry: (),
                     }
                 },
@@ -450,15 +429,6 @@ impl Child {
         }
     }
 
-    /// Whether launchd holds the root's zombie now (macOS; `false` elsewhere, where the state is
-    /// not read).
-    pub(crate) fn root_is_unpinned(&self) -> bool {
-        #[cfg(unix)]
-        return crate::signal::is_unpinned(|| self.proc.state());
-        #[cfg(not(unix))]
-        false
-    }
-
     /// Hard-kill the contained tree. Requires an actionable containment mechanism
     /// (errors `Unsupported` otherwise — use `kill()` for a lone process).
     ///
@@ -471,20 +441,23 @@ impl Child {
     /// to route around by ignoring the `Result`. `Err` can also mean the tree was still forking
     /// when the sweep stopped: a process forked during the last pass may be left running.
     ///
-    /// The handle backstop, the kill of the root through its own handle, is part of the kill: its
-    /// failure is a member left, and the error says so by mechanism.
-    ///
-    /// - `TreeWalk`: an [`Error::MembersLeft`]. A root the walk left and the backstop could not kill
-    ///   either is one [`Error::MemberNotKilled`] whose `source` is an [`Error::Several`] of the
-    ///   backstop's failure and the walk's, the backstop first. A backstop that fails after a walk that
-    ///   left nothing is a `MembersLeft` of the root alone. A walk that could not be made runs no
-    ///   backstop, so the root has no `MemberNotKilled` peer: it is its [`Error::Unassessable`] (or
-    ///   `Unsupported`) alone, or a `MembersLeft` of the held members an earlier kill refused that may
-    ///   still run (over a running root nothing is killed to find out), and, over a root the handle
-    ///   sees exited, of those that survived their kill by identity, with the walk's error beside them.
-    /// - Any other mechanism keeps its own error and its variant, with the root's `MemberNotKilled` as
-    ///   its peer, below it after its own cause. A kill that left nothing is an [`Error::Containment`]
-    ///   over the root's `MemberNotKilled`.
+    /// The mechanism's kill is the one kill, and it ends the root with the rest: nothing is sent to the
+    /// root after it, and a kill that failed is the answer, holding what it left. Where the mechanism
+    /// names the root by nothing else, its kill sends the root its own kill through this handle, once:
+    /// a tree walk that found no root, and on Linux a process group whose root's number may name
+    /// another process while its pidfd names it exactly (below). A walk whose own kill of the root
+    /// failed leaves it, a [`Error::MemberNotKilled`] in an [`Error::MembersLeft`]. A walk that could
+    /// not be made kills nothing, the root included: it is its [`Error::Unassessable`] (or
+    /// `Unsupported`) alone, or a `MembersLeft` of the held members an earlier kill refused that may
+    /// still run (over a running root nothing is killed to find out), and, over a root the handle sees
+    /// exited, of those that survived their kill by identity, with the walk's error beside them. A tree
+    /// this handle already killed, by this call or by [`send_kill_tree`](Self::send_kill_tree), is sent
+    /// nothing, and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
+    /// have waited for it: the tree's drain where it proves the members gone (a cgroup, a Job Object),
+    /// else each member the kill reached (a macOS marker, whose drain a live member can hold off, a
+    /// process group or session, a tree walk); and the root only when that kill reached it. A call that
+    /// comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
+    /// leaves the tree to this call.
     ///
     /// On the `TreeWalk` mechanism, an [`Error::Unassessable`] (or `Unsupported`) means the
     /// process table could not be read or trusted, so the descendants could not be found: NOTHING
@@ -515,9 +488,9 @@ impl Child {
     /// kill refused (above). Once those
     /// members are gone, a gone root is `Unassessable` on every later call, saying the members an earlier kill left are
     /// gone and the tree could not be walked: the tree cannot be vouched for again. A walk that left
-    /// only the root is `Ok` once the handle backstop killed it, but the walk saw the root running
-    /// and what it forked meanwhile was never looked for, so the tree is unvouched in the same way:
-    /// a later `kill_tree` over the gone root is `Unassessable`, and the drop warns.
+    /// only the root is a `MembersLeft` of the root, and the walk saw the root running and what it
+    /// forked meanwhile was never looked for, so the tree is unvouched in the same way: a later
+    /// `kill_tree` over the gone root is `Unassessable`, and the drop warns.
     ///
     /// On the Unix process-group and session mechanisms this returns
     /// [`Error::Containment`](crate::error::Error::Containment) when a live member of the
@@ -543,15 +516,13 @@ impl Child {
     ///
     /// **macOS, a root the handle cannot vouch for.** If the root is `Unpinned` (launchd holds its
     /// zombie, see [`kill`](Child::kill)) or `Unknown`, nothing that names the tree by the root's
-    /// number runs: no `killpg`, no walk from its pid, no kill of the root by pid, and no handle
-    /// backstop. An fd marker still kills its marker holders, which are named by identity (an
-    /// `Unpinned` root is an exited zombie and is left alone), and the call is
+    /// number runs: no `killpg`, no walk from its pid, and no kill of the root. An fd marker still
+    /// kills its marker holders, which are named by identity (an `Unpinned` root is an exited zombie
+    /// and is left alone), and the call is
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) saying what was skipped even when
     /// every holder was reached; a holder that could not be reached is that holder's error. Any other
     /// mechanism has nothing left to send, and the call returns `Unassessable` saying that nothing
-    /// was sent and what was skipped. The handle backstop reads the root's state again: a root
-    /// orphaned during the sweep is an exited zombie, so the backstop is skipped and the sweep's
-    /// answer stands.
+    /// was sent and what was skipped.
     ///
     /// **On Linux 6.9+, a process group whose root is reaped, or whose root's handle cannot say,** is
     /// still named exactly by the root's pidfd, whoever reaped it: while the group has a member it is
@@ -599,8 +570,10 @@ impl Child {
     /// [`CgroupV2`](crate::Containment::CgroupV2), whose kill names no pid. An fd marker's walk from
     /// the root's pid checks each process it signals by its identity.
     ///
-    /// **`Ok` means every member the kill reached has exited**, and so has the root once its kill
-    /// landed: the call waits for them, with no deadline. On macOS "exited" is a zombie or gone, not
+    /// **`Ok` means every member the kill reached has exited**, and so has the root when the kill
+    /// reached it: the call waits for them, with no deadline. A process group's root that moved itself
+    /// to another group is not reached, and not waited for (see
+    /// [`Containment::ProcessGroup`](crate::Containment::ProcessGroup)). On macOS "exited" is a zombie or gone, not
     /// merely a fired exit edge, so [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive) never reads
     /// `Alive` for a member afterwards. What it waits on is what its mechanism's
     /// kill reached, and a member forked after the kill's listing is not seen. On a cgroup leaf, a
@@ -618,9 +591,7 @@ impl Child {
     /// that only sends.
     pub fn kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
-        self.kill_tree_after("kill_tree", None, None)
-            .wait(None)
-            .map_err(|failure| failure.error)
+        self.kill_tree_after("kill_tree", None, None).wait(None)
     }
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait: the tree is killed, and the call
@@ -632,13 +603,11 @@ impl Child {
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.send_kill_tree_after("send_kill_tree", None)
-            .map_err(|failure| failure.error)
     }
 
     /// [`kill_tree`](Self::kill_tree) for the operation `op`, as a step of it that already sent
     /// `earlier`, so an error never claims the whole operation sent nothing. `op` names the call in
-    /// what it reports. The [`Swept`] has the answer, which says whether the root is dead all the same
-    /// on a failure ([`SweepFailure`]), and the wait for what the kill reached: a caller that waits
+    /// what it reports. The [`Swept`] has the answer and the wait for what the kill reached: a caller that waits
     /// [`wait`](Swept::wait)s, and one that sends alone takes the [`answer`](Swept::answer). The caller has
     /// checked that the tree is contained ([`require_contained`](Self::require_contained)).
     ///
@@ -656,215 +625,93 @@ impl Child {
 
     /// [`kill_tree_after`](Self::kill_tree_after) for a caller that sends and does not wait: the tree
     /// is killed without reading its members first, and the answer is what the kill left.
-    pub(crate) fn send_kill_tree_after(&self, op: &'static str, earlier: Option<&str>) -> Result<(), SweepFailure> {
+    pub(crate) fn send_kill_tree_after(&self, op: &'static str, earlier: Option<&str>) -> Result<(), Error> {
         self.sweep(op, earlier, None, KillTree::SendOnly).answer()
     }
 
-    /// The sweep behind both: the kill, its settlement and the root's backstop. Only the
-    /// [`Waiting`](KillTree::Waiting) one reads the members its kill will reach.
-    fn sweep(&self, op: &'static str, earlier: Option<&str>, call: Option<&WalkToken>, kind: KillTree) -> Swept<'_> {
+    /// What places this child against its tree's kill: the tree, on Unix. A Job Object (Windows) has
+    /// none to give: a process cannot leave its job.
+    fn reach(&self) -> Option<&dyn Reach> {
+        #[cfg(unix)]
+        return Some(&self.tree);
         #[cfg(not(unix))]
-        let _ = earlier;
+        None
+    }
+
+    /// Records in the tree what a drain of it, seen before any kill, showed of the root
+    /// ([`Tree::drained`](crate::containment::Tree::drained)): the one place that decides it. The root is
+    /// placed in the tree through its handle ([`Reach::would_reach`]), and one placed outside, or whose
+    /// place cannot be read, is not shown. A Job Object's drain shows the root, which cannot leave its job.
+    pub(crate) fn record_drain(&self) {
+        let shown = match self.reach().map(|reach| reach.would_reach(&self.proc)) {
+            Some(Ok(placed)) => placed,
+            Some(Err(error)) => {
+                log::debug!(
+                    "pid {}: the root's place after the tree drained could not be read ({}); the drain does not show it",
+                    self.pid(),
+                    crate::error::Report(&error)
+                );
+                false
+            }
+            None => true,
+        };
+        self.tree.drained(shown);
+    }
+
+    /// Whether launchd holds the root's zombie now (macOS; `false` elsewhere, where the state is not
+    /// read).
+    fn root_is_unpinned(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(self.proc.state(), crate::signal::RootState::Unpinned);
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// The sweep behind both: the rule, then the tree's one kill ([`Tree::kill`](crate::containment::Tree::kill)),
+    /// which ends the root with the rest. The root is waited for through this handle when the tree's record says
+    /// it ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), unless launchd adopted it during the
+    /// sweep: it is then an exited zombie that is not this process's to wait on.
+    fn sweep(&self, op: &'static str, earlier: Option<&str>, walk: Option<&WalkToken>, kind: KillTree) -> Swept<'_> {
         debug_assert!(
             self.require_contained().is_ok(),
             "{op}: a sweep of a tree that is not contained"
         );
-        // The mechanism looks at the root right before it sends by the root's number, and sends the
-        // root its own signal through this handle.
-        let root_handle = self.proc.hold(self.pid());
-        #[cfg(unix)]
-        let reach: Option<&dyn Reach> = Some(&self.tree);
-        #[cfg(not(unix))]
-        let reach: Option<&dyn Reach> = None;
+        let reach = self.reach();
+        let kernel = self.proc.kernel();
+        // One look, no wait, no reap: a look that cannot say keeps the held members for a walk.
+        let root_exited = || {
+            matches!(
+                self.proc
+                    .exited_by(crate::wait::deadline_from(std::time::Duration::ZERO)),
+                Ok(true)
+            )
+        };
+        let call = Call {
+            op,
+            earlier,
+            walk,
+            root_exited: &root_exited,
+        };
         // The rule decides once, before the tree is killed: a front that may not be signalled is
         // refused whatever the root's number names, and its tree is not killed.
-        let root: Option<&dyn crate::containment::Root> = Some(&root_handle);
-        // What the settlement kills again is waited for with what the send reached.
-        let kill_tree = || match kind {
-            KillTree::Waiting => self.tree.kill(root).split(),
-            KillTree::SendOnly => (
-                self.tree.send_kill(root),
-                crate::containment::KillWait::none(self.proc.kernel()),
-            ),
-        };
-        let killed = self.proc.kill_root(
-            reach,
-            // A front in the cgroup: its kill is the only one, and it is settled before the rule reads
-            // whether it reached the front.
-            |_| {
-                let (group_result, mut wait) = kill_tree();
-                let settled = self.tree.settle_for_kill_tree(group_result, false, Keeping::Nothing);
-                wait.reaching(settled.killed_again);
-                AloneStep::Killed {
-                    result: settled.answer,
-                    carry: wait,
-                }
-            },
-            |need| {
-                let (group_result, wait) = kill_tree();
-                self.sweep_tree(need, group_result, wait)
-            },
-        );
-        match killed {
-            KillRootOutcome::Refused(refusal) => Swept::unwaited(op, Err(refusal.into()), self.proc.kernel()),
-            // A signal after the front's cgroup kill could only be refused, and whether the kill reached
-            // it was read after it. One whose kill failed may still have its program running: left alone.
-            KillRootOutcome::Contained { reached, carry: wait } => {
-                Swept::new(op, reached.map_err(SweepFailure::from), wait)
+        let gated = self.proc.kill_contained(reach, |exited_front| {
+            let root = self.proc.hold_for_kill(self.pid(), exited_front);
+            self.tree.kill(Some(&root), call, kind)
+        });
+        match gated {
+            Gated::Refused(refusal) => Swept::unwaited(op, Err(refusal), kernel),
+            // Nothing is sent after a front's cgroup kill, and nothing waits for the front: the rule read
+            // after it whether the kill may be said to have reached it.
+            Gated::FrontInCgroup { reached, wait } => Swept::new(op, reached, wait),
+            Gated::Killed(TreeKilledNow { answer, wait }) => {
+                // Read again: the sweep can be long, and a root orphaned meanwhile is a zombie launchd holds.
+                let waited = self.tree.root_ended() && !self.root_is_unpinned();
+                Swept::new(
+                    op,
+                    answer,
+                    wait.with_root(self.proc.os_process(), self.pid(), self.id, waited),
+                )
             }
-            #[cfg(unix)]
-            KillRootOutcome::Root {
-                sent,
-                carry: Followed::Skipped(skip, wait),
-            } => self.skipped_sweep(op, earlier, skip, wait, Some(sent)),
-            KillRootOutcome::Root {
-                sent,
-                carry: Followed::Backstop { walked, wait },
-            } => {
-                // Backstop for the TreeWalk mechanism: its hard_kill sends the root's kill through this
-                // handle, but kills nothing if the walk finds no root or cannot read the process table —
-                // this handle-based kill covers that, so its failure is contract-relevant.
-                self.backstopped_sweep(op, call, walked, wait, SweepFailure::backstop_of(sent), false)
-            }
-            // A walk not made runs no backstop: it would end the root a retry walks from. The settlement
-            // keeps the members while the root runs and kills them once it has exited.
-            KillRootOutcome::Answered(Unsent::NoBackstop { outcome, keeping, wait }) => {
-                self.settled_sweep(op, outcome, keeping, wait, std::convert::identity)
-            }
-            #[cfg(unix)]
-            KillRootOutcome::Answered(Unsent::Skipped(skip, wait)) => self.skipped_sweep(op, earlier, skip, wait, None),
-            KillRootOutcome::Answered(Unsent::Unpinned { walked, wait }) => {
-                log::debug!(
-                    "{op}({}): launchd holds the root's zombie, so the handle backstop is skipped",
-                    self.pid()
-                );
-                self.backstopped_sweep(op, call, walked, wait, (Ok(()), true), true)
-            }
-        }
-    }
-
-    /// The end of a sweep whose tree kill the mechanism skipped: `skip`, answered with `sent`, the
-    /// root's own kill through its handle (`None`: none was sent).
-    #[cfg(unix)]
-    fn skipped_sweep<'a>(
-        &'a self,
-        op: &'static str,
-        earlier: Option<&str>,
-        skip: crate::containment::Skip,
-        mut wait: crate::containment::KillWait<'a>,
-        sent: Option<Result<crate::signal::Sent, Error>>,
-    ) -> Swept<'a> {
-        // The root's handle names the root even when its number is reused; its kill ends the root.
-        let root_ended = sent.as_ref().is_some_and(SweepFailure::killed_root);
-        let answered = self
-            .skip_call(op, crate::signal::Sig::Kill, earlier)
-            .answer(&self.tree, skip, sent);
-        wait.reaching(answered.killed_again);
-        Swept::new(
-            op,
-            answered.answer.map_err(|error| SweepFailure { error, root_ended }),
-            wait.with_root(self.proc.os_process(), self.pid(), self.id, root_ended),
-        )
-    }
-
-    /// The end of a sweep whose walk was made: `walked` settled with the root's backstop, `backstop`
-    /// and `root_ended` as [`SweepFailure::backstop_of`] gives them (`Ok(())` and `true` where launchd
-    /// holds the root's zombie and none was sent: `unpinned`).
-    fn backstopped_sweep<'a>(
-        &'a self,
-        op: &'static str,
-        call: Option<&WalkToken>,
-        walked: TreeKillOutcome,
-        mut wait: crate::containment::KillWait<'a>,
-        (backstop, root_ended): (Result<(), Error>, bool),
-        unpinned: bool,
-    ) -> Swept<'a> {
-        let settled = SweepFailure::of(&self.tree, walked.in_call(call), backstop, self.pid(), root_ended);
-        wait.reaching(settled.killed_again);
-        // A root launchd holds is not ours to wait on: nothing of ours killed it.
-        Swept::new(
-            op,
-            settled.answer,
-            wait.with_root(self.proc.os_process(), self.pid(), self.id, root_ended && !unpinned),
-        )
-    }
-
-    /// What the sweep's kill of the tree (`group_result`, `wait`) leaves for the rest of the sweep, as
-    /// the step of [`kill_root`](OwnedChild::kill_root) for a root its own kill may follow: what `need`
-    /// says of the root decides it.
-    fn sweep_tree<'a>(
-        &'a self,
-        need: KillNeed,
-        group_result: TreeKillOutcome,
-        wait: crate::containment::KillWait<'a>,
-    ) -> RootStep<Followed<'a>, Unsent<'a>> {
-        let without_backstop =
-            |outcome, keeping, wait| RootStep::Answered(Unsent::NoBackstop { outcome, keeping, wait });
-        #[cfg(unix)]
-        let group_result = match group_result {
-            answered @ TreeKillOutcome::Answered(_) => return without_backstop(answered, Keeping::Nothing, wait),
-            TreeKillOutcome::Skipped(skip) if skip.root_alone => {
-                return RootStep::ThenRoot(Followed::Skipped(skip, wait))
-            }
-            TreeKillOutcome::Skipped(skip) => return RootStep::Answered(Unsent::Skipped(skip, wait)),
-            other => other,
-        };
-        let group_result = match group_result {
-            unwalked @ TreeKillOutcome::Unwalked(_) => {
-                return without_backstop(unwalked, self.keeping_over_unwalked(), wait);
-            }
-            walked => walked,
-        };
-        // An exited front needs no backstop.
-        if need == KillNeed::Exited {
-            return without_backstop(group_result, Keeping::Nothing, wait);
-        }
-        // Read again: the sweep above can be long, and a root orphaned meanwhile is an exited zombie
-        // launchd holds, so there is nothing left for the backstop to kill.
-        if self.root_is_unpinned() {
-            RootStep::Answered(Unsent::Unpinned {
-                walked: group_result,
-                wait,
-            })
-        } else {
-            RootStep::ThenRoot(Followed::Backstop {
-                walked: group_result,
-                wait,
-            })
-        }
-    }
-
-    /// The end of a sweep that runs no backstop: `outcome` settled (see
-    /// [`TreeKilled::settle_for_kill_tree`](crate::containment::dispatch::TreeKilled::settle_for_kill_tree)),
-    /// the members that killed again joined to `wait`, and the answer as `answer_of` makes it of the
-    /// settlement's.
-    fn settled_sweep<'a>(
-        &'a self,
-        op: &'static str,
-        outcome: TreeKillOutcome,
-        keeping: Keeping,
-        mut wait: crate::containment::KillWait<'a>,
-        answer_of: impl FnOnce(Result<(), Error>) -> Result<(), Error>,
-    ) -> Swept<'a> {
-        let settled = self.tree.settle_for_kill_tree(outcome, false, keeping);
-        wait.reaching(settled.killed_again);
-        Swept::new(op, answer_of(settled.answer).map_err(SweepFailure::from), wait)
-    }
-
-    /// What a walk that was not made leaves, by this handle's own look at the root (one look, no wait,
-    /// no reap): the held members are kept while the root runs, and while the look cannot say, for a
-    /// walk from it; once it has exited no walk reaches anything, so they are killed in the call. A tree
-    /// that holds none is settled the same either way, so the root is not looked at.
-    fn keeping_over_unwalked(&self) -> Keeping {
-        if !self.tree.holds_members() {
-            return Keeping::ForWalkFromRunningRoot;
-        }
-        match self
-            .proc
-            .exited_by(crate::wait::deadline_from(std::time::Duration::ZERO))
-        {
-            Ok(true) => Keeping::Nothing,
-            Ok(false) | Err(_) => Keeping::ForWalkFromRunningRoot,
         }
     }
 

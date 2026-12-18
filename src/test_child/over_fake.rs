@@ -15,13 +15,18 @@ use crate::{Child, Unreaped};
 
 /// No process has this number, so a call that went by number instead of through the fake would
 /// find nothing to signal.
-const ABSENT_PID: u32 = 0x7fff_fffe;
+pub(crate) const ABSENT_PID: u32 = 0x7fff_fffe;
 
 /// An uncontained `Child` over `fake`, which the test keeps to script and read it. It does not
 /// kill on drop. The fake answers [`ABSENT_PID`] to the child's pid, as its identity names it.
 pub(crate) fn child_over(fake: &FakeProcess) -> Child {
+    child_reported(fake, None)
+}
+
+/// [`child_over`], with the elevation `report` its spawn would have kept.
+fn child_reported(fake: &FakeProcess, report: Option<crate::elevation::ElevationReport>) -> Child {
     Child::from_parts(
-        OwnedChild::new(Box::new(fake.clone().with_pid(ABSENT_PID)), None),
+        OwnedChild::new(Box::new(fake.clone().with_pid(ABSENT_PID)), report),
         Some(ProcessId::from_parts_for_test(ABSENT_PID, Key::for_test(1))),
         BTreeMap::new(),
         false,
@@ -94,8 +99,20 @@ pub(crate) fn child_reaching(root: &FakeProcess, members: &[ProcessId]) -> Child
 
 /// A child over `root` whose tree is `fake`.
 pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
-    let mut child = child_over(root);
+    in_tree(child_over(root), fake)
+}
+
+/// [`child_with`], launched by `sudo`: the root is an elevation front.
+pub(crate) fn front_with(root: &FakeProcess, fake: FakeContains) -> Child {
+    use crate::elevation::{Backend, ElevatedVia};
+    let report = crate::elevation::elevation_tests::report(ElevatedVia::Wrapped(Backend::Sudo));
+    in_tree(child_reported(root, Some(report)), fake)
+}
+
+fn in_tree(mut child: Child, fake: FakeContains) -> Child {
     child.tree = Tree::contained(Mechanism::Fake(fake));
+    // The new tree is the one the root's handle writes to, as at a spawn.
+    child.proc.link_tree(child.tree.root_ended_record());
     child
 }
 

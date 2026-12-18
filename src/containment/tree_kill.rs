@@ -118,8 +118,9 @@ enum RootEnd<'a> {
     /// Its kill did not land, or nothing says it did: it is not waited for, so a refused kill returns
     /// the refusal instead of hanging.
     NotKilled,
-    /// The mechanism's own kill ended it (a tree walk), for a caller that holds the root's handle but no
-    /// backstop ([`Process::kill_tree`](crate::Process::kill_tree)).
+    /// The mechanism reports that its kill reached it, and it is not waited for here: the tree records
+    /// it ([`Tree::kill`](crate::containment::Tree::kill)), and a caller that holds its owner's handle
+    /// waits through it ([`with_root`](KillWait::with_root)).
     Killed,
     /// Its kill landed, and it is waited for through its owner's handle. `pid` is the root's, as its
     /// owner knows it, and `id` its identity, if its owner has one: a wait that ran out names it.
@@ -210,24 +211,48 @@ impl<'a> KillWait<'a> {
         }
     }
 
+    /// The wait over a tree an earlier kill of this handle settled as killed, which this call sent
+    /// nothing to: the tree's own `edge`, if it has one, and the `members` the earlier kills reached on a
+    /// tree with none. The root is its owner's ([`with_root`](Self::with_root)).
+    pub(crate) fn after_earlier_kill(
+        edge: Option<DrainEdge<'a>>,
+        members: Vec<ProcessId>,
+        kernel: &'a dyn Kernel,
+    ) -> KillWait<'a> {
+        KillWait {
+            members,
+            edge,
+            ..KillWait::none(kernel)
+        }
+    }
+
     /// Members a later kill of the tree reached (a walk's held members, killed again by the
     /// settlement).
     pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = ProcessId>) {
         self.members.extend(members);
     }
 
-    /// The members the kill reached, for a row that states what a mechanism named.
-    #[cfg(test)]
-    pub(crate) fn members_for_test(&self) -> &[ProcessId] {
+    /// The members a send or a re-kill reached, in the order they were reached.
+    pub(crate) fn members(&self) -> &[ProcessId] {
         &self.members
     }
 
-    /// Whether the mechanism's kill ended the root ([`TreeKill::root_killed`]).
+    /// The members the kill reached whose exit cannot be observed, for a row that states what a
+    /// mechanism could not name.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn unobserved_for_test(&self) -> &[Unnamed] {
+        &self.unobserved
+    }
+
+    /// Whether the mechanism's kill reached the root, as the mechanism reported it
+    /// ([`TreeKill::root_killed`]). Read by the code that records it ([`Tree::kill`](crate::containment::Tree::kill)),
+    /// and by a foreign `Process`'s walk, which has no record of its own.
     pub(crate) fn root_killed(&self) -> bool {
         matches!(self.root, RootEnd::Killed)
     }
 
-    /// Whether the wait is for the root too: its kill landed, so it is dead whatever the wait finds.
+    /// Whether the wait is for the root too ([`with_root`](Self::with_root)).
+    #[cfg(test)]
     pub(crate) fn waits_for_root(&self) -> bool {
         matches!(self.root, RootEnd::Waited { .. })
     }

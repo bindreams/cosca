@@ -147,7 +147,7 @@ fn state_of_an_owned_group_is_cleared_and_the_signal_was_real() {
                 pgid,
                 Signal::SIGKILL,
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-                &mut Vec::new()
+                &mut crate::containment::unix::KillReach::default()
             ),
             GroupState::Cleared
         ),
@@ -164,9 +164,11 @@ fn state_of_an_owned_group_is_cleared_and_the_signal_was_real() {
 }
 
 /// The members a group kill names for the wait after it leave out the root, which its owner waits for:
-/// the group's leader is the root here, and its `SIGKILL` is delivered all the same.
+/// the group's leader is the root here, its `SIGKILL` is delivered all the same, and the kill reports
+/// the root reached.
 ///
-/// Mutant: `converge` names every member whose resend was delivered, the root's included.
+/// Mutant: `converge` names every member whose resend was delivered, the root's included; or it does
+/// not report a root its listing found in the group.
 #[skuld::test]
 fn a_group_kill_names_no_root_among_the_members_it_reached() {
     use std::os::unix::process::ExitStatusExt;
@@ -178,7 +180,7 @@ fn a_group_kill_names_no_root_among_the_members_it_reached() {
     let root =
         crate::test_support::stated_root::StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped);
 
-    let mut killed = Vec::new();
+    let mut killed = crate::containment::unix::KillReach::default();
     let verdict = state(&HostKernel, pgid, Signal::SIGKILL, Some(&root), &mut killed);
 
     assert!(matches!(verdict, GroupState::Cleared), "got {verdict:?}");
@@ -188,9 +190,10 @@ fn a_group_kill_names_no_root_among_the_members_it_reached() {
         "the root was sent its kill"
     );
     assert!(
-        killed.is_empty(),
+        killed.members.is_empty(),
         "the root is waited for through its owner: {killed:?}"
     );
+    assert!(killed.root, "the listing found the root in the group: {killed:?}");
 }
 
 /// A group whose only member is our own unreaped zombie is cleared: there is nothing left
@@ -209,7 +212,7 @@ fn state_of_an_all_zombie_group_is_cleared() {
                 pid as i32,
                 Signal::SIGKILL,
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-                &mut Vec::new()
+                &mut crate::containment::unix::KillReach::default()
             ),
             GroupState::Cleared
         ),
@@ -381,7 +384,7 @@ fn term_group_probe_reports_pid_1_as_a_refuser_unless_reachable(#[fixture(stray_
             pgid,
             Signal::SIGTERM,
             Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-            &mut Vec::new(),
+            &mut crate::containment::unix::KillReach::default(),
         ),
         reachable,
     ) {
@@ -483,7 +486,7 @@ fn converge_re_verifies_a_member_through_its_kernel() {
         pid as i32,
         Signal::SIGTERM,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-        &mut Vec::new(),
+        &mut crate::containment::unix::KillReach::default(),
     );
 
     assert!(
@@ -515,7 +518,13 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
         checks.set(checks.get() + 1);
         crate::signal::RootState::Unreaped
     });
-    let state = super::converge(&kernel, pid as i32, Signal::SIGTERM, Some(&root), &mut Vec::new());
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGTERM,
+        Some(&root),
+        &mut crate::containment::unix::KillReach::default(),
+    );
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     assert_eq!(checks.get(), 0, "nothing was attempted on a member that is not alive");
@@ -544,7 +553,7 @@ fn converge_looks_again_at_a_refusing_member_through_its_kernel() {
         pid as i32,
         Signal::SIGTERM,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-        &mut Vec::new(),
+        &mut crate::containment::unix::KillReach::default(),
     );
     drop(refusing);
 
@@ -571,7 +580,7 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
         pid as i32,
         Signal::SIGKILL,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-        &mut Vec::new(),
+        &mut crate::containment::unix::KillReach::default(),
     );
     let sent = (capture.group_steps(), capture.entries());
     drop(capture);
@@ -595,7 +604,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
         .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, true)));
     let refused = crate::signal::seams::refuse_kills();
-    let mut killed = Vec::new();
+    let mut killed = crate::containment::unix::KillReach::default();
     let state = super::converge(
         &kernel,
         pid as i32,
@@ -606,7 +615,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
     drop(refused);
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
-    assert_eq!(killed.iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
+    assert_eq!(killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(), [pid]);
     assert!(kernel.all_rows_taken(), "the exit was read");
 }
 
@@ -623,7 +632,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
     let kernel = crate::identity::FakeKernel::over(&HostKernel)
         .on_short_bsd(pid, Ok(crate::identity::short_info_with_exit(pid, false)));
     let refused = crate::signal::seams::refuse_kills();
-    let mut killed = Vec::new();
+    let mut killed = crate::containment::unix::KillReach::default();
     let state = super::converge(
         &kernel,
         pid as i32,
@@ -637,7 +646,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
         matches!(&state, Ok(GroupState::Refused { refused, .. }) if refused.len() == 1 && refused[0].0 == pid),
         "got {state:?}"
     );
-    assert!(killed.is_empty(), "nothing was delivered: {killed:?}");
+    assert!(killed.members.is_empty(), "nothing was delivered: {killed:?}");
     assert!(kernel.all_rows_taken(), "the exit was read, and found running");
 }
 

@@ -530,8 +530,9 @@ fn a_tree_walk_spawns_tree_walks_through_the_kernel_the_spawn_was_started_with()
 }
 
 /// A Windows raw spawn hands the kernel it was started with to its tree walk: the walk's kill of an
-/// exited root settles the root through a `creation_token` read of its handle. A host kernel would
-/// answer it with the handle's real token and leave the row.
+/// exited root that a delivered kill recorded as ended settles the root through a `creation_token` read
+/// of its handle. A host kernel would answer it with the handle's real token and leave the row. The
+/// handle's kill is a stated `terminate` that ends nothing; the root exits once its stdin closes.
 ///
 /// Mutants: `prepare` or the Windows arm of `attach_tree` gives the `Walker` a host kernel; the kill's
 /// wait settles the root through a host kernel.
@@ -542,18 +543,23 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
 
     use crate::identity::{FakeKernel, Key};
 
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(["cmd", "/C", "exit 0"]);
+    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
     // The raw backend: `CreateProcessW`, not std's spawn.
-    cmd.executable("cmd");
+    cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
+    cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);
     let kernel = Arc::new(
         FakeKernel::new()
+            .on_terminate(Ok(()))
             .on_creation_token(Ok(Key::from_raw(1)))
             .on_creation_token(Ok(Key::from_raw(1))),
     );
     let child = super::spawn_with(&mut cmd, Arc::clone(&kernel)).expect("spawn");
-    assert!(child.wait().expect("wait").success());
+    child.kill().expect("the stated kill was delivered");
+    drop(writer);
+    child.wait().expect("the root exits once its stdin closes");
 
     // Its answer (an exited root names no process of the tree) is not the row's subject.
     _ = child.kill_tree();

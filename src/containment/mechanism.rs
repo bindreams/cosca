@@ -3,9 +3,8 @@
 //! ([`Release`]). Its drain edge is [`DrainEdge`](crate::containment::drain_edge::DrainEdge).
 
 use std::fmt;
-use std::sync::Arc;
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::treewalk::{Left, Listing};
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
@@ -34,14 +33,6 @@ pub(crate) fn nothing_held(result: Result<(), Unkilled>) -> KillLeftOutcome {
         result,
         left: Vec::new(),
         killed: Vec::new(),
-    }
-}
-
-/// [`Contains::root_left`] of every mechanism but a tree walk.
-pub(crate) fn root_left_alone(root: Error) -> Error {
-    Error::Containment {
-        detail: "the kill was delivered, but the kill of the root through its handle failed".to_owned(),
-        source: Some(Arc::new(root)),
     }
 }
 
@@ -83,12 +74,12 @@ pub(crate) trait Contains: fmt::Debug {
     ///   `kill_tree` that returns them returns an [`Error::MembersLeft`](crate::error::Error::MembersLeft).
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_>;
 
-    /// [`kill`](Self::kill) for a caller that waits for nothing: the kill is sent and its outcome
-    /// returned, and no member is read first. Never waits. Only a cgroup leaf and a Job Object, whose
-    /// `kill` reads the tree before the kill, override it, with the bare kill their `kill` then
-    /// sends.
-    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
-        self.kill(root).outcome()
+    /// [`kill`](Self::kill) for a caller that waits for nothing: the kill is sent, and what it reached is
+    /// returned as `kill` names it, the root included ([`TreeKill::root_killed`]). Never waits. Only a
+    /// cgroup leaf and a Job Object, whose `kill` reads the tree before the kill, override it: they send
+    /// the bare kill their `kill` then sends, name no member, and say whether it reached the root.
+    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
+        self.kill(root)
     }
 
     /// What a kill's `result` comes to once the members an earlier kill left (`left`, which only a
@@ -111,14 +102,6 @@ pub(crate) trait Contains: fmt::Debug {
             "only a tree walk holds a member an earlier kill refused"
         );
         Vec::new()
-    }
-
-    /// What a failed handle backstop, the kill of the root through its own handle, makes of a
-    /// `kill_tree`'s error when the kill left nothing else: for `root`, the root's `MemberNotKilled`,
-    /// a `MembersLeft` of it alone on a walk and an [`Error::Containment`] over it elsewhere. The
-    /// contract for every other case is stated on [`Child::kill_tree`](crate::Child::kill_tree).
-    fn root_left(&self, root: Error) -> Error {
-        root_left_alone(root)
     }
 
     /// The cooperative stop `how` to every member it names, as [`send_kill`](Self::send_kill) decides
@@ -145,6 +128,10 @@ pub(crate) trait Contains: fmt::Debug {
     /// The tree's own kernel edge for "no member runs" (a cgroup's `populated`, a job's process
     /// list, a marker pipe's EOF); `None` for a group, a session and a walk.
     fn drain_edge(&self) -> Option<DrainEdge<'_>>;
+
+    /// The kernel the waits of this mechanism's kills re-open what they reached through
+    /// ([`TreeKill`]), for a wait the tree makes with no kill of its own (over a tree already killed).
+    fn kernel(&self) -> &dyn crate::identity::Kernel;
 
     /// What [`Child::containment`](crate::Child::containment) reports.
     fn kind(&self) -> Containment;
@@ -215,6 +202,13 @@ impl<'a> AwaitableRelease<'a> {
 /// cfg'd as its mechanism is. Only `impl Contains for Mechanism` and the tree's `_for_test` accessors
 /// match on it; everything else goes through [`Contains`].
 #[derive(Debug)]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "only the test build's `Fake`, a table of stated answers, is large"
+    )
+)]
 pub(crate) enum Mechanism {
     /// Linux cgroup v2 leaf + `cgroup.kill`.
     #[cfg(target_os = "linux")]
@@ -255,7 +249,7 @@ impl Contains for Mechanism {
         }
     }
 
-    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
+    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         match self {
             #[cfg(target_os = "linux")]
             Mechanism::Cgroup(m) => m.send_kill(root),
@@ -303,22 +297,6 @@ impl Contains for Mechanism {
         }
     }
 
-    fn root_left(&self, root: Error) -> Error {
-        match self {
-            #[cfg(target_os = "linux")]
-            Mechanism::Cgroup(m) => m.root_left(root),
-            #[cfg(windows)]
-            Mechanism::Job(m) => m.root_left(root),
-            #[cfg(unix)]
-            Mechanism::Group(m) => m.root_left(root),
-            #[cfg(target_os = "macos")]
-            Mechanism::Marker(m) => m.root_left(root),
-            Mechanism::Walk(m) => m.root_left(root),
-            #[cfg(test)]
-            Mechanism::Fake(m) => m.root_left(root),
-        }
-    }
-
     fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
         match self {
             #[cfg(target_os = "linux")]
@@ -358,6 +336,22 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.drain_edge(),
             #[cfg(test)]
             Mechanism::Fake(m) => m.drain_edge(),
+        }
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.kernel(),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.kernel(),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.kernel(),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.kernel(),
+            Mechanism::Walk(m) => m.kernel(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.kernel(),
         }
     }
 

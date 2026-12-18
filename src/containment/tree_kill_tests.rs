@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::containment::dispatch::{SweepFailure, Swept, TreeKillOutcome};
+use crate::containment::dispatch::{Swept, TreeKillOutcome};
 use crate::containment::fake::FakeContains;
 use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::{Containment, KillWait, Mechanism, Tree, TreeKill};
@@ -103,16 +103,19 @@ fn a_kill_tree_waits_for_the_root_once_its_kill_landed() {
     assert_eq!(root.looks(), 2, "the wait looked at the root until it had exited");
 }
 
-/// A root whose kill was refused is not waited for: the call returns the refusal. The root states no
+/// A root whose kill was refused is not waited for: the call returns the refusal. The kill is a walk
+/// that found no root, so the root is killed through its handle, which refuses. The root states no
 /// look, so one would panic.
 ///
 /// Mutant: the root is waited for whether or not its kill landed.
 #[skuld::test]
 fn a_kill_tree_does_not_wait_for_a_root_whose_kill_was_refused() {
-    let root = FakeProcess::new([]).signals([Err(std::io::Error::other("refused"))]);
-    #[cfg(target_os = "macos")]
-    let root = root.peeks_always(|| Ok(crate::os_process::child::PeekOutcome::Running));
-    let child = child_reaching(&root, &[]);
+    let root = root_looking([]).signals([Err(std::io::Error::other("refused"))]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = crate::test_child::over_fake::child_with(
+        &root,
+        fake.answering_kills([TreeKillOutcome::NoRoot(crate::test_child::over_fake::ABSENT_PID, None)]),
+    );
 
     child.kill_tree().expect_err("the root's kill was refused");
 
@@ -221,24 +224,23 @@ fn a_failed_open_is_not_an_exit() {
     _ = (first.wait(), second.wait());
 }
 
-/// A wait that finds a member's exit unobservable is still the failure of a sweep whose backstop ended
-/// the root: the failure keeps that record, for the caller that reaps the root before it returns the
-/// error.
+/// `Swept::wait` still waits for the root its kill ended when a member's exit cannot be observed: the
+/// root is looked at once, and the member's error is the answer.
 ///
-/// Mutant: a wait error is a failure that says nothing of the root.
+/// Mutant: a wait error ends the wait before the root.
 #[skuld::test]
-fn a_wait_error_keeps_the_record_that_the_root_was_killed() {
+fn a_wait_error_still_waits_for_the_killed_root() {
     let root = root_looking([Answer::Exited]);
-    let why = refused_unobserved(4242);
     let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
-        .unobserved(why)
+        .unobserved(refused_unobserved(4242))
         .split();
 
     let failure = Swept::new("kill_tree", Ok(()), wait.with_root(&root, ROOT_PID, None, true))
         .wait(None)
         .expect_err("a member's exit cannot be observed");
 
-    assert!(failure.root_ended, "the root was killed, and its exit was waited for");
+    assert_eq!(root.looks(), 1, "the root was waited for: {failure:?}");
+    assert_eq!(format!("{failure:?}"), format!("{:?}", refused_unobserved(4242)));
 }
 
 /// The root's state is the mechanism's record of its own kill, set by `root_killed` to what it is
@@ -563,12 +565,9 @@ fn a_failed_kill_is_the_answer_and_its_members_are_still_waited_for(wait_fails: 
             drop(writer.take());
         }
     });
-    let refused = SweepFailure {
-        error: Error::Containment {
-            detail: "the kill was refused".into(),
-            source: None,
-        },
-        root_ended: false,
+    let refused = Error::Containment {
+        detail: "the kill was refused".into(),
+        source: None,
     };
 
     let failure = Swept::new("kill_tree", Err(refused), wait)
@@ -576,9 +575,8 @@ fn a_failed_kill_is_the_answer_and_its_members_are_still_waited_for(wait_fails: 
         .expect_err("the kill was refused");
 
     assert!(
-        failure.error.to_string().contains("the kill was refused"),
-        "the kill's error stands: {}",
-        failure.error
+        failure.to_string().contains("the kill was refused"),
+        "the kill's error stands: {failure}"
     );
     assert!(blocked.get(), "the member the kill reached was not waited for");
     assert_eq!(id.is_alive(), Liveness::Dead);
@@ -607,23 +605,16 @@ fn a_failed_waits_failure_behind_a_failed_kill_is_logged_once_at_warn() {
     let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
         .unobserved(refused_unobserved(4242))
         .split();
-    let refused = SweepFailure {
-        error: Error::Containment {
-            detail: "the kill was refused".into(),
-            source: None,
-        },
-        root_ended: false,
+    let refused = Error::Containment {
+        detail: "the kill was refused".into(),
+        source: None,
     };
 
     let failure = Swept::new("graceful_shutdown_tree", Err(refused), wait)
         .wait(None)
         .expect_err("the kill was refused");
 
-    assert!(
-        failure.error.to_string().contains("the kill was refused"),
-        "{}",
-        failure.error
-    );
+    assert!(failure.to_string().contains("the kill was refused"), "{failure}");
     let logged =
         crate::log_capture::records_since_on_current_thread(mark, "the wait after a failed graceful_shutdown_tree");
     assert!(
@@ -686,6 +677,37 @@ fn a_send_only_kill_tree_of_a_job_reads_no_list_of_its_members() {
         0,
         "a call that only sends read the job's list"
     );
+    _ = child.wait();
+}
+
+/// A send-only kill of a Job Object records the root ended: a process cannot leave its job, so the kill
+/// that landed reached it, and a later `kill_tree` or tree shutdown waits for it.
+///
+/// Mutant: the bare send reports no root.
+#[cfg(windows)]
+#[skuld::test]
+fn a_send_only_kill_tree_of_a_job_records_the_root_ended() {
+    a_send_only_kill_of_a_kernel_tree_records_the_root_ended();
+}
+
+/// [`a_send_only_kill_tree_of_a_job_records_the_root_ended`] for a cgroup leaf, whose root is placed in
+/// the leaf after the bare send.
+///
+/// Mutant: the bare send reports no root.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_send_only_kill_tree_of_a_leaf_records_the_root_ended(#[fixture(cgroup)] _group: &Group) {
+    a_send_only_kill_of_a_kernel_tree_records_the_root_ended();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn a_send_only_kill_of_a_kernel_tree_records_the_root_ended() {
+    let (child, writer) = crate::test_child::held_contained_blocker(crate::Stdio::null());
+
+    child.send_kill_tree().expect("the kill was sent");
+
+    assert!(child.tree.root_ended(), "the send's reach of the root was dropped");
+    drop(writer);
     _ = child.wait();
 }
 
@@ -1038,12 +1060,9 @@ mod awaited {
             kill = kill.unobserved(refused_unobserved(4242));
         }
         let (_, wait) = kill.split();
-        let refused = SweepFailure {
-            error: Error::Containment {
-                detail: "the kill was refused".into(),
-                source: None,
-            },
-            root_ended: false,
+        let refused = Error::Containment {
+            detail: "the kill was refused".into(),
+            source: None,
         };
 
         let (swept, ()) = ::tokio::join!(Swept::new("kill_tree", Err(refused), wait).wait_async(None), async {
@@ -1053,9 +1072,8 @@ mod awaited {
 
         let failure = swept.expect_err("the kill was refused");
         assert!(
-            failure.error.to_string().contains("the kill was refused"),
-            "the kill's error stands: {}",
-            failure.error
+            failure.to_string().contains("the kill was refused"),
+            "the kill's error stands: {failure}"
         );
         assert_eq!(
             id.is_alive(),
@@ -1184,12 +1202,12 @@ mod awaited {
         _ = member.wait();
     }
 
-    /// `Swept::wait_async` keeps the record that the root was killed on a wait error, as the sync wait
-    /// does.
+    /// `Swept::wait_async` still waits for the root its kill ended when a member's exit cannot be observed,
+    /// and the member's error is the answer, as for the sync wait.
     ///
-    /// Mutant: a wait error is a failure that says nothing of the root.
+    /// Mutant: a wait error ends the wait before the root.
     #[skuld::test]
-    async fn an_awaited_wait_error_keeps_the_record_that_the_root_was_killed() {
+    async fn an_awaited_wait_error_still_waits_for_the_killed_root() {
         let root = root_looking([Answer::Exited]);
         let why = refused_unobserved(4242);
         let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
@@ -1201,8 +1219,8 @@ mod awaited {
             .await
             .expect_err("a member's exit cannot be observed");
 
-        assert!(failure.root_ended, "the root was killed, and its exit was waited for");
-        assert_eq!(root.looks(), 1);
+        assert_eq!(root.looks(), 1, "the root was waited for: {failure:?}");
+        assert_eq!(format!("{failure:?}"), format!("{:?}", refused_unobserved(4242)));
     }
 
     /// The awaited wait whose deadline has passed names the member still running and the root, as the sync wait does.

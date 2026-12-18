@@ -30,6 +30,7 @@ use std::io;
 
 use crate::child::owned::teardown::Reach;
 use crate::child::owned::OwnedChild;
+use crate::containment::{KillWait, TreeKilledNow};
 use crate::elevation::ElevationReport;
 use crate::error::{ElevationErrorKind, Error, Failures};
 use crate::os_process::child::PeekOutcome;
@@ -146,6 +147,20 @@ pub(crate) enum KillRootOutcome<K, R, A> {
     Answered(A),
 }
 
+/// What [`OwnedChild::kill_contained`] came to.
+pub(crate) enum Gated<'a> {
+    /// The rule refused before the kill (a live front nothing reaches): nothing was sent.
+    Refused(Error),
+    /// A live front in a cgroup: the cgroup's kill was the only one, and `reached` is the rule's read
+    /// after it: `Ok` if it reached the front, else the refusal. `wait` is that kill's.
+    FrontInCgroup {
+        reached: Result<(), Error>,
+        wait: KillWait<'a>,
+    },
+    /// The tree's kill, root included.
+    Killed(TreeKilledNow<'a>),
+}
+
 impl OwnedChild {
     /// The forced kill, with the rule applied. `reach` says where a containment kill lands (`None`: no
     /// containment that holds the root): the rule reads it before the kill to choose between a
@@ -163,17 +178,10 @@ impl OwnedChild {
         let need = match kill_gate(self.tracked_kind().front(), pid, || self.running(), placed) {
             Gate::Closed(refusal) => return KillRootOutcome::Refused(refusal),
             Gate::CgroupOnly(front) => {
-                // Nothing is signalled after the cgroup kill: it could only be refused. Whether the
-                // kill landed is read through the front's place, not through `Reach::reached`: a front
-                // the kill ended and another thread reaped has no place left, and has exited.
                 let (reached, carry) = match alone(front) {
                     AloneStep::Answered(answer) => return KillRootOutcome::Answered(answer),
-                    AloneStep::Killed { result: Ok(()), carry } => (
-                        cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed),
-                        carry,
-                    ),
-                    AloneStep::Killed { result: Err(e), carry } => (Err(cgroup_kill_failed(front, pid, e)), carry),
-                    AloneStep::NotKilled(carry) => (Err(cgroup_not_killed(front, pid)), carry),
+                    AloneStep::Killed { result, carry } => (self.front_reached(front, reach, Some(result)), carry),
+                    AloneStep::NotKilled(carry) => (self.front_reached(front, reach, None), carry),
                 };
                 return KillRootOutcome::Contained { reached, carry };
             }
@@ -186,6 +194,51 @@ impl OwnedChild {
                 sent: self.send_kill(need == KillNeed::Exited),
                 carry,
             },
+        }
+    }
+
+    /// The forced kill of a contained tree, with the rule applied: `kill` is the tree's one kill
+    /// ([`Tree::kill`](crate::containment::Tree::kill)), which ends the root with the rest, and nothing is
+    /// sent to the root after it. `reach` is read as for [`kill_root`](Self::kill_root). `kill` is
+    /// given whether the root is a front the rule found exited: a refused kill of it is then `Ok`
+    /// ([`hold_for_kill`](OwnedChild::hold_for_kill)).
+    pub(crate) fn kill_contained<'a>(
+        &self,
+        reach: Option<&dyn Reach>,
+        kill: impl FnOnce(bool) -> TreeKilledNow<'a>,
+    ) -> Gated<'a> {
+        let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
+        match kill_gate(self.tracked_kind().front(), self.pid(), || self.running(), placed) {
+            Gate::Closed(refusal) => Gated::Refused(refusal),
+            Gate::CgroupOnly(front) => {
+                let TreeKilledNow { answer, wait } = kill(false);
+                Gated::FrontInCgroup {
+                    reached: self.front_reached(front, reach, Some(answer)),
+                    wait,
+                }
+            }
+            Gate::Open => Gated::Killed(kill(false)),
+            Gate::Exited => Gated::Killed(kill(true)),
+        }
+    }
+
+    /// What the rule reads after the cgroup kill of the live `front` it left to its cgroup: `killed`,
+    /// the kill's answer (`None`: no kill completed). Nothing is signalled after it: it could only be
+    /// refused. Whether the kill landed is read through the front's place, not through
+    /// `Reach::reached`: a front the kill ended and another thread reaped has no place left, and has
+    /// exited.
+    fn front_reached(
+        &self,
+        front: Front,
+        reach: Option<&dyn Reach>,
+        killed: Option<Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let pid = self.pid();
+        let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
+        match killed {
+            Some(Ok(())) => cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed),
+            Some(Err(e)) => Err(cgroup_kill_failed(front, pid, e)),
+            None => Err(cgroup_not_killed(front, pid)),
         }
     }
 
@@ -247,19 +300,11 @@ impl OwnedChild {
     }
 
     /// The root's own kill through its handle: `Sent::Gone` once it has exited or been reaped, a
-    /// refusal mapped as the tracked kind says. An exited front's refusal is `Ok`: an exit is
-    /// permanent, so a refused signal to it changes nothing.
-    fn send_kill(&self, exited_front: bool) -> Result<Sent, Error> {
-        match self.signal(Sig::Kill).map_err(Error::into_io) {
+    /// refusal mapped as the tracked kind says. An exited front's refusal is `Ok(Sent::Exited)`
+    /// ([`signal_to`](Self::signal_to)): an exit is permanent, so a refused signal to it changes nothing.
+    pub(crate) fn send_kill(&self, exited_front: bool) -> Result<Sent, Error> {
+        match self.signal_to(Sig::Kill, exited_front).map_err(Error::into_io) {
             Ok(sent) => Ok(sent),
-            Err(e) if exited_front && e.kind() == io::ErrorKind::PermissionDenied => {
-                log::debug!(
-                    "the kill of the exited {} was refused ({report})",
-                    front_named(self.pid()),
-                    report = crate::error::Report(&e)
-                );
-                Ok(Sent::Delivered)
-            }
             Err(e) if exited_front => Err(Error::Io(e)),
             Err(e) => Err(self.tracked_kind().refusal(e)),
         }

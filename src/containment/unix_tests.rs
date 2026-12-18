@@ -52,7 +52,7 @@ fn await_zombie(pid: u32) {
 #[skuld::test]
 fn kill_group_and_term_group_reject_non_positive_pgid(#[fixture(stray_signal)] _stray: &Group) {
     for pgid in [0, -1, i32::MIN] {
-        let kill_err = kill_group(pgid, Some(&StatedRoot::unreaped()), &mut Vec::new())
+        let kill_err = kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default())
             .expect_err("kill_group(non-positive) must be Err");
         assert!(
             matches!(kill_err, crate::error::Error::Unassessable { .. }),
@@ -101,7 +101,7 @@ fn kill_group_on_owned_group_succeeds() {
     let stdin = child.stdin.take().expect("piped stdin");
     let pgid = child.id() as i32;
     assert!(
-        kill_group(pgid, Some(&StatedRoot::unreaped()), &mut Vec::new()).is_ok(),
+        kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default()).is_ok(),
         "kill_group on owned group must succeed"
     );
     drop(stdin);
@@ -189,7 +189,8 @@ fn kill_group_dooms_the_group_before_it_is_listed() {
         stdout.read_line(&mut line).expect("read to a line or EOF");
         *record.borrow_mut() = Some(line);
     });
-    kill_group(pgid, Some(&StatedRoot::unreaped()), &mut Vec::new()).expect("kill_group on an owned group");
+    kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default())
+        .expect("kill_group on an owned group");
 
     let status = child.wait().expect("reap the leader");
     let line = seen.borrow_mut().take().expect("the hook ran in converge");
@@ -258,7 +259,12 @@ fn kill_group_on_an_all_zombie_group_is_ok() {
     );
 
     assert!(
-        kill_group(pid as i32, Some(&StatedRoot::unreaped()), &mut Vec::new()).is_ok(),
+        kill_group(
+            pid as i32,
+            Some(&StatedRoot::unreaped()),
+            &mut super::KillReach::default()
+        )
+        .is_ok(),
         "a group holding only a zombie is already down"
     );
     let mut child = child;
@@ -683,7 +689,7 @@ fn a_listing_that_fails_after_its_open_with_enosys_answers_unassessable() {
         .on_pids_failing_after_open(libc::ENOSYS);
     let signal = nix::sys::signal::Signal::SIGKILL;
     let answer = super::answer_of(
-        super::group::state(&kernel, 42, signal, None, &mut Vec::new()),
+        super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
         42,
         signal,
     )

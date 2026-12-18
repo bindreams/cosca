@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use super::fixtures::{assert_handed_off, owned_over, park_holder, spawn_waiter, status, try_wait};
 use crate::child::owned::seams;
 use crate::child::owned::{ChildWaitOutcome, OwnedChild, State};
+#[cfg(unix)]
+use crate::containment::Root as _;
 use crate::error::Error;
 use crate::os_process::child::{ExitRecord, Foreign, PeekOutcome};
 use crate::os_process::fake::{FakeProcess, ReapAnswer};

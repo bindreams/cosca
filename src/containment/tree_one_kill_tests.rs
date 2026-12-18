@@ -1,0 +1,460 @@
+//! A contained tree's one kill: the mechanism's, which ends the root with the rest. Nothing is sent to
+//! the root after it, a tree this handle killed is sent nothing again, and a kill that failed is the
+//! answer. Every row drives a `Child` over a mechanism and a root of stated answers.
+
+use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::fake::{FakeContains, KillGate};
+use crate::containment::Containment;
+use crate::error::Error;
+use crate::os_process::fake::{Answer, FakeProcess};
+use crate::signal::{Sent, Sig};
+use crate::test_child::over_fake::{child_with, front_with, root_looking, ABSENT_PID};
+
+/// A root whose kill is delivered `signals` times, and whose looks answer `exits` ([`root_looking`]).
+fn root_signalling(signals: usize, exits: impl IntoIterator<Item = Answer>) -> FakeProcess {
+    root_looking(exits).signals((0..signals).map(|_| Ok(Sent::Delivered)))
+}
+
+/// A mechanism whose kill completed ends the root with the rest: `kill_tree` sends the root no kill of
+/// its own, and waits for it through its handle.
+///
+/// Mutant: a kill of the root through its handle follows the mechanism's (the backstop).
+#[skuld::test]
+fn a_kill_tree_sends_the_root_no_kill_after_its_mechanism_kill() {
+    let root = root_signalling(1, [Answer::Exited]);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&root, fake);
+
+    child.kill_tree().expect("the mechanism's kill completed");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
+    assert_eq!(
+        root.signal_calls(),
+        [],
+        "nothing was sent to the root after the tree's kill"
+    );
+    assert_eq!(root.looks(), 1, "the root the kill ended was waited for");
+}
+
+/// A mechanism whose kill completed but did not reach the root (a process group's root that moved
+/// to another group) leaves the root unwaited: `kill_tree` returns without looking at it.
+///
+/// Mutant: a completed kill is taken to have ended the root, which is then waited for.
+#[skuld::test]
+fn a_completed_kill_that_did_not_reach_the_root_does_not_wait_for_it() {
+    let root = root_signalling(0, [Answer::Exited]);
+    let (fake, sends) = FakeContains::new(Containment::ProcessGroup, false);
+    let child = child_with(&root, fake.missing_the_root());
+
+    child.kill_tree().expect("the mechanism's kill completed");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
+    assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
+    assert_eq!(root.looks(), 0, "the root the kill did not reach was not waited for");
+}
+
+/// A second `kill_tree` over a tree whose kill did not reach the root sends nothing and still does not
+/// wait for the root: the tree's record says no kill reached it.
+///
+/// Mutant: a tree already killed is taken to have had its root ended, which is then waited for.
+#[skuld::test]
+fn a_second_kill_tree_after_a_kill_that_did_not_reach_the_root_does_not_wait_for_it() {
+    let root = root_signalling(0, [Answer::Exited]);
+    let (fake, sends) = FakeContains::new(Containment::ProcessGroup, false);
+    let child = child_with(&root, fake.missing_the_root());
+
+    child.kill_tree().expect("the mechanism's kill completed");
+    child.kill_tree().expect("a killed tree answers Ok");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "the second call sent nothing");
+    assert_eq!(
+        root.looks(),
+        0,
+        "neither call waited for the root the kill did not reach"
+    );
+}
+
+/// A second `kill_tree` over a tree whose kill reached the root sends nothing and waits for the root
+/// again.
+///
+/// Mutant: a tree already killed is taken to have left its root unreached.
+#[skuld::test]
+fn a_second_kill_tree_after_a_kill_that_reached_the_root_waits_for_it() {
+    let root = root_signalling(0, [Answer::Exited, Answer::Exited]);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&root, fake);
+
+    child.kill_tree().expect("the mechanism's kill completed");
+    child.kill_tree().expect("a killed tree answers Ok");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "the second call sent nothing");
+    assert_eq!(root.looks(), 2, "each call waited for the root the kill reached");
+}
+
+/// A `kill_tree` after a send-only kill that reached the root sends nothing and waits for the root: the
+/// send recorded what it reached.
+///
+/// Mutant: the send-only kill drops the mechanism's word that it reached the root.
+#[skuld::test]
+fn a_kill_tree_after_a_send_only_kill_that_reached_the_root_waits_for_it() {
+    for kind in [Containment::ProcessGroup, Containment::Session, Containment::TreeWalk] {
+        let root = root_signalling(0, [Answer::Exited]);
+        let (fake, sends) = FakeContains::new(kind, false);
+        let child = child_with(&root, fake);
+
+        child.send_kill_tree().expect("the mechanism's kill completed");
+        child.kill_tree().expect("a killed tree answers Ok");
+
+        assert_eq!(
+            *sends.lock().unwrap(),
+            ["kill"],
+            "{kind:?}: the second call sent nothing"
+        );
+        assert_eq!(root.looks(), 1, "{kind:?}: the root the send reached was waited for");
+    }
+}
+
+/// A tree this handle killed is sent nothing again: a second stop's kill answers `Ok` from the stored
+/// state.
+///
+/// Mutant: every stop kills the tree again.
+#[skuld::test]
+fn a_tree_this_handle_killed_is_sent_nothing_again() {
+    let root = root_signalling(2, []);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&root, fake);
+
+    child.send_kill_tree().expect("the first kill completed");
+    child.send_kill_tree().expect("a killed tree answers Ok");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "the second stop sent nothing");
+    assert_eq!(root.signal_calls(), [], "nothing was sent to the root");
+}
+
+/// A mechanism kill that failed is the answer, as it stated it, and no kill of the root follows it.
+///
+/// Mutant: a kill of the root through its handle follows the failed kill, and its answer joins the
+/// mechanism's.
+#[skuld::test]
+fn a_failed_mechanism_kill_is_the_answer_with_no_root_kill_after_it() {
+    let root = root_signalling(1, []);
+    let failed = Error::Containment {
+        detail: "the stated kill failed".to_owned(),
+        source: None,
+    };
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    let child = child_with(
+        &root,
+        fake.answering_kills([TreeKillOutcome::Ran(Err(Unkilled::from(failed)))]),
+    );
+
+    let error = child.send_kill_tree().expect_err("the mechanism's kill failed");
+
+    assert!(
+        matches!(&error, Error::Containment { detail, source: None } if detail == "the stated kill failed"),
+        "the answer is the mechanism's own failure, with nothing beside it: {error:?}"
+    );
+    assert_eq!(root.signal_calls(), [], "no kill of the root followed the failed kill");
+}
+
+/// A walk that found no root kills the root through its handle, once: the mechanism's own route to a
+/// root it names by nothing else.
+///
+/// Mutant: the root is not killed; it is killed twice.
+#[skuld::test]
+fn a_walk_with_no_root_kills_the_root_through_its_handle_once() {
+    let root = root_signalling(1, []);
+    let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.answering_kills([TreeKillOutcome::NoRoot(ABSENT_PID, None)]));
+
+    child
+        .send_kill_tree()
+        .expect_err("a walk that found no root over a tree never settled is Unassessable");
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
+    assert_eq!(
+        root.signal_calls(),
+        [Sig::Kill],
+        "the root was killed once, through its handle"
+    );
+}
+
+/// A walk that found no root and whose kill of the root through its handle failed leaves the root:
+/// the answer names it beside the walk's word that it found none.
+///
+/// Mutant: the root's failed kill is dropped, and the answer is the walk's alone.
+#[skuld::test]
+fn a_walk_with_no_root_whose_root_kill_failed_names_the_root() {
+    let root = root_looking([]).signals([Err(std::io::Error::other("refused"))]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(&root, fake.answering_kills([TreeKillOutcome::NoRoot(ABSENT_PID, None)]));
+
+    let error = child.send_kill_tree().expect_err("the root's kill failed");
+
+    let mut chain = std::iter::successors(Some(&error as &dyn std::error::Error), |e| e.source());
+    assert!(
+        chain.any(|e| matches!(
+            e.downcast_ref::<Error>(),
+            Some(Error::MemberNotKilled { pid, .. }) if *pid == ABSENT_PID
+        )),
+        "the root is named: {error:?}"
+    );
+}
+
+/// A sweep whose walk found no root and whose kill of the root through its handle failed leaves the tree
+/// not killed, even where the call's own walk listed the tree: the root may run, so a later `kill_tree`
+/// kills again, the root through its handle included.
+///
+/// Mutant: the tree settles as the walk alone left it (`Killed`), and the failed root kill only joins the
+/// answer.
+#[skuld::test]
+fn a_walk_with_no_root_whose_root_kill_failed_leaves_the_tree_to_a_later_kill() {
+    let refused = || Err(std::io::Error::other("refused"));
+    let root = root_looking([]).signals([refused(), refused()]);
+    let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
+    let child = child_with(
+        &root,
+        fake.answering_kills([
+            TreeKillOutcome::NoRoot(ABSENT_PID, None),
+            TreeKillOutcome::NoRoot(ABSENT_PID, None),
+        ]),
+    );
+    let walk = crate::containment::treewalk::WalkToken::new();
+
+    child
+        .kill_tree_after("graceful_shutdown_tree", None, Some(&walk))
+        .answer()
+        .expect_err("the root's kill failed");
+
+    assert_ne!(
+        child.tree.state(),
+        crate::containment::dispatch::TreeStatus::Killed,
+        "a tree whose root's kill failed is not killed"
+    );
+    child.kill_tree().expect_err("the root's kill failed again");
+    assert_eq!(
+        *sends.lock().unwrap(),
+        ["kill", "kill"],
+        "the later call killed the tree again"
+    );
+    assert_eq!(
+        root.signal_calls(),
+        [Sig::Kill, Sig::Kill],
+        "each call killed the root through its handle"
+    );
+}
+
+/// Two `kill_tree` calls at once on one shared child send one kill: the second waits for the first to
+/// settle, then finds the tree killed. The first kill is held inside the mechanism until the second is
+/// parked; a second kill that reached the mechanism opens it itself.
+///
+/// Mutant: the state is read, then the kill sent, with no claim between: both send.
+#[skuld::test]
+fn two_kill_trees_at_once_send_one_kill() {
+    let root = root_signalling(0, []);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let gate = KillGate::default();
+    let child = child_with(&root, fake.missing_the_root().held_at_first_kill(gate.clone()));
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| child.kill_tree());
+        gate.wait_entered();
+        let second = scope.spawn(|| {
+            let _opens = crate::wait::block_probe::on_condvar_block({
+                let gate = gate.clone();
+                move || gate.open()
+            });
+            child.kill_tree()
+        });
+        second
+            .join()
+            .expect("the second call did not panic")
+            .expect("a killed tree answers Ok");
+        first
+            .join()
+            .expect("the first call did not panic")
+            .expect("the mechanism's kill completed");
+    });
+
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "one kill of the tree");
+}
+
+/// A walk that found no root kills the root through its handle, and the root's record is written when
+/// that send made the root's exit certain: delivered, or the exit found begun. A root found gone (reaped
+/// already) is recorded by nothing, for this handle cannot wait for it; a refused send leaves it running.
+///
+/// Mutant: the record follows a second criterion, where a root found gone ended.
+#[skuld::test]
+fn a_walk_with_no_root_records_the_root_ended_when_its_kill_made_the_exit_certain() {
+    let rows: [(&str, crate::os_process::fake::SignalAnswer, bool); 4] = [
+        ("delivered", Ok(Sent::Delivered), true),
+        ("exit begun", Ok(Sent::Exited), true),
+        ("gone", Ok(Sent::Gone), false),
+        ("refused", Err(std::io::Error::other("refused")), false),
+    ];
+    for (row, answer, ended) in rows {
+        let root = root_looking([]).signals([answer]);
+        let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+        let child = child_with(&root, fake.answering_kills([TreeKillOutcome::NoRoot(ABSENT_PID, None)]));
+
+        _ = child.send_kill_tree();
+
+        assert_eq!(
+            root.signal_calls(),
+            [Sig::Kill],
+            "{row}: the root was killed through its handle"
+        );
+        assert_eq!(child.tree.root_ended(), ended, "{row}: the root's record");
+    }
+}
+
+/// A skip whose root's number may name another process kills the root alone through its handle, and the
+/// root's record follows that send as for any other: written when it was delivered, not when it found
+/// the root gone.
+///
+/// Mutant: as for the walk with no root.
+#[cfg(unix)]
+#[skuld::test]
+fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_delivered() {
+    use crate::containment::{Refusal, Skip, Why};
+
+    let rows: [(&str, crate::os_process::fake::SignalAnswer, bool); 2] = [
+        ("delivered", Ok(Sent::Delivered), true),
+        ("gone", Ok(Sent::Gone), false),
+    ];
+    for (row, answer, ended) in rows {
+        let skip = Skip {
+            action: format!("signal its process group (pgid {ABSENT_PID})"),
+            why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+            root_alone: true,
+            no_holder_reached: false,
+            holders: None,
+        };
+        let root = root_looking([]).signals([answer]);
+        let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+        let child = child_with(&root, fake.answering_kills([TreeKillOutcome::Skipped(skip)]));
+
+        _ = child.send_kill_tree();
+
+        assert_eq!(root.signal_calls(), [Sig::Kill], "{row}: the root was killed alone");
+        assert_eq!(child.tree.root_ended(), ended, "{row}: the root's record");
+    }
+}
+
+/// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
+/// zombie keeps its credentials), as `outcome` sends the kill to the root alone. The refusal is the exit's
+/// own: the root's record is written, and `kill_tree` waits for the front.
+fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment, outcome: TreeKillOutcome) {
+    use crate::os_process::child::{ExitRecord, PeekOutcome};
+
+    let exited = Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default())));
+    let root = root_looking([Answer::Exited])
+        .peeks([exited])
+        .signals([Err(std::io::ErrorKind::PermissionDenied.into())]);
+    let (fake, _) = FakeContains::new(containment, false);
+    let child = front_with(&root, fake.answering_kills([outcome]));
+
+    _ = child.kill_tree();
+
+    assert_eq!(
+        root.signal_calls(),
+        [Sig::Kill],
+        "the root was killed through its handle"
+    );
+    assert!(child.tree.root_ended(), "the root's record");
+    assert!(root.looks() > 0, "kill_tree waited for the front");
+}
+
+/// Over a walk that found no root.
+///
+/// Mutant: a refused kill of an exited front answers an exit that is not recorded.
+#[skuld::test]
+fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_walk_with_no_root() {
+    kill_tree_over_an_exited_front_whose_kill_is_refused(
+        Containment::TreeWalk,
+        TreeKillOutcome::NoRoot(ABSENT_PID, None),
+    );
+}
+
+/// Over a skip that leaves the root to its own kill.
+///
+/// Mutant: as for the walk with no root.
+#[cfg(unix)]
+#[skuld::test]
+fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_skip_that_kills_the_root_alone() {
+    use crate::containment::{Refusal, Skip, Why};
+
+    let skip = Skip {
+        action: format!("signal its process group (pgid {ABSENT_PID})"),
+        why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+        root_alone: true,
+        no_holder_reached: false,
+        holders: None,
+    };
+    kill_tree_over_an_exited_front_whose_kill_is_refused(Containment::ProcessGroup, TreeKillOutcome::Skipped(skip));
+}
+
+/// A second `kill_tree` over a killed tree whose drain edge proves no exit (a macOS marker's EOF, which an
+/// orphan holding the marker keeps from firing) waits for the members the first kill reached, not for the
+/// edge, which the first kill never waited on either. The first block of the second call ends the orphan,
+/// so a call that waits on the edge returns, and the assertion names it.
+///
+/// Mutant: the killed tree's wait is for the tree's edge, whatever it proves.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_second_kill_tree_over_an_advisory_edge_waits_for_the_reached_members_alone() {
+    use std::cell::Cell;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::rc::Rc;
+
+    use crate::containment::fdmarker::{pipe_handle_of, Marker, PreparedMarker};
+
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.executable("/bin/sh").args(["sh", "-c", "exec cat >/dev/null"]);
+    cmd.fd(0, crate::Stdio::pipe_in()).expect("stdin pipe");
+    cmd.fd(3, crate::Stdio::pipe_out()).expect("marker pipe");
+    let mut orphan = cmd.spawn().expect("spawn the orphan that holds the marker");
+    let read = orphan.fd_read_end(3.into()).expect("marker read end");
+    let orphan_stdin = Rc::new(Cell::new(Some(
+        orphan.fd_write_end(crate::Fd::STDIN).expect("stdin write end"),
+    )));
+    let handle = pipe_handle_of(read.as_fd()).expect("handle");
+    let marker = Marker::new(
+        PreparedMarker {
+            read: OwnedFd::from(read),
+            handle,
+            fd: 3,
+            kernel: crate::identity::spawn_kernel(crate::identity::HostKernel),
+        },
+        crate::containment::fdmarker::fdmarker_tests::inert_root(),
+        None,
+    );
+    let (member, member_stdin, member_id) = crate::test_child::over_fake::live_member();
+    drop(member_stdin);
+    member.wait().expect("the member exits on its own and is reaped");
+    let root = root_signalling(0, []);
+    let (fake, sends) = FakeContains::new(Containment::FdMarker, false);
+    let child = child_with(
+        &root,
+        fake.missing_the_root().reaching([member_id]).with_marker_edge(marker),
+    );
+    child.kill_tree().expect("the mechanism's kill completed");
+
+    let blocked = Rc::new(Cell::new(false));
+    let _ends_the_orphan = crate::wait::block_probe::on_blocking({
+        let (blocked, orphan_stdin) = (blocked.clone(), orphan_stdin.clone());
+        move || {
+            blocked.set(true);
+            drop(orphan_stdin.take());
+        }
+    });
+    child.kill_tree().expect("a killed tree answers Ok");
+
+    assert!(
+        !blocked.get(),
+        "the second call blocked, on the edge the first never waited on"
+    );
+    assert_eq!(*sends.lock().unwrap(), ["kill"], "the second call sent nothing");
+    drop(orphan_stdin.take());
+    _ = orphan.wait();
+}

@@ -929,11 +929,11 @@ impl CgroupLeaf {
     /// The members `cgroup.procs` lists now, in the leaf and in every cgroup under it, for the wait
     /// over a kill that follows. Each is pinned by its own pidfd, shown to be in the leaf through it,
     /// and its identity read from it, so a pid reused since `cgroup.procs` was read is not listed;
-    /// the pidfd is then closed, so no descriptor is held per member. `root`, the root's pid, is left
-    /// out: its owner waits for it. A leaf already gone has no member. A member that cannot be named,
+    /// the pidfd is then closed, so no descriptor is held per member. The root is listed as any member
+    /// is. A leaf already gone has no member. A member that cannot be named,
     /// or the listing itself failing, is returned as an error saying its exit cannot be observed, with
     /// its pid where it has one; the kill goes ahead regardless.
-    pub(crate) fn list_members(&self, root: Option<u32>) -> (Vec<Listed>, Vec<Unnamed>) {
+    pub(crate) fn list_members(&self) -> (Vec<Listed>, Vec<Unnamed>) {
         use crate::error::Error;
 
         let content = match self.dir.read("cgroup.procs") {
@@ -972,7 +972,6 @@ impl CgroupLeaf {
                         .to_owned(),
                     source: None,
                 })),
-                Ok(pid) if Some(pid) == root => {}
                 Ok(pid) => match self.listed_member(pid, &subtree) {
                     Ok(Some(id)) => members.push(id),
                     Ok(None) => {}
@@ -1032,6 +1031,39 @@ impl CgroupLeaf {
             }
         }
         (reached, unobserved)
+    }
+
+    /// Whether the `cgroup.kill` that answered `sent` landed and reached the root `root`: the root is in
+    /// the leaf or under it after the kill, placed through its own pidfd where it has one
+    /// ([`Subtree::reached_by`]).
+    /// This is no read of `cgroup.procs`, which drops a task whose exit has begun before the task is a
+    /// zombie: Linux v6.12 `do_exit` sets `PF_EXITING` (`kernel/exit.c:896`), runs `cgroup_exit`
+    /// (`:951`), which leaves a group leader whose threads have all exited off the leaf's task lists
+    /// (`kernel/cgroup/cgroup.c:6773`, matched by the `cgroup.procs` iterator at `:4950`), and only then
+    /// `exit_notify` (`kernel/exit.c:959`), which makes it waitable. The task keeps its cgroup until it is
+    /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
+    /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
+    /// whose place cannot be read is logged and not reached.
+    pub(crate) fn root_reached_by_kill(
+        &self,
+        sent: &crate::containment::dispatch::TreeKillOutcome,
+        root: Option<&dyn crate::containment::Root>,
+    ) -> bool {
+        let (crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())), Some(root)) = (sent, root) else {
+            return false;
+        };
+        let pid = root.pid();
+        let pidfd = root.pidfd().map(|pidfd| pidfd.fd);
+        match self.listing_subtree().reached_by(&*self.kernel, pid, pidfd, None) {
+            Ok(reached) => reached,
+            Err(e) => {
+                log::debug!(
+                    "cgroup kill: the root's place in the leaf could not be read, so the kill is not said to have reached it: {report}",
+                    report = crate::error::Report(&e)
+                );
+                false
+            }
+        }
     }
 
     /// [`terminate`](Self::terminate)'s `signal` to the listed `pid`, if it is still a running

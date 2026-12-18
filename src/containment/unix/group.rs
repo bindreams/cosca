@@ -675,13 +675,14 @@ fn reconfirm_survivor(outcome: MemberOutcome, recheck: impl FnOnce() -> crate::i
 /// documents.
 ///
 /// A `SIGKILL` resend that was delivered adds its member to `killed`: the kill's wait goes on to wait
-/// for it by identity. The root is not added: its owner waits for it.
+/// for it by identity. The root is not added: its owner waits for it, when this listing found it and
+/// it is not left among the refused or the unassessed ([`KillReach::root`](super::KillReach)).
 pub(crate) fn converge(
     kernel: &dyn crate::identity::Kernel,
     pgid: i32,
     signal: Signal,
     root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
+    killed: &mut super::KillReach,
 ) -> Result<GroupState, ListingFailure> {
     #[cfg(test)]
     let listing_pgid = fault::listed(pgid);
@@ -721,11 +722,12 @@ pub(crate) fn converge(
             }
         });
         // The root is waited for through its owner, which holds its handle.
-        if delivered && Some(id.pid()) != root.map(Root::pid) {
-            killed.push(id);
+        let is_root = Some(id.pid()) == root.map(Root::pid);
+        if delivered && !is_root {
+            killed.members.push(id);
         }
         match reconfirm_survivor(outcome, || id.is_alive_with(kernel)) {
-            MemberOutcome::NotASurvivor => {}
+            MemberOutcome::NotASurvivor => killed.root |= is_root && signal == Signal::SIGKILL,
             MemberOutcome::Survivor(pid, cause) => refused.push((pid, cause)),
             MemberOutcome::Unassessable(pid, cause) => unassessable.push((pid, cause)),
         }
@@ -776,7 +778,7 @@ pub(crate) fn state(
     pgid: i32,
     signal: Signal,
     root: Option<&dyn Root>,
-    killed: &mut Vec<crate::identity::ProcessId>,
+    killed: &mut super::KillReach,
 ) -> GroupState {
     debug_assert!(
         pgid > 0,

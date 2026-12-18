@@ -419,8 +419,8 @@ pub enum Error {
     /// ([`Error::Io`], whose OS code, which [`first_os_code`] reads, is the refusal's, as
     /// for [`Process::kill`](crate::Process::kill)). On Linux, any other error that opening the
     /// member's pidfd finishes with is wrapped as [`Error::Unassessable`], the error its source. It is a member of an
-    /// [`Error::MembersLeft`]. It also names the root that a [`Child::kill_tree`](crate::Child::kill_tree)'s
-    /// handle backstop failed to kill, below the error of a mechanism that is no walk.
+    /// [`Error::MembersLeft`]. It also names a root that a [`Child::kill_tree`](crate::Child::kill_tree)
+    /// killed through its own handle and could not kill, beside what the walk came to.
     ///
     /// Its text names the pid; the cause is its `source`.
     MemberNotKilled {
@@ -684,10 +684,7 @@ pub enum ChildFate {
 
 impl ChildFate {
     /// Whether the child is not running: killed, reaped, or already gone. The one meaning of "the
-    /// root is dead" that settles a tree kill's report, as [`SweepFailure::killed_root`] has it for a
-    /// kill through the handle.
-    ///
-    /// [`SweepFailure::killed_root`]: crate::containment::dispatch::SweepFailure::killed_root
+    /// root is dead" that settles a tree kill's report.
     pub(crate) fn not_running(&self) -> bool {
         matches!(self, ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone)
     }

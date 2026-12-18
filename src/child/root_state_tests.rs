@@ -278,7 +278,7 @@ mod linux {
         let unsure = crate::test_support::stated_root::StatedRoot::with_state(child.pid(), || {
             crate::signal::RootState::Unknown(std::sync::Arc::new(std::io::Error::other("forced peek failure")))
         });
-        let kill = child.tree.kill(Some(&unsure)).outcome();
+        let kill = child.tree.kill_unsettled(Some(&unsure)).outcome();
         assert!(kill.skipped().is_some(), "the number-named kill must be skipped");
         child.tree.settle(kill, true).answer.expect("a skip is not an error");
 
@@ -287,10 +287,10 @@ mod linux {
     }
 
     /// A `kill_tree` on a root whose handle cannot say whether it is reaped sends nothing by the
-    /// root's number, and kills the root through its pidfd, which names it exactly. The failure says
-    /// the root was killed, so `graceful_shutdown_tree` reaps it before it returns the error.
+    /// root's number, and kills the root through its pidfd, which names it exactly. The tree records the
+    /// root killed, so `graceful_shutdown_tree` reaps it before it returns the error.
     ///
-    /// Mutant: the failure says the root was not killed.
+    /// Mutant: the tree does not record the root killed.
     #[skuld::test]
     fn kill_tree_after_a_failed_root_peek_says_it_killed_the_root_through_its_pidfd() {
         let recorder = record_kill_group();
@@ -307,7 +307,7 @@ mod linux {
             .expect_err("the number may name another process");
 
         fake.assert_peeks_exhausted();
-        assert!(failure.root_ended, "{:?}", failure.error);
+        assert!(child.tree.root_ended(), "{failure:?}");
         assert_eq!(sends.entries(), vec![(pid, Sig::Kill, Via::Pidfd)]);
         assert_eq!(
             recorder.killed(),

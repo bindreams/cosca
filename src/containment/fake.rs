@@ -37,6 +37,8 @@ pub(crate) struct FakeContains {
     unobserved: Vec<u32>,
     /// Whether its kill states that its walk was not made.
     unwalked: bool,
+    /// Whether its kill that leaves nothing running states that it did not reach the root.
+    misses_root: bool,
     /// Windows: the members it states it names, and what it states it could not name or list
     /// ([`Contains::member_ids`]).
     #[cfg(windows)]
@@ -52,6 +54,57 @@ pub(crate) struct FakeContains {
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
     kernel: SpawnKernel,
+    /// Holds its first kill until the gate opens ([`held_at_first_kill`](FakeContains::held_at_first_kill)).
+    gate: Option<KillGate>,
+    /// macOS: the marker whose EOF it lends as its drain edge ([`with_marker_edge`](FakeContains::with_marker_edge)).
+    #[cfg(target_os = "macos")]
+    edge: Option<crate::containment::fdmarker::Marker>,
+}
+
+/// Holds a [`FakeContains`]'s first kill, after it records the send, until the test or a later kill
+/// opens it. The test can wait for the first kill to be held.
+#[derive(Clone, Default)]
+pub(crate) struct KillGate(Arc<(Mutex<GateState>, std::sync::Condvar)>);
+
+#[derive(Default)]
+struct GateState {
+    entered: bool,
+    open: bool,
+}
+
+impl KillGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.0 .0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lets the held kill go on.
+    pub(crate) fn open(&self) {
+        self.lock().open = true;
+        self.0 .1.notify_all();
+    }
+
+    /// Blocks until the first kill is held.
+    pub(crate) fn wait_entered(&self) {
+        let mut state = self.lock();
+        while !state.entered {
+            state = self.0 .1.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// The first kill is held here until the gate opens; a later kill opens it.
+    fn pass(&self) {
+        let mut state = self.lock();
+        if state.entered {
+            state.open = true;
+            self.0 .1.notify_all();
+            return;
+        }
+        state.entered = true;
+        self.0 .1.notify_all();
+        while !state.open {
+            state = self.0 .1.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
 }
 
 impl std::fmt::Debug for FakeContains {
@@ -88,22 +141,38 @@ impl FakeContains {
             #[cfg(unix)]
             unobserved: Vec::new(),
             unwalked: false,
+            misses_root: false,
             #[cfg(windows)]
             members: StatedMembers::default(),
             kill_answers: Mutex::default(),
             terminate_answers: Mutex::default(),
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
+            gate: None,
+            #[cfg(target_os = "macos")]
+            edge: None,
         };
         (fake, sends)
     }
 
-    /// A mechanism whose successive [`send_kill`](Contains::send_kill)s answer `outcomes`, as a tree
-    /// whose sweeps went one way or another.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only a macOS row states what each sweep of a tree answered")
-    )]
+    /// A mechanism whose first kill is held at `gate` ([`KillGate`]).
+    pub(crate) fn held_at_first_kill(mut self, gate: KillGate) -> FakeContains {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// macOS: a mechanism whose drain edge is `marker`'s EOF, an edge that proves no exit. A fake of
+    /// kind [`FdMarker`](Containment::FdMarker), as a tree with an edge must be.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_marker_edge(mut self, marker: crate::containment::fdmarker::Marker) -> FakeContains {
+        debug_assert_eq!(self.kind, Containment::FdMarker, "a marker edge is a marker tree's");
+        self.edge = Some(marker);
+        self
+    }
+
+    /// A mechanism whose successive kills ([`kill`](Contains::kill) and
+    /// [`send_kill`](Contains::send_kill) alike) answer `outcomes`, reaching the members it states, as a
+    /// tree whose sweeps went one way or another.
     pub(crate) fn answering_kills(self, outcomes: impl IntoIterator<Item = TreeKillOutcome>) -> FakeContains {
         *self
             .kill_answers
@@ -155,6 +224,13 @@ impl FakeContains {
         self
     }
 
+    /// A mechanism whose kill that leaves nothing running states that it did not reach the root, as a
+    /// process group's does for a root that moved to another group.
+    pub(crate) fn missing_the_root(mut self) -> FakeContains {
+        self.misses_root = true;
+        self
+    }
+
     /// Windows: a mechanism that states it names `members`.
     #[cfg(windows)]
     pub(crate) fn naming(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
@@ -186,26 +262,27 @@ impl FakeContains {
 }
 
 impl Contains for FakeContains {
-    /// The next answer [`answering_kills`](FakeContains::answering_kills) stated, else the kill that
-    /// [`kill`](Self::kill) is.
-    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
+    /// The kill that [`kill`](Self::kill) is.
+    fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
+        self.kill(root)
+    }
+
+    /// The next answer [`answering_kills`](FakeContains::answering_kills) stated, which reached no root,
+    /// else a kill that leaves nothing running, the root included unless
+    /// [`missing_the_root`](FakeContains::missing_the_root). Either states the members it reached.
+    fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
+        self.record("kill");
+        if let Some(gate) = &self.gate {
+            gate.pass();
+        }
         let stated = self
             .kill_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
-        match stated {
-            Some(answer) => {
-                self.record("kill");
-                answer
-            }
-            None => self.kill(root).outcome(),
+        if let Some(answer) = stated {
+            return TreeKill::of(answer, &*self.kernel).reaching(self.killed.iter().copied());
         }
-    }
-
-    /// A kill that leaves nothing running, and states the members it reached.
-    fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
-        self.record("kill");
         if self.unwalked {
             let error = crate::error::Error::Unassessable {
                 detail: "the process table could not be read".into(),
@@ -213,7 +290,9 @@ impl Contains for FakeContains {
             };
             return TreeKill::of(TreeKillOutcome::Unwalked(error), &*self.kernel);
         }
-        let kill = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &*self.kernel).reaching(self.killed.iter().copied());
+        let kill = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &*self.kernel)
+            .reaching(self.killed.iter().copied())
+            .root_killed(!self.misses_root);
         #[cfg(unix)]
         let kill = self
             .unobserved
@@ -272,9 +351,16 @@ impl Contains for FakeContains {
         }
     }
 
-    /// It has no drain edge.
+    /// None, unless [`with_marker_edge`](FakeContains::with_marker_edge) lent one (macOS).
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
+        #[cfg(target_os = "macos")]
+        return self.edge.as_ref().map(DrainEdge::Marker);
+        #[cfg(not(target_os = "macos"))]
         None
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
     }
 
     fn kind(&self) -> Containment {

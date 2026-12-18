@@ -39,14 +39,45 @@ impl DrainEdge<'_> {
         allow(unused_variables, reason = "only a Job's edge reads what a wait settled")
     )]
     pub(crate) fn wait_past(&self, deadline: Option<Instant>, settled: &Settled) -> Result<TreeDrain, Error> {
-        match self {
+        let verdict = match self {
             #[cfg(target_os = "linux")]
             DrainEdge::Cgroup(leaf) => leaf.wait_drained(deadline),
             #[cfg(windows)]
             DrainEdge::Job(job) => job.wait_drained_past(deadline, settled),
             #[cfg(target_os = "macos")]
             DrainEdge::Marker(m) => m.wait_drained(deadline),
+        };
+        self.assert_drained_verdict(&verdict);
+        verdict
+    }
+
+    /// The verdict this edge reports once its tree drains: a cgroup's and a Job's membership is the
+    /// kernel's ([`AllMembersExited`](TreeDrain::AllMembersExited)), a marker's EOF is advisory
+    /// ([`AllMarkersClosed`](TreeDrain::AllMarkersClosed)).
+    fn drained_verdict(&self) -> TreeDrain {
+        match self {
+            #[cfg(target_os = "linux")]
+            DrainEdge::Cgroup(_) => TreeDrain::AllMembersExited,
+            #[cfg(windows)]
+            DrainEdge::Job(_) => TreeDrain::AllMembersExited,
+            #[cfg(target_os = "macos")]
+            DrainEdge::Marker(_) => TreeDrain::AllMarkersClosed,
         }
+    }
+
+    /// A drain this edge reports is its [`drained_verdict`](Self::drained_verdict).
+    fn assert_drained_verdict(&self, verdict: &Result<TreeDrain, Error>) {
+        debug_assert!(
+            !matches!(verdict, Ok(v) if *v != TreeDrain::MembersRemain && *v != self.drained_verdict()),
+            "the edge reported {verdict:?}, not its drained verdict {:?}",
+            self.drained_verdict()
+        );
+    }
+
+    /// Whether this edge's drain proves every member exited, as its verdict says
+    /// ([`TreeDrain::permits_skipping_sweep`]).
+    pub(crate) fn proves_exit(&self) -> bool {
+        self.drained_verdict().permits_skipping_sweep()
     }
 
     /// [`wait`](Self::wait), awaited, with no thread blocked: macOS is reactor-native (`AsyncFd`);
@@ -70,14 +101,16 @@ impl DrainEdge<'_> {
         deadline: Option<Instant>,
         settled: &Settled,
     ) -> Result<TreeDrain, Error> {
-        match self {
+        let verdict = match self {
             #[cfg(target_os = "linux")]
             DrainEdge::Cgroup(leaf) => cgroup_wait_tree_drained(leaf, deadline).await,
             #[cfg(windows)]
             DrainEdge::Job(job) => job_wait_tree_drained(job, deadline, settled).await,
             #[cfg(target_os = "macos")]
             DrainEdge::Marker(m) => wait_tree_deadline(m.read_end(), deadline).await,
-        }
+        };
+        self.assert_drained_verdict(&verdict);
+        verdict
     }
 }
 
@@ -405,3 +438,7 @@ async fn job_wait_tree_drained(
         ::tokio::task::yield_now().await;
     }
 }
+
+#[cfg(test)]
+#[path = "drain_edge_tests.rs"]
+mod drain_edge_tests;

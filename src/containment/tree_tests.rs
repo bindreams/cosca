@@ -95,7 +95,10 @@ fn a_consumer_drives_a_tree_only_through_what_its_mechanism_answers() {
 
     assert_eq!(tree.containment(), Containment::ProcessGroup);
     tree.require_contained().expect("a contained tree is actionable");
-    assert!(matches!(tree.kill(None).outcome(), TreeKillOutcome::Ran(Ok(()))));
+    assert!(matches!(
+        tree.kill_unsettled(None).outcome(),
+        TreeKillOutcome::Ran(Ok(()))
+    ));
     assert_eq!(*sends.lock().unwrap(), ["kill"]);
     assert!(tree.drain_edge().is_none(), "the fake states no drain edge");
     let err = tree.wait_drained(None).expect_err("no edge to wait on");
@@ -290,7 +293,7 @@ fn a_send_on_a_released_tree_that_kept_its_mechanism_asserts() {
     )));
     tree.release().wait();
     let asserts = |send: &dyn Fn()| catch_unwind(AssertUnwindSafe(send)).is_err();
-    assert!(asserts(&|| _ = tree.kill(None)), "kill did not assert");
+    assert!(asserts(&|| _ = tree.kill_unsettled(None)), "kill did not assert");
     assert!(
         asserts(&|| _ = tree.terminate(1, None, None, crate::containment::TreeStop::default())),
         "terminate did not assert"
@@ -308,7 +311,7 @@ fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
 
     for tree in [Tree::none(), Tree::delegated()] {
         assert!(
-            catch_unwind(AssertUnwindSafe(|| _ = tree.kill(None))).is_err(),
+            catch_unwind(AssertUnwindSafe(|| _ = tree.kill_unsettled(None))).is_err(),
             "kill did not panic"
         );
         assert!(

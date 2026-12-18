@@ -50,7 +50,7 @@ fn a_leaf_pins_the_members_it_lists_through_the_kernel_it_was_given() {
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(STATED, Err(rustix::io::Errno::MFILE));
     let leaf = leaf_over(kernel, dir.path());
 
-    let (listed, unobserved) = leaf.list_members(None);
+    let (listed, unobserved) = leaf.list_members();
 
     assert!(
         listed.is_empty(),
@@ -58,6 +58,67 @@ fn a_leaf_pins_the_members_it_lists_through_the_kernel_it_was_given() {
     );
     assert_eq!(unobserved.len(), 1, "it is reported: {unobserved:?}");
     assert_eq!(unobserved[0].pid, Some(STATED), "{unobserved:?}");
+}
+
+/// The leaf's kill does not report a root its listing could not pin as a member whose exit cannot be
+/// observed: the root has a handle, and its reach is its place after the kill, which no row states here,
+/// so it is not reached and its status is that handle's. A member the listing could not pin is still
+/// reported.
+///
+/// Mutant: the root's pin failure stays among the members whose exit cannot be observed.
+#[skuld::test]
+fn a_root_the_kills_listing_could_not_pin_is_not_reached_and_not_unobserved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let member = STATED + 1;
+    std::fs::write(dir.path().join("cgroup.procs"), format!("{STATED}\n{member}\n")).expect("state the leaf's members");
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(STATED, Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open(member, Err(rustix::io::Errno::MFILE));
+    let leaf = leaf_over(kernel, dir.path());
+    let root = crate::test_support::stated_root::StatedRoot::with_state(STATED, || crate::signal::RootState::Unreaped);
+
+    let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
+
+    assert!(
+        matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+        "the kill landed: {sent:?}"
+    );
+    assert!(!wait.root_killed(), "a root the listing could not pin is not reached");
+    let unobserved: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    assert_eq!(unobserved, [Some(member)], "only the member is unobserved");
+}
+
+/// The leaf's kill reached the root when the root is in the leaf after the kill, whether or not
+/// `cgroup.procs` listed it: a root whose exit took it off the listing (Linux `cgroup_exit`) keeps the
+/// leaf's cgroup until it is freed. A root found in another cgroup was not reached. Each row states an
+/// empty `cgroup.procs` and the root's `/proc/<pid>/cgroup`.
+///
+/// Mutant: the root is reached only when the listing showed it.
+#[skuld::test]
+fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf() {
+    for (place, reached) in [(&b"0::/leaf\n"[..], true), (&b"0::/elsewhere\n"[..], false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{STATED}/cgroup"), Ok(place));
+        let leaf = leaf_over(kernel, dir.path());
+        let root =
+            crate::test_support::stated_root::StatedRoot::with_state(STATED, || crate::signal::RootState::Unreaped);
+
+        let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
+
+        assert!(
+            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            "the kill landed: {sent:?}"
+        );
+        assert_eq!(
+            wait.root_killed(),
+            reached,
+            "a root placed at {:?} after the kill",
+            String::from_utf8_lossy(place)
+        );
+    }
 }
 
 /// A member `terminate` is to signal is pinned through the leaf's kernel: its row refuses the pidfd,

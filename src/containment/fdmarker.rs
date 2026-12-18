@@ -703,12 +703,8 @@ pub(crate) mod fault {
         FAULT.with(|c| c.take())
     }
 
-    // Test-only: force the NEXT `sweep` on THIS thread to skip the root's identity kill
-    // (makes the `kill_tree` handle backstop forcible). Take semantics: `sweep` consumes the
-    // flag — arm and call on one thread; assert consumption via `armed`. Mirrors
-    // `treewalk::fault::set_force_root_kill_noop`/`take_force_root_kill_noop`/`armed`, which
-    // this module's `sweep` does NOT go through (it calls `treewalk::kill_by_identity`
-    // directly, not `treewalk::hard_kill`), hence a separate seam here.
+    // Test-only: force the NEXT `sweep` on THIS thread to skip the root's identity kill. Take
+    // semantics: `sweep` consumes the flag, so arm and call on one thread.
     thread_local! {
         static FORCE_ROOT_KILL_NOOP: Cell<bool> = const { Cell::new(false) };
     }
@@ -719,10 +715,6 @@ pub(crate) mod fault {
 
     pub(crate) fn take_force_root_kill_noop() -> bool {
         FORCE_ROOT_KILL_NOOP.with(|f| f.replace(false))
-    }
-
-    pub(crate) fn armed() -> bool {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.get())
     }
 
     type HolderSignal = (u32, nix::sys::signal::Signal);
@@ -809,6 +801,7 @@ use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::NumberLook;
 use crate::containment::sweep_passes::run_passes;
 use crate::containment::treewalk::{KillOutcome, Listing};
+use crate::containment::unix::KillReach;
 use crate::containment::{Containment, Root, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why};
 use crate::error::Error;
 use crate::identity::{ProcessId, Resolved};
@@ -842,12 +835,12 @@ struct SweepState<'k> {
     /// Whether any pass was blind, any holder could not be resolved, or any signal was refused: checked
     /// once, by `finish_sweep`, whichever pass it happened on.
     incomplete: bool,
-    /// The members a `SIGKILL` reached, for the wait after the kill.
-    killed: &'k mut Vec<ProcessId>,
+    /// What a `SIGKILL` reached, for the wait after the kill.
+    killed: &'k mut KillReach,
 }
 
 impl<'k> SweepState<'k> {
-    fn new(killed: &'k mut Vec<ProcessId>) -> SweepState<'k> {
+    fn new(killed: &'k mut KillReach) -> SweepState<'k> {
         SweepState {
             seen: std::collections::HashSet::new(),
             group_result: Ok(()),
@@ -862,15 +855,17 @@ impl<'k> SweepState<'k> {
     /// holder alike. [`KillOutcome::NotAttempted`] means the OS refused to query or signal an identity
     /// that was resolved: a known member left running, not a gap in discovery, so the sweep is
     /// `incomplete`, and it is not retried (see [`Marker::sweep_pass`]). Any delivered signal is
-    /// `delivered`; only a delivered `SIGKILL` adds `id` to `killed` (the members the kill's wait waits
-    /// for), and only when `waited_for` (the root's owner waits for the root).
-    fn record(&mut self, id: ProcessId, signal: Sig, outcome: &KillOutcome, waited_for: bool) {
+    /// `delivered`; only a delivered `SIGKILL` adds `id` to `killed`: to the members the kill's wait
+    /// waits for, or, for the `root`'s own kill, as the root reached, which its owner waits for.
+    fn record(&mut self, id: ProcessId, signal: Sig, outcome: &KillOutcome, root: bool) {
         match outcome {
             KillOutcome::Terminated | KillOutcome::Exited => {
                 // A member whose exit had begun took no signal, but a kill waits for its exit.
                 self.delivered |= matches!(outcome, KillOutcome::Terminated);
-                if waited_for && signal == Sig::Kill {
-                    self.killed.push(id);
+                match (signal == Sig::Kill, root) {
+                    (true, true) => self.killed.root = true,
+                    (true, false) => self.killed.members.push(id),
+                    (false, _) => {}
                 }
             }
             KillOutcome::NotAttempted(_) => self.incomplete = true,
@@ -925,6 +920,10 @@ impl Contains for Marker {
     /// The marker pipe's EOF, advisory: see [`TreeDrain`](crate::containment::TreeDrain).
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
         Some(DrainEdge::Marker(self))
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
     }
 
     fn kind(&self) -> Containment {
@@ -1073,7 +1072,7 @@ impl Marker {
     /// `Err` is [`Error::Containment`] when a live member refused the signal, and
     /// [`Error::Unassessable`] when a member could not be fully assessed or reached. Same distinction as
     /// `ProcessGroup`/`Session` `verify`.
-    fn hard_kill(&self, root: Option<&dyn Root>, killed: &mut Vec<ProcessId>) -> Result<(), Error> {
+    fn hard_kill(&self, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
         self.hard_kill_impl(Scope::Full(root), killed)
     }
 
@@ -1133,7 +1132,7 @@ impl Marker {
     /// `Unpinned` or `Unknown`.
     pub(crate) fn kill_tree(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         let ran = |sent: Result<(), Error>| sent.map_err(Unkilled::from);
-        let mut killed = Vec::new();
+        let mut killed = KillReach::default();
         let outcome = match self.look_at(root) {
             // No look to take: without its root only the holders are the tree.
             None => match self.root {
@@ -1159,10 +1158,12 @@ impl Marker {
                 }
             }
         };
-        TreeKill::of(outcome, &*self.kernel).reaching(killed)
+        TreeKill::of(outcome, &*self.kernel)
+            .reaching(killed.members)
+            .root_killed(killed.root)
     }
 
-    fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut Vec<ProcessId>) -> Result<(), Error> {
+    fn hard_kill_impl(&self, scope: Scope<'_>, killed: &mut KillReach) -> Result<(), Error> {
         // Carries across every pass: an earlier pass's group failure is kept, and `incomplete`
         // stays set whichever pass set it.
         let mut state = SweepState::new(killed);
@@ -1241,7 +1242,7 @@ impl Marker {
     /// marker looks at no walk.
     fn terminate_impl(&self, scope: Scope<'_>, how: TreeStop) -> SendAnswer {
         // A cooperative signal is not a kill: nothing it reaches is waited for.
-        let mut reached = Vec::new();
+        let mut reached = KillReach::default();
         let mut state = SweepState::new(&mut reached);
         self.sweep_pass(how.sig(), &mut state, true, scope);
         let swept = Self::finish_sweep(self.handle, state.group_result, state.incomplete, false);
@@ -1594,10 +1595,7 @@ impl Marker {
             return 0;
         }
         for id in new_walk {
-            // Test-only fault seam: skip the root's identity kill (take semantics — see
-            // `fault`), mirroring `treewalk::hard_kill`'s own seam so a test can force the
-            // `kill_tree` handle backstop to be the sole killer regardless of which mechanism a
-            // given platform actually attaches for a request.
+            // Test-only fault seam: skip the root's identity kill (take semantics, see `fault`).
             #[cfg(test)]
             if Some(id) == self.root && fault::take_force_root_kill_noop() {
                 continue;
@@ -1605,11 +1603,11 @@ impl Marker {
             let outcome = crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal);
             crate::containment::treewalk::warn_if_not_attempted(id, signal, &outcome);
             // The root's owner waits for the root.
-            state.record(id, signal, &outcome, Some(id) != self.root);
+            state.record(id, signal, &outcome, Some(id) == self.root);
         }
         for id in new_holders {
             if let Some(outcome) = self.kill_holder(id, signal) {
-                state.record(id, signal, &outcome, true);
+                state.record(id, signal, &outcome, false);
             }
         }
         found

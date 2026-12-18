@@ -61,6 +61,32 @@ fn terminate_tree_after_a_foreign_reap_sends_no_signal(#[fixture(stray_signal)] 
     assert_one_reaped_elsewhere_warn(mark, pgid);
 }
 
+/// A root some other reaper reaped after this handle killed the tree: a later `kill_tree` answers `Ok`
+/// and warns nothing. `Ok` is intended: the tree's state is stored, killed by this handle, so the call
+/// sends nothing and has no reaped root's number to skip; and that kill caused the root's exit, so its
+/// reap elsewhere leaves nothing to answer for.
+///
+/// Mutant: the later call kills the tree again, which skips the reaped root's group, fails and warns.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn kill_tree_after_a_kill_tree_and_a_foreign_reap_answers_ok_from_the_killed_tree() {
+    use crate::test_child::reaped_elsewhere::reap_behind_status;
+    crate::log_capture::install();
+    let mut child = session_cat().spawn().expect("spawn");
+    let stdin = child.stdin().expect("stdin pipe");
+    child.kill_tree().expect("kill the tree");
+    // Released only after the kill: a kill that never came ends the root with status 0.
+    drop(stdin);
+    crate::test_child::assert_killed("the session root", reap_behind_status(child.pid()));
+    let mark = crate::log_capture::mark();
+
+    child
+        .kill_tree()
+        .expect("a tree this handle killed is sent nothing, and its root's exit was that kill's");
+
+    assert_eq!(warns_since(mark, ""), Vec::<String>::new(), "nothing was skipped");
+}
+
 /// A root whose own handle cannot say whether it was reaped: its pid may name another process, so
 /// `kill_tree` sends no `killpg`, kills the root through its pidfd, which names it exactly, and
 /// answers `Unassessable`. (macOS answers this earlier, through its untrusted-root path.)

@@ -82,7 +82,7 @@ fn after_the_job_kill_the_drain_answers_only_once_every_member_is_signalled() {
         })
         .collect();
 
-    job.send_kill(None).into_result().expect("terminate the job");
+    job.send_kill(None).outcome().into_result().expect("terminate the job");
     let verdict = job.wait_drained(None).expect("wait for the job to drain");
 
     assert_eq!(verdict, crate::containment::TreeDrain::AllMembersExited);
@@ -165,9 +165,9 @@ fn a_job_lists_its_members_before_it_terminates_them() {
 
     sent.into_result().expect("the job's kill");
     assert!(
-        wait.members_for_test().contains(&id),
+        wait.members().contains(&id),
         "the member was named before the kill ended it: {:?}",
-        wait.members_for_test()
+        wait.members()
     );
 }
 
@@ -191,7 +191,7 @@ fn only_a_job_kill_that_waits_reads_the_members_list() {
     }
     let (_child2, job2) = spawn_job_member();
     let _forced = super::fault::force_job_pid_list(Vec::new());
-    job2.send_kill(None).into_result().expect("the job's kill");
+    job2.send_kill(None).outcome().into_result().expect("the job's kill");
     assert_eq!(
         super::fault::job_pid_list_queries(),
         0,
@@ -3095,7 +3095,11 @@ fn a_failed_job_kill_is_a_containment_over_the_win32_error() {
         event_handle(),
         crate::identity::spawn_kernel(crate::identity::HostKernel),
     );
-    let left = h.send_kill(None).into_result().expect_err("an event is not a job");
+    let left = h
+        .send_kill(None)
+        .outcome()
+        .into_result()
+        .expect_err("an event is not a job");
     let [error] = &left.members[..] else {
         panic!("{left:?}");
     };

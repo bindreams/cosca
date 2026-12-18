@@ -1546,7 +1546,19 @@ fn cgroup_a_front_reaped_by_a_concurrent_wait_after_its_kill_was_reached(#[fixtu
         let killed = child.proc.kill_root(
             Some(&reach),
             |_| AloneStep::<(), ()>::Killed {
-                result: child.tree.kill_settled(None),
+                result: child
+                    .tree
+                    .kill(
+                        None,
+                        crate::containment::Call {
+                            op: "kill",
+                            earlier: None,
+                            walk: None,
+                            root_exited: &|| false,
+                        },
+                        crate::containment::KillTree::SendOnly,
+                    )
+                    .answer,
                 carry: (),
             },
             |_| -> RootStep<(), ()> { panic!("the rule left the front to its cgroup") },
@@ -1580,7 +1592,12 @@ fn cgroup_a_killed_front_is_placed_in_its_leaf_by_its_pidfd(
     let pid = child.pid();
     let release = release_after_cgroup_kill(stdin);
     release.observe(pid);
-    child.tree.kill(None).outcome().into_result().expect("cgroup.kill");
+    child
+        .tree
+        .kill_unsettled(None)
+        .outcome()
+        .into_result()
+        .expect("cgroup.kill");
     release.assert_killed();
     crate::test_child::wait_until_zombie(pid);
     let _hidden = kernel.hide_every_pid_cgroup();
@@ -1603,7 +1620,12 @@ fn cgroup_without_pidfd_info_a_front_is_placed_through_proc(#[fixture(cgroup)] _
     let pid = killed.pid();
     let release = release_after_cgroup_kill(stdin);
     release.observe(pid);
-    killed.tree.kill(None).outcome().into_result().expect("cgroup.kill");
+    killed
+        .tree
+        .kill_unsettled(None)
+        .outcome()
+        .into_result()
+        .expect("cgroup.kill");
     release.assert_killed();
     crate::test_child::wait_until_zombie(pid);
     assert!(killed
@@ -1639,7 +1661,12 @@ fn cgroup_a_leaf_holding_the_child_reaches_it_only_once_a_kill_landed(#[fixture(
         !child.tree.reached(&child.proc).expect("the child is placed"),
         "no kill landed yet"
     );
-    child.tree.kill(None).outcome().into_result().expect("cgroup.kill");
+    child
+        .tree
+        .kill_unsettled(None)
+        .outcome()
+        .into_result()
+        .expect("cgroup.kill");
     assert!(
         child.tree.reached(&child.proc).expect("the child is placed"),
         "the kill landed on a child the leaf holds"

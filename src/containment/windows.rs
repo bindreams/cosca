@@ -415,24 +415,10 @@ fn member_identity(
     })
 }
 
-impl crate::containment::Contains for JobHandle {
-    /// `Ok` says the job was told to terminate every member, however it was spawned (see
-    /// [`hard_kill`](JobHandle::hard_kill)). See [`list_members`](JobHandle::list_members) for what
-    /// is named and why.
-    fn kill(&self, root: Option<&dyn crate::containment::Root>) -> crate::containment::TreeKill<'_> {
-        let (members, unobserved) = self.list_members(root.map(crate::containment::Root::pid));
-        let sent = crate::containment::Contains::send_kill(self, root);
-        crate::containment::TreeKill::listed(
-            sent,
-            members,
-            unobserved,
-            crate::containment::drain_edge::DrainEdge::Job(self),
-            &*self.kernel,
-        )
-    }
-
-    /// The bare `TerminateJobObject`: no member is listed, for a caller that waits for none.
-    fn send_kill(&self, _root: Option<&dyn crate::containment::Root>) -> crate::containment::dispatch::TreeKillOutcome {
+impl JobHandle {
+    /// The `TerminateJobObject` that [`kill`](crate::containment::Contains::kill) and
+    /// [`send_kill`](crate::containment::Contains::send_kill) send.
+    fn bare_kill(&self) -> crate::containment::dispatch::TreeKillOutcome {
         use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
         TreeKillOutcome::Ran(
             self.hard_kill()
@@ -442,6 +428,33 @@ impl crate::containment::Contains for JobHandle {
                 })
                 .map_err(Unkilled::from),
         )
+    }
+}
+
+impl crate::containment::Contains for JobHandle {
+    /// `Ok` says the job was told to terminate every member, however it was spawned (see
+    /// [`hard_kill`](JobHandle::hard_kill)). See [`list_members`](JobHandle::list_members) for what
+    /// is named and why. A process cannot leave its job, so a kill that landed reached the root.
+    fn kill(&self, root: Option<&dyn crate::containment::Root>) -> crate::containment::TreeKill<'_> {
+        let (members, unobserved) = self.list_members(root.map(crate::containment::Root::pid));
+        let sent = self.bare_kill();
+        let landed = matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())));
+        crate::containment::TreeKill::listed(
+            sent,
+            members,
+            unobserved,
+            crate::containment::drain_edge::DrainEdge::Job(self),
+            &*self.kernel,
+        )
+        .root_killed(landed)
+    }
+
+    /// The bare `TerminateJobObject`: no member is listed, for a caller that waits for none. A process
+    /// cannot leave its job, so a kill that landed reached the root.
+    fn send_kill(&self, _root: Option<&dyn crate::containment::Root>) -> crate::containment::TreeKill<'_> {
+        let sent = self.bare_kill();
+        let landed = matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())));
+        crate::containment::TreeKill::of(sent, &*self.kernel).root_killed(landed)
     }
 
     /// The job's own listing, the root left out; each member it could not name, worded for a send. A pid
@@ -475,6 +488,10 @@ impl crate::containment::Contains for JobHandle {
 
     fn drain_edge(&self) -> Option<crate::containment::drain_edge::DrainEdge<'_>> {
         Some(crate::containment::drain_edge::DrainEdge::Job(self))
+    }
+
+    fn kernel(&self) -> &dyn crate::identity::Kernel {
+        &*self.kernel
     }
 
     fn kind(&self) -> crate::containment::Containment {

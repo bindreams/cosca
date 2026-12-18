@@ -711,7 +711,7 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
         .found()
         .expect("the orphan's identity");
     let marker = super::Marker::new(prepared, inert_root(), None);
-    let mut killed = Vec::new();
+    let mut killed = crate::containment::unix::KillReach::default();
     marker
         .hard_kill(
             Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
@@ -719,11 +719,11 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
         )
         .expect("hard_kill");
     assert!(
-        killed.contains(&orphan_id),
+        killed.members.contains(&orphan_id),
         "the orphan is among the members the sweep reached, for the wait: {killed:?}"
     );
     assert!(
-        !killed.contains(&inert_root()),
+        !killed.members.contains(&inert_root()),
         "the root is not: its owner waits for it: {killed:?}"
     );
 
@@ -786,7 +786,7 @@ fn hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep() {
     );
 
     let marker = super::Marker::new(prepared, inert_root(), None);
-    let mut killed = Vec::new();
+    let mut killed = crate::containment::unix::KillReach::default();
     marker
         .hard_kill(
             Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
@@ -794,7 +794,7 @@ fn hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep() {
         )
         .expect("hard_kill");
     assert!(
-        killed.iter().all(|id| id.pid() != kid),
+        killed.members.iter().all(|id| id.pid() != kid),
         "a holder that closed the marker is not among the members the sweep reached: {killed:?}"
     );
 
@@ -919,7 +919,7 @@ fn sweep_pass_refires_the_group_signal_on_a_later_pass_that_confirms_a_new_live_
     let pgid = p_child.id() as i32;
 
     let pass1_marker = super::Marker::new(scratch, inert_root(), Some(pgid));
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
 
     // Pass 1: fires unconditionally (first_pass=true), killing P via killpg(pgid). Neither T
@@ -1050,7 +1050,7 @@ fn a_cooperative_signal_reaches_a_group_member_only_the_group_send_names() {
     await_member_ready(&mut q);
 
     let marker = super::Marker::new(prepared, inert_root(), Some(pgid));
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     marker.sweep_pass(
         crate::signal::Sig::Graceful(crate::Signal::Usr1),
@@ -1086,7 +1086,7 @@ fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
         .on_every_short_bsd(pid, move || Ok(crate::identity::short_info_with_exit(pid, true)));
     let marker = super::Marker::new(reading_through(prepared, kernel), inert_root(), None);
 
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     let refused = crate::signal::seams::refuse_kills();
     let found = marker.sweep_pass(
@@ -1172,7 +1172,7 @@ fn a_refired_group_signal_that_fails_again_keeps_both_failures() {
     let pgid = p_child.id() as i32;
 
     let marker = super::Marker::new(prepared, inert_root(), Some(pgid));
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     state.group_result = Err(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
     let sends = crate::containment::unix::fault::record_kill_group();
@@ -1282,7 +1282,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
     let sh_id = crate::identity::ProcessId::of(sh.id()).found().expect("sh resolves");
 
     let marker = super::Marker::new(prepared, inert_root(), None);
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     state.seen.insert(sh_id);
     let found = marker.sweep_pass(
@@ -1295,7 +1295,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
     assert_eq!(found, 1, "cat is the only identity no earlier pass had seen");
     assert!(state.seen.contains(&cat));
     drop(state);
-    assert_eq!(reached, [cat], "the pass signals cat alone");
+    assert_eq!(reached.members, [cat], "the pass signals cat alone");
 
     _ = sh.kill();
     _ = sh.wait();
@@ -1328,7 +1328,7 @@ fn hard_kill_reports_err_on_a_genuinely_blind_pass() {
 
     let result = marker.hard_kill(
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
-        &mut Vec::new(),
+        &mut crate::containment::unix::KillReach::default(),
     );
 
     assert!(
@@ -1357,7 +1357,7 @@ fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
     let root = inert_root();
     let marker = super::Marker::new(refusing_reads_of(prepared, root.pid()), root, None);
 
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     state.seen.insert(root);
     let walks = crate::containment::treewalk::fault::record_walks();
@@ -1428,7 +1428,7 @@ fn a_pass_with_a_child_that_cannot_be_read_does_not_signal_it_and_is_incomplete(
     let kernel = std::sync::Arc::new(crate::identity::unreadable_anchor(child.pid()));
     let marker = super::Marker::new(reading_through(prepared, std::sync::Arc::clone(&kernel)), root, None);
 
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     state.seen.insert(root);
     let found = marker.sweep_pass(
@@ -1494,7 +1494,7 @@ fn a_holder_its_kernel_cannot_read_is_not_signalled_and_the_sweep_is_incomplete(
     let root = inert_root();
     let marker = super::Marker::new(reading_through(prepared, std::sync::Arc::clone(&kernel)), root, None);
 
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     state.seen.insert(root);
     let found = marker.sweep_pass(
@@ -1535,7 +1535,7 @@ fn a_sweeps_kill_of_a_walked_member_reads_its_identity_through_the_markers_kerne
     );
     let marker = super::Marker::new(reading_through(prepared, std::sync::Arc::clone(&kernel)), root, None);
 
-    let mut reached = Vec::new();
+    let mut reached = crate::containment::unix::KillReach::default();
     let mut state = super::SweepState::new(&mut reached);
     marker.sweep_pass(
         crate::signal::Sig::Kill,
@@ -1845,11 +1845,37 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
         ),
         (KillOutcome::Terminated, Sig::Kill, true, true),
     ] {
-        let mut reached = Vec::new();
+        let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
-        state.record(id, signal, &outcome, true);
+        state.record(id, signal, &outcome, false);
         assert_eq!(state.delivered, delivered, "{outcome:?} {signal}");
-        assert_eq!(!reached.is_empty(), waited, "{outcome:?} {signal}");
+        assert_eq!(!reached.members.is_empty(), waited, "{outcome:?} {signal}");
+    }
+}
+
+/// The root's own kill by identity, delivered or under way, reports the root reached, which its owner
+/// waits for, whether or not it still holds the marker; one the OS refused does not.
+///
+/// Mutant: the marker reports the root reached for every kill that completed, or never.
+#[skuld::test]
+fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
+    use super::KillOutcome;
+    use crate::signal::Sig;
+
+    let id = crate::identity::ProcessId::from_parts_for_test(4242, crate::identity::Key::for_test(1));
+    let refused = || KillOutcome::NotAttempted(crate::error::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)));
+    for (outcome, reached_root) in [
+        (KillOutcome::Terminated, true),
+        (KillOutcome::Exited, true),
+        (KillOutcome::AlreadyGone, false),
+        (refused(), false),
+    ] {
+        let mut reached = crate::containment::unix::KillReach::default();
+        let mut state = super::SweepState::new(&mut reached);
+        state.record(id, Sig::Kill, &outcome, true);
+        drop(state);
+        assert_eq!(reached.root, reached_root, "{outcome:?}");
+        assert!(reached.members.is_empty(), "the root is no member: {outcome:?}");
     }
 }
 
@@ -1861,7 +1887,7 @@ fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
     let reaped = crate::test_support::stated_root::StatedRoot::with_state(4242, || crate::signal::RootState::Reaped);
     let skipped = |marker| {
         let kill = crate::containment::Tree::contained(crate::containment::Mechanism::Marker(marker))
-            .kill(Some(&reaped))
+            .kill_unsettled(Some(&reaped))
             .outcome();
         let skipped = kill
             .skipped()
