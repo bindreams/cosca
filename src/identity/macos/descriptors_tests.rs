@@ -5,9 +5,7 @@ use super::*;
 /// `PROC_PIDLISTFDS` denial is measured to return `0` with `errno == EPERM`, not a negative
 /// value — pinned here (independent of `descriptors`/`clear_errno_and_call`, which this fact
 /// drives) so the `<= 0` failure gate cannot silently regress to the wrong assumption. pid 1
-/// (launchd, root-owned) queried directly is the oracle; this crate's CI and dev hosts run
-/// unprivileged, matching every other test here that assumes pid 1 is launchd and unreachable
-/// as a signal target.
+/// (launchd, root-owned) queried directly is the oracle.
 #[skuld::test]
 fn proc_pidlistfds_denial_returns_zero_with_eperm_not_negative() {
     // SAFETY: the sizing form takes a null buffer; `__error()` returns this thread's own errno
@@ -29,8 +27,7 @@ fn proc_pidlistfds_denial_returns_zero_with_eperm_not_negative() {
     );
 }
 
-/// The lister answers for every kind of descriptor, not for pipes alone: this process opens a regular
-/// file and a pipe, and all three of its new descriptors come back with their own kind.
+/// The lister answers for every kind of descriptor, not for pipes alone.
 #[skuld::test]
 fn every_kind_of_open_descriptor_is_listed() {
     let file = std::fs::File::open(std::env::current_exe().expect("this program's path")).expect("open a file");

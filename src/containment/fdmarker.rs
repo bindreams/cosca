@@ -176,7 +176,7 @@ pub(crate) enum PipeQuery {
     Found(Vec<libc::c_int>),
     /// The pid is gone (`ESRCH`) — expected, never worth logging.
     Gone,
-    /// The OS refused the query (measured: `EPERM`, returned as `0` — see below). Whether this
+    /// The OS refused the query (measured: `EPERM`, returned as `0` — see [`descriptors`]). Whether this
     /// is worth logging depends on WHO is asking; `pipe_fds_of` itself stays silent.
     Denied,
 }
@@ -337,8 +337,7 @@ pub(crate) fn holds_marker_query(pid: RawPid, handle: u64) -> MarkerQuery {
 }
 
 /// `pid`'s pipe descriptors, as a [`PipeQuery`] — see there for what each variant means and
-/// why the caller, not this function, decides whether a denial is worth logging. The pipe filter
-/// over [`descriptors`], which lists every descriptor.
+/// why the caller, not this function, decides whether a denial is worth logging.
 pub(crate) fn pipe_fds_of(pid: RawPid) -> PipeQuery {
     match descriptors(pid) {
         DescriptorsOutcome::Found(fds) => PipeQuery::Found(

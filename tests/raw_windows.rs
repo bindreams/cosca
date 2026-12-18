@@ -689,12 +689,9 @@ fn elevated_token() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-/// The `Command::spawn` of an `elevate()` and `close_fds()` command from an elevated process runs as
-/// an ordinary spawn on cosca's own route, and its child holds only what `cosca` lists: it reports
-/// `AlreadyElevated`, and an inheritable write end it was not handed does not reach it (the probe of
-/// `an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable`). The
-/// Windows CI runners hold an elevated token; the `elevation` lane's administrator does not, so
-/// this runs in the `Test (windows/...)` jobs.
+/// An `elevate()` and `close_fds()` spawn from an elevated process takes cosca's own route: its child
+/// reports `AlreadyElevated` and holds no unlisted handle (the probe of
+/// `an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable`).
 /// Mutants: the elevated route builds its child without the report; the command derived for the
 /// elevated route loses `close_fds()` (the byte arrives).
 #[skuld::test(requires = [elevated_token])]

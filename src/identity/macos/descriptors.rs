@@ -1,13 +1,12 @@
 //! The one macOS lister of a process's open descriptors: `proc_pidinfo(PROC_PIDLISTFDS)`, sized,
 //! filled and grown until the kernel's answer provably fits the buffer. [`descriptors`] gives every
-//! descriptor with its kind; a caller that wants one kind filters.
+//! descriptor with its kind.
 
 use super::clear_errno_and_call;
 use super::RawPid;
 
-/// The outcome of trying to read `pid`'s descriptors — a tri-state, not a `Vec` alone, because a
-/// whole-host sweep and a re-check of a KNOWN candidate need to react to a denial completely
-/// differently. See each caller for why.
+/// The outcome of listing a process's descriptors. A denial is reported, not logged: whether it matters
+/// depends on the caller.
 pub(crate) enum DescriptorsOutcome {
     /// The fd table was read; these are its descriptors (possibly none), each with its kind.
     Found(Vec<libc::proc_fdinfo>),
@@ -49,11 +48,8 @@ pub(crate) fn descriptors(pid: RawPid) -> DescriptorsOutcome {
         let buf_bytes = match fd_list_buf_bytes(cap, entry) {
             Ok(b) => b,
             Err(e) => {
-                // A loud, per-pid denial, not a wrapped cast: matches `collect_pids`'s sibling
-                // over-report guard in spirit — a contract this call cannot honor must fail
-                // rather than silently truncate. Folded into `Denied` (counted, aggregated by
-                // the sweep) rather than propagated as a hard error: one pid with an
-                // unenumerable fd table must not abort a whole-host sweep.
+                // A size that cannot be described is `Denied`, not wrapped or truncated, and not an
+                // error: one pid with an unenumerable fd table must not abort a whole-host sweep.
                 log::warn!(
                     "pid {pid}'s open-fd count cannot be enumerated ({report}); treating \
                      as denied for this pass",

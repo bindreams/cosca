@@ -43,10 +43,12 @@ pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32
 /// The descriptors open in the process `pid`, each with its kind (`proc_fdtype`'s name).
 #[cfg(target_os = "macos")]
 pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32, String> {
-    let crate::identity::DescriptorsOutcome::Found(entries) =
-        crate::identity::descriptors(pid as crate::identity::RawPid)
-    else {
-        panic!("list the descriptors of {pid}: the process is gone or the OS refused");
+    use crate::identity::DescriptorsOutcome;
+
+    let entries = match crate::identity::descriptors(pid as crate::identity::RawPid) {
+        DescriptorsOutcome::Found(entries) => entries,
+        DescriptorsOutcome::Gone => panic!("list the descriptors of {pid}: the process is gone"),
+        DescriptorsOutcome::Denied => panic!("list the descriptors of {pid}: the OS refused"),
     };
     entries
         .into_iter()
