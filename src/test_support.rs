@@ -19,6 +19,10 @@ pub(crate) mod foreign_tracer;
 #[cfg(target_os = "linux")]
 pub(crate) mod own_tracer;
 
+// Another thread's fork-without-exec.
+#[cfg(unix)]
+pub(crate) mod fork_holder;
+
 #[cfg(unix)]
 pub(crate) fn kill_and_two_graceful_signals() -> [crate::signal::Sig; 3] {
     use crate::signal::{Sig, Signal};
@@ -77,7 +81,7 @@ pub(crate) fn descriptors_of(pid: libc::pid_t) -> std::collections::BTreeMap<i32
 }
 
 /// Blocks until the spawn core's status has said all it will: a failure record, or the end.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> crate::child::spawn::fork_exec::Progress {
     use crate::child::spawn::fork_exec::Progress;
 
@@ -95,7 +99,7 @@ pub(crate) fn settled(status: &mut crate::child::spawn::fork_exec::Status) -> cr
 
 /// The exec of `cmd` with exactly the environment `env`, made as a spawn makes it: the program is found over
 /// `env`'s `PATH`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn program(
     cmd: &crate::Command,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -106,6 +110,35 @@ pub(crate) fn program(
         .and_then(|invocation| invocation.find(&env, cmd.lookup_policy()))
         .expect("the program is found");
     Program::of(&exec, env).expect("no NUL")
+}
+
+/// The exec of the file `path`, found as a spawn finds it, with `argv` and exactly the environment `env`.
+#[cfg(unix)]
+pub(crate) fn program_at(path: &str, argv: &[&str], env: &[(&str, &str)]) -> crate::child::spawn::program::Program {
+    let mut cmd = crate::Command::new();
+    cmd.executable(path).args(argv);
+    program(&cmd, env.iter().map(|(k, v)| (k.into(), v.into())).collect())
+}
+
+/// [`program_at`] for `path` with no arguments and an empty environment.
+#[cfg(unix)]
+pub(crate) fn tool(path: &str) -> crate::child::spawn::program::Program {
+    program_at(path, &[path], &[])
+}
+
+/// The exit status of `child`, a fork the spawn core made, reaped by its pid.
+#[cfg(target_os = "macos")]
+pub(crate) fn exit_status(child: &crate::os_process::macos::fork::NewChild) -> i32 {
+    let mut status = 0;
+    // SAFETY: `child` is this test's own unreaped child.
+    let reaped = unsafe { libc::waitpid(child.pid, &mut status, 0) };
+    assert_eq!(reaped, child.pid, "waitpid: {}", std::io::Error::last_os_error());
+    assert!(
+        libc::WIFEXITED(status),
+        "the child did not exit: it died of signal {}",
+        libc::WTERMSIG(status)
+    );
+    libc::WEXITSTATUS(status)
 }
 
 /// The exit status of `child`, a clone the spawn core made, reaped through its pidfd.

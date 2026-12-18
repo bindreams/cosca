@@ -2714,8 +2714,12 @@ pub(crate) mod in_child;
 #[path = "spawn/fd_channel.rs"]
 pub(crate) mod fd_channel;
 
-// Linux: the one fork that execs, on `fork_with_pidfd`.
-#[cfg(target_os = "linux")]
+// The one fork that execs, on the OS layer's fork.
+#[cfg(unix)]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
+)]
 #[path = "spawn/fork_exec.rs"]
 pub(crate) mod fork_exec;
 

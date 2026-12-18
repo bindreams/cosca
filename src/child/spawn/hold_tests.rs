@@ -10,7 +10,7 @@ use rustix::process::{pidfd_open, pidfd_send_signal, waitid, Pid, PidfdFlags, Si
 
 use super::{await_held, exec_through, hold, open, wake_set, Call, ExecWait, HeldOutcome, Hold, HoldStep};
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
-use crate::child::spawn::fork_exec::fork_exec_tests::{holder_then_fork, program, tool, Holder};
+use crate::child::spawn::fork_exec::fork_exec_tests::{program, tool};
 use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
@@ -23,6 +23,7 @@ use crate::identity::HostKernel;
 use crate::os_process::drive::{self, Step, Waitable};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_child::held_parent;
+use crate::test_support::fork_holder::{holder_then_fork, Holder};
 use crate::test_support::{blocked_in, exit_status};
 
 /// The system calls a thread blocked in `poll(2)` shows: glibc's `poll` is `ppoll` where there is no
