@@ -243,10 +243,12 @@ fn an_exe_named_like_a_batch_still_runs_on_the_raw_backend() {
 fn public_find_matches_spawn() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(common::testbin(), dir.path().join("cosca-find-probe.exe")).unwrap();
+    let mut env = cosca::Env::new();
+    env.set("PATH", dir.path());
     let found = cosca::lookup::find(
         std::ffi::OsStr::new("cosca-find-probe"),
         None,
-        [("PATH", dir.path())],
+        &env,
         &Default::default(),
     )
     .unwrap()

@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use super::Invocation;
 use crate::error::Error;
 use crate::lookup::{self, ErrorPolicy, NameKind};
+use crate::Env;
 
 impl Invocation {
     /// The invocation of the file [`lookup::find`] finds for a child with the environment `env` under
@@ -33,12 +34,9 @@ impl Invocation {
         if !self.searched {
             return Ok(Exec(self));
         }
-        let found = lookup::find(
-            &self.program,
-            self.cwd.as_deref(),
-            env.iter().map(|(k, v)| (k, v)),
-            policy,
-        )?;
+        let mut child = Env::new();
+        child.raw_mut().extend_from_slice(env);
+        let found = lookup::find(&self.program, self.cwd.as_deref(), &child, policy)?;
         let Some(target) = found else {
             // A spawn's caller branches on the errno.
             return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT)));

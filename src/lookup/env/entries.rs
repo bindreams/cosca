@@ -6,7 +6,8 @@ use std::ffi::{OsStr, OsString};
 use super::{process_entries, EnvKey};
 use crate::error::Error;
 
-/// An environment: an ordered list of variables.
+/// An environment: an ordered list of variables, such as [`lookup::find`](crate::lookup::find) searches
+/// with.
 ///
 /// Names are compared as the host compares them: exactly on POSIX; on Windows without regard to case,
 /// each UTF-16 unit by Windows' own table (`Path` is `PATH`, and `ß` is not `SS`).
@@ -54,7 +55,7 @@ impl Env {
         })
     }
 
-    /// The variables of `block`, an environment block as Windows lays one out.
+    /// The variables of `block`, duplicates kept in its order.
     #[cfg(windows)]
     pub(crate) fn from_block(block: &[u16]) -> Self {
         Self {

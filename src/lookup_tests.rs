@@ -672,7 +672,7 @@ fn fixture_relative_cwd_is_applied_once() {
     let got = windows::find(
         OsStr::new("./tool"),
         Some(Path::new("sub")),
-        std::iter::empty::<(&str, &str)>(),
+        &Env::new(),
         &ErrorPolicy::STOP,
     )
     .unwrap()

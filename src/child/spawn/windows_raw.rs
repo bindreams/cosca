@@ -412,7 +412,6 @@ pub(crate) fn spawn_env_with(
 pub(crate) struct EnvReading {
     /// The block as it was read, which an unchanged child is handed.
     block: Vec<u16>,
-    /// The variables of `block`.
     env: Env,
     /// Whether `env` carries the nesting marker: this process is inside a contained root's tree.
     pub(crate) marker_present: bool,

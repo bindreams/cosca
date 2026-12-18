@@ -277,8 +277,9 @@ In order:
    over that search on the POSIX grammar (the child's `PATH` only, the first file that exists, an
    entry that cannot be examined handled by the command's `Command::on_lookup_error`), and hands the
    child the file found for a bare name and a located name as written, by the found target's kind. A
-   spawn checks its command's environment pairs once, at its entry, and `find` checks the pairs it is
-   handed. Elevation's detection
+   spawn checks its command's environment pairs once, at its entry, and `find` checks the entries of the
+   `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
+   duplicated name do. Elevation's detection
    of its front (`sudo`, `doas`, `pkexec`) on this process's `PATH` calls `lookup::find` too: a miss
    is an absent front, and an entry that
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or

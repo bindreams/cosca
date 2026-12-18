@@ -2,7 +2,7 @@ use super::windows_completion_tests::empty_env;
 use super::*;
 use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::assert_refused_on_shape;
-use crate::lookup::{no_system_dirs, ErrorPolicy, NameKind, Target};
+use crate::lookup::{find, no_system_dirs, ErrorPolicy, NameKind, Target};
 use std::cell::Cell;
 
 /// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
@@ -31,7 +31,8 @@ fn a_found_target_carries_the_kind_of_its_name() {
         (OsStr::new(r".\cosca_kind_tool"), NameKind::Relative),
         (tool.as_os_str(), NameKind::Absolute),
     ] {
-        let found = find(program, Some(dir.path()), [("PATH", dir.path())], &ErrorPolicy::STOP).unwrap();
+        let env = env_of([("PATH", dir.path())]);
+        let found = find(program, Some(dir.path()), &env, &ErrorPolicy::STOP).unwrap();
         assert_eq!(found.map(|target| target.kind), Some(kind), "{program:?}");
     }
 }
@@ -377,7 +378,12 @@ fn a_drive_relative_name_that_names_no_file_is_refused_before_anything_is_read()
 /// The public `find` refuses a NUL in an environment pair, as a spawn refuses it.
 #[skuld::test]
 fn find_refuses_a_nul_in_the_environment() {
-    match find(OsStr::new("tool"), None, [("PATH", "a\0b")], &ErrorPolicy::STOP) {
+    match find(
+        OsStr::new("tool"),
+        None,
+        &env_of([("PATH", "a\0b")]),
+        &ErrorPolicy::STOP,
+    ) {
         Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
         other => panic!("expected Io(InvalidInput), got {other:?}"),
     }
@@ -397,7 +403,7 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
         find(
             OsStr::new("tool"),
             None,
-            [(OsStr::new("PATH"), bin), (OsStr::new(key), OsStr::new(value))],
+            &env_of([(OsStr::new("PATH"), bin), (OsStr::new(key), OsStr::new(value))]),
             &ErrorPolicy::STOP,
         )
     };
@@ -409,6 +415,24 @@ fn find_refuses_a_pair_a_child_cannot_be_given() {
     }
     let found = find_among("=C:", r"C:\").unwrap().expect("tool.exe is on PATH");
     assert_eq!(found.file, Path::new(bin).join("tool.exe"));
+}
+
+/// The public `find` searches the first `PATH` entry, however it is spelled, as the child reads it.
+///
+/// Mutants: the last entry is searched; only an entry spelled `PATH` is.
+#[skuld::test]
+fn find_searches_the_first_path_in_any_case() {
+    let (empty, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tool = bin.path().join("cosca_first_path.exe");
+    std::fs::write(&tool, b"x").unwrap();
+    let file = |first: &Path, second: &Path| {
+        let env = env_of([("Path", first), ("PATH", second)]);
+        find(OsStr::new("cosca_first_path"), None, &env, &ErrorPolicy::STOP)
+            .unwrap()
+            .map(|target| target.file)
+    };
+    assert_eq!(file(bin.path(), empty.path()), Some(tool));
+    assert_eq!(file(empty.path(), bin.path()), None);
 }
 
 /// The public `find` completes a drive-relative base from the `=X:` of the environment it is handed,
@@ -434,7 +458,7 @@ fn find_completes_a_drive_relative_base_from_the_given_environment() {
     );
     let program = OsString::from(format!("{d}:tool.exe"));
     let base = PathBuf::from(format!("{d}:sub"));
-    let found = find(&program, Some(&base), [(&var, dir.path())], &ErrorPolicy::STOP);
+    let found = find(&program, Some(&base), &env_of([(&var, dir.path())]), &ErrorPolicy::STOP);
     assert_eq!(
         found.map_err(|e| e.to_string()),
         Ok(Some(Target {

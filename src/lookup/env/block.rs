@@ -43,9 +43,9 @@ pub(crate) fn read_block() -> Result<Vec<u16>, Error> {
     Ok(block)
 }
 
-/// The variables of `block`, parsed as `std::env::vars_os` parses them (`library/std/src/sys/env/windows.rs`
-/// L33-63): the name runs to the first `=` after its first unit, so `=C:=C:\` names `=C:`, and
-/// an entry with no such `=` is skipped. Duplicates are kept, in block order.
+/// The variables of `block`, parsed as `std::env::vars_os` parses them: the name runs to the first `=`
+/// after its first unit, so `=C:=C:\` names `=C:`, and an entry with no such `=` is skipped. Duplicates
+/// are kept, in block order.
 pub(super) fn entries(block: &[u16]) -> impl Iterator<Item = (OsString, OsString)> + '_ {
     debug_assert!(
         block.ends_with(&[0, 0]),

@@ -25,7 +25,7 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWi
 use super::drive_relative::DriveBase;
 use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
 use crate::error::Error;
-use crate::lookup::env::{debug_assert_no_nul_wide, ensure_child_pair, ensure_no_nul_wide, to_wide_nul, Env, EnvKey};
+use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, Env, EnvKey};
 
 // The lookup =====
 
@@ -53,24 +53,17 @@ impl<'a> Host<'a> {
 }
 
 /// [`crate::lookup::find`] on Windows: [`find_with`] on the real host, over `env` as the child's
-/// environment. `InvalidInput` for an `env` pair no child can be given, which a spawn refuses too
-/// ([`ensure_child_pair`]).
+/// environment.
 pub(crate) fn find(
     program: &OsStr,
     base: Option<&Path>,
-    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    env: &Env,
     policy: &ErrorPolicy,
 ) -> Result<Option<Target>, Error> {
-    let mut child = Env::new();
-    for (key, value) in env {
-        let (key, value) = (key.as_ref(), value.as_ref());
-        ensure_child_pair(key, value)?;
-        child.raw_mut().push((key.into(), value.into()));
-    }
     find_with(
         program,
         base,
-        &child,
+        env,
         policy,
         Host::live(&mut || std::env::current_dir().map_err(Error::Io)),
     )
