@@ -22,6 +22,12 @@ pub(crate) fn path_of(dirs: &[&Path]) -> OsString {
 pub(crate) fn looping_entry(root: &Path) -> PathBuf {
     let entry = root.join("loop");
     std::os::unix::fs::symlink("loop", &entry).unwrap();
+    let e = std::fs::metadata(entry.join("tool")).unwrap_err();
+    assert_eq!(
+        e.raw_os_error(),
+        Some(libc::ELOOP),
+        "precondition: the entry cannot be examined"
+    );
     entry
 }
 

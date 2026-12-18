@@ -10,6 +10,7 @@ use crate::elevation::elevation_tests::{facts, unavailable};
 use crate::elevation::plan::{FrontState, Host, Os, PosixFront, Transition};
 use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
+use crate::lookup::posix::posix_tests::looping_entry;
 use crate::test_groups::{unprivileged, Group};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -20,19 +21,6 @@ fn plant(dir: &Path, name: &str, mode: u32) -> PathBuf {
     std::fs::write(&path, b"#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     path
-}
-
-/// A `PATH` entry that cannot be examined, `ELOOP` for every uid: a symlink to itself.
-fn looping_entry(root: &Path) -> PathBuf {
-    let entry = root.join("loop");
-    std::os::unix::fs::symlink("loop", &entry).unwrap();
-    let e = std::fs::metadata(entry.join("sudo")).unwrap_err();
-    assert_eq!(
-        e.raw_os_error(),
-        Some(libc::ELOOP),
-        "precondition: the entry cannot be examined"
-    );
-    entry
 }
 
 fn path_of(dirs: &[&Path]) -> OsString {

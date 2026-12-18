@@ -486,10 +486,11 @@ fn a_refused_openat2_fails_a_held_spawn_before_any_child() {
     }
 }
 
-/// A drop whose group listing is refused logs the refusal once, in its teardown warn: the listing does
-/// not warn of it too.
+/// A drop whose group listing is refused warns of the refusal once, in its teardown warn: the listing does
+/// not warn of it too. Only warns are counted: below Linux 6.9 the drop also reads the root's number
+/// through `/proc` and says at debug that it could not.
 ///
-/// Mutant: the listing warns of the refusal as well (two records name it).
+/// Mutant: the listing warns of the refusal as well (two warns name it).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_seccomp_refused_openat2_is_logged_once_by_a_session_childs_drop() {
@@ -497,8 +498,11 @@ fn a_seccomp_refused_openat2_is_logged_once_by_a_session_childs_drop() {
         let (child, control) = common::spawn_control("control-block", &["R"], true);
         let mark = common::log_mark();
         with_openat2_refused(errno, move || drop(child));
-        let logged = common::levels_since(mark, &refused_detail(name));
-        assert_eq!(logged, [log::Level::Warn], "{name}: one warn names the refusal");
+        let warns: Vec<_> = common::levels_since(mark, &refused_detail(name))
+            .into_iter()
+            .filter(|level| *level == log::Level::Warn)
+            .collect();
+        assert_eq!(warns, [log::Level::Warn], "{name}: one warn names the refusal");
         drop(control);
     }
 }

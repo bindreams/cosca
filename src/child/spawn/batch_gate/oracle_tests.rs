@@ -224,14 +224,16 @@ struct Tally {
     verbatim_holes: Vec<String>,
 }
 
-/// Every path of `min_depth..=max_depth` components over `vocab`, under both separators, judged
-/// by the gate and by [`oracle_refuses`].
-fn compare_gate_with_oracle(vocab: &[(&'static str, Comp)], min_depth: u32, max_depth: u32) -> Tally {
+/// Every path of `min_depth..=max_depth` components over `vocab` that opens with `vocab[first]`,
+/// under both separators, judged by the gate and by [`oracle_refuses`]. Over every `first` of
+/// `vocab` that is every path of those depths ([`nth_path`] takes the first component from the
+/// lowest digit of the index).
+fn compare_gate_with_oracle(vocab: &[(&'static str, Comp)], first: usize, min_depth: u32, max_depth: u32) -> Tally {
     let mut tally = Tally::default();
     for sep in ["\\", "/"] {
         for depth in min_depth..=max_depth {
-            for index in 0..vocab.len().pow(depth) {
-                let path = nth_path(vocab, depth, index);
+            for rest in 0..vocab.len().pow(depth - 1) {
+                let path = nth_path(vocab, depth, first + rest * vocab.len());
                 judge(&mut tally, &path, sep);
             }
         }
@@ -239,18 +241,24 @@ fn compare_gate_with_oracle(vocab: &[(&'static str, Comp)], min_depth: u32, max_
     tally
 }
 
-/// Like [`compare_gate_with_oracle`] at one depth, with each of `slotted` inserted at `slot`.
+/// Like [`compare_gate_with_oracle`] at one depth, with each of `slotted` inserted at `slot`,
+/// which is never the first position.
 fn compare_gate_with_oracle_slotted(
     vocab: &[(&'static str, Comp)],
+    first: usize,
     depth: u32,
     slot: usize,
     slotted: &[(&'static str, Comp)],
 ) -> Tally {
+    assert!(
+        slot > 0,
+        "an insertion at the front would change which path opens with `first`"
+    );
     let mut tally = Tally::default();
     for sep in ["\\", "/"] {
-        for index in 0..vocab.len().pow(depth) {
+        for rest in 0..vocab.len().pow(depth - 1) {
             for extra in slotted {
-                let mut path = nth_path(vocab, depth, index);
+                let mut path = nth_path(vocab, depth, first + rest * vocab.len());
                 path.insert(slot, *extra);
                 judge(&mut tally, &path, sep);
             }
@@ -270,16 +278,30 @@ fn nth_path(vocab: &[(&'static str, Comp)], depth: u32, mut index: usize) -> Vec
         .collect()
 }
 
+/// Whether `text` ends in `.bat` or `.cmd`, in any case: std's literal test of a verbatim path.
+fn ends_in_batch_suffix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 4 && {
+        let tail = &bytes[bytes.len() - 4..];
+        tail.eq_ignore_ascii_case(b".bat") || tail.eq_ignore_ascii_case(b".cmd")
+    }
+}
+
 /// Judge one path, joined with `sep`, by the gate and by [`oracle_refuses`], into `tally`.
 fn judge(tally: &mut Tally, path: &[(&str, Comp)], sep: &str) {
-    let texts: Vec<&str> = path.iter().map(|(text, _)| *text).collect();
     let kinds: Vec<Comp> = path.iter().map(|(_, kind)| *kind).collect();
-    let probe = texts.join(sep);
+    let mut probe = String::with_capacity(64);
+    for (i, (text, _)) in path.iter().enumerate() {
+        if i > 0 {
+            probe.push_str(sep);
+        }
+        probe.push_str(text);
+    }
     let path = std::path::Path::new(&probe);
     let want = oracle_refuses(&kinds);
     let got = super::reject_batch_path_on(path, true).is_err();
     tally.probes += 1;
-    if the_extension_rule_this_replaced(path) && !got {
+    if !got && the_extension_rule_this_replaced(path) {
         tally.newly_accepted.push(probe.clone());
     }
     // The verbatim axis: std tests a `\\?\` program as the literal string, so a batch suffix is
@@ -287,18 +309,16 @@ fn judge(tally: &mut Tally, path: &[(&str, Comp)], sep: &str) {
     let verbatim = format!(r"\\?\{probe}");
     let verbatim_path = std::path::Path::new(&verbatim);
     let verbatim_got = super::reject_batch_path_on(verbatim_path, true).is_err();
-    let lower = verbatim.to_ascii_lowercase();
-    if (lower.ends_with(".bat") || lower.ends_with(".cmd")) && !verbatim_got {
+    if !verbatim_got && ends_in_batch_suffix(&verbatim) {
         tally.verbatim_holes.push(verbatim.clone());
     }
-    if verbatim_extension_rule_this_replaced(&verbatim) && !verbatim_got {
+    if !verbatim_got && verbatim_extension_rule_this_replaced(&verbatim) {
         tally.newly_accepted.push(verbatim);
     }
     // `?` after a leading `\\` spells std's verbatim prefix itself: std tests the literal string,
     // and so does this.
     if probe.starts_with(r"\\?\") {
-        let lower = probe.to_ascii_lowercase();
-        if (lower.ends_with(".bat") || lower.ends_with(".cmd")) && !got {
+        if !got && ends_in_batch_suffix(&probe) {
             tally.verbatim_holes.push(probe);
         }
         return;
@@ -347,6 +367,29 @@ fn assert_agreement(mut tally: Tally) -> Tally {
     tally
 }
 
+/// One `#[skuld::test]` per first component of a vocabulary, each calling `$run` with that
+/// component's index. The list must be the indices `0..$len` in order: a missing or misnumbered
+/// part fails the build, so no path goes unjudged.
+macro_rules! test_per_first_component {
+    ($len:expr, $run:path; $($name:ident = $first:literal,)+) => {
+        const _: () = {
+            let firsts: &[usize] = &[$($first),+];
+            assert!(firsts.len() == $len, "a first component has no part");
+            let mut i = 0;
+            while i < firsts.len() {
+                assert!(firsts[i] == i, "the parts are not numbered 0, 1, 2, ...");
+                i += 1;
+            }
+        };
+        $(
+            #[skuld::test]
+            fn $name() {
+                $run($first);
+            }
+        )+
+    };
+}
+
 /// Exhaustive over COMPONENTS: every path up to five components deep over [`COMPONENTS`], under
 /// both separators, checked against a resolver that works from the component list instead of the
 /// string.
@@ -364,22 +407,59 @@ fn assert_agreement(mut tally: Tally) -> Tally {
 /// Exact agreement but for one declared over-refusal: the gate is allowed to refuse a directory
 /// and is not allowed to refuse `y\x.bat\..`, which loads `y`. Carries the no-regression property
 /// at this length as well — nothing the rule it replaced refused may come out accepted.
-#[skuld::test]
-fn the_gate_agrees_with_a_component_level_resolver() {
-    let tally = assert_agreement(compare_gate_with_oracle(&COMPONENTS, 1, 5));
-    // One that never reached the declared over-refusal would never have exercised a UNC root
-    // collapse.
-    assert!(tally.declared_over_refusals > 0, "{tally:?}");
+///
+/// One test per first component, so the parts run in parallel:
+/// [`test_per_first_component`] fails the build when a part is missing or misnumbered.
+mod the_gate_agrees_with_a_component_level_resolver {
+    use super::*;
+
+    fn part(first: usize) {
+        let tally = assert_agreement(compare_gate_with_oracle(&COMPONENTS, first, 1, 5));
+        // One that never reached the declared over-refusal would never have exercised a UNC root
+        // collapse, which only a path opening with the `\\` of its root can do.
+        if COMPONENTS[first].1 == Comp::Empty {
+            assert!(tally.declared_over_refusals > 0, "{tally:?}");
+        }
+    }
+
+    test_per_first_component! {
+        COMPONENTS.len(), part;
+        part_00 = 0, part_01 = 1, part_02 = 2, part_03 = 3, part_04 = 4, part_05 = 5,
+        part_06 = 6, part_07 = 7, part_08 = 8, part_09 = 9, part_10 = 10, part_11 = 11,
+        part_12 = 12, part_13 = 13, part_14 = 14, part_15 = 15, part_16 = 16, part_17 = 17,
+    }
 }
 
 /// The same comparison over [`COMPONENTS`] plus [`DRIVE_SPELLINGS`]: every path up to four
 /// components, and at five a drive spelling in the share or device slot (`\\.\1:\..` is
 /// `["", "", ".", "1:", ".."]`). Adding them to the depth-five run above would triple its cost.
-#[skuld::test]
-fn the_gate_agrees_on_every_drive_spelling() {
-    let vocab: Vec<(&str, Comp)> = COMPONENTS.iter().chain(&DRIVE_SPELLINGS).copied().collect();
-    assert_agreement(compare_gate_with_oracle(&vocab, 1, 4));
-    assert_agreement(compare_gate_with_oracle_slotted(&COMPONENTS, 4, 3, &DRIVE_SPELLINGS));
+///
+/// One test per first component of the vocabulary, as above. The five-component run is over
+/// [`COMPONENTS`] alone, so a drive spelling first has none.
+mod the_gate_agrees_on_every_drive_spelling {
+    use super::*;
+
+    fn part(first: usize) {
+        let vocab: Vec<(&str, Comp)> = COMPONENTS.iter().chain(&DRIVE_SPELLINGS).copied().collect();
+        assert_agreement(compare_gate_with_oracle(&vocab, first, 1, 4));
+        if first < COMPONENTS.len() {
+            assert_agreement(compare_gate_with_oracle_slotted(
+                &COMPONENTS,
+                first,
+                4,
+                3,
+                &DRIVE_SPELLINGS,
+            ));
+        }
+    }
+
+    test_per_first_component! {
+        COMPONENTS.len() + DRIVE_SPELLINGS.len(), part;
+        part_00 = 0, part_01 = 1, part_02 = 2, part_03 = 3, part_04 = 4, part_05 = 5,
+        part_06 = 6, part_07 = 7, part_08 = 8, part_09 = 9, part_10 = 10, part_11 = 11,
+        part_12 = 12, part_13 = 13, part_14 = 14, part_15 = 15, part_16 = 16, part_17 = 17,
+        part_18 = 18, part_19 = 19, part_20 = 20, part_21 = 21, part_22 = 22, part_23 = 23,
+    }
 }
 
 /// The oracle's UNC model, pinned on the rows the gate once got wrong: an oracle without it
