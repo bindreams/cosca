@@ -1,8 +1,12 @@
-//! `members` against REAL namespace layouts, in re-exec'd children (see `test_child::namespaces`
-//! for the group's gating).
+//! `members` and `converge` against REAL namespace layouts, in re-exec'd children (see
+//! `test_child::namespaces` for the group's gating).
+
+use nix::errno::Errno;
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::{getsid, setsid, Pid};
 
 use super::group_tests::failed;
-use super::members;
+use super::{converge, members, GroupState};
 use crate::identity::HostKernel;
 use crate::test_child::namespaces as ns;
 use crate::test_child::{await_member_ready, fixture_path, member_command, StdChild};
@@ -106,4 +110,61 @@ fn fixture_group_terminate_overmount() {
         } => {}
         other => panic!("expected Sent with an Unassessable listing failure, got {other:?}"),
     }
+}
+
+/// `getsid` answers `0` for a session whose leader is outside the caller's pid namespace, so two
+/// such sessions both read `0`. Matching `0`s do not put a refuser in the caller's session. Mutant:
+/// `0` is compared as a session, and the refused member counts as reached.
+#[skuld::test]
+fn namespaces_two_sessions_read_as_0_are_not_one_session(#[fixture(namespaces)] _group: &Group) {
+    ns::run_dropping_to_nobody(fixture_path!(fixture_group_outer_sessions));
+}
+
+#[skuld::test]
+fn fixture_group_outer_sessions() {
+    if !ns::is_child() {
+        return;
+    }
+    ns::enter_new_pid_ns_for_children();
+    // pid 1 of the new namespace: root, leading a group of its own, in this process's session.
+    let _member = StdChild::spawn(&mut member_command(0));
+    // The caller, spawned next, is in a second session led from outside the namespace.
+    setsid().expect("setsid");
+    ns::run(fixture_path!(fixture_group_outer_sessions_caller));
+}
+
+#[skuld::test]
+fn fixture_group_outer_sessions_caller() {
+    if !ns::is_child_in_new_pid_ns() {
+        return;
+    }
+    ns::enter_private_mount_ns();
+    ns::mount_proc(std::path::Path::new("/proc"));
+    ns::drop_to_nobody();
+    let member = Pid::from_raw(1);
+    let unnumbered = Ok(Pid::from_raw(0));
+    assert_eq!(getsid(None), unnumbered, "precondition: the caller's session");
+    assert_eq!(getsid(Some(member)), unnumbered, "precondition: the member's session");
+    assert_eq!(
+        kill(member, Signal::SIGCONT),
+        Err(Errno::EPERM),
+        "precondition: the kernel refuses the member's SIGCONT"
+    );
+
+    let state = converge(
+        &HostKernel,
+        member.as_raw(),
+        Signal::SIGCONT,
+        super::Delivery {
+            reach: crate::containment::unix::Reach::Group,
+            session: super::caller_session(Signal::SIGCONT),
+        },
+        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+        &mut crate::containment::unix::KillReach::default(),
+    );
+
+    assert!(
+        matches!(&state, Ok(GroupState::Refused { refused, .. }) if refused.len() == 1 && refused[0].0 == 1),
+        "got {state:?}"
+    );
 }

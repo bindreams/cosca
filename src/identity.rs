@@ -727,9 +727,27 @@ pub(crate) use backend::pid_file;
 pub(crate) use backend::kernel::{HostKernel, Kernel};
 
 #[cfg(target_os = "macos")]
-pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
+pub(crate) use backend::clear_errno_and_call;
 #[cfg(target_os = "macos")]
-pub(crate) use backend::{clear_errno_and_call, group_member, GroupRead};
+pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
+
+#[cfg(unix)]
+pub(crate) use backend::group_member;
+
+/// What [`group_member`] found of a pid its process group's listing named.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum GroupRead {
+    /// The process `id` is in the group; `system` is macOS's `PROC_FLAG_SYSTEM`, from the same record,
+    /// and `false` on Linux.
+    Member { id: ProcessId, system: bool },
+    /// The process that holds the pid is in another group now.
+    Elsewhere,
+    /// No process holds the pid.
+    Gone,
+    /// The read failed, as the cause says.
+    Unknown(UnknownCause),
+}
 
 /// One `waitid` record: the `si_code` and `si_status` of the `siginfo_t`. What `waitid` answers on
 /// Linux and macOS, so it is the kernel's answer, beside [`Kernel`].

@@ -48,8 +48,8 @@ use self::proc_read::ProcDir;
 use self::prove::Proof;
 use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
-use super::stat_parse::{parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
-use super::{Existence, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause};
+use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
+use super::{Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause};
 use crate::error::Error;
 
 /// `kill(pid, 0)` — existence/permission check only, no signal delivered. The target
@@ -615,6 +615,23 @@ pub(super) fn of_stat(
                 )
             }
         };
+    }
+}
+
+/// Whether the process `pid` names is in process group `pgid`, read from one `stat` that gives both its identity and
+/// its group. A `stat` with no parseable group is [`GroupRead::Unknown`], with no cause.
+pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
+    match super::ProcessId::of_stat_with(kernel, pid) {
+        (Resolved::Found((id, stat)), _) => match parse_pgrp(&stat) {
+            Some(group) if group == pgid => GroupRead::Member { id, system: false },
+            Some(_) => GroupRead::Elsewhere,
+            None => {
+                log::debug!("identity: the stat of pid {pid} has no parseable process group");
+                GroupRead::Unknown(UnknownCause::default())
+            }
+        },
+        (Resolved::Gone, _) => GroupRead::Gone,
+        (Resolved::Unknown, cause) => GroupRead::Unknown(cause),
     }
 }
 

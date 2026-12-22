@@ -286,6 +286,7 @@ pub(crate) mod fault {
         static REFUSE_GROUP: Cell<bool> = const { Cell::new(false) };
         static GROUP_PROBE_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
         static PROBES_REFUSED: Cell<bool> = const { Cell::new(false) };
+        static MEMBER_SESSION_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
     }
 
     /// While the guard lives, every signal-0 probe of a group's member on THIS thread answers
@@ -298,6 +299,19 @@ pub(crate) mod fault {
 
     pub(super) fn probes_refused() -> bool {
         PROBES_REFUSED.with(Cell::get)
+    }
+
+    impl Refused {
+        /// While the guard lives, the `getsid` of each probed member fails with `errno` on THIS thread.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn with_member_sessions_failing(self, errno: i32) -> Self {
+            MEMBER_SESSION_ERRNO.with(|e| e.set(Some(errno)));
+            self
+        }
+    }
+
+    pub(super) fn member_session_errno() -> Option<i32> {
+        MEMBER_SESSION_ERRNO.with(Cell::get)
     }
 
     /// While the guard lives, every send to a whole group on THIS thread (the `killpg`, or the
@@ -325,6 +339,7 @@ pub(crate) mod fault {
             REFUSE_GROUP.with(|r| r.set(false));
             GROUP_PROBE_ERRNO.with(|e| e.set(None));
             PROBES_REFUSED.with(|r| r.set(false));
+            MEMBER_SESSION_ERRNO.with(|e| e.set(None));
         }
     }
 
@@ -581,6 +596,7 @@ fn signal_group(
             UnsentKind::NotSent,
         ));
     }
+    let before = group::caller_session(signal);
     let sent = send_to_group(pgid, signal, root)?;
     // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
     let reach = match sent {
@@ -607,8 +623,15 @@ fn signal_group(
             ))
         }
     };
+    let session = group::session_kept(before, signal);
     // The group's actual membership, not `killpg`'s answer, decides.
-    let checked = answer_of(group::state(kernel, pgid, signal, root, killed), pgid, signal, reach);
+    let delivery = group::Delivery { reach, session };
+    let checked = answer_of(
+        group::state(kernel, pgid, signal, delivery, root, killed),
+        pgid,
+        signal,
+        reach,
+    );
     Ok(match reach {
         Reach::Group | Reach::LeaderAlone => SendAnswer::Sent(checked),
         Reach::Nobody => SendAnswer::NoneReached(checked),
@@ -619,7 +642,7 @@ fn signal_group(
 /// (`killpg`'s success); [`LeaderAlone`](Self::LeaderAlone), the leader by its own send after the group's
 /// was refused; [`Nobody`](Self::Nobody), no process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
+pub(crate) enum Reach {
     Group,
     LeaderAlone,
     Nobody,
@@ -746,6 +769,16 @@ fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
     #[cfg(not(test))]
     let _ = target;
     sent
+}
+
+/// The session of the group member probed as `target`. In a test build the probe seam may answer its errno in place
+/// of the kernel ([`fault::refuse_probes`]).
+fn member_session(target: libc::pid_t) -> nix::Result<nix::unistd::Pid> {
+    #[cfg(test)]
+    if let Some(errno) = fault::member_session_errno() {
+        return Err(nix::errno::Errno::from_raw(errno));
+    }
+    nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(target)))
 }
 
 /// `signo` to the process group `root`'s process leads, through its pidfd (a pidfd, or a `/proc/<pid>`

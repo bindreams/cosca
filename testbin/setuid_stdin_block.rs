@@ -4,7 +4,8 @@
 //! It moves to the mode's uid triple, checks it, writes `+` on stdout, then reads one-byte
 //! commands from stdin and acknowledges each with one byte, only after its syscall succeeded.
 //! A failed check or syscall writes nothing to stdout, names the mismatch on stderr and exits 3;
-//! EOF on stdin exits 0.
+//! EOF on stdin exits 0. Each `SIGCONT` it takes after `+` writes `C` on stderr, so a test can tell
+//! that one was delivered.
 //!
 //! | mode | Linux `setresuid` | macOS |
 //! |---|---|---|
@@ -13,11 +14,12 @@
 //! | `euid-only` | (caller, 0, caller) | exit 3 |
 //! | `suid-only` | (0, 0, caller) | exit 3 |
 //!
-//! | cmd | Linux syscall (macOS exits 3) | ack |
-//! |---|---|---|
-//! | `d` | `setresuid(caller, caller, 0)` | `D` |
-//! | `r` | `setresuid(0, 0, 0)` | `R` |
-//! | `n` | `unshare(CLONE_NEWUSER)` | `N` |
+//! | cmd | Linux syscall | macOS | ack |
+//! |---|---|---|---|
+//! | `d` | `setresuid(caller, caller, 0)` | exit 3 | `D` |
+//! | `r` | `setresuid(0, 0, 0)` | exit 3 | `R` |
+//! | `n` | `unshare(CLONE_NEWUSER)` | exit 3 | `N` |
+//! | `s` | `setsid()` | `setsid()` | `S` |
 //!
 //! After `n` the process is in a new user namespace that maps no uid, so every credential command
 //! (`d`, `r`) fails with `EINVAL` and exits 3. `n` is consumed by the credential-flip proofs that
@@ -28,6 +30,8 @@
 
 use std::io::{Read, Write};
 use std::process::exit;
+
+use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 
 fn die(msg: &str) -> ! {
     errln!("setuid-stdin-block: {msg}");
@@ -45,6 +49,7 @@ pub fn provision(mode: &str) -> Result<libc::uid_t, String> {
 pub fn run(args: &[String]) {
     let mode = args.get(2).map(String::as_str).unwrap_or_else(|| die("missing mode"));
     let caller = provision(mode).unwrap_or_else(|e| die(&e));
+    report_continues().unwrap_or_else(|e| die(&format!("install the SIGCONT handler: {e}")));
     let mut out = std::io::stdout();
     out.write_all(b"+")
         .and_then(|()| out.flush())
@@ -61,6 +66,18 @@ pub fn run(args: &[String]) {
             .and_then(|()| out.flush())
             .unwrap_or_else(|e| die(&format!("write an ack: {e}")));
     }
+}
+
+/// Writes `C` on stderr for each `SIGCONT` from here on.
+fn report_continues() -> nix::Result<()> {
+    extern "C" fn continued(_: libc::c_int) {
+        // SAFETY: `write` is async-signal-safe, and the buffer is a static byte.
+        unsafe { libc::write(libc::STDERR_FILENO, b"C".as_ptr().cast(), 1) };
+    }
+    // `SA_RESTART`: the read of the next command goes on.
+    let action = SigAction::new(SigHandler::Handler(continued), SaFlags::SA_RESTART, SigSet::empty());
+    // SAFETY: the handler only calls `write`.
+    unsafe { sigaction(Signal::SIGCONT, &action) }.map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -124,11 +141,12 @@ fn command(cmd: u8, caller: libc::uid_t) -> Result<u8, String> {
                 Err(format!("unshare(CLONE_NEWUSER): {}", std::io::Error::last_os_error()))
             }
         }
+        b's' => new_session(),
         other => Err(format!("unknown command {other:#x}")),
     }
 }
 
-/// macOS has no saved-uid triple to steer, so only `root` exists and no command does.
+/// macOS has no saved-uid triple to steer, so only `root` exists, and no credential command.
 #[cfg(not(target_os = "linux"))]
 fn start() -> Result<libc::uid_t, String> {
     // SAFETY: `getuid` and `geteuid` have no preconditions.
@@ -159,5 +177,13 @@ fn set_mode(mode: &str, _caller: libc::uid_t) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 fn command(cmd: u8, _caller: libc::uid_t) -> Result<u8, String> {
-    Err(format!("command {cmd:#x} exists only on Linux"))
+    match cmd {
+        b's' => new_session(),
+        other => Err(format!("command {other:#x} exists only on Linux")),
+    }
+}
+
+/// Leads a new session, and so a new process group: `s`.
+fn new_session() -> Result<u8, String> {
+    nix::unistd::setsid().map(|_| b'S').map_err(|e| format!("setsid: {e}"))
 }

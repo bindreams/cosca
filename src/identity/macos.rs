@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
 #[path = "macos/descriptors.rs"]
@@ -305,19 +305,6 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
         Bracketed::Gone => Held::Gone,
         Bracketed::Refused(errno) => Held::Refused(errno),
     }
-}
-
-/// What [`group_member`] found of a pid its process group's listing named.
-#[derive(Debug)]
-pub(crate) enum GroupRead {
-    /// The process `id` is in the group; `system` is [`PROC_FLAG_SYSTEM`], from the same record.
-    Member { id: super::ProcessId, system: bool },
-    /// The process that holds the pid is in another group now.
-    Elsewhere,
-    /// No process holds the pid.
-    Gone,
-    /// The read failed, as the cause says.
-    Unknown(UnknownCause),
 }
 
 /// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`

@@ -55,7 +55,14 @@ fn kernel(listed: Listed, pgid: i32) -> FakeKernel<'static> {
 /// The pass over group `pgid` after its `SIGKILL`: the root's reach, and the kill's answer.
 fn pass(kernel: &FakeKernel<'_>, pgid: i32, root: &dyn Root) -> (RootReach, Result<(), Error>) {
     let mut killed = KillReach::default();
-    let state = state(kernel, pgid, Signal::SIGKILL, Some(root), &mut killed);
+    let state = state(
+        kernel,
+        pgid,
+        Signal::SIGKILL,
+        super::group_tests::TO_THE_GROUP,
+        Some(root),
+        &mut killed,
+    );
     assert!(killed.members.is_empty(), "the root is no member: {killed:?}");
     let ran = answer_of(state, pgid, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
     let (outcome, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
@@ -467,6 +474,7 @@ fn a_root_already_reached_gets_no_resend() {
         &kernel(Listed::Nothing, pid as i32),
         pid as i32,
         Signal::SIGKILL,
+        super::group_tests::TO_THE_GROUP,
         Some(&root),
         &mut killed,
     );

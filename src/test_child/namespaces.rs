@@ -32,12 +32,10 @@ pub(crate) fn is_child() -> bool {
     super::is_fixture_reexec()
 }
 
-/// [`is_child`] for a fixture that is pid 1 of a new pid namespace: its parent is outside the
-/// namespace, so `getppid()` is `0` and the parent-pid check of [`is_child`] cannot hold.
+/// [`is_child`] for a fixture run in a new pid namespace: its parent is outside the namespace, so
+/// `getppid()` is `0` and the parent-pid check of [`is_child`] cannot hold.
 pub(crate) fn is_child_in_new_pid_ns() -> bool {
-    let reexec = std::env::var_os(super::FIXTURE_PARENT_PID_ENV).is_some()
-        && std::process::id() == 1
-        && std::os::unix::process::parent_id() == 0;
+    let reexec = std::env::var_os(super::FIXTURE_PARENT_PID_ENV).is_some() && std::os::unix::process::parent_id() == 0;
     if reexec {
         super::write_gate_passed();
     }

@@ -99,6 +99,17 @@ pub(crate) fn root_over_setuid_blockers(
     count: usize,
     configure: impl FnOnce(&mut crate::Command),
 ) -> (crate::Child, crate::PipeWriter) {
+    let (child, stdin, _) = root_over_setuid_blockers_with_stdout(count, configure);
+    (child, stdin)
+}
+
+/// [`root_over_setuid_blockers`], and the read end of the stdout the helpers acknowledge their
+/// commands on.
+#[cfg(unix)]
+pub(crate) fn root_over_setuid_blockers_with_stdout(
+    count: usize,
+    configure: impl FnOnce(&mut crate::Command),
+) -> (crate::Child, crate::PipeWriter, crate::PipeReader) {
     use std::io::Read as _;
     // A background job's own stdin is `/dev/null`, so each helper reads fd 3.
     let job = r#""$0" setuid-stdin-block root <&3 3<&- &"#;
@@ -111,14 +122,11 @@ pub(crate) fn root_over_setuid_blockers(
     configure(&mut cmd);
     let mut child = cmd.spawn().expect("spawn the root");
     let stdin = child.stdin().expect("piped stdin");
+    let mut stdout = child.stdout().expect("piped stdout");
     let mut ready = vec![0u8; count];
-    child
-        .stdout()
-        .expect("piped stdout")
-        .read_exact(&mut ready)
-        .expect("every helper reports ready");
+    stdout.read_exact(&mut ready).expect("every helper reports ready");
     assert!(ready.iter().all(|byte| *byte == b'+'), "{ready:?}");
-    (child, stdin)
+    (child, stdin, stdout)
 }
 
 /// Fails unless the caller holds a DAC bypass (see [`holds_dac_bypass`]). Off-switch and consent belong

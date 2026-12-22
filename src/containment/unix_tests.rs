@@ -801,7 +801,17 @@ fn a_listing_that_fails_after_its_open_with_enosys_answers_unassessable() {
         .on_pids_failing_after_open(libc::ENOSYS);
     let signal = nix::sys::signal::Signal::SIGKILL;
     let answer = super::answer_of(
-        super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
+        super::group::state(
+            &kernel,
+            42,
+            signal,
+            super::group::Delivery {
+                reach: super::Reach::Group,
+                session: None,
+            },
+            None,
+            &mut super::KillReach::default(),
+        ),
         42,
         signal,
         super::Reach::Group,
@@ -825,7 +835,17 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
     for (reach, said) in SAID {
         let kernel = FakeKernel::new().on_group_pids(42, Err(libc::EPERM));
         let answer = super::answer_of(
-            super::group::state(&kernel, 42, signal, None, &mut super::KillReach::default()),
+            super::group::state(
+                &kernel,
+                42,
+                signal,
+                super::group::Delivery {
+                    reach: super::Reach::Group,
+                    session: None,
+                },
+                None,
+                &mut super::KillReach::default(),
+            ),
             42,
             signal,
             reach,

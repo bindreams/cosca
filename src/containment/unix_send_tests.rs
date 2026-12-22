@@ -584,6 +584,144 @@ fn a_refused_group_send_whose_leader_got_it_went_out_whatever_the_check_found() 
         .expect_err("the refused probes leave the members refused");
 }
 
+/// A `SIGCONT` the kernel refused for the group reached no member by the group's send, whatever their session: a
+/// member of the caller's session whose probe is refused is named. The leader took its own send.
+///
+/// Mutants: the session rule ignores what the send reached; a send that reached the leader alone counts for every
+/// member.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sigcont_refused_for_the_group_names_the_members_its_leader_alone_took() {
+    let (mut child, stdin, members) = group_of_three();
+    let leader = child.id();
+    let refused = super::fault::refuse_group_sends();
+    let refusing = super::fault::refuse_probes();
+    let sent = super::term_group_sent(
+        leader as i32,
+        Some(&StatedRoot::unreaped()),
+        crate::signal::Signal::Cont,
+    );
+    drop((refused, refusing));
+    drop(stdin);
+    child.wait().expect("reap the leader");
+
+    let error = sent
+        .into_tree_result()
+        .expect_err("the members were not sent the SIGCONT");
+    let said = crate::error::said(&error);
+    for member in members {
+        assert!(said.contains(&format!("pid {member}: refused")), "{said}");
+    }
+    assert!(!said.contains(&format!("pid {leader}:")), "the leader took it: {said}");
+}
+
+/// A `SIGCONT` refused for the group whose leader is gone reached nobody: a member of the caller's session whose
+/// probe is refused is named.
+///
+/// Mutant: a send that reached nobody counts for a member of the caller's session.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sigcont_that_reached_nobody_names_the_members() {
+    let (mut child, stdin, members) = group_of_three();
+    let pgid = child.id() as i32;
+    child.kill().expect("kill the leader");
+    child
+        .wait()
+        .expect("reap the leader; the members keep the group's number in use");
+    let refused = super::fault::refuse_group_sends();
+    let refusing = super::fault::refuse_probes();
+    let sent = super::term_group_sent(pgid, Some(&StatedRoot::unreaped()), crate::signal::Signal::Cont);
+    drop((refused, refusing));
+    drop(stdin);
+
+    assert_eq!(sent.outcome(), crate::stop::SendOutcome::NotSent, "{sent:?}");
+    let error = sent
+        .into_tree_result()
+        .expect_err("the members were not sent the SIGCONT");
+    let said = crate::error::said(&error);
+    for member in members {
+        assert!(said.contains(&format!("pid {member}: refused")), "{said}");
+    }
+}
+
+/// After a `SIGCONT` the group took, a member whose probe is refused and whose session read answers `ESRCH` is gone,
+/// and one whose session read fails otherwise is named.
+///
+/// Mutants: `ESRCH` keeps the refusal; any other failure counts as the caller's session.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sigcont_member_whose_session_read_fails_is_named_unless_it_is_gone() {
+    for (errno, gone) in [(libc::ESRCH, true), (libc::EINVAL, false)] {
+        let (mut child, stdin, members) = group_of_three();
+        let refusing = super::fault::refuse_probes().with_member_sessions_failing(errno);
+        let sent = super::term_group_sent(
+            child.id() as i32,
+            Some(&StatedRoot::unreaped()),
+            crate::signal::Signal::Cont,
+        );
+        drop(refusing);
+        drop(stdin);
+        child.wait().expect("reap the leader");
+
+        match (sent.into_tree_result(), gone) {
+            (Ok(()), true) => {}
+            (Err(error), false) => {
+                let said = crate::error::said(&error);
+                assert!(
+                    members.iter().all(|m| said.contains(&format!("pid {m}: refused"))),
+                    "{errno}: {said}"
+                );
+            }
+            (got, _) => panic!("{errno}: got {got:?}"),
+        }
+    }
+}
+
+/// A `SIGCONT` sent after this process left its members' session by `setsid` (here in the root's check, right
+/// before the group's send) does not count a member of that old session as reached: one whose probe is refused is
+/// named.
+///
+/// Mutant: the caller's session is read once, before the send.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_sigcont_sent_after_this_process_left_the_members_session_names_them() {
+    use nix::unistd::{getsid, setpgid, setsid, Pid};
+    use std::os::unix::process::CommandExt as _;
+    let (mut child, stdin, members) = group_of_three();
+    // `setsid` refuses a group leader, as nextest makes each test: this process joins its own child's group first.
+    let joined = crate::test_child::blocker_with(|cmd| {
+        cmd.process_group(0);
+    });
+    setpgid(Pid::from_raw(0), Pid::from_raw(joined.id() as i32)).expect("join the blocker's group");
+    let moved = std::cell::Cell::new(false);
+    let root = StatedRoot::with_state(std::process::id(), || {
+        if !moved.replace(true) {
+            setsid().expect("leave the members' session");
+        }
+        crate::signal::RootState::Unreaped
+    });
+    let refusing = super::fault::refuse_probes();
+    let sent = super::term_group_sent(child.id() as i32, Some(&root), crate::signal::Signal::Cont);
+    drop(refusing);
+    let moved_away = members
+        .iter()
+        .all(|&m| getsid(Some(Pid::from_raw(m as i32))).ok() != getsid(None).ok());
+    drop(stdin);
+    child.wait().expect("reap the leader");
+
+    assert!(
+        moved.get() && moved_away,
+        "precondition: the send went out from another session"
+    );
+    let error = sent
+        .into_tree_result()
+        .expect_err("the members' session is not this process's at the send");
+    let said = crate::error::said(&error);
+    for member in members {
+        assert!(said.contains(&format!("pid {member}: refused")), "{said}");
+    }
+}
+
 /// A send to the group of a root whose pidfd shows the leader gone (the kernel answers `ESRCH`) went to
 /// nobody.
 ///

@@ -8,6 +8,12 @@ use crate::identity::{HostKernel, Liveness, ProcessId};
 use crate::test_groups::{stray_signal, Group};
 use nix::sys::signal::Signal;
 
+/// A send every member took, of a signal other than `SIGCONT`.
+pub(super) const TO_THE_GROUP: super::Delivery = super::Delivery {
+    reach: crate::containment::unix::Reach::Group,
+    session: None,
+};
+
 fn is_alive(m: &Member) -> bool {
     matches!(m.id.is_alive(), Liveness::Alive)
 }
@@ -148,6 +154,7 @@ fn state_of_an_owned_group_is_cleared_and_the_signal_was_real() {
                 &HostKernel,
                 pgid,
                 Signal::SIGKILL,
+                TO_THE_GROUP,
                 // Outside the group, so the leader is one of the members the pass sends to.
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
                 &mut crate::containment::unix::KillReach::default()
@@ -180,6 +187,7 @@ fn a_group_kill_names_no_root_among_the_members_it_reached() {
         &HostKernel,
         child.pid() as i32,
         Signal::SIGKILL,
+        TO_THE_GROUP,
         Some(&root),
         &mut killed,
     );
@@ -208,6 +216,7 @@ fn state_of_an_all_zombie_group_is_cleared() {
                 &HostKernel,
                 pid as i32,
                 Signal::SIGKILL,
+                TO_THE_GROUP,
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped_leading(pid)),
                 &mut crate::containment::unix::KillReach::default()
             ),
@@ -255,32 +264,36 @@ fn cause(code: i32) -> crate::error::Error {
     crate::error::Error::Io(std::io::Error::from_raw_os_error(code))
 }
 
-/// `reconfirm_survivor`'s pure re-check, isolated from any real signal delivery: a
-/// `Survivor` is downgraded ONLY on a positive `Dead` disagreement — a denied reconfirmation
-/// (`Liveness::Unknown`) does NOT overturn the already-observed, authoritative `EPERM` a
-/// `Survivor` carries (see this function's own doc comment for why `Unknown` and `Dead` are
-/// not equivalent here). `NotASurvivor`/`Unassessable` pass through untouched (the panicking
-/// closure proves no second check runs for them at all — there is nothing to reconfirm).
+/// `reconfirm_survivor`'s pure re-check, isolated from any real signal delivery: a `Survivor` is
+/// downgraded only by a second look that finds the member dead or outside the group.
 #[skuld::test]
-fn reconfirm_survivor_downgrades_only_on_dead() {
-    use super::{reconfirm_survivor, MemberOutcome};
+fn reconfirm_survivor_downgrades_only_on_dead_or_outside() {
+    use super::{reconfirm_survivor, MemberOutcome, SecondLook};
     use crate::identity::Liveness;
 
     let survivor = || MemberOutcome::Survivor(1, cause(libc::EPERM));
-    assert!(matches!(
-        reconfirm_survivor(survivor(), || Liveness::Alive),
-        MemberOutcome::Survivor(1, ref why) if first_os_code(why) == Some(libc::EPERM)
-    ));
-    assert!(matches!(
-        reconfirm_survivor(survivor(), || Liveness::Dead),
-        MemberOutcome::NotASurvivor
-    ));
-    // Unknown does NOT downgrade: a denied reconfirmation is weaker evidence than the
-    // already-observed EPERM, not a disagreement with it.
-    assert!(matches!(
-        reconfirm_survivor(survivor(), || Liveness::Unknown),
-        MemberOutcome::Survivor(1, ref why) if first_os_code(why) == Some(libc::EPERM)
-    ));
+    for look in [
+        SecondLook::Member(Liveness::Alive),
+        SecondLook::Member(Liveness::Unknown),
+        SecondLook::Unread(Liveness::Alive),
+        SecondLook::Unread(Liveness::Unknown),
+    ] {
+        let said = format!("{look:?}");
+        let outcome = reconfirm_survivor(survivor(), || look);
+        assert!(
+            matches!(&outcome, MemberOutcome::Survivor(1, why) if first_os_code(why) == Some(libc::EPERM)),
+            "{said}: {outcome:?}"
+        );
+    }
+    for look in [
+        SecondLook::Member(Liveness::Dead),
+        SecondLook::Unread(Liveness::Dead),
+        SecondLook::Outside,
+    ] {
+        let said = format!("{look:?}");
+        let outcome = reconfirm_survivor(survivor(), || look);
+        assert!(matches!(outcome, MemberOutcome::NotASurvivor), "{said}: {outcome:?}");
+    }
     assert!(matches!(
         reconfirm_survivor(MemberOutcome::NotASurvivor, || panic!("must not recheck NotASurvivor")),
         MemberOutcome::NotASurvivor
@@ -380,6 +393,7 @@ fn term_group_probe_reports_pid_1_as_a_refuser_unless_reachable(#[fixture(stray_
             &HostKernel,
             pgid,
             Signal::SIGTERM,
+            TO_THE_GROUP,
             Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
             &mut crate::containment::unix::KillReach::default(),
         ),
@@ -482,6 +496,7 @@ fn converge_re_verifies_a_member_through_its_kernel() {
         &kernel,
         pid as i32,
         Signal::SIGTERM,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut crate::containment::unix::KillReach::default(),
     );
@@ -519,6 +534,7 @@ fn converge_looks_at_a_members_liveness_through_its_kernel() {
         &kernel,
         pid as i32,
         Signal::SIGTERM,
+        TO_THE_GROUP,
         Some(&root),
         &mut crate::containment::unix::KillReach::default(),
     );
@@ -549,12 +565,144 @@ fn converge_looks_again_at_a_refusing_member_through_its_kernel() {
         &kernel,
         pid as i32,
         Signal::SIGTERM,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut crate::containment::unix::KillReach::default(),
     );
     drop(refusing);
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+}
+
+/// An observed `EPERM` stands where the second look cannot read the member's group: its `stat` read
+/// fails, or the record has no parseable group. Mutant: such a read counts as the member having left.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn converge_keeps_a_refusing_member_whose_group_the_second_look_cannot_read() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let no_group = own_stat_with(pid, GROUP, "?");
+
+    for answer in [Err(libc::EMFILE), Ok(&no_group[..])] {
+        let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, answer);
+        let state = refused_sigterm_pass(&kernel, pid);
+
+        assert!(
+            matches!(&state, Ok(GroupState::Refused { refused, .. }) if refused.len() == 1 && refused[0].0 == pid),
+            "{answer:?}: got {state:?}"
+        );
+    }
+}
+
+/// `tail`'s index, in a `stat` record after the command, of field 3, the state.
+#[cfg(target_os = "linux")]
+const STATE: usize = 0;
+/// `tail`'s index of field 5, the process group.
+#[cfg(target_os = "linux")]
+const GROUP: usize = 2;
+
+/// The live `pid`'s own `stat` record, with `value` for the field at `index` after the command.
+#[cfg(target_os = "linux")]
+fn own_stat_with(pid: u32, index: usize, value: &str) -> Vec<u8> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("the live pid's stat");
+    let (head, tail) = stat.rsplit_once(')').expect("stat names its command in parentheses");
+    let mut fields: Vec<&str> = tail.split_whitespace().collect();
+    fields[index] = value;
+    format!("{head}) {}\n", fields.join(" ")).into_bytes()
+}
+
+/// A `SIGTERM` pass over the group `pid` leads, through `kernel`, in which every member's probe is refused.
+#[cfg(target_os = "linux")]
+fn refused_sigterm_pass(kernel: &FakeKernel<'_>, pid: u32) -> Result<GroupState, ListingFailure> {
+    let _refusing = crate::containment::unix::fault::refuse_probes();
+    super::converge(
+        kernel,
+        pid as i32,
+        Signal::SIGTERM,
+        TO_THE_GROUP,
+        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+        &mut crate::containment::unix::KillReach::default(),
+    )
+}
+
+/// A refuser that the second look finds in the group under its own identity, but no longer running (a zombie), is
+/// not a survivor. Mutant: the second look takes a member in the group to be running.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn converge_clears_a_refusing_member_the_second_look_finds_dead() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let zombie = own_stat_with(pid, STATE, "Z");
+    let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, Ok(&zombie));
+
+    let state = refused_sigterm_pass(&kernel, pid);
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+}
+
+/// A refuser whose group the second look cannot read (`EMFILE`), and that then reads as a zombie, is not a survivor.
+/// Mutant: an unread group keeps the refusal without asking whether the member runs.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn converge_clears_a_refusing_zombie_whose_group_the_second_look_cannot_read() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let zombie = own_stat_with(pid, STATE, "Z");
+    let path = format!("{pid}/stat");
+    let kernel = crate::identity::ticks_host(pid)
+        .on_read_after(&path, 4, Err(libc::EMFILE))
+        .on_read_after(&path, 5, Ok(&zombie));
+
+    let state = refused_sigterm_pass(&kernel, pid);
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+}
+
+/// A refuser that the second look finds under its own identity in another group has left the tree, whatever the
+/// signal. Mutant: a member in another group keeps the refusal.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn converge_clears_a_refusing_member_the_second_look_finds_in_another_group() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let elsewhere = own_stat_with(pid, GROUP, &(pid + 1).to_string());
+    let kernel = crate::identity::ticks_host(pid).on_read_after(&format!("{pid}/stat"), 4, Ok(&elsewhere));
+
+    let state = refused_sigterm_pass(&kernel, pid);
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+}
+
+/// The second look tells a pid that another process of the group now holds (outside the tree) from the listed
+/// member that has died (in the group, not running). Mutant: any process in the group under the pid counts as the
+/// member.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
+    use super::{second_look, SecondLook};
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let id = crate::identity::ticks_id(pid);
+    let path = format!("{pid}/stat");
+
+    let new_owner = crate::test_child::stat_of_a_new_owner(pid);
+    let kernel = crate::identity::ticks_host(pid).on_read(&path, Ok(&new_owner));
+    let look = second_look(&kernel, id, pid as i32);
+    assert!(matches!(look, SecondLook::Outside), "a new owner: {look:?}");
+
+    let zombie = own_stat_with(pid, STATE, "Z");
+    let kernel = crate::identity::ticks_host(pid).on_read(&path, Ok(&zombie));
+    let look = second_look(&kernel, id, pid as i32);
+    assert!(
+        matches!(look, SecondLook::Member(Liveness::Dead)),
+        "a dead member: {look:?}"
+    );
 }
 
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
@@ -576,6 +724,7 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
         &kernel,
         pid as i32,
         Signal::SIGKILL,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut crate::containment::unix::KillReach::default(),
     );
@@ -607,6 +756,7 @@ fn converge_clears_a_member_whose_exit_began_when_the_resend_was_refused() {
         &kernel,
         pid as i32,
         Signal::SIGKILL,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut killed,
     );
@@ -635,6 +785,7 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
         &kernel,
         pid as i32,
         Signal::SIGKILL,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut killed,
     );
@@ -1242,6 +1393,7 @@ fn a_group_with_an_unreadable_pid_is_unassessed_after_the_kill_reaches_the_rest(
         &kernel,
         pid as i32,
         Signal::SIGKILL,
+        TO_THE_GROUP,
         Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
         &mut killed,
     );
