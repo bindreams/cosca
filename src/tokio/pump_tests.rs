@@ -250,7 +250,10 @@ async fn a_dropped_call_closes_the_pipes_and_leaves_the_child() {
         let mut child = Child {
             inner: command.spawn().expect("spawn"),
         };
-        let (theirs, ours) = crate::pipe::child_pipe(crate::stdio::Direction::Out).expect("pipe");
+        let (theirs, ours) = {
+            let _lock = crate::child::spawn::spawn_lock();
+            crate::pipe::child_pipe(crate::stdio::Direction::Out).expect("pipe")
+        };
         child.inner.pipes.insert(Fd::STDOUT, ours);
         {
             let borrowed = &mut child;
