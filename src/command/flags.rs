@@ -14,7 +14,8 @@
 //!
 //! Measured on Windows 11: a plain console-subsystem child joins the spawner's console;
 //! `CREATE_NO_WINDOW` gives it a *windowless console of its own*; `DETACHED_PROCESS` gives it
-//! none; `CREATE_NEW_CONSOLE` gives it a visible one, overriding a requested suppression.
+//! none; `CREATE_NEW_CONSOLE` gives it a visible one, overriding a requested suppression, which is why
+//! `new_console()` and `no_window()` are refused together.
 //!
 //! The reading is **one-directional**. A suppressing or detaching flag being present is enough
 //! to know the child is not in this process's console. The converse is false: the image's
@@ -45,6 +46,9 @@ pub(crate) struct FlagsRequest {
     pub no_window: bool,
     #[cfg(windows)]
     pub detached: bool,
+    /// The child gets a console of its own with a visible window (`CREATE_NEW_CONSOLE`).
+    #[cfg(windows)]
+    pub new_console: bool,
     #[cfg(windows)]
     pub breakaway_from_job: bool,
     /// Whether the child leads a console process group of its own (`CREATE_NEW_PROCESS_GROUP`).
@@ -118,8 +122,7 @@ fn reserved_table() -> [Reserved; 10] {
         Reserved {
             bit: CREATE_NEW_CONSOLE.0,
             name: "CREATE_NEW_CONSOLE",
-            remedy: "no replacement: measured to give the child its own VISIBLE console window, \
-                     overriding a requested window suppression",
+            remedy: "use new_console()",
         },
         Reserved {
             bit: CREATE_NEW_PROCESS_GROUP.0,
@@ -206,6 +209,19 @@ pub(crate) fn windows_spawn(
         });
     }
 
+    if flags.new_console && (flags.no_window || flags.detached) {
+        let other = if flags.no_window { "no_window()" } else { "detached()" };
+        return Err(Error::Unsupported {
+            op: format!("new_console() with {other}"),
+            platform: "windows",
+            detail: format!(
+                "new_console() gives the child a console with a visible window, which {other} \
+                 asks the child not to have. Drop one of the two."
+            ),
+            source: None,
+        });
+    }
+
     let setup = crate::containment::dispatch::windows_contain_setup(contain, is_root);
     let mut creation_flags = flags.raw;
     // Containment's mechanisms do not read this bit.
@@ -217,6 +233,9 @@ pub(crate) fn windows_spawn(
     }
     if flags.detached {
         creation_flags |= DETACHED_PROCESS.0;
+    }
+    if flags.new_console {
+        creation_flags |= CREATE_NEW_CONSOLE.0;
     }
     // Emitted from the request alone. The flag is a documented no-op when this process is in no
     // job, so omitting it on a "not in a job" reading buys nothing and costs the caller's request

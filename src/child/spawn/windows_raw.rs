@@ -148,7 +148,7 @@ pub(crate) fn spawn_raw(
         child_ends,
         parent_ends,
         replaced_std_live,
-    } = resolve_stdio(&fds).not_started()?;
+    } = resolve_stdio(&fds, cmd.flags_request().new_console).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
     // fd-table the child CRT reads back from `lpReserved2`.
@@ -260,9 +260,9 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
     for (&slot, end) in child_ends {
         let h = HANDLE(end.as_raw_handle());
         // A null end is a gap: not open in the child, not inherited. It comes from an inherited
-        // null std handle (this process's, e.g. a GUI process's), or from a dup of one: `fd(3,
-        // Stdio::merge(Fd::STDOUT))` with a null stdout leaves fd 3 closed in the child, as a null
-        // std slot is.
+        // null std handle (this process's, e.g. a GUI process's), from an inherited console handle
+        // under `new_console()`, or from a dup of either: `fd(3, Stdio::merge(Fd::STDOUT))` with a
+        // null stdout leaves fd 3 closed in the child, as a null std slot is.
         if h.0.is_null() {
             continue;
         }
@@ -625,8 +625,11 @@ fn listed_handles<'a>(filler: &'a Option<Filler>, table: &'a crt_fds::FdTable) -
 /// A null end reaches the child as null, but only through `STARTF_USESTDHANDLES`: without the flag
 /// the child gets this process's handle in that slot. So the flag is set whenever a child end or
 /// this process's handle for any std slot is non-null, and only when all six are null does the
-/// child get the OS default, as with std. An inheriting slot's handle is non-null exactly where its
-/// end is; `replaced_std_live` answers for the other std slots. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
+/// child get the OS default, as with std. Under `CREATE_NEW_CONSOLE` the null end is the new console's own
+/// stream. An inheriting slot's handle is non-null exactly where its end is, except under `new_console()`,
+/// where a console handle of this process becomes an absent end and all three ends can be absent while
+/// this process has three live handles: no flag is set then. `replaced_std_live` answers
+/// for the other std slots. The flag requires `bInheritHandles`, which needs a HANDLE_LIST
 /// (never blanket inheritance), and a list cannot be empty: when the flag is set and no child end
 /// is listed, a NUL handle opened for this spawn is the list. Without the flag and without ends
 /// there is no list.

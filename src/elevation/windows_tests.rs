@@ -617,6 +617,16 @@ fn elevation_rejects_detached() {
     crate::error::assert_detail_is_not_hard_wrapped(&detail);
 }
 
+/// A visible console of its own is a creation flag, and the consent launch takes none.
+#[skuld::test]
+fn elevation_rejects_new_console() {
+    let mut c = crate::test_child::command(Console::Asked);
+    c.args([r"C:\Windows\System32\whoami.exe"]).elevate().new_console();
+    let detail = unsupported_detail(super::reject_unsupported_config(&c));
+    assert!(detail.contains("new_console"), "{detail}");
+    crate::error::assert_detail_is_not_hard_wrapped(&detail);
+}
+
 /// An explicit process-group request, either value, is refused whoever the caller is: the consent
 /// launch cannot carry it, and the verdict is a property of the request. Unset requests nothing.
 #[skuld::test]

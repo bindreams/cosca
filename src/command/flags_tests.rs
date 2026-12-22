@@ -106,6 +106,88 @@ fn detached_and_no_window_both_appear() {
     assert_eq!(w, DETACHED_PROCESS.0 | CREATE_NO_WINDOW.0);
 }
 
+/// `new_console()` puts `CREATE_NEW_CONSOLE` in the word on both backends, beside what containment
+/// supplies: a contained root keeps its suspend and its group.
+#[skuld::test]
+fn a_new_console_request_emits_the_bit_beside_containments_own() {
+    let flags = FlagsRequest {
+        new_console: true,
+        ..Default::default()
+    };
+    for backend in [SpawnBackend::Std, SpawnBackend::Raw] {
+        let structural = if backend == SpawnBackend::Raw {
+            CREATE_UNICODE_ENVIRONMENT.0 | EXTENDED_STARTUPINFO_PRESENT.0
+        } else {
+            0
+        };
+        assert_eq!(
+            word(&uncontained(), flags, false, backend),
+            CREATE_NEW_CONSOLE.0 | structural,
+            "{backend:?}, uncontained"
+        );
+        assert_eq!(
+            word(&contained(), flags, true, backend),
+            CREATE_NEW_CONSOLE.0 | CREATE_SUSPENDED.0 | CREATE_NEW_PROCESS_GROUP.0 | structural,
+            "{backend:?}, contained root"
+        );
+    }
+}
+
+/// A console of its own that is visible cannot also be hidden or absent: the spawn is refused, naming
+/// both setters, whichever order they were called in (the verdict is on the recorded state).
+#[skuld::test]
+fn a_new_console_request_is_refused_with_no_window_or_detached() {
+    for (other, name) in [
+        (
+            FlagsRequest {
+                no_window: true,
+                ..Default::default()
+            },
+            "no_window()",
+        ),
+        (
+            FlagsRequest {
+                detached: true,
+                ..Default::default()
+            },
+            "detached()",
+        ),
+    ] {
+        let detail = refusal(FlagsRequest {
+            new_console: true,
+            ..other
+        });
+        assert!(detail.contains("new_console()"), "{detail}");
+        assert!(detail.contains(name), "{detail}");
+        crate::error::assert_detail_is_not_hard_wrapped(&detail);
+    }
+}
+
+/// The raw hatch points a caller who passed `CREATE_NEW_CONSOLE` at the setter that now exists.
+#[skuld::test]
+fn the_raw_new_console_refusal_names_the_setter() {
+    let detail = refusal(FlagsRequest {
+        raw: CREATE_NEW_CONSOLE.0,
+        ..Default::default()
+    });
+    assert!(detail.contains("use new_console()"), "{detail}");
+}
+
+/// The child's group is in a console of its own, so the default stop takes the proxy and not the
+/// direct send: the fact is read from the composed word.
+#[skuld::test]
+fn a_new_console_child_is_recorded_as_on_a_console_of_its_own() {
+    use crate::containment::windows::ConsoleFacts;
+
+    let flags = FlagsRequest {
+        new_console: true,
+        ..Default::default()
+    };
+    let facts = ConsoleFacts::of(word(&contained(), flags, true, SpawnBackend::Std), true);
+    assert!(facts.own_console_flags);
+    assert!(facts.group);
+}
+
 /// The breakaway bit is emitted from the request alone, never from a reading of the ambient job:
 /// a probe taken before the spawn could go stale in the gap, and omitting the bit would silently
 /// leave the child in a job the caller asked it to escape. Asserted for both backends and both

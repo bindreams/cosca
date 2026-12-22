@@ -16,6 +16,7 @@ use crate::test_child::ctrl_break::{
     self, assert_acked_event, assert_in_our_console, assert_proxy_answered, connect_reporter, kill_release_reap,
     report_done, spawn_member, spawn_uncontained_member, Handler, STATUS_CONTROL_C_EXIT,
 };
+use crate::test_child::desktop::Desktop;
 use crate::test_groups::{ctrl_proxy, Group};
 use crate::ContainMode;
 
@@ -42,11 +43,11 @@ fn ending(call: Call, child: &crate::Child) -> std::process::ExitStatus {
     }
 }
 
-/// Every call, on a fresh contained root that has a console of its own and no handler, ends the root
-/// with the break the proxy sent.
-fn assert_default_stops_through_the_proxy(mode: ContainMode) {
+/// Every call, on a fresh contained root that `configure` gives a console of its own and that has no handler,
+/// ends the root with the break the proxy sent.
+fn assert_default_stops_through_the_proxy(mode: ContainMode, configure: impl Fn(&mut crate::Command)) {
     for call in CALLS {
-        let (child, _sock, _) = spawn_member(Handler::Default, None, mode, |cmd| _ = cmd.no_window());
+        let (child, _sock, _) = spawn_member(Handler::Default, None, mode, &configure);
         let status = ending(call, &child);
         assert_eq!(
             status.code(),
@@ -61,14 +62,14 @@ fn assert_default_stops_through_the_proxy(mode: ContainMode) {
 /// which no group of ours reaches, is not ended); the proxy is asked for Ctrl+C.
 #[skuld::test]
 fn a_no_window_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
-    assert_default_stops_through_the_proxy(ContainMode::Strongest);
+    assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| _ = cmd.no_window());
 }
 
 /// As [`a_no_window_contained_root_is_stopped_through_the_proxy`], under the tree walk, which reaches the
 /// send through its own route.
 #[skuld::test]
 fn a_treewalk_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
-    assert_default_stops_through_the_proxy(ContainMode::TreeWalk);
+    assert_default_stops_through_the_proxy(ContainMode::TreeWalk, |cmd| _ = cmd.no_window());
 }
 
 /// An uncontained child with a console of its own, which the default refused before the proxy: it is sent
@@ -144,6 +145,34 @@ fn fixture_console_less_default_reporter() {
         return;
     };
     ctrl_break::console_less::assert_no_console();
-    assert_default_stops_through_the_proxy(ContainMode::Strongest);
+    assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| _ = cmd.no_window());
+    report_done(&mut report);
+}
+
+/// The fully-qualified libtest path of [`fixture_new_console_default_reporter`].
+const NEW_CONSOLE_TEST: &str = "child::graceful::ctrl_break_proxy_tests::fixture_new_console_default_reporter";
+
+/// The environment variable carrying the address the `new_console()` reporter reports to.
+const NEW_CONSOLE_ADDR_ENV: &str = "COSCA_FIXTURE_NEW_CONSOLE_DEFAULT_ADDR";
+
+/// A contained root with `new_console()` is stopped by the default through the proxy, in every call, as a
+/// `no_window()` one is: its console is not ours, and the group it leads is in that console. The root and
+/// its console window are on a desktop made for the test, which is not on the screen: the checks run in a
+/// reporter started there. Mutant: the default sends the direct break for a child that leads a group (the
+/// record is a direct send, and the root, which no group of ours reaches, is not ended).
+#[skuld::test]
+fn a_new_console_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
+    let name = format!("cosca-test-{}", std::process::id());
+    let _desktop = Desktop::create(&name);
+    ctrl_break::drive_reporter_on_desktop(NEW_CONSOLE_TEST, NEW_CONSOLE_ADDR_ENV, &name);
+}
+
+/// The reporter of [`a_new_console_contained_root_is_stopped_through_the_proxy`].
+#[skuld::test]
+fn fixture_new_console_default_reporter() {
+    let Some(mut report) = connect_reporter(NEW_CONSOLE_ADDR_ENV) else {
+        return;
+    };
+    assert_default_stops_through_the_proxy(ContainMode::Strongest, |cmd| _ = cmd.new_console());
     report_done(&mut report);
 }

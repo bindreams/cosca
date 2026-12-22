@@ -173,6 +173,13 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
              cannot be expressed. Elevate without it, or spawn unelevated.",
         );
     }
+    if flags.new_console {
+        return unsupported(
+            "new_console() + elevate on Windows",
+            "the runas launch takes a show-command and no creation flags, so CREATE_NEW_CONSOLE \
+             cannot be expressed. Elevate without new_console(), or spawn unelevated.",
+        );
+    }
     if flags.breakaway_from_job {
         return unsupported(
             "breakaway_from_job() + elevate on Windows",

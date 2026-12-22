@@ -81,6 +81,9 @@ enum StdioKind {
 impl Stdio {
     /// Pass the parent's matching descriptor through to the child.
     ///
+    /// On Windows, a child with `Command::new_console` gets its new console's stream instead of a console
+    /// handle of this process.
+    ///
     /// A descriptor >= 3 has no parent stream: `inherit` on one is refused at spawn with
     /// [`Error::Unsupported`].
     pub fn inherit() -> Stdio {
@@ -117,6 +120,10 @@ impl Stdio {
     /// when the merge leaves all three of the child's std ends null, `std` sets no flag and the
     /// child gets this process's live handles instead. Issue #156, which moves every Windows spawn
     /// onto the raw backend, removes that route.
+    ///
+    /// A child with `Command::new_console` differs when the target inherits a console handle of this
+    /// process: on every route, a descriptor 0-2 merged onto it is the new console's own stream, and a
+    /// descriptor >= 3 is closed in the child.
     ///
     /// A merge whose target is itself a merge is refused at spawn with
     /// [`Error::Unsupported`]; name a pipe, file, null or inherited slot instead.

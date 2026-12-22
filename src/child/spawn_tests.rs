@@ -2362,7 +2362,7 @@ fn a_std_slot_that_does_not_inherit_gets_its_own_end() {
         std.set(file.as_raw_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
-        let ends = super::resolve_stdio(&fds).expect("resolve the slots");
+        let ends = super::resolve_stdio(&fds, false).expect("resolve the slots");
         assert!(
             !same_object(&ends.child_ends[&slot], &file),
             "{slot}: the piped slot's end is this process's handle"
@@ -2390,7 +2390,7 @@ fn a_stale_std_handle_in_a_slot_that_does_not_inherit_is_no_error() {
         std.set(never_open_handle());
         let fds = std::collections::BTreeMap::from([(slot, ResolvedStdio::Pipe(dir))]);
 
-        if let Err(e) = super::resolve_stdio(&fds) {
+        if let Err(e) = super::resolve_stdio(&fds, false) {
             panic!("{slot}: the piped slot's stale handle was copied: {e}");
         }
     }
@@ -2414,7 +2414,7 @@ fn a_failed_copy_of_an_inherited_std_handle_fails_the_resolution() {
     let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(never_open_handle());
 
-    let result = super::resolve_stdio(&std::collections::BTreeMap::new());
+    let result = super::resolve_stdio(&std::collections::BTreeMap::new(), false);
     assert!(
         matches!(result, Err(Error::Io(_))),
         "inheriting a stale stdin: {:?}",
@@ -2441,11 +2441,69 @@ fn an_inherited_std_end_is_a_copy_of_this_processs_handle() {
     let std = StdSwap::new(&done, STD_INPUT_HANDLE);
     std.set(file.as_raw_handle());
 
-    let ends = super::resolve_stdio(&std::collections::BTreeMap::new()).expect("resolve the slots");
+    let ends = super::resolve_stdio(&std::collections::BTreeMap::new(), false).expect("resolve the slots");
     assert!(
         same_object(&ends.child_ends[&crate::stdio::Fd::STDIN], &file),
         "the inherited stdin is not this process's stdin"
     );
+}
+
+/// An end is a console's when its device is the console device, whichever way it was opened and whether or
+/// not this process still has a console; the null device, a pipe, a file and an absent end are not.
+///
+/// Mutants: the test is `GetConsoleMode` (the write-only handle, and every handle after `FreeConsole`, read
+/// false); the test is `GetFileType` (the null device reads true).
+#[cfg(windows)]
+#[skuld::test]
+fn only_a_console_device_handle_is_a_console_end() {
+    use std::fs::OpenOptions;
+
+    use super::parent_std::is_console;
+    use super::ChildEnd;
+
+    let Some(_done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(only_a_console_device_handle_is_a_console_end),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let open = |name: &str, read: bool, write: bool| {
+        ChildEnd::from(
+            OpenOptions::new()
+                .read(read)
+                .write(write)
+                .open(name)
+                .unwrap_or_else(|e| panic!("open {name}: {e}")),
+        )
+    };
+    let consoles = [
+        ("CONOUT$ read-write", open("CONOUT$", true, true)),
+        ("CONOUT$ write-only", open("CONOUT$", false, true)),
+        ("CONIN$ read-only", open("CONIN$", true, false)),
+    ];
+    let (pipe_out, _pipe_in) = std::io::pipe().expect("make a pipe");
+    let others = [
+        ("NUL", open("NUL", true, true)),
+        (
+            "a pipe",
+            ChildEnd::from(std::os::windows::io::OwnedHandle::from(pipe_out)),
+        ),
+        ("a file", ChildEnd::from(tempfile::tempfile().expect("tempfile"))),
+        ("an absent end", ChildEnd::absent()),
+    ];
+    for (what, end) in &consoles {
+        assert!(is_console(end), "{what} is a console");
+    }
+    for (what, end) in &others {
+        assert!(!is_console(end), "{what} is not a console");
+    }
+
+    // A handle to a console stays one when this process has none.
+    // SAFETY: no preconditions.
+    unsafe { windows::Win32::System::Console::FreeConsole() }.expect("free the console");
+    for (what, end) in &consoles {
+        assert!(is_console(end), "{what} after FreeConsole is a console");
+    }
 }
 
 /// A POSIX child's argv starts with the name `executable()` keeps, else with the program, and the

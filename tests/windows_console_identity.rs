@@ -399,6 +399,348 @@ fn a_no_window_contained_child_reports_no_in_process_route() {
     hidden.end();
 }
 
+// ===== new_console() =====
+
+#[cfg(windows)]
+/// A desktop made for this test on this process's window station, so that the window of a `new_console()`
+/// child is not on the screen (see `src/test_child/desktop.rs`). Whether the window is visible is not tested.
+struct HiddenDesktop {
+    handle: windows::Win32::System::StationsAndDesktops::HDESK,
+    path: String,
+}
+
+#[cfg(windows)]
+impl HiddenDesktop {
+    fn create() -> HiddenDesktop {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, GetProcessWindowStation, GetUserObjectInformationW, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+        };
+
+        // SAFETY: the process's own station handle, which is not closed; `buf` is a live buffer of the
+        // size passed.
+        let station = unsafe {
+            let station = GetProcessWindowStation().expect("this process's window station");
+            let mut buf = [0u16; 256];
+            GetUserObjectInformationW(
+                HANDLE(station.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                size_of_val(&buf) as u32,
+                None,
+            )
+            .expect("read the station's name");
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        };
+        let name = format!("cosca-test-{}", std::process::id());
+        // SAFETY: a NUL-terminated name; no device, mode or security attributes. The handle is closed by
+        // `drop`.
+        let handle = unsafe {
+            CreateDesktopW(
+                &HSTRING::from(name.as_str()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )
+        }
+        .expect("create a desktop");
+        HiddenDesktop {
+            handle,
+            path: format!("{station}\\{name}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HiddenDesktop {
+    fn drop(&mut self) {
+        // SAFETY: the handle `create` made, closed once.
+        let closed = unsafe { windows::Win32::System::StationsAndDesktops::CloseDesktop(self.handle) };
+        if !std::thread::panicking() {
+            closed.expect("close the desktop");
+        }
+    }
+}
+
+#[cfg(windows)]
+/// The helper (`spawn-console-child`) started on `desktop`, with `how`, `console` and `streams` as the mode
+/// takes them and `child_argv` for the child it runs. The helper's own console is windowless.
+fn start_console_helper(
+    desktop: &HiddenDesktop,
+    how: &str,
+    console: &str,
+    streams: &str,
+    child_argv: &[&str],
+    stdio: common::RawStdio<'_>,
+) -> common::RawChild {
+    let args: Vec<&str> = ["spawn-console-child", how, console, streams]
+        .into_iter()
+        .chain(child_argv.iter().copied())
+        .collect();
+    common::spawn_locked_raw_with(
+        env!("CARGO_BIN_EXE_cosca_testbin"),
+        &args,
+        &[(common::ACK_ENV, "1")],
+        0,
+        common::console_flags::Console::Hidden,
+        common::RawOptions {
+            stdio,
+            desktop: Some(std::ffi::OsStr::new(&desktop.path)),
+            ..Default::default()
+        },
+    )
+    .expect("start the console helper on the hidden desktop")
+}
+
+#[cfg(windows)]
+/// What a `report-console-identity` child says about itself when the helper runs it as `console` through
+/// `how`, with `streams` for its standard streams. The helper's pid is the caller the child looks for in its
+/// console list. The helper starts on the null device with a console of its own. Unless `streams` is `given`,
+/// it then puts handles it opened as `CONIN$` and `CONOUT$` in its standard handles, as Git Bash does for the
+/// programs it starts; `given` leaves the handles its console gave it.
+fn console_report(how: &str, console: &str, streams: &str) -> String {
+    let desktop = HiddenDesktop::create();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut helper = start_console_helper(
+        &desktop,
+        how,
+        console,
+        streams,
+        &["report-console-identity", addr.as_str(), "{parent}"],
+        common::RawStdio::Null,
+    );
+    let sock = common::accept_or_die(&listener, &mut helper);
+    let report = read_report_line(&sock);
+    // The child leaves when the socket closes, and the helper with it.
+    drop(sock);
+    assert_eq!(helper.wait().expect("reap the helper"), 0, "the child ended cleanly");
+    report
+}
+
+#[cfg(windows)]
+/// `new_console()` gives the child a console that is not its spawner's, with a window, and that console's
+/// standard streams, through each of the four spawn shapes, whether the spawner's handles were opened by name
+/// (`inherit`) or given by its console (`given`). Mutants: the word carries `CREATE_NO_WINDOW` in place of
+/// `CREATE_NEW_CONSOLE` (no window) or never carries it; the spawner's inherited handles are passed on, and
+/// those it opened as `CONIN$` and `CONOUT$` are dead in the child; a console end is replaced with the null
+/// device (the `given` case's own). It needs an interactive window station, where a console gets a window:
+/// every lane that runs it has one (the WM_CLOSE tests assert it on CI), and a service's has none.
+fn assert_new_console(how: &str, streams: &str) {
+    let report = console_report(how, "new", streams);
+    assert_eq!(
+        field(&report, "console"),
+        "1",
+        "{how}: a new console is a console: {report}"
+    );
+    assert_eq!(
+        field(&report, "sees_caller"),
+        "0",
+        "{how}: the new console is not the spawner's: {report}"
+    );
+    assert_eq!(
+        field(&report, "hwnd"),
+        "1",
+        "{how}: a new console has a window, unlike one made with CREATE_NO_WINDOW (on an interactive window station): {report}"
+    );
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,console,console",
+        "{how}: the streams are the new console's: {report}"
+    );
+}
+
+#[cfg(windows)]
+/// The control: the same helper and child without `new_console()` share the helper's console, so the
+/// `sees_caller=0` above is the flag's doing and not the harness's, and the streams are the shared console's.
+/// Mutant: an inherited console handle is dropped whatever the flag.
+fn assert_plain_shares_the_console(how: &str) {
+    let report = console_report(how, "plain", "inherit");
+    assert_eq!(
+        field(&report, "sees_caller"),
+        "1",
+        "{how}: without new_console() the child shares the spawner's console: {report}"
+    );
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,console,console",
+        "{how}: without new_console() the child gets the spawner's console streams: {report}"
+    );
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_sync_argv() {
+    assert_new_console("sync", "inherit");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_sync_executable() {
+    assert_new_console("sync-raw", "inherit");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_async_argv() {
+    assert_new_console("async", "inherit");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_gives_the_child_its_own_console_via_async_executable() {
+    assert_new_console("async-raw", "inherit");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_argv() {
+    assert_new_console("sync", "given");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_executable() {
+    assert_new_console("sync-raw", "given");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_argv() {
+    assert_new_console("async", "given");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_executable() {
+    assert_new_console("async-raw", "given");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_child_without_new_console_shares_the_spawners_console_via_sync_argv() {
+    assert_plain_shares_the_console("sync");
+}
+
+#[cfg(all(windows, feature = "tokio"))]
+#[skuld::test]
+fn a_child_without_new_console_shares_the_spawners_console_via_async_argv() {
+    assert_plain_shares_the_console("async");
+}
+
+#[cfg(windows)]
+/// A stream the command gives a pipe is the pipe, and the streams it leaves inherited are the new console's:
+/// one pipe neither loses the others' console nor brings back the dead copies. Mutants: every inherited
+/// stream is dropped when any is configured, or none is.
+fn assert_mixed_streams(how: &str) {
+    let report = console_report(how, "new", "mixed");
+    assert_eq!(
+        field(&report, "stdio"),
+        "console,pipe,console",
+        "{how}: stdout is the pipe, the others the new console's: {report}"
+    );
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_argv() {
+    assert_mixed_streams("sync");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_executable() {
+    assert_mixed_streams("sync-raw");
+}
+
+#[cfg(windows)]
+/// A merge copies the end it names after the new console's rule ran, so stderr merged onto an inherited
+/// stdout is the new console's too. Mutant: the rule runs after the merges, so stderr keeps the dead copy.
+#[skuld::test]
+fn a_stream_merged_onto_a_new_consoles_stream_is_its_console_too_via_sync_executable() {
+    let report = console_report("sync-raw", "new", "merged");
+    assert_eq!(
+        field(&report, "stdio"),
+        "pipe,console,console",
+        "stdin is the pipe, stdout and the stream merged onto it the new console's: {report}"
+    );
+}
+
+#[cfg(windows)]
+/// Whether the child leads a process group that a Ctrl+Break to its pid reaches, as the child measures it:
+/// `1` for a group, `0` for none.
+fn assert_group(how: &str, console: &str, expected: &str, why: &str) {
+    let report = console_report(how, console, "inherit");
+    assert_eq!(field(&report, "group"), expected, "{how}: {why}: {report}");
+}
+
+#[cfg(windows)]
+/// `new_process_group(true)` beside `new_console()` gives the child a group: Windows documents the flag as
+/// ignored there, and measured it is not. Mutant: the group bit is dropped beside a new console.
+#[skuld::test]
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_argv() {
+    assert_group("sync", "new-group", "1", "the group was asked for");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_executable() {
+    assert_group("sync-raw", "new-group", "1", "the group was asked for");
+}
+
+#[cfg(windows)]
+/// `new_console()` alone gives no group. Mutant: the group bit is always set beside a new console.
+#[skuld::test]
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_argv() {
+    assert_group("sync", "new", "0", "no group was asked for");
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_executable() {
+    assert_group("sync-raw", "new", "0", "no group was asked for");
+}
+
+#[cfg(windows)]
+/// The line `echo-argv marker` writes to its stdout, read from the pipe that is the helper's stdout, when
+/// the helper runs the child as `console`.
+fn stdout_line(how: &str, console: &str) -> String {
+    use std::io::BufRead as _;
+    use std::os::windows::io::AsHandle as _;
+
+    let desktop = HiddenDesktop::create();
+    let (reader, writer) = std::io::pipe().expect("make a pipe");
+    let helper = start_console_helper(
+        &desktop,
+        how,
+        console,
+        "piped",
+        &["echo-argv", "marker"],
+        common::RawStdio::Given {
+            stdin: None,
+            output: writer.as_handle(),
+        },
+    );
+    // The helper and its child hold the only write ends that are left, so the read ends with them.
+    drop(writer);
+    let mut line = String::new();
+    std::io::BufReader::new(reader)
+        .read_line(&mut line)
+        .expect("read the child's stdout");
+    assert_eq!(helper.wait().expect("reap the helper"), 0);
+    line
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_new_console_childs_inherited_stdout_is_its_spawners_via_sync_argv() {
+    assert_eq!(stdout_line("sync", "new").trim_end(), "marker");
+}
+
 #[path = "../src/test_harness.rs"]
 mod test_harness;
 

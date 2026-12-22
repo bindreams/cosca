@@ -181,6 +181,14 @@ impl Command {
         self
     }
 
+    /// Spawn with a console of its own and a visible window — mirrors
+    /// [`new_console`](crate::Command::new_console).
+    #[cfg(windows)]
+    pub fn new_console(&mut self) -> &mut Command {
+        self.inner.new_console();
+        self
+    }
+
     /// Sets what the child's cooperative stop does, as [`Command::graceful_stop`](crate::Command::graceful_stop)
     /// does, with an async action: the function [`Child::terminate`](crate::tokio::Child::terminate),
     /// [`graceful_shutdown`](crate::tokio::Child::graceful_shutdown),
