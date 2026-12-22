@@ -168,7 +168,10 @@ fn a_holder_whose_main_thread_ended_is_named() {
 
     let image = found.image().expect("the child's program is read");
     assert_eq!(image.file_name(), Path::new(testbin()).file_name());
-    kill_release_reap(&child, sock);
+    // No status check: below Linux 5.17 the wait reports the ended main thread's code (#1127).
+    child.kill().expect("kill");
+    drop(sock);
+    child.wait().expect("reap the killed child");
 }
 
 /// Mutant: drop `FILE_FLAG_BACKUP_SEMANTICS` (Windows).
