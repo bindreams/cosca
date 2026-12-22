@@ -294,6 +294,28 @@ fn a_drive_relative_current_dir_is_completed_for_the_launch() {
     );
 }
 
+/// `current_dir("")` with `elevate()` is `InvalidFilename`, whatever the caller's privilege.
+///
+/// Mutant: the elevated route answers another kind, or plans a launch with an empty `lpDirectory`.
+#[skuld::test]
+fn an_empty_current_dir_is_refused_on_the_elevated_route() {
+    for elevated in [false, true] {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args([r"C:\Windows\System32\whoami.exe"]).current_dir("").elevate();
+        match plan(&c, &win_host(elevated)) {
+            Err(Error::Io(e)) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::InvalidFilename,
+                "elevated={elevated}: {e}"
+            ),
+            other => panic!(
+                "elevated={elevated}: expected Io(InvalidFilename), got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+    }
+}
+
 /// A `%` in `current_dir()` is refused, whatever the caller's privilege: whether the consent
 /// launch expands it in `lpDirectory` is unmeasured.
 #[skuld::test]

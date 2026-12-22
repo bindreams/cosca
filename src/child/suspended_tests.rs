@@ -1025,21 +1025,33 @@ mod on_windows {
     /// The same refusal with the teardown's kill refused too: the job's close ends the child, so it
     /// is killed and nothing is handed back.
     ///
-    /// Mutant: `resume` hands the child back as running.
+    /// Mutants: `resume` hands the child back as running; the job's close kills nothing, so the
+    /// resumed child runs to its end once its stdin closes.
     #[skuld::test]
     fn resume_whose_disarm_and_kill_are_refused_leaves_the_child_to_the_jobs_close() {
+        use crate::test_frozen::RELEASED_EXIT_CODE;
         use windows::Win32::System::SystemServices::JOB_OBJECT_QUERY;
 
-        let (mut cmd, writer) = held_blocker(false);
+        let (stdin, writer) = crate::test_child::held_writer_stdin();
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        // `set /p` is `cmd`'s own read: the job's close has no `more.com` to end first, after which `cmd`
+        // could still exit with the code.
+        cmd.args(["cmd.exe", "/d", "/c", &format!("set /p x= & exit {RELEASED_EXIT_CODE}")]);
+        cmd.stdin(stdin).expect("stdin");
+        cmd.stdout(crate::Stdio::null()).expect("stdout");
+        cmd.contain();
         let mut frozen = cmd.spawn_suspended().expect("spawn suspended");
-        // A job that holds its root and refuses both the disarm and the kill.
-        let job = crate::containment::windows::JobHandle::create_empty_for_test();
-        job.assign_for_test(frozen.child.process_handle())
-            .expect("assign the root to the job");
-        frozen.child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
-            job.duplicate_with_access_for_test(JOB_OBJECT_QUERY),
-        ));
+        // The child's own job, through a handle the OS refuses both the disarm and the kill on.
+        let refusing = frozen
+            .child
+            .tree
+            .job_for_test()
+            .expect("a job")
+            .duplicate_with_access_for_test(JOB_OBJECT_QUERY);
+        frozen.child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(refusing));
         frozen.wanted_kill_on_drop = false;
+        // Opened while `frozen` holds the process, so the pid names nothing else.
+        let remote = Remote::open(frozen.pid());
 
         let err = frozen.resume().expect_err("the disarm was refused");
 
@@ -1047,6 +1059,15 @@ mod on_windows {
         assert_access_denied(&cause);
         assert_eq!(fate, ChildFate::Killed);
         assert!(handed_back.is_none(), "a child the job's close ends was handed back");
+
+        // Closes the child's stdin: a close that killed nothing lets it run to its end.
+        drop(handed_back);
+        remote.wait_for_death();
+        assert_ne!(
+            remote.exit_code(),
+            RELEASED_EXIT_CODE as u32,
+            "the job's close must end the child"
+        );
     }
 
     /// Something else killed the frozen process. The process is observed dead (its handle is

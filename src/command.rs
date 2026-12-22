@@ -241,7 +241,7 @@ impl Command {
     /// The directory resolved against is the one the child runs in. `current_dir`, or this
     /// process's cwd when none is set, is read once and handed to `CreateProcessW` completed, so a
     /// concurrent `set_current_dir` cannot load one directory's file and run the child in another.
-    /// A `current_dir` that is empty is [`std::io::ErrorKind::NotFound`]; one starting with two
+    /// A `current_dir` that is empty is [`std::io::ErrorKind::InvalidFilename`]; one starting with two
     /// separators that names no share (`\\server`) is [`std::io::ErrorKind::InvalidInput`].
     ///
     /// A drive-relative name such as `C:tool` is completed, then resolved as the pathed name it
@@ -654,6 +654,9 @@ impl Command {
     /// block as it is. The `=E:` rule is [`executable`](Self::executable)'s:
     /// it stands in for Win32's own test, which opens the value as a directory, so some
     /// hand-written values come out differently.
+    ///
+    /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
+    /// every route.
     pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Command {
         self.cwd = Some(dir.into());
         self

@@ -86,6 +86,12 @@ fn assert_root_waits_refused(lacking: &Lacking, state: &str, child: &mut Child) 
 fn assert_tree_kills_refused(lacking: &Lacking, state: &str, child: &mut Child) {
     let case = |call: &str| format!("{call}, {state}");
     lacking.assert_refuses(&case("kill_tree"), child.kill_tree());
+    for timeout in [FAR, INSTANT] {
+        lacking.assert_refuses(
+            &case(&format!("kill_tree_timeout({timeout:?})")),
+            child.kill_tree_timeout(timeout),
+        );
+    }
     for grace in [FAR, Duration::ZERO] {
         lacking.assert_refuses(
             &case(&format!("graceful_shutdown_tree({grace:?})")),
@@ -291,6 +297,30 @@ fn a_graceful_shutdown_with_no_time_needs_no_driver() {
     }
 }
 
+/// `kill_tree_timeout` of a child's tree with no time waits for nothing: it kills and looks once. Whether that
+/// look already sees the exit is the OS's timing.
+///
+/// Mutant: it asks for the drivers at a zero timeout.
+#[skuld::test]
+fn a_tree_kill_of_a_child_with_no_time_needs_no_driver() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for runtime in [None, Some(no_driver())] {
+        let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+        let (inner, _stdin) = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
+        let child = Child { inner };
+
+        let ended = answered("kill_tree_timeout", child.kill_tree_timeout(Duration::ZERO));
+
+        assert!(
+            matches!(ended, Ok(()) | Err(crate::error::Error::TimedOut { .. })),
+            "{ended:?}"
+        );
+        let status = child.inner.wait().expect("the root's status");
+        assert!(status.signal().is_some(), "the root was killed: {status:?}");
+    }
+}
+
 /// `kill_tree` over a live elevation front, which may not be signalled, is refused for the drivers: whether
 /// the front still runs is a matter of timing. `send_kill_tree` waits for nothing and answers for the front.
 ///
@@ -348,6 +378,7 @@ fn an_unsupported_call_needs_no_driver() {
         inner: child_over(&root(false)),
     };
     unsupported("kill_tree", poll_once(uncontained.kill_tree()));
+    unsupported("kill_tree_timeout", poll_once(uncontained.kill_tree_timeout(FAR)));
     unsupported(
         "graceful_shutdown_tree",
         poll_once(uncontained.graceful_shutdown_tree(FAR)),

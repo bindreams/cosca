@@ -137,11 +137,11 @@ fn embedded_nul_in_cwd_is_rejected() {
 }
 
 #[cfg(windows)]
-/// `current_dir("")` is refused as `NotFound` on both Windows backends: the spawn completes the
-/// directory before its routes split. The raw backend takes a command with an `executable()`, a
+/// `current_dir("")` is refused as `InvalidFilename` on both Windows backends: the spawn completes
+/// the directory before its routes split. The raw backend takes a command with an `executable()`, a
 /// `raw_executable()` or a descriptor from 3 up, even one whose program is only its argv.
 #[skuld::test]
-fn an_empty_current_dir_is_not_found_on_both_backends() {
+fn an_empty_current_dir_is_an_invalid_filename_on_both_backends() {
     let mut exe = common::command(common::Console::Hidden);
     exe.executable(common::testbin())
         .commandline("x exit 0")
@@ -161,10 +161,10 @@ fn an_empty_current_dir_is_not_found_on_both_backends() {
         Err(other) => panic!("expected Io, got {other:?}"),
         Ok(_) => panic!("an empty current_dir must fail"),
     };
-    assert_eq!(kind(exe), std::io::ErrorKind::NotFound, "executable()");
-    assert_eq!(kind(raw_exe), std::io::ErrorKind::NotFound, "raw_executable()");
-    assert_eq!(kind(fd3), std::io::ErrorKind::NotFound, "argv with fd 3");
-    assert_eq!(kind(std_backend), std::io::ErrorKind::NotFound, "std backend");
+    assert_eq!(kind(exe), std::io::ErrorKind::InvalidFilename, "executable()");
+    assert_eq!(kind(raw_exe), std::io::ErrorKind::InvalidFilename, "raw_executable()");
+    assert_eq!(kind(fd3), std::io::ErrorKind::InvalidFilename, "argv with fd 3");
+    assert_eq!(kind(std_backend), std::io::ErrorKind::InvalidFilename, "std backend");
 }
 
 #[cfg(windows)]

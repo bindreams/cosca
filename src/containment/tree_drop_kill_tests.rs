@@ -57,6 +57,43 @@ fn a_drop_sends_the_root_no_kill_after_its_tree_kill() {
     assert_eq!(remains.fate, ChildFate::Reaped, "the root the kill ended was reaped");
 }
 
+/// A drop after a `kill_tree_timeout` that ran out with a member running does not wait for that member: the tree
+/// is already killed, so the drop sends nothing and waits only for the root, which it reaps.
+///
+/// Mutant: the drop's kill of a killed tree waits for the members the earlier kill reached.
+#[skuld::test]
+fn a_drop_after_a_timed_out_tree_kill_does_not_wait_for_the_member_it_named() {
+    use crate::identity::Liveness;
+    use crate::os_process::fake::Answer;
+
+    let (member, writer, id) = crate::test_child::over_fake::live_member();
+    let root = root_looking([Answer::Running]).reaps([exited()]);
+    #[cfg(unix)]
+    let root = root.peeks_always(|| Ok(crate::os_process::child::PeekOutcome::Running));
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let mut child = child_with(&root, fake.reaching([id]));
+    let timed_out = child.kill_tree_timeout(std::time::Duration::ZERO);
+    assert!(
+        matches!(&timed_out, Err(crate::error::Error::TimedOut { members, .. }) if members.first() == Some(&id)),
+        "{timed_out:?}"
+    );
+    // A block the drop made on the member would end it here.
+    let blocking = crate::wait::block_probe::on_blocking(move || drop(writer));
+
+    let remains = drop_now(&mut child);
+
+    assert_eq!(id.is_alive(), Liveness::Alive, "the drop waited for the member");
+    assert_eq!(
+        *sends.lock().unwrap(),
+        ["kill"],
+        "the killed tree was sent nothing again"
+    );
+    assert_eq!(remains.fate, ChildFate::Reaped, "the root was reaped");
+    // Ends the member: the hook, unrun, holds its stdin.
+    drop(blocking);
+    _ = member.wait();
+}
+
 /// A drop whose tree's kill completed without reaching the root (a process group's root that moved to
 /// another group) sends the root nothing, looks at it once, does not wait for it, and warns that the tree's kill
 /// is not known to have reached its pid.
