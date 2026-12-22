@@ -37,7 +37,7 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, may_have_started, not_started, warn_garbled, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, may_have_started, not_started, KIND_STEP};
 use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
@@ -273,6 +273,21 @@ fn kernel_release() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
+/// started, or, when it is known not to have, `started` false, that it did not.
+pub(crate) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
+    log::warn!(
+        "{}: its status channel is unreadable ({}); {}",
+        named(Some(pid)),
+        crate::error::Report(e),
+        if started {
+            "taken to have started"
+        } else {
+            "it did not start"
+        }
+    );
 }
 
 /// What the Linux spawn tells [`failed`] beside the record: [`InChild::unlistable`].

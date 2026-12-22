@@ -24,7 +24,6 @@ use kqueue::{Kqueue, Subscription};
 
 pub(crate) mod child;
 pub(crate) mod fd_walk;
-#[allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")]
 pub(crate) mod fork;
 pub(crate) mod kqueue;
 

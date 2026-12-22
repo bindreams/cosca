@@ -37,7 +37,7 @@ impl Waitable for ExecWait {
 
     fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
         Ok(match self.status.progress() {
-            Ok(Progress::Failed(failure)) => Step::Done(Err(fork_spawn::failed(self.pid, failure, None))),
+            Ok(Progress::Failed(failure)) => Step::Done(Err(fork_spawn::failed(self.pid, failure, Default::default()))),
             Ok(Progress::Ended { ready: true }) => Step::Done(Ok(Execed::Started)),
             Ok(Progress::Ended { ready: false }) => Step::Done(Err(fork_spawn::died_before_exec(self.pid))),
             Ok(Progress::Pending | Progress::Ready) => Step::Wait(WaitFor::Readable(self.status.as_fd())),

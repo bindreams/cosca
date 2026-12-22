@@ -25,10 +25,8 @@ mod platform;
 #[path = "moved_channel/macos.rs"]
 mod platform;
 
-#[cfg(target_os = "linux")]
 #[path = "moved_channel/exec_wait.rs"]
 mod exec_wait;
-#[cfg(target_os = "linux")]
 pub(crate) use exec_wait::{ExecWait, Execed};
 
 // The gate =====

@@ -156,10 +156,6 @@ impl Progress {
     /// has written it. After a [`CloneKind::Plain`] clone the child runs beside the parent, and a
     /// channel with nothing in it shows nothing, so the answer is `true`. The one gap, both kinds: a
     /// kill between the ready record and the `execve`.
-    #[cfg_attr(
-        target_os = "macos",
-        allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-    )]
     pub(crate) fn could_have_started(self, kind: CloneKind) -> bool {
         match self {
             Progress::Ready | Progress::Ended { ready: true } => true,
@@ -294,10 +290,6 @@ impl Status {
 
     /// The first report a step wrote, as far as [`progress`](Self::progress) has read; final once it returns
     /// a failure, the end, or `Ready`.
-    #[cfg_attr(
-        target_os = "macos",
-        allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-    )]
     pub(crate) fn reported(&self) -> Option<u16> {
         self.reported
     }
@@ -309,10 +301,6 @@ impl Status {
         garbled.error()
     }
 
-    #[cfg_attr(
-        target_os = "macos",
-        allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-    )]
     pub(crate) fn kind(&self) -> CloneKind {
         self.kind
     }
@@ -428,6 +416,8 @@ pub(crate) struct Reporter {
 
 impl Reporter {
     /// The number of the channel's write end, which no step may close or replace before the `execve`.
+    /// Linux's steps read it; on macOS only a test does.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn fd(self) -> RawFd {
         self.fd
     }

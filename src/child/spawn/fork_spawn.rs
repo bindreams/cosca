@@ -1,6 +1,6 @@
 //! The spawn on the fork-exec core ([`fork_exec`]): the clone under `spawn_lock`, the error of a child's
 //! failure record, and the teardowns of a child in its box. The start, and the verdict on its child, are
-//! the platform's (`fork_spawn/linux.rs`).
+//! the platform's (`fork_spawn/{linux,macos}.rs`).
 
 use std::io;
 
@@ -16,13 +16,19 @@ use crate::error::Error;
 use crate::os_process::fork::ForkFn;
 
 #[cfg_attr(target_os = "linux", path = "fork_spawn/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "fork_spawn/macos.rs")]
 mod platform;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use platform::hold_kind;
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub(crate) use platform::warn_garbled;
+#[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{prepare_hold, start_held_via, start_via};
+#[cfg(target_os = "linux")]
 pub(super) use platform::{start, Held, OnFailure, Started};
+#[cfg(target_os = "macos")]
+pub(super) use platform::{start_suspended, MoveStep, StartCall};
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
 pub(crate) const KIND_STEP: u8 = 1;
@@ -103,21 +109,6 @@ pub(super) fn died_before_exec(pid: u32) -> Error {
     )))
 }
 
-/// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
-/// started, or, when it is known not to have, `started` false, that it did not.
-pub(crate) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
-    log::warn!(
-        "{}: its status channel is unreadable ({}); {}",
-        super::named(Some(pid)),
-        crate::error::Report(e),
-        if started {
-            "taken to have started"
-        } else {
-            "it did not start"
-        }
-    );
-}
-
 /// The failed spawn of the child in `owned` for `cause`, whose program did not start: it is torn down as
 /// one that never ran, `past` saying what is known of its handle.
 pub(super) fn not_started(owned: OwnedChild, cause: Error, past: Past, policy: SpawnPolicy) -> SpawnFailure {
@@ -144,6 +135,10 @@ pub(super) fn may_have_started(owned: OwnedChild, cause: Error, policy: SpawnPol
         .with_detail(detail)
         .with_cleanup(cleanup)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "fork_spawn/macos_tests.rs"]
+mod macos_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "fork_spawn_tests.rs"]

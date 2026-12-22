@@ -1,21 +1,19 @@
 //! The program a unix launch runs, found in the parent by [`crate::lookup::find`] over the environment its
-//! caller gives, under the command's [policy](crate::Command::on_lookup_error). The Linux child then only
-//! `execve`s the path, and macOS hands std the path (which contains a `/`, so std searches nothing).
+//! caller gives, under the command's [policy](crate::Command::on_lookup_error). A child of the fork-exec core
+//! then only execs the path, and macOS's std route hands std the path (which contains a `/`, so std
+//! searches nothing).
 //!
 //! A failed search is the launch's error, before any clone or child.
 //!
 //! [`Exec`] is an invocation whose program is that file, and the only thing a [`Program`] is made from.
-//! Every launch takes one: the Linux spawn's [`Program`], the macOS std command (`Exec::std_command`), the
-//! macOS start-suspended exec (`SuspendedExec::of`, whose `ENOEXEC` retry is `Program::shell_run`) and
-//! the elevation shim's [`Program`]. [`Program`] is what the child's exec is given, built in the parent so
-//! that the child allocates nothing; `Program::exec` is the exec, in `program/{linux,macos}.rs`.
+//! Every launch takes one: the core's [`Program`] (every Linux spawn, and macOS's start-suspended one), the
+//! macOS std command (`Exec::std_command`) and the elevation shim's [`Program`]. [`Program`] is what the
+//! child's exec is given, built in the parent so that the child allocates nothing; `Program::exec` is the
+//! exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
 use std::ffi::{CString, NulError, OsStr, OsString};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
-
-#[cfg(target_os = "macos")]
-pub(super) use platform::SpawnAttributes;
 
 use super::Invocation;
 use crate::error::Error;
@@ -97,12 +95,11 @@ pub(crate) struct Program {
     _strings: Vec<CString>,
     /// macOS: set when the exec stops the program before its first instruction.
     #[cfg(target_os = "macos")]
-    suspended: Option<SpawnAttributes>,
+    suspended: Option<platform::SpawnAttributes>,
 }
 
 // SAFETY: the pointers point into the heap buffers of `_strings`, which the `Program` owns and nothing
-// mutates, so moving or sharing it moves or shares only the pointers to them. (macOS hands one to
-// std's `pre_exec` hook, which must be `Send + Sync`.)
+// mutates, so moving or sharing it moves or shares only the pointers to them.
 unsafe impl Send for Program {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Program {}
@@ -112,22 +109,6 @@ impl Program {
     /// any of them holds a NUL.
     pub(crate) fn of(exec: &Exec, env: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Program, Error> {
         Program::new(&exec.program, &exec.argv(), env.into_iter()).map_err(nul)
-    }
-
-    /// macOS: the shell run of `exec`'s file, as `execvp` runs a file the exec refuses with `ENOEXEC`:
-    /// [`SHELL`] with `["sh", file, argv[1..]]` and exactly the environment `env` names. `InvalidInput` if
-    /// any of them holds a NUL.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn shell_run(
-        exec: &Exec,
-        env: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Result<Program, Error> {
-        let argv = exec.argv();
-        let shell_argv: Vec<&OsStr> = [OsStr::new("sh"), exec.program.as_os_str()]
-            .into_iter()
-            .chain(argv.iter().skip(1).copied())
-            .collect();
-        Program::new(OsStr::new(SHELL), &shell_argv, env.into_iter()).map_err(nul)
     }
 
     /// The file the child execs.
@@ -163,10 +144,6 @@ impl Program {
         })
     }
 }
-
-/// The shell `execvp` runs an `ENOEXEC` file through (`_PATH_BSHELL`).
-#[cfg(target_os = "macos")]
-const SHELL: &str = "/bin/sh";
 
 fn nul(_: NulError) -> Error {
     Error::Io(std::io::Error::new(

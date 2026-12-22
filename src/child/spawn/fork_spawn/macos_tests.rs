@@ -1,0 +1,760 @@
+//! The start-suspended spawn on the core: what each way its child can go makes of the start.
+//!
+//! The stand-ins for the fork below first fork a holder that never execs (`holder_then_fork`), after every
+//! descriptor of the spawn exists, as another thread's fork-without-exec would. Where a test says no block is
+//! allowed, the stand-in's parent branch returns only once the child has done its part, so any block at all
+//! is the defect: the hook records it and kills the holder, which ends a wait on the old channel or the gate.
+
+use std::cell::{Cell, RefCell};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+use super::failed;
+use super::platform::{start_suspended_via, NoContext, StartCall, Started};
+use crate::child::spawn::fork_exec::{Failure, StepFailure};
+use crate::child::spawn::identity_macos_tests::reap_by_pid;
+use crate::child::spawn::in_child::InChild;
+use crate::child::spawn::policy::SpawnPolicy;
+use crate::child::spawn::program::Program;
+use crate::child::spawn::{spawn_lock, SpawnFailure};
+use crate::containment::{ContainMode, ContainRequest, Nesting, Prepared};
+use crate::error::{ChildFate, Error};
+use crate::identity::{HostKernel, Kernel as _, SpawnKernel};
+use crate::os_process::fork::{CloneKind, Fork, ForkFn};
+use crate::test_child::{has_not_exited, wait_until_zombie};
+use crate::test_support::fork_holder::{holder_pid, holder_then_fork, Holder};
+use crate::test_support::program_at;
+use crate::wait::block_probe::{on_each_block, WaitObject};
+
+thread_local! {
+    /// The pid of the child the last stand-in on this thread forked.
+    static CHILD: Cell<Option<libc::pid_t>> = const { Cell::new(None) };
+    /// The descriptors a stand-in found to be sockets, before its fork.
+    static SOCKETS: RefCell<Vec<RawFd>> = const { RefCell::new(Vec::new()) };
+    /// `/dev/null`, opened by a stand-in before its fork.
+    static NULL: Cell<RawFd> = const { Cell::new(-1) };
+    /// Copies of the sockets a stand-in replaced, kept until the test ends.
+    static KEPT: RefCell<Vec<(RawFd, OwnedFd)>> = const { RefCell::new(Vec::new()) };
+    /// The descriptor limit a stand-in lowered, to put back.
+    static LIMIT: Cell<Option<libc::rlimit>> = const { Cell::new(None) };
+}
+
+/// The read end the child of [`blocks_then_exits`] reads before it exits.
+static RELEASE: AtomicI32 = AtomicI32::new(-1);
+/// The pid of the child of [`stops_before_sending`], for the contention hook, which runs on any thread.
+static STOPPED: AtomicI32 = AtomicI32::new(0);
+
+/// The child the last stand-in forked.
+fn child_pid() -> u32 {
+    CHILD.with(Cell::get).expect("a stand-in forked a child").unsigned_abs()
+}
+
+/// The fork after a holder, recording the child's pid.
+///
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn forked(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let fork = unsafe { holder_then_fork(kind) }?;
+    if let Fork::Parent(child) = &fork {
+        CHILD.with(|c| c.set(Some(child.pid)));
+    }
+    Ok(fork)
+}
+
+/// The fork alone, recording the child's pid.
+///
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn forked_alone(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let fork = unsafe { crate::os_process::macos::fork::fork_libc(kind) }?;
+    if let Fork::Parent(child) = &fork {
+        CHILD.with(|c| c.set(Some(child.pid)));
+    }
+    Ok(fork)
+}
+
+/// The start of `program` through `fork`, with a `Prepared` for `mode`.
+fn start(fork: ForkFn, program: &Program, mode: Option<ContainMode>) -> Result<(Started, Prepared), SpawnFailure> {
+    let kernel: SpawnKernel = Arc::new(HostKernel);
+    let mut steps = InChild::default();
+    let lock = spawn_lock();
+    let prepared = crate::containment::prepare(
+        &mut steps,
+        &ContainRequest {
+            mode,
+            nesting: Nesting::Mark,
+        },
+        false,
+        &crate::command::flags::FlagsRequest::default(),
+        &[],
+        false,
+        None,
+        &kernel,
+    )
+    .expect("prepare");
+    assert_eq!(
+        prepared.marker.is_some(),
+        mode.is_some(),
+        "precondition: a contained root, and only one, has a marker"
+    );
+    start_suspended_via(fork, program, steps, prepared, kernel, SpawnPolicy::SYNC, lock)
+}
+
+/// `path` with its own name as its argv, start-suspended.
+fn suspended(path: &str) -> Program {
+    program_at(path, &[path], &[])
+        .start_suspended()
+        .expect("the attributes")
+}
+
+/// Kills and reaps a started child through its box.
+fn end(started: Started) {
+    _ = started.owned.signal(crate::signal::Sig::Kill);
+    started.owned.wait(None).expect("reap the child");
+}
+
+/// A hook at every block that records the descriptor and kills the holder. Returns the records.
+fn no_block_allowed() -> (crate::wait::block_probe::Armed, Rc<RefCell<Vec<RawFd>>>) {
+    let blocked = Rc::new(RefCell::new(Vec::new()));
+    let hook = on_each_block({
+        let blocked = Rc::clone(&blocked);
+        move |block| {
+            blocked.borrow_mut().push(match block.on {
+                WaitObject::Fd(fd) => fd.as_raw_fd(),
+                _ => -1,
+            });
+            if let Some(holder) = holder_pid() {
+                // SAFETY: the holder is this thread's own unreaped child.
+                unsafe { libc::kill(holder, libc::SIGKILL) };
+            }
+        }
+    });
+    (hook, blocked)
+}
+
+/// The holder this thread made is alive.
+fn assert_holder_alive() {
+    let holder = holder_pid().expect("a holder was forked");
+    assert!(
+        has_not_exited(holder.unsigned_abs()),
+        "the holder was killed: the start blocked"
+    );
+}
+
+/// The error of a start that did not start, with no child kept.
+#[track_caller]
+fn not_started(started: Result<(Started, Prepared), SpawnFailure>) -> Error {
+    match started {
+        Err(SpawnFailure::NotStarted(e)) => e,
+        Err(other) => panic!("expected `not started`, got {other:?}"),
+        Ok((started, _)) => {
+            let pid = started.pid;
+            end(started);
+            panic!("the child {pid} started");
+        }
+    }
+}
+
+// The child's way through its move (M2) =====
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn exits_before_sending(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        // SAFETY: async-signal-safe.
+        Fork::Child => unsafe { libc::_exit(3) },
+        parent => {
+            wait_until_zombie(child_pid());
+            Ok(parent)
+        }
+    }
+}
+
+/// A child that exits before it sends its channel does not start, and the start returns at its exit,
+/// though a fork holds the old channel and the gate.
+///
+/// Mutant: the wait for the move ignores the child's exit (it blocks, and the hook fails it).
+#[skuld::test]
+fn a_child_that_exits_before_sending_is_not_started_at_its_exit() {
+    let _holder = Holder;
+    let (_hook, blocked) = no_block_allowed();
+    let started = start(exits_before_sending, &suspended("/usr/bin/true"), None);
+    assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
+    assert_holder_alive();
+    not_started(started);
+    reap_by_pid(child_pid());
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn killed_before_sending(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        // SAFETY: async-signal-safe.
+        Fork::Child => unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+            libc::_exit(4)
+        },
+        parent => {
+            wait_until_zombie(child_pid());
+            Ok(parent)
+        }
+    }
+}
+
+/// A child killed before it sends its channel does not start, and the start returns at its death.
+///
+/// Mutant: the wait for the move ignores the child's exit.
+#[skuld::test]
+fn a_child_killed_before_sending_is_not_started_at_its_exit() {
+    let _holder = Holder;
+    let (_hook, blocked) = no_block_allowed();
+    let started = start(killed_before_sending, &suspended("/usr/bin/true"), None);
+    assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
+    assert_holder_alive();
+    not_started(started);
+    reap_by_pid(child_pid());
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn sends_and_execs(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        Fork::Child => Ok(Fork::Child),
+        parent => {
+            stopped_at_exec(child_pid());
+            Ok(parent)
+        }
+    }
+}
+
+/// Re-reads `pid`'s state until its exec has stopped it.
+fn stopped_at_exec(pid: u32) {
+    loop {
+        let info = HostKernel
+            .short_bsd(pid as crate::identity::RawPid)
+            .expect("read the child's state");
+        assert_ne!(info.pbsi_status, libc::SZOMB, "the child died before its exec");
+        if info.pbsi_status == libc::SSTOP && info.pbsi_flags & crate::child::suspended::platform::PROC_FLAG_EXEC != 0 {
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A child that sends its channel and execs is started, in a box of its own unique id, stopped at the start of
+/// its program, and the start returns at its exec though a fork holds the old channel.
+///
+/// Mutant: the wait after the move reads the old channel (the holder keeps it open: it blocks).
+#[skuld::test]
+fn a_child_that_sends_and_execs_is_started_with_its_id() {
+    let _holder = Holder;
+    let (hook, blocked) = no_block_allowed();
+    let started = start(sends_and_execs, &suspended("/usr/bin/true"), None);
+    drop(hook);
+    assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
+    assert_holder_alive();
+    let (started, _) = started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}"));
+    let read = crate::os_process::macos::read_for_open(&HostKernel, started.pid, "it is read")
+        .expect("read the child's unique id")
+        .expect("an unreaped child holds its pid");
+    assert_eq!(started.unique, read.unique_id, "the box's id is the child's");
+    let frozen = crate::child::suspended::platform::await_frozen(&started.owned);
+    end(started);
+    frozen.expect("the child is stopped at the start of its program");
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn sends_and_fails_its_exec(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        Fork::Child => Ok(Fork::Child),
+        parent => {
+            wait_until_zombie(child_pid());
+            Ok(parent)
+        }
+    }
+}
+
+/// A child that sends its channel and fails its exec does not start, with the exec's errno, and is torn down
+/// through its box.
+///
+/// Mutant: the wait after the move reads the old channel.
+#[skuld::test]
+fn a_child_that_sends_and_fails_its_exec_is_not_started() {
+    let _holder = Holder;
+    let (_hook, blocked) = no_block_allowed();
+    let started = start(sends_and_fails_its_exec, &suspended("/nonexistent/cosca-core"), None);
+    assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
+    assert_holder_alive();
+    let failure = match started {
+        Err(failure) => failure,
+        Ok((started, _)) => {
+            end(started);
+            panic!("a program that does not exist started");
+        }
+    };
+    let (cause, _fate) = failure.expect_not_started_with_child();
+    assert_eq!(crate::error::first_os_code(&cause), Some(libc::ENOENT), "{cause:?}");
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn blocks_then_exits(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        // SAFETY: a one-byte read into a valid buffer, then `_exit`.
+        Fork::Child => unsafe {
+            let mut byte = 0u8;
+            libc::read(RELEASE.load(Ordering::Relaxed), (&raw mut byte).cast(), 1);
+            libc::_exit(3)
+        },
+        parent => Ok(parent),
+    }
+}
+
+/// A child that exits while the start waits for its move does not start, and the wait ends at its exit,
+/// though a fork holds the old channel and the gate. Its mutants (an edge that gets no `NOTE_EXIT`, an edge
+/// left out of the wake set) hang here: they fail by assertion in
+/// `an_armed_watch_turns_readable_at_the_childs_exit` and `the_wait_for_a_move_wakes_on_the_edge_alone`.
+#[skuld::test]
+fn a_child_that_exits_while_the_spawn_waits_is_not_started_at_its_exit() {
+    let _holder = Holder;
+    let (release_read, release_write) = std::io::pipe().expect("a pipe");
+    RELEASE.store(release_read.as_raw_fd(), Ordering::Relaxed);
+    let release = RefCell::new(Some(release_write));
+    let blocks = Rc::new(Cell::new(0));
+    let _hook = on_each_block({
+        let blocks = Rc::clone(&blocks);
+        move |_| {
+            blocks.set(blocks.get() + 1);
+            if let Some(mut write) = release.borrow_mut().take() {
+                std::io::Write::write_all(&mut write, &[1]).expect("release the child");
+            }
+        }
+    });
+    let started = start(blocks_then_exits, &suspended("/usr/bin/true"), None);
+    assert!(blocks.get() >= 1, "the start never waited for the child");
+    assert_holder_alive();
+    not_started(started);
+    reap_by_pid(child_pid());
+}
+
+// The child's calls =====
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn without_sockets(kind: CloneKind) -> Result<Fork, i32> {
+    let sockets: Vec<RawFd> = crate::test_support::descriptors_of(std::process::id() as libc::pid_t)
+        .into_iter()
+        .filter_map(|(fd, kind)| (kind == "socket").then_some(fd))
+        .collect();
+    SOCKETS.with(|s| *s.borrow_mut() = sockets);
+    // SAFETY: a plain system call on a NUL-terminated path.
+    NULL.with(|null| null.set(unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }));
+    // SAFETY: the caller's contract.
+    match unsafe { forked_alone(kind) }? {
+        Fork::Child => {
+            let null = NULL.with(Cell::get);
+            SOCKETS.with(|sockets| {
+                for &socket in sockets.borrow().iter() {
+                    // SAFETY: async-signal-safe; the numbers stay taken, so the moved channel's pipe takes none.
+                    unsafe { libc::dup2(null, socket) };
+                }
+            });
+            Ok(Fork::Child)
+        }
+        parent => {
+            // SAFETY: the descriptor this stand-in opened.
+            drop(unsafe { OwnedFd::from_raw_fd(NULL.with(Cell::get)) });
+            Ok(parent)
+        }
+    }
+}
+
+/// A child whose send over the gate fails does not start, and the error names the call.
+///
+/// Mutants: `Settled` taken as may-have-started; two calls' kinds swapped.
+#[skuld::test]
+fn a_child_whose_send_fails_is_not_started_naming_the_call() {
+    let error = not_started(start(without_sockets, &suspended("/usr/bin/true"), None));
+    reap_by_pid(child_pid());
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::ENOTSOCK), "{error:?}");
+    let said = crate::error::said(&error);
+    assert!(said.contains("sendmsg"), "{said}");
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn without_free_descriptors(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked_alone(kind) }? {
+        // SAFETY: async-signal-safe calls on valid arguments.
+        Fork::Child => unsafe {
+            let lowest = libc::fcntl(0, libc::F_DUPFD, 0);
+            libc::close(lowest);
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+            limit.rlim_cur = lowest as libc::rlim_t;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            Ok(Fork::Child)
+        },
+        parent => Ok(parent),
+    }
+}
+
+/// A child that cannot make the moved channel's pipe does not start, and the error names the call.
+#[skuld::test]
+fn a_child_that_cannot_make_the_moved_pipe_is_not_started_naming_the_call() {
+    let error = not_started(start(without_free_descriptors, &suspended("/usr/bin/true"), None));
+    reap_by_pid(child_pid());
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::EMFILE), "{error:?}");
+    let said = crate::error::said(&error);
+    assert!(said.contains("pipe"), "{said}");
+}
+
+/// Each call of the move is found by its kind, with its own error.
+#[skuld::test]
+fn every_start_call_is_found_by_its_kind() {
+    let rows = [
+        (StartCall::UniqueId, 3, libc::EPERM, "could not read its own unique id"),
+        (StartCall::Pipe, 4, libc::EMFILE, "the child's pipe"),
+        (StartCall::Sendmsg, 5, libc::EBADF, "the child's sendmsg"),
+        (StartCall::Dup2, 6, libc::EBADF, "the child's dup2"),
+    ];
+    for (call, kind, errno, text) in rows {
+        assert_eq!(call.kind(), kind, "{call:?}");
+        let error = failed(
+            1,
+            Failure::Step(StepFailure {
+                kind,
+                value: errno as u16,
+            }),
+            NoContext,
+        );
+        assert_eq!(crate::error::first_os_code(&error), Some(errno), "{call:?}: {error:?}");
+        let said = crate::error::said(&error);
+        assert!(said.contains(text), "{call:?}: {said}");
+    }
+}
+
+/// A fork the kernel refuses fails the start as not started, with the fork's errno: there is no child.
+///
+/// Mutant: a refused fork taken as may-have-started.
+#[skuld::test]
+fn a_refused_fork_is_not_started_with_its_errno() {
+    let refused = start(
+        |_| crate::os_process::fork::fails_with(libc::EAGAIN),
+        &suspended("/usr/bin/true"),
+        None,
+    );
+    let Err(failure) = refused else {
+        panic!("a refused fork made a child");
+    };
+    let error = failure.expect_not_started();
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::EAGAIN), "{error:?}");
+}
+
+// A full table, and a gate that cannot be read =====
+
+const FULL_TABLE_MARKER: &str = "COSCA_TESTCFG_START_FULL_TABLE";
+const FULL_TABLE_CASE: &str = "COSCA_TESTCFG_START_FULL_TABLE_CASE";
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn then_a_full_table(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let fork = unsafe { forked_alone(kind) }?;
+    if let Fork::Parent(_) = &fork {
+        // SAFETY: valid `rlimit`s.
+        unsafe {
+            let mut saved: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved), 0);
+            let lowered = libc::rlimit {
+                rlim_cur: 3,
+                rlim_max: saved.rlim_max,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lowered), 0);
+            LIMIT.with(|limit| limit.set(Some(saved)));
+        }
+    }
+    Ok(fork)
+}
+
+/// A start whose table is full once the child has forked gets the gate's message without its descriptor,
+/// with the id: the child is torn down through its box, killed and reaped, with no warn about a child
+/// with no id. The table stays full through the teardown, which needs no descriptor beyond the box's. Runs
+/// re-exec'd: it lowers this process's descriptor limit.
+///
+/// Mutant: the id is dropped with the descriptor (the failure takes the no-id arm).
+#[skuld::test]
+fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
+    if !crate::test_child::is_marked_fixture_reexec(FULL_TABLE_MARKER) {
+        return crate::test_child::run_fixture_case(
+            crate::test_child::fixture_path!(a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box),
+            FULL_TABLE_MARKER,
+            FULL_TABLE_CASE,
+            "",
+        );
+    }
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let started = start(then_a_full_table, &suspended("/usr/bin/true"), None);
+    if let Some(saved) = LIMIT.with(Cell::take) {
+        // SAFETY: a valid `rlimit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+    }
+    let failure = match started {
+        Err(failure) => failure,
+        Ok((started, _)) => {
+            end(started);
+            panic!("a start whose gate message came without its descriptor started");
+        }
+    };
+    let (cause, fate) = failure.expect_may_have_started_with();
+    assert_eq!(fate, ChildFate::Reaped, "{cause:?}");
+    assert_eq!(
+        crate::log_capture::warns_since(mark, "cannot be shown to be ours"),
+        Vec::<String>::new()
+    );
+    crate::test_child::assert_no_child_of_this_thread("the torn-down child");
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn then_no_gate(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    let fork = unsafe { forked_alone(kind) }?;
+    if let Fork::Parent(_) = &fork {
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        for (fd, kind) in crate::test_support::descriptors_of(std::process::id() as libc::pid_t) {
+            if kind != "socket" {
+                continue;
+            }
+            // SAFETY: `fd` is open here; the copy keeps the socket, so the child's send finds its peer.
+            let kept = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            assert!(kept >= 3, "dup: {}", std::io::Error::last_os_error());
+            // SAFETY: both are open.
+            assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), fd) }, fd);
+            // SAFETY: `kept` is this call's own.
+            KEPT.with(|k| k.borrow_mut().push((fd, unsafe { OwnedFd::from_raw_fd(kept) })));
+        }
+    }
+    Ok(fork)
+}
+
+/// Closes the copies [`then_no_gate`] kept. The sockets it replaced stay replaced: their numbers may have been
+/// closed and taken since.
+fn drop_kept_sockets() {
+    drop(KEPT.with(|k| std::mem::take(&mut *k.borrow_mut())));
+}
+
+/// A contained start whose gate cannot be read gets no id, so its child is given up, with its marker's
+/// holders swept: the child, among them, is killed, and only its zombie is left.
+///
+/// Mutant: no holders are swept.
+#[skuld::test]
+fn a_contained_start_with_no_id_leaves_no_live_child() {
+    crate::log_capture::install();
+    let started = start(then_no_gate, &suspended("/usr/bin/true"), Some(ContainMode::Strongest));
+    let failure = match started {
+        Err(failure) => failure,
+        Ok((started, _)) => {
+            end(started);
+            panic!("a start whose gate could not be read started");
+        }
+    };
+    let (cause, fate) = failure.expect_may_have_started_with();
+    assert_eq!(fate, ChildFate::Killed, "{cause:?}");
+    assert!(!has_not_exited(child_pid()), "the child is still running");
+    reap_by_pid(child_pid());
+    drop_kept_sockets();
+}
+
+/// An uncontained start whose gate cannot be read gets no id, so its child is left as it is, with one warn
+/// that names it and says nothing was sent to it by pid.
+#[skuld::test]
+fn an_uncontained_start_with_no_id_is_left_and_says_so() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let started = start(then_no_gate, &suspended("/usr/bin/true"), None);
+    let failure = match started {
+        Err(failure) => failure,
+        Ok((started, _)) => {
+            end(started);
+            panic!("a start whose gate could not be read started");
+        }
+    };
+    let pid = child_pid();
+    let (cause, fate) = failure.expect_may_have_started_with();
+    assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
+    let warns = crate::log_capture::warns_since(mark, &format!("child {pid}"));
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(
+        warns[0].contains("nothing signalled or waited on by pid"),
+        "{}",
+        warns[0]
+    );
+    // SAFETY: the test's own unreaped child.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    reap_by_pid(pid);
+    drop_kept_sockets();
+}
+
+// Other spawns, stdio, and the marker's warn =====
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn stops_before_sending(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked_alone(kind) }? {
+        // SAFETY: async-signal-safe.
+        Fork::Child => unsafe {
+            libc::kill(libc::getpid(), libc::SIGSTOP);
+            Ok(Fork::Child)
+        },
+        parent => {
+            STOPPED.store(child_pid() as i32, Ordering::Relaxed);
+            Ok(parent)
+        }
+    }
+}
+
+/// Blocks until `pid` is stopped, without taking its state.
+fn wait_until_stopped(pid: u32) {
+    loop {
+        // SAFETY: an all-zero `siginfo_t` is valid, and `waitid` writes only into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `pid` is this test's own child; `WNOWAIT` consumes nothing.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WSTOPPED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::EINTR), "waitid: {e}");
+    }
+}
+
+/// A child stopped before its move does not hold up another spawn: the start waits for it with
+/// `spawn_lock` released.
+///
+/// Mutant: the start waits for the move under the lock.
+#[skuld::test]
+fn a_stopped_child_does_not_hold_up_another_spawn() {
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    let _contended = crate::child::spawn::fault::on_spawn_lock_contended(|| {
+        CONTENDED.store(true, Ordering::SeqCst);
+        // SAFETY: a plain system call; the child is this test's own.
+        unsafe { libc::kill(STOPPED.load(Ordering::SeqCst), libc::SIGCONT) };
+    });
+    let other = Rc::new(Cell::new(false));
+    let _hook = on_each_block({
+        let other = Rc::clone(&other);
+        move |block| {
+            if block.n != Some(1) {
+                return;
+            }
+            let spawned = std::thread::spawn(|| {
+                let mut cmd = crate::Command::new();
+                cmd.raw_executable("/usr/bin/true").arg("true");
+                cmd.spawn().expect("the other spawn").wait().expect("wait").success()
+            })
+            .join()
+            .expect("the other spawn's thread");
+            other.set(spawned);
+            let pid = STOPPED.load(Ordering::SeqCst);
+            wait_until_stopped(pid.unsigned_abs());
+            // SAFETY: a plain system call; the child is this test's own.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        }
+    });
+    let started = start(stops_before_sending, &suspended("/usr/bin/true"), None);
+    assert!(other.get(), "the other spawn did not finish");
+    assert!(!CONTENDED.load(Ordering::SeqCst), "the other spawn waited for the lock");
+    let (started, _) = started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}"));
+    end(started);
+}
+
+/// A start-suspended spawn in a process with fds 0 to 2 closed runs its program: no descriptor of the spawn
+/// sits in a stdio slot another thread could `dup2` over. Runs in a process of its own, since closing fds is
+/// process-wide.
+#[skuld::test]
+fn a_start_suspended_spawn_with_stdio_closed_runs_its_program() {
+    use crate::child::spawn::late_report_tests::null_stdio;
+    use crate::test_own_process::{own_process, test_path};
+
+    let Some(done) = own_process(
+        test_path!(a_start_suspended_spawn_with_stdio_closed_runs_its_program),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable("/usr/bin/true").arg("true");
+    cmd.stdin(null_stdio()).expect("set stdin");
+    cmd.stdout(null_stdio()).expect("set stdout");
+    cmd.stderr(null_stdio()).expect("set stderr");
+    let restore = crate::test_stdio::RestoreStdio::close(&done, &[0, 1, 2]);
+    let status = cmd
+        .spawn_suspended_with(crate::SuspendMode::StartSuspended)
+        .and_then(|frozen| frozen.resume())
+        .and_then(|child| child.wait());
+    drop(restore);
+    assert!(status.expect("spawn, resume and wait").success());
+}
+
+/// A start whose marker could not be installed warns of it with `spawn_lock` released, and starts.
+///
+/// Mutant: the warn is made under the lock.
+#[skuld::test]
+fn a_start_that_could_not_mark_itself_warns_with_the_lock_free() {
+    use crate::containment::fdmarker::fault::{lock_for_log_assertion, set_fault, Fault};
+
+    crate::log_capture::install();
+    let _serialize = lock_for_log_assertion();
+    set_fault(Some(Fault::Pipe));
+    let mark = crate::log_capture::mark();
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable("/usr/bin/true").arg("true");
+    cmd.contain_with(ContainMode::Session);
+    let status = cmd
+        .spawn_suspended_with(crate::SuspendMode::StartSuspended)
+        .and_then(|frozen| frozen.resume())
+        .and_then(|child| child.wait());
+    assert!(status.expect("spawn, resume and wait").success());
+    assert!(
+        crate::log_capture::contains_since(mark, "falling back to the pre-existing containment channel"),
+        "the start did not warn"
+    );
+    assert_eq!(
+        crate::log_capture::logged_under_the_lock_since(mark),
+        Vec::<String>::new(),
+        "logged while the start held the lock"
+    );
+}

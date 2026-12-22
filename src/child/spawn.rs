@@ -1,7 +1,7 @@
 //! The spawn: resolve the crate's `Stdio` model, wire the program and arguments, and adopt the child into
 //! an `OwnedChild`. On Linux the child is made by the fork-exec core (`child::spawn::fork_exec`, through
-//! `fork_spawn`); on macOS it is a `std::process::Command`, and on Windows the raw backend
-//! (`windows_raw`) makes it.
+//! `fork_spawn`); on macOS a start-suspended child is made by it too, and any other is a
+//! `std::process::Command`; on Windows the raw backend (`windows_raw`) makes it.
 
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "linux"))]
@@ -359,16 +359,14 @@ fn spawn_reported<S: Start>(
     if cmd.closes_fds() {
         steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
     }
-    #[cfg(target_os = "macos")]
-    let (mut std_cmd, report) = build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
     #[cfg(windows)]
     let mut std_cmd = build_std_command(cmd, env).not_started()?;
 
     let reserved = reserved_fds(&fds);
 
     // Phase 1 (before spawn): root detection + pre-spawn containment setup, whose in-child steps go
-    // into `steps` (order and why: see `in_child`). The hook is registered right before the spawn,
-    // after the fd map's step is added.
+    // into `steps` (order and why: see `in_child`). On macOS's std route the hook is registered right
+    // before the spawn, after the fd map's step is added.
     //
     // On macOS, `prepare` also clears FD_CLOEXEC on the marker write end for the forked
     // child only (the supervisor's own copy stays CLOEXEC — see `fdmarker::install`'s doc
@@ -376,16 +374,31 @@ fn spawn_reported<S: Start>(
     // `exec` — where a truly concurrent, unrelated `fork()` on another thread of THIS process
     // could transiently inherit the marker fd and carry it past its own `exec`. The shared,
     // process-wide `spawn_lock` (already used to serialize against the Windows raw backend)
-    // is widened on macOS to enclose `prepare` through `drop(std_cmd)`, closing that window
-    // against every other cosca-originated spawn; `install`'s doc comment names the residual
-    // (a spawn racing this one via a path outside cosca's own spawn functions) that no local
-    // code can close. It is let go in between only for a spawn that has no marker.
+    // is widened on macOS to enclose `prepare` through `drop(std_cmd)` on the std route, and through
+    // `clone_child`'s `drop(steps)` on the core's, closing that window against every other
+    // cosca-originated spawn; `install`'s doc comment names the residual (a spawn racing this one via a
+    // path outside cosca's own spawn functions) that no local code can close. It is let go in between
+    // only for a spawn that has no marker.
+    //
+    // A start-suspended child is made by the fork-exec core (`fork_spawn::start_suspended`), which builds
+    // its box from the unique id the child sends with its moved channel; any other through std, whose
+    // child reports its id before `exec`.
     #[cfg(target_os = "macos")]
-    let (mut prepared, child, unique, parent_ends) = {
-        let (prepared, spawned, first, parent_ends) = {
+    let (mut prepared, pid, owned, unique, parent_ends) =
+        if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
+            debug_assert!(elevation.is_none(), "a start-suspended spawn is never elevated");
+            // Before anything is made, so a program that is nowhere fails the spawn with nothing to tear down.
+            let exec = invocation(cmd)
+                .not_started()?
+                .find(&env, cmd.lookup_policy())
+                .not_started()?;
+            if let Some(dir) = &exec.cwd {
+                enter_in_child(&mut steps, dir).not_started()?;
+            }
+            let program = suspended_program(&exec, &env).not_started()?;
             let mut guard = spawn_lock();
             // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
-            let parent_ends = resolve_into_std(&mut std_cmd, &mut steps, &fds).not_started()?;
+            let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
             let mut prepared = crate::containment::prepare(
                 &mut steps,
                 &cmd.contain_request(),
@@ -398,33 +411,98 @@ fn spawn_reported<S: Start>(
             )
             .not_started()?;
             if prepared.marker_failure.is_some() {
-                // Logged with the lock released and no child yet: the logger is the application's code, and may
-                // take the lock or panic. The lock can be let go here: there is no marker, and every descriptor made
-                // so far is close-on-exec.
+                // As on the std route: there is no marker, and every descriptor made so far is close-on-exec.
+                // The start makes its kqueues and gate after this.
                 drop(guard);
                 prepared.warn_if_unmarked();
                 guard = spawn_lock();
             }
-            let report = report.open(&guard).not_started()?;
-            steps.register(&mut std_cmd);
+            let (started, prepared) = fork_spawn::start_suspended(&program, steps, prepared, kernel, policy, guard)?;
+            #[cfg(test)]
+            fault::run_at(fault::SpawnPoint::BeforeAdopt, started.pid);
+            (prepared, started.pid, started.owned, started.unique, parent_ends)
+        } else {
+            let (mut std_cmd, report) =
+                build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;
+            let (prepared, child, unique, parent_ends) = {
+                let (prepared, spawned, first, parent_ends) = {
+                    let mut guard = spawn_lock();
+                    // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
+                    let parent_ends = resolve_into_std(&mut std_cmd, &mut steps, &fds).not_started()?;
+                    let mut prepared = crate::containment::prepare(
+                        &mut steps,
+                        &cmd.contain_request(),
+                        marker_present,
+                        cmd.flags_request(),
+                        &reserved,
+                        cmd.fd_marker_suppressed(),
+                        policy.teardown_warn_after,
+                        &kernel,
+                    )
+                    .not_started()?;
+                    if prepared.marker_failure.is_some() {
+                        // Logged with the lock released and no child yet: the logger is the application's code, and
+                        // may take the lock or panic. The lock can be let go here: there is no marker, and every
+                        // descriptor made so far is close-on-exec.
+                        drop(guard);
+                        prepared.warn_if_unmarked();
+                        guard = spawn_lock();
+                    }
+                    let report = report.open(&guard).not_started()?;
+                    steps.register(&mut std_cmd);
 
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "spawn_lock is held by `guard`, which lives to the end of this block"
-            )]
-            let (spawned, first) = report.run(|| std_cmd.spawn().map_err(Error::Io), |c| Some(c.id()));
-            drop(std_cmd);
-            (prepared, spawned, first, parent_ends)
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "spawn_lock is held by `guard`, which lives to the end of this block"
+                    )]
+                    let (spawned, first) = report.run(|| std_cmd.spawn().map_err(Error::Io), |c| Some(c.id()));
+                    drop(std_cmd);
+                    (prepared, spawned, first, parent_ends)
+                };
+                // Outside the lock, which covers only the window before the ends are close-on-exec: the wait
+                // for a report the first read missed has no bound.
+                let unique = first.finish(&*kernel);
+                // std collected the child of a spawn it failed, which never ran the program.
+                let c = spawned
+                    .map_err(|e| unique_report::failed_spawn_error(e, &unique))
+                    .not_started()?;
+                (prepared, c, unique, parent_ends)
+            };
+            // macOS has no handle: the unique id the child reported before `exec` is what the `OwnedChild`
+            // names it by, and the identity is checked against. The report decides first: a child that died
+            // before `exec` is that, whatever an attach would find of its pid.
+            let pid = child.id();
+            #[cfg(test)]
+            fault::run_at(fault::SpawnPoint::BeforeAdopt, pid);
+            let unique = match unique_report::adopted_id(unique, pid) {
+                Ok(unique) => unique,
+                Err(not_adopted) => return Err(abandon_unadopted(child, not_adopted, elevation, prepared, policy)),
+            };
+            // A refused kqueue is the one way to fail, and no box exists then ([`leave_unwatched_child`]).
+            match crate::os_process::macos::child::MacosChild::new(std::sync::Arc::clone(&kernel), pid, unique) {
+                Ok(os) => {
+                    drop(child);
+                    (
+                        prepared,
+                        pid,
+                        OwnedChild::new(Box::new(os), elevation),
+                        unique,
+                        parent_ends,
+                    )
+                }
+                Err(refusal) => {
+                    return Err(leave_unwatched_child(
+                        UnwatchedChild { child, pid, unique },
+                        UnwatchedReport {
+                            front,
+                            prepared,
+                            refusal,
+                            late: None,
+                        },
+                    ))
+                }
+            }
         };
-        // Outside the lock, which covers only the window before the ends are close-on-exec: the wait
-        // for a report the first read missed has no bound.
-        let unique = first.finish(&*kernel);
-        // std collected the child of a spawn it failed, which never ran the program.
-        let c = spawned
-            .map_err(|e| unique_report::failed_spawn_error(e, &unique))
-            .not_started()?;
-        (prepared, c, unique, parent_ends)
-    };
     // Linux clones the child with its pidfd and reads its status channel; see `fork_spawn`. The clone is
     // under `spawn_lock`, the reads are not.
     #[cfg(target_os = "linux")]
@@ -536,37 +614,6 @@ fn spawn_reported<S: Start>(
     let proc_handle = {
         use std::os::windows::io::AsRawHandle;
         owned.os_handle().as_raw_handle()
-    };
-    // macOS has no handle: the unique id the child reported before `exec` is what the `OwnedChild`
-    // names it by, and the identity is checked against. The report decides first: a child that died
-    // before `exec` is that, whatever an attach would find of its pid.
-    #[cfg(target_os = "macos")]
-    let (pid, owned, unique) = {
-        let pid = child.id();
-        #[cfg(test)]
-        fault::run_at(fault::SpawnPoint::BeforeAdopt, pid);
-        let unique = match unique_report::adopted_id(unique, pid) {
-            Ok(unique) => unique,
-            Err(not_adopted) => return Err(abandon_unadopted(child, not_adopted, elevation, prepared, policy)),
-        };
-        // A refused kqueue is the one way to fail, and no box exists then ([`leave_unwatched_child`]).
-        match crate::os_process::macos::child::MacosChild::new(std::sync::Arc::clone(&kernel), pid, unique) {
-            Ok(os) => {
-                drop(child);
-                (pid, OwnedChild::new(Box::new(os), elevation), unique)
-            }
-            Err(refusal) => {
-                return Err(leave_unwatched_child(
-                    UnwatchedChild { child, pid, unique },
-                    UnwatchedReport {
-                        front,
-                        prepared,
-                        refusal,
-                        late: None,
-                    },
-                ))
-            }
-        }
     };
     let front = owned.tracked_kind().front();
     // A front's leaf subtree, captured while it exists: a failure arm drops the leaf, killing it.
@@ -1240,10 +1287,6 @@ pub(crate) fn build_std_command_with<R>(
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
-    #[cfg(target_os = "macos")]
-    if cmd.flags_request().suspended == Some(crate::Suspension::StartSuspended) {
-        steps.exec_suspended(in_child::SuspendedExec::of(&invocation, &env)?);
-    }
     let mut std_cmd = invocation.std_command();
     // std is handed the whole environment, so it reads none of this process's at the spawn.
     #[cfg(unix)]
@@ -1263,6 +1306,21 @@ pub(crate) fn build_std_command_with<R>(
         None => {}
     }
     Ok((std_cmd, first))
+}
+
+/// macOS: the start-suspended program of `exec`, with the environment `env` names, one entry per name, as
+/// every macOS child gets it ([`child_env::one_per_name`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn suspended_program(
+    exec: &program::Exec,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<program::Program, Error> {
+    let env = child_env::one_per_name(env);
+    program::Program::of(
+        exec,
+        env.iter().map(|(&key, &value)| (key.to_owned(), value.to_owned())),
+    )?
+    .start_suspended()
 }
 
 /// The directory the std route runs the child in: the invocation's.
@@ -1639,10 +1697,10 @@ fn fd_mappings(child_ends: BTreeMap<Fd, ChildEnd>) -> BTreeMap<std::os::fd::RawF
     child_ends.into_iter().map(|(fd, end)| (fd.raw(), end)).collect()
 }
 
-/// [`resolve_stdio`] for the Linux spawn ([`fork_spawn`]): the child's own steps `dup2` each end onto its
-/// number, 0/1/2 in a plan of their own that runs first, and each fd >= 3 end in the fd map, which runs last. Returns every parent end. The caller's `prepare` adds its
-/// steps after.
-#[cfg(target_os = "linux")]
+/// [`resolve_stdio`] for a spawn on the fork-exec core ([`fork_spawn`]): the child's own steps `dup2` each
+/// end onto its number, 0/1/2 in a plan of their own that runs first, and each fd >= 3 end in the fd map,
+/// which runs last. Returns every parent end. The caller's `prepare` adds its steps after.
+#[cfg(unix)]
 fn resolve_into_fork(
     steps: &mut in_child::InChild,
     fds: &BTreeMap<Fd, ResolvedStdio>,
@@ -2096,7 +2154,7 @@ pub(crate) fn attach_or_fault(
 }
 
 /// `pid {pid}`, or what stands for an unknown one.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn named(pid: Option<u32>) -> String {
     match pid {
         Some(pid) => format!("pid {pid}"),
@@ -2440,7 +2498,8 @@ pub(crate) mod fault {
         AfterIdentityRead,
         /// macOS: right before the spawn adopts the unique id its child reported (builds its
         /// `MacosChild`, or abandons a child it cannot adopt, as a late one), after every descriptor
-        /// the spawn held for the report is closed.
+        /// the spawn held for the report is closed. A start-suspended spawn's start adopts the id
+        /// itself: there, right after the start returns its child.
         #[cfg(target_os = "macos")]
         BeforeAdopt,
         /// macOS: right before the teardown of a child whose unique id came late.
@@ -2810,24 +2869,16 @@ pub(crate) mod fd_channel;
 
 // The one fork that execs, on the OS layer's fork.
 #[cfg(unix)]
-#[cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-)]
 #[path = "spawn/fork_exec.rs"]
 pub(crate) mod fork_exec;
 
 // The status channel's move: the gate it is sent over, and the waits for it and for the exec after it.
 #[cfg(unix)]
-#[cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-)]
 #[path = "spawn/moved_channel.rs"]
 pub(crate) mod moved_channel;
 
-// Linux: the ordinary spawn, on the fork-exec core.
-#[cfg(target_os = "linux")]
+// The spawn on the fork-exec core: on Linux every spawn, on macOS the start-suspended one.
+#[cfg(unix)]
 #[path = "spawn/fork_spawn.rs"]
 pub(crate) mod fork_spawn;
 

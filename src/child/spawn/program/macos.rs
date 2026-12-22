@@ -7,7 +7,6 @@ use crate::error::Error;
 
 impl Program {
     /// This program, stopped before its first instruction by its exec.
-    #[allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")]
     pub(crate) fn start_suspended(self) -> Result<Program, Error> {
         Ok(Program {
             suspended: Some(SpawnAttributes::start_suspended().map_err(Error::Io)?),
@@ -20,7 +19,6 @@ impl Program {
     /// # Safety
     ///
     /// Called only in the forked child: on success it replaces the image.
-    #[allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")]
     pub(in crate::child::spawn) unsafe fn exec(&self) -> libc::c_int {
         // SAFETY: the caller's contract; the pointers are into this program's strings, made before the fork;
         // `argv` and `envp` are null-terminated. Then the calling thread's errno.

@@ -265,15 +265,10 @@ fn is_empty_counts_every_step() {
 
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = crate::Command::new();
-        cmd.args(["/usr/bin/true"]);
-        let exec = crate::child::spawn::invocation(&cmd)
-            .and_then(|invocation| invocation.find(&[], cmd.lookup_policy()))
-            .expect("an absolute name is found without a PATH");
-        let exec = super::SuspendedExec::of(&exec, &BTreeMap::new()).expect("no NUL");
+        let (_read, write) = std::io::pipe().expect("pipe");
         let mut steps = InChild::default();
-        steps.exec_suspended(exec);
-        assert!(!steps.is_empty(), "is_empty ignores the exec step");
+        steps.map_stdio(fd_map::Plan::stdio(BTreeMap::from([(1, OwnedFd::from(write))])));
+        assert!(!steps.is_empty(), "is_empty ignores the stdio plan");
     }
 }
 
@@ -287,9 +282,8 @@ fn envp_strings(envp: &[*const libc::c_char]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A start-suspended macOS child, through its exec and through the `/bin/sh` retry, gets the environment
-/// std gives an ordinary child of the same command, for a reading that carries a name twice with nothing
-/// changing it.
+/// A start-suspended macOS child gets the environment std gives an ordinary child of the same command, for a
+/// reading that carries a name twice with nothing changing it.
 ///
 /// Mutant: the exec is given the reading as the list it is (it gets both entries of `B`, in the reading's
 /// order).
@@ -302,9 +296,8 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
         .collect();
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["/bin/sh"]);
-    cmd.set_suspended(Some(crate::Suspension::StartSuspended));
-    let mut steps = InChild::default();
-    let (std_cmd, ()) = crate::child::spawn::build_std_command_with(&cmd, &mut steps, &env, |_| ()).expect("build");
+    let (std_cmd, ()) =
+        crate::child::spawn::build_std_command_with(&cmd, &mut InChild::default(), &env, |_| ()).expect("build");
 
     // After `env_clear`, the envp std builds is these, in this order.
     let ordinary: Vec<Vec<u8>> = std_cmd
@@ -316,12 +309,11 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
         [b"A=a".to_vec(), b"B=first".to_vec()],
         "precondition: std keeps one entry per name"
     );
-    let exec = steps
-        .exec
-        .as_ref()
-        .expect("a start-suspended spawn ends in its own exec");
-    assert_eq!(envp_strings(&exec.program.envp), ordinary, "the program's exec");
-    assert_eq!(envp_strings(&exec.shell.envp), ordinary, "the /bin/sh retry");
+    let exec = crate::child::spawn::invocation(&cmd)
+        .and_then(|invocation| invocation.find(&env, cmd.lookup_policy()))
+        .expect("an absolute name is found");
+    let program = crate::child::spawn::suspended_program(&exec, &env).expect("no NUL");
+    assert_eq!(envp_strings(&program.envp), ordinary, "the program's exec");
 }
 
 /// A held child runs every other step before its hold, which closes the close-on-exec descriptors: the fd

@@ -79,7 +79,6 @@ pub(crate) struct ArmedChild {
 }
 
 impl ArmedChild {
-    #[allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")]
     pub(crate) fn exit_watch(&self) -> &ExitWatch {
         &self.exit
     }

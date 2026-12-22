@@ -29,10 +29,6 @@ pub(crate) unsafe fn holder_then_fork(kind: CloneKind) -> Result<Fork, i32> {
 }
 
 /// The pid of the holder [`holder_then_fork`] made on this thread, while it lives.
-#[cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
-)]
 pub(crate) fn holder_pid() -> Option<libc::pid_t> {
     HOLDER.with(|h| h.borrow().as_ref().map(|holder| holder.pid))
 }
