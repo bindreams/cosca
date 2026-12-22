@@ -895,6 +895,48 @@ fn a_drive_relative_exact_program_follows_the_childs_environment() {
     }
 }
 
+/// A `raw_executable()` refused on its shape is named before its `current_dir`, which is refused
+/// too: a UNC name with no share, in any spelling, and a name that names no file, as written or
+/// only once `GetFullPathNameW` has stripped a final component of dots and spaces.
+///
+/// Mutants: a share-less UNC name is admitted; the directory is read before the program is judged; a
+/// final component of dots and spaces is judged only on the completed name.
+#[skuld::test]
+fn target_refuses_a_misshapen_exact_program_before_its_current_dir() {
+    for (program, said) in [
+        (r"\\tool.exe", "names no share"),
+        (r"\\?\UNC\\x\t.exe", "names no share"),
+        (r"\\?\UNC\srv\\x.exe", "names no share"),
+        (r"\\.\UNC\\x\t.exe", "names no file"),
+        (r"\\.\UNC\t.exe", "names no file"),
+        (r"\\.\UNC\srv\\t.exe", "names no file"),
+        ("//?/UNC//x/t.exe", "names no file"),
+        ("//?/UNC/t.exe", "names no file"),
+        (r"\\?/UNC\\x\t.exe", "names no file"),
+        (r"C:\t\", "names no file"),
+        (r"C:\t\...", "names no file"),
+        (r"sub\...", "names no file"),
+        (r"C:x\...", "names no file"),
+        (r"\t\...", "names no file"),
+        (r"tools\...", "names no file"),
+        (r"sub\ ", "names no file"),
+        (r"sub\. .", "names no file"),
+        ("...", "names no file"),
+    ] {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.raw_executable(program).args(["tool"]).current_dir("");
+        let env = spawn_env_with(&cmd, || panic!("{program:?}: must not read the cwd")).unwrap();
+        match target(&cmd, &env) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{program:?}: {e}");
+                assert!(e.to_string().contains(said), "{program:?}: {e}");
+            }
+            Err(other) => panic!("{program:?}: expected Io(InvalidInput), got {other:?}"),
+            Ok(got) => panic!("{program:?}: must be refused, got {got:?}"),
+        }
+    }
+}
+
 /// `current_dir("")` gets one verdict on both arms: it names no directory.
 #[skuld::test]
 fn an_empty_current_dir_is_refused_on_both_arms() {

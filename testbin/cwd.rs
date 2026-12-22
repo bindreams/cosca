@@ -13,7 +13,7 @@
 //!   are this binary (long-path aware) and `<unaware-child>` (`cosca_testbin_image`, which is not).
 //! - `verbatim <base> <image-child>`: enters `\\?\<d>`, then reports what Win32 and cosca make of
 //!   `tool.exe.`, `sub.` and `sub.\tool.exe` against that cwd, and of a rooted name and a `..` run
-//!   past its root.
+//!   past its root. It then enters `\\.\<d>` and `//./<d>` and reports the rooted name on each.
 //! - `drive-dir` and `verbatim-unc`: see [`completion`].
 //! - `report-cwd`: prints `cwd=` and this process's cwd; the long-path-aware child.
 //! - `subst-cwd`, `verbatim-null` and `report-cwd-final`: see [`null_cwd`].
@@ -250,6 +250,9 @@ mod probe {
         let depth = d.components().count() - 2;
         crate::completion::past_the_root(depth, &render);
         crate::completion::rooted_cwd(image, &render);
+        let slashed = d.to_str().unwrap().replace('\\', "/");
+        crate::completion::device_cwd("dot", &format!(r"\\.\{}", d.display()), image, &render);
+        crate::completion::device_cwd("slash_dot", &format!("//./{slashed}"), image, &render);
     }
 
     /// `CreateProcessW` given `tool.exe.` as a relative `lpApplicationName`, as main's raw backend

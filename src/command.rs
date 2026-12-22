@@ -26,6 +26,12 @@ pub(crate) mod flags;
 /// carries twice, when nothing changes the environment a Linux child gets every entry and a macOS child
 /// the first; when an `env` call or the [nesting](Command::nesting) marker changes it, the child gets the
 /// last.
+///
+/// # Programs started without cosca
+///
+/// On macOS and Windows, a program this process starts without cosca while a spawn runs on another
+/// thread can inherit the child's pipe ends, and such a pipe does not reach its end while that program
+/// holds it: see [the crate's notes](crate#programs-started-without-cosca).
 #[derive(Debug)]
 pub struct Command {
     input: CommandInput,
@@ -341,12 +347,17 @@ impl Command {
     ///   its shape and nothing was searched for, so no filesystem result is being reported.
     ///   A name that names no file at all (`C:`, `C:\`, `.`, `tools\dir\`, `\\server\share`)
     ///   is refused this way, and so is one starting with two separators that names no share
-    ///   (`\\tool.exe`), which Win32 reads as a UNC path rather than a file on this drive.
-    ///   On Windows, a rooted name (`\bin\tool.exe`) resolved against a verbatim (`\\?\`)
-    ///   working directory is refused too: Win32 completes it to `\\bin\tool.exe`, off that
-    ///   directory's volume (measured). So is a relative one whose `..` Win32 completes past a
-    ///   verbatim share, to a share root or no share at all. The `std` backend and cosca before
-    ///   this rule resolved such a rooted name onto the directory's own volume.
+    ///   (`\\tool.exe`, `\\?\UNC\\host\tool.exe`), which Win32 reads as a UNC path rather than a
+    ///   file on this drive. The name is judged as written, a run of separators counting as one
+    ///   where Win32 reads it so: one that only Win32's completion leaves with no file or share
+    ///   (`C:\dir\...`) is searched here, and refused by
+    ///   [`raw_executable`](Self::raw_executable).
+    ///   On Windows, a rooted name (`\bin\tool.exe`) resolved against a verbatim (`\\?\`) or
+    ///   device (`\\.\`) working directory is refused too: Win32 completes it to
+    ///   `\\bin\tool.exe`, off that directory's volume (measured). So is a relative one whose
+    ///   `..` Win32 completes past a verbatim share, to a share root or no share at all. The `std`
+    ///   backend and cosca before this rule resolved such a rooted name onto the directory's own
+    ///   volume.
     /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, the search above ran,
     ///   and nothing matched.
     ///
@@ -368,9 +379,8 @@ impl Command {
     ///
     /// [`elevate`](Self::elevate) refuses a command that sets this, with [`Error::Unsupported`],
     /// on every platform and whether or not the caller is already elevated. An elevated program
-    /// is named by `argv[0]` alone: every backend is handed `argv[0]` as written, and cosca never
-    /// rewrites argv, so it has no program to search for. Pass the program as `argv[0]` instead;
-    /// see [`elevate`](Self::elevate) for what each backend accepts there.
+    /// is named by `argv[0]` alone, and cosca never searches for it. Pass the program as `argv[0]`
+    /// instead; see [`elevate`](Self::elevate) for what each backend is handed and accepts.
     pub fn executable<P: Into<PathBuf>>(&mut self, path: P) -> &mut Command {
         self.executable = Some(ExecutableSpec::Search(path.into()));
         self
@@ -405,11 +415,13 @@ impl Command {
     /// Win32.
     ///
     /// A name that names no file — empty, separator-terminated, or a final `.`/`..` — is refused
-    /// with [`std::io::ErrorKind::InvalidInput`] on every platform. On Windows so is a relative
-    /// one whose `..` Win32 completes past a verbatim share. A rooted name (`\bin\tool.exe`) on a
-    /// verbatim (`\\?\`) directory is put on that directory's drive, share or volume GUID, verbatim:
-    /// `current_dir(r"\\?\C:\long")` loads `\\?\C:\bin\tool.exe`; in any other namespace
-    /// (`\\?\GLOBALROOT`) it is refused. As on
+    /// with [`std::io::ErrorKind::InvalidInput`] on every platform. On Windows so are a relative
+    /// one whose `..` Win32 completes past a verbatim share, one Win32 reads as a UNC path with
+    /// no share (`\\tool.exe`, or a verbatim `\\?\UNC\\host\tool.exe`), and one Win32's completion
+    /// leaves with no file (`C:\dir\...`). A rooted name
+    /// (`\bin\tool.exe`) on a verbatim (`\\?\`) directory is put on that directory's drive, share
+    /// or volume GUID, verbatim: `current_dir(r"\\?\C:\long")` loads `\\?\C:\bin\tool.exe`; in any
+    /// other namespace (`\\?\GLOBALROOT`), or on a device (`\\.\`) directory, it is refused. As on
     /// [`executable`](Self::executable), other spawn failures can be `InvalidInput` too.
     ///
     /// On Windows a `.bat`/`.cmd` is refused with [`Error::Unsupported`] (CVE-2024-24576), judged
@@ -629,7 +641,8 @@ impl Command {
     ///
     /// On Windows the value is fully qualified from this process's directory and the child's
     /// environment, by the same rule on every route (elevated included): a relative one is appended
-    /// to this process's directory, a rooted one takes its drive or share, and a drive-relative one
+    /// to this process's directory, a rooted one takes its drive or share (and is refused when that
+    /// directory is verbatim (`\\?\`) or a device path (`\\.\`)), and a drive-relative one
     /// (`E:sub`) on another drive than this process's is appended to the child's `=E:` variable (as
     /// left by [`env`](Self::env), `env_remove` and `env_clear`), else to the root of `E:`. It is
     /// done in the parent, once per spawn. A child started unelevated, or by a caller already
@@ -1154,7 +1167,7 @@ impl Command {
     ///   across its trampoline: with no `current_dir()`, the payload runs in the trampoline's
     ///   directory. Pass an absolute `current_dir()` to fix that.
     ///
-    /// The program is `argv[0]`, as written. A command that sets
+    /// The program is `argv[0]`. A command that sets
     /// [`executable`](Self::executable) or [`raw_executable`](Self::raw_executable) is refused with
     /// [`Error::Unsupported`], on every platform and whether or not the caller is already elevated.
     /// What `argv[0]` may be depends on the backend:
@@ -1169,7 +1182,11 @@ impl Command {
     ///   `exefile` launch on the consent route it is unmeasured). So it must be a fully qualified
     ///   path to an image: a name not ending in `.exe` or `.com` is refused with
     ///   [`std::io::ErrorKind::InvalidInput`], and a bare or relative one such as `whoami.exe` with
-    ///   [`Error::Unsupported`]. A `%` in it, or in the directory [`current_dir`](Self::current_dir)
+    ///   [`Error::Unsupported`]. The launch is handed the name
+    ///   [`raw_executable`](Self::raw_executable) would load: Win32's completion of it (runs of
+    ///   separators, `/`, `.` and `..` resolved), or the name as written when it is verbatim
+    ///   (`\\?\`). One the completion leaves with no file or share is refused with
+    ///   [`std::io::ErrorKind::InvalidInput`]. A `%` in it, or in the directory [`current_dir`](Self::current_dir)
     ///   completes to (a relative one against this process's cwd, a drive-relative one against
     ///   that drive's `=X:`), is refused with [`std::io::ErrorKind::InvalidInput`], since whether
     ///   the launch expands it is unmeasured. These hold whether or not the caller is already elevated.

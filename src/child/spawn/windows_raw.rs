@@ -540,7 +540,7 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
     let drive_dirs = env.drive_dirs();
     match cmd.executable_spec() {
         Some(ExecutableSpec::Search(p)) => search(p, cmd, env, &drive_dirs, dir),
-        Some(ExecutableSpec::Exact(p)) => exact_in(p, dir()?, &drive_dirs),
+        Some(ExecutableSpec::Exact(p)) => exact_in(p, dir, &drive_dirs),
         None => search(
             &program_token(cmd).ok_or_else(|| no_program(cmd))?,
             cmd,

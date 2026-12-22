@@ -1,6 +1,8 @@
 //! The elevated path's program gate, beside the batch gate: the program must be a fully
 //! qualified `.exe`/`.com` path with no `"` or `%` in it, and the directory the child runs in
-//! (`current_dir()` as completed, which is what `lpDirectory` carries) must hold no `%`.
+//! (`current_dir()` as completed, which is what `lpDirectory` carries) must hold no `%`. What
+//! passes reaches `lpFile` as `raw_executable()` would load it
+//! (`lookup::windows::complete_exact`).
 //!
 //! The launch is `ShellExecuteEx` with `SEE_MASK_CLASSNAME` and `lpClass = "exefile"`, which runs
 //! `HKCR\exefile\shell\runas\command` (`"%1" %*`) on `lpFile`: the class branch returns before

@@ -458,8 +458,8 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // Structural config gate FIRST — privilege-independent (before the short-circuit), so
     // an already-elevated caller gets the same verdict for piped/env/contain/commandline.
     reject_unsupported_config(cmd)?;
-    // The program is argv[0] as written: `ShellExecuteEx` gets it unresolved, and the gates below
-    // refuse anything but a fully qualified `.exe`/`.com`, so it has no search to make.
+    // The program is argv[0]. The gates below refuse anything but a fully qualified `.exe`/`.com`,
+    // so it has no search to make.
     let argv = elevated_argv(cmd)?; // refuses executable()/raw_executable()/commandline()/empty too
     let program = &argv[0];
 
@@ -469,8 +469,8 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // A NUL is refused in the raw backend's order, program, working directory, arguments, so a
-    // request with a NUL in several fields names the same one on either backend.
+    // Judged in the raw backend's order (program, working directory, arguments), so a request wrong
+    // in several fields names the same one on either backend.
     //
     // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
     // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
@@ -480,20 +480,33 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // both refuse outright.
     let program_path = std::path::Path::new(program);
     crate::child::spawn::reject_batch_path(program_path)?;
-    let dir = env.dir()?;
-    let dir_w = dir
-        .map(|d| wide_nul("working directory", d.path.as_os_str()))
-        .transpose()?;
-    let params_w = elevated_params(argv)?;
-    let verb_w = wide_nul("verb", OsStr::new("runas"))?;
-
     // Both gates are needed. The batch gate judges the name Win32 resolves the token to;
     // `shell_file` reads only the whole string's suffix, so `C:\x.bat:y.exe` passes it and only
     // the batch gate refuses the `x.bat` piece.
     shell_file::reject_elevated_program(program_path)?;
+    // `lpFile` is the name `raw_executable()` would load, so the shell is left no run of
+    // separators, `/`, `.` or `..` to read its own way. The program is fully qualified, so it is
+    // completed from itself.
+    let file = crate::lookup::windows::complete_exact(program_path, || Ok(program_path.to_path_buf()))?;
+    // The gates read the program as written, and so hold on `lpFile`: the completion rewrites
+    // separators, `.` and `..`, and trims trailing dots and spaces, which an admitted final
+    // component has none of. A device name, which it could turn into `\\.\...`, is refused by
+    // `complete_exact`.
+    debug_assert!(
+        crate::child::spawn::reject_batch_path(&file).is_ok() && shell_file::reject_elevated_program(&file).is_ok(),
+        "{program:?} passed the gates, and its completion {file:?} does not"
+    );
+
+    let dir = env.dir()?;
+    let dir_w = dir
+        .map(|d| wide_nul("working directory", d.path.as_os_str()))
+        .transpose()?;
     if let (Some(written), Some(dir)) = (cmd.cwd(), dir) {
         shell_file::reject_percent_in_directory(written, dir)?;
     }
+
+    let params_w = elevated_params(argv)?;
+    let verb_w = wide_nul("verb", OsStr::new("runas"))?;
 
     match host.plan(Privilege::Elevated, request_facts(cmd)) {
         Transition::RunAsIs => return Ok(RunasStep::AlreadyElevated),
@@ -505,9 +518,9 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
         Transition::ElevateWindows { .. } => {}
     }
 
-    debug_assert_no_nul_wide("program path", program.as_os_str());
+    debug_assert_no_nul_wide("program path", file.as_os_str());
     Ok(RunasStep::Launch(Box::new(RunasLaunch {
-        file_w: to_wide_nul(program.as_os_str()),
+        file_w: to_wide_nul(file.as_os_str()),
         class_w: wide_nul("class", OsStr::new("exefile"))?,
         params_w,
         dir_w,

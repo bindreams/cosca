@@ -39,6 +39,16 @@ fn absolute_names_by_grammar() {
         (r"\\?\UNC/srv", true, true),
         (r"\\?\UNC/srv\tool.exe", true, true),
         (r"\\srv", true, false),
+        // Win32 reads a run of separators as one in a path it normalises.
+        (r"\\srv\\shr\tool", true, true),
+        (r"\\.\UNC\srv\shr", true, true),
+        (r"\\.\UNC\\srv\shr\tool", true, true),
+        (r"\\.\\UNC\srv\shr\tool", true, true),
+        (r"\\.\unc\srv", true, false),
+        (r"\\.\UNC\t.exe", true, false),
+        (r"\\.\UNC\\t.exe", true, false),
+        ("//?/UNC/t.exe", true, false),
+        ("//?/UNC//srv/shr/tool", true, true),
         (r"\t\tool", true, false),
         ("C:tool", true, false),
         (r"t\tool", true, false),
@@ -116,12 +126,42 @@ fn a_unc_shaped_name_with_no_share_is_refused() {
         "//tool.exe",
         r"\/tool.exe",
         r"/\tool.exe",
+        // The root of the share `x.exe`, which names no file.
         r"\\srv\\x.exe",
+        r"\\?\UNC\\x\t.exe",
+        r"\\?\UNC\srv\\x.exe",
+        r"\\?\Unc\\x\t.exe",
+        r"\\.\UNC\\x\t.exe",
+        r"\\.\unc\t.exe",
+        r"\\.\UNC\srv\\t.exe",
+        r"\\.\\UNC\t.exe",
+        "//?/UNC//x/t.exe",
+        "//?/UNC/t.exe",
+        r"\\?/UNC\\x\t.exe",
     ] {
         match refusal(OsStr::new(name), true) {
             Some(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e}"),
             other => panic!("{name:?} must be refused, got {other:?}"),
         }
+    }
+}
+
+/// A run of separators that Win32 collapses hides no server or share: such a name is admitted, as
+/// `raw_executable()` admits the form Win32 completes it to.
+///
+/// Mutant: the server or the share of a normalised UNC path is read up to the next separator only.
+#[skuld::test]
+fn a_unc_name_with_doubled_separators_and_a_share_is_admitted() {
+    for name in [
+        r"\\srv\\shr\tool.exe",
+        "//srv//shr/tool.exe",
+        r"\\.\UNC\\srv\shr\tool.exe",
+        r"\\.\UNC\srv\\shr\tool.exe",
+        "//?/UNC//srv/shr/tool.exe",
+        "//?/UNC/srv//shr/tool.exe",
+    ] {
+        let refused = refusal(OsStr::new(name), true);
+        assert!(refused.is_none(), "{name:?}: {refused:?}");
     }
 }
 
@@ -782,11 +822,21 @@ fn a_candidate_made_verbatim_by_its_base_is_joined_as_written() {
     assert_eq!(*seen.borrow(), [PathBuf::from(r"\\?\UNC\srv\shr\d\..\..\..\t.exe")]);
 }
 
-/// A rooted name on a verbatim base is refused: Win32 completes it off the base's volume.
+/// A rooted name on a verbatim or device base is refused: Win32 completes it off the base's volume
+/// (`\\t.exe`, measured).
+///
+/// Mutant: only a verbatim base is refused, and the name is joined onto a device base's volume.
 #[skuld::test]
-fn a_rooted_name_on_a_verbatim_base_is_refused() {
+fn a_rooted_name_on_a_verbatim_or_device_base_is_refused() {
     let never = |p: &Path| -> std::io::Result<PathBuf> { panic!("{p:?} must not be probed") };
-    for cwd in [r"\\?\UNC\srv\shr\d", r"\\?\C:\d"] {
+    for cwd in [
+        r"\\?\UNC\srv\shr\d",
+        r"\\?\C:\d",
+        r"\\.\UNC\srv\shr\d",
+        r"\\.\C:\d",
+        "//./C:/d",
+        "//?/C:/d",
+    ] {
         let got = check_base(&ResolveInput {
             program: Path::new(r"\t.exe"),
             cwd: Some(Path::new(cwd)),

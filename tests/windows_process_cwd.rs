@@ -57,7 +57,10 @@ fn no_route_spawns_from_a_long_cwd_even_when_long_path_aware() {
 
 #[cfg(windows)]
 /// A relative name against a verbatim process cwd: cosca loads and runs where Win32 does, by
-/// `raw_executable()` and by `executable()`'s search alike.
+/// `raw_executable()` and by `executable()`'s search alike. A rooted name is completed off the
+/// volume of a verbatim or `\\.\` cwd alike, and cosca refuses a rooted `current_dir` there.
+///
+/// Mutant of the last rows: only a verbatim cwd refuses a rooted `current_dir`.
 #[skuld::test]
 fn a_verbatim_process_cwd_completes_a_relative_name_as_win32_does() {
     let report = probe("verbatim", env!("CARGO_BIN_EXE_cosca_testbin_image"));
@@ -75,6 +78,16 @@ fn a_verbatim_process_cwd_completes_a_relative_name_as_win32_does() {
         r"gfpn_rooted=\\t.exe",
         // Win32's floor on a verbatim drive cwd is after `\\?\`, not after the drive.
         r"gfpn_up_past_root=\\?\t.exe",
+        "cosca_rooted_cwd=err(InvalidInput)",
+        "std_rooted_cwd=err=267",
+        "dot_set=ok",
+        r"dot_cwd=\\.\<d>",
+        r"dot_gfpn_rooted=\\t.exe",
+        "cosca_rooted_cwd=err(InvalidInput)",
+        "std_rooted_cwd=err=267",
+        "slash_dot_set=ok",
+        r"slash_dot_cwd=\\.\<d>",
+        r"slash_dot_gfpn_rooted=\\t.exe",
         "cosca_rooted_cwd=err(InvalidInput)",
         "std_rooted_cwd=err=267",
     ];
@@ -273,6 +286,11 @@ fn a_unc_current_dir_runs_there_and_a_verbatim_unc_cwd_completes_as_win32_does()
         r"gfpn_up_depth_2=\\?\UNC\t.exe",
         r"gfpn_written_up=<vparent>\t.exe",
         r"gfpn_written_past_share=\\?\UNC\localhost\t.exe",
+        "dot_unc_set=ok",
+        r"dot_unc_cwd=<dot_unc>",
+        r"dot_unc_gfpn_rooted=\\t.exe",
+        "cosca_rooted_cwd=err(InvalidInput)",
+        "std_rooted_cwd=err=267",
     ];
     assert_eq!(facts, expected, "full report:\n{report}");
 }

@@ -90,9 +90,12 @@
 // A `raw_executable()` (`Exact`) program does not come through `search`: loading exactly a file is
 // the absence of a search. Where a sink would search a relative name it is put in a form none
 // searches (POSIX: `exact::anchor_posix`; Windows: `windows::absolutise_exact_on`). It is refused
-// through the same `names_no_file`, so the two cannot disagree on what names a file. An elevated
-// spawn refuses both setters; the Windows elevated path hands `argv[0]` to `ShellExecuteEx`
-// unresolved, held to `.exe`/`.com` by `reject_unloadable_image`.
+// through the same `names_no_file`, and on Windows the same `unc_without_share_refusal`. On Windows
+// it also loads the name `GetFullPathNameW` completes, so it is judged on that too: a name that only
+// the completion leaves with no file or share (`C:\t\...`) is refused there and searched by
+// `executable()`. An elevated spawn refuses both setters; the Windows elevated path searches nothing
+// for `argv[0]`, holds it to `.exe`/`.com` by `reject_unloadable_image`, and hands `ShellExecuteEx`
+// the name `raw_executable()` would load.
 
 use crate::error::Error;
 use env::{ensure_child_pair, Env};
@@ -228,7 +231,7 @@ pub fn find(program: &OsStr, base: Option<&Path>, env: &Env, policy: &ErrorPolic
 
 /// The refusal of `program` on its own, whatever the base: a NUL, a name that names no file
 /// ([`names_no_file`]), a UNC name with no share. `None` for a name a search may look for.
-fn refusal(program: &OsStr, windows: bool) -> Option<Error> {
+pub(crate) fn refusal(program: &OsStr, windows: bool) -> Option<Error> {
     let invalid = |message: String| {
         Some(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -246,15 +249,7 @@ fn refusal(program: &OsStr, windows: bool) -> Option<Error> {
     if names_no_file(program, windows) {
         return invalid(format!("program does not name a file: {program:?}"));
     }
-    // `PathBuf::join` would read such a name as rooted and keep the base's own drive, loading a
-    // local file where Win32 reads a UNC path the caller named.
-    if is_unc_without_share(program, windows) {
-        return invalid(format!(
-            "program starts with two separators, which Win32 reads as a UNC path, but names no share: \
-             {program:?}"
-        ));
-    }
-    None
+    unc_without_share_refusal(program, windows)
 }
 
 /// Everything the policy reads. Taken as parameters so the rules are testable without touching
@@ -493,10 +488,11 @@ pub(crate) fn needs_base(program: &OsStr, windows: bool) -> bool {
 /// that error names the base; on the POSIX one it is bare, as the child's `chdir` gives it.
 pub(crate) fn check_base(input: &ResolveInput<'_>) -> Result<(), Error> {
     let name = input.program.as_os_str();
-    // Win32 completes a rooted name against a verbatim directory off that directory's volume
-    // (`\\t.exe` on `\\?\UNC\srv\shr\d`, measured), so no file there could be the one it names.
-    if input.windows && is_rooted_on_verbatim(name, input.cwd.map(Path::as_os_str)) {
-        return Err(rooted_on_verbatim(input.program));
+    // Win32 completes a rooted name against a verbatim or device directory off that directory's
+    // volume: `\t.exe` becomes `\\t.exe` on `\\?\` and `\\.\` directories, drive and UNC alike
+    // (`tests/windows_process_cwd.rs`). So no file there could be the one it names.
+    if input.windows && is_rooted_on_device(name, input.cwd.map(Path::as_os_str)) {
+        return Err(rooted_on_device(input.program));
     }
     let Some(base) = input.cwd.filter(|_| needs_base(name, input.windows)) else {
         return Ok(());
@@ -529,11 +525,21 @@ pub(crate) fn check_base(input: &ResolveInput<'_>) -> Result<(), Error> {
     })
 }
 
-/// Whether Win32 reads `program` as UNC — it starts with two separators, either kind — while no
-/// UNC prefix parses from it, because the share is missing or empty (`\\tool.exe`, `//tool.exe`,
-/// `\\srv\\x.exe`). Windows only.
-fn is_unc_without_share(program: &OsStr, windows: bool) -> bool {
-    windows && path_type(program) == PathType::Unc && windows_prefix_len(program.as_encoded_bytes()) == 0
+/// The refusal of a name that Win32 reads as UNC (it starts with two separators) and that is not
+/// fully qualified, its server or share being missing: `\\tool.exe`, `//tool.exe`,
+/// `\\?\UNC\\x\t.exe`. Windows only. `PathBuf::join` would read a plain one as rooted and keep the
+/// base's own drive, loading a local file where Win32 reads a UNC path the caller named.
+pub(crate) fn unc_without_share_refusal(program: &OsStr, windows: bool) -> Option<Error> {
+    if !windows || path_type(program) != PathType::Unc || is_absolute_name(program, true) {
+        return None;
+    }
+    Some(Error::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "program starts with two separators, which Win32 reads as a UNC path, but names no share: \
+             {program:?}"
+        ),
+    )))
 }
 
 /// Whether `program` is ABSOLUTE in the simulated platform's grammar: on POSIX a leading `/`; on
@@ -547,29 +553,90 @@ pub(crate) fn is_absolute_name(program: &OsStr, windows: bool) -> bool {
     }
     match path_type(program) {
         PathType::DriveAbsolute => true,
-        PathType::Unc => windows_prefix_len(bytes) > 0 && !is_verbatim_unc_without_share(bytes),
+        PathType::Unc => windows_prefix_len(bytes) > 0 && !is_device_unc_without_share(bytes),
         PathType::DriveRelative | PathType::Rooted | PathType::Relative => false,
     }
 }
 
-/// Whether `bytes` is a verbatim UNC prefix (`\\?\UNC\`) missing its server or share, which
-/// names no share as the plain `\\srv` does. [`windows_prefix_len`] counts such a prefix whole,
-/// since nothing may be appended to it either way.
-///
-/// Split on `\` alone, as [`join`] parses a verbatim prefix and NT reads one, so the path this
-/// admits is the one the join completes: `\\?\UNC\srv/shr` is server `srv/shr` with no share,
-/// and `\\?\UNC/srv` is no UNC path at all but the namespace `UNC/srv`. std's `parse_prefix`
-/// reads the latter as a share-less UNC path, since it rewrites `/` to `\` in the first eight bytes.
-fn is_verbatim_unc_without_share(bytes: &[u8]) -> bool {
-    let is_verbatim_unc =
-        bytes.len() >= 8 && bytes[..4] == *br"\\?\" && bytes[4..7].eq_ignore_ascii_case(b"UNC") && bytes[7] == b'\\';
-    if !is_verbatim_unc {
-        return false;
+/// A UNC path spelled through a device namespace.
+enum DeviceUnc {
+    /// The literal `\\?\UNC\`, which Win32 passes to the filesystem unparsed. NT reads only `\` as a
+    /// separator there, and the server starts at offset 8.
+    Verbatim,
+    /// `\\.\UNC\` or `//?/UNC/` in either separator, which Win32 normalises, reading a run of
+    /// separators as one. The server starts at `server`.
+    Normalised { server: usize },
+}
+
+/// Whether `bytes` starts in a device namespace, the verbatim `\\?\` among them: two separators,
+/// `?` or `.`, a separator.
+fn is_device_path(bytes: &[u8]) -> bool {
+    let sep_at = |i: usize| bytes.get(i).is_some_and(|&b| is_sep(b, true));
+    sep_at(0) && sep_at(1) && matches!(bytes.get(2), Some(b'?' | b'.')) && sep_at(3)
+}
+
+/// The [`DeviceUnc`] `bytes` starts with, if any. `UNC` is matched case-insensitively.
+fn device_unc(bytes: &[u8]) -> Option<DeviceUnc> {
+    let sep_at = |i: usize| bytes.get(i).is_some_and(|&b| is_sep(b, true));
+    if !is_device_path(bytes) {
+        return None;
     }
-    let mut parts = bytes[8..].split(|&b| b == b'\\');
-    let server = parts.next().unwrap_or_default();
-    let share = parts.next().unwrap_or_default();
-    server.is_empty() || share.is_empty()
+    let verbatim = bytes.starts_with(br"\\?\");
+    let marker = if verbatim { 4 } else { past_seps(bytes, 4) };
+    if !bytes.get(marker..marker + 3)?.eq_ignore_ascii_case(b"UNC") {
+        return None;
+    }
+    if verbatim {
+        return (bytes.get(7) == Some(&b'\\')).then_some(DeviceUnc::Verbatim);
+    }
+    sep_at(marker + 3).then(|| DeviceUnc::Normalised {
+        server: past_seps(bytes, marker + 3),
+    })
+}
+
+/// Whether `bytes` is a [`DeviceUnc`] missing its server or share, which names no share as the plain
+/// `\\srv` does. [`windows_prefix_len`] counts such a prefix whole, since nothing may be appended to
+/// it either way.
+///
+/// A verbatim one is split on `\` alone, as [`join`] parses a verbatim prefix and NT reads one, so the
+/// path this admits is the one the join completes: `\\?\UNC\srv/shr` is server `srv/shr` with no
+/// share, and `\\?\UNC/srv` is no UNC path at all but the namespace `UNC/srv`. std's `parse_prefix`
+/// reads the latter as a share-less UNC path, since it rewrites `/` to `\` in the first eight bytes.
+fn is_device_unc_without_share(bytes: &[u8]) -> bool {
+    match device_unc(bytes) {
+        Some(DeviceUnc::Verbatim) => {
+            let mut parts = bytes[8..].split(|&b| b == b'\\');
+            let server = parts.next().unwrap_or_default();
+            let share = parts.next().unwrap_or_default();
+            server.is_empty() || share.is_empty()
+        }
+        Some(DeviceUnc::Normalised { server }) => share_end(bytes, server).is_none(),
+        None => false,
+    }
+}
+
+/// The offset of the first byte at or after `at` that is no separator, or the length.
+fn past_seps(bytes: &[u8], at: usize) -> usize {
+    let rest = bytes.get(at..).unwrap_or_default();
+    rest.iter()
+        .position(|&b| !is_sep(b, true))
+        .map_or(bytes.len(), |i| at + i)
+}
+
+/// The offset of the first separator at or after `at`, or the length.
+fn component_end(bytes: &[u8], at: usize) -> usize {
+    bytes[at..]
+        .iter()
+        .position(|&b| is_sep(b, true))
+        .map_or(bytes.len(), |i| at + i)
+}
+
+/// Where the share ends in a UNC path Win32 normalises, whose server starts at `server`: a run of
+/// separators between the two is one. `None` with no server or no share.
+fn share_end(bytes: &[u8], server: usize) -> Option<usize> {
+    let end = component_end(bytes, server);
+    let share = past_seps(bytes, end);
+    (end > server && share < bytes.len()).then(|| component_end(bytes, share))
 }
 
 fn is_sep(b: u8, windows: bool) -> bool {
@@ -608,6 +675,10 @@ fn is_drive_relative(program: &OsStr, windows: bool) -> bool {
 /// its components are split: the `\\?\` marker must be spelt with literal backslashes (a `/` among
 /// those four bytes means no verbatim prefix), and `\\server` with no share is no prefix at all.
 ///
+/// Win32 is followed, not `std`, in a path it normalises (any but a literal `\\?\`): a run of
+/// separators between server and share is one, so `\\server\\share` names the share, and
+/// `\\.\UNC\server\share` is a UNC prefix rather than the device `UNC`.
+///
 /// The `UNC` marker is NT's, not `std`'s: it marks a UNC path only before `\`, since NT does not
 /// read `/` as a separator after `\\?\`. So `\\?\UNC/srv\tool.exe` is the namespace `\\?\UNC`
 /// holding `srv\tool.exe`, not a share. `std` rewrites `/` to `\` in the first eight bytes and would
@@ -620,22 +691,20 @@ fn windows_prefix_len(bytes: &[u8]) -> usize {
         }
         return drive_len(bytes).unwrap_or(0);
     }
-    // End offset of the component starting at `at`, exclusive of its separator.
-    let component = |at: usize| {
-        bytes[at..]
-            .iter()
-            .position(|&b| is_sep(b, true))
-            .map_or(bytes.len(), |i| at + i)
-    };
-    if bytes.len() >= 4 && bytes[2] == b'?' && is_sep(bytes[3], true) && !bytes[..4].contains(&b'/') {
+    let component = |at: usize| component_end(bytes, at);
+    match device_unc(bytes) {
         // `\\?\UNC\server\share`: server and share belong to the prefix, as they do without it.
-        if bytes.len() >= 8 && bytes[4..7].eq_ignore_ascii_case(b"UNC") && bytes[7] == b'\\' {
+        Some(DeviceUnc::Verbatim) => {
             let server = component(8);
             if server >= bytes.len() {
                 return bytes.len();
             }
             return component(server + 1);
         }
+        Some(DeviceUnc::Normalised { server }) => return share_end(bytes, server).unwrap_or(bytes.len()),
+        None => {}
+    }
+    if bytes.len() >= 4 && bytes[2] == b'?' && is_sep(bytes[3], true) && !bytes[..4].contains(&b'/') {
         // `\\?\C:` — a drive is recognised only EXACTLY here: `\\?\C:x` is the verbatim namespace
         // `C:x`, not drive C. `PureWindowsPath` agrees (`\\?\C:a` names nothing), as does `std`.
         if has_ascii_drive(&bytes[4..]) && bytes.get(6).is_none_or(|&b| is_sep(b, true)) {
@@ -648,16 +717,7 @@ fn windows_prefix_len(bytes: &[u8]) -> usize {
     }
     // `\\server\share`. Missing either half is no prefix at all (`std` parses none), leaving the
     // ordinary final-component rule to answer — which refuses `\\` and `\\server\` anyway.
-    let server = component(2);
-    if server == 2 || server >= bytes.len() {
-        return 0;
-    }
-    let share = component(server + 1);
-    if share == server + 1 {
-        0
-    } else {
-        share
-    }
+    share_end(bytes, 2).unwrap_or(0)
 }
 
 /// Whether `program` names a DIRECTORY rather than a file, so no search could make it executable.
@@ -1079,20 +1139,21 @@ fn accepted(joined: &Path, windows: bool) -> bool {
     joined.is_absolute() || is_absolute_name(joined.as_os_str(), windows)
 }
 
-/// Whether `name` is rooted (`\x`) and `base` verbatim: a name Win32 completes off the base's
-/// volume, which [`check_base`] and the completion of a working directory both refuse. (A
-/// `raw_executable()` program is put on the base's volume instead, when the base names one.)
-pub(crate) fn is_rooted_on_verbatim(name: &OsStr, base: Option<&OsStr>) -> bool {
-    path_type(name) == PathType::Rooted && base.is_some_and(|b| join::is_verbatim(b.as_encoded_bytes()))
+/// Whether `name` is rooted (`\x`) and `base` a verbatim (`\\?\`) or device (`\\.\`) path: a name
+/// Win32 completes off the base's volume, which [`check_base`] and the completion of a working
+/// directory both refuse. (A `raw_executable()` program is put on the base's volume instead, when
+/// the base is verbatim and names one.)
+pub(crate) fn is_rooted_on_device(name: &OsStr, base: Option<&OsStr>) -> bool {
+    path_type(name) == PathType::Rooted && base.is_some_and(|b| is_device_path(b.as_encoded_bytes()))
 }
 
-/// The refusal for [`is_rooted_on_verbatim`].
-pub(crate) fn rooted_on_verbatim(name: &Path) -> Error {
+/// The refusal for [`is_rooted_on_device`].
+pub(crate) fn rooted_on_device(name: &Path) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         format!(
-            "{name:?} is rooted, and Win32 completes a rooted name against a verbatim (\\\\?\\) \
-             directory to a path off that directory's volume; spell it in full"
+            "{name:?} is rooted, and Win32 completes a rooted name against a verbatim (\\\\?\\) or \
+             device (\\\\.\\) directory to a path off that directory's volume; spell it in full"
         ),
     ))
 }
@@ -1128,8 +1189,8 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
         "{name:?} is refused, and the caller searched it"
     );
     debug_assert!(
-        !(input.windows && is_rooted_on_verbatim(name, input.cwd.map(Path::as_os_str))),
-        "{name:?} is rooted on the verbatim {:?}, and the caller searched it",
+        !(input.windows && is_rooted_on_device(name, input.cwd.map(Path::as_os_str))),
+        "{name:?} is rooted on the device path {:?}, and the caller searched it",
         input.cwd
     );
     // From here on a drive-relative name is the located name it completes to, based on

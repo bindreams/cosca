@@ -95,6 +95,20 @@ pub fn rooted_cwd(image: &str, render: &Render) {
     outln!("std_rooted_cwd={}", spawned(std_run, "cwd=", render));
 }
 
+/// Enters `cwd`, a `\\.\` spelling of a directory, and reports the cwd this process then holds, what
+/// `GetFullPathNameW` makes of a rooted name against it, and [`rooted_cwd`]'s rows there.
+pub fn device_cwd(key: &str, cwd: &str, image: &str, render: &Render) {
+    let set = set_cwd(OsStr::new(cwd));
+    outln!("{key}_set={}", outcome(&set));
+    if set.is_err() {
+        return;
+    }
+    let held = std::env::current_dir().expect("the cwd just set");
+    outln!("{key}_cwd={}", render.apply(&held.display().to_string()));
+    outln!("{key}_gfpn_rooted={}", render.apply(&gfpn(OsStr::new(r"\t.exe"))));
+    rooted_cwd(image, render);
+}
+
 /// `GetFullPathNameW` of a rooted name and of a `..` run one past the root, on this process's cwd,
 /// `depth` components below its root.
 pub fn past_the_root(depth: usize, render: &Render) {
@@ -108,7 +122,7 @@ pub fn past_the_root(depth: usize, render: &Render) {
 /// First, from a plain cwd, where cosca and std run a child given that directory as
 /// `current_dir`, plainly and verbatim. Then it enters the verbatim spelling itself and reports what
 /// `GetFullPathNameW` makes of a rooted name, of `..` runs reaching and passing the share, and of a
-/// written verbatim `..`.
+/// written verbatim `..`. Last it enters the `\\.\UNC\` spelling for [`device_cwd`]'s rows.
 pub fn verbatim_unc(base: &str, image: &str) {
     let d = canonical(base).join("u");
     std::fs::create_dir_all(&d).expect("create <d>");
@@ -120,6 +134,7 @@ pub fn verbatim_unc(base: &str, image: &str) {
     let unc = format!("{share}{rest}");
     let vd = verbatim_of(Path::new(&format!(r"UNC\localhost\{letter}${rest}")));
     let vd = vd.to_str().unwrap().to_owned();
+    let dot_unc = format!(r"\\.\UNC\localhost\{letter}${rest}");
     let vparent = vd[..vd.rfind('\\').unwrap()].to_owned();
     let render = Render(vec![
         (vd.clone(), "<vd>"),
@@ -127,6 +142,7 @@ pub fn verbatim_unc(base: &str, image: &str) {
         (unc.clone(), "<unc>"),
         (vshare.clone(), "<vshare>"),
         (share.clone(), "<share>"),
+        (dot_unc.clone(), "<dot_unc>"),
         (text.to_owned(), "<d>"),
     ]);
     for (key, dir) in [("unc", &unc), ("vunc", &vd)] {
@@ -154,4 +170,5 @@ pub fn verbatim_unc(base: &str, image: &str) {
     ] {
         outln!("gfpn_{key}={}", render.apply(&gfpn(OsStr::new(&name))));
     }
+    device_cwd("dot_unc", &dot_unc, image, &render);
 }

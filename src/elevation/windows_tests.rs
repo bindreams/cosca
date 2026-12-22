@@ -1156,6 +1156,155 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
     }
 }
 
+/// A program refused on its shape is named before a poisoned working directory or argument, by the
+/// elevated launch, by the std route, and by the raw backend through either setter and through
+/// neither. Every row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the
+/// program.
+///
+/// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
+/// `exact_in` reads the directory before the program; `refusal` admits a verbatim share-less UNC
+/// name; the std route leaves the program to std; `target` reads the directory before the program
+/// with neither setter.
+#[skuld::test]
+fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_backends() {
+    use std::ffi::OsString;
+
+    for program in [
+        r"C:\t\",
+        r"C:\t\.",
+        r"\\?\C:\t\",
+        r"\\tool.exe",
+        r"\\srv\\x.exe",
+        r"\\?\UNC\\x\t.exe",
+        r"\\.\UNC\\x\t.exe",
+        "//?/UNC//x/t.exe",
+    ] {
+        for (bad_dir, bad_argument) in [(true, false), (false, true), (true, true)] {
+            let argument = if bad_argument {
+                nul_between("x", "y")
+            } else {
+                OsString::from("x")
+            };
+            let request = |setter: fn(&mut crate::Command, &str)| {
+                let mut c = crate::test_child::command(Console::Hidden);
+                c.args([OsString::from(program), argument.clone()]);
+                if bad_dir {
+                    c.current_dir(nul_between(r"C:\work", "junk"));
+                }
+                setter(&mut c, program);
+                c
+            };
+            let elevated = request(|c, _| _ = c.elevate());
+            let mut argv_only = request(|_, _| {});
+            let mut closing = request(|c, _| _ = c.close_fds());
+            let mut searched = request(|c, program| _ = c.executable(program));
+            let mut exact = request(|c, program| _ = c.raw_executable(program));
+            let raw = |c: &mut crate::Command| {
+                crate::child::spawn::failure::expect_not_started(c.spawn().expect_err("a refused program"))
+            };
+            for (route, refusal) in [
+                (
+                    "elevated",
+                    plan(&elevated, &win_host(false))
+                        .map(|_| ())
+                        .expect_err("a refused program"),
+                ),
+                ("std", raw(&mut argv_only)),
+                ("close_fds", raw(&mut closing)),
+                ("executable", raw(&mut searched)),
+                ("raw_executable", raw(&mut exact)),
+            ] {
+                let row = format!("{route} {program:?}, bad directory {bad_dir}, bad argument {bad_argument}");
+                assert!(
+                    matches!(&refusal, Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput)
+                        || matches!(refusal, Error::Unsupported { .. }),
+                    "{row}: {refusal:?}"
+                );
+                let said = crate::error::said(&refusal);
+                assert!(
+                    !said.contains("working directory") && !said.contains("argument") && !said.contains("nul byte"),
+                    "{row}: {said}"
+                );
+            }
+        }
+    }
+}
+
+/// The launch is handed the program in the form `CreateProcessW` loads it: a `raw_executable()`
+/// program's completion, so that no run of separators is left for the shell to read. A program
+/// written verbatim is handed over as written.
+///
+/// Mutant: `lpFile` is `argv[0]` as written.
+#[skuld::test]
+fn an_elevated_program_reaches_the_launch_completed() {
+    for (written, launched) in [
+        (r"C:\tools\tool.exe", r"C:\tools\tool.exe"),
+        (r"\\srv\\shr\tool.exe", r"\\srv\shr\tool.exe"),
+        ("//?/UNC//srv/shr/tool.exe", r"\\?\UNC\srv\shr\tool.exe"),
+        (r"C:/tools//sub\..\tool.exe", r"C:\tools\tool.exe"),
+        (r"\\?\C:\tools\\tool.exe.\x.exe", r"\\?\C:\tools\\tool.exe.\x.exe"),
+    ] {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args([written]).elevate();
+        let launch = match plan(&c, &win_host(false)) {
+            Ok(super::RunasStep::Launch(launch)) => launch,
+            Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
+            Err(e) => panic!("{written:?}: {e:?}"),
+        };
+        assert_eq!(
+            String::from_utf16(&launch.file_w).unwrap(),
+            format!("{launched}\0"),
+            "{written:?}"
+        );
+    }
+}
+
+/// A program only its completion leaves with no file is refused as `raw_executable()` refuses it,
+/// before the working directory, whatever the caller's privilege.
+///
+/// Mutants: the program is completed only for a launch; it is completed after the directory is read.
+#[skuld::test]
+fn an_elevated_program_that_completes_to_no_file_is_refused_first() {
+    for elevated in [false, true] {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args([r"\\.\UNC\srv\..\x.exe"])
+            .current_dir(nul_between(r"C:\work", "junk"))
+            .elevate();
+        match plan(&c, &win_host(elevated)) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "elevated={elevated}: {e}");
+                let said = e.to_string();
+                assert!(said.contains("names no file"), "elevated={elevated}: {said}");
+                assert!(!said.contains("raw_executable()"), "elevated={elevated}: {said}");
+            }
+            other => panic!("elevated={elevated}: must be refused, got {:?}", other.map(|_| "Ok")),
+        }
+    }
+}
+
+/// The working directory is judged before the arguments, its `%` included.
+///
+/// Mutant: `plan_runas` reads the arguments before the directory's `%`.
+#[skuld::test]
+fn a_percent_in_current_dir_is_named_before_a_poisoned_argument() {
+    for elevated in [false, true] {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args([std::ffi::OsString::from(r"C:\tools\setup.exe"), nul_between("x", "y")])
+            .current_dir(r"C:\%work%")
+            .elevate();
+        match plan(&c, &win_host(elevated)) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "elevated={elevated}: {e}");
+                assert!(e.to_string().contains("working directory"), "elevated={elevated}: {e}");
+            }
+            other => panic!(
+                "elevated={elevated}: a % in current_dir must be refused, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+    }
+}
+
 /// A failed `CloseHandle` of an owned token is logged and asserted, as `identity::windows::close`
 /// does for a process handle. `0x3` is a handle that cannot be one: the kernel ignores a handle's
 /// low two bits, so this closes handle 0, which fails `ERROR_INVALID_HANDLE` without touching any

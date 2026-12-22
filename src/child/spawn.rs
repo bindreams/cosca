@@ -1551,6 +1551,11 @@ pub(crate) fn build_std_command_with<R>(
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
     let invocation = invocation.find(env, cmd.lookup_policy())?;
+    // As on the raw backend, a program refused on its shape is named before a refused directory.
+    #[cfg(windows)]
+    if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
+        return Err(refused);
+    }
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);

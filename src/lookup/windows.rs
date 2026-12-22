@@ -135,13 +135,20 @@ pub(crate) fn find_in(
 }
 
 /// A `raw_executable()` program, completed by [`absolutise_exact_on`] and never searched, and the
-/// directory it runs in, `dir`, fully qualified. The program is completed against `dir`, the
-/// child's own, and a drive-relative one on another drive by `drive_dirs`.
-pub(crate) fn exact_in(program: &Path, dir: PathBuf, drive_dirs: &DriveDirs<'_>) -> Result<Target, Error> {
-    let file = absolutise_exact_on(program, || Ok(dir.clone()), |drive| Ok(drive_dirs.get(drive)))?.path;
+/// directory it runs in, which `dir` gives, fully qualified. The program is completed against that
+/// directory, the child's own, and a drive-relative one on another drive by `drive_dirs`.
+///
+/// The program as written is judged before `dir` is read. `dir` may be called twice (to complete the
+/// program, then for [`Target::dir`]), so it must return the same value each time.
+pub(crate) fn exact_in(
+    program: &Path,
+    dir: impl Fn() -> Result<PathBuf, Error>,
+    drive_dirs: &DriveDirs<'_>,
+) -> Result<Target, Error> {
+    let file = absolutise_exact_on(program, &dir, |drive| Ok(drive_dirs.get(drive)))?.path;
     Ok(Target {
         file,
-        dir: Some(dir),
+        dir: Some(dir()?),
         kind: name_kind(program.as_os_str(), true),
     })
 }
@@ -341,7 +348,8 @@ fn grow_wide_buffer(f: impl Fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf, st
 }
 
 /// Refuse a program name that names no file — empty, separator-terminated, a root, or a final
-/// component of `.`/`..`.
+/// component of `.`/`..` — and, unless written verbatim, one whose final component is only dots and
+/// spaces.
 ///
 /// `raw_executable("")` is the sharpest case: as `lpApplicationName` an empty string becomes a
 /// pointer to a lone NUL rather than the NULL pointer, and whether `CreateProcessW` treats those
@@ -354,16 +362,26 @@ fn grow_wide_buffer(f: impl Fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf, st
 /// `Search` arms cannot drift apart on what counts as a filename — and so the rule stays covered
 /// by tests that run on any host, not only the Windows runner.
 ///
-/// `Search` reaches the same verdict through [`crate::lookup::search`], which refuses these
-/// before it searches; this is the `Exact` arms' equivalent.
+/// `Search` refuses the names that name no file as written through [`crate::lookup::refusal`]; this is
+/// the `Exact` arms' equivalent.
 pub(crate) fn reject_unnameable_program(program: &Path) -> Result<(), Error> {
-    if crate::lookup::names_no_file(program.as_os_str(), true) {
+    if crate::lookup::names_no_file(program.as_os_str(), true) || ends_in_dots_and_spaces(program) {
         return Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("raw_executable() was given a path that names no file: {program:?}"),
+            format!("the program path names no file: {program:?}"),
         )));
     }
     Ok(())
+}
+
+/// Whether `program`, not written verbatim, has a final component of only dots and spaces.
+/// `GetFullPathNameW` strips such a component whole on every base, drive, UNC or verbatim
+/// (measured), so the completed name is a directory.
+fn ends_in_dots_and_spaces(program: &Path) -> bool {
+    !is_verbatim(program)
+        && crate::lookup::final_component(program.as_os_str(), true)
+            .iter()
+            .all(|&b| matches!(b, b'.' | b' '))
 }
 
 /// A path Win32 has completed, and where the directory it was completed onto came from.
@@ -387,14 +405,15 @@ pub(crate) enum Origin {
     DriveRoot { var: OsString },
 }
 
-/// What a completion does with a rooted name (`\x`) on a verbatim directory, which Win32 completes
-/// off that directory's volume (`\t.exe`, measured).
+/// What a completion does with a rooted name (`\x`) on a verbatim or device directory, which Win32
+/// completes off that directory's volume (`\\t.exe`, measured).
 #[derive(Clone, Copy)]
-enum OnVerbatim {
+enum OnDevice {
     /// Refuse it: a working directory, which Win32 completes again where it is used.
     Refuse,
-    /// Put it on the directory's drive, share or volume GUID, in its verbatim spelling, and refuse
-    /// it in any other namespace: a program, named in full, so Win32 never completes it.
+    /// Put it on a verbatim directory's drive, share or volume GUID, in its verbatim spelling, and
+    /// refuse it in any other namespace or on a device directory: a program, named in full, so Win32
+    /// never completes it.
     PutOnVolume,
 }
 
@@ -420,8 +439,8 @@ fn same_drive(a: &OsStr, b: &OsStr) -> bool {
 ///   to that drive's own directory as `drive_cwd` reports it ([`DriveDirs`] for a spawn), else to
 ///   the drive's root, and the cwd is not used.
 /// - [`Rooted`](crate::lookup::PathType::Rooted) (`\x`): appended to the cwd's drive or share.
-///   Refused on a verbatim cwd, where Win32 completes it off the cwd's volume (`\t.exe`,
-///   measured).
+///   Refused on a verbatim or device cwd, where Win32 completes it off the cwd's volume
+///   (`\\t.exe`, measured).
 /// - [`Relative`](crate::lookup::PathType::Relative): appended to the cwd. On a verbatim cwd it is
 ///   appended as written, so `GetFullPathNameW` collapses its `..` with Win32's floor, after
 ///   `\\?\UNC\` (measured), not std's.
@@ -433,7 +452,7 @@ pub(crate) fn complete_on(
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
 ) -> Result<Completed, Error> {
-    let anchored = anchor(path, process_cwd, drive_cwd, OnVerbatim::Refuse)?;
+    let anchored = anchor(path, process_cwd, drive_cwd, OnDevice::Refuse)?;
     // A path WRITTEN verbatim names what it spells, and is kept as written only when
     // `GetFullPathNameW` leaves it alone. It does rewrite some (a trailing dot, measured), and
     // whatever completes the child's `lpCurrentDirectory` may rewrite it the same way (ReactOS
@@ -459,13 +478,13 @@ pub(crate) fn complete_on(
     })
 }
 
-/// [`complete_on`] without the final normalisation, a rooted name on a verbatim directory handled
-/// as `on_verbatim` says.
+/// [`complete_on`] without the final normalisation, a rooted name on a verbatim or device directory
+/// handled as `on_device` says.
 fn anchor(
     path: &Path,
     process_cwd: impl FnOnce() -> Result<PathBuf, Error>,
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
-    on_verbatim: OnVerbatim,
+    on_device: OnDevice,
 ) -> Result<Completed, Error> {
     use crate::lookup::{path_type, PathType};
     let name = path.as_os_str();
@@ -498,15 +517,16 @@ fn anchor(
         }
         PathType::Rooted | PathType::Relative => {
             let cwd = process_cwd()?;
-            if crate::lookup::is_rooted_on_verbatim(name, Some(cwd.as_os_str()))
-                && match on_verbatim {
-                    OnVerbatim::Refuse => true,
-                    OnVerbatim::PutOnVolume => {
-                        !crate::lookup::join::verbatim_names_volume(cwd.as_os_str().as_encoded_bytes())
+            if crate::lookup::is_rooted_on_device(name, Some(cwd.as_os_str()))
+                && match on_device {
+                    OnDevice::Refuse => true,
+                    OnDevice::PutOnVolume => {
+                        !(is_verbatim(&cwd)
+                            && crate::lookup::join::verbatim_names_volume(cwd.as_os_str().as_encoded_bytes()))
                     }
                 }
             {
-                return Err(crate::lookup::rooted_on_verbatim(path));
+                return Err(crate::lookup::rooted_on_device(path));
             }
             // On a verbatim cwd a relative name is joined as written: `GetFullPathNameW` then
             // collapses it with Win32's floor, which `join` would already have applied as std's. A
@@ -624,7 +644,7 @@ pub(crate) fn drive_cwd_var(drive: &OsStr) -> OsString {
 /// verbatim directory is not refused but put on that directory's drive, share or volume GUID, in its
 /// verbatim spelling (`\t.exe` on `\\?\C:\d` is `\\?\C:\t.exe`): the file is named in full, so Win32
 /// never completes it. A directory in another namespace (`\\?\GLOBALROOT`) has no volume to put it on,
-/// and is refused as [`complete_on`] refuses it. The filesystem is touched only to ask
+/// and is refused, as a device directory (`\\.\`) is. The filesystem is touched only to ask
 /// whether a drive-relative name's `=Q:` directory exists, by [`DriveDirs`]' rule.
 ///
 /// This is the `Exact` counterpart to [`find_with`]. `CreateProcessW` would complete a partial
@@ -639,7 +659,7 @@ pub(crate) fn absolutise_exact_on(
 ) -> Result<Completed, Error> {
     let mut origin = Origin::Written;
     let path = complete_exact(program, || {
-        let anchored = anchor(program, process_cwd, drive_cwd, OnVerbatim::PutOnVolume)?;
+        let anchored = anchor(program, process_cwd, drive_cwd, OnDevice::PutOnVolume)?;
         origin = anchored.origin;
         Ok(anchored.path)
     })?;
@@ -677,7 +697,8 @@ fn check_exact(program: &Path) -> Result<(), Error> {
     // The shape is checked TWICE, on purpose, because the two checks catch different things.
     //
     // BEFORE: normalisation can also REMOVE the shape. `C:\t\.` normalises to `C:\t`, whose final
-    // component `t` names a file, so only the spelling shows that the caller named a directory.
+    // component `t` names a file, so only the spelling shows that the caller named a directory. A
+    // final `...` is refused here too, so that no directory is read for it.
     reject_unnameable_program(program)?;
     Ok(())
 }
@@ -685,23 +706,37 @@ fn check_exact(program: &Path) -> Result<(), Error> {
 /// The checks around `GetFullPathNameW`, applied to whatever `anchored` makes of `program` once
 /// the first checks pass. A token written verbatim is taken as written, as
 /// `CreateProcessW` loads it; one made verbatim by its base is normalised.
-fn complete_exact(program: &Path, anchored: impl FnOnce() -> Result<PathBuf, Error>) -> Result<PathBuf, Error> {
+///
+/// The UNC share check runs on the form `CreateProcessW` would be handed: `\\tool.exe` and a verbatim
+/// `\\?\UNC\srv\\x.exe` are unchanged and refused, while `\\srv\\shr\x.exe` becomes
+/// `\\srv\shr\x.exe` and is admitted.
+///
+/// The elevated path hands `ShellExecuteEx` this too, for a program it has already held fully
+/// qualified, which `anchored` then returns as it is.
+pub(crate) fn complete_exact(
+    program: &Path,
+    anchored: impl FnOnce() -> Result<PathBuf, Error>,
+) -> Result<PathBuf, Error> {
     check_exact(program)?;
     let anchored = anchored()?;
     // A token written verbatim is taken as written, as `std::path::absolute` takes one: the loader
     // hands it to the filesystem unparsed, so `\\?\C:\t\tool.exe.` names that file, which
     // normalising would turn into its sibling `tool.exe`. A verbatim base is not the caller's
     // spelling: `tool.exe.` on `\\?\C:\d` is what Win32 completes it to, `\\?\C:\d\tool.exe`.
-    if is_verbatim(program) {
-        return Ok(anchored);
+    let loaded = if is_verbatim(program) {
+        anchored
+    } else {
+        let full = full_path_name(&anchored)?;
+        // AFTER: normalisation can CREATE the shape the pre-check refuses: `sub\nul` on a drive is
+        // the device `\\.\nul`, and a relative name's `..` can climb past a verbatim share.
+        // Checking only the spelling refuses the spelling and not the shape.
+        reject_unnameable_program(&full)?;
+        full
+    };
+    match super::unc_without_share_refusal(loaded.as_os_str(), true) {
+        Some(refused) => Err(refused),
+        None => Ok(loaded),
     }
-    let full = full_path_name(&anchored)?;
-    // AFTER: normalisation STRIPS trailing dots and spaces from the final component, so it can
-    // CREATE the shape the pre-check refuses. `C:\t\...` passes as written — `...` is neither
-    // empty nor `.`/`..` — and normalises to `C:\t\`, a directory. Checking only the spelling
-    // refuses the spelling and not the shape.
-    reject_unnameable_program(&full)?;
-    Ok(full)
 }
 
 /// [`crate::lookup::ResolveInput::normalise`]: `GetFullPathNameW`, as [`complete_exact`] completes

@@ -56,7 +56,8 @@ fn win32_full_path(token: &str) -> std::io::Result<PathBuf> {
 
 /// With the real cwd and environment as readers, the result is Win32's for every shape, UNC-shaped
 /// ones included: `GetFullPathNameW` on the token, with the name-no-file check on the token and on
-/// the result, as `absolutise_exact_on` applies them.
+/// the result, as `absolutise_exact_on` applies them. A name it then reads as UNC with no share is
+/// refused.
 #[skuld::test]
 fn matches_get_full_path_name_given_the_real_cwd() {
     let cwd = std::env::current_dir().unwrap();
@@ -77,6 +78,8 @@ fn matches_get_full_path_name_given_the_real_cwd() {
         r"/\tool.exe".to_owned(),
         r"\\srv\\x.exe".to_owned(),
         r"\\srv\shr\tool.exe".to_owned(),
+        // Win32 collapses the doubled separator, so this names a share.
+        r"\\srv\\shr\tool.exe".to_owned(),
         // A drive's rest is appended as units, never parsed: `C:D:\x` is not `D:\x`.
         format!(r"{letter}:D:\x.exe"),
         "C:D:x.exe".to_owned(),
@@ -101,6 +104,10 @@ fn matches_get_full_path_name_given_the_real_cwd() {
             }
             let full = win32_full_path(&token).map_err(|e| e.kind())?;
             if names_no_file(full.as_os_str()) {
+                return Err(std::io::ErrorKind::InvalidInput);
+            }
+            // The two-separator spellings of `tool.exe` above complete to this: a server and no share.
+            if full.as_os_str() == std::ffi::OsStr::new(r"\\tool.exe") {
                 return Err(std::io::ErrorKind::InvalidInput);
             }
             Ok(full)
@@ -416,11 +423,11 @@ fn a_relative_name_on_a_verbatim_drive_cwd_collapses_as_win32_does() {
     assert_eq!(got.path, PathBuf::from(r"\\?\t.exe"));
 }
 
-/// On a verbatim cwd a rooted path is refused: Win32 completes it to `\\t.exe`, off the cwd's
-/// volume and share (measured by `tests/windows_process_cwd.rs`).
+/// On a verbatim or device cwd a rooted path is refused: Win32 completes it to `\\t.exe`, off the
+/// cwd's volume and share (measured; `tests/windows_process_cwd.rs` for a verbatim one).
 #[skuld::test]
-fn a_rooted_path_on_a_verbatim_cwd_is_refused() {
-    for cwd in [r"\\?\UNC\srv\shr\d", r"\\?\C:\d"] {
+fn a_rooted_path_on_a_verbatim_or_device_cwd_is_refused() {
+    for cwd in [r"\\?\UNC\srv\shr\d", r"\\?\C:\d", r"\\.\UNC\srv\shr\d", r"\\.\C:\d"] {
         match complete_on(Path::new(r"\t.exe"), || Ok(PathBuf::from(cwd)), no_drive) {
             Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{cwd:?}: {e}"),
             Err(other) => panic!("{cwd:?}: expected Io, got {other:?}"),
@@ -467,6 +474,9 @@ fn a_rooted_exact_program_on_a_verbatim_directory_needs_a_volume_prefix() {
         (r"\\?\UNC\srv", None),
         (r"\\?\UNC\srv\", None),
         (r"\\?\pipe\work", None),
+        // A device directory is refused whatever it names.
+        (r"\\.\C:\work", None),
+        (r"\\.\UNC\srv\shr\work", None),
     ] {
         let got = absolutise_exact_on(Path::new(r"\tools\x.exe"), || Ok(PathBuf::from(dir)), no_drive);
         match (got, want) {
