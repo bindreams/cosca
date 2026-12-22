@@ -62,6 +62,10 @@ pub(crate) trait Kernel: Sync {
     /// kernel is asked only about one.
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
 
+    /// `getpgid(target)`: the process group of the task that holds the number, whether `/proc` shows it or
+    /// not; `0` for a group led from outside this pid namespace. `ESRCH`: no task holds it.
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno>;
+
     /// `waitid(P_PIDFD, pidfd, WEXITED | WNOHANG | WNOWAIT)`: the record a peek of our own child
     /// sees, without consuming it. `Ok(None)`: no record (the child has not exited). Answers only
     /// `ECHILD` (a foreign reap), or `EBADF`/`EINVAL` for a non-pidfd; a sandbox policy may answer
@@ -231,6 +235,13 @@ impl Kernel for HostKernel {
         test_kill_process(target)
     }
 
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno> {
+        // nix's: rustix returns a `Pid`, which cannot hold the `0`.
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(target.as_raw_pid())))
+            .map(nix::unistd::Pid::as_raw)
+            .map_err(|e| Errno::from_raw_os_error(e as i32))
+    }
+
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno> {
         waitid_record(
             pidfd,
@@ -296,6 +307,7 @@ forward_kernel! {
     fn pids(&self, dir: &ProcDir) -> Result<Vec<u32>, ReadFailure>;
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure>;
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno>;
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn consume(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;
     fn pidfd_info(&self, pidfd: BorrowedFd<'_>) -> Support;

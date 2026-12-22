@@ -73,11 +73,7 @@ fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawP
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
     pub(crate) members: Vec<Member>,
-    /// Always empty on Linux, whose listing fails whole on such a pid.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only macOS lists a pid it cannot read")
-    )]
+    /// On Linux, only pids whose number was in the group when they were listed, or could not be asked.
     pub(crate) unreadable: Vec<(RawPid, Error)>,
 }
 
@@ -115,7 +111,6 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
 }
 
 /// The error of `pid`, whose read failed for `cause`.
-#[cfg(target_os = "macos")]
 fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
     cause
         .into_error(&format!("pid {pid}"))
@@ -133,12 +128,13 @@ fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
 ///
 /// A `/proc` from another pid namespace is an error naming the view, not an empty group. A
 /// [`Refusal`](crate::identity::Refusal), wherever in the listing it is met, is [`ListingFailure::Unsupported`].
-/// A `stat` read fails the listing unless the pid exited (`ENOENT`/`ESRCH`) or `hidepid` hides it
-/// (`EACCES`, or `EPERM` while the checked directory still answers). A member whose own identity
-/// read fails for a cause (a pidfd that cannot be opened, an unreadable `stat`) fails the listing
-/// too, as [`ListingFailure::Failed`] unless it is a refusal: leaving it out could clear a live group.
+/// A pid whose `stat` cannot be read for any other reason (`hidepid=1` hides it, no descriptor is free), in the
+/// scan or in its own read, is listed by its number ([`list_by_number`]): leaving it out could clear a live group.
+/// One whose scan finds no entry (`ENOENT`/`ESRCH`) exited and is no member. `hidepid=2` leaves a hidden pid out of
+/// the listing, so such a member is not found: a limit `Child::kill_tree` states.
 #[cfg(target_os = "linux")]
 pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
+    use crate::identity::pid_file::{self, ReadOutcome};
     use crate::identity::stat_parse::parse_pgrp;
     use crate::identity::GroupRead;
 
@@ -153,35 +149,35 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
                 failed_listing(message, why.source.map(Into::into))
             }
         })?;
-    let mut out = Vec::new();
+    let mut out = Listing::default();
     // A listing error makes the whole scan unreliable; propagate it.
     let pids = kernel.pids(&proc_dir).map_err(|failure| match failure.refusal() {
         Some(refusal) => refused_listing(pgid, None, &refusal),
         None => ListingFailure::Failed(failure.into_io()),
     })?;
     for pid in pids {
-        let stat = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "stat") {
-            Ok(crate::identity::pid_file::ReadOutcome::Read(bytes)) => bytes,
-            // A pid outside a `pgid` listing carries no information about it; the residual (a
-            // foreign-uid member of `pgid` itself, hidden by `hidepid`) is documented on
-            // `Child::kill_tree`.
-            Ok(
-                crate::identity::pid_file::ReadOutcome::Exited(e) | crate::identity::pid_file::ReadOutcome::Hidden(e),
-            ) => {
+        let read = match pid_file::read(kernel, &proc_dir, pid, "stat") {
+            Ok(ReadOutcome::Read(bytes)) => Ok(bytes),
+            Ok(ReadOutcome::Hidden(e)) if e.raw_os_error() != Some(libc::ENOENT) => Err(Error::io_cause(e)),
+            Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => {
                 log::debug!(
                     "containment::unix::group::members: /proc/{pid}/stat unreadable ({report}); excluding it",
                     report = crate::error::Report(&e)
                 );
                 continue;
             }
-            Ok(crate::identity::pid_file::ReadOutcome::Refused(refusal)) => {
-                return Err(refused_listing(pgid, Some(pid), &refusal))
-            }
-            // Excluding it could clear a live group. `Unreadable` is a layer of the chain (see its doc),
-            // and the failure that came with its read is its peer: both are causes of the listing.
-            Err(e) => {
-                let message = format!("containment::unix::group::members: process group {pgid} cannot be listed");
-                return Err(failed_listing(message, Some(Box::new(e.into_cause()))));
+            Ok(ReadOutcome::Refused(refusal)) => return Err(refused_listing(pgid, Some(pid), &refusal)),
+            Err(e) => Err(std::sync::Arc::new(e.into_cause())),
+        };
+        let stat = match read {
+            Ok(stat) => stat,
+            Err(cause) => {
+                let why = Error::Unassessable {
+                    detail: format!("pid {pid} could not be read"),
+                    source: Some(cause),
+                };
+                list_by_number(kernel, pgid, pid, why, &mut out)?;
+                continue;
             }
         };
         let Some(g) = parse_pgrp(&stat) else {
@@ -199,45 +195,95 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
             continue;
         }
         match crate::identity::group_member(kernel, pid, pgid as RawPid) {
-            GroupRead::Member { id, system } => out.push(Member { id, system }),
+            GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
             }
             GroupRead::Gone => log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it"),
-            // Only an absence excludes the member (`hidepid`, a racing exit, a record that would not
-            // parse): the read knows no cause then. Every cause it knows fails the listing, because
-            // excluding a live member could clear a live group.
             GroupRead::Unknown(cause) => match cause.into_refusal() {
                 Ok(refusal) => return Err(refused_listing(pgid, Some(pid), &refusal)),
-                Err(cause) => match cause.into_error(&format!("pid {pid}")) {
-                    Some(why) => {
-                        let message = format!(
-                            "containment::unix::group::members: {why}, so process group {pgid} cannot be listed"
-                        );
-                        return Err(match why {
-                            crate::error::Error::Unassessable { source, .. } => {
-                                failed_listing(message, source.map(Into::into))
-                            }
-                            other => {
-                                debug_assert!(false, "a cause that is no refusal is Unassessable: {other:?}");
-                                failed_listing(message, None)
-                            }
-                        });
-                    }
-                    None => {
-                        log::debug!(
-                            "containment::unix::group::members: pid {pid} matched pgid {pgid} but its identity \
-                             or its group could not be read again; excluding it"
-                        );
-                    }
-                },
+                Err(cause) => list_by_number(kernel, pgid, pid, unread(pid, cause), &mut out)?,
             },
         }
     }
-    Ok(Listing {
-        members: out,
-        unreadable: Vec::new(),
-    })
+    Ok(out)
+}
+
+/// Lists in `out` the listed `pid`, whose `stat` could not be read for `why`, if its number is in group `pgid`
+/// ([`Kernel::process_group`](crate::identity::Kernel::process_group), which `/proc` does not decide). Its pidfd
+/// tells its identity on Linux 6.9 and later. Before that the identity is in the `stat`, and the pid is
+/// [`unreadable`](Listing::unreadable), as is one whose group cannot be asked. An identity read that is refused
+/// ends the listing.
+///
+/// The number is asked again once the identity is made: a process that took the pid outside the group, between
+/// the first ask and the identity read, is no member.
+#[cfg(target_os = "linux")]
+fn list_by_number(
+    kernel: &dyn crate::identity::Kernel,
+    pgid: i32,
+    pid: RawPid,
+    why: Error,
+    out: &mut Listing,
+) -> Result<(), ListingFailure> {
+    use crate::identity::Resolved;
+
+    let elsewhere = || {
+        log::debug!(
+            "containment::unix::group::members: the stat of pid {pid} was not read ({report}), and its number is \
+             not in pgid {pgid}; excluding it",
+            report = crate::error::Report(&why)
+        );
+    };
+    match number_in_group(kernel, pgid, pid) {
+        Some(true) => {}
+        Some(false) => {
+            elsewhere();
+            return Ok(());
+        }
+        None => {
+            out.unreadable.push((pid, why));
+            return Ok(());
+        }
+    }
+    let identity = match ProcessId::of_with(kernel, pid) {
+        (Resolved::Found(id), _) => Ok(id),
+        (Resolved::Gone, _) => {
+            log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it");
+            return Ok(());
+        }
+        (Resolved::Unknown, cause) => match cause.into_refusal() {
+            Ok(refusal) => return Err(refused_listing(pgid, Some(pid), &refusal)),
+            Err(cause) => Err(cause.into_error(&format!("pid {pid}"))),
+        },
+    };
+    match (number_in_group(kernel, pgid, pid), identity) {
+        (Some(false), _) => elsewhere(),
+        (Some(true), Ok(id)) => out.members.push(Member { id, system: false }),
+        (None, Ok(_)) => out.unreadable.push((pid, why)),
+        // The identity read's own failure (no descriptor for the pidfd) says more than the `stat`'s.
+        (_, Err(cause)) => out.unreadable.push((pid, cause.unwrap_or(why))),
+    }
+    Ok(())
+}
+
+/// Whether the number `pid` is in group `pgid` now; `None` where the kernel refuses to say. A free number is in
+/// no group.
+#[cfg(target_os = "linux")]
+fn number_in_group(kernel: &dyn crate::identity::Kernel, pgid: i32, pid: RawPid) -> Option<bool> {
+    let target = crate::identity::probe::signal_target(pid).and_then(rustix::process::Pid::from_raw);
+    debug_assert!(target.is_some(), "/proc listed pid {pid}");
+    match kernel.process_group(target?) {
+        Ok(group) => Some(group == pgid),
+        Err(rustix::io::Errno::SRCH) => Some(false),
+        Err(e) => {
+            log::debug!(
+                "containment::unix::group::members: getpgid({pid}) failed, so whether it is in pgid {pgid} is not \
+                 known: {report}",
+                report = crate::error::Report(&e)
+            );
+            None
+        }
+    }
 }
 
 /// Wraps a refusal as [`ListingFailure::Unsupported`]. Not logged here: the listing's error is its

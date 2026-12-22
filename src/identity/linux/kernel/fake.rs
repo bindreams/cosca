@@ -36,6 +36,9 @@ pub(crate) struct FakeKernel<'a> {
     signal_probes: Vec<(Pid, OpenWait, Result<(), Errno>)>,
     /// How many times `signal_probe` has been asked, whoever answered.
     signal_probe_calls: AtomicUsize,
+    /// The process-group rows, and the pid of every ask made.
+    process_groups: Vec<ProcessGroupRow>,
+    process_group_asks: Mutex<Vec<Pid>>,
     pidfd_opens: Vec<PidfdOpenRow>,
     pidfs_inos: Vec<PidfsRow>,
     /// The descriptors this kernel has handed out, so that `pidfs_ino` can tell whose they are.
@@ -159,6 +162,9 @@ type ReadRow = (String, usize, ReadAnswer);
 /// and the answer (`Err` as for a read row).
 type TidsRow = (u32, usize, Listing);
 
+/// A process-group row: the pid, the number of earlier asks for it before the row answers, and the answer.
+type ProcessGroupRow = (Pid, usize, Result<libc::pid_t, Errno>);
+
 /// A `pidfd_open` row: the pid, the flags it answers (`None`: any), what it waits for, and the answer.
 type PidfdOpenRow = (Pid, Option<PidfdFlags>, OpenWait, PidfdRow);
 
@@ -222,6 +228,8 @@ impl<'a> FakeKernel<'a> {
             tids: Mutex::new(Vec::new()),
             signal_probes: Vec::new(),
             signal_probe_calls: AtomicUsize::new(0),
+            process_groups: Vec::new(),
+            process_group_asks: Mutex::new(Vec::new()),
             pidfd_opens: Vec::new(),
             pidfs_inos: Vec::new(),
             opened: Mutex::new(Vec::new()),
@@ -555,6 +563,23 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
+    /// `getpgid(pid)` answers `answer`.
+    pub(crate) fn on_process_group(self, pid: u32, answer: Result<libc::pid_t, Errno>) -> Self {
+        self.on_process_group_after(pid, 0, answer)
+    }
+
+    /// From the ask for `pid`'s process group that follows `earlier_asks` asks for it, answers `answer`. Of
+    /// the rows whose count has been reached, the one with the highest count wins.
+    pub(crate) fn on_process_group_after(
+        mut self,
+        pid: u32,
+        earlier_asks: usize,
+        answer: Result<libc::pid_t, Errno>,
+    ) -> Self {
+        self.process_groups.push((Self::target(pid), earlier_asks, answer));
+        self
+    }
+
     /// `pidfd_open` of `pid`, with any flags, answers `answer` on every call. An fd the test opened
     /// itself is handed out as it is on the first call, and as a duplicate of it on each later one.
     pub(crate) fn on_pidfd_open(self, pid: u32, answer: Result<OwnedFd, Errno>) -> Self {
@@ -817,6 +842,23 @@ impl Kernel for FakeKernel<'_> {
         match row {
             Some((_, _, answer)) => *answer,
             None => self.real(&format!("signal_probe of {target:?}")).signal_probe(target),
+        }
+    }
+
+    fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno> {
+        let earlier = {
+            let mut asks = self.process_group_asks.lock().expect("no panic holds the asks");
+            asks.push(target);
+            asks.iter().filter(|asked| **asked == target).count() - 1
+        };
+        let row = self
+            .process_groups
+            .iter()
+            .filter(|(p, from, _)| *p == target && *from <= earlier)
+            .max_by_key(|(_, from, _)| *from);
+        match row {
+            Some((_, _, answer)) => *answer,
+            None => self.real(&format!("process_group of {target:?}")).process_group(target),
         }
     }
 

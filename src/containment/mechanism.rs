@@ -66,7 +66,7 @@ pub(crate) trait Contains: fmt::Debug {
     ///   that fails names nothing: a member it did not kill is not waited for.
     /// - A process group or session, and an fd marker, name it by a number or a pipe: `Ok` says every
     ///   member they list or find holding it was reached. A member outside it (one that left the
-    ///   group, or on Linux one `hidepid` hides) is not.
+    ///   group), or on Linux one `/proc` does not list (`hidepid=2`), is not.
     /// - A tree walk names it by parentage: `Ok` says every descendant of the root at the walk's
     ///   snapshot was killed. A process already reparented away from the root (an orphan), or one the
     ///   snapshot did not list, is not a descendant to it and is not killed. A descendant it left

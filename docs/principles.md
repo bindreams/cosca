@@ -275,8 +275,10 @@ nothing, whatever the root's state. These last two `warn` once that members of t
 group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
 root whose spawn fails at its identity read warns the same.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
-member whose own `pidfd_open` fails (`EMFILE`, a refusal) is not signalled: it is reported
-unassessable, and a group whose members cannot all be opened cannot be listed. Below 6.9 and on
+member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
+other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member
+whose `stat` `/proc` refuses (`hidepid=1`) is signalled through its pidfd on 6.9+; below, where the
+`stat` holds its identity, it is reported unassessable. Below 6.9 and on
 macOS a reaper elsewhere in the process can reap the root between the check and a send by its
 number, which then reaches whoever holds it: a standing property of process-group and fd-marker
 containment. A program with such a reaper should use cgroup containment.

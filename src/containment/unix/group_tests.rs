@@ -706,7 +706,7 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
 }
 
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
-/// opening its pidfd: where that kernel refuses the open, the group cannot be listed, and nothing
+/// opening its pidfd: where that kernel fails the open, the member is unassessed, and nothing
 /// is sent. Mutant: "`converge` hands `HostKernel` to the listing": the open succeeds and the kill
 /// goes through the pidfd.
 #[cfg(target_os = "linux")]
@@ -731,7 +731,12 @@ fn converge_sigkill_lists_through_its_kernel_and_sends_nothing_when_a_pidfd_cann
     let sent = (capture.group_steps(), capture.entries());
     drop(capture);
 
-    assert!(state.is_err(), "the group cannot be listed: {state:?}");
+    assert!(
+        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
+            && members[0].0 == pid
+            && first_os_code(&members[0].1) == Some(libc::EMFILE)),
+        "got {state:?}"
+    );
     assert!(sent.0.is_empty() && sent.1.is_empty(), "nothing was sent: {sent:?}");
 }
 
@@ -915,44 +920,149 @@ fn members_is_an_error_naming_the_cause_when_the_proc_view_is_unassessable() {
 #[cfg(target_os = "linux")]
 const PID: u32 = 4242;
 
-/// The failures that mean "this pid says nothing about the group": it exited mid-scan (ENOENT,
-/// ESRCH) or `hidepid` hides it (EACCES, and EPERM while the checked directory still answers).
-/// The pgid matches nothing, so the honest answer is an empty listing. Mutant: "propagate every
-/// read error".
+/// `/proc` lists `PID` alone and its `stat` read fails with the raw `errno`, while the checked directory still
+/// answers: under `EPERM` that is `hidepid=1` hiding another user's process. The pidfd opens, and its inode is
+/// `ino` (`None`: before Linux 6.9). The pid's group is each test's to state.
 #[cfg(target_os = "linux")]
-#[skuld::test]
-fn members_excludes_a_pid_whose_stat_read_says_it_is_gone_or_hidden() {
-    let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, PID, libc::ENOENT);
-    let listed = members(&kernel, i32::MAX)
-        .unwrap_or_else(|e| panic!("an exclusion: {e:?}"))
-        .members;
-    assert!(listed.is_empty(), "{listed:?}");
+fn scan_cannot_read(errno: i32, ino: Option<u64>) -> (FakeKernel<'static>, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, PID, errno)
+        .on_read("self/stat", Ok(b""))
+        .on_signal_probe(
+            rustix::process::Pid::from_raw(PID as i32).expect("a pid"),
+            Err(rustix::io::Errno::PERM),
+        )
+        .on_pidfs_kept(Some(ino.is_some()))
+        .on_pidfd_open(PID, Ok(reader.into()))
+        .on_pidfs_ino(PID, Ok(ino));
+    (kernel, writer)
 }
 
-/// Every other failure says nothing about the pid, so it cannot clear the group: the listing is an
-/// error naming the pid and the errno. Mutant: "exclude every read error" (the group reads as
-/// `Cleared` while alive; EMFILE from a full fd table hits every pid at once).
+/// `PID`, told by its pidfd's inode 100.
+#[cfg(target_os = "linux")]
+fn member_by_pidfd() -> Member {
+    Member {
+        id: ProcessId::from_parts_for_test(PID, crate::identity::Key::Pidfs(100)),
+        system: false,
+    }
+}
+
+/// The one pid a listing with no member could not read, with its error; `why` says what the row expected.
+#[cfg(target_os = "linux")]
+fn unreadable(listed: Result<super::Listing, ListingFailure>, why: &str) -> crate::error::Error {
+    let listed = listed.unwrap_or_else(|e| panic!("{why}: the listing failed: {e:?}"));
+    assert!(listed.members.is_empty(), "{why}: {listed:?}");
+    let [(PID, _)] = &listed.unreadable[..] else {
+        panic!("{why}: expected pid {PID} alone as unreadable, got {listed:?}");
+    };
+    let mut unreadable = listed.unreadable;
+    unreadable.remove(0).1
+}
+
+/// A listed pid that a `stat` read finds gone (`ENOENT`, `ESRCH`) is no member, and its number is not asked for
+/// its group. Mutant: "every failed read asks by the number".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn members_is_an_error_naming_pid_and_errno_for_any_other_stat_read_failure() {
-    for errno in [libc::EXDEV, libc::EMFILE] {
-        let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, PID, errno);
-        let err = failed(members(&kernel, i32::MAX), "an unexplained read failure lists nothing");
-        // The listing's own words do not fold in the layer's (`to_string` is this layer alone).
-        let own = err.to_string();
-        assert!(!own.contains("/stat"), "{errno}: {own}");
-        // The read's error is below the `Unreadable` layer, with its code.
-        assert_eq!(first_os_code(&err), Some(errno), "{errno}: {err:?}");
-        let text = crate::error::said(&err);
-        if matches!(errno, libc::EXDEV | libc::ELOOP) {
-            assert!(text.contains("beyond a mount"), "{errno}: {text}");
-        }
-        let pid = text.split("/stat").next().unwrap().rsplit(' ').next().unwrap();
-        assert_eq!(
-            pid.parse::<u32>().ok(),
-            Some(PID),
-            "{errno}: the error must name the pid before `/stat`: {text}"
+fn members_excludes_a_pid_whose_stat_read_says_it_is_gone() {
+    for errno in [libc::ENOENT, libc::ESRCH] {
+        let (kernel, _writer) = scan_cannot_read(errno, Some(100));
+        let kernel = kernel.on_process_group(PID, Ok(1234));
+        let listed = members(&kernel, 1234).unwrap_or_else(|e| panic!("{errno}: an exclusion: {e:?}"));
+        assert!(
+            listed.members.is_empty() && listed.unreadable.is_empty(),
+            "{errno}: {listed:?}"
         );
+    }
+}
+
+/// A pid whose `stat` cannot be read, though it is not gone, is a member when its number is in the group and its
+/// pidfd tells its identity: `hidepid=1` hides it (`EPERM`, `EACCES`), a mount covers it, or no descriptor was
+/// free. Mutants: "a hidden pid is excluded"; "a failed read fails the listing".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_lists_a_pid_proc_does_not_show_by_its_number_and_its_pidfd() {
+    for errno in [libc::EPERM, libc::EACCES, libc::EXDEV, libc::EMFILE] {
+        let (kernel, _writer) = scan_cannot_read(errno, Some(100));
+        let kernel = kernel.on_process_group(PID, Ok(1234));
+        let listed = members(&kernel, 1234).unwrap_or_else(|e| panic!("{errno}: a member: {e:?}"));
+        assert_eq!(listed.members, [member_by_pidfd()], "{errno}: {listed:?}");
+        assert!(listed.unreadable.is_empty(), "{errno}: {listed:?}");
+    }
+}
+
+/// Before Linux 6.9 a pid whose `stat` cannot be read has no identity. One in the group is unreadable, with the
+/// read's errno: it may be a live member. Mutants: "a member with no identity is excluded"; "its error drops the
+/// errno".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_names_a_pid_proc_does_not_show_as_unreadable_where_pidfds_have_no_inode() {
+    for errno in [libc::EPERM, libc::EACCES, libc::EXDEV, libc::EMFILE] {
+        let (kernel, _writer) = scan_cannot_read(errno, None);
+        let kernel = kernel.on_process_group(PID, Ok(1234));
+        let why = unreadable(members(&kernel, 1234), "a member with no identity");
+        assert_eq!(first_os_code(&why), Some(errno), "{errno}: {why:?}");
+        let text = crate::error::said(&why);
+        assert!(text.contains(&format!("pid {PID}")), "{errno}: {text}");
+        if errno == libc::EXDEV {
+            assert!(text.contains("beyond a mount"), "{text}");
+        }
+    }
+}
+
+/// A pid whose `stat` cannot be read is no member when its number is in another group or free, and it is not
+/// opened: every other user's process is such a pid under `hidepid=1`. Mutant: "an unread pid is unreadable
+/// whatever its group".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_excludes_a_pid_proc_does_not_show_that_is_not_in_the_group() {
+    for errno in [libc::EPERM, libc::EMFILE] {
+        for group in [Ok(99), Err(rustix::io::Errno::SRCH)] {
+            let (kernel, _writer) = scan_cannot_read(errno, None);
+            let kernel = kernel.on_process_group(PID, group);
+            let listed = members(&kernel, 1234).unwrap_or_else(|e| panic!("{errno}, {group:?}: {e:?}"));
+            assert!(
+                listed.members.is_empty() && listed.unreadable.is_empty(),
+                "{errno}, {group:?}: {listed:?}"
+            );
+            assert_eq!(kernel.pidfds_opened(), 0, "{errno}, {group:?}");
+        }
+    }
+}
+
+/// The group is asked again once the identity is made: a pid that left the group, or was freed, between is no
+/// member, since the identity may be of a process that took the number outside the group. Mutant: "the group is
+/// asked once".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_excludes_a_pid_proc_does_not_show_that_left_before_its_identity_was_made() {
+    for ino in [Some(100), None] {
+        for later in [Ok(99), Err(rustix::io::Errno::SRCH)] {
+            let (kernel, _writer) = scan_cannot_read(libc::EPERM, ino);
+            let kernel = kernel
+                .on_process_group(PID, Ok(1234))
+                .on_process_group_after(PID, 1, later);
+            let listed = members(&kernel, 1234).unwrap_or_else(|e| panic!("{ino:?}, {later:?}: {e:?}"));
+            assert!(
+                listed.members.is_empty() && listed.unreadable.is_empty(),
+                "{ino:?}, {later:?}: {listed:?}"
+            );
+        }
+    }
+}
+
+/// A pid that neither `/proc` nor its number tells the group of may be a member: it is unreadable. Mutant: "a
+/// failed ask for the group is another group".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_names_a_pid_whose_group_cannot_be_asked_either_as_unreadable() {
+    for asks in [0, 1] {
+        let (kernel, _writer) = scan_cannot_read(libc::EPERM, Some(100));
+        let kernel =
+            kernel
+                .on_process_group(PID, Ok(1234))
+                .on_process_group_after(PID, asks, Err(rustix::io::Errno::ACCESS));
+        let why = unreadable(members(&kernel, 1234), "a pid of unknown group");
+        assert_eq!(first_os_code(&why), Some(libc::EPERM), "{asks}: {why:?}");
     }
 }
 
@@ -961,11 +1071,13 @@ fn members_is_an_error_naming_pid_and_errno_for_any_other_stat_read_failure() {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn members_keeps_the_pids_eperm_when_the_checked_directory_fails_without_refusing() {
-    let kernel =
-        FakeKernel::listing_unreadable_pid(&HostKernel, PID, libc::EPERM).on_read("self/stat", Err(libc::EMFILE));
-    let err = failed(
-        members(&kernel, i32::MAX),
-        "a pid whose stat is refused and whose re-check fails lists nothing",
+    let (kernel, _writer) = scan_cannot_read(libc::EPERM, None);
+    let kernel = kernel
+        .on_process_group(PID, Ok(1234))
+        .on_read("self/stat", Err(libc::EMFILE));
+    let err = unreadable(
+        members(&kernel, 1234),
+        "a member whose stat is refused and whose re-check fails",
     );
     let text = crate::error::said(&err);
     assert!(text.contains("re-check of self/stat failed"), "{text}");
@@ -1066,63 +1178,50 @@ fn members_is_unsupported_when_the_members_own_stat_read_is_refused() {
     }
 }
 
-/// A read of the member's own `stat` that fails without refusing and is no absence fails the listing,
-/// naming the pid and carrying the errno, because excluding a live member could clear a live group:
-/// `EIO`, `EMFILE`, a mount crossing, or `EPERM` beside a `self/stat` that fails too. Mutant: "a failed
-/// own read excludes the member".
+/// A member that the scan's `stat` shows in the group and whose own `stat` read then fails, for any reason but a
+/// refused `openat2`, is still a member while its number is in the group: `EIO`, `EMFILE`, a mount crossing, or an
+/// absence `kill(pid, 0)` does not confirm (a member that became root's under `hidepid`: `EPERM`, or `ENOENT`
+/// under `hidepid=2`). Its pidfd tells its identity, and before Linux 6.9 it is unreadable, with the errno where the
+/// read knows one. Mutants: "an own read with no cause excludes the member"; "a failed own read fails the
+/// listing".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn members_fails_when_the_members_own_stat_read_is_unreadable() {
+fn members_keeps_a_member_whose_own_stat_read_fails() {
     use rustix::process::Pid;
 
+    let answers = Ok(&b""[..]);
     for (stat, recheck, below) in [
-        (libc::EIO, None, libc::EIO),
-        (libc::EMFILE, None, libc::EMFILE),
-        (libc::EXDEV, None, libc::EXDEV),
-        (libc::ELOOP, None, libc::ELOOP),
-        (libc::EPERM, Some(libc::EMFILE), libc::EMFILE),
+        (libc::EIO, answers, Some(libc::EIO)),
+        (libc::EMFILE, answers, Some(libc::EMFILE)),
+        (libc::EXDEV, answers, Some(libc::EXDEV)),
+        (libc::ELOOP, answers, Some(libc::ELOOP)),
+        (libc::EPERM, Err(libc::EMFILE), Some(libc::EMFILE)),
+        (libc::ENOENT, answers, None),
+        (libc::EACCES, answers, None),
+        (libc::EPERM, answers, None),
     ] {
-        let (kernel, _writer) = scan_shows_group_1234();
-        let mut kernel = kernel
-            .on_signal_probe(Pid::from_raw(PID as i32).expect("a pid"), Ok(()))
-            .on_read_after(&format!("{PID}/stat"), 1, Err(stat));
-        if let Some(recheck) = recheck {
-            kernel = kernel.on_read("self/stat", Err(recheck));
-        }
-        let err = failed(members(&kernel, 1234), "an unreadable own read lists nothing");
-        let text = crate::error::Report(&err).to_string();
+        let hiding = |ino: Option<u64>| {
+            let (kernel, writer) = scan_shows_group_1234();
+            let kernel = kernel
+                .on_pidfs_kept(Some(ino.is_some()))
+                .on_pidfs_ino(PID, Ok(ino))
+                .on_signal_probe(Pid::from_raw(PID as i32).expect("a pid"), Ok(()))
+                .on_read_after(&format!("{PID}/stat"), 1, Err(stat))
+                .on_read("self/stat", recheck)
+                .on_process_group(PID, Ok(1234));
+            (kernel, writer)
+        };
+
+        let (kernel, _writer) = hiding(Some(100));
+        let listed = members(&kernel, 1234).unwrap_or_else(|e| panic!("{stat}/{recheck:?}: a member: {e:?}"));
+        assert_eq!(listed.members, [member_by_pidfd()], "{stat}/{recheck:?}: {listed:?}");
+        assert!(listed.unreadable.is_empty(), "{stat}/{recheck:?}: {listed:?}");
+
+        let (kernel, _writer) = hiding(None);
+        let why = unreadable(members(&kernel, 1234), "a member with no identity");
+        let text = crate::error::said(&why);
         assert!(text.contains(&format!("pid {PID}")), "{stat}/{recheck:?}: {text}");
-        assert_eq!(first_os_code(&err), Some(below), "{stat}/{recheck:?}: {text}");
-    }
-}
-
-/// A read of the member's own `stat` that is no more than an absence stays an exclusion with no cause:
-/// `ENOENT` or `EACCES` of a pid `kill(pid, 0)` does not say is gone, or `EPERM` while the checked
-/// directory still answers (`hidepid`). Mutant: "any failed own read fails the listing".
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn members_excludes_a_pid_whose_own_stat_read_is_an_absence() {
-    use rustix::process::Pid;
-
-    for (stat, recheck) in [
-        (libc::ENOENT, None),
-        (libc::EACCES, None),
-        (libc::EPERM, Some(Ok(&b""[..]))),
-    ] {
-        let (kernel, _writer) = scan_shows_group_1234();
-        let mut kernel = kernel
-            .on_signal_probe(Pid::from_raw(PID as i32).expect("a pid"), Ok(()))
-            .on_read_after(&format!("{PID}/stat"), 1, Err(stat));
-        if let Some(recheck) = recheck {
-            kernel = kernel.on_read("self/stat", recheck);
-        }
-        assert!(
-            members(&kernel, 1234)
-                .unwrap_or_else(|e| panic!("{stat}: an exclusion, not an error: {e:?}"))
-                .members
-                .is_empty(),
-            "{stat}"
-        );
+        assert_eq!(first_os_code(&why), below, "{stat}/{recheck:?}: {text}");
     }
 }
 
@@ -1218,20 +1317,30 @@ fn members_excludes_a_pid_whose_identity_read_finds_it_gone() {
 }
 
 /// An identity read that fails with no cause the read knows (on a host whose pidfds have no inode:
-/// a `stat` without a start time) excludes the pid; it does not fail the listing. Mutant: "an
-/// unknown read with no cause fails the listing".
+/// a `stat` without a start time) leaves the pid to its number: unreadable while that is in the group, and no
+/// member once it is free. Mutant: "an unknown read with no cause excludes the pid".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn members_excludes_a_pid_whose_identity_read_is_unknown_with_no_cause() {
-    let (kernel, _writer) = scan_shows_group_1234();
-    let kernel =
-        kernel
+fn members_asks_by_its_number_a_pid_whose_identity_read_is_unknown_with_no_cause() {
+    let no_start_time = |group| {
+        let (kernel, writer) = scan_shows_group_1234();
+        let kernel = kernel
             .on_pidfs_ino(PID, Ok(None))
-            .on_read_after(&format!("{PID}/stat"), 1, Ok(b"4242 (x) S 1 1234 1234"));
-    assert!(members(&kernel, 1234)
-        .expect("an exclusion, not an error")
-        .members
-        .is_empty());
+            .on_read_after(&format!("{PID}/stat"), 1, Ok(b"4242 (x) S 1 1234 1234"))
+            .on_process_group(PID, group);
+        (kernel, writer)
+    };
+
+    let (kernel, _writer) = no_start_time(Ok(1234));
+    let why = unreadable(members(&kernel, 1234), "a member with no start time");
+    assert!(crate::error::said(&why).contains(&format!("pid {PID}")), "{why:?}");
+
+    let (kernel, _writer) = no_start_time(Err(rustix::io::Errno::SRCH));
+    let listed = members(&kernel, 1234).expect("an exclusion, not an error");
+    assert!(
+        listed.members.is_empty() && listed.unreadable.is_empty(),
+        "a free number: {listed:?}"
+    );
 }
 
 /// The same table lists the member when nothing moves. Mutant: "the listing excludes every pid".
@@ -1249,39 +1358,134 @@ fn members_lists_a_pid_whose_scan_and_identity_read_agree() {
     );
 }
 
-/// A member whose pidfd cannot be opened fails the listing: a refused `pidfd_open` stays a refusal
-/// (the caller reports it `Unsupported`), a transient one is a failure. Mutant: "the listing error
-/// is always a failure", "the member is excluded".
+/// A member whose pidfd cannot be opened, whether `/proc` shows it or not: a refused `pidfd_open` fails the
+/// listing as a refusal (the caller reports it `Unsupported`), and a transient failure leaves the member
+/// unreadable, with the open's errno. Mutants: "a transient failure fails the listing"; "the member is excluded";
+/// "a refusal for a pid `/proc` does not show is unreadable".
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn members_fails_for_a_member_whose_pidfd_cannot_be_opened_and_keeps_a_refusal_unsupported() {
+fn members_names_a_member_whose_pidfd_cannot_be_opened_and_keeps_a_refusal_unsupported() {
     use rustix::io::Errno;
 
-    use crate::identity::stat_parse::stat_fixture;
+    for (shown, scan) in [
+        (true, scan_shows_group_1234()),
+        (false, scan_cannot_read(libc::EPERM, Some(100))),
+    ] {
+        let (kernel, _writer) = scan;
+        let kernel = kernel
+            .on_process_group(PID, Ok(1234))
+            .on_pidfd_open(PID, Err(Errno::PERM));
+        let err = refused(members(&kernel, 1234), "a refused open lists nothing");
+        assert!(
+            crate::error::said(&err).contains("requires pidfd_open"),
+            "shown {shown}: {err:?}"
+        );
+        let crate::error::Error::Unsupported { op, .. } = &err else {
+            panic!("shown {shown}: {err:?}");
+        };
+        assert_eq!(op, &format!("listing process group 1234 at pid {PID}"), "shown {shown}");
 
-    for (errno, is_refusal) in [(Errno::PERM, true), (Errno::MFILE, false)] {
-        let kernel = FakeKernel::over(&HostKernel)
-            .same_view()
-            .on_pids(Ok(&[PID]))
-            .on_read(&format!("{PID}/stat"), Ok(&stat_fixture("S", 777)))
-            .on_pidfd_open(PID, Err(errno));
-        // `stat_fixture` puts the process in group 1234.
-        let listed = members(&kernel, 1234);
-        if is_refusal {
-            let err = refused(listed, "an unopenable member lists nothing");
-            assert!(
-                crate::error::said(&err).contains("requires pidfd_open"),
-                "{errno}: {err:?}"
-            );
-            let crate::error::Error::Unsupported { op, .. } = &err else {
-                panic!("{errno}: {err:?}");
-            };
-            assert_eq!(op, &format!("listing process group 1234 at pid {PID}"), "{errno}");
-        } else {
-            let err = failed(listed, "an unopenable member lists nothing");
-            assert!(err.to_string().contains(&format!("pid {PID}")), "{errno}: {err}");
-        }
+        let kernel = kernel.on_pidfd_open(PID, Err(Errno::MFILE));
+        let why = unreadable(members(&kernel, 1234), "a member no descriptor was free for");
+        assert!(
+            crate::error::said(&why).contains(&format!("pid {PID}")),
+            "shown {shown}: {why:?}"
+        );
+        assert_eq!(first_os_code(&why), Some(libc::EMFILE), "shown {shown}: {why:?}");
     }
+}
+
+/// A pid that `/proc` does not show and `pidfd_open` finds free is no member. Mutant: "a gone pid is unreadable".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn members_excludes_a_pid_proc_does_not_show_whose_identity_read_finds_it_gone() {
+    let (kernel, _writer) = scan_cannot_read(libc::EPERM, Some(100));
+    let kernel = kernel
+        .on_process_group(PID, Ok(1234))
+        .on_pidfd_open(PID, Err(rustix::io::Errno::SRCH));
+    let listed = members(&kernel, 1234).expect("an exclusion, not an error");
+    assert!(listed.members.is_empty() && listed.unreadable.is_empty(), "{listed:?}");
+}
+
+/// The live group of `child`, whose `stat` `/proc` hides (`EPERM`, as `hidepid=1` does another user's), on a host
+/// whose pidfds have the inode `ino`, if any. Its group is the real one.
+#[cfg(target_os = "linux")]
+fn hidden_child(child: &StdChild, ino: Option<u64>) -> FakeKernel<'static> {
+    let pid = child.id();
+    FakeKernel::over(&HostKernel)
+        .on_read(&format!("{pid}/stat"), Err(libc::EPERM))
+        .on_pidfs_kept(Some(ino.is_some()))
+        .on_pidfs_ino(pid, Ok(ino))
+}
+
+/// A live member that `/proc` hides and that refuses the signal is named as a refuser where its pidfd tells its
+/// identity, and as unassessable before Linux 6.9: never a cleared group. Mutant: "a hidden pid is excluded" (the
+/// group is `Cleared` over a live member).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_hidden_member_that_refuses_the_signal_is_never_a_cleared_group() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+
+    let state = refused_sigterm_pass(&hidden_child(&child, Some(100)), pid);
+    assert!(
+        matches!(&state, Ok(GroupState::Refused { refused, unassessable })
+            if refused.len() == 1 && refused[0].0 == pid && unassessable.is_empty()),
+        "told by its pidfd: got {state:?}"
+    );
+
+    let state = refused_sigterm_pass(&hidden_child(&child, None), pid);
+    assert!(
+        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
+            && members[0].0 == pid
+            && first_os_code(&members[0].1) == Some(libc::EPERM)),
+        "with no identity: got {state:?}"
+    );
+}
+
+/// A member the listing cannot read keeps no other from its resend: the kill reaches every member that was read,
+/// and the group is `Unassessed`, naming the unreadable pid with its errno.
+///
+/// Mutants: the unreadable pid fails the listing, so no member is resent the kill; it is dropped, so the group is
+/// `Cleared`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_with_an_unreadable_pid_is_unassessed_after_the_kill_reaches_the_rest() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    // A number above the kernel's `PID_MAX_LIMIT` (4194304), so no process holds it.
+    const UNREADABLE: u32 = 2_000_000_000;
+
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pids(Ok(&[UNREADABLE, pid]))
+        .on_read(&format!("{UNREADABLE}/stat"), Err(libc::EMFILE))
+        .on_process_group(UNREADABLE, Ok(pid as i32))
+        .on_pidfd_open(UNREADABLE, Err(rustix::io::Errno::MFILE));
+    let mut killed = crate::containment::unix::KillReach::default();
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGKILL,
+        TO_THE_GROUP,
+        Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+        &mut killed,
+    );
+
+    let Ok(GroupState::Unassessed { members }) = &state else {
+        panic!("expected Unassessed, got {state:?}");
+    };
+    let [(unassessed, why)] = &members[..] else {
+        panic!("one unassessed pid: {members:?}");
+    };
+    assert_eq!(*unassessed, UNREADABLE);
+    assert_eq!(first_os_code(why), Some(libc::EMFILE), "{why:?}");
+    assert_eq!(
+        killed.members.iter().map(|id| id.pid()).collect::<Vec<_>>(),
+        [pid],
+        "the readable member was resent the kill"
+    );
 }
 
 // macOS: the group's listing and each member's read, as the kernel states them =====
