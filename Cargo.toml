@@ -99,8 +99,9 @@ static_assertions = "1"
 # - `Win32_System_TaskScheduler` (with `Win32_System_Ole` and `Win32_System_Variant`, which its `Connect` needs):
 #   only the `windows_elevation_routes` harness needs it, to ask the Task Scheduler COM API whether a probe's task
 #   is gone, rather than read a `schtasks` exit code.
-# - `Win32_System_Pipes`: only `pipe_tests.rs` needs it, for `PeekNamedPipe`, to show that the read it
-#   polls after completed synchronously.
+# - `Win32_System_Pipes`: `pipe_tests.rs` needs it, for `PeekNamedPipe`, to show that the read it
+#   polls after completed synchronously; and `pump_common_tests.rs`, for `DisconnectNamedPipe`, which makes a
+#   read fail after bytes were read.
 # - `Win32_Graphics_Gdi`: `RegisterClassW`/`WNDCLASSW`, for the window class of the test GUI process.
 # - `Win32_System_StationsAndDesktops`: `CreateDesktopW`, `SetThreadDesktop` and `CloseDesktop`, for the
 #   `WM_CLOSE` test of a desktop with no window; and `CreateWindowStationW`, `SetProcessWindowStation`,

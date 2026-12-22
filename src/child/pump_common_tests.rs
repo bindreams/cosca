@@ -3,7 +3,7 @@
 
 use std::io;
 
-use super::{merge, Finished, Pump};
+use super::{merge, Collected, Finished, Pump};
 use crate::error::Error;
 use crate::pipe::{PipeReader, PipeWriter};
 use crate::stdio::Fd;
@@ -151,6 +151,11 @@ fn kind<T>(result: io::Result<T>) -> Option<io::ErrorKind> {
     result.err().map(|e| e.kind())
 }
 
+/// What an output yielded, as one answer: its failure, else its bytes.
+pub(super) fn as_result(stream: Collected) -> io::Result<Vec<u8>> {
+    stream.error.map_or(Ok(stream.bytes), Err)
+}
+
 /// An end that cannot be made ready fails its own stream and no other, whichever of stdout and
 /// stderr it is.
 ///
@@ -159,14 +164,14 @@ fn kind<T>(result: io::Result<T>) -> Option<io::ErrorKind> {
 fn an_end_that_cannot_be_made_ready_fails_only_its_stream() {
     let (_child, stdin, stdout, _stderr) = ends();
     let finished = Pump::<(), ()>::assemble(stdin, &[], stdout, None, |_| Ok(()), |_| Err(refused())).finish();
-    assert_eq!(kind(finished.stdout), Some(io::ErrorKind::PermissionDenied));
-    assert!(finished.stderr.expect("stderr was not opened").is_empty());
+    assert_eq!(kind(as_result(finished.stdout)), Some(io::ErrorKind::PermissionDenied));
+    assert!(as_result(finished.stderr).expect("stderr was not opened").is_empty());
     assert!(finished.stdin.is_ok());
 
     let (_child, stdin, _stdout, stderr) = ends();
     let finished = Pump::<(), ()>::assemble(stdin, &[], None, stderr, |_| Ok(()), |_| Err(refused())).finish();
-    assert_eq!(kind(finished.stderr), Some(io::ErrorKind::PermissionDenied));
-    assert!(finished.stdout.expect("stdout was not opened").is_empty());
+    assert_eq!(kind(as_result(finished.stderr)), Some(io::ErrorKind::PermissionDenied));
+    assert!(as_result(finished.stdout).expect("stdout was not opened").is_empty());
     assert!(finished.stdin.is_ok());
 }
 
@@ -180,20 +185,67 @@ fn a_stdin_that_cannot_be_made_ready_fails_the_stdin_stream() {
     assert!(pump.feed.is_none());
     let finished = pump.finish();
     assert_eq!(kind(finished.stdin), Some(io::ErrorKind::PermissionDenied));
-    assert!(finished.stdout.is_ok() && finished.stderr.is_ok());
+    assert!(finished.stdout.error.is_none() && finished.stderr.error.is_none());
+}
+
+/// A loopback connection whose peer, once dropped, resets it (`SO_LINGER` 0): a read of the first end then
+/// fails as `ECONNRESET`.
+#[cfg(unix)]
+fn resettable() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let end = std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (peer, _) = listener.accept().expect("accept");
+    rustix::net::sockopt::set_socket_linger(&peer, Some(std::time::Duration::ZERO)).expect("linger");
+    (end, peer)
+}
+
+/// An end that holds `bytes` and, once the closure has run, fails its next read: Unix, a reset connection;
+/// Windows, a pipe whose server end is disconnected (`ERROR_PIPE_NOT_CONNECTED`, which is not its EOF).
+pub(super) fn fails_after(bytes: &[u8]) -> (PipeReader, Box<dyn FnOnce()>) {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        let (end, mut peer) = resettable();
+        peer.write_all(bytes).expect("write");
+        // A reset discards what has not arrived.
+        let mut arrived = vec![0; bytes.len()];
+        while end.peek(&mut arrived).expect("peek") < bytes.len() {}
+        (
+            PipeReader::from(std::os::fd::OwnedFd::from(end)),
+            Box::new(move || drop(peer)),
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Pipes::DisconnectNamedPipe;
+
+        let (theirs, ours) = crate::pipe::child_pipe(crate::stdio::Direction::Out).expect("pipe");
+        let crate::pipe::ParentEnd::Reader(ours) = ours else {
+            unreachable!("an Out pipe has a reader")
+        };
+        // Our end is the pipe's server.
+        let server = ours.as_handle().try_clone_to_owned().expect("duplicate our end");
+        let mut theirs = std::fs::File::from(theirs);
+        theirs.write_all(bytes).expect("write");
+        let fail = move || {
+            // SAFETY: the handle is the duplicate the closure owns.
+            unsafe { DisconnectNamedPipe(HANDLE(server.as_raw_handle())) }.expect("disconnect");
+            drop(theirs);
+        };
+        (ours, Box::new(fail))
+    }
 }
 
 /// An end whose reads fail, for the stdout of a pump, and the stdin end the child keeps: Unix, a
-/// loopback connection whose peer closed with `SO_LINGER` 0, a reset that `poll` reports readable
-/// and `read` fails as `ECONNRESET`; Windows, the child's own stdin writer, which `ReadFile` refuses
-/// as access denied.
-fn unreadable(stdin: Option<PipeWriter>) -> (Option<PipeWriter>, PipeReader) {
+/// connection already reset, which `poll` reports readable; Windows, the child's own stdin writer, which
+/// `ReadFile` refuses as access denied.
+pub(super) fn unreadable(stdin: Option<PipeWriter>) -> (Option<PipeWriter>, PipeReader) {
     #[cfg(unix)]
     {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let end = std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-        let (peer, _) = listener.accept().expect("accept");
-        rustix::net::sockopt::set_socket_linger(&peer, Some(std::time::Duration::ZERO)).expect("linger");
+        let (end, peer) = resettable();
         drop(peer);
         (stdin, PipeReader::from(std::os::fd::OwnedFd::from(end)))
     }
@@ -213,11 +265,11 @@ fn a_read_the_loop_gets_an_error_from_fails_its_stream_and_keeps_the_others_byte
     let mut child = shell("echo keep >&2", "echo keep>&2");
     let (stdin, bad) = unreadable(child.take_stdin_writer());
     let mut pump = Pump::new(stdin, &[], Some(bad), child.take_reader(Fd::STDERR));
-    pump.run().expect("a read error does not fail the loop");
+    pump.run(None).expect("a read error does not fail the loop");
     let finished = pump.finish();
-    assert!(finished.stdout.is_err(), "stdout's read error is its own");
+    assert!(finished.stdout.error.is_some(), "stdout's read error is its own");
     assert_eq!(
-        finished.stderr.expect("stderr"),
+        as_result(finished.stderr).expect("stderr"),
         if cfg!(windows) {
             &b"keep\r\n"[..]
         } else {
@@ -241,30 +293,42 @@ fn a_read_error_fails_its_stream_and_keeps_the_others_bytes() {
     assert!(pump.stderr.collected.took(Ok(3), b"abc"));
     assert!(!pump.stdout.collected.took(Err(reset()), &[]));
     let finished = pump.finish();
-    assert_eq!(kind(finished.stdout), Some(io::ErrorKind::ConnectionReset));
-    assert_eq!(finished.stderr.expect("stderr"), b"abc");
+    assert_eq!(kind(as_result(finished.stdout)), Some(io::ErrorKind::ConnectionReset));
+    assert_eq!(as_result(finished.stderr).expect("stderr"), b"abc");
 
     let (_child, stdin, stdout, stderr) = ends();
     let mut pump = Pump::<(), ()>::assemble(stdin, &[], stdout, stderr, |_| Ok(()), |_| Ok(()));
     assert!(pump.stdout.collected.took(Ok(3), b"abc"));
     assert!(!pump.stderr.collected.took(Err(reset()), &[]));
     let finished = pump.finish();
-    assert_eq!(kind(finished.stderr), Some(io::ErrorKind::ConnectionReset));
-    assert_eq!(finished.stdout.expect("stdout"), b"abc");
+    assert_eq!(kind(as_result(finished.stderr)), Some(io::ErrorKind::ConnectionReset));
+    assert_eq!(as_result(finished.stdout).expect("stdout"), b"abc");
 }
 
 // Precedence of the merge -----
 
-fn exit_zero() -> std::process::ExitStatus {
+fn exit_zero() -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
     use std::os::windows::process::ExitStatusExt;
-    std::process::ExitStatus::from_raw(0)
+    Some(std::process::ExitStatus::from_raw(0))
 }
 
 fn finished(stdin: io::Result<()>, stdout: io::Result<Vec<u8>>, stderr: io::Result<Vec<u8>>) -> Finished {
-    Finished { stdin, stdout, stderr }
+    let collected = |stream: io::Result<Vec<u8>>| match stream {
+        Ok(bytes) => Collected { bytes, error: None },
+        Err(e) => Collected {
+            bytes: Vec::new(),
+            error: Some(e),
+        },
+    };
+    Finished {
+        input: super::InputProgress::default(),
+        stdin,
+        stdout: collected(stdout),
+        stderr: collected(stderr),
+    }
 }
 
 fn failed(kind: io::ErrorKind) -> io::Error {
@@ -401,7 +465,8 @@ fn a_stream_failure_after_a_successful_exit_is_returned_and_none_returns_the_byt
         None,
         finished(Ok(()), Ok(b"out".to_vec()), Ok(b"err".to_vec())),
     )
-    .expect("nothing failed");
+    .expect("nothing failed")
+    .without_deadline();
     assert!(out.status.success());
     assert_eq!((out.stdout, out.stderr), (b"out".to_vec(), b"err".to_vec()));
 }

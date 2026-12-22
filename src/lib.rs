@@ -445,6 +445,31 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
+/// How a [`Child::communicate_timeout`] ended.
+#[derive(Debug)]
+#[must_use = "a timed-out call has only part of the output, and the child runs on"]
+pub enum CommunicateOutcome {
+    /// The child exited and its pipes ended before the deadline: the whole output.
+    Finished(Output),
+    /// The deadline passed first. The child was not touched.
+    TimedOut(PartialOutput),
+}
+
+/// What a [`Child::communicate_timeout`] had moved when its deadline passed. Nothing is lost: output not here
+/// is left in the pipe for the next call.
+#[derive(Debug)]
+pub struct PartialOutput {
+    /// What was read of stdout by this call.
+    pub stdout: Vec<u8>,
+    /// What was read of stderr by this call.
+    pub stderr: Vec<u8>,
+    /// How many bytes of the input went into the child's stdin pipe.
+    pub written: usize,
+    /// Whether stdin is still open, so that the next call can take the rest of the input. `false` once all of
+    /// the input was written, when the child stopped reading, and when the call was given no input.
+    pub stdin_open: bool,
+}
+
 /// Start building a command from an argument vector.
 pub fn run<I, S>(args: I) -> Command
 where

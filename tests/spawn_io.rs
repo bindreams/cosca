@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use cosca::{Fd, Stdio};
+use cosca::{CommunicateOutcome, Fd, Stdio};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -391,6 +391,54 @@ fn a_grandchild_holding_stdout_keeps_communicate_waiting() {
     let out = child.communicate(None).expect("communicate");
     assert!(out.status.success());
     assert_eq!(out.stdout, b"early\nlate\n");
+}
+
+/// `communicate` to the end, in calls of zero and then of 1 ms: each goes on where the last one stopped. Also
+/// how many of them timed out.
+fn communicate_in_short_calls(mut child: cosca::Child, input: &[u8]) -> (cosca::Output, usize) {
+    let (mut rest, mut stdin_open) = (input, true);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut cuts = 0;
+    loop {
+        let timeout = std::time::Duration::from_millis(if cuts == 0 { 0 } else { 1 });
+        match child
+            .communicate_timeout(stdin_open.then_some(rest), timeout)
+            .expect("communicate_timeout")
+        {
+            CommunicateOutcome::Finished(last) => {
+                stdout.extend(last.stdout);
+                stderr.extend(last.stderr);
+                let output = cosca::Output {
+                    status: last.status,
+                    stdout,
+                    stderr,
+                };
+                return (output, cuts);
+            }
+            CommunicateOutcome::TimedOut(partial) => {
+                cuts += 1;
+                stdout.extend(partial.stdout);
+                stderr.extend(partial.stderr);
+                rest = &rest[partial.written..];
+                stdin_open = partial.stdin_open;
+            }
+        }
+    }
+}
+
+/// However often the deadline cuts the call, every byte goes in once and comes out once, in order. Where
+/// the cuts fall differs from run to run, and the outcome does not depend on it. The first call is a zero
+/// poll, and the input is larger than the pipes, so one cut at least is certain.
+///
+/// Mutants: a cut loses or repeats bytes, or closes a pipe; the deadline is ignored.
+#[skuld::test]
+fn calls_cut_short_lose_and_repeat_nothing() {
+    let input = common::test_pattern::pattern_bytes(4 << 20);
+    let (out, cuts) = communicate_in_short_calls(testbin_child(&["tee-both"]), &input);
+    assert!(cuts > 0, "no call was cut");
+    assert!(out.status.success());
+    assert!(out.stdout == input, "stdout");
+    assert!(out.stderr == input, "stderr");
 }
 
 #[skuld::test]

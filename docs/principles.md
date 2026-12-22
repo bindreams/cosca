@@ -86,12 +86,12 @@ that exits only after another wait returned would queue behind it for ever on a 
 A public async call that waits asks for what it needs of the runtime at its entry, before its first look,
 signal or kill and before its program starts (`require_drivers` in [`wait.rs`](../src/tokio/wait.rs)), so
 a wrong runtime fails every such call before it does anything. On Unix that is the IO and the time driver.
-On Windows it is the IO driver for a call that uses the child's pipes (`output`, `read`, `communicate`), a
-runtime for one that watches a Job drain, also for one look, or whose stop can start the console-event
-proxy, and nothing for the wait for an exit. A call given a zero duration that makes no other wait looks
-once and starts no proxy, so it needs no driver, and no runtime but for that drain look. Outside any
-runtime a call that spawns answers with its spawn's typed error, and any other that needs a driver or the
-runtime panics as tokio does.
+On Windows it is a runtime for a call that watches a Job drain, also for one look, or whose stop can start
+the console-event proxy, and nothing for the wait for an exit or for the child's pipes (`output`, `read`,
+`communicate` and `communicate_timeout`), which are waited on through the OS. A call given a zero duration
+that makes no other wait looks once and starts no proxy, so it needs no driver, and no runtime but for
+that drain look. Outside any runtime a call that spawns answers with its spawn's typed error, and any
+other that needs a driver or the runtime panics as tokio does.
 
 Unix registers the wait with the reactor. Windows registers the wait with the OS's wait pool
 (`RegisterWaitForSingleObject`, as tokio's own child wait does, in
@@ -363,7 +363,8 @@ only as a failure bound, whose expiry fails the test or reports an error, like a
 `terminate-after` ([`.config/nextest.toml`](../.config/nextest.toml)); library code sets none on
 work cosca controls. A timeout a caller passes to cosca is the caller's policy: cosca honours it,
 re-reads state at expiry and reports what it finds (`wait_timeout` returns `Ok(None)` (`Ok(false)`
-on `Process`), `wait_tree_timeout` returns `MembersRemain`, `graceful_shutdown`'s grace
+on `Process`), `wait_tree_timeout` returns `MembersRemain`, `communicate_timeout` returns
+`TimedOut` with what it moved, `graceful_shutdown`'s grace
 escalates to a kill, `graceful_shutdown_tree_timeout` answers `TimedOut` naming what it did not see exit). A test fails its stated mutant by an assertion; the suite's `slow-timeout` is a
 fire alarm, never the failure bound. A backoff that re-checks a deterministic condition, with no cap, is fine. No
 arbitrary retry or loop caps. A test child kept alive is a held child, never a `sleep` or `ping`: use
@@ -508,7 +509,7 @@ step consistent with these principles.
 
 ## 13. A deadline is never early, and never late by its own choice
 
-Every caller-supplied deadline cosca accepts (for example `wait_timeout`, `wait_tree_timeout`,
+Every caller-supplied deadline cosca accepts (for example `wait_timeout`, `wait_tree_timeout`, `communicate_timeout`,
 `terminate_timeout`, `graceful_shutdown`'s grace, `graceful_shutdown_timeout` and `graceful_shutdown_tree_timeout`)
 gets exactly two promises, both checked against a monotonic clock:
 

@@ -50,6 +50,62 @@ fn fixture_communicate_under_a_nproc_limit() {
     assert_eq!(out.stderr, b"done\n");
 }
 
+// A failed poll =====
+
+/// A wait for the streams that fails is the call's answer at once: the pipes are closed, and the exit is not
+/// waited for. The failure is the kernel's: `poll` refuses more descriptors than `RLIMIT_NOFILE` allows.
+/// Runs in a re-exec'd child, since the limit is process-wide.
+///
+/// Mutant: the exit is waited for after the failed poll (the root is looked at).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_failed_poll_fails_the_call_without_waiting_for_the_exit() {
+    crate::test_child::run_fixture(crate::test_child::fixture_path!(
+        fixture_communicate_with_a_refused_poll
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn fixture_communicate_with_a_refused_poll() {
+    use std::io::Write as _;
+
+    use super::pump_timeout_tests::{child_with_held_ends, root_exiting_after, FAR};
+
+    if !crate::test_child::is_fixture_reexec() {
+        return;
+    }
+    for timeout in [None, Some(FAR)] {
+        let root = root_exiting_after(1);
+        let (mut child, mut held) = child_with_held_ends(&root);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads and lowers this fixture process's own soft descriptor limit.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0, "read the limit");
+            let none = libc::rlimit { rlim_cur: 0, ..limit };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &none), 0, "lower the limit");
+        }
+        let answer = match timeout {
+            None => child.communicate(None).map(drop),
+            Some(timeout) => child.communicate_timeout(None, timeout).map(drop),
+        };
+        // SAFETY: restores the limit just read.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0, "restore");
+
+        assert_eq!(root.looks(), 0, "{timeout:?}: the exit was waited for");
+        let error = answer.expect_err("poll is refused");
+        assert!(
+            matches!(&error, crate::error::Error::Io(e) if e.raw_os_error() == Some(libc::EINVAL)),
+            "{timeout:?}: {error:?}"
+        );
+        let write = held.stdout.write(b"x").expect_err("our end is closed");
+        assert_eq!(write.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+}
+
 // SIGPIPE =====
 
 /// A host whose `SIGPIPE` disposition is the default (a C host, a cdylib, `-Zon-broken-pipe=kill`)

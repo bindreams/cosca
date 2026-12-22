@@ -1337,3 +1337,50 @@ fn main() {
     runner.require_known_labels();
     runner.run()
 }
+
+/// The async twin of `calls_cut_short_lose_and_repeat_nothing`: however often the deadline cuts the call, every
+/// byte goes in once and comes out once, in order. The first call is a zero poll, and the input is larger than
+/// the pipes, so one cut at least is certain.
+///
+/// Mutants: a cut loses or repeats bytes, or closes a pipe; the deadline is ignored.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn async_calls_cut_short_lose_and_repeat_nothing() {
+    use cosca::{CommunicateOutcome, Stdio};
+
+    let input = common::test_pattern::pattern_bytes(4 << 20);
+    let mut cmd = common::tokio_command(common::Console::Hidden);
+    cmd.executable(common::testbin()).args(["cosca_testbin", "tee-both"]);
+    cmd.stdin(Stdio::pipe()).expect("stdin");
+    cmd.stdout(Stdio::pipe()).expect("stdout");
+    cmd.stderr(Stdio::pipe()).expect("stderr");
+    let mut child = cmd.spawn().await.expect("spawn");
+    let (mut rest, mut stdin_open) = (&input[..], true);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut cuts = 0;
+    let status = loop {
+        let timeout = std::time::Duration::from_millis(if cuts == 0 { 0 } else { 1 });
+        match child
+            .communicate_timeout(stdin_open.then(|| rest.to_vec()), timeout)
+            .await
+            .expect("communicate_timeout")
+        {
+            CommunicateOutcome::Finished(last) => {
+                stdout.extend(last.stdout);
+                stderr.extend(last.stderr);
+                break last.status;
+            }
+            CommunicateOutcome::TimedOut(partial) => {
+                cuts += 1;
+                stdout.extend(partial.stdout);
+                stderr.extend(partial.stderr);
+                rest = &rest[partial.written..];
+                stdin_open = partial.stdin_open;
+            }
+        }
+    };
+    assert!(cuts > 0, "no call was cut");
+    assert!(status.success());
+    assert!(stdout == input, "stdout");
+    assert!(stderr == input, "stderr");
+}

@@ -20,8 +20,8 @@ use std::process::Stdio;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::NtOpenFile;
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NOT_FOUND, HANDLE, NTSTATUS, UNICODE_STRING,
-    WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, HANDLE,
+    NTSTATUS, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
@@ -49,7 +49,7 @@ const FILE_PIPE_BYTE_STREAM_TYPE: u32 = 0;
 const FILE_PIPE_BYTE_STREAM_MODE: u32 = 0;
 const FILE_PIPE_QUEUE_OPERATION: u32 = 0;
 /// A 64 KiB pipe capacity is the same as a typical Linux default.
-const PIPE_BUFFER_CAPACITY: u32 = 64 * 1024;
+pub(crate) const PIPE_BUFFER_CAPACITY: u32 = 64 * 1024;
 /// The pipe filesystem's directory, where an unnamed pipe is created.
 const PIPE_DIRECTORY: &str = r"\Device\NamedPipe\";
 
@@ -126,7 +126,13 @@ fn nt_pipe(ours_readable: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let status = unsafe {
         NtCreateNamedPipeFile(
             &mut ours,
-            SYNCHRONIZE | if ours_readable { GENERIC_READ } else { GENERIC_WRITE },
+            // A writer reads its room in the pipe ([`write_room`]).
+            SYNCHRONIZE
+                | if ours_readable {
+                    GENERIC_READ
+                } else {
+                    GENERIC_WRITE | FILE_READ_ATTRIBUTES
+                },
             &attributes,
             &mut io_status,
             if ours_readable {
@@ -231,6 +237,35 @@ pub(crate) fn is_overlapped(handle: BorrowedHandle<'_>) -> io::Result<bool> {
         return Err(nt_io_error(status));
     }
     Ok(mode.Mode & FILE_SYNCHRONOUS_IO_MASK == 0)
+}
+
+/// The buffer quota not yet used on `handle`, the parent's writer of a pipe [`child_pipe`] made. A read the
+/// other end has waiting is charged against it: with a 64 KiB read waiting it is 0. So it is a lower bound on
+/// what a write completes at once: a write of no more completes inside its call. Fails with access denied on
+/// an end opened without `FILE_READ_ATTRIBUTES`.
+pub(crate) fn write_room(handle: BorrowedHandle<'_>) -> io::Result<usize> {
+    use windows::Wdk::Storage::FileSystem::{
+        FilePipeLocalInformation, NtQueryInformationFile, FILE_PIPE_LOCAL_INFORMATION,
+    };
+
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let mut info = FILE_PIPE_LOCAL_INFORMATION::default();
+    // SAFETY: the handle is live for the call; `info` is the buffer the class describes.
+    let status = unsafe {
+        NtQueryInformationFile(
+            HANDLE(handle.as_raw_handle()),
+            &mut io_status,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
+            FilePipeLocalInformation,
+        )
+    };
+    if status.is_err() {
+        return Err(nt_io_error(status));
+    }
+    // Not `OutboundQuota - ReadDataAvailable`: on this end `ReadDataAvailable` counts the other direction,
+    // which is always empty.
+    Ok(info.WriteQuotaAvailable as usize)
 }
 
 impl Handle {
@@ -363,11 +398,25 @@ impl<S: BorrowMut<OVERLAPPED> + Default> Operation<S> {
     }
 }
 
+// SAFETY: the raw handles are values that any thread may use: `handle` names an end the operation's owner keeps
+// open, and the `OVERLAPPED`, in its own box, is the kernel's while the operation is pending and only this value's
+// otherwise. Moving the value to another thread moves neither. What the thread that started an operation does
+// at its end, Windows cancelling it, ends the operation as a `stop` does (`finish_unless_cancelled`). That loses
+// nothing only under `communicate`'s write rule (`Pump::issue`): the one write that can be pending is a 1-byte wait
+// for room, read whole or not at all.
+unsafe impl Send for Operation<Box<OVERLAPPED>> {}
+
 impl<S: BorrowMut<OVERLAPPED>> Operation<S> {
     /// The event that fires when the operation completes. It is the event itself, the handle to wait
     /// on: the one in the `OVERLAPPED` has its low bit set.
     pub(crate) fn event(&self) -> HANDLE {
         HANDLE(self.event.as_raw_handle())
+    }
+
+    /// [`event`](Self::event), borrowed.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn event_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.event.as_handle()
     }
 
     /// Starts one `ReadFile` of up to `u32::MAX` bytes of `buf` on `handle`.
@@ -456,36 +505,52 @@ impl<S: BorrowMut<OVERLAPPED>> Operation<S> {
             }
         }
     }
+
+    /// [`finish`](Self::finish), with `None` for an operation that was cancelled. That is the answer of a
+    /// [`stop`](Self::stop), and of the end of the thread that started the operation: Windows then cancels what
+    /// it has pending.
+    ///
+    /// A read that was cancelled took nothing from the pipe. A write that was cancelled reports no bytes, also
+    /// when the other end read some of them.
+    pub(crate) fn finish_unless_cancelled(&mut self) -> Option<io::Result<usize>> {
+        match self.finish() {
+            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED.0 as i32) => None,
+            ended => Some(ended),
+        }
+    }
+
+    /// Whether no operation is under way and none has a result to read.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.state == State::Idle
+    }
+
+    /// Ends the operation now, if there is one: the result it completed with, or `None` if the cancel ended
+    /// it. A pending one is cancelled, and the kernel waited for to let go of its buffer. The cancel and the
+    /// wait are the abortable steps (see [`abort_with_buffer_in_kernel`]).
+    pub(crate) fn stop(&mut self) -> Option<io::Result<usize>> {
+        if self.state == State::Idle {
+            return None;
+        }
+        if self.state == State::Pending {
+            // SAFETY: cancels this operation's own `OVERLAPPED`, started on `handle`, which is open by
+            // the contract of `read` and `write`.
+            if let Err(e) = unsafe { CancelIoEx(self.handle, Some(self.overlapped.borrow())) } {
+                // `ERROR_NOT_FOUND`: the operation completed first. Any other error leaves the kernel
+                // with the buffer, and unwinding would free it.
+                if e.code() != windows::core::HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+                    abort_with_buffer_in_kernel(&format!("cancelling a pipe operation ({})", crate::error::Report(&e)));
+                }
+            }
+            wait_or_abort(self.event());
+        }
+        self.finish_unless_cancelled()
+    }
 }
 
-/// Cancels the operation if it is pending and waits for the kernel to let go of its buffer, whatever
-/// the operation ended with; does nothing if it is idle. The cancel and the wait are the abortable
-/// steps (see [`abort_with_buffer_in_kernel`]); the operation's own status is not read as a failure
-/// (it is `ERROR_OPERATION_ABORTED` after a cancel).
+/// [`stop`](Operation::stop): the result, if there is one, has no reader.
 impl<S: BorrowMut<OVERLAPPED>> Drop for Operation<S> {
     fn drop(&mut self) {
-        match self.state {
-            State::Idle => return,
-            State::Completed => {
-                self.state = State::Idle;
-                return;
-            }
-            State::Pending => {}
-        }
-        // SAFETY: cancels this operation's own `OVERLAPPED`, started on `handle`, which is open by
-        // the contract of `read` and `write`.
-        if let Err(e) = unsafe { CancelIoEx(self.handle, Some(self.overlapped.borrow())) } {
-            // `ERROR_NOT_FOUND`: the operation completed first. Any other error leaves the kernel
-            // with the buffer, and unwinding would free it.
-            if e.code() != windows::core::HRESULT::from_win32(ERROR_NOT_FOUND.0) {
-                abort_with_buffer_in_kernel(&format!("cancelling a pipe operation ({})", crate::error::Report(&e)));
-            }
-        }
-        wait_or_abort(self.event());
-        let mut moved = 0u32;
-        // SAFETY: the event fired, so the operation is over; it does not wait.
-        unsafe { GetOverlappedResult(self.handle, self.overlapped.borrow(), &mut moved, false) }.ok();
-        self.state = State::Idle;
+        _ = self.stop();
     }
 }
 

@@ -48,10 +48,8 @@ pub(crate) fn to_real_clock(deadline: Option<std::time::Instant>) -> Option<std:
 /// [`require_drivers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitKind {
-    /// The exit of one or more processes.
+    /// The exit of one or more processes, also with a child's pipes.
     Exit,
-    /// A child's exit, and its pipes.
-    ExitAndPipes,
     /// The drain of a tree with a [`DrainEdge`](crate::containment::drain_edge::DrainEdge).
     Drain,
     /// One look at that drain.
@@ -80,7 +78,7 @@ pub(crate) enum WaitKind {
 #[track_caller]
 pub(crate) fn require_drivers(kind: WaitKind) {
     match kind {
-        WaitKind::Exit | WaitKind::ExitAndPipes | WaitKind::Drain => {
+        WaitKind::Exit | WaitKind::Drain => {
             require_io_driver();
             #[expect(
                 clippy::disallowed_methods,
@@ -94,15 +92,14 @@ pub(crate) fn require_drivers(kind: WaitKind) {
     }
 }
 
-/// On Windows an exit is awaited through the OS's registered waits, which need nothing of tokio. The pipes are
-/// the reactor's. A drain, also one look at it, can need the blocking pool for the snapshot of a Job's members,
-/// and the proxy is spawned there.
+/// On Windows an exit is awaited through the OS's registered waits, and so are a child's pipes; neither needs
+/// anything of tokio. A drain, also one look at it, can need the blocking pool for the snapshot of a Job's
+/// members, and the proxy is spawned there.
 #[cfg(windows)]
 #[track_caller]
 pub(crate) fn require_drivers(kind: WaitKind) {
     match kind {
         WaitKind::Exit => {}
-        WaitKind::ExitAndPipes => require_io_driver(),
         WaitKind::Drain | WaitKind::DrainLook | WaitKind::Proxy => drop(::tokio::runtime::Handle::current()),
     }
 }
@@ -142,20 +139,6 @@ fn require_io_driver() {
     // The OS refuses descriptor -1 with `EBADF`; `try_with_interest` (tokio 1.37) leaves nothing registered.
     let refused = ::tokio::io::unix::AsyncFd::try_with_interest(NoDescriptor, ::tokio::io::Interest::READABLE);
     debug_assert!(refused.is_err(), "the reactor registered descriptor -1");
-}
-
-/// The Unix function's twin, through the registration of a pipe end ([`stdio`](crate::tokio::stdio)).
-#[cfg(windows)]
-#[track_caller]
-fn require_io_driver() {
-    use ::tokio::net::windows::named_pipe::NamedPipeServer;
-    use windows::Win32::System::Threading::GetCurrentProcess;
-
-    // SAFETY: `GetCurrentProcess` has no preconditions. `from_raw_handle` takes over a handle nobody else owns:
-    // this one is a constant that names no table entry, and closing it has no effect. No I/O is issued on it:
-    // a completion port refuses it (`ERROR_INVALID_PARAMETER`), so no pipe is made.
-    let refused = unsafe { NamedPipeServer::from_raw_handle(GetCurrentProcess().0) };
-    debug_assert!(refused.is_err(), "the reactor registered a process as a pipe");
 }
 
 /// The ONLY place a bounded async wait is armed: `tokio::time::timeout_at(at, fut)`, with the

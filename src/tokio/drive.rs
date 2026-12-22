@@ -45,7 +45,7 @@ pub(crate) async fn exited_until(p: &dyn OsProcess, deadline: Option<std::time::
 /// `timeout` as an absolute deadline, fixed up front so no wake extends the total wait. On Unix it
 /// is on tokio's clock, which the timer measures; on Windows on the real clock, which the registered
 /// wait measures.
-fn absolute(timeout: Option<Duration>) -> Option<std::time::Instant> {
+pub(crate) fn absolute(timeout: Option<Duration>) -> Option<std::time::Instant> {
     #[cfg(unix)]
     return timeout.and_then(crate::tokio::wait::deadline_from);
     #[cfg(windows)]
@@ -120,7 +120,7 @@ async fn pause(_step: Duration, _deadline: Option<std::time::Instant>) {
 }
 
 /// The time left to `deadline` on the clock this platform's wait runs on.
-fn remaining(deadline: Option<std::time::Instant>) -> Option<Duration> {
+pub(crate) fn remaining(deadline: Option<std::time::Instant>) -> Option<Duration> {
     #[cfg(unix)]
     return crate::wait::remaining_at(deadline, crate::tokio::wait::tokio_now());
     #[cfg(windows)]

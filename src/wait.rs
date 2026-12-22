@@ -400,7 +400,7 @@ const WIN32_INFINITE: u32 = u32::MAX;
 /// interval is less than the resolution of the system clock, the wait may time out in less than
 /// the specified length of time", so even an unclamped, ceiled wait can return early; the clamp
 /// is a second, independent way for a wait to undershoot. Every site therefore rechecks the real
-/// deadline after each `WAIT_TIMEOUT` and re-arms, which `wait_until` does for all of them.
+/// deadline after each `WAIT_TIMEOUT` and re-arms, which `rearm_until` does for all of them.
 ///
 /// [Wait Functions and Time-out Intervals]: https://learn.microsoft.com/en-us/windows/win32/sync/wait-functions
 #[cfg_attr(
@@ -436,13 +436,6 @@ pub(crate) fn win32_timeout_ms(remaining: Option<Duration>) -> u32 {
 ///
 /// Owns the frozen-clock advance: a round must not advance it itself. Under a frozen clock a
 /// round that follows one with no advance panics (`test_clock::RoundCheck`).
-#[cfg_attr(
-    not(any(test, target_os = "linux", windows)),
-    allow(
-        dead_code,
-        reason = "called only by the Windows `wait_until` and the Linux holder's poll; macOS blocks on kqueue"
-    )
-)]
 pub(crate) fn rearm_until<T, E>(
     deadline: Option<Instant>,
     mut round: impl FnMut(Option<Duration>) -> Result<Option<T>, E>,
@@ -476,6 +469,33 @@ pub(crate) fn any_ready_now(fds: &mut [rustix::event::PollFd<'_>]) -> Result<boo
 #[cfg(unix)]
 pub(crate) fn poll_ready(fds: &mut [rustix::event::PollFd<'_>]) -> Result<(), rustix::io::Errno> {
     rustix::io::retry_on_intr(|| rustix::event::poll(fds, None)).map(|_| ())
+}
+
+/// `poll(2)` takes its timeout as an `int` of milliseconds; where there is no `ppoll` (macOS) rustix
+/// turns a longer `Timespec` into `EINVAL` before the call.
+#[cfg(unix)]
+pub(crate) const MAX_POLL_BLOCK: Duration = Duration::from_millis(i32::MAX as u64);
+
+/// One `poll` of `fds` for up to `remaining` (`None`: for ever), one round of [`rearm_until`]: whether one
+/// has an event. `false` is no proof that the time has passed: a signal ends the round too, and a long one is
+/// cut to [`MAX_POLL_BLOCK`].
+#[cfg(unix)]
+pub(crate) fn poll_within(
+    fds: &mut [rustix::event::PollFd<'_>],
+    remaining: Option<Duration>,
+) -> Result<bool, rustix::io::Errno> {
+    let armed = remaining.map(|d| d.min(MAX_POLL_BLOCK));
+    #[cfg(test)]
+    block_probe::blocking(armed, block_probe::WaitObject::Fd(std::os::fd::AsFd::as_fd(&fds[0])));
+    let timeout = armed.map(|d| rustix::event::Timespec {
+        tv_sec: d.as_secs() as i64,
+        tv_nsec: d.subsec_nanos() as _,
+    });
+    match rustix::event::poll(fds, timeout.as_ref()) {
+        Ok(ready) => Ok(ready > 0),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Run `wait` (one Win32 wait, armed with the `ms` it is given) until it returns something other

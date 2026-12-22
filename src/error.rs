@@ -406,6 +406,15 @@ pub enum Error {
         members: Vec<crate::identity::ProcessId>,
         source: Option<Arc<Error>>,
     },
+    /// The deadline of a [`Child::communicate_timeout`](crate::Child::communicate_timeout) (or its `tokio`
+    /// twin) passed, and one or more of its streams had failed. `partial` is what the call moved, exactly as
+    /// [`CommunicateOutcome::TimedOut`](crate::CommunicateOutcome::TimedOut)'s, with what a failed output gave
+    /// before it failed, and the pipes still open stay with the handle, so a next call goes on from there.
+    /// `source` is the streams' failures, each naming its stream (`stdout: ...`).
+    Communicate {
+        partial: crate::PartialOutput,
+        source: Arc<Error>,
+    },
     /// A tree-walk kill killed what it could and left members running, one or more. Each of `members`
     /// is an [`Error::MemberNotKilled`], in the order the walk found them. `others` holds the call's
     /// failures besides the members left, none of which names a process: a walk that could not be made,
@@ -561,6 +570,7 @@ impl std::fmt::Display for Error {
                 write!(f, "could not determine the target process's state: {detail}")
             }
             Error::TimedOut { detail, .. } => write!(f, "the timeout the call was given ran out: {detail}"),
+            Error::Communicate { .. } => f.write_str("a stream of communicate failed before its deadline passed"),
             Error::MembersLeft { members, .. } => match members.iter().len() {
                 1 => f.write_str("1 member of the tree was left running"),
                 n => write!(f, "{n} members of the tree were left running"),
@@ -613,6 +623,7 @@ impl std::error::Error for Error {
             | Error::IdentityRecord { source, .. } => source.as_deref().map(|source| source as _),
             Error::NoConsole { .. } => None,
             Error::MemberNotKilled { source, .. }
+            | Error::Communicate { source, .. }
             | Error::NotThreadGroupLeader { source, .. }
             | Error::MayHaveStarted { source, .. } => Some(&**source),
             Error::MembersLeft { members: failures, .. } | Error::Several(failures) => Some(&**failures.first()),
@@ -1219,6 +1230,10 @@ impl Error {
                 pid,
                 source: joined(Some(source), peers),
             },
+            Error::Communicate { partial, source } => Error::Communicate {
+                partial,
+                source: joined(Some(source), peers),
+            },
             Error::NotThreadGroupLeader { pid, detail, source } => Error::NotThreadGroupLeader {
                 pid,
                 detail,
@@ -1343,7 +1358,7 @@ impl Error {
     /// This error with `note` added, variant and kind kept. A variant with a `detail` gets the note
     /// after it; an [`Error::Io`] gets an [`io_context`] layer, so the OS code stays findable. A
     /// spawn's own account of its child belongs in `MayHaveStarted.detail`, not a note. A compound
-    /// error ([`Error::MemberNotKilled`], [`Error::MembersLeft`], [`Error::Several`]) has no
+    /// error ([`Error::MemberNotKilled`], [`Error::MembersLeft`], [`Error::Several`], [`Error::Communicate`]) has no
     /// `detail`: it is asserted in debug never to be given a note.
     pub(crate) fn with_note(self, note: &str) -> Error {
         let append = |detail: String| format!("{detail}; {note}");
@@ -1383,7 +1398,10 @@ impl Error {
                 members,
                 source,
             },
-            compound @ (Error::MemberNotKilled { .. } | Error::MembersLeft { .. } | Error::Several(_)) => {
+            compound @ (Error::MemberNotKilled { .. }
+            | Error::MembersLeft { .. }
+            | Error::Several(_)
+            | Error::Communicate { .. }) => {
                 debug_assert!(
                     false,
                     "a note goes in the site's own variant, never to a compound error: {}",

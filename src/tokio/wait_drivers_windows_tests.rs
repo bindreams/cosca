@@ -1,7 +1,7 @@
-//! What a public async call that waits needs on Windows (`require_drivers`): the IO driver for the child's
-//! pipes, a runtime for a Job's drain, whose look at the members runs on the blocking pool, and for a stop that
-//! can start the console-event proxy, which is spawned there, and nothing for a process's exit. What is missing is refused at the call's first poll, before anything starts, is taken, is
-//! signalled or is killed.
+//! What a public async call that waits needs on Windows (`require_drivers`): a runtime for a Job's drain, whose
+//! look at the members runs on the blocking pool, and for a stop that can start the console-event proxy, which is
+//! spawned there; nothing for a process's exit or a child's pipes. What is missing is refused at the call's first
+//! poll, before anything starts, is taken, is signalled or is killed.
 
 use std::future::Future;
 use std::pin::pin;
@@ -27,31 +27,35 @@ const FAR: Duration = Duration::from_secs(3600);
 /// Not zero, and over by the first look.
 const INSTANT: Duration = Duration::from_nanos(1);
 
-/// `output` and `read` need the IO driver for the program's pipes, and are refused before the program starts;
-/// `status` has no pipe and needs neither driver. No call needs the time driver.
+/// `status`, `output` and `read` need a runtime, for the spawn, and no driver: on a runtime that lacks one the
+/// program runs to its end. Outside a runtime they answer as `spawn` does (`command_tests`).
 ///
-/// Mutants: `output` or `read` does not ask, or asks after the spawn (the first poll is pending); `status` asks
-/// for the IO driver.
+/// Mutant, per call: it asks for a driver (tokio panics at the call).
 #[skuld::test]
-fn output_and_read_without_io_are_refused_before_the_program_starts() {
+fn status_output_and_read_need_no_driver() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let marking = || marking_command(&marker);
+    let remove_marker = || std::fs::remove_dir(&marker).expect("remove the marker");
     for lacking in LACKING.iter().filter(|lacking| lacking.runtime) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let marker = dir.path().join("ran");
-        let marking = || marking_command(&marker);
-        if !lacking.io {
-            lacking.assert_refuses("output", marking().output());
-            lacking.assert_refuses("read", marking().read());
-            assert!(!marker.exists(), "{lacking}: a program started");
-        } else {
-            let output = lacking.block_on(marking().output()).expect("output");
-            assert!(output.status.success() && marker.exists(), "{lacking}: {output:?}");
-            std::fs::remove_dir(&marker).expect("remove the marker");
-            lacking.block_on(marking().read()).expect("read");
-            assert!(marker.exists(), "{lacking}: read ran nothing");
-            std::fs::remove_dir(&marker).expect("remove the marker");
-        }
-        let status = lacking.block_on(marking().status()).expect("status");
-        assert!(status.success() && marker.exists(), "{lacking}: {status:?}");
+        let status = first_poll(async { lacking.block_on(marking().status()) });
+        assert!(
+            matches!(&status, Ok(Poll::Ready(Ok(status))) if status.success()) && marker.exists(),
+            "status, {lacking}: {status:?}"
+        );
+        remove_marker();
+        let output = first_poll(async { lacking.block_on(marking().output()) });
+        assert!(
+            matches!(&output, Ok(Poll::Ready(Ok(output))) if output.status.success()) && marker.exists(),
+            "output, {lacking}: {output:?}"
+        );
+        remove_marker();
+        let read = first_poll(async { lacking.block_on(marking().read()) });
+        assert!(
+            matches!(&read, Ok(Poll::Ready(Ok(_)))) && marker.exists(),
+            "read, {lacking}: {read:?}"
+        );
+        remove_marker();
     }
 }
 
@@ -60,35 +64,36 @@ fn exited_root() -> FakeProcess {
     root_looking([Answer::Exited]).reaps([ReapAnswer::Exited(ExitRecord::Status(Default::default()))])
 }
 
-/// `communicate` needs the IO driver for a pipe on 0, 1 or 2, whichever it is, and a refused call has taken
-/// none; with none of them it waits for the exit alone, and needs not even a runtime.
+/// `communicate` and `communicate_timeout` need no driver and no runtime: their pipes are waited on through the
+/// OS, as the exit is. Each runs to its end with a pipe on 0, 1 or 2, whichever it is.
 ///
-/// Mutants: it does not ask (the pipe is taken, and closed); it asks for one of the three only; it asks without
-/// a pipe, or for a pipe on another descriptor, which it does not touch.
+/// Mutant: a call asks for the IO driver when it takes a pipe.
 #[skuld::test]
-fn communicate_needs_the_io_driver_for_the_pipes_it_takes() {
+fn communicate_needs_no_runtime() {
     let exited = || Child {
         inner: child_over(&exited_root()),
     };
-    let other = Fd::from(3);
     for lacking in &LACKING {
-        for fd in [Fd::STDIN, Fd::STDOUT, Fd::STDERR, other] {
-            let dir = if fd == Fd::STDIN { Direction::In } else { Direction::Out };
-            let (_child_end, end) = crate::child::spawn::make_pipe(dir).expect("pipe");
-            let mut child = exited();
-            child.inner.pipes.insert(fd, end);
-            if fd == other {
-                let polled = first_poll(child.communicate(None));
-                assert!(matches!(polled, Ok(Poll::Ready(Ok(_)))), "{lacking}: {polled:?}");
-            } else if !lacking.io {
-                lacking.assert_refuses(&format!("communicate, {fd}"), child.communicate(None));
-            } else {
-                continue;
+        for fd in [Fd::STDIN, Fd::STDOUT, Fd::STDERR] {
+            for timed in [false, true] {
+                let dir = if fd == Fd::STDIN { Direction::In } else { Direction::Out };
+                // The child's end is closed: the pipe is at its end.
+                let (_, end) = crate::child::spawn::make_pipe(dir).expect("pipe");
+                let mut child = exited();
+                child.inner.pipes.insert(fd, end);
+                let status = if timed {
+                    match lacking.block_on(child.communicate_timeout(None, FAR)) {
+                        Ok(crate::CommunicateOutcome::Finished(output)) => output.status,
+                        answer => panic!("{lacking}, {fd}: {answer:?}"),
+                    }
+                } else {
+                    let output = lacking.block_on(child.communicate(None));
+                    output.unwrap_or_else(|e| panic!("{lacking}, {fd}: {e:?}")).status
+                };
+                assert!(status.success(), "{lacking}, {fd}, timed: {timed}: {status:?}");
+                assert!(!child.inner.pipes.contains_key(&fd), "{lacking}: {fd} was not taken");
             }
-            assert!(child.inner.pipes.contains_key(&fd), "{lacking}: {fd} was taken");
         }
-        let polled = first_poll(exited().communicate(None));
-        assert!(matches!(polled, Ok(Poll::Ready(Ok(_)))), "{lacking}: {polled:?}");
         let polled = first_poll(exited().communicate(Some(Vec::new())));
         assert!(
             matches!(&polled, Ok(Poll::Ready(Err(Error::Io(e)))) if e.kind() == std::io::ErrorKind::InvalidInput),

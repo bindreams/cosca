@@ -141,7 +141,7 @@ impl Child {
 
     /// [`stdin`](Self::stdin) that returns the reactor's refusal as an error, not `None`. The end is
     /// closed then.
-    pub(super) fn stdin_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStdin>> {
+    fn stdin_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStdin>> {
         Ok(try_take_writer(&mut self.inner.pipes, Fd::STDIN)?.map(|inner| super::stdio::ChildStdin { inner }))
     }
 
@@ -158,7 +158,7 @@ impl Child {
 
     /// [`stdout`](Self::stdout) that returns the reactor's refusal as an error, not `None`. The end
     /// is closed then.
-    pub(super) fn stdout_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStdout>> {
+    fn stdout_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStdout>> {
         Ok(try_take_reader(&mut self.inner.pipes, Fd::STDOUT)?.map(|inner| super::stdio::ChildStdout { inner }))
     }
 
@@ -175,7 +175,7 @@ impl Child {
 
     /// [`stderr`](Self::stderr) that returns the reactor's refusal as an error, not `None`. The end
     /// is closed then.
-    pub(super) fn stderr_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStderr>> {
+    fn stderr_or_error(&mut self) -> std::io::Result<Option<super::stdio::ChildStderr>> {
         Ok(try_take_reader(&mut self.inner.pipes, Fd::STDERR)?.map(|inner| super::stdio::ChildStderr { inner }))
     }
 

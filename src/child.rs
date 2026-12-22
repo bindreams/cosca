@@ -962,11 +962,12 @@ impl Child {
     /// serving all streams together to avoid deadlock. Returns the full
     /// `Output` and exit status.
     ///
-    /// A child that stops reading stdin ends the input; it is not an error. Errors from the pipes
-    /// are returned after the child has been waited for. When more than one of the wait, the pump
-    /// loop and the streams fails, the first (in that order, then stdout, stderr, stdin) is the error,
-    /// as it is. Each later one names its stream (`pump`, `stdout`, `stderr` or `stdin`) and joins the
-    /// error as a peer (`Error::with_peers_or_warn`).
+    /// A child that stops reading stdin ends the input; it is not an error. A stream's failure is
+    /// returned after the child has been waited for. A failure of the pump loop, which waits for the
+    /// streams, is returned at once: the pipes are closed, and the exit is not waited for. When more
+    /// than one of the wait, the pump loop and the streams fails, the first (in that order, then stdout,
+    /// stderr, stdin) is the error, as it is. Each later one names its stream (`pump`, `stdout`,
+    /// `stderr` or `stdin`) and joins the error as a peer (`Error::with_peers_or_warn`).
     ///
     /// `input` of `Some` for a child whose stdin is not piped, or was already taken, is an
     /// [`Error::Io`] of kind `InvalidInput`; no pipe is taken then.
@@ -975,12 +976,65 @@ impl Child {
     /// Windows), so no thread is started after the child is. As with
     /// [`std::process::Command::output`], a grandchild that inherits a pipe
     /// and holds it open keeps `communicate` waiting, whether or not the child has exited.
+    /// [`communicate_timeout`](Child::communicate_timeout) bounds the wait.
+    ///
+    /// On Windows each write of the input is sized to the room in the pipe, or is 1 byte when there is none,
+    /// so that a deadline never cuts a write the child has read part of. A child that reads its stdin in
+    /// blocks of 64 KiB or more gets about every other read as 1 byte, and lower throughput (about 40% lower
+    /// in one measurement).
     pub fn communicate(&mut self, input: Option<&[u8]>) -> Result<crate::Output, Error> {
-        #[cfg(test)]
-        if let Some(error) = crate::child::spawn::failure::seams::take_pump_failure() {
-            return Err(error);
-        }
-        pump::communicate(self, input)
+        pump::communicate(self, input, None).map(crate::CommunicateOutcome::without_deadline)
+    }
+
+    /// [`communicate`](Child::communicate) that ends by `timeout`. One deadline, counted from the call's start,
+    /// covers the pipes and the wait for the exit. A `timeout` too large for the clock is no deadline.
+    ///
+    /// [`Finished`](crate::CommunicateOutcome::Finished) needs both: every pipe at its end, and the child
+    /// exited. So a child that closed its pipes and runs on times out, and so does one that exited while a
+    /// grandchild holds a pipe open ([`try_wait`](Child::try_wait) has its status).
+    ///
+    /// [`TimedOut`](crate::CommunicateOutcome::TimedOut) is a value, not an error, and holds what came until
+    /// then. **The child keeps running**: nothing is killed and no pipe is closed. The pipes still open stay
+    /// with this handle, so a next call, or [`stdout`](Child::stdout) and its like, goes on where this one
+    /// stopped. A next call takes the rest of the input, `&input[written..]`, while
+    /// [`stdin_open`](crate::PartialOutput::stdin_open) says so, and `None` after that; `None` while stdin is
+    /// open closes it, which ends the input there.
+    ///
+    /// A zero `timeout` is one poll: each stream is served once, with one read of up to 64 KiB from each
+    /// output and one write of the input, and nothing is waited for. A stream's end is found by a poll after
+    /// the one that took its last bytes, so a child that has exited with output still in its pipes is
+    /// `TimedOut` until a call has read the pipes to their end: a caller that polls with zero repeats until
+    /// `Finished`.
+    ///
+    /// Errors are those of `communicate`. When a stream has failed by the time the deadline passes, the
+    /// error is [`Error::Communicate`]: its `partial` is what the call moved, as `TimedOut`'s is, the pipes
+    /// still open stay with this handle, and a next call goes on from there as after `TimedOut`.
+    ///
+    /// # Example
+    ///
+    /// The output of a program that gets three seconds, and is killed with its tree if it takes longer:
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use cosca::{CommunicateOutcome, Stdio};
+    ///
+    /// # fn main() -> Result<(), cosca::error::Error> {
+    /// let mut command = cosca::run(["git", "status"]);
+    /// command.contain().stdout(Stdio::pipe())?;
+    /// let mut child = command.spawn()?;
+    /// match child.communicate_timeout(None, Duration::from_secs(3))? {
+    ///     CommunicateOutcome::Finished(output) => println!("{} bytes", output.stdout.len()),
+    ///     CommunicateOutcome::TimedOut(_) => drop(child), // kills the tree
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn communicate_timeout(
+        &mut self,
+        input: Option<&[u8]>,
+        timeout: std::time::Duration,
+    ) -> Result<crate::CommunicateOutcome, Error> {
+        pump::communicate(self, input, crate::wait::deadline_from(timeout))
     }
 
     pub(crate) fn take_stdin_writer(&mut self) -> Option<PipeWriter> {

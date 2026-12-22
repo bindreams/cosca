@@ -375,10 +375,9 @@ impl Command {
     ///
     /// # Runtime
     ///
-    /// As [`status`](Self::status), and on Windows it needs the IO driver, for the pipes, and panics without
-    /// it before the program starts.
+    /// As [`status`](Self::status).
     pub async fn output(&mut self) -> Result<crate::Output, Error> {
-        require_drivers_in_runtime(WaitKind::ExitAndPipes);
+        require_drivers_in_runtime(WaitKind::Exit);
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         self.inner.stderr(Stdio::pipe())?;
@@ -395,10 +394,9 @@ impl Command {
     ///
     /// # Runtime
     ///
-    /// As [`status`](Self::status), and on Windows it needs the IO driver, for the pipes, and panics without
-    /// it before the program starts.
+    /// As [`status`](Self::status).
     pub async fn read(&mut self) -> Result<String, Error> {
-        require_drivers_in_runtime(WaitKind::ExitAndPipes);
+        require_drivers_in_runtime(WaitKind::Exit);
         self.inner.stdin(Stdio::null())?;
         self.inner.stdout(Stdio::pipe())?;
         let mut child = self.spawn().await?;
