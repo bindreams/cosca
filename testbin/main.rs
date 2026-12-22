@@ -51,7 +51,6 @@ mod accept;
 #[path = "../tests/common/handle_snapshot.rs"]
 mod handle_snapshot;
 
-/// What `hold-file`'s threads do.
 #[cfg(target_os = "linux")]
 #[path = "hold_file.rs"]
 mod hold_file;

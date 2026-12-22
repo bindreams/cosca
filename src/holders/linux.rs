@@ -3,8 +3,8 @@
 //! Asking what a descriptor has open walks to the file, and on a mount whose server is gone that walk does
 //! not return, whatever flags `statx` has. So `/proc`'s text is read first ([`shown`]), which asks no file
 //! system, and only a descriptor it cannot prove to be another file's is asked about. Measured on Linux 5.10
-//! and 6.8: the text returned for files of a dead NFS and a dead FUSE mount, attached or detached, and over
-//! ext4, tmpfs, btrfs, overlayfs, FUSE and NFS it ruled out no descriptor that `statx` calls the same file.
+//! and 6.8: the text is returned for dead NFS and FUSE mounts, detached ones too, and rules out no descriptor
+//! of the same file.
 //!
 //! A thread can have a descriptor table of its own (`unshare(CLONE_FILES)`), and the main thread's is gone
 //! once it has ended, so every thread's table is read. A thread that shares the main thread's is skipped:
@@ -240,8 +240,8 @@ impl<'k> Question<'k> {
                 }
             };
             let shown = Shown::parse(&fdinfo);
-            // The copies of this question's own descriptor in a forked child, and another program's
-            // question.
+            // A descriptor opened with `O_PATH` does not use the file. Copies of this question's own, in a child
+            // forked meanwhile, are such descriptors.
             if shown.path_only {
                 continue;
             }

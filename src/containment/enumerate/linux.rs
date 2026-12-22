@@ -17,8 +17,8 @@ const SCAN: ProcScan = ProcScan {
 
 /// An outer pid namespace's `/proc` lists pids that mean nothing to the caller, and the tree walk
 /// signals by pid, so it is an error, not a snapshot. So is every `stat` read that is not an
-/// absence: the walk would miss that process and its subtree (see [`crate::identity::pid_file`]). Each
-/// is the error [`ProcScan`] makes of it.
+/// absence: the walk would miss that process and its subtree (see [`crate::identity::pid_file`]). Both
+/// are [`ProcScan`]'s errors.
 pub(crate) fn process_parents(kernel: &dyn Kernel) -> Result<Vec<(RawPid, RawPid)>, Error> {
     process_table(kernel).map(|table| table.parents)
 }

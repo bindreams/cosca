@@ -40,7 +40,7 @@
 //!
 //! A process uses a file when one of its descriptors is of it. One opened with `O_PATH` can neither read nor
 //! write the file, though it does keep the file system from being unmounted. A process that has only such a
-//! descriptor throughout is not named. One that opens it while cosca looks at the process can be. A
+//! descriptor throughout is not named; one that opens such a descriptor while cosca looks at it can be. A
 //! descriptor that is on its way over a socket, or registered with io_uring and closed, is not seen.
 //!
 //! The descriptors of a process are read one after another, so a process that moves the file to another
@@ -54,10 +54,14 @@
 //! missing when, while cosca looks at it, one of its threads ends and a new one takes the same number within
 //! the same tick.
 //!
-//! A mount whose server does not answer holds up only questions about its own files, with two exceptions:
-//! a mount that was detached while in use (`umount --lazy`) or lies outside the holder's root directory,
-//! before Linux 5.14 or when the two files have the same inode number; and a process that opens or closes
-//! a file there while it is looked at.
+//! While a mount whose server does not answer has a file open in some process, a question about any file can
+//! wait for that server. It waits until the server answers, or until `umount -f` of that mount, which ends the
+//! wait even when it fails because the files are still open. Most descriptors on such a mount are ruled out
+//! without asking its server. One is asked about, and the question can wait, in three cases: the mount was
+//! detached while in use (`umount --lazy`) or lies outside the holder's root directory, and the kernel is older
+//! than 5.14 or that file has the same inode number as the file asked about; the kernel is older than 5.8 and
+//! the calling process is not dumpable (after `setuid`, or `PR_SET_DUMPABLE` 0); or the process opens, moves
+//! or closes a file there while cosca looks at it.
 //!
 //! The same data reached through another file system is another file. A process in a container that opened
 //! a file through an overlay mount is not named when the file in the layer's directory is asked about, and
