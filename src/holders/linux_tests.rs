@@ -633,7 +633,11 @@ fn a_refused_read_fails_the_question() {
         process(&[PID])
             .on_tids(PID, Err(libc::EPERM))
             .on_read("self/stat", Err(libc::EPERM)),
-        other_mount(one_thread(&[3])).on_read("41/task/41/mountinfo", Err(libc::ENOSYS)),
+        // The descriptor is the file, so mounts that rule nothing out would name the process.
+        other_mount(one_thread(&[3]))
+            .on_read("41/task/41/mountinfo", Err(libc::ENOSYS))
+            .on_descriptor_file(TABLE, 3, Ok(OPEN))
+            .on_read("41/task/41/exe", Ok(b"/bin/holder")),
     ] {
         let refused = look_at(&kernel).expect_err("the question fails");
         assert!(matches!(refused, Error::Unsupported { .. }), "{refused:?}");
@@ -749,11 +753,12 @@ fn a_process_that_ended_during_the_look_is_neither_named_nor_counted() {
 /// Mutant: an identity that cannot be read is `Unknown`, and the look goes on.
 #[skuld::test]
 fn an_identity_that_cannot_be_read_fails_the_question() {
+    // The rest of the look is stated, so a look that went on would answer.
     for errno in [Errno::PERM, Errno::NOSYS] {
-        let refused = look_at(&process(&[PID]).on_pidfd_open(PID, Err(errno))).expect_err("the question fails");
+        let refused = look_at(&one_thread(&[]).on_pidfd_open(PID, Err(errno))).expect_err("the question fails");
         assert!(matches!(refused, Error::Unsupported { .. }), "{errno}: {refused:?}");
     }
-    let failed = look_at(&process(&[PID]).on_pidfd_open(PID, Err(Errno::MFILE))).expect_err("the question fails");
+    let failed = look_at(&one_thread(&[]).on_pidfd_open(PID, Err(Errno::MFILE))).expect_err("the question fails");
     assert!(matches!(failed, Error::Unassessable { .. }), "{failed:?}");
     assert_eq!(first_os_code(&failed), Some(libc::EMFILE), "{failed:?}");
 }
