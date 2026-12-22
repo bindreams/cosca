@@ -28,7 +28,7 @@ fi
 echo "devvm: $("$CARGO" --version)"
 
 # Same version as CI (NEXTEST_VERSION in ci.yaml). Prebuilt: compiling from source is too slow for a throwaway VM.
-NEXTEST_TAG_UNIVERSAL="cargo-nextest-0.9.151" NEXTEST_SHA256_UNIVERSAL="d1d7d025d4bfc9fb154cd76aea3949bd78534829a0589abefa6e5dd4edb135dd"
+NEXTEST_TAG_UNIVERSAL="cargo-nextest-0.9.154" NEXTEST_SHA256_UNIVERSAL="0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"
 NEXTEST_VERSION="${NEXTEST_TAG_UNIVERSAL#cargo-nextest-}"
 INSTALLED="$("$CARGO" nextest --version 2>/dev/null | head -n1 | awk '{print $2}' || true)"
 if [ "$INSTALLED" = "$NEXTEST_VERSION" ]; then

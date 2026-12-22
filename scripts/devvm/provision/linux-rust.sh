@@ -98,8 +98,8 @@ fi
 # SHA-256 of each release asset. Checked before extracting (below) so a corrupted or tampered
 # download is a hard failure, never silently `tar -x`'d. Each tag shares a line with its
 # checksum so Renovate moves both together.
-NEXTEST_TAG_X86_64="cargo-nextest-0.9.151" NEXTEST_SHA256_X86_64="1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4"
-NEXTEST_TAG_AARCH64="cargo-nextest-0.9.151" NEXTEST_SHA256_AARCH64="3e35e8f6913af92558ba09d7155f74e35dd1f0024ef3cd891637433ae4eacbdd"
+NEXTEST_TAG_X86_64="cargo-nextest-0.9.154" NEXTEST_SHA256_X86_64="4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+NEXTEST_TAG_AARCH64="cargo-nextest-0.9.154" NEXTEST_SHA256_AARCH64="991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80"
 if [ "$NEXTEST_TAG_X86_64" != "$NEXTEST_TAG_AARCH64" ]; then
     echo "devvm: cargo-nextest tags disagree: $NEXTEST_TAG_X86_64 vs $NEXTEST_TAG_AARCH64" >&2
     exit 1
