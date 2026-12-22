@@ -33,13 +33,13 @@ steps:
   - shell: bash
     run: |
       set -euo pipefail
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
   # cargo-nextest's release tarball, checked before it is unpacked. The tag and digest share a line so Renovate
   # moves them together.
   - shell: bash
     run: |
       set -euo pipefail
-      NEXTEST_TAG_X86_64="cargo-nextest-0.9.151" NEXTEST_SHA256_X86_64="1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4"
+      NEXTEST_TAG_X86_64="cargo-nextest-0.9.154" NEXTEST_SHA256_X86_64="4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
       tarball="$(mktemp)"
       curl --proto '=https' --tlsv1.2 -sSf -L -o "$tarball" \
         "https://github.com/nextest-rs/nextest/releases/download/$NEXTEST_TAG_X86_64/$NEXTEST_TAG_X86_64-x86_64-unknown-linux-gnu.tar.gz"
