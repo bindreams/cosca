@@ -1,12 +1,13 @@
 //! The gate, its message, and the wait for it, on real sockets.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 use super::{await_move, gate_pair, send_part, wake_set, ExitEdge, GateReader, MoveOutcome, Received};
 use crate::child::spawn::fork_exec::{self, Failure, Progress, Status, StepFailure};
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::CloneKind;
+use crate::os_process::{Exit, WaitFor};
 
 /// A unique id's length.
 const ID: usize = 8;
@@ -65,12 +66,12 @@ fn is_cloexec(fd: &OwnedFd) -> bool {
 struct Edge(io::PipeReader);
 
 impl ExitEdge for Edge {
-    fn exited(&self) -> io::Result<bool> {
-        crate::os_process::poll::is_readable(self.0.as_fd())
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        AsFd::as_fd(&self.0)
+    fn look(&mut self) -> io::Result<Exit<'_>> {
+        Ok(if crate::os_process::poll::is_readable(self.0.as_fd())? {
+            Exit::Exited
+        } else {
+            Exit::Running(WaitFor::Readable(self.0.as_fd()))
+        })
     }
 }
 
@@ -133,7 +134,7 @@ fn a_failure_after_the_id_alone_settles_with_the_id() {
     });
 
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
-    let outcome = await_move(&mut reader, &mut status, &Edge(edge));
+    let outcome = await_move(&mut reader, &mut status, &mut Edge(edge));
     assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
     assert_eq!(reader.data(), &DATA[..ID]);
     assert_eq!(blocks.get(), 1, "the wait blocked once, for the failure");
@@ -153,7 +154,7 @@ fn a_failure_there_before_the_wait_settles_with_the_id() {
     record_failure(&old_write);
 
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
-    let outcome = await_move(&mut reader, &mut status, &Edge(edge));
+    let outcome = await_move(&mut reader, &mut status, &mut Edge(edge));
     assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
     assert_eq!(reader.data(), &DATA[..ID]);
 }
@@ -173,7 +174,7 @@ fn a_message_in_two_parts_from_an_exited_child_is_a_move() {
     drop((peer, old_write, edge_write));
 
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
-    let outcome = await_move(&mut reader, &mut status, &Edge(edge));
+    let outcome = await_move(&mut reader, &mut status, &mut Edge(edge));
     assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     assert_eq!(reader.data(), DATA);
 }
@@ -228,7 +229,7 @@ fn the_wait_for_a_move_wakes_on_the_edge_alone() {
     let (edge, mut edge_write) = io::pipe().expect("a pipe");
     io::Write::write_all(&mut edge_write, b"x").expect("write to the edge");
 
-    let mut set = wake_set(channel.as_fd(), edge.as_fd(), Some(gate.as_fd()));
+    let mut set = wake_set(Some(edge.as_fd()), channel.as_fd(), Some(gate.as_fd()));
     crate::wait::any_ready_now(&mut set).expect("a look");
     let ready: Vec<_> = set
         .iter()

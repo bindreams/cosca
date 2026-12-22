@@ -39,6 +39,7 @@ use crate::above_stdio::above_stdio_avoiding;
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, ProcDir};
 use crate::os_process::linux::fd_walk::{close_listed, Closing, SpawnProc, WalkCall};
+use crate::os_process::{Exit, WaitFor};
 
 /// What a refusal of this step's needs names: the request that needs them.
 const OP: &str = "spawn_suspended_with(SuspendMode::HoldBeforeExec)";
@@ -300,12 +301,12 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), Hol
 pub(crate) struct PidfdEdge<'a>(pub(crate) BorrowedFd<'a>);
 
 impl ExitEdge for PidfdEdge<'_> {
-    fn exited(&self) -> io::Result<bool> {
-        crate::os_process::poll::is_readable(self.0)
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0
+    fn look(&mut self) -> io::Result<Exit<'_>> {
+        Ok(if crate::os_process::poll::is_readable(self.0)? {
+            Exit::Exited
+        } else {
+            Exit::Running(WaitFor::Readable(self.0))
+        })
     }
 }
 

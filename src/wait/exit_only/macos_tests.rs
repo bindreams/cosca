@@ -2,7 +2,11 @@
 //! reap, the `ECHILD` pid that is held rather than reaped (a tracer holds it, or launchd), and the
 //! unique-id checks of a peek. The helpers at the top are shared with the `OwnedChild` macOS tests.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
 use crate::child::spawn::identity_macos_tests::reap_by_pid;
+use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{
     short_info_held_by, FakeKernel, HostKernel, Kernel as _, ReadErr, UniqInfo, UniqRead, LAUNCHD, PROC_FLAG_INEXIT,
     PROC_FLAG_TRACED,
@@ -51,6 +55,29 @@ pub(crate) fn hold_flags(holder: u32) -> u32 {
         us if us == std::process::id() => 0,
         _ => PROC_FLAG_TRACED,
     }
+}
+
+/// `kernel`, stating that the live child `pid` this process forked is held by whom `parent` says at
+/// each read: its `kinfo_proc` (this process at the attach) and its flavor-13 record (the parent now).
+pub(crate) fn forked_by_us_held_by(
+    kernel: FakeKernel<'static>,
+    pid: u32,
+    parent: impl Fn() -> u32 + Send + Sync + 'static,
+) -> FakeKernel<'static> {
+    kernel
+        .on_every_kinfo(pid, move || {
+            kinfo_proc::of_host_attached(pid, std::process::id() as libc::pid_t)
+        })
+        .on_every_short_bsd(pid, move || Ok(short_info_held_by(pid, parent(), 0)))
+}
+
+/// A kernel that reads the live child `pid` as forked by this process and held by whom `holder`
+/// says at each read, and is the host's otherwise.
+pub(crate) fn held_by_whom(pid: u32, holder: &Arc<AtomicU32>) -> FakeKernel<'static> {
+    let holder = Arc::clone(holder);
+    forked_by_us_held_by(FakeKernel::over(&HostKernel), pid, move || {
+        holder.load(Ordering::SeqCst)
+    })
 }
 
 /// The tracer's pid in the parent reads of a process [`parent_reads`] states as held by a tracer.

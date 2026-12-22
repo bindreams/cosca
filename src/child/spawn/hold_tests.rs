@@ -105,7 +105,7 @@ fn held(gate: &OwnedFd, spawned: &mut Spawned) -> MoveOutcome {
     await_move(
         &mut GateReader::new(gate.as_fd(), HELD_LEN),
         &mut spawned.status,
-        &PidfdEdge(spawned.child.pidfd.as_fd()),
+        &mut PidfdEdge(spawned.child.pidfd.as_fd()),
     )
 }
 
@@ -269,7 +269,7 @@ fn the_wait_wakes_on_an_exited_childs_pidfd() {
     let this_process = pidfd_open(rustix::process::getpid(), PidfdFlags::empty()).expect("a pidfd of this process");
     let exited = exited_child();
     let ready = |child| {
-        let mut set = wake_set(channel.as_fd(), child, Some(gate.as_fd()));
+        let mut set = wake_set(Some(child), channel.as_fd(), Some(gate.as_fd()));
         crate::wait::any_ready_now(&mut set).expect("a look")
     };
     assert!(!ready(this_process.as_fd()), "nothing has happened yet");

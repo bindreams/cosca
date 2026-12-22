@@ -4,7 +4,6 @@ use std::time::Duration;
 use super::child::ChildKqueues;
 use super::{read_for_open, signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
 use crate::child::spawn::identity_macos_tests::other_unique_id;
-use crate::child::spawn::moved_channel::ExitEdge;
 use crate::child::spawn::spawn_lock;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
@@ -16,7 +15,7 @@ use crate::os_process::drive::exited_held;
 use crate::os_process::fork::{CloneKind, Fork};
 use crate::os_process::macos::fork::fork_libc;
 use crate::os_process::poll::is_readable;
-use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
+use crate::os_process::{kill, open, terminate, Exit, OsProcess, WaitFor, OPEN_CONSEQUENCE};
 use crate::send_log::Via;
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
@@ -109,24 +108,28 @@ fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
         }
     };
     wait_until_zombie(pid);
-    let armed = kqueues.arm(&HostKernel, pid).expect("register a zombie");
-    assert!(armed.exit_watch().exited().expect("look"), "the child has exited");
+    let mut armed = kqueues.arm(HostKernel, pid).expect("register a zombie");
+    let look = armed.look().expect("look");
+    assert!(matches!(look, Exit::Exited), "the child has exited: {look:?}");
     let read = read_for_open(&HostKernel, pid, OPEN_CONSEQUENCE)
         .expect("read the zombie's unique id")
         .expect("an unreaped zombie holds its pid");
-    let child = armed.adopt(HostKernel, read.unique_id);
+    let child = armed.adopt(read.unique_id);
     assert!(matches!(child.try_reap().expect("reap"), Reap::Reaped(_)));
 }
 
 /// The descriptor a wait for the child's move blocks on turns readable at the child's exit.
 ///
-/// Mutant: `ExitEdge::as_fd` lends a kqueue that does not get the child's `NOTE_EXIT`.
+/// Mutant: the look lends a kqueue that does not get the child's `NOTE_EXIT`.
 #[skuld::test]
 fn an_armed_watch_turns_readable_at_the_childs_exit() {
     let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
     let (mut child, id) = blocker();
-    let armed = kqueues.arm(&HostKernel, id.pid()).expect("register a live child");
-    let edge = ExitEdge::as_fd(armed.exit_watch());
+    let mut armed = kqueues.arm(HostKernel, id.pid()).expect("register a live child");
+    let edge = match armed.look().expect("look") {
+        Exit::Running(WaitFor::Readable(edge)) => edge,
+        other => panic!("the child runs: {other:?}"),
+    };
     assert!(!is_readable(edge).expect("look"), "the child runs");
     drop(child.stdin.take());
     // `NOTE_EXIT` precedes the zombie state, so the event is queued by now.

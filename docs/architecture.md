@@ -170,9 +170,12 @@ In order:
      `fork_spawn`, over the pidfd the clone gave it, for every arm. macOS:
      right after the child's unique id is adopted; a child whose id came late gets a box of its
      own, its tree swept around the root's kill (`late_child.rs`). A start-suspended child's box is
-     built when its id arrives with its moved status channel (`fork_spawn/macos.rs`). Windows: right after the
-     process is created, a UAC launch right after `ShellExecuteEx` returns. One read is by
-     number, through `exit_only::Target`: macOS's `unique_report`, before a unique id exists. `OwnedChild::tear_down`
+     built from the id it sends, once the wait for its moved status channel has ended
+     (`fork_spawn/macos.rs`). Windows: right after the
+     process is created, a UAC launch right after `ShellExecuteEx` returns. Two reads
+     are by number alone, through `exit_only::peek_traced`, before the unique id is known: macOS's
+     `unique_report`, and the start-suspended spawn's wait for the move (`ArmedChild::look`, on the
+     watches the box then takes over). `OwnedChild::tear_down`
      is the one kill-then-settle policy, split at its one wait (`begin_tear_down` returns the
      teardown's end or a pending wait, which `settle` blocks on and `settle_async` awaits), and
      `Child::drop` uses it. The async spawn is the sync spawn, run whole on tokio's blocking pool,
@@ -222,7 +225,8 @@ In order:
        pid, so it is not collected. A start-suspended child sends its id before anything else, so it
        does not arrive when the child's `proc_pidinfo` is refused (after this process's own read,
        before the fork, was granted), when the child is killed before that send or the send fails, or
-       when this process cannot read the gate. On std's route it is a child whose report holds no id
+       when this process cannot read the gate, or look at the child's exit, before it has the id. On
+       std's route it is a child whose report holds no id
        although std's spawn succeeded. A full descriptor table does not cost the id: XNU fails the
        read of the message with `EMFILE` and keeps its data, which a second read takes (measured on
        macOS 15; `moved_channel/macos.rs`).

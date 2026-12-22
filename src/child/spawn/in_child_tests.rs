@@ -370,7 +370,7 @@ fn a_held_child_runs_every_step_before_its_hold() {
     let outcome = await_move(
         &mut GateReader::new(gate.as_fd(), HELD_LEN),
         &mut status,
-        &PidfdEdge(child.pidfd.as_fd()),
+        &mut PidfdEdge(child.pidfd.as_fd()),
     );
     assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let mut wait = Hold::new(gate, status, child.pid as u32)

@@ -381,7 +381,7 @@ fn spawn_reported<S: Start>(
     // only for a spawn that has no marker.
     //
     // A start-suspended child is made by the fork-exec core (`fork_spawn::start_suspended`), which builds
-    // its box from the unique id the child sends with its moved channel; any other through std, whose
+    // its box from the unique id the child sends before its moved channel; any other through std, whose
     // child reports its id before `exec`.
     #[cfg(target_os = "macos")]
     let (mut prepared, pid, owned, unique, parent_ends) =

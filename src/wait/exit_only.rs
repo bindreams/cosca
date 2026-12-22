@@ -117,6 +117,13 @@ impl<'a> Target<'a> {
 /// handle, so its target carries the kernel that does. Linux looks through its pidfd by
 /// `linux::peek`.
 #[cfg(not(target_os = "linux"))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(
+        dead_code,
+        reason = "macOS's `try_reap` makes this peek in the backend; only tests make it alone"
+    )
+)]
 pub(crate) fn peek(target: &Target<'_>) -> io::Result<PeekOutcome> {
     backend::peek(target)
 }
@@ -130,10 +137,11 @@ pub(crate) fn peek_verified(target: &Target<'_>) -> io::Result<PeekOutcome> {
 }
 
 /// [`peek`], and the tracer that holds the child when the verdict is `Running` because a process
-/// other than this one and launchd holds it (`waitid` answered `ECHILD`). **macOS only.**
+/// other than this one and launchd holds it (`waitid` answered `ECHILD`). For a target with no unique id
+/// yet, an `ECHILD` is answered by who forked the pid and who holds it. **macOS only.**
 #[cfg(target_os = "macos")]
 pub(crate) fn peek_traced(target: &Target<'_>) -> io::Result<(PeekOutcome, Option<u32>)> {
-    backend::peek_holder(target, false)
+    backend::peek_traced(target)
 }
 
 /// `peek`, then consume `target`'s exit record if it has one. Unix only: Windows has no record to

@@ -5,7 +5,8 @@
 //! Three kinds of kqueue, deliberately, so that a kqueue that is read has one reader. The exit kqueue
 //! ([`ExitWatch`]) is never read, so a look at it is a zero-timeout `poll` that takes nothing from
 //! any waiter. The reap kqueue is drained by the one waiter that holds the reap, inside
-//! [`OsChild::try_observe`], and waited on by it afterwards. Each exit wait ([`OsProcess::exit_wait`])
+//! [`OsChild::try_observe`], and waited on by it afterwards. Before there is a box, that one reader is the
+//! spawn ([`ArmedChild::look`]). Each exit wait ([`OsProcess::exit_wait`])
 //! arms and drains one of its own.
 //!
 //! The first two are the box's. They are made apart from the registrations on the child's pid
@@ -52,47 +53,123 @@ impl ChildKqueues {
     /// `knote_alloc` cannot fail; and `filt_procattach` refuses with `ENOTSUP` or `EACCES` only for
     /// flags cosca does not ask for (xnu-12377.121.6 `kern_event.c`). Any other refusal breaks this
     /// contract: a debug assertion, and the error in release.
-    pub(crate) fn arm(self, kernel: &dyn Kernel, pid: u32) -> Result<ArmedChild, Error> {
+    pub(crate) fn arm<K: Kernel + Send>(self, kernel: K, pid: u32) -> Result<ArmedChild<K>, Error> {
         let broken = |e: &Error| debug_assert!(false, "pid {pid}: a registration was refused: {e:?}");
-        let exit = ExitWatch::arm(self.exit, kernel, pid).inspect_err(broken)?;
+        let exit = ExitWatch::arm(self.exit, &kernel, pid).inspect_err(broken)?;
         // An ESRCH here is no news of the exit, which only the exit watch reports, but no event will
         // come on `reap`: a running look is a recheck.
-        let unarmed = register_child(kernel, &self.reap, pid)
+        let unarmed = register_child(&kernel, &self.reap, pid)
             .map_err(Error::Io)
             .inspect_err(broken)?;
-        Ok(ArmedChild {
-            pid,
+        let watches = Watches {
             exit,
             reap: self.reap,
             unarmed,
+        };
+        Ok(ArmedChild {
+            kernel,
+            pid,
+            watches,
+            tracer: TracerWatch::default(),
         })
     }
 }
 
-/// [`ChildKqueues`] registered on a child's pid: its box, short of the child's unique id.
-pub(crate) struct ArmedChild {
-    pid: u32,
+/// [`ChildKqueues`] registered on a child's pid.
+#[derive(Debug)]
+struct Watches {
+    /// Armed for the child's exit and never read: [`OsProcess::exited`], and [`observe`](Self::observe)'s
+    /// "an exit was seen".
     exit: ExitWatch,
+    /// Armed for the child's exit, its reap and its signals, and for `SIGCHLD`: what the reap waiter
+    /// drains and then waits on.
     reap: Kqueue,
-    /// [`MacosChild`]'s.
+    /// The pid's registration on `reap` found it past registration (`ESRCH`): no event for the child
+    /// will come there.
     unarmed: bool,
 }
 
-impl ArmedChild {
-    pub(crate) fn exit_watch(&self) -> &ExitWatch {
-        &self.exit
+impl Watches {
+    /// The reap waiter's look at the child `pid`, checked against `unique` once the spawn has it:
+    /// [`OsChild::try_observe`]'s. `tracer` is the waiter's, one for all its looks.
+    fn observe(
+        &self,
+        kernel: &dyn Kernel,
+        pid: u32,
+        unique: Option<u64>,
+        tracer: &mut TracerWatch,
+    ) -> Result<TryObserveOutcome<'_>, Error> {
+        let (reaped, _exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
+        if reaped {
+            return Ok(TryObserveOutcome::Foreign(Foreign::Gone));
+        }
+        let (peeked, holder) = exit_only::peek_traced(&Target::pid(kernel, pid, unique)).map_err(Error::Io)?;
+        match peeked {
+            PeekOutcome::Exit(record) => Ok(TryObserveOutcome::Exited(record)),
+            PeekOutcome::Foreign(foreign) => Ok(TryObserveOutcome::Foreign(foreign)),
+            PeekOutcome::Running => {
+                if let Some(holder) = holder {
+                    return Ok(
+                        match tracer
+                            .held_by(kernel, &self.reap, holder)
+                            .map_err(|e| Error::Io(e.into()))?
+                        {
+                            OnTracer::Block => TryObserveOutcome::Running(WaitFor::Readable(self.reap.as_fd())),
+                            // The loop's backoff governs; the watch's own interval is not used.
+                            OnTracer::Recheck(_) => TryObserveOutcome::Recheck,
+                        },
+                    );
+                }
+                // Nothing is there to consume and no tracer holds the child. `reap` will never fire
+                // if it is `unarmed`. If the exit was seen, XNU is still finishing it; the exit
+                // kqueue stays readable, so this is read live.
+                if self.unarmed || self.exit.exited()? {
+                    return Ok(TryObserveOutcome::Recheck);
+                }
+                Ok(TryObserveOutcome::Running(WaitFor::Readable(self.reap.as_fd())))
+            }
+        }
+    }
+}
+
+/// A child's box, short of its unique id: [`ChildKqueues`] registered on its pid, and the kernel the box asks.
+pub(crate) struct ArmedChild<K> {
+    kernel: K,
+    pid: u32,
+    watches: Watches,
+    /// The tracers the reap kqueue also watches, by the looks so far.
+    tracer: TracerWatch,
+}
+
+impl<K: Kernel + Send> ArmedChild<K> {
+    /// Whether the child has exited, and what to wait on if not: the box's own look
+    /// ([`OsChild::try_observe`]), for the spawn, which waits for the child before it knows its unique id. A
+    /// child someone else reaped, or launchd holds, has exited. A tracer that holds the child is watched, so
+    /// its death wakes the wait.
+    ///
+    /// The exit watch is asked first: its event is this child's, whatever the pid names by now. Residual: a
+    /// child whose exit event was withheld by a tracer and which something else reaped, its pid then taken by
+    /// another child of this process, reads as running for as long as that one does.
+    pub(crate) fn look(&mut self) -> Result<Exit<'_>, Error> {
+        if self.watches.exit.exited()? {
+            return Ok(Exit::Exited);
+        }
+        let observed = self.watches.observe(&self.kernel, self.pid, None, &mut self.tracer)?;
+        Ok(match observed {
+            TryObserveOutcome::Exited(_) | TryObserveOutcome::Foreign(_) => Exit::Exited,
+            TryObserveOutcome::Running(wait_for) => Exit::Running(wait_for),
+            TryObserveOutcome::Recheck => Exit::Recheck,
+        })
     }
 
-    /// The box of the child, whose unique id is `unique`, asking `kernel`, which it then owns.
-    pub(crate) fn adopt<K: Kernel + Send>(self, kernel: K, unique: u64) -> MacosChild<K> {
+    /// The box of the child, whose unique id is `unique`.
+    pub(crate) fn adopt(self, unique: u64) -> MacosChild<K> {
         MacosChild {
-            kernel,
+            kernel: self.kernel,
             pid: self.pid,
             unique,
-            exit: self.exit,
-            reap: self.reap,
-            unarmed: self.unarmed,
-            tracer: Mutex::new(TracerWatch::default()),
+            watches: self.watches,
+            tracer: Mutex::new(self.tracer),
         }
     }
 }
@@ -104,16 +181,8 @@ pub(crate) struct MacosChild<K> {
     pid: u32,
     /// The child's unique id: never reused, so it tells the child from a process that took its pid.
     unique: u64,
-    /// Armed for the child's exit and never read: [`OsProcess::exited`], and `try_observe`'s "an exit
-    /// was seen".
-    exit: ExitWatch,
-    /// Armed for the child's exit, its reap and its signals, and for `SIGCHLD`: what the reap waiter
-    /// drains and then waits on.
-    reap: Kqueue,
-    /// The pid's registration on `reap` found it past registration (`ESRCH`): no event for the child
-    /// will come there.
-    unarmed: bool,
-    /// The tracers `reap` also watches. Locked only inside `try_observe`, which has one caller at a time.
+    watches: Watches,
+    /// The tracers the reap kqueue also watches. Locked only inside `try_observe`, which has one caller at a time.
     tracer: Mutex<TracerWatch>,
 }
 
@@ -122,9 +191,7 @@ impl<K> std::fmt::Debug for MacosChild<K> {
         f.debug_struct("MacosChild")
             .field("pid", &self.pid)
             .field("unique", &self.unique)
-            .field("exit", &self.exit)
-            .field("reap", &self.reap)
-            .field("unarmed", &self.unarmed)
+            .field("watches", &self.watches)
             .field("tracer", &self.tracer)
             .finish_non_exhaustive()
     }
@@ -135,7 +202,7 @@ impl<K: Kernel + Send> MacosChild<K> {
     /// the child then owns. A pid already past registration (`ESRCH`) is not a failure
     /// ([`ChildKqueues::arm`]). Any other refusal is, and the caller tears the child down.
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
-        Ok(ChildKqueues::new(&kernel)?.arm(&kernel, pid)?.adopt(kernel, unique))
+        Ok(ChildKqueues::new(&kernel)?.arm(kernel, pid)?.adopt(unique))
     }
 
     fn target(&self) -> Target<'_> {
@@ -171,7 +238,7 @@ impl<K: Kernel + Send> OsProcess for MacosChild<K> {
     /// The waiter's look ([`try_observe`](OsChild::try_observe)) does not come through here: it
     /// reads the watch raw and peeks `waitid` itself, so this adds nothing to it.
     fn exited(&self) -> Result<Exit<'_>, Error> {
-        self.exit.look(&self.kernel, self.pid, self.unique)
+        self.watches.exit.look(&self.kernel, self.pid, self.unique)
     }
 
     /// The wait that catches what a look cannot: a tracer attaching after the look (the attach's
@@ -252,37 +319,8 @@ impl<K: Kernel + Send> OsChild for MacosChild<K> {
     /// The record is left in place; an event after the drain stays queued, so it wakes the returned
     /// wait.
     fn try_observe(&self) -> Result<TryObserveOutcome<'_>, Error> {
-        let mut tracer = self.tracer();
-        let (reaped, _exited) = drain_exit_events(&self.reap, self.pid, &mut tracer).map_err(Error::Io)?;
-        if reaped {
-            return Ok(TryObserveOutcome::Foreign(Foreign::Gone));
-        }
-        let (peeked, holder) = exit_only::peek_traced(&self.target()).map_err(Error::Io)?;
-        match peeked {
-            PeekOutcome::Exit(record) => Ok(TryObserveOutcome::Exited(record)),
-            PeekOutcome::Foreign(foreign) => Ok(TryObserveOutcome::Foreign(foreign)),
-            PeekOutcome::Running => {
-                if let Some(holder) = holder {
-                    return Ok(
-                        match tracer
-                            .held_by(&self.kernel, &self.reap, holder)
-                            .map_err(|e| Error::Io(e.into()))?
-                        {
-                            OnTracer::Block => TryObserveOutcome::Running(WaitFor::Readable(self.reap.as_fd())),
-                            // The loop's backoff governs; the watch's own interval is not used.
-                            OnTracer::Recheck(_) => TryObserveOutcome::Recheck,
-                        },
-                    );
-                }
-                // Nothing is there to consume and no tracer holds the child. `reap` will never fire
-                // if it is `unarmed`. If the exit was seen, XNU is still finishing it; the exit
-                // kqueue stays readable, so this is read live.
-                if self.unarmed || self.exit.exited()? {
-                    return Ok(TryObserveOutcome::Recheck);
-                }
-                Ok(TryObserveOutcome::Running(WaitFor::Readable(self.reap.as_fd())))
-            }
-        }
+        self.watches
+            .observe(&self.kernel, self.pid, Some(self.unique), &mut self.tracer())
     }
 
     /// The peek-then-consume of [`exit_only::try_reap`], with `second_reap` for a child this process

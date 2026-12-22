@@ -490,7 +490,13 @@ pub(super) fn conclude(
             });
         }
     };
-    let held = gate.map(|gate| await_move(&mut GateReader::new(gate, HELD_LEN), status, &PidfdEdge(pidfd.as_fd())));
+    let held = gate.map(|gate| {
+        await_move(
+            &mut GateReader::new(gate, HELD_LEN),
+            status,
+            &mut PidfdEdge(pidfd.as_fd()),
+        )
+    });
     let (progress, report) = read_records(status, on_failure.placement.as_deref_mut());
     // A child whose refusing placement failed ended in its placement step: the attach reads the report,
     // which says why, and ends the child.

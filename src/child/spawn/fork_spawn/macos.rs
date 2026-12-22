@@ -194,7 +194,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
     };
     let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
     let pid = child.pid.unsigned_abs();
-    let armed = match kqueues.arm(&*kernel, pid) {
+    let mut armed = match kqueues.arm(kernel, pid) {
         Ok(armed) => armed,
         // A broken contract of `arm`, which has asserted.
         Err(e) => {
@@ -209,12 +209,12 @@ pub(in crate::child::spawn) fn start_suspended_via(
         }
     };
     let mut reader = GateReader::new(gate.as_fd(), MESSAGE_LEN);
-    let outcome = await_move(&mut reader, &mut status, armed.exit_watch());
+    let outcome = await_move(&mut reader, &mut status, &mut armed);
     debug_assert!(status.reported().is_none(), "no macOS step writes a report");
     let unique = reader.data().first_chunk().copied().map(u64::from_ne_bytes);
     let (could_have_started, error) = match (outcome, unique) {
         (MoveOutcome::Moved, Some(unique)) => {
-            let owned = adopt(armed, kernel, unique);
+            let owned = adopt(armed, unique);
             return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
                 Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
                 Ok(Err(cause)) => Err(not_started(owned, cause, Past::WaitMayFail, policy)),
@@ -238,13 +238,13 @@ pub(in crate::child::spawn) fn start_suspended_via(
             );
             let cause = ended(pid, status.progress());
             if let Some(unique) = unique {
-                let owned = adopt(armed, kernel, unique);
+                let owned = adopt(armed, unique);
                 return Err(not_started(owned, cause, Past::WaitMayFail, policy));
             }
             (false, cause)
         }
         (outcome, Some(unique)) => {
-            let owned = adopt(armed, kernel, unique);
+            let owned = adopt(armed, unique);
             return Err(swept_and_torn_down(owned, pid, cause(outcome), prepared, policy));
         }
         (outcome, None) => {
@@ -271,8 +271,8 @@ pub(in crate::child::spawn) fn start_suspended_via(
 }
 
 /// The box of the child `armed` watches, whose unique id is `unique`.
-fn adopt(armed: ArmedChild, kernel: SpawnKernel, unique: u64) -> OwnedChild {
-    OwnedChild::new(Box::new(armed.adopt(kernel, unique)), None)
+fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
+    OwnedChild::new(Box::new(armed.adopt(unique)), None)
 }
 
 /// The failed start of the child `pid`, in `owned`, for `cause`, after which its program may be running: the

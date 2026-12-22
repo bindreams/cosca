@@ -20,6 +20,8 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFl
 
 use super::fork_exec::{Progress, Status};
 use crate::above_stdio::{above_stdio, above_stdio_keeping, FIRST_ABOVE_STDIO};
+use crate::os_process::drive::{Control, Ended, Looked, Next};
+use crate::os_process::{Exit, WaitFor};
 
 #[cfg(target_os = "linux")]
 #[path = "moved_channel/linux.rs"]
@@ -186,10 +188,9 @@ impl<'g> GateReader<'g> {
 
 /// The exit of a child, as the wait for its move looks at it and blocks on it.
 pub(crate) trait ExitEdge {
-    /// Whether the child has exited. Does not block.
-    fn exited(&self) -> io::Result<bool>;
-    /// Readable once the child has exited.
-    fn as_fd(&self) -> BorrowedFd<'_>;
+    /// Whether the child has exited, and if not, what turns readable once that may have changed. Does not
+    /// block. [`Exit::Recheck`]: nothing will, and the wait looks again after a backoff.
+    fn look(&mut self) -> io::Result<Exit<'_>>;
 }
 
 /// How the wait for a child's move ended.
@@ -217,7 +218,8 @@ pub(crate) enum MoveOutcome {
 }
 
 /// Waits, with no timeout, until the child whose exit is `child` has moved its channel, or shows it never
-/// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait.
+/// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait; on
+/// macOS a live tracer that holds a dead child holds the wait too, until it hands the child back or dies.
 /// On [`MoveOutcome::Moved`], `status` reads the moved channel. What the child sent of the message's data is
 /// `gate`'s to give, whatever the outcome but an error of the gate.
 ///
@@ -226,19 +228,17 @@ pub(crate) enum MoveOutcome {
 /// closes the old channel, so a child seen exited has said all it will, and a message is never missed
 /// for the channel's end. Neither the exit's descriptor nor the gate may sit in a stdio slot: another
 /// thread may `dup2` over it.
-pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: &dyn ExitEdge) -> MoveOutcome {
-    debug_assert!(
-        child.as_fd().as_raw_fd() >= FIRST_ABOVE_STDIO,
-        "the child's exit descriptor sits in a stdio slot"
-    );
+pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: &mut dyn ExitEdge) -> MoveOutcome {
     debug_assert!(
         gate.as_fd().as_raw_fd() >= FIRST_ABOVE_STDIO,
         "the gate sits in a stdio slot"
     );
     let mut gate_open = true;
+    let mut control = Control::new();
     loop {
-        let exited = match child.exited() {
-            Ok(exited) => exited,
+        control.before_look(None);
+        let exit = match child.look() {
+            Ok(exit) => exit,
             Err(e) => return MoveOutcome::Unlooked(e),
         };
         let progress = match status.progress() {
@@ -278,25 +278,38 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
         if let Progress::Ended { .. } = progress {
             return MoveOutcome::Settled;
         }
-        if exited {
-            return MoveOutcome::ExitedUnmoved;
-        }
-        #[cfg(test)]
-        crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Fd(gate.as_fd()));
+        let (looked, exit) = match exit {
+            Exit::Exited => return MoveOutcome::ExitedUnmoved,
+            Exit::Running(WaitFor::Readable(exit)) => (Looked::Wait, Some(exit)),
+            Exit::Recheck => (Looked::Recheck, None),
+        };
+        debug_assert!(
+            exit.is_none_or(|exit| exit.as_raw_fd() >= FIRST_ABOVE_STDIO),
+            "the child's exit descriptor sits in a stdio slot"
+        );
+        let pause = match control.after_look(looked, None) {
+            Next::Wait => None,
+            Next::Pause(step) => Some(step),
+            next => unreachable!("{next:?} answers an unbounded wait that is not done"),
+        };
         let gate = gate_open.then(|| gate.as_fd());
-        if let Err(e) = crate::wait::poll_ready(&mut wake_set(status.as_fd(), child.as_fd(), gate)) {
+        if let Err(e) = crate::wait::poll_within(&mut wake_set(exit, status.as_fd(), gate), pause) {
             return MoveOutcome::Unlooked(e.into());
+        }
+        if pause.is_none() {
+            control.waited(Ended::NotReleased);
         }
     }
 }
 
-/// What [`await_move`] blocks on: the channel, the child's exit, and the gate until its end.
+/// What [`await_move`] blocks on: the child's exit, if it has a descriptor to wait on, the channel, and the
+/// gate until its end.
 pub(super) fn wake_set<'a>(
+    exit: Option<BorrowedFd<'a>>,
     channel: BorrowedFd<'a>,
-    child: BorrowedFd<'a>,
     gate: Option<BorrowedFd<'a>>,
 ) -> Vec<PollFd<'a>> {
-    [Some(channel), Some(child), gate]
+    [exit, Some(channel), gate]
         .into_iter()
         .flatten()
         .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))

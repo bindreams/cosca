@@ -82,8 +82,9 @@ is held. A macOS start-suspended spawn's `fork` does not wait for the child eith
 ([`ExecWait`](../src/child/spawn/moved_channel/exec_wait.rs)), and last to see the child stopped
 ([`await_frozen`](../src/child/suspended/macos.rs)). The child's progress bounds each. For a child
 killed before its move while another process holds a copy of the status channel, only the exit ends
-the first wait, so a tracer that withholds its `NOTE_EXIT` holds that wait until it hands the child
-back. The wait for macOS's unique-id report, which every other macOS spawn makes
+the first wait. A live tracer that holds the dead child withholds that exit, so it holds the wait until
+it hands the child back; a tracer that dies ends it, since the wait watches the tracer and then finds
+who holds the child. The wait for macOS's unique-id report, which every other macOS spawn makes
 ([`unique_report::await_report`](../src/child/spawn/unique_report.rs)), is bounded by the child's
 progress too, with accepted residuals: if something else reaps the child and another child of this
 process takes its pid before the wait registers its watch, the wait lasts as long as that process;

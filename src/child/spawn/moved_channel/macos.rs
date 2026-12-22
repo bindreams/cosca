@@ -9,16 +9,14 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 use super::{ExitEdge, Part};
 use crate::error::Error;
-use crate::os_process::macos::ExitWatch;
+use crate::identity::Kernel;
+use crate::os_process::macos::child::ArmedChild;
+use crate::os_process::Exit;
 
-/// A child's exit as its box's exit watch shows it.
-impl ExitEdge for ExitWatch {
-    fn exited(&self) -> io::Result<bool> {
-        ExitWatch::exited(self).map_err(Error::into_io)
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        ExitWatch::as_fd(self)
+/// A child's exit as the watches of its box show it.
+impl<K: Kernel + Send> ExitEdge for ArmedChild<K> {
+    fn look(&mut self) -> io::Result<Exit<'_>> {
+        ArmedChild::look(self).map_err(Error::into_io)
     }
 }
 
