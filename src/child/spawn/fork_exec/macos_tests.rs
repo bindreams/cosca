@@ -1,15 +1,12 @@
 //! The core on macOS's libc fork: the records, and the moved channel.
 
-use std::io::{IoSliceMut, Read as _, Write as _};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::io::{Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-
-use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 
 use super::platform::errno;
 use super::{spawn, CloneOptions, Failure, Handlers, MoveFailure, Progress, Reporter, Spawned, StepFailure};
-use crate::child::spawn::moved_channel::send_channel;
+use crate::child::spawn::moved_channel::{send_channel, GateReader, Received};
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::{CloneKind, ForkFn};
@@ -80,25 +77,6 @@ fn move_failed(failed: MoveFailure) -> StepFailure {
         kind: MOVE,
         value: errno as u16,
     }
-}
-
-/// The descriptor an exited child sent over `gate`. Does not block: the message is there or never comes.
-fn sent_descriptor(gate: &UnixStream) -> OwnedFd {
-    let mut byte = [0u8];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    recvmsg(
-        gate,
-        &mut [IoSliceMut::new(&mut byte)],
-        &mut control,
-        RecvFlags::DONTWAIT,
-    )
-    .expect("the child's message is on the gate");
-    let sent = control.drain().find_map(|message| match message {
-        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-        _ => None,
-    });
-    sent.expect("the message carries a descriptor")
 }
 
 /// A program that does not exist ends in an exec failure record carrying the errno, and the child exits 127.
@@ -207,7 +185,11 @@ fn records_after_a_move_reach_the_moved_pipe_and_it_ends_at_exec() {
         Progress::Pending,
         "the holder keeps the old pipe open, and no record is on it"
     );
-    spawned.status.move_to(sent_descriptor(&gate)).expect("the move");
+    // The child has exited, so its message is on the gate or never comes.
+    match GateReader::new(gate.as_fd(), 1).read() {
+        Ok(Received::Channel(read)) => spawned.status.move_to(read).expect("the move"),
+        other => panic!("the child sent its channel: {other:?}"),
+    }
     assert_eq!(spawned.status.progress().unwrap(), Progress::Ended { ready: true });
 }
 
