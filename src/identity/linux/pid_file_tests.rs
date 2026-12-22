@@ -23,6 +23,8 @@ enum Recheck {
 enum Want {
     /// The pid exited.
     Exited,
+    /// The entry is not there.
+    Missing,
     /// The pid is not shown to us.
     Hidden,
     /// A refusal whose refusing errno is this.
@@ -38,7 +40,7 @@ enum Want {
 ///
 /// Mutant: a `read(2)` errno is read as the `openat2`'s (`EPERM` asks the re-check, `ENOSYS` is a
 /// refusal, `EXDEV` is beyond a mount); `read(2)`'s `ESRCH` is no exit; an exit is read as `Hidden` or
-/// the reverse; a failed re-check is a skip or a refusal, or its error is sent back through the same
+/// the reverse; a missing entry is read as a hidden one; a failed re-check is a skip or a refusal, or its error is sent back through the same
 /// classification (an `ESRCH` or `ENOENT` of it skips a live pid); a skip's error is not the pid's own.
 #[skuld::test]
 fn a_failed_read_is_what_its_call_and_errno_say() {
@@ -48,7 +50,7 @@ fn a_failed_read_is_what_its_call_and_errno_say() {
     let dir = HostKernel.open_proc().expect("/proc opens");
     let rows = [
         // The pid is not there for us.
-        (Open, libc::ENOENT, None, Want::Hidden),
+        (Open, libc::ENOENT, None, Want::Missing),
         (Open, libc::EACCES, None, Want::Hidden),
         (Open, libc::EPERM, Some(Answers), Want::Hidden),
         // The pid exited, before the open or between the open and the read.
@@ -141,7 +143,9 @@ fn a_failed_read_is_what_its_call_and_errno_say() {
         };
         let name = format!("{call:?} {errno}, re-check {recheck:?}");
         match (read(&kernel, &dir, 4242, "stat"), want) {
-            (Ok(ReadOutcome::Exited(why)), Want::Exited) | (Ok(ReadOutcome::Hidden(why)), Want::Hidden) => {
+            (Ok(ReadOutcome::Exited(why)), Want::Exited)
+            | (Ok(ReadOutcome::Missing(why)), Want::Missing)
+            | (Ok(ReadOutcome::Hidden(why)), Want::Hidden) => {
                 assert_eq!(why.raw_os_error(), Some(errno), "{name}: the pid's own error is why");
             }
             (Ok(ReadOutcome::Refused(refusal)), Want::Refused(refusing)) => {
@@ -179,7 +183,7 @@ fn a_failed_link_read_is_what_its_call_and_errno_say() {
 
     let rows = [
         (Open, libc::ESRCH, Want::Exited),
-        (Open, libc::ENOENT, Want::Hidden),
+        (Open, libc::ENOENT, Want::Missing),
         (Read, libc::EACCES, Want::Hidden),
         (Read, libc::ENOENT, Want::Exited),
         (Read, libc::ESRCH, Want::Exited),
@@ -194,7 +198,9 @@ fn a_failed_link_read_is_what_its_call_and_errno_say() {
         };
         let name = format!("{call:?} {errno}");
         match (read_link(&kernel, &dir, 4242, "ns/pid"), want) {
-            (Ok(ReadOutcome::Exited(why)), Want::Exited) | (Ok(ReadOutcome::Hidden(why)), Want::Hidden) => {
+            (Ok(ReadOutcome::Exited(why)), Want::Exited)
+            | (Ok(ReadOutcome::Missing(why)), Want::Missing)
+            | (Ok(ReadOutcome::Hidden(why)), Want::Hidden) => {
                 assert_eq!(
                     crate::error::first_os_code(&why),
                     Some(errno),

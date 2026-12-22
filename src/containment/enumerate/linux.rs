@@ -31,7 +31,7 @@ pub(crate) fn process_table(kernel: &dyn Kernel) -> Result<Table, Error> {
         let stat = match pid_file::read(kernel, &dir, pid, "stat") {
             Ok(ReadOutcome::Read(stat)) => stat,
             // The process exited between the listing and the read, or `hidepid` hides it.
-            Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => {
+            Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => {
                 log::debug!(
                     "enumerate::process_parents: {pid}/stat unreadable ({report}); omitting it",
                     report = crate::error::Report(&e)

@@ -24,10 +24,13 @@ pub(crate) enum ReadOutcome<T = Vec<u8>> {
     /// The pid exited: `ESRCH`, of the open, of a file's `read(2)` or of a link's `readlinkat`; or, of
     /// a link's `readlinkat`, `ENOENT` (the task has no namespace left). The error is why.
     Exited(io::Error),
-    /// The pid is not shown to us: it is gone (`ENOENT`), or `hidepid` hides it (`EACCES`, or `EPERM`
-    /// while the checked directory still answers); of a link's `readlinkat`, `EACCES`, with its reason
-    /// (ptrace of the task is denied, or the task has exited) as the error's words. The error is why. A
-    /// caller that holds the pid unreaped, so that it cannot be gone, reads this as `/proc` hiding it.
+    /// The entry is not there (`ENOENT`): the pid or thread is gone, or `hidepid` 2 or 4 does not list
+    /// it. The error is why. A caller that holds the pid unreaped, so that it cannot be gone, reads this
+    /// as `/proc` hiding it.
+    Missing(io::Error),
+    /// The pid is not shown to us: `hidepid` hides it (`EACCES`, or `EPERM` while the checked directory
+    /// still answers); of a link's `readlinkat`, `EACCES`, with its reason (ptrace of the task is denied,
+    /// or the task has exited) as the error's words. The error is why.
     Hidden(io::Error),
     /// The `openat2` was refused.
     Refused(Refusal),
@@ -117,7 +120,7 @@ impl std::error::Error for Unreadable {
 }
 
 /// `pid`'s `file` (`stat`, `cgroup`) through `dir`: a pid that is not there for us is
-/// [`ReadOutcome::Exited`] or [`ReadOutcome::Hidden`], a [`Refusal`] is [`ReadOutcome::Refused`], any
+/// [`ReadOutcome::Exited`], [`ReadOutcome::Missing`] or [`ReadOutcome::Hidden`], a [`Refusal`] is [`ReadOutcome::Refused`], any
 /// other failure is [`Unreadable`].
 ///
 /// Never asks `kill(pid, 0)`: under `hidepid` it answers a foreign uid `EPERM` too, so the first
@@ -139,7 +142,7 @@ pub(crate) fn read(
 }
 
 /// [`read`] of the `stat` of the thread `tid` of `pid`: `<pid>/task/<tid>/stat`. A thread that exited
-/// is [`ReadOutcome::Hidden`] (`ENOENT`) or [`ReadOutcome::Exited`] (`ESRCH`), as a pid does.
+/// is [`ReadOutcome::Missing`] (`ENOENT`) or [`ReadOutcome::Exited`] (`ESRCH`), as a pid does.
 pub(crate) fn read_task_stat(
     kernel: &dyn Kernel,
     dir: &ProcDir,
@@ -233,7 +236,8 @@ fn classify<T>(
     };
     let (kind, cause, peer) = match source.raw_os_error() {
         Some(libc::ESRCH) => return Ok(ReadOutcome::Exited(source)),
-        Some(libc::ENOENT | libc::EACCES) => return Ok(ReadOutcome::Hidden(source)),
+        Some(libc::ENOENT) => return Ok(ReadOutcome::Missing(source)),
+        Some(libc::EACCES) => return Ok(ReadOutcome::Hidden(source)),
         // `hidepid`'s answer only if the checked directory still reads.
         Some(libc::EPERM) => match read_own(kernel, dir, "self/stat") {
             Ok(_) => return Ok(ReadOutcome::Hidden(source)),

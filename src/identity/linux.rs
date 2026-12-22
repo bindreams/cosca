@@ -118,7 +118,7 @@ fn resolve_read(
 
     let (resolved, cause) = match read {
         Ok(ReadOutcome::Read(bytes)) => return (Resolved::Found(bytes), UnknownCause::default()),
-        Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => (
+        Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => (
             resolve_unreadable(kernel, pid, crate::error::Report(&e)),
             UnknownCause::default(),
         ),

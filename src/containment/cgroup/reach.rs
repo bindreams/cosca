@@ -113,7 +113,7 @@ pub(crate) fn proc_names(
     let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
         Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
-        Ok(ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
+        Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
         Ok(ReadOutcome::Refused(refusal)) => return Err(refusal.unsupported(format!("reading pid {pid}'s cgroup"))),
         Err(unreadable) => return Err(Error::Io(unreadable.into_io())),
     };
@@ -1366,7 +1366,7 @@ fn read_cgroup(
 
     match crate::identity::pid_file::read(&**kernel, proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes).map(drop).map_err(Unreadable::Probe),
-        Ok(ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
+        Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
         Ok(ReadOutcome::Exited(e)) => Err(Unreadable::Probe(e)),
         Ok(ReadOutcome::Refused(refusal)) => Err(Unreadable::Refused(refusal)),
         Err(unreadable) => Err(Unreadable::Read(unreadable)),
