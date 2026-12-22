@@ -50,6 +50,10 @@
 //! A process that is exiting is named or counted until the kernel has closed its files, which can wait for a
 //! server. One that has exited is not counted.
 //!
+//! Before Linux 6.9 a thread is known by its start time in clock ticks, as a [`ProcessId`] is. A process can be
+//! missing when, while cosca looks at it, one of its threads ends and a new one takes the same number within
+//! the same tick.
+//!
 //! A mount whose server does not answer holds up only questions about its own files, with two exceptions:
 //! a mount that was detached while in use (`umount --lazy`) or lies outside the holder's root directory,
 //! before Linux 5.14 or when the two files have the same inode number; and a process that opens or closes
@@ -224,7 +228,8 @@ enum Look {
     Uses(Holder),
     /// Linux: the process does not have the file open.
     NotUsing,
-    /// Linux: a thread or a descriptor of the process was gone, new or on its way out.
+    /// Linux: a descriptor was gone, a thread was new or had another thread's number, or a thread was on its
+    /// way out.
     Changed,
     /// Linux: the OS did not let cosca look at all of the process.
     Refused,

@@ -212,7 +212,7 @@ fn collect_numbers_propagates_a_listing_error() {
 
 /// A descriptor has no limit of its own below `u32`'s: `fs.nr_open` may be set above the pid limit.
 ///
-/// Mutant: the pid limit is asserted in the shared listing.
+/// Mutant: the pid limit is asserted in `collect_numbers`.
 #[skuld::test]
 fn a_descriptor_number_above_the_pid_limit_is_listed() {
     assert_eq!(collect_numbers(names(&[b"4194305"])).expect("list"), [4_194_305]);

@@ -844,6 +844,7 @@ impl Kernel for FakeKernel<'_> {
     }
 
     fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure> {
+        self.count_read(table);
         match self.descriptors.iter().rev().find(|(t, _)| t == table) {
             Some((_, answer)) => answer.clone().map_err(|(call, errno)| call.failure(errno)),
             None => self.real(&format!("descriptors of {table}")).descriptors(dir, table),

@@ -18,7 +18,7 @@
 mod shown;
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStringExt as _;
@@ -60,16 +60,14 @@ enum SearchOutcome {
     Found(RawPid),
 }
 
-/// What `outcome`, of a thread's table, is worth by the thread's `stat`, read after it. `listed` is how many
-/// threads the process was found to have.
-fn judged(outcome: SearchOutcome, stat: &[u8], listed: usize) -> SearchOutcome {
-    let (Some(state), Some(flags), Some(threads)) = (parse_state(stat), parse_flags(stat), parse_num_threads(stat))
-    else {
+/// What `outcome`, of a thread's table, is worth by the thread's `stat`, read after it.
+fn judged(outcome: SearchOutcome, stat: &[u8]) -> SearchOutcome {
+    let (Some(state), Some(flags)) = (parse_state(stat), parse_flags(stat)) else {
         // A thread that exits mid-read can hand back a truncated record.
         log::debug!("holders: a thread's stat does not parse, so its table is not proved: {stat:?}");
         return SearchOutcome::Refused;
     };
-    let own = match state {
+    match state {
         // The kernel has released its files.
         b'Z' | b'X' => SearchOutcome::Absent,
         // The kernel's own, which opens no file for a user.
@@ -77,11 +75,6 @@ fn judged(outcome: SearchOutcome, stat: &[u8], listed: usize) -> SearchOutcome {
         // The table may have been gone while the files were still open.
         _ if flags & PF_EXITING != 0 => SearchOutcome::Changed,
         _ => outcome,
-    };
-    if threads == listed as u64 {
-        own
-    } else {
-        own.max(SearchOutcome::Changed)
     }
 }
 
@@ -108,11 +101,12 @@ impl<'k> Question<'k> {
     }
 
     pub(super) fn look(&self, pid: RawPid) -> Result<Look, Error> {
-        let before = match self.identity(pid)? {
-            Resolved::Gone => return Ok(Look::NotUsing),
-            read => read.found(),
-        };
-        Ok(match self.search(pid)? {
+        let main = self.identity(pid)?;
+        if matches!(main, Resolved::Gone) {
+            return Ok(Look::NotUsing);
+        }
+        let before = main.found();
+        Ok(match self.search(pid, main)? {
             SearchOutcome::Found(tid) => {
                 let image = self.image(pid, tid)?;
                 let id = proved(before, self.identity(pid)?.found());
@@ -156,41 +150,56 @@ impl<'k> Question<'k> {
         }
     }
 
-    /// Searches the descriptor table of every thread of `pid`.
+    /// Searches the descriptor table of every thread of `pid`. `main` is the identity of its main thread, read
+    /// before.
     ///
-    /// A listing can skip a live thread when another ends meanwhile, and a thread started since can have the
-    /// table of one that ended. Neither happened where each thread's `stat` counts as many as were listed, and
-    /// all of them are listed again afterwards.
-    fn search(&self, pid: RawPid) -> Result<SearchOutcome, Error> {
+    /// Every thread that holds a table at the end was looked at: the second listing holds only threads of the
+    /// first, each the same thread before its table and after that listing. A listing misses a live thread only
+    /// when a thread it printed ends meanwhile, which the second identity shows. A thread takes a table only
+    /// when it is created or as a new copy, so the one that holds the file's table at the end held it when its
+    /// table was read.
+    fn search(&self, pid: RawPid, main: Resolved<ProcessId>) -> Result<SearchOutcome, Error> {
         let tids = match self.searched(pid, "task", pid_file::read_tasks(self.kernel, &self.dir, pid))? {
             Ok(tids) => tids,
             Err(outcome) => return Ok(outcome),
         };
+        let mut seen = HashMap::from([(pid, main)]);
         let mut outcome = SearchOutcome::Absent;
         // The main thread's first: a thread is skipped only for sharing a table already read.
         let others = tids.iter().copied().filter(|tid| *tid != pid);
         for tid in std::iter::once(pid).chain(others) {
-            outcome = outcome.max(self.search_thread(pid, tid, tids.len())?);
+            if tid != pid {
+                seen.insert(tid, self.identity(tid)?);
+            }
+            outcome = outcome.max(self.search_thread(pid, tid)?);
             if let SearchOutcome::Found(_) = outcome {
                 return Ok(outcome);
             }
         }
-        let again = match self.searched(pid, "task", pid_file::read_tasks(self.kernel, &self.dir, pid))? {
-            Ok(now) => {
-                let now: HashSet<RawPid> = now.into_iter().collect();
-                if tids.iter().all(|tid| now.contains(tid)) {
-                    SearchOutcome::Absent
-                } else {
+        let now = match self.searched(pid, "task", pid_file::read_tasks(self.kernel, &self.dir, pid))? {
+            Ok(now) => now,
+            Err(unfinished) => return Ok(outcome.max(unfinished)),
+        };
+        for tid in now {
+            let Some(before) = seen.get(&tid) else {
+                log::debug!("holders: thread {tid} of pid {pid} is new since the first listing");
+                outcome = outcome.max(SearchOutcome::Changed);
+                continue;
+            };
+            outcome = outcome.max(match (before, self.identity(tid)?) {
+                (Resolved::Found(before), Resolved::Found(after)) if *before == after => SearchOutcome::Absent,
+                (Resolved::Unknown, _) | (_, Resolved::Unknown) => SearchOutcome::Refused,
+                _ => {
+                    log::debug!("holders: thread {tid} of pid {pid} is another thread since its table was read");
                     SearchOutcome::Changed
                 }
-            }
-            Err(outcome) => outcome,
-        };
-        Ok(outcome.max(again))
+            });
+        }
+        Ok(outcome)
     }
 
-    /// Searches the descriptor table of the thread `tid` of `pid`, one of `listed`.
-    fn search_thread(&self, pid: RawPid, tid: RawPid, listed: usize) -> Result<SearchOutcome, Error> {
+    /// Searches the descriptor table of the thread `tid` of `pid`.
+    fn search_thread(&self, pid: RawPid, tid: RawPid) -> Result<SearchOutcome, Error> {
         // No answer is no skip, which only saves time. Two threads without a table compare as sharing one.
         let shared = tid != pid && self.kernel.share_descriptors(pid, tid) == Ok(true);
         let outcome = if shared {
@@ -203,7 +212,7 @@ impl<'k> Question<'k> {
         }
         let stat = pid_file::read_task(self.kernel, &self.dir, pid, tid, "stat");
         Ok(match self.searched(pid, &format!("task/{tid}/stat"), stat)? {
-            Ok(stat) => judged(outcome, &stat, listed),
+            Ok(stat) => judged(outcome, &stat),
             Err(unfinished) => unfinished,
         })
     }

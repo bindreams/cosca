@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use rustix::io::Errno;
+use rustix::process::Pid;
 
 use super::{Question, Shown, Target};
 use crate::error::{first_os_code, Error};
@@ -96,16 +97,27 @@ fn stat(state: &str, flags: u32, threads: u64) -> Vec<u8> {
     stat.replace(" 4194560 ", &format!(" {flags} ")).into_bytes()
 }
 
-/// The process [`PID`], with these threads, each running.
+/// The process [`PID`], with these threads, each running. The process is known by pidfs inode 1, and each
+/// other thread by its number.
 fn process(tids: &[u32]) -> FakeKernel<'static> {
+    process_in(FakeKernel::new(), tids)
+}
+
+/// [`process`], stated in `kernel`.
+fn process_in(kernel: FakeKernel<'static>, tids: &[u32]) -> FakeKernel<'static> {
     let running = stat("S", 0, tids.len() as u64);
-    let mut kernel = FakeKernel::new()
+    let mut kernel = kernel
         .on_pidfd_open(PID, Ok(dev_null().into()))
         .on_pidfs_ino(PID, Ok(Some(1)))
         .on_tids(PID, Ok(tids))
         .on_read("41/stat", Ok(&running));
-    for tid in tids {
+    for &tid in tids {
         kernel = kernel.on_read(&format!("41/task/{tid}/stat"), Ok(&running));
+        if tid != PID {
+            kernel = kernel
+                .on_pidfd_open(tid, Ok(dev_null().into()))
+                .on_pidfs_ino(tid, Ok(Some(u64::from(tid))));
+        }
     }
     kernel
 }
@@ -259,6 +271,19 @@ fn a_threads_mounts_are_read_once() {
     assert_eq!(kernel.reads_of("41/task/41/mountinfo"), 1);
 }
 
+/// The second thread has a table of its own, and a descriptor on a mount that only its own `mountinfo` lists
+/// (a mount namespace of its own), on another device.
+///
+/// Mutant: every thread's mounts are read from the main thread's `mountinfo`.
+#[skuld::test]
+fn a_descriptor_is_ruled_out_by_its_own_threads_mounts() {
+    let kernel = opened_by_the_other(two_threads().on_share_descriptors(PID, TID, Ok(false)))
+        .on_read("41/task/42/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
+        .on_read("41/task/42/mountinfo", Ok(b"50 1 0:50 / /net rw - nfs4 host:/ rw\n"))
+        .on_read("41/task/41/mountinfo", Ok(b"30 1 8:1 / / rw - ext4 /dev/root rw\n"));
+    assert_left_out(look(&kernel));
+}
+
 /// A descriptor gone since the listing may have been closed or moved to a number already passed, and a moved
 /// file looks like a closed one: the process changed. A descriptor `/proc` does not show, or whose file answers
 /// an error, is the OS's refusal.
@@ -354,6 +379,18 @@ fn a_process_whose_threads_cannot_be_listed_is_counted() {
     }
 }
 
+/// Mutant: a holder whose program cannot be read is counted, not named.
+#[skuld::test]
+fn a_holder_whose_program_cannot_be_read_is_named_without_it() {
+    let kernel = one_thread(&[3])
+        .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
+        .on_descriptor_file(TABLE, 3, Ok(FILE))
+        .on_read("41/task/41/exe", Err(libc::EACCES));
+    let holder = assert_named(look(&kernel));
+    assert!(holder.id().is_some(), "{holder:?}");
+    assert_eq!(holder.image(), None);
+}
+
 /// Mutant: skip the second read.
 #[skuld::test]
 fn a_pid_that_changed_holder_during_the_look_has_no_identity() {
@@ -397,6 +434,23 @@ fn a_thread_that_shares_the_main_table_is_not_read() {
     assert_left_out(look(&two_threads().on_share_descriptors(PID, TID, Ok(true))));
 }
 
+/// The main thread's table is read first, whatever the listing's order: a thread is skipped for sharing a
+/// table only once that table has been read.
+///
+/// Mutant: the threads are searched in the listing's order.
+#[skuld::test]
+fn the_main_threads_table_is_read_first() {
+    let kernel = process(&[TID, PID])
+        .on_descriptors(TABLE, Ok(&[3]))
+        .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
+        .on_descriptor_file(TABLE, 3, Ok(FILE))
+        .on_read("41/task/41/exe", Ok(b"/bin/holder"))
+        .on_share_descriptors(PID, TID, Ok(false))
+        .on_descriptors(OTHER_TABLE, Ok(&[]));
+    assert_named(look(&kernel));
+    assert_eq!(kernel.reads_of(OTHER_TABLE), 0, "the other thread's table is not read");
+}
+
 /// Mutant: a refusal counts as shared.
 #[skuld::test]
 fn a_comparison_that_is_refused_reads_the_table() {
@@ -419,31 +473,80 @@ fn two_threads_without_a_table_do_not_share_one() {
     assert_changed(look(&kernel));
 }
 
-/// A thread was not listed, was gone when listed again, or was gone when looked at.
+/// A thread whose table was gone when it was looked at.
 ///
-/// Mutants: skip the count; skip it for an ended thread; skip the second listing; a vanished thread holds
-/// nothing.
+/// Mutant: a table that is gone holds nothing.
 #[skuld::test]
 fn a_process_whose_threads_changed_is_counted() {
-    for (state, flags) in [("S", 0), ("Z", PF_EXITING)] {
-        let one_more = stat(state, flags, 2);
-        let kernel = one_thread(&[])
-            .on_read("41/stat", Ok(&one_more))
-            .on_read("41/task/41/stat", Ok(&one_more));
-        assert_changed(look(&kernel));
-    }
-
-    let gone_when_listed_again =
-        two_threads()
-            .on_share_descriptors(PID, TID, Ok(true))
-            .on_tids_after(PID, 1, Ok(&[PID]));
-    assert_changed(look(&gone_when_listed_again));
-
     let gone_when_looked_at = two_threads()
         .on_share_descriptors(PID, TID, Err(Errno::SRCH))
         .on_descriptors(OTHER_TABLE, Err(libc::ENOENT))
         .on_read("41/task/42/stat", Err(libc::ENOENT));
     assert_changed(look(&gone_when_looked_at));
+}
+
+/// The second listing has a thread the first had not, whose table was not read.
+///
+/// Mutant: a thread only in the second listing is ignored.
+#[skuld::test]
+fn a_thread_new_since_the_first_listing_counts_the_process() {
+    let kernel = one_thread(&[]).on_tids_after(PID, 1, Ok(&[PID, TID]));
+    assert_changed(look(&kernel));
+}
+
+/// Thread [`TID`] is listed both times, but is another thread once its table has been listed: the one whose
+/// table was read ended, and its number was taken by a thread whose table was not.
+///
+/// Mutants: the listings' numbers are compared alone; the thread's identity is read after its table.
+#[skuld::test]
+fn a_thread_whose_number_changed_hands_counts_the_process() {
+    let kernel = two_threads()
+        .on_share_descriptors(PID, TID, Ok(false))
+        .on_descriptors(OTHER_TABLE, Ok(&[]))
+        .on_pidfs_ino_after_read(TID, OTHER_TABLE, Ok(Some(43)));
+    assert_changed(look(&kernel));
+}
+
+/// Thread [`TID`] ended between the listings, and nothing else changed: its table was read, and a thread that
+/// ended holds nothing.
+///
+/// Mutant: a thread that is only in the first listing is a change.
+#[skuld::test]
+fn a_thread_that_ended_during_the_look_does_not_count_the_process() {
+    let kernel = two_threads()
+        .on_share_descriptors(PID, TID, Ok(false))
+        .on_descriptors(OTHER_TABLE, Ok(&[]))
+        .on_tids_after(PID, 1, Ok(&[PID]));
+    assert_left_out(look(&kernel));
+}
+
+/// Thread [`TID`]'s identity is not known, before its table or after the second listing, and nothing says
+/// why (`hidepid`).
+///
+/// Mutants: an unknown identity is a change; it is proof of the same thread.
+#[skuld::test]
+fn a_thread_whose_identity_cannot_be_read_is_refused() {
+    // Before Linux 6.9: the thread is known by its `stat`, read through the host's `/proc`, which hides it,
+    // and `kill` finds the pid held.
+    let unknown = |kernel: FakeKernel<'static>| {
+        kernel
+            .same_view()
+            .on_read("42/stat", Err(libc::EACCES))
+            .on_signal_probe(Pid::from_raw(TID as i32).expect("a pid"), Ok(()))
+    };
+    let tables = || {
+        process_in(FakeKernel::over(&HostKernel), &[PID, TID])
+            .on_descriptors(TABLE, Ok(&[]))
+            .on_share_descriptors(PID, TID, Ok(false))
+            .on_descriptors(OTHER_TABLE, Ok(&[]))
+    };
+    let before = tables()
+        .on_pidfs_ino(TID, Ok(None))
+        .on_pidfs_ino_after_read(TID, OTHER_TABLE, Ok(Some(42)));
+    let after = tables().on_pidfs_ino_after_read(TID, OTHER_TABLE, Ok(None));
+    for kernel in [unknown(before), unknown(after)] {
+        assert_refused(look(&kernel));
+    }
 }
 
 /// Mutant: `EACCES` treated as `ENOENT` of a process that is gone.
@@ -578,7 +681,7 @@ fn a_process_that_ended_during_the_look_is_neither_named_nor_counted() {
     let changed = || {
         two_threads()
             .on_share_descriptors(PID, TID, Ok(true))
-            .on_tids_after(PID, 1, Ok(&[PID]))
+            .on_tids_after(PID, 1, Ok(&[PID, TID, 43]))
     };
     for state in ["Z", "X"] {
         assert_left_out(look(&changed().on_read("41/stat", Ok(&stat(state, PF_EXITING, 1)))));
@@ -705,7 +808,8 @@ fn the_report_says_how_many_processes_could_not_be_looked_at() {
 
     let changed = host()
         .on_tids(PID, Ok(&[PID]))
-        .on_read("41/task/41/stat", Ok(&stat("S", 0, 2)))
+        .on_tids_after(PID, 1, Ok(&[PID, TID]))
+        .on_read("41/task/41/stat", Ok(&stat("S", 0, 1)))
         .on_descriptors(TABLE, Ok(&[]));
     assert_eq!(counts(changed), (0, 0, 1));
 }
