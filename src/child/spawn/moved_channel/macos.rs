@@ -7,7 +7,20 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use rustix::io::{fcntl_setfd, Errno, FdFlags};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
-use super::Part;
+use super::{ExitEdge, Part};
+use crate::error::Error;
+use crate::os_process::macos::ExitWatch;
+
+/// A child's exit as its box's exit watch shows it.
+impl ExitEdge for ExitWatch {
+    fn exited(&self) -> io::Result<bool> {
+        ExitWatch::exited(self).map_err(Error::into_io)
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        ExitWatch::as_fd(self)
+    }
+}
 
 /// None: the socket carries `SO_NOSIGPIPE`.
 pub(super) const SEND_FLAGS: SendFlags = SendFlags::empty();

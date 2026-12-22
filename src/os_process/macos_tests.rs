@@ -1,20 +1,28 @@
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
-use super::{signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
+use super::child::ChildKqueues;
+use super::{read_for_open, signal_by_token, ExitWatch, MacosProcess, SignalByTokenOutcome};
 use crate::child::spawn::identity_macos_tests::other_unique_id;
+use crate::child::spawn::moved_channel::ExitEdge;
+use crate::child::spawn::spawn_lock;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{
     short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, ProcessId, ReadErr, UniqInfo, UniqRead,
 };
+use crate::os_process::child::OsChild as _;
 use crate::os_process::drive::exited_held;
+use crate::os_process::fork::{CloneKind, Fork};
+use crate::os_process::macos::fork::fork_libc;
+use crate::os_process::poll::is_readable;
 use crate::os_process::{kill, open, terminate, Exit, OsProcess, OPEN_CONSEQUENCE};
 use crate::send_log::Via;
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
 use crate::test_support::kill_and_two_graceful_signals;
 use crate::wait::exit_only::macos_tests::unique_of;
+use crate::wait::exit_only::Reap;
 use crate::wait::macos::reap_registration;
 
 // ExitWatch =====
@@ -80,6 +88,50 @@ fn an_unfired_watch_is_a_recheck_only_where_xnu_may_withhold_the_exit() {
         assert_eq!(look, want, "pbsi_ppid {ppid}, pbsi_flags {flags:#x}");
     }
     assert!(kernel.all_rows_taken(), "each look read the record once");
+}
+
+// ChildKqueues =====
+
+/// A box's kqueues are made apart from the registrations on the pid, so the child may have exited by
+/// the time the pid is registered: the watch then reads exited.
+///
+/// Mutant: the `ESRCH` of the exit registration leaves a watch that has not fired.
+#[skuld::test]
+fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let pid = {
+        let _lock = spawn_lock();
+        // SAFETY: this thread holds `spawn_lock`, and the child calls `_exit` only.
+        match unsafe { fork_libc(CloneKind::Plain) }.expect("a fork") {
+            // SAFETY: as above.
+            Fork::Child => unsafe { libc::_exit(0) },
+            Fork::Parent(child) => child.pid as u32,
+        }
+    };
+    wait_until_zombie(pid);
+    let armed = kqueues.arm(&HostKernel, pid).expect("register a zombie");
+    assert!(armed.exit_watch().exited().expect("look"), "the child has exited");
+    let read = read_for_open(&HostKernel, pid, OPEN_CONSEQUENCE)
+        .expect("read the zombie's unique id")
+        .expect("an unreaped zombie holds its pid");
+    let child = armed.adopt(HostKernel, read.unique_id);
+    assert!(matches!(child.try_reap().expect("reap"), Reap::Reaped(_)));
+}
+
+/// The descriptor a wait for the child's move blocks on turns readable at the child's exit.
+///
+/// Mutant: `ExitEdge::as_fd` lends a kqueue that does not get the child's `NOTE_EXIT`.
+#[skuld::test]
+fn an_armed_watch_turns_readable_at_the_childs_exit() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let (mut child, id) = blocker();
+    let armed = kqueues.arm(&HostKernel, id.pid()).expect("register a live child");
+    let edge = ExitEdge::as_fd(armed.exit_watch());
+    assert!(!is_readable(edge).expect("look"), "the child runs");
+    drop(child.stdin.take());
+    // `NOTE_EXIT` precedes the zombie state, so the event is queued by now.
+    wait_until_zombie(id.pid());
+    assert!(is_readable(edge).expect("look"), "the child has exited");
 }
 
 // MacosProcess =====

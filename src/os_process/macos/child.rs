@@ -7,6 +7,9 @@
 //! any waiter. The reap kqueue is drained by the one waiter that holds the reap, inside
 //! [`OsChild::try_observe`], and waited on by it afterwards. Each exit wait ([`OsProcess::exit_wait`])
 //! arms and drains one of its own.
+//!
+//! The first two are the box's. They are made apart from the registrations on the child's pid
+//! ([`ChildKqueues`]), so that a spawn can make them before its fork.
 
 use std::os::fd::AsFd;
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
@@ -19,7 +22,76 @@ use crate::os_process::drive::{Step, Waitable};
 use crate::os_process::{Exit, ExitWait, OsProcess, WaitFor};
 use crate::signal::{via_audit_token, Sent, Sig};
 use crate::wait::exit_only::{self, Reap, Target};
-use crate::wait::macos::{drain_exit_events, register_exit_events, OnTracer, TracerWatch};
+use crate::wait::macos::{
+    drain_exit_events, register_child, register_exit_events, register_signals, OnTracer, TracerWatch,
+};
+
+/// The two kqueues of a child's box before they know the child: the exit watch's and the reap
+/// waiter's, both at 3 or above, with `SIGCHLD` subscribed on the reap waiter's. A spawn makes them
+/// before its fork, so that a refusal here leaves no child behind.
+pub(crate) struct ChildKqueues {
+    exit: Kqueue,
+    reap: Kqueue,
+}
+
+impl ChildKqueues {
+    pub(crate) fn new(kernel: &dyn Kernel) -> Result<ChildKqueues, Error> {
+        let exit = Kqueue::above_stdio()?;
+        let reap = Kqueue::above_stdio()?;
+        register_signals(kernel, &reap).map_err(Error::Io)?;
+        Ok(ChildKqueues { exit, reap })
+    }
+
+    /// Registers the child `pid` on both.
+    ///
+    /// # Contract
+    ///
+    /// After [`new`](Self::new), only `ESRCH` refuses either registration, and it is no error: the
+    /// child is past registration. `new`'s `SIGCHLD` knote made the process's `fd_knhash`, the one
+    /// allocation of `kq_add_knote` that can fail for a knote that is not a descriptor's;
+    /// `knote_alloc` cannot fail; and `filt_procattach` refuses with `ENOTSUP` or `EACCES` only for
+    /// flags cosca does not ask for (xnu-12377.121.6 `kern_event.c`). Any other refusal breaks this
+    /// contract: a debug assertion, and the error in release.
+    pub(crate) fn arm(self, kernel: &dyn Kernel, pid: u32) -> Result<ArmedChild, Error> {
+        let broken = |e: &Error| debug_assert!(false, "pid {pid}: a registration was refused: {e:?}");
+        let exit = ExitWatch::arm(self.exit, kernel, pid).inspect_err(broken)?;
+        // An ESRCH here is not read as an exit: only the exit watch reports one.
+        register_child(kernel, &self.reap, pid)
+            .map_err(Error::Io)
+            .inspect_err(broken)?;
+        Ok(ArmedChild {
+            pid,
+            exit,
+            reap: self.reap,
+        })
+    }
+}
+
+/// [`ChildKqueues`] registered on a child's pid: its box, short of the child's unique id.
+pub(crate) struct ArmedChild {
+    pid: u32,
+    exit: ExitWatch,
+    reap: Kqueue,
+}
+
+impl ArmedChild {
+    #[allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")]
+    pub(crate) fn exit_watch(&self) -> &ExitWatch {
+        &self.exit
+    }
+
+    /// The box of the child, whose unique id is `unique`, asking `kernel`, which it then owns.
+    pub(crate) fn adopt<K: Kernel + Send>(self, kernel: K, unique: u64) -> MacosChild<K> {
+        MacosChild {
+            kernel,
+            pid: self.pid,
+            unique,
+            exit: self.exit,
+            reap: self.reap,
+            tracer: Mutex::new(TracerWatch::default()),
+        }
+    }
+}
 
 /// A child of this process, named by its pid and `p_uniqueid`.
 pub(crate) struct MacosChild<K> {
@@ -55,18 +127,7 @@ impl<K: Kernel + Send> MacosChild<K> {
     /// the child then owns. A pid already past registration (`ESRCH`) is not a failure: the child
     /// has exited, and `exited` says so. Any other refusal is, and the caller tears the child down.
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
-        let exit = ExitWatch::proc_exit(&kernel, pid)?;
-        let reap = Kqueue::new()?;
-        // An ESRCH here is not read as an exit: only the exit watch reports one.
-        register_exit_events(&kernel, &reap, pid).map_err(Error::Io)?;
-        Ok(MacosChild {
-            kernel,
-            pid,
-            unique,
-            exit,
-            reap,
-            tracer: Mutex::new(TracerWatch::default()),
-        })
+        Ok(ChildKqueues::new(&kernel)?.arm(&kernel, pid)?.adopt(kernel, unique))
     }
 
     fn target(&self) -> Target<'_> {

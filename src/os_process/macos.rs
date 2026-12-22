@@ -402,7 +402,11 @@ impl ExitWatch {
 
     /// Arm `NOTE_EXIT` for `pid`. A pid that is already gone is a watch that reads as exited.
     pub(crate) fn proc_exit(kernel: &dyn Kernel, pid: u32) -> Result<Self, Error> {
-        let kq = Kqueue::new()?;
+        Self::arm(Kqueue::new()?, kernel, pid)
+    }
+
+    /// [`proc_exit`](Self::proc_exit) on `kq`, a kqueue the caller made.
+    pub(crate) fn arm(kq: Kqueue, kernel: &dyn Kernel, pid: u32) -> Result<Self, Error> {
         match kernel.subscribe(&kq, Self::registration(pid)) {
             Ok(()) => Ok(Self::new(kq)),
             Err(e) if crate::error::first_os_code(&e) == Some(libc::ESRCH) => Ok(Self::new(kq).exited_now()),
