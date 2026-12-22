@@ -11,7 +11,7 @@ use crate::error::{first_os_code, Error};
 use crate::holders::{of_with, Holder, Look};
 use crate::identity::stat_parse::{stat_fixture_with_threads, PF_EXITING, PF_KTHREAD};
 use crate::identity::{FakeKernel, FileId, HostKernel, Kernel as _, OpenFile};
-use crate::test_groups::{root, unprivileged, Group};
+use crate::test_groups::{uid_switch, unprivileged, Group};
 
 const PID: u32 = 41;
 const TID: u32 = 42;
@@ -928,10 +928,11 @@ fn a_holder_the_caller_may_not_look_at_is_refused(#[fixture(unprivileged)] _grou
 
 /// Root reads what another user's process has open, its `mountinfo` and its threads, and every kernel
 /// thread's entries, so one answer it alone gets that ends the question is a failure only root sees.
+/// Needs a root with `CAP_SYS_PTRACE` that can switch to uid 65534.
 ///
 /// Mutant: any read root alone can make fails the question.
 #[skuld::test]
-fn a_root_caller_names_another_users_holder(#[fixture(root)] _group: &Group) {
+fn a_root_caller_names_another_users_holder(#[fixture(uid_switch)] _group: &Group) {
     use std::os::unix::process::CommandExt as _;
 
     let file = tempfile::NamedTempFile::new().expect("a temporary file");

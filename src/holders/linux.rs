@@ -190,7 +190,9 @@ impl<'k> Question<'k> {
                 (Resolved::Found(before), Resolved::Found(after)) if *before == after => SearchOutcome::Absent,
                 (Resolved::Unknown, _) | (_, Resolved::Unknown) => SearchOutcome::Refused,
                 _ => {
-                    log::debug!("holders: thread {tid} of pid {pid} is another thread since its table was read");
+                    log::debug!(
+                        "holders: thread {tid} of pid {pid} has ended, or is another thread, since its table was read"
+                    );
                     SearchOutcome::Changed
                 }
             });
