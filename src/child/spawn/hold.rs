@@ -251,7 +251,7 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), Hol
         })?;
         reporter
             .move_channel(step.dup3_kind, &mut |read| {
-                moved_channel::send_channel(gate, read, &HELD)
+                moved_channel::send_part(gate, &HELD, Some(read))
             })
             .map_err(|failed| match failed {
                 MoveFailure::Pipe(errno) => Call::Pipe2.failed(errno),

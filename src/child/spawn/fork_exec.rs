@@ -44,7 +44,7 @@
 //! which reads on from it ([`Status::move_to`]). Linux's held spawn, with `Handlers::Reset`, does so
 //! in its last step, which holds the child before the `execve` until the parent releases it
 //! (`child::spawn::hold`). macOS's start-suspended spawn does so in its first step, which sends the
-//! child's unique id with the pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and
+//! child's unique id before it makes the pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and
 //! never forks, so its copy is the new pipe's only write end: the end means its exec happened or it
 //! ended, and the parent may wait for it.
 //!

@@ -1,10 +1,13 @@
 //! The moved status channel, from both sides. A child that runs beside its parent moves the channel onto a
 //! pipe only it can write to ([`Reporter::move_channel`]) and sends the new read end over the *gate*, a
-//! socket pair made before the fork ([`gate_pair`], [`send_channel`]). The parent waits for that message
+//! socket pair made before the fork ([`gate_pair`], [`send_part`]). The parent waits for that message
 //! ([`await_move`]), and then for the child's exec, which the moved channel's end shows (`ExecWait`): no
 //! other process can hold it open.
 //!
-//! The message's data is the sender's: its length is all this module knows of it ([`GateReader`]).
+//! The message's data is the sender's: its length is all this module knows of it ([`GateReader`]). A sender
+//! may send it in parts: what came before the child failed or ended is the reader's to give. Linux's held
+//! child sends one byte with the descriptor. macOS's start-suspended child sends its unique id first, alone,
+//! and then the descriptor with one more byte.
 //!
 //! [`Reporter::move_channel`]: super::fork_exec::Reporter::move_channel
 
@@ -39,28 +42,38 @@ pub(crate) fn gate_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((above_stdio(parent)?, above_stdio(child)?))
 }
 
-/// Sends `data` on `gate`, the child's end of a [`gate_pair`], with `read` attached (`SCM_RIGHTS`). Never
-/// raises `SIGPIPE`. `Err` is the errno.
+/// Sends `data`, the gate's message or a part of it, on `gate`, the child's end of a [`gate_pair`], with the
+/// moved channel's read end attached (`SCM_RIGHTS`) if `channel` is one. Never raises `SIGPIPE`. `Err` is the
+/// errno.
+///
+/// XNU's `ENOBUFS` is no failure of a send this small: its one allocation waits until it succeeds (`sosend`'s
+/// `MGETHDR(M_WAIT)`, `mz_alloc`'s `Z_NOFAIL`; the older `mcache_alloc` retries a waiting call).
 ///
 /// # Safety
 ///
-/// `gate` and `read` are open. Callable in the child of a fork: it allocates nothing.
-pub(crate) unsafe fn send_channel(gate: RawFd, read: RawFd, data: &[u8]) -> Result<(), i32> {
+/// `gate` and `channel` are open. Callable in the child of a fork: it allocates nothing.
+pub(crate) unsafe fn send_part(gate: RawFd, data: &[u8], channel: Option<RawFd>) -> Result<(), i32> {
     use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage};
 
     // SAFETY: both are open for the call, by the caller's contract.
-    let (gate, read) = unsafe { (BorrowedFd::borrow_raw(gate), BorrowedFd::borrow_raw(read)) };
+    let (gate, channel) = unsafe {
+        (
+            BorrowedFd::borrow_raw(gate),
+            channel.map(|channel| [BorrowedFd::borrow_raw(channel)]),
+        )
+    };
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
-    let fds = [read];
-    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
-        // The buffer is sized for this one message.
-        return Err(libc::EINVAL);
+    if let Some(channel) = &channel {
+        if !control.push(SendAncillaryMessage::ScmRights(channel)) {
+            // The buffer is sized for this one message.
+            return Err(libc::EINVAL);
+        }
     }
     loop {
         match sendmsg(gate, &[io::IoSlice::new(data)], &mut control, platform::SEND_FLAGS) {
             Ok(sent) if sent == data.len() => return Ok(()),
-            // A message of a few bytes, the gate's first, is whole or not sent.
+            // The gate holds a few bytes at most, so a part is whole or not sent.
             Ok(_) => return Err(libc::EIO),
             Err(Errno::INTR) => {}
             Err(e) => return Err(e.raw_os_error()),
@@ -134,7 +147,7 @@ impl<'g> GateReader<'g> {
     /// One read, without blocking. Not called again once the message is whole. On macOS it takes
     /// `spawn_lock` for the call, so the caller does not hold it.
     pub(crate) fn read(&mut self) -> io::Result<Received> {
-        debug_assert!(self.data().is_none(), "the gate is read past its message");
+        debug_assert!(!self.is_whole(), "the gate is read past its message");
         let part = match platform::receive(self.gate, &mut self.data[self.arrived..]) {
             Ok(part) => part,
             Err(Errno::AGAIN) => return Ok(Received::Nothing),
@@ -146,7 +159,7 @@ impl<'g> GateReader<'g> {
         self.arrived += part.bytes;
         self.truncated |= part.flags.contains(ReturnFlags::CTRUNC);
         self.channel = self.channel.take().or(part.channel);
-        if self.data().is_none() {
+        if !self.is_whole() {
             return Ok(Received::Nothing);
         }
         Ok(match self.channel.take() {
@@ -155,9 +168,13 @@ impl<'g> GateReader<'g> {
         })
     }
 
-    /// The message's data, once it is whole, whatever became of its descriptor.
-    pub(crate) fn data(&self) -> Option<&[u8]> {
-        (self.arrived == self.data.len()).then(|| &self.data[..])
+    fn is_whole(&self) -> bool {
+        self.data().len() == self.data.len()
+    }
+
+    /// The message's data that has arrived so far, whatever became of its descriptor.
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data[..self.arrived]
     }
 
     pub(crate) fn as_fd(&self) -> BorrowedFd<'g> {
@@ -201,8 +218,8 @@ pub(crate) enum MoveOutcome {
 
 /// Waits, with no timeout, until the child whose exit is `child` has moved its channel, or shows it never
 /// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait.
-/// On [`MoveOutcome::Moved`], `status` reads the moved channel. The message's data is `gate`'s to give,
-/// whatever the outcome.
+/// On [`MoveOutcome::Moved`], `status` reads the moved channel. What the child sent of the message's data is
+/// `gate`'s to give, whatever the outcome but an error of the gate.
 ///
 /// Each round reads, in this order: whether the child has exited, then the channel, then the gate, each
 /// without blocking. The child writes its records before its message, and sends that before its move
@@ -229,6 +246,11 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
             Err(e) => return MoveOutcome::Unknown(e),
         };
         if let Progress::Failed(_) = progress {
+            // The child sent what it did before it failed, so one read has it all. The failure is the answer
+            // whatever that read says.
+            if gate_open {
+                _ = gate.read();
+            }
             return MoveOutcome::Settled;
         }
         if gate_open {

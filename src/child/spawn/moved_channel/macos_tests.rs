@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _};
 
-use super::super::{gate_pair, send_channel, GateReader, Received};
+use super::super::{gate_pair, send_part, GateReader, Received};
 use super::{gate, send_with, DATA};
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::{CloneKind, Fork};
@@ -34,7 +34,7 @@ fn a_gate_send_to_a_gone_peer_leaves_the_child_alive() {
             if libc::signal(libc::SIGPIPE, libc::SIG_DFL) == libc::SIG_ERR {
                 libc::_exit(2);
             }
-            libc::_exit(match send_channel(gate, read, &DATA) {
+            libc::_exit(match send_part(gate, &DATA, Some(read)) {
                 Err(libc::EPIPE) => 0,
                 _ => 1,
             })
@@ -71,7 +71,7 @@ fn a_channel_that_finds_the_table_full_still_leaves_the_id() {
     let full = crate::test_child::refuse_new_descriptors();
     let mut reader = GateReader::new(read_gate.as_fd(), DATA.len());
     let received = reader.read();
-    let data = reader.data().map(<[u8]>::to_vec);
+    let data = reader.data().to_vec();
     // A panic may open files.
     drop(full);
 
@@ -79,7 +79,7 @@ fn a_channel_that_finds_the_table_full_still_leaves_the_id() {
         matches!(received, Ok(Received::Truncated)),
         "the read answered {received:?} with the data {data:?}"
     );
-    assert_eq!(data.as_deref(), Some(&DATA[..]));
+    assert_eq!(data, DATA);
 }
 
 /// At a full table, a channel sent with no data answers the `EMFILE`, not `Nothing` or `End`. An empty gate

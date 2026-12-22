@@ -217,9 +217,10 @@ In order:
      failed.
    - macOS children with no box are stated limits.
      - One whose unique id never reached this process is left: neither signalled nor waited on by
-       pid, so it is not collected. A start-suspended child's id does not arrive when its
-       `proc_pidinfo` is refused, when it ends before it sends its move message, or when this
-       process cannot read that message whole. On std's route it is a child whose report holds no id
+       pid, so it is not collected. A start-suspended child sends its id before anything else, so it
+       does not arrive when the child's `proc_pidinfo` is refused (after this process's own read,
+       before the fork, was granted), when the child is killed before that send or the send fails, or
+       when this process cannot read the gate. On std's route it is a child whose report holds no id
        although std's spawn succeeded. A full descriptor table does not cost the id: XNU fails the
        read of the message with `EMFILE` and keeps its data, which a second read takes (measured on
        macOS 15; `moved_channel/macos.rs`).
@@ -291,9 +292,9 @@ In order:
    `child::spawn::fork_spawn` starts a spawn on it. On Linux every spawn does: the ordinary one with
    the vfork kind, its outcome the core's records alone, and the held one with the plain kind. The
    elevation shim, Linux only, uses the core too. On macOS only the start-suspended spawn runs on
-   it. Its child's first step reads the child's unique id and moves the status channel onto a pipe
-   of the child's own, sending the new read end, with the id, over a socket pair made before the
-   fork (`child::spawn::moved_channel`). The parent waits for that message or the child's exit, then
+   it. Its child's first step reads the child's unique id and sends it over a socket pair made
+   before the fork, then moves the status channel onto a pipe of the child's own and sends the new
+   read end the same way (`child::spawn::moved_channel`). The parent waits for that message or the child's exit, then
    for the moved channel's end. After its ready record the child execs with
    `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
    lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every

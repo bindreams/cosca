@@ -3,14 +3,15 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
-use rustix::net::SendFlags;
-
-use super::{await_move, gate_pair, send_channel, wake_set, ExitEdge, GateReader, MoveOutcome, Received};
-use crate::child::spawn::{fork_exec, spawn_lock};
+use super::{await_move, gate_pair, send_part, wake_set, ExitEdge, GateReader, MoveOutcome, Received};
+use crate::child::spawn::fork_exec::{self, Failure, Progress, Status, StepFailure};
+use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::CloneKind;
 
-/// A message as long as a unique id.
-const DATA: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+/// A unique id's length.
+const ID: usize = 8;
+/// A message as long as a unique id and one byte more.
+const DATA: [u8; ID + 1] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 const STDIO_CLOSED_MARKER: &str = "COSCA_TESTCFG_GATE_STDIO_CLOSED";
 const STDIO_CLOSED_CASE: &str = "COSCA_TESTCFG_GATE_STDIO_CLOSED_CASE";
@@ -25,13 +26,33 @@ fn gate() -> (OwnedFd, OwnedFd) {
 /// Sends `data` with `channel` attached.
 fn send_with(gate: &OwnedFd, channel: &impl AsRawFd, data: &[u8]) {
     // SAFETY: both descriptors are open for the call.
-    let sent = unsafe { send_channel(gate.as_raw_fd(), channel.as_raw_fd(), data) };
+    let sent = unsafe { send_part(gate.as_raw_fd(), data, Some(channel.as_raw_fd())) };
     assert_eq!(sent, Ok(()), "send the channel");
 }
 
 /// Sends `data` alone.
-fn send_more(gate: &OwnedFd, data: &[u8]) {
-    assert_eq!(rustix::net::send(gate, data, SendFlags::empty()), Ok(data.len()));
+fn send_alone(gate: &OwnedFd, data: &[u8]) {
+    // SAFETY: the gate is open for the call.
+    let sent = unsafe { send_part(gate.as_raw_fd(), data, None) };
+    assert_eq!(sent, Ok(()), "send the data");
+}
+
+/// A status channel and its write end.
+fn status_channel() -> (Status, OwnedFd) {
+    let _lock = spawn_lock();
+    fork_exec::channel(CloneKind::Plain, &[]).expect("a status channel")
+}
+
+/// The failure [`record_failure`] writes.
+const FAILURE: StepFailure = StepFailure {
+    kind: 4,
+    value: libc::EMFILE as u16,
+};
+
+/// Writes [`FAILURE`]'s record to `channel`, as a child whose step failed does.
+fn record_failure(channel: &OwnedFd) {
+    let record = u32::from(FAILURE.kind) << 16 | u32::from(FAILURE.value);
+    assert_eq!(rustix::io::write(channel, &record.to_ne_bytes()), Ok(4));
 }
 
 fn is_cloexec(fd: &OwnedFd) -> bool {
@@ -66,28 +87,75 @@ fn a_message_split_across_reads_gives_the_channel_once_whole() {
     send_with(&peer, &channel, &DATA[..3]);
     let first = reader.read().expect("read the first part");
     assert!(matches!(first, Received::Nothing), "{first:?}");
-    assert_eq!(reader.data(), None);
+    assert_eq!(reader.data(), &DATA[..3]);
 
-    send_more(&peer, &DATA[3..]);
+    send_alone(&peer, &DATA[3..]);
     let whole = reader.read().expect("read the rest");
     assert!(matches!(whole, Received::Channel(_)), "{whole:?}");
-    assert_eq!(reader.data(), Some(&DATA[..]));
+    assert_eq!(reader.data(), DATA);
 }
 
-/// A peer that goes with its message unfinished gives the gate's end, and no data.
+/// A peer that goes with its message unfinished gives the gate's end, and the data it did send.
 ///
-/// Mutant: data that is not whole is handed out.
+/// Mutant: data that is not whole is withheld.
 #[skuld::test]
 fn an_end_before_the_data_is_whole_is_the_end() {
     let (gate, peer) = gate();
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
-    send_more(&peer, &DATA[..3]);
+    send_alone(&peer, &DATA[..3]);
     drop(peer);
     let part = reader.read().expect("read the part");
     assert!(matches!(part, Received::Nothing), "{part:?}");
     let end = reader.read().expect("read the end");
     assert!(matches!(end, Received::End), "{end:?}");
-    assert_eq!(reader.data(), None);
+    assert_eq!(reader.data(), &DATA[..3]);
+}
+
+/// A child that sends its id, and then fails before it has a channel to send, has settled, with its id in
+/// hand: the id alone is no message that lost its descriptor. The failure is written once the wait blocks.
+///
+/// Mutant: the id alone is taken for the whole message (`Truncated`).
+#[skuld::test]
+fn a_failure_after_the_id_alone_settles_with_the_id() {
+    let (gate, peer) = gate();
+    let (mut status, old_write) = status_channel();
+    let (edge, _edge_write) = io::pipe().expect("a pipe");
+    send_alone(&peer, &DATA[..ID]);
+    let blocks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _hook = crate::wait::block_probe::on_each_block({
+        let blocks = std::rc::Rc::clone(&blocks);
+        move |_| {
+            blocks.set(blocks.get() + 1);
+            if blocks.get() == 1 {
+                record_failure(&old_write);
+            }
+        }
+    });
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &Edge(edge));
+    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
+    assert_eq!(reader.data(), &DATA[..ID]);
+    assert_eq!(blocks.get(), 1, "the wait blocked once, for the failure");
+    let progress = status.progress().expect("read the channel");
+    assert_eq!(progress, Progress::Failed(Failure::Step(FAILURE)));
+}
+
+/// A child whose id and failure are both there before the wait has settled, with its id in hand.
+///
+/// Mutant: the failure settles the wait before the gate is read.
+#[skuld::test]
+fn a_failure_there_before_the_wait_settles_with_the_id() {
+    let (gate, peer) = gate();
+    let (mut status, old_write) = status_channel();
+    let (edge, _edge_write) = io::pipe().expect("a pipe");
+    send_alone(&peer, &DATA[..ID]);
+    record_failure(&old_write);
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &Edge(edge));
+    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
+    assert_eq!(reader.data(), &DATA[..ID]);
 }
 
 /// A child that sent its channel in two parts and exited has moved: the second part is read before the exit
@@ -98,19 +166,16 @@ fn an_end_before_the_data_is_whole_is_the_end() {
 fn a_message_in_two_parts_from_an_exited_child_is_a_move() {
     let (gate, peer) = gate();
     let (moved, _moved_write) = io::pipe().expect("a pipe");
-    let (mut status, old_write) = {
-        let _lock = spawn_lock();
-        fork_exec::channel(CloneKind::Plain, &[]).expect("a status channel")
-    };
+    let (mut status, old_write) = status_channel();
     let (edge, edge_write) = io::pipe().expect("a pipe");
     send_with(&peer, &moved, &DATA[..3]);
-    send_more(&peer, &DATA[3..]);
+    send_alone(&peer, &DATA[3..]);
     drop((peer, old_write, edge_write));
 
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
     let outcome = await_move(&mut reader, &mut status, &Edge(edge));
     assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
-    assert_eq!(reader.data(), Some(&DATA[..]));
+    assert_eq!(reader.data(), DATA);
 }
 
 /// With the stdio slots free, neither end of a gate stays in one, and both are close-on-exec. Runs

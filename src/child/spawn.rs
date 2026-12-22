@@ -396,6 +396,7 @@ fn spawn_reported<S: Start>(
                 enter_in_child(&mut steps, dir).not_started()?;
             }
             let program = suspended_program(&exec, &env).not_started()?;
+            fork_spawn::check_own_id(&*kernel).not_started()?;
             let mut guard = spawn_lock();
             // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
             let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;

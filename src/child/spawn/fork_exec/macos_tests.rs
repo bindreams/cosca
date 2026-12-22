@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 
 use super::platform::errno;
 use super::{spawn, CloneOptions, Failure, Handlers, MoveFailure, Progress, Reporter, Spawned, StepFailure};
-use crate::child::spawn::moved_channel::{send_channel, GateReader, Received};
+use crate::child::spawn::moved_channel::{send_part, GateReader, Received};
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::{CloneKind, ForkFn};
@@ -68,7 +68,7 @@ fn onto(fd: RawFd, slot: RawFd) -> Result<(), StepFailure> {
 /// Moves the channel, sending its new read end over `gate`.
 fn move_over(reporter: Reporter, gate: RawFd) -> Result<(), StepFailure> {
     // SAFETY: in the child, which is where steps run; `gate` is open there.
-    unsafe { reporter.move_channel(MOVE, &mut |read| send_channel(gate, read, &[0])) }.map_err(move_failed)
+    unsafe { reporter.move_channel(MOVE, &mut |read| send_part(gate, &[0], Some(read))) }.map_err(move_failed)
 }
 
 fn move_failed(failed: MoveFailure) -> StepFailure {
