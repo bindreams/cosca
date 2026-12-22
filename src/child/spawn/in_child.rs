@@ -6,7 +6,7 @@
 //! 1. Linux: the `dup2`s of stdio (0 to 2);
 //! 2. enter the child's directory (`raw_executable()`; see `child::spawn::enter_in_child`; on Linux
 //!    the directory of `current_dir` too);
-//! 3. Linux: the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
+//! 3. the new process group (`setpgid`), then, on Linux, `SIGPIPE` back to its default, in std's order;
 //! 4. `setsid` (session containment);
 //! 5. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
 //!    write would then miss, silently downgrading `CgroupV2` to a process group, or put a stray "0"
@@ -63,8 +63,7 @@ pub(crate) struct InChild {
     #[cfg(target_os = "linux")]
     stdio: Option<fd_map::Plan>,
     enter: Option<CString>,
-    /// Linux: `setpgid(0, 0)`.
-    #[cfg(target_os = "linux")]
+    /// `setpgid(0, 0)`.
     process_group: bool,
     /// Linux: `SIGPIPE` back to its default.
     #[cfg(target_os = "linux")]
@@ -90,7 +89,6 @@ pub(crate) enum Step {
     #[cfg(target_os = "linux")]
     Stdio,
     Enter,
-    #[cfg(target_os = "linux")]
     ProcessGroup,
     #[cfg(target_os = "linux")]
     SigpipeDefault,
@@ -143,8 +141,7 @@ impl InChild {
         self.sigpipe_default = true;
     }
 
-    /// Linux: the child leads a new process group.
-    #[cfg(target_os = "linux")]
+    /// The child leads a new process group.
     pub(crate) fn process_group(&mut self) {
         debug_assert!(!self.process_group, "a spawn asks for its process group once");
         self.process_group = true;
@@ -244,6 +241,7 @@ impl InChild {
     fn is_empty(&self) -> bool {
         let Self {
             enter,
+            process_group,
             session,
             close_inherited,
             #[cfg(target_os = "macos")]
@@ -256,7 +254,7 @@ impl InChild {
         let other = preserved.is_empty() && exec.is_none();
         #[cfg(not(target_os = "macos"))]
         let other = true;
-        enter.is_none() && !session && close_inherited.is_none() && other && fd_map.is_none()
+        enter.is_none() && !process_group && !session && close_inherited.is_none() && other && fd_map.is_none()
     }
 
     /// Runs in the forked child: every step in the module's order, stopping at the first failure, which
@@ -281,7 +279,6 @@ impl InChild {
         }
         // std's own order: the process group, then `SIGPIPE`.
         // SAFETY: `setpgid` is async-signal-safe.
-        #[cfg(target_os = "linux")]
         if self.process_group && unsafe { libc::setpgid(0, 0) } == -1 {
             return Err(Step::ProcessGroup.failed(io::Error::last_os_error()));
         }

@@ -248,20 +248,6 @@ enum Sweep {
     After,
 }
 
-/// `prepared`'s marker, when the child is a contained root with one, as a tree that names its members
-/// by the marker pipe alone: its holders, not its process group nor the processes its root's pid
-/// parents. The tree of a root that is not shown ours, or has no box.
-pub(super) fn marker_holders(prepared: crate::containment::Prepared) -> Option<crate::containment::Tree> {
-    if prepared.mode.is_none() || !prepared.is_root {
-        return None;
-    }
-    prepared.marker.map(|marker| {
-        crate::containment::Tree::contained(crate::containment::Mechanism::Marker(
-            crate::containment::fdmarker::Marker::without_root(marker),
-        ))
-    })
-}
-
 /// The tree of a child whose report came late, and the notes its sweeps owe the teardown's `warn`.
 /// The root it is swept for is the child's box: the sweeps read and send through
 /// [`OwnedChild::hold`], so a send by the root's number is checked against the box's own look right
@@ -317,7 +303,7 @@ impl LateSweeps {
             Resolved::Gone => "the child is gone, or is not ours",
             Resolved::Unknown => "the child's identity could not be read",
         };
-        match marker_holders(prepared) {
+        match prepared.marker_holders() {
             Some(tree) => {
                 late.notes.push(why.fold(format!(
                     "{unshown}, so its tree is reached only through its marker's holders, not its process group \

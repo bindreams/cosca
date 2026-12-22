@@ -21,11 +21,14 @@ fn line_from(pipe: impl Read) -> String {
 /// Every step the hook carries takes effect in the one child it registers on. The steps are added
 /// in the reverse of the order they run in, so a hook that runs them in the order they were added
 /// fails too. Rows: the directory the child enters, its own session, the marker descriptor it keeps
-/// open across `exec`, and its fd mapping.
+/// open across `exec`, and its fd mapping. A second child takes the process group step, which a
+/// session leader cannot.
 ///
 /// The other pairs of steps are not observable from outside the child, so no row pins them: the
 /// session leaves the directory alone, and a map that ran before `preserve` would leave the same
 /// descriptors behind, since `dup2` clears `FD_CLOEXEC` itself.
+///
+/// Mutant: the process group step is skipped.
 #[cfg(not(target_os = "linux"))]
 #[skuld::test]
 fn every_in_child_step_takes_effect() {
@@ -99,6 +102,24 @@ fn every_in_child_step_takes_effect() {
         "the session step makes the child a session leader"
     );
 
+    drop(child.stdin.take());
+    assert!(child.wait().expect("wait").success());
+
+    // The process group cannot share the child above: `setsid` refuses a group leader.
+    let mut steps = InChild::default();
+    steps.process_group();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "read _ || true"]).stdin(Stdio::piped());
+    steps.register(&mut cmd);
+    let mut child = crate::test_child::StdChild::spawn(&mut cmd);
+    drop(cmd);
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: `getpgid` reads only its argument; the child is unreaped, so `pid` is still its own.
+    assert_eq!(
+        unsafe { libc::getpgid(pid) },
+        pid,
+        "the process group step makes the child lead a group of its own"
+    );
     drop(child.stdin.take());
     assert!(child.wait().expect("wait").success());
 }
@@ -217,6 +238,10 @@ fn is_empty_counts_every_step() {
     let mut steps = InChild::default();
     steps.session();
     assert!(!steps.is_empty(), "is_empty ignores the session step");
+
+    let mut steps = InChild::default();
+    steps.process_group();
+    assert!(!steps.is_empty(), "is_empty ignores the process group step");
 
     #[cfg(target_os = "macos")]
     {

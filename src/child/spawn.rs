@@ -387,7 +387,6 @@ fn spawn_reported<S: Start>(
             // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
             let parent_ends = resolve_into_std(&mut std_cmd, &mut steps, &fds).not_started()?;
             let mut prepared = crate::containment::prepare(
-                &mut std_cmd,
                 &mut steps,
                 &cmd.contain_request(),
                 marker_present,
@@ -826,7 +825,7 @@ pub(crate) fn warn_still_waiting(pid: Option<u32>, after: std::time::Duration) {
 /// whose id came late may have started the program: it is torn down through a box of its own, with
 /// its tree through `prepared` ([`late_child::abandon_late_child`]). A child with no id at all
 /// cannot have a box (`MacosChild` is built from the id), so it is left as
-/// [`leave_unverified_child`] leaves it.
+/// [`leave_child_without_id`] leaves it, its tree not swept.
 #[cfg(target_os = "macos")]
 fn abandon_unadopted(
     child: std::process::Child,
@@ -841,36 +840,137 @@ fn abandon_unadopted(
     let pid = child.id();
     let error = not_adopted.error;
     match not_adopted.why {
-        Unadoptable::DiedBeforeExec => {
-            log::warn!(
-                "child {pid} died before exec; nothing is signalled or waited on by pid, so its status is not collected"
-            );
-            drop(child);
-            SpawnFailure::NotStarted(error)
-        }
         Unadoptable::Late(unique) => late_child::abandon_late_child(child, unique, error, elevation, prepared, policy),
-        Unadoptable::Unverified => {
-            let fate = leave_unverified_child(child);
-            SpawnFailure::started(error, fate, None).with_detail(FrontFate::LeftUnreaped.detail(front, Some(pid)))
+        Unadoptable::DiedBeforeExec | Unadoptable::Unverified => {
+            let could_have_started = matches!(not_adopted.why, Unadoptable::Unverified);
+            // Dropping the `std` `Child` closes our pipe ends only.
+            drop(child);
+            leave_child_without_id(pid, error, could_have_started, front, None, policy)
         }
     }
 }
 
-/// macOS: abandon `child`, whose unique-id report is not an id (unreadable or malformed), so nothing
-/// shows its pid still names it and no `MacosChild` can be built. It is not signalled or waited on
-/// by pid and is left unreaped, and a warning names the pid; the spawn still fails, and the caller
-/// must not assume the program did not start. Dropping the `std` `Child` closes our pipe ends only.
+/// macOS: gives up the child `pid`, which has no unique id (its report is not one, or never came), so
+/// nothing shows its pid still names it and no `MacosChild` can be built: it is not signalled or waited
+/// on by pid, and is left unreaped. `holders` is its marker's tree ([`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)),
+/// swept once and waited for, with `policy`'s threshold for the wait's warn; never one of a `front`
+/// or of a child that cannot have started. One warn, said last, names the pid and what the sweep did.
+///
+/// A child that cannot have started fails the spawn `NotStarted` with `error`. Any other may have
+/// started, and its fate is `Killed` only when the sweep's kill and wait succeeded with the child
+/// among the holders it reached; a failure of either is in the failure's `cleanup`.
 #[cfg(target_os = "macos")]
-fn leave_unverified_child(child: std::process::Child) -> ChildFate {
-    let pid = child.id();
+fn leave_child_without_id(
+    pid: u32,
+    error: Error,
+    could_have_started: bool,
+    front: Option<crate::elevation::front::Front>,
+    holders: Option<crate::containment::Tree>,
+    policy: SpawnPolicy,
+) -> SpawnFailure {
+    use crate::containment::{Call, KillTree};
+
+    debug_assert!(
+        holders.is_none() || (front.is_none() && could_have_started),
+        "the marker of a front, or of a child that cannot have started, is not swept"
+    );
     #[cfg(test)]
-    fault::capture(ProcessId::of(pid));
+    if could_have_started {
+        fault::capture(ProcessId::of(pid));
+    }
+    // The sweep's answer, and whether the child was among the holders it reached.
+    let swept = holders.as_ref().map(|tree| {
+        let killed = tree.kill(
+            None,
+            Call {
+                walk: None,
+                walk_follows: &|| false,
+            },
+            KillTree::Waiting,
+        );
+        debug_assert!(killed.skipped.is_none(), "a marker with no root skips no root");
+        // Before the wait consumes the members: the child is unreaped, so its pid still names it.
+        let among = killed.wait.members().iter().any(|id| id.pid() == pid);
+        let waited = wait_for_killed_holders(killed.wait, pid, policy);
+        (killed.answer, waited, among)
+    });
+    if !could_have_started {
+        log::warn!(
+            "child {pid} died before exec; nothing is signalled or waited on by pid, so its status is not collected"
+        );
+        return SpawnFailure::NotStarted(error);
+    }
+    let (fate, tree, left) = match swept {
+        None => (
+            ChildFate::Running { id: None },
+            ", and it may still be running; its tree, if it started one, was not killed".to_owned(),
+            None,
+        ),
+        Some((answer, waited, among)) => {
+            let mut tree = format!("; {}", holders_swept(answer.as_ref().err()));
+            if let Err(waited) = &waited {
+                tree.push_str(&format!(
+                    "; their exit could not all be seen ({})",
+                    crate::error::Report(waited)
+                ));
+            }
+            let fate = if answer.is_ok() && waited.is_ok() && among {
+                ChildFate::Killed
+            } else {
+                if answer.is_ok() && !among {
+                    tree.push_str("; the child was not found among its marker's holders");
+                }
+                tree.push_str(", and it may still be running");
+                ChildFate::Running { id: None }
+            };
+            let left = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
+            (fate, tree, Failures::collect(left))
+        }
+    };
     log::warn!(
         "child {pid} cannot be shown to be ours (its identity could not be read); leaving it unreaped, with \
-         nothing signalled or waited on by pid, and it may still be running"
+         nothing signalled or waited on by pid{tree}"
     );
-    drop(child);
-    ChildFate::Running { id: None }
+    SpawnFailure::started(error, fate, None)
+        .with_detail(FrontFate::LeftUnreaped.detail(front, Some(pid)))
+        .with_cleanup(left)
+}
+
+/// macOS: the wait for the holders a sweep of child `pid`'s marker killed. Past `policy`'s threshold
+/// it warns once ([`warn_sweep_still_waiting`]) and goes on waiting, unbounded.
+#[cfg(target_os = "macos")]
+fn wait_for_killed_holders(wait: crate::containment::KillWait<'_>, pid: u32, policy: SpawnPolicy) -> Result<(), Error> {
+    crate::wait::teardown_warn::wait_warning(
+        wait,
+        crate::wait::teardown_warn::Due::in_(policy.teardown_warn_after),
+        |wait, until| wait.members_exited_by(until),
+        |after| warn_sweep_still_waiting(pid, after),
+        |wait| wait.wait(None),
+    )
+}
+
+/// macOS: the one `warn` of [`wait_for_killed_holders`] past `after`; the wait goes on.
+#[cfg(target_os = "macos")]
+fn warn_sweep_still_waiting(pid: u32, after: std::time::Duration) {
+    log::warn!(
+        "the killed holders of child {pid}'s marker have not all exited {after:?} after their kill; still \
+         waiting for them to exit"
+    );
+}
+
+/// macOS: what a sweep of a child's marker holders did, as its warn says it: `failed` is the sweep's
+/// error, `None` when it killed every holder.
+#[cfg(target_os = "macos")]
+fn holders_swept(failed: Option<&Error>) -> String {
+    match failed {
+        None => "its marker's holders were killed, and the rest of its tree (its process group, the processes \
+                 its pid parents) was not"
+            .to_owned(),
+        Some(left) => format!(
+            "its marker's holders were not all killed ({}), and the rest of its tree was not",
+            crate::error::Report(left)
+        ),
+    }
 }
 
 /// macOS: the child [`leave_unwatched_child`] leaves: the `std` handle, its pid and the unique id it
@@ -910,18 +1010,12 @@ fn leave_unwatched_child(unwatched: UnwatchedChild, report: UnwatchedReport) -> 
     let holders = if front.is_some() {
         None
     } else {
-        late_child::marker_holders(prepared)
+        prepared.marker_holders()
     };
     let swept = holders.map(|tree| tree.send_kill(None).into_result().or_else(|left| left.unsettled(true)));
     let tree = match &swept {
         None => "its tree was not killed".to_owned(),
-        Some(Ok(())) => "its marker's holders were killed, and the rest of its tree (its process group, the \
-                         processes its pid parents) was not"
-            .to_owned(),
-        Some(Err(left)) => format!(
-            "its marker's holders were not all killed ({}), and the rest of its tree was not",
-            crate::error::Report(left)
-        ),
+        Some(swept) => holders_swept(swept.as_ref().err()),
     };
     let lead = if late.is_some() {
         format!("child {pid} {}, and its exit could not be watched", late_child::LATE)

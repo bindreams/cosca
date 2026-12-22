@@ -2876,9 +2876,7 @@ fn prepare_places_the_marker_above_the_callers_reserved_fds() {
     use crate::containment::{ContainMode, ContainRequest, Nesting};
     // `prepare` makes the marker pipe, which a spawn does under `spawn_lock`.
     let _lock = crate::child::spawn::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(ContainMode::Strongest),
@@ -2907,10 +2905,8 @@ fn prepare_with_a_failing_marker_install(
 ) -> Result<super::Prepared, crate::error::Error> {
     use crate::containment::fdmarker::fault::{set_fault, Fault};
     use crate::containment::{ContainRequest, Nesting};
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     set_fault(Some(Fault::Pipe));
     super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(mode),
@@ -2976,9 +2972,7 @@ fn a_failed_marker_install_fails_a_strongest_prepare() {
 #[skuld::test]
 fn prepare_installs_no_marker_for_an_elevation_derived_spawn() {
     use crate::containment::{ContainMode, ContainRequest, Nesting};
-    let mut cmd = std::process::Command::new("/usr/bin/true");
     let prepared = super::prepare(
-        &mut cmd,
         &mut crate::child::spawn::in_child::InChild::default(),
         &ContainRequest {
             mode: Some(ContainMode::Strongest),
