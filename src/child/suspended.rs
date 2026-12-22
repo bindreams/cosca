@@ -125,14 +125,20 @@ impl Command {
     /// The child execs with `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)` in
     /// place of `execve`: the program is loaded and stopped before its first instruction, and
     /// `spawn_suspended_with` returns once the child is seen stopped. It gets the argv, environment,
-    /// directory, descriptors and signal dispositions [`spawn`](Self::spawn) gives it. A file the
-    /// exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) runs through
-    /// `/bin/sh`, as `spawn` runs it. `resume` sends the child `SIGCONT`, so any process allowed to
-    /// signal it can start the program early the same way, before `spawn_suspended_with` returns or
-    /// after; a child in this process's process group also gets a shell's `fg`. A child that
-    /// another process stops before its exec holds `spawn_suspended_with` until it is continued and
-    /// reaches the exec. The spawn fails when it sees the program running; a program continued and
-    /// stopped again before that read looks frozen and is returned as one.
+    /// directory, descriptors and signal dispositions [`spawn`](Self::spawn) gives it. `resume` sends
+    /// the child `SIGCONT`, so any process allowed to signal it can start the program early the same
+    /// way, before `spawn_suspended_with` returns or after; a child in this process's process group
+    /// also gets a shell's `fg`. A child that another process stops before its exec holds
+    /// `spawn_suspended_with` until it is continued and reaches the exec. The spawn fails when it
+    /// sees the program running; a program continued and stopped again before that read looks
+    /// frozen and is returned as one.
+    ///
+    /// A file the exec refuses as not executable (`ENOEXEC`: no `#!` and no Mach-O header) fails the
+    /// spawn with that error, and never runs. [`spawn`](Self::spawn) on macOS hands such a file to
+    /// `/bin/sh`; this does not.
+    ///
+    /// A program that another thread starts without cosca during the call can inherit the spawn's
+    /// descriptors, unless it is started under [`spawn_lock`](crate::spawn_lock).
     ///
     /// If this process dies while the child is frozen, the kernel may send the child `SIGHUP` and
     /// `SIGCONT`. The child then dies of the `SIGHUP` before its program runs. **A child that inherited
@@ -218,7 +224,9 @@ impl Command {
     /// `Session`, it is wrapped in [`Error::MayHaveStarted`], with the child's fate. On macOS, a
     /// child that had already exited when the spawn read its state (something else killed it), or
     /// that was seen running, or whose state could not be read, is torn down, and the spawn fails
-    /// with [`Error::MayHaveStarted`]. A kill still in flight at that read may let the spawn return
+    /// with [`Error::MayHaveStarted`]. So does a spawn that could not receive the child's status
+    /// channel (this process at `RLIMIT_NOFILE`, for one), with the child's `fate`. A kill still in
+    /// flight at that read may let the spawn return
     /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
     /// On Linux, a child that ends before it waits fails the spawn as `spawn`'s child does, with the
     /// same error. So does one whose state could not be read, which is torn down: it never ran. A

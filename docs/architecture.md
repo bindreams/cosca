@@ -169,7 +169,8 @@ In order:
      (`resolve_identity`) and the cgroup placement probe's child included. Linux: in
      `fork_spawn`, over the pidfd the clone gave it, for every arm. macOS:
      right after the child's unique id is adopted; a child whose id came late gets a box of its
-     own, its tree swept around the root's kill (`late_child.rs`). Windows: right after the
+     own, its tree swept around the root's kill (`late_child.rs`). A start-suspended child's box is
+     built when its id arrives with its moved status channel (`fork_spawn/macos.rs`). Windows: right after the
      process is created, a UAC launch right after `ShellExecuteEx` returns. One read is by
      number, through `exit_only::Target`: macOS's `unique_report`, before a unique id exists. `OwnedChild::tear_down`
      is the one kill-then-settle policy, split at its one wait (`begin_tear_down` returns the
@@ -183,7 +184,8 @@ In order:
      the child's recorded report says it entered, then removed). The report is a record the child
      wrote on the spawn core's status channel, which `fork_spawn` reads and records on the leaf. On
      macOS the identity and attach arms tear down through `held_teardown` as Linux's do (a refused
-     kill, or a front still running, comes back as an `Unreaped`). On Windows `held_teardown::tear_down_failed_spawn`
+     kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
+     start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
      teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails no spawn,
@@ -213,9 +215,21 @@ In order:
      `kill_on_drop(false)` disarm refusal (`Child::commit_kill_on_drop`) and `SuspendedChild::resume`
      run it too, and hand a child back only when the job's kill ended it but the wait for its exit
      failed.
-   - macOS children with no box are stated limits: one whose id was never read is left; one whose
-     kqueue the kernel refused is killed through its unique id, its marker's holders swept, warned
-     of and never waited on.
+   - macOS children with no box are stated limits.
+     - One whose unique id never reached this process is left: neither signalled nor waited on by
+       pid, so it is not collected. A start-suspended child's id does not arrive when its
+       `proc_pidinfo` is refused, when it ends before it sends its move message, or when this
+       process cannot read that message whole. On std's route it is a child whose report holds no id
+       although std's spawn succeeded. A full descriptor table does not cost the id: XNU fails the
+       read of the message with `EMFILE` and keeps its data, which a second read takes (measured on
+       macOS 15; `moved_channel/macos.rs`).
+     - A start-suspended child with no id that may have started, and is a contained root with an fd
+       marker, has the marker's holders swept and waited for, the child among them when it held the
+       marker. Its fate is `Killed` only if the sweep's kill and wait succeeded with the child among
+       the holders; otherwise it is `Running { id: None }`.
+     - One whose kqueue the kernel refused is killed through its unique id, its marker's holders
+       swept, warned of and never waited on. This is std's route: a start-suspended spawn makes its
+       kqueues before its fork, so a refusal leaves no child.
    - Under `MacosChild` ([#877](https://github.com/bindreams/cosca/issues/877), the macOS
      kernel-view slice): macOS's `Kernel` is threaded through the spawn: the box and the fd
      marker's sweeps ask the kernel the spawn started with.
@@ -270,11 +284,18 @@ In order:
    helper that gives a policy test a real read's cause: `test_support::emfile_number_read` runs
    `ProcessId::of_with` over a refused `pidfd_open` row.
 5. **Spawn:** produces an `OsChild`, its pipes, its containment and its elevation, for both halves.
-   On Linux the one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
-   S2): a clone kind (vfork without `CLONE_VM`, or plain), the env block built in the parent, the
-   caller's async-signal-safe steps, and a status channel of errno, ready and report records read
-   without blocking. The elevation shim uses it, and so does the ordinary spawn
-   (`child::spawn::fork_spawn`, the vfork kind): its outcome is the core's records alone. Program
+   The one fork that execs is `child::spawn::fork_exec` ([#383](https://github.com/bindreams/cosca/issues/383)
+   S2): a clone kind (Linux: a raw clone, vfork without `CLONE_VM` or plain; macOS: plain, by
+   libc's `fork`), the env block built in the parent, the caller's async-signal-safe steps, and a
+   status channel of errno, ready and report records read without blocking.
+   `child::spawn::fork_spawn` starts a spawn on it. On Linux every spawn does: the ordinary one with
+   the vfork kind, its outcome the core's records alone, and the held one with the plain kind. The
+   elevation shim, Linux only, uses the core too. On macOS only the start-suspended spawn runs on
+   it. Its child's first step reads the child's unique id and moves the status channel onto a pipe
+   of the child's own, sending the new read end, with the id, over a socket pair made before the
+   fork (`child::spawn::moved_channel`). The parent waits for that message or the child's exit, then
+   for the moved channel's end. After its ready record the child execs with
+   `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
    lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every
    unix spawn finds its program in the parent with the public `lookup::find` (`Invocation::find`),
    over that search on the POSIX grammar (the child's `PATH` only, the first file that exists, an
@@ -287,12 +308,10 @@ In order:
    is an absent front, and an entry that
    cannot be examined is kept as the cause of the `BackendUnavailable` for a front the plan picks, or
    for a request it leaves open (the table in `Backend::Auto`'s doc). The
-   Linux child and the elevation shim only `execve` the one path they are given (a file removed after
-   the search fails with `ENOENT`), and macOS hands std the path. macOS still launches through
-   std, whose `execvp` gives a file with no `#!` to `/bin/sh` until macOS forks itself. A
-   start-suspended macOS spawn execs in its last in-child step instead (`posix_spawn` with
-   `POSIX_SPAWN_SETEXEC`): it execs only the file the parent's search found, with the same
-   `/bin/sh` retry on `ENOEXEC`. A Windows
+   core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
+   removed after the search fails with `ENOENT`). Every macOS spawn that is not start-suspended
+   launches through std, which is handed the path and whose `execvp` gives a file with no `#!` to
+   `/bin/sh`, until macOS forks itself for those too. A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
    the child there. The uncontained std route, where std reads the environment again at

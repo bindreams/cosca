@@ -13,7 +13,7 @@
 //!
 //! The parent reads the channel without blocking ([`Status::progress`]) and never waits for its end:
 //! another thread's fork-without-exec may hold a copy of the write end for as long as it lives. A
-//! channel the child moved (below, "The held spawn") is the exception.
+//! channel the child moved (below, "The moved channel") is the exception.
 //!
 //! - A failure record means the program did not start: the reset of `Handlers::Reset` failed, a step
 //!   failed, or the `execve` failed.
@@ -37,14 +37,16 @@
 //! record the child writes is in the channel when [`spawn`] returns; with [`CloneKind::Plain`] the
 //! caller reads the channel as it runs on.
 //!
-//! # The held spawn
+//! # The moved channel
 //!
-//! Linux's held spawn clones with [`CloneKind::Plain`] and `Handlers::Reset`, and its last step holds the
-//! child before the `execve` until the parent releases it (`child::spawn::hold`). That step moves the
-//! channel ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the
-//! parent, which reads on from it ([`Status::move_to`]). The child is single-threaded and never forks,
-//! so its copy is the new pipe's only write end: the end means its `execve` happened or it ended, and
-//! the parent may wait for it.
+//! Two spawns clone with [`CloneKind::Plain`] and have a step move the channel
+//! ([`Reporter::move_channel`]) onto a pipe the child makes after the clone and sends to the parent,
+//! which reads on from it ([`Status::move_to`]). Linux's held spawn, with `Handlers::Reset`, does so
+//! in its last step, which holds the child before the `execve` until the parent releases it
+//! (`child::spawn::hold`). macOS's start-suspended spawn does so in its first step, which sends the
+//! child's unique id with the pipe (`fork_spawn`'s `MoveStep`). The child is single-threaded and
+//! never forks, so its copy is the new pipe's only write end: the end means its exec happened or it
+//! ended, and the parent may wait for it.
 //!
 //! # Before the steps
 //!
@@ -221,7 +223,7 @@ pub(crate) struct Status {
     /// How the child was cloned: whether a channel with nothing in it means "not started".
     kind: CloneKind,
     ready: bool,
-    /// The first report a step wrote ([`Reporter::report`]), once read.
+    /// The first report a step wrote (Linux's `Reporter::report`), once read.
     reported: Option<u16>,
     /// A failure or the end, once read: the answer for good.
     settled: Option<Progress>,
