@@ -309,6 +309,7 @@ fn a_begun_root_whose_own_kill_was_left_is_not_ok_once_a_later_kill_ends_it() {
         .settle_for_kill_tree(
             Some(&walker(root)),
             outcome,
+            &[],
             true,
             crate::containment::dispatch::Keeping::Nothing,
             None,

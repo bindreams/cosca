@@ -19,12 +19,12 @@ pub(crate) struct KillLeftOutcome {
     pub(crate) result: Result<(), Unkilled>,
     /// The members it leaves now.
     pub(crate) left: Vec<Left>,
-    /// The members it killed again, which the kill's wait goes on to wait for.
+    /// The members of an earlier call it killed, which the kill's wait goes on to wait for.
     pub(crate) killed: Vec<ProcessId>,
 }
 
 /// [`Contains::kill_left`] of every mechanism but a tree walk: `result` as it is, with nothing held
-/// and nothing killed again. Only a tree walk leaves the root alone (the root's own death then
+/// and no held member killed. Only a tree walk leaves the root alone (the root's own death then
 /// settles it).
 pub(crate) fn nothing_held(result: Result<(), Unkilled>) -> KillLeftOutcome {
     debug_assert!(
@@ -84,12 +84,13 @@ pub(crate) trait Contains: fmt::Debug {
         self.kill(root)
     }
 
-    /// What a kill's `result` comes to once the members an earlier kill left (`left`, which only a
-    /// tree walk holds) are answered, the members it leaves now, and the members it killed again: the
-    /// tree's settlement calls it for every kill, under its one lock
+    /// What a kill's `result` comes to once the members an earlier call left and this kill did not reach
+    /// (`left`, which only a tree walk holds) are answered, the members it leaves now, and the ones of
+    /// `left` it killed: the tree's settlement calls it for every kill, under its one lock
     /// ([`TreeKilled::settle`](crate::containment::TreeKilled::settle)).
-    /// A tree walk's root death reparents a member out of every later walk, so it kills again the
-    /// members whose identity it read ([`with_earlier`](crate::containment::treewalk::with_earlier)).
+    /// The death of a member's parent, or of the root, reparents it out of every later walk, so a tree
+    /// walk kills by identity the members it read
+    /// ([`with_earlier`](crate::containment::treewalk::with_earlier)).
     /// Default: [`nothing_held`].
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
         nothing_held(result)

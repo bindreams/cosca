@@ -143,19 +143,30 @@ fn graceful_shutdown_tree_kills_the_members_its_sigterm_walk_found_after_the_roo
 /// A root that ignores the `SIGTERM` outlives the grace, and the `SIGTERM` ends its child, which
 /// reparents the member below it out of the sweep's walk from the root: the member the call's own walk
 /// reached is killed by identity, and the root by the sweep. The call waits for the child to end
-/// before the sweep, so the member is reparented whatever the scheduling.
+/// before the sweep, so the member is reparented whatever the scheduling. It is sent one `SIGKILL`.
 ///
 /// Mutant: the sweep kills only what the walk from the live root finds.
 #[skuld::test]
 fn graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outlives_the_grace() {
     let (child, stdin, members) = tree_of(crate::test_child::ROOT_OUTLIVING_THE_GRACE_ARGV);
-    let reparented = crate::test_child::wait_for_the_middle_to_exit_after_the_term(child.id().expect("the root"));
+    let root = child.id().expect("the root");
+    let middle = root.children(Recursive::No).expect("the root's child");
+    let reparented = crate::test_child::wait_for_the_middle_to_exit_after_the_term(root);
+    let sends = crate::send_log::Capture::start();
 
     let status = child
         .graceful_shutdown_tree(Duration::ZERO)
         .expect("every member the walk reached is killed");
 
     reparented.assert_fired();
+    let killed = sends.killed_pids();
+    for member in members.iter().filter(|member| !middle.contains(member)) {
+        assert_eq!(
+            killed.iter().filter(|pid| **pid == member.pid()).count(),
+            1,
+            "{member:?} is sent one SIGKILL: {killed:?}"
+        );
+    }
 
     std::os::unix::process::ExitStatusExt::signal(&status)
         .filter(|signal| *signal == libc::SIGKILL)
@@ -169,6 +180,66 @@ fn graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outlives_the_
     }
     assert_eq!(drop_warns(child), Vec::<String>::new());
     drop(stdin);
+}
+
+/// A member that the call's `SIGTERM` walk and its sweep both reach is sent one `SIGKILL`, the sweep's
+/// walk's. This process adopts the orphans and does not reap them, so a second kill would find each one
+/// and be recorded.
+///
+/// Mutant: the settlement kills every held member, the ones the sweep's walk killed included.
+#[skuld::test]
+fn graceful_shutdown_tree_kills_a_member_both_its_walks_reach_once() {
+    let Some(_done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(graceful_shutdown_tree_kills_a_member_both_its_walks_reach_once),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // SAFETY: `prctl` of this process, which runs this test alone.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let (child, stdin, members) = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let mut once_each: Vec<u32> = members.iter().map(|member| member.pid()).chain([child.pid()]).collect();
+    once_each.sort_unstable();
+    let sends = crate::send_log::Capture::start();
+
+    child
+        .graceful_shutdown_tree(Duration::ZERO)
+        .expect("the sweep killed the whole tree");
+
+    let mut killed = sends.killed_pids();
+    killed.sort_unstable();
+    assert_eq!(killed, once_each, "the root and each member are sent one SIGKILL");
+    drop(stdin);
+}
+
+/// A member whose kill an earlier call was refused is a new call's to try: the retry kills it by identity,
+/// once, though the root has exited since and no walk finds it.
+///
+/// Mutant: a member that an earlier call tried is dropped from the retry.
+#[skuld::test]
+fn a_retry_kills_a_member_whose_kill_an_earlier_call_was_refused_once() {
+    let (child, stdin, members) = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let refused = crate::signal::seams::refuse_kills();
+    child.kill_tree().expect_err("every kill was refused");
+    drop(refused);
+    child.kill().expect("kill the root alone");
+    wait_until_zombie(child.pid());
+    let sends = crate::send_log::Capture::start();
+
+    let err = child.kill_tree().expect_err("a walk from an exited root cannot vouch");
+
+    assert!(matches!(err, Error::Unassessable { .. }), "{err:?}");
+    let killed = sends.killed_pids();
+    for member in &members {
+        assert_eq!(
+            killed.iter().filter(|pid| **pid == member.pid()).count(),
+            1,
+            "{member:?} is sent one SIGKILL: {killed:?}"
+        );
+        assert_eq!(member.is_alive(), Liveness::Dead, "{member:?} is killed by identity");
+    }
+    drop(stdin);
+    child.wait().expect("reap the root");
 }
 
 /// The timed call keeps the walk's token as the untimed one does: the root ends on the `SIGTERM`, the sweep kills
@@ -320,6 +391,7 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
 
     let settled = child.tree.settle_for_kill_tree(
         TreeKillOutcome::Unwalked(unwalked),
+        &[],
         false,
         Keeping::ForWalkFromRunningRoot,
     );

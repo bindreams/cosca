@@ -249,8 +249,8 @@ impl<'a> KillWait<'a> {
         }
     }
 
-    /// Members a later kill of the tree reached (a walk's held members, killed again by the
-    /// settlement).
+    /// Members the settlement of the kill reached (a walk's held members, which the kill itself did not
+    /// reach).
     pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = ProcessId>) {
         self.members.extend(members);
     }

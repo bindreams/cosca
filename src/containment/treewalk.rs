@@ -183,8 +183,8 @@ impl Contains for Walker {
         kill_tree(&*self.kernel, self.root, root)
     }
 
-    /// Kills again the members an earlier kill left ([`with_earlier`]), and holds the ones this one
-    /// leaves.
+    /// Kills the members an earlier call left that this call's walk did not reach ([`with_earlier`]), and
+    /// holds the ones this one leaves.
     fn kill_left(&self, result: Result<(), Unkilled>, left: Vec<Left>) -> KillLeftOutcome {
         let (merged, killed) = with_earlier(&*self.kernel, left, result);
         let left_now = match &merged {
@@ -1049,6 +1049,14 @@ impl Left {
         held
     }
 
+    /// Whether this member is the process `id`, by its identity: never for one that was not read.
+    pub(crate) fn names(&self, id: ProcessId) -> bool {
+        match self {
+            Left::Resolved(held) | Left::Termed { id: held, .. } => *held == id,
+            Left::Unread { .. } => false,
+        }
+    }
+
     pub(crate) fn pid(&self) -> RawPid {
         match self {
             Left::Resolved(id) | Left::Termed { id, .. } => id.pid(),
@@ -1057,12 +1065,13 @@ impl Left {
     }
 }
 
-/// `walked`, the answer of a kill that walked a tree, with `earlier`, the members the kills before it
-/// left. The root's death reparents a descendant out of any later walk, so such a walk cannot find
-/// them: each one read is killed again by its identity, so one that is gone stops failing the call
-/// and one that still refuses is `MemberNotKilled` again; one never read is `MemberNotKilled` again
-/// as it was. A member the walk names itself is not repeated. The earlier members come first, as the
-/// first failure stands. Also the members killed again, which the kill's wait goes on to wait for.
+/// `walked`, the answer of a kill that walked a tree, with `earlier`, the members the calls before it
+/// left and this kill did not reach. The death of its parent or of the root reparents a descendant out
+/// of any later walk, so such a walk cannot find them: each one read is killed by its identity, so one
+/// that is gone stops failing the call and one that refuses is `MemberNotKilled`; one never read is
+/// `MemberNotKilled` again as it was. A member the walk names itself is not repeated. The earlier
+/// members come first, as the first failure stands. Also the members killed here, which the kill's wait
+/// goes on to wait for.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,

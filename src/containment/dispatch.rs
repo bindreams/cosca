@@ -488,7 +488,8 @@ struct TreeState {
     vouching: Vouching,
     /// What a kill left, or a `SIGTERM` walk reached: empty when nothing is held, in every state. Every
     /// later kill and drop answers them first: the root's death reparents them out of a later walk, so
-    /// the handle kills the ones whose identity was read again and reports the others again. The two
+    /// the handle kills by identity the ones it read that the call's own walk did not kill, and reports
+    /// the others again. The two
     /// kinds are told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` and
     /// `Unread` are leftovers of a kill that did not kill them, `Termed` members of a `SIGTERM` walk,
     /// which nothing has refused.
@@ -746,10 +747,7 @@ impl TreeKilled {
         let state = &mut locked.state;
         let mut held = state.held.clone();
         for id in members {
-            match held.iter_mut().find(|member| match member {
-                Left::Resolved(held_id) | Left::Termed { id: held_id, .. } => *held_id == id,
-                Left::Unread { .. } => false,
-            }) {
+            match held.iter_mut().find(|member| member.names(id)) {
                 Some(Left::Termed { walk: tagged, .. }) => {
                     if walk.is_some() {
                         tagged.clone_from(&walk);
@@ -1110,7 +1108,7 @@ impl TreeKillOutcome {
     }
 }
 
-/// A settlement's answer and the members it killed again, which the kill's wait adds to its wait
+/// A settlement's answer and the held members it killed, which the kill's wait adds to its wait
 /// ([`KillWait::reaching`](crate::containment::KillWait::reaching)).
 pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
     pub(crate) answer: A,
@@ -1118,7 +1116,7 @@ pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
 }
 
 impl<A> Settled<A> {
-    /// An answer that killed nothing again.
+    /// An answer that killed no held member.
     pub(crate) fn of(answer: A) -> Settled<A> {
         Settled {
             answer,
@@ -1219,9 +1217,9 @@ impl TreeKilled {
     ///
     /// A walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) that a walk can follow kills nothing:
     /// ending the root would reparent its descendants out of a retry's walk, so the root stays. The held
-    /// members are killed by identity, whichever the caller and whether the walk was made: a walk
-    /// reaches only what is still under the root, and a member the handle holds may not be (a kill's
-    /// refusal left it, or its parent or the root exited). The one exception is made before `settle`,
+    /// members the walk did not kill are killed by identity, whichever the caller and whether the walk was
+    /// made: a walk reaches only what is still under the root, and a member the handle holds may not be (a
+    /// kill's refusal left it, or its parent or the root exited). The one exception is made before `settle`,
     /// by [`settle_for_kill_tree`](Self::settle_for_kill_tree): a `Child` that sees its root running
     /// keeps them over a walk not made, for the retry's walk from that root.
     ///
@@ -1233,15 +1231,24 @@ impl TreeKilled {
     /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that holds
     /// anything else (a refused kill's leftovers, members of a separate `terminate_tree` or of an
     /// incomplete walk, an unvouched state) is not vouched: the answer is the held members' own.
+    ///
+    /// For a call whose kill reached no member the tree holds: a mechanism that holds members skips
+    /// before it walks.
     #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
     pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, outcome: impl Into<TreeKillOutcome>) -> Settled {
-        self.settle_with_root(mechanism, outcome.into(), false, None)
+        self.settle_with_root(mechanism, outcome.into(), &[], false, None)
     }
 
-    /// [`settle`](Self::settle), with `root_ended`: the root is not running (killed, or already dead), so a
+    /// [`settle`](Self::settle), with `reached`: the members this call's own kill reached
+    /// ([`KillWait::members`](crate::containment::KillWait::members)). A held member among them, by its
+    /// identity, is settled by that kill: it is sent nothing more, and the kill's wait has it already.
+    ///
+    /// `root_ended`: the root is not running (killed, or already dead), so a
     /// root the walk left is not left. A `Child`'s `kill_tree` reads it from the tree's own kill
     /// ([`Tree::kill`](crate::containment::Tree::kill)), whose mechanism reached the root, and a foreign
-    /// `Process`'s sweep from its walk. `root_left`: the root's own kill through its handle, which a walk that
+    /// `Process`'s sweep from its walk.
+    ///
+    /// `root_left`: the root's own kill through its handle, which a walk that
     /// found no root ([`TreeKillOutcome::NoRoot`]) or was not made ([`TreeKillOutcome::Unwalked`]) made,
     /// failed with this error, so the root may run. It is something left running: the tree is not vouched
     /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
@@ -1250,6 +1257,7 @@ impl TreeKilled {
         &self,
         mechanism: Option<&Mechanism>,
         outcome: TreeKillOutcome,
+        reached: &[crate::identity::ProcessId],
         root_ended: bool,
         root_left: Option<Error>,
     ) -> Settled {
@@ -1261,7 +1269,13 @@ impl TreeKilled {
         let state = &mut locked.state;
         let was_killed = state.vouching == Vouching::Killed;
         // Copied, not taken: the state is written once, at the end, so an unwind between leaves it as it was.
-        let held = state.held.clone();
+        // A member this call's kill reached is settled by that kill.
+        let held = state
+            .held
+            .iter()
+            .filter(|member| !reached.iter().any(|id| member.names(*id)))
+            .cloned()
+            .collect();
         let (gone_root_pid, call) = match &outcome {
             TreeKillOutcome::NoRoot(pid, call) | TreeKillOutcome::RootExiting(pid, call) => (Some(*pid), call.as_ref()),
             _ => (None, None),
@@ -1362,12 +1376,13 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
+    /// it. Every other outcome is settled whatever `keeping` says. `reached` and `root_left`: as for
     /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
         mechanism: Option<&Mechanism>,
         outcome: impl Into<TreeKillOutcome>,
+        reached: &[crate::identity::ProcessId],
         root_ended: bool,
         keeping: Keeping,
         root_left: Option<Error>,
@@ -1399,7 +1414,7 @@ impl TreeKilled {
                 )
             }
             (outcome, _) => self
-                .settle_with_root(mechanism, outcome, root_ended, root_left)
+                .settle_with_root(mechanism, outcome, reached, root_ended, root_left)
                 .map(|answer| answer.map(drop)),
         }
     }

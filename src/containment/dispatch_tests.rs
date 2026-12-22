@@ -216,6 +216,7 @@ fn a_kill_that_left_several_members_warns_of_none_of_them_by_itself() {
                 root: None,
                 resolved: Vec::new(),
             })),
+            &[],
             false,
             super::Keeping::Nothing,
             None,
@@ -955,7 +956,7 @@ fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
         let label = format!("{outcome:?}, root_ended {root_ended}");
         let killed = TreeKilled::default();
 
-        let got = killed.settle_with_root(Some(&walker()), outcome, root_ended, None);
+        let got = killed.settle_with_root(Some(&walker()), outcome, &[], root_ended, None);
 
         let got = got.answer.map_err(|left| {
             let pids: Vec<u32> = members_of(&left).iter().map(|(pid, _)| *pid).collect();
@@ -1858,6 +1859,78 @@ fn members_a_cooperative_walk_reached_are_killed_by_identity_when_the_root_is_go
     crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
 }
 
+/// A held member that the settled call's own kill reached is settled by that kill, whether a `SIGTERM` walk
+/// or a refused kill left it: the settlement sends it nothing and hands the wait no second entry for it,
+/// and the tree is killed.
+///
+/// Mutants: the settlement kills every held member; only a `Termed` member is dropped.
+#[skuld::test]
+fn a_held_member_the_calls_own_kill_reached_is_not_killed_again() {
+    use super::{Keeping, TreeKillOutcome, TreeKilled};
+    for refused_earlier in [false, true] {
+        let (member, stdin) = crate::test_child::held_uncontained_blocker(false);
+        let id = member.id().expect(crate::test_child::IDENTITY_READ);
+        let killed = if refused_earlier {
+            tree_left_with(id.pid(), vec![id])
+        } else {
+            let killed = TreeKilled::default();
+            killed.hold(vec![id], true, None);
+            killed
+        };
+
+        let settled = killed.settle_for_kill_tree(
+            Some(&walker()),
+            TreeKillOutcome::Ran(Ok(())),
+            &[id],
+            true,
+            Keeping::Nothing,
+            None,
+        );
+
+        settled.answer.expect("the call's kill reached every member");
+        assert_eq!(settled.killed_again, vec![], "refused earlier: {refused_earlier}");
+        assert_eq!(
+            standing(&killed),
+            Standing::Killed,
+            "refused earlier: {refused_earlier}"
+        );
+        // The stated kill sent nothing, so a member the settlement sent nothing to exits on the EOF.
+        drop(stdin);
+        let status = member.wait().expect("reap the member");
+        assert!(status.success(), "refused earlier: {refused_earlier}: {status:?}");
+    }
+}
+
+/// A process that the call's kill reached is another than the held member when only their pids are the
+/// same: the held member is killed by its identity.
+///
+/// Mutant: the settlement matches the reached processes by pid.
+#[skuld::test]
+fn a_held_member_is_not_taken_for_a_reached_process_with_its_pid() {
+    use super::{Keeping, TreeKillOutcome, TreeKilled};
+    let (member, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = member.id().expect(crate::test_child::IDENTITY_READ);
+    let namesake = crate::identity::ProcessId::from_parts_for_test(id.pid(), crate::identity::Key::for_test(1));
+    let killed = TreeKilled::default();
+    killed.hold(vec![id], true, None);
+
+    let settled = killed.settle_for_kill_tree(
+        Some(&walker()),
+        TreeKillOutcome::Ran(Ok(())),
+        &[namesake],
+        true,
+        Keeping::Nothing,
+        None,
+    );
+
+    settled.answer.expect("the held member is killed by identity");
+    assert_eq!(settled.killed_again, vec![id]);
+    // Released after the kill: a settlement that sent nothing lets the member exit on EOF, which fails the
+    // assertion instead of leaving a wait unbounded.
+    drop(stdin);
+    crate::test_child::assert_killed("the held member", member.wait().expect("reap the member"));
+}
+
 /// A settlement of a walk that could not be made, with nothing kept for a walk from a running root,
 /// kills the held members, a `SIGTERM` walk's and a refused kill's, by identity, and answers the walk's
 /// own `Unassessable`, for a drop's settlement and a `kill_tree` call's alike.
@@ -1890,7 +1963,7 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
         assert_eq!(standing(&killed), held);
 
         let (error, killed_again) = if by_kill_tree {
-            let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), false, Keeping::Nothing, None);
+            let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), &[], false, Keeping::Nothing, None);
             (settled.answer.expect_err("a walk not made"), settled.killed_again)
         } else {
             let settled = killed.settle(Some(&walker()), unwalked());
@@ -2007,6 +2080,7 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
     let settled = killed.settle_for_kill_tree(
         Some(&walker()),
         unwalked(),
+        &[],
         false,
         Keeping::ForWalkFromRunningRoot,
         None,
@@ -2070,6 +2144,7 @@ fn a_kept_settlement_asks_the_walkers_kernel_whether_a_refused_member_still_runs
     let settled = killed.settle_for_kill_tree(
         Some(&walker_over_gone),
         unwalked(),
+        &[],
         false,
         Keeping::ForWalkFromRunningRoot,
         None,
@@ -2120,6 +2195,7 @@ fn a_kept_settlement_names_a_refused_member_its_walkers_kernel_shows_running() {
     let settled = killed.settle_for_kill_tree(
         Some(&walker_over_running),
         unwalked(),
+        &[],
         false,
         Keeping::ForWalkFromRunningRoot,
         None,
@@ -2564,8 +2640,10 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
     // A tree whose drops skip their kill, settled first as `settled` says.
     let skipping = |settled: Option<(TreeKillOutcome, bool)>| {
         let tree = tree_answering([1, 2].map(|_| skipped_kill("walk the process table", None)));
-        let answer = settled
-            .map(|(outcome, root_ended)| tree.settle_for_kill_tree(outcome, root_ended, Keeping::Nothing).answer);
+        let answer = settled.map(|(outcome, root_ended)| {
+            tree.settle_for_kill_tree(outcome, &[], root_ended, Keeping::Nothing)
+                .answer
+        });
         (tree, answer)
     };
     let left = |members, root| {
@@ -2701,7 +2779,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
             };
             assert_eq!(standing(&killed), want_start, "{label}: start");
 
-            let answer = killed.settle_with_root(Some(&walker()), root_left(), root_ended, None);
+            let answer = killed.settle_with_root(Some(&walker()), root_left(), &[], root_ended, None);
 
             match answer.answer {
                 Ok(outcome) => {

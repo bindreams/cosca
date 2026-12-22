@@ -257,14 +257,14 @@ impl Tree {
         .split();
         // A later kill of the tree waits for what this one reached wherever the tree's edge does not prove
         // it gone: no edge, or an advisory one. One that kills again (the tree is not `Killed`) waits for
-        // what the earlier kills reached too.
+        // what the earlier kills reached too, which joins the wait after the settlement: until then the
+        // wait names what this kill reached.
+        let mut earlier = Vec::new();
         if !mechanism.drain_edge().is_some_and(|edge| edge.proves_exit()) {
-            let earlier = match wait {
-                KillTree::Waiting => self.killed.reached(),
-                KillTree::SendOnly => Vec::new(),
-            };
+            if matches!(wait, KillTree::Waiting) {
+                earlier = self.killed.reached();
+            }
             self.killed.record_reached(killed.members());
-            killed.reaching(earlier);
         }
         let outcome = outcome.in_call(call.walk);
         // A walk not made keeps what it would reach for a walk from the root, where one can follow.
@@ -313,7 +313,7 @@ impl Tree {
                     Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
-                    .settle_for_kill_tree(self.named_by(), outcome, landed, keeping, root_left)
+                    .settle_for_kill_tree(self.named_by(), outcome, killed.members(), landed, keeping, root_left)
             }
         };
         let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
@@ -321,6 +321,7 @@ impl Tree {
             root: root_killed,
         });
         killed.reaching(settled.killed_again);
+        killed.reaching(earlier);
         TreeKilledNow {
             answer: settled.answer,
             wait: killed,
@@ -572,18 +573,20 @@ impl Tree {
         self.killed.settle(self.named_by(), outcome)
     }
 
-    /// [`settle`](Self::settle) for a `kill_tree` call: the error holds every member left. `keeping`:
-    /// what a walk that was not made leaves ([`Keeping`]). For a kill this tree's own
+    /// [`settle`](Self::settle) for a `kill_tree` call: the error holds every member left. `reached`: the
+    /// members the call's kill reached, which the settlement does not kill again. `keeping`: what a walk
+    /// that was not made leaves ([`Keeping`]). For a kill this tree's own
     /// [`kill`](Self::kill) did not make: a foreign `Process`'s walk, and the kill of a holders-only
     /// shutdown, which words its own answer.
     pub(crate) fn settle_for_kill_tree(
         &self,
         outcome: impl Into<TreeKillOutcome>,
+        reached: &[crate::identity::ProcessId],
         root_ended: bool,
         keeping: Keeping,
     ) -> Settled<Result<(), Error>> {
         self.killed
-            .settle_for_kill_tree(self.named_by(), outcome, root_ended, keeping, None)
+            .settle_for_kill_tree(self.named_by(), outcome, reached, root_ended, keeping, None)
     }
 }
 

@@ -749,10 +749,11 @@ mod call {
         /// mechanism's own with the same root. One `warn` names what was skipped. The kill's error, or
         /// `Unassessable`, with the signal's failure and the refusal's reason below its variant.
         pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: TreeKillOutcome) -> Settled<Error> {
+            // No member is named reached: an fd marker's tree holds none for the kill to have reached.
             let Settled {
                 answer: settled,
                 killed_again,
-            } = tree.settle_for_kill_tree(kill, false, Keeping::Nothing);
+            } = tree.settle_for_kill_tree(kill, &[], false, Keeping::Nothing);
             let name = self.signal;
             // The warn says each failure in full; the returned `Unassessable` says only that it
             // failed, for the failure is a peer of the answer.
