@@ -187,8 +187,8 @@ pub(crate) enum MoveOutcome {
     /// The child exited, and neither a message nor the channel's end came: another process holds the
     /// channel's write end. The program did not start.
     ExitedUnmoved,
-    /// The gate's message came without its descriptor (`MSG_CTRUNC`: this process is at
-    /// `RLIMIT_NOFILE`, or a security module refused it). The child has moved its channel and goes on.
+    /// The gate's message came without its descriptor (this process is at `RLIMIT_NOFILE`, or a security
+    /// module refused it). The child has moved its channel and goes on.
     Truncated,
     /// The channel came, and could not be moved above stdio, with this error. The child goes on, as for
     /// `Truncated`.

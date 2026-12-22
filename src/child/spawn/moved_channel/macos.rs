@@ -41,11 +41,21 @@ pub(super) fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// One `recvmsg` of `gate` into `data`, without blocking, its descriptor close-on-exec. Takes `spawn_lock`.
 ///
+/// At a full descriptor table XNU fails that call with `EMFILE`, drops the descriptor and leaves the data
+/// queued, so a second one follows at once. If it brings no data, the answer is the `EMFILE`, never "nothing
+/// yet": a wait that went on would take the gate's later end for a child that never sent.
+///
 /// Stated limit: a program another thread starts outside cosca's spawns can inherit the descriptor, a read
 /// end, if it is started between the two calls.
 pub(super) fn receive(gate: BorrowedFd<'_>, data: &mut [u8]) -> Result<Part, Errno> {
     let _lock = crate::child::spawn::spawn_lock();
-    let part = super::recvmsg(gate, data, RecvFlags::DONTWAIT)?;
+    let part = match super::recvmsg(gate, data, RecvFlags::DONTWAIT) {
+        Err(Errno::MFILE) => match super::recvmsg(gate, data, RecvFlags::DONTWAIT) {
+            Ok(part) if part.bytes > 0 => part,
+            _ => return Err(Errno::MFILE),
+        },
+        first => first?,
+    };
     if let Some(channel) = &part.channel {
         fcntl_setfd(channel, FdFlags::CLOEXEC)?;
     }
