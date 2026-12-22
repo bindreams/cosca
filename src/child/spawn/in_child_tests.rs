@@ -309,7 +309,8 @@ fn a_held_child_runs_every_step_before_its_hold() {
     use std::os::fd::AsFd;
 
     use crate::child::spawn::fork_exec::{self, CloneOptions, Handlers, StepFailure};
-    use crate::child::spawn::hold::{self, HeldOutcome, Hold};
+    use crate::child::spawn::hold::{Hold, PidfdEdge, HELD_LEN};
+    use crate::child::spawn::moved_channel::{await_move, Execed, GateReader, MoveOutcome};
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 
     let mut steps = InChild::default();
@@ -349,14 +350,19 @@ fn a_held_child_runs_every_step_before_its_hold() {
     drop(steps);
     drop(lock);
     let fork_exec::Spawned { child, mut status } = spawned;
-    let outcome = hold::await_held(gate.as_fd(), &mut status, child.pidfd.as_fd());
-    assert!(matches!(outcome, HeldOutcome::Held), "{outcome:?}");
+    let outcome = await_move(
+        &mut GateReader::new(gate.as_fd(), HELD_LEN),
+        &mut status,
+        &PidfdEdge(child.pidfd.as_fd()),
+    );
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
     let mut wait = Hold::new(gate, status, child.pid as u32)
         .release()
         .expect("the release");
-    crate::os_process::drive::run_until_done(&mut wait)
+    let execed = crate::os_process::drive::run_until_done(&mut wait)
         .expect("the wait")
         .expect("the program started");
+    assert!(matches!(execed, Execed::Started), "{execed:?}");
     let mut mapped = String::new();
     mapped_read.read_to_string(&mut mapped).expect("read the mapped pipe");
     assert_eq!(mapped, "mapped\n", "the fd map lands the pipe on fd {mapped_fd}");

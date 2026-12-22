@@ -38,8 +38,9 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use super::fork_exec::{self, CloneOptions, Failure, Handlers, Progress, SpawnError, Spawned, Status, StepFailure};
-use super::hold::{HeldOutcome, Hold};
+use super::hold::{Hold, PidfdEdge, HELD_LEN};
 use super::in_child::{InChild, Step, StepError};
+use super::moved_channel::{await_move, GateReader, MoveOutcome};
 use super::policy::SpawnPolicy;
 use super::program::Program;
 use super::{held_teardown, hold, Diagnosis, SpawnFailure, SpawnLockGuard};
@@ -404,7 +405,7 @@ pub(super) fn died_before_exec(pid: u32) -> Error {
 
 /// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
 /// started, or, when it is known not to have, `started` false, that it did not.
-pub(super) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
+pub(crate) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
     log::warn!(
         "{}: its status channel is unreadable ({}); {}",
         super::named(Some(pid)),
@@ -427,18 +428,18 @@ pub(super) enum Verdict {
     NotStarted(Error, Past),
 }
 
-/// Why a held child whose gate message came without its descriptor ([`HeldOutcome::Truncated`]) did not
+/// Why a held child whose gate message came without its descriptor ([`MoveOutcome::Truncated`]) did not
 /// start.
 pub(super) const TRUNCATED: &str = "the held child's status channel arrived without its descriptor (MSG_CTRUNC): \
                                     this process is at RLIMIT_NOFILE, or a security module refused it";
 
-/// What failed for a held child whose channel could not be moved above stdio ([`HeldOutcome::Unmovable`]).
+/// What failed for a held child whose channel could not be moved above stdio ([`MoveOutcome::Unmovable`]).
 pub(super) const UNMOVABLE: &str = "moving the held child's status channel above stdio";
 
-/// What failed for a held child whose gate or channel could not be read ([`HeldOutcome::Unknown`]).
+/// What failed for a held child whose gate or channel could not be read ([`MoveOutcome::Unknown`]).
 pub(super) const UNREADABLE: &str = "reading the held child's gate or status channel";
 
-/// What failed for a held child whose pidfd could not be looked at ([`HeldOutcome::Unlooked`]).
+/// What failed for a held child whose pidfd could not be looked at ([`MoveOutcome::Unlooked`]).
 pub(super) const UNLOOKED: &str = "looking at the held child's pidfd";
 
 /// What failed for a child whose pidfd could not be moved above stdio.
@@ -453,7 +454,7 @@ pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
 /// the spawn has returned it.
 pub(super) fn verdict(
     pid: u32,
-    held: Option<HeldOutcome>,
+    held: Option<MoveOutcome>,
     progress: io::Result<Progress>,
     kind: CloneKind,
     refused: bool,
@@ -461,7 +462,7 @@ pub(super) fn verdict(
 ) -> Verdict {
     let not_started = |cause| Verdict::NotStarted(cause, Past::Unexecuted);
     match held {
-        None | Some(HeldOutcome::Held | HeldOutcome::Settled) => {
+        None | Some(MoveOutcome::Moved | MoveOutcome::Settled) => {
             if refused {
                 return Verdict::Started;
             }
@@ -477,7 +478,7 @@ pub(super) fn verdict(
                 }
             }
         }
-        Some(HeldOutcome::ExitedUnheld) => not_started(match progress {
+        Some(MoveOutcome::ExitedUnmoved) => not_started(match progress {
             Ok(Progress::Failed(failure)) => failed(pid, failure, unlistable),
             Ok(_) => died_before_exec(pid),
             Err(e) => {
@@ -485,10 +486,10 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(HeldOutcome::Truncated) => not_started(Error::Io(io::Error::other(TRUNCATED))),
-        Some(HeldOutcome::Unmovable(e)) => not_started(Error::Io(io_context(UNMOVABLE, e))),
-        Some(HeldOutcome::Unknown(e)) => not_started(Error::Io(io_context(UNREADABLE, e))),
-        Some(HeldOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e)), Past::WaitMayFail),
+        Some(MoveOutcome::Truncated) => not_started(Error::Io(io::Error::other(TRUNCATED))),
+        Some(MoveOutcome::Unmovable(e)) => not_started(Error::Io(io_context(UNMOVABLE, e))),
+        Some(MoveOutcome::Unknown(e)) => not_started(Error::Io(io_context(UNREADABLE, e))),
+        Some(MoveOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e)), Past::WaitMayFail),
     }
 }
 
@@ -522,7 +523,7 @@ fn read_records(status: &mut Status, leaf: Option<&mut CgroupLeaf>) -> (io::Resu
 
 /// What the status channel says of `child`: started, or torn down, and the program did not start. The
 /// child's placement report, if the channel holds one, is recorded on `on_failure.placement`. With
-/// `gate`, a held child's, the hold is waited for first ([`hold::await_held`]). `unlistable` is [`failed`]'s.
+/// `gate`, a held child's, the hold is waited for first ([`await_move`]). `unlistable` is [`failed`]'s.
 fn conclude(
     child: NewChild,
     status: &mut Status,
@@ -548,7 +549,7 @@ fn conclude(
             });
         }
     };
-    let held = gate.map(|gate| hold::await_held(gate, status, pidfd.as_fd()));
+    let held = gate.map(|gate| await_move(&mut GateReader::new(gate, HELD_LEN), status, &PidfdEdge(pidfd.as_fd())));
     let (progress, report) = read_records(status, on_failure.placement.as_deref_mut());
     // A child whose refusing placement failed ended in its placement step: the attach reads the report,
     // which says why, and ends the child.

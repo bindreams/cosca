@@ -1,8 +1,8 @@
 //! Linux: the held spawn's hold before the `execve`, the last in-child step on the fork-exec core
 //! ([`fork_exec`](super::fork_exec), "The held spawn").
 //!
-//! Before the clone, this process makes the gate (a `SOCK_SEQPACKET` socket pair), a pidfd of itself and
-//! a `/proc` handle ([`open`]). In the child, [`hold`]:
+//! Before the clone, this process makes the gate ([`moved_channel`]), a pidfd of itself and a `/proc`
+//! handle ([`open`]). In the child, [`hold`]:
 //!
 //! 1. closes every close-on-exec descriptor but its own and the one the program's path names, if any
 //!    ([`exec_through`]), which the `execve` would close: a held child would otherwise keep another
@@ -19,8 +19,8 @@
 //! for as long as it lives, and the child would outlive this process, held for good. `PR_SET_PDEATHSIG`
 //! would not do either: it fires when the thread that made the child exits.
 //!
-//! This process waits for the message ([`await_held`]), and for the `execve` after the release through
-//! the moved channel ([`ExecWait`]), which no other process can hold open.
+//! This process waits for the message ([`await_move`](moved_channel::await_move)), and for the `execve`
+//! after the release through the moved channel ([`ExecWait`]), which no other process can hold open.
 
 use std::ffi::OsStr;
 use std::io;
@@ -29,22 +29,25 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
-use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags};
+use rustix::net::SendFlags;
 
-use super::fork_exec::{MoveFailure, Progress, Reporter, Status};
-use super::fork_spawn;
+use super::fork_exec::{MoveFailure, Reporter, Status};
+use super::moved_channel::{self, ExecWait, ExitEdge};
 use super::program::Program;
-use crate::above_stdio::{above_stdio_avoiding, above_stdio_keeping};
+use crate::above_stdio::above_stdio_avoiding;
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, ProcDir};
-use crate::os_process::drive::{Step, Waitable};
 use crate::os_process::linux::fd_walk::{close_listed, Closing, SpawnProc, WalkCall};
-use crate::os_process::WaitFor;
 
 /// What a refusal of this step's needs names: the request that needs them.
 const OP: &str = "spawn_suspended_with(SuspendMode::HoldBeforeExec)";
+
+/// The data of the message that the child is held.
+const HELD: [u8; HELD_LEN] = [0];
+
+/// The length of that message's data.
+pub(crate) const HELD_LEN: usize = 1;
 
 /// The release byte; the child accepts any one byte.
 const RELEASE: u8 = 1;
@@ -158,13 +161,8 @@ pub(crate) fn open(
     let moved = |fd: OwnedFd, what: &str| {
         above_stdio_avoiding(fd, &keep_off).map_err(|e| Error::Io(io_context(format!("moving {what}"), e)))
     };
-    let (parent, child) = rustix::net::socketpair(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(|e| Error::Io(io_context("making the held child's gate", e.into())))?;
+    let (parent, child) =
+        moved_channel::gate_pair().map_err(|e| Error::Io(io_context("making the held child's gate", e)))?;
     let this_process = kernel
         .pidfd_open(rustix::process::getpid(), rustix::process::PidfdFlags::empty())
         .map_err(|errno| {
@@ -252,7 +250,9 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), Hol
             .failed(failed.errno)
         })?;
         reporter
-            .move_channel(step.dup3_kind, &mut |read| send_channel(gate, read))
+            .move_channel(step.dup3_kind, &mut |read| {
+                moved_channel::send_channel(gate, read, &HELD)
+            })
             .map_err(|failed| match failed {
                 MoveFailure::Pipe(errno) => Call::Pipe2.failed(errno),
                 MoveFailure::Send(errno) => Call::Sendmsg.failed(errno),
@@ -295,166 +295,18 @@ pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), Hol
     }
 }
 
-/// Sends one byte on `gate` with `read` attached (`SCM_RIGHTS`). Never raises `SIGPIPE`. `Err` is the
-/// errno.
-///
-/// # Safety
-///
-/// As [`hold`]'s; `read` is open.
-unsafe fn send_channel(gate: RawFd, read: RawFd) -> Result<(), i32> {
-    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage};
-
-    // SAFETY: both are open for the call, by the caller's contract.
-    let (gate, read) = unsafe { (BorrowedFd::borrow_raw(gate), BorrowedFd::borrow_raw(read)) };
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    let fds = [read];
-    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
-        // The buffer is sized for this one message.
-        return Err(libc::EINVAL);
-    }
-    loop {
-        match sendmsg(gate, &[io::IoSlice::new(&[0])], &mut control, SendFlags::NOSIGNAL) {
-            Ok(1) => return Ok(()),
-            // A one-byte message is whole or not sent.
-            Ok(_) => return Err(libc::EIO),
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(e.raw_os_error()),
-        }
-    }
-}
-
-/// How the wait for a held child ended.
+/// A child's pidfd, as the edge of its exit.
 #[derive(Debug)]
-pub(crate) enum HeldOutcome {
-    /// The child sent its channel, which `status` now reads: it is held.
-    Held,
-    /// The channel holds a failure, or ended with no message: the child ended before its hold.
-    Settled,
-    /// The child exited, and neither a message nor the channel's end came: another process holds the
-    /// channel's write end. The program did not start.
-    ExitedUnheld,
-    /// The gate's message came without its descriptor (`MSG_CTRUNC`: this process is at
-    /// `RLIMIT_NOFILE`, or a security module refused it). The child is held, and cannot be resumed
-    /// with confirmation.
-    Truncated,
-    /// The channel came, and could not be moved above stdio, with this error. The child is held.
-    Unmovable(io::Error),
-    /// The gate or the channel could not be read, with this error. The child may be held, or have
-    /// ended; it was not released.
-    Unknown(io::Error),
-    /// A look at the child's pidfd failed with this error, so a wait on it may fail too. The child
-    /// may be held, or have ended; it was not released.
-    Unlooked(io::Error),
-}
+pub(crate) struct PidfdEdge<'a>(pub(crate) BorrowedFd<'a>);
 
-/// Waits, with no timeout, until the child whose pidfd is `child` is held, or shows it never will be,
-/// reading `gate` (this process's end) and `status` (the channel). The child's progress through its steps
-/// bounds the wait. On [`HeldOutcome::Held`], `status` reads the moved channel.
-///
-/// Each round reads, in this order: whether the child has exited, then the channel, then the gate, each
-/// without blocking. The child writes its records before its message, and sends that before its move
-/// closes the old channel, so a child seen exited has said all it will, and a message is never missed
-/// for the channel's end. `child` must not sit in a stdio slot: another thread may `dup2` over it.
-pub(crate) fn await_held(gate: BorrowedFd<'_>, status: &mut Status, child: BorrowedFd<'_>) -> HeldOutcome {
-    debug_assert!(child.as_raw_fd() >= 3, "the child's pidfd sits in a stdio slot");
-    let mut gate_open = true;
-    loop {
-        let exited = match crate::os_process::poll::is_readable(child) {
-            Ok(exited) => exited,
-            Err(e) => return HeldOutcome::Unlooked(e),
-        };
-        let progress = match status.progress() {
-            Ok(progress) => progress,
-            Err(e) => return HeldOutcome::Unknown(e),
-        };
-        if let Progress::Failed(_) = progress {
-            return HeldOutcome::Settled;
-        }
-        if gate_open {
-            match receive(gate) {
-                Ok(Received::Channel(read)) => {
-                    return match above_stdio_keeping(read) {
-                        Ok(read) => match status.move_to(read) {
-                            Ok(()) => HeldOutcome::Held,
-                            Err(e) => HeldOutcome::Unknown(e),
-                        },
-                        Err((e, _)) => HeldOutcome::Unmovable(e),
-                    };
-                }
-                Ok(Received::Truncated) => return HeldOutcome::Truncated,
-                Ok(Received::Nothing) => {}
-                // Every copy of the child's end is closed: its end stays readable, so it is not polled again.
-                Ok(Received::End) => gate_open = false,
-                Err(e) => return HeldOutcome::Unknown(e),
-            }
-        }
-        if let Progress::Ended { .. } = progress {
-            return HeldOutcome::Settled;
-        }
-        if exited {
-            return HeldOutcome::ExitedUnheld;
-        }
-        let channel = status.as_fd();
-        #[cfg(test)]
-        crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Fd(gate));
-        if let Err(e) = crate::wait::poll_ready(&mut wake_set(channel, child, gate_open.then_some(gate))) {
-            return HeldOutcome::Unlooked(e.into());
-        }
+impl ExitEdge for PidfdEdge<'_> {
+    fn exited(&self) -> io::Result<bool> {
+        crate::os_process::poll::is_readable(self.0)
     }
-}
 
-/// What [`await_held`] blocks on: the channel, the child's pidfd, and the gate until its end.
-fn wake_set<'a>(channel: BorrowedFd<'a>, child: BorrowedFd<'a>, gate: Option<BorrowedFd<'a>>) -> Vec<PollFd<'a>> {
-    [Some(channel), Some(child), gate]
-        .into_iter()
-        .flatten()
-        .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
-        .collect()
-}
-
-/// What one non-blocking read of the gate found.
-#[derive(Debug)]
-enum Received {
-    Channel(OwnedFd),
-    /// A message without its descriptor.
-    Truncated,
-    /// No message yet.
-    Nothing,
-    /// Every copy of the child's end is closed.
-    End,
-}
-
-/// One `recvmsg` of `gate`, without blocking, its descriptor close-on-exec. Retries `EINTR`.
-fn receive(gate: BorrowedFd<'_>) -> io::Result<Received> {
-    let mut byte = [0u8; 1];
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let message = loop {
-        match rustix::net::recvmsg(
-            gate,
-            &mut [io::IoSliceMut::new(&mut byte)],
-            &mut control,
-            RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
-        ) {
-            Ok(message) => break message,
-            Err(Errno::INTR) => {}
-            Err(Errno::AGAIN) => return Ok(Received::Nothing),
-            Err(e) => return Err(e.into()),
-        }
-    };
-    // The child sends one byte: a message of none is the end.
-    if message.bytes == 0 {
-        return Ok(Received::End);
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0
     }
-    if message.flags.contains(ReturnFlags::CTRUNC) {
-        return Ok(Received::Truncated);
-    }
-    let channel = control.drain().find_map(|message| match message {
-        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-        _ => None,
-    });
-    Ok(channel.map_or(Received::Truncated, Received::Channel))
 }
 
 /// A held child: this process's end of the gate and the moved channel.
@@ -466,7 +318,8 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
-    /// The hold of the child `pid`, whose `status` reads the moved channel ([`HeldOutcome::Held`]).
+    /// The hold of the child `pid`, whose `status` reads the moved channel
+    /// ([`MoveOutcome::Moved`](moved_channel::MoveOutcome::Moved)).
     pub(crate) fn new(gate: OwnedFd, status: Status, pid: u32) -> Hold {
         Hold { gate, status, pid }
     }
@@ -487,33 +340,7 @@ impl Hold {
             }
         }
         drop(gate);
-        Ok(ExecWait { status, pid })
-    }
-}
-
-/// The wait for a released child's `execve`, on the moved channel, whose end is exact. Its output is
-/// `Err` with the error the spawn gives for a program that did not start.
-#[derive(Debug)]
-pub(crate) struct ExecWait {
-    status: Status,
-    pid: u32,
-}
-
-impl Waitable for ExecWait {
-    type Output = Result<(), Error>;
-
-    fn look(&mut self) -> Result<Step<'_, Self::Output>, Error> {
-        Ok(match self.status.progress() {
-            Ok(Progress::Failed(failure)) => Step::Done(Err(fork_spawn::failed(self.pid, failure, None))),
-            // The `execve` happened, or the child was killed between its ready record and the `execve`.
-            Ok(Progress::Ended { ready: true }) => Step::Done(Ok(())),
-            Ok(Progress::Ended { ready: false }) => Step::Done(Err(fork_spawn::died_before_exec(self.pid))),
-            Ok(Progress::Pending | Progress::Ready) => Step::Wait(WaitFor::Readable(self.status.as_fd())),
-            Err(e) => {
-                fork_spawn::warn_garbled(self.pid, &e, true);
-                Step::Done(Ok(()))
-            }
-        })
+        Ok(ExecWait::new(status, pid))
     }
 }
 

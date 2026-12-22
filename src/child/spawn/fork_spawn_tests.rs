@@ -1124,7 +1124,7 @@ fn the_childs_sigpipe_is_the_default() {
 /// start, whatever its channel says. One whose pidfd could not be looked at is torn down as one whose
 /// wait may fail.
 ///
-/// Mutants: a child that exited unheld with a channel still pending is started; a held child's
+/// Mutants: a child that exited unmoved with a channel still pending is started; a held child's
 /// unreadable gate or channel is taken to have started; every not-started child is torn down as
 /// `Past::Unexecuted`.
 #[skuld::test]
@@ -1132,7 +1132,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
 
     use super::fork_exec::{Failure, Progress};
-    use super::hold::HeldOutcome;
+    use super::MoveOutcome;
     use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
     use crate::child::owned::teardown::Past;
     use crate::error::{first_os_code, Report};
@@ -1143,23 +1143,23 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Ordinary,
         Holding,
         Settled,
-        ExitedUnheld,
+        ExitedUnmoved,
         Truncated,
         Unmovable,
         Unknown,
         Unlooked,
     }
     impl Wait {
-        fn outcome(self) -> Option<HeldOutcome> {
+        fn outcome(self) -> Option<MoveOutcome> {
             match self {
                 Wait::Ordinary => None,
-                Wait::Holding => Some(HeldOutcome::Held),
-                Wait::Settled => Some(HeldOutcome::Settled),
-                Wait::ExitedUnheld => Some(HeldOutcome::ExitedUnheld),
-                Wait::Truncated => Some(HeldOutcome::Truncated),
-                Wait::Unmovable => Some(HeldOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
-                Wait::Unknown => Some(HeldOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
-                Wait::Unlooked => Some(HeldOutcome::Unlooked(io::Error::from_raw_os_error(libc::ENOMEM))),
+                Wait::Holding => Some(MoveOutcome::Moved),
+                Wait::Settled => Some(MoveOutcome::Settled),
+                Wait::ExitedUnmoved => Some(MoveOutcome::ExitedUnmoved),
+                Wait::Truncated => Some(MoveOutcome::Truncated),
+                Wait::Unmovable => Some(MoveOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
+                Wait::Unknown => Some(MoveOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
+                Wait::Unlooked => Some(MoveOutcome::Unlooked(io::Error::from_raw_os_error(libc::ENOMEM))),
             }
         }
     }
@@ -1197,7 +1197,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Unknown => unexecuted(UNREADABLE, Some(libc::EBADF)),
         // The failed look may have left a wait on the pidfd failing too.
         Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM), Past::WaitMayFail),
-        Wait::ExitedUnheld => match channel {
+        Wait::ExitedUnmoved => match channel {
             Channel::Failed => unexecuted("", Some(libc::ENOENT)),
             _ => unexecuted(DIED_BEFORE_EXEC, None),
         },
@@ -1214,7 +1214,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Ordinary,
         Wait::Holding,
         Wait::Settled,
-        Wait::ExitedUnheld,
+        Wait::ExitedUnmoved,
         Wait::Truncated,
         Wait::Unmovable,
         Wait::Unknown,

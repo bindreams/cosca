@@ -1,17 +1,15 @@
 //! The core on macOS's libc fork: the records, and the moved channel.
 
-use std::io::{IoSlice, IoSliceMut, Read as _, Write as _};
+use std::io::{IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-use rustix::net::{
-    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage,
-    SendFlags,
-};
+use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 
 use super::platform::errno;
 use super::{spawn, CloneOptions, Failure, Handlers, MoveFailure, Progress, Reporter, Spawned, StepFailure};
+use crate::child::spawn::moved_channel::send_channel;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::{CloneKind, ForkFn};
@@ -72,8 +70,8 @@ fn onto(fd: RawFd, slot: RawFd) -> Result<(), StepFailure> {
 
 /// Moves the channel, sending its new read end over `gate`.
 fn move_over(reporter: Reporter, gate: RawFd) -> Result<(), StepFailure> {
-    // SAFETY: in the child, which is where steps run.
-    unsafe { reporter.move_channel(MOVE, &mut |read| send_descriptor(gate, read)) }.map_err(move_failed)
+    // SAFETY: in the child, which is where steps run; `gate` is open there.
+    unsafe { reporter.move_channel(MOVE, &mut |read| send_channel(gate, read, &[0])) }.map_err(move_failed)
 }
 
 fn move_failed(failed: MoveFailure) -> StepFailure {
@@ -81,22 +79,6 @@ fn move_failed(failed: MoveFailure) -> StepFailure {
     StepFailure {
         kind: MOVE,
         value: errno as u16,
-    }
-}
-
-/// Sends `fd` over `gate` with one byte. Allocates nothing.
-fn send_descriptor(gate: RawFd, fd: RawFd) -> Result<(), i32> {
-    // SAFETY: both are open in the child for the call.
-    let (gate, fd) = unsafe { (BorrowedFd::borrow_raw(gate), BorrowedFd::borrow_raw(fd)) };
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    let fds = [fd];
-    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
-        return Err(libc::EINVAL);
-    }
-    match sendmsg(gate, &[IoSlice::new(&[0])], &mut control, SendFlags::empty()) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.raw_os_error()),
     }
 }
 

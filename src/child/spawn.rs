@@ -2723,6 +2723,15 @@ pub(crate) mod fd_channel;
 #[path = "spawn/fork_exec.rs"]
 pub(crate) mod fork_exec;
 
+// The status channel's move: the gate it is sent over, and the waits for it and for the exec after it.
+#[cfg(unix)]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "its macOS caller is the start-suspended spawn's (#1095 C1a)")
+)]
+#[path = "spawn/moved_channel.rs"]
+pub(crate) mod moved_channel;
+
 // Linux: the ordinary spawn, on the fork-exec core.
 #[cfg(target_os = "linux")]
 #[path = "spawn/fork_spawn.rs"]

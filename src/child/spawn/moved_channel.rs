@@ -1,0 +1,288 @@
+//! The moved status channel, from both sides. A child that runs beside its parent moves the channel onto a
+//! pipe only it can write to ([`Reporter::move_channel`]) and sends the new read end over the *gate*, a
+//! socket pair made before the fork ([`gate_pair`], [`send_channel`]). The parent waits for that message
+//! ([`await_move`]), and then for the child's exec, which the moved channel's end shows (`ExecWait`): no
+//! other process can hold it open.
+//!
+//! The message's data is the sender's: its length is all this module knows of it ([`GateReader`]).
+//!
+//! [`Reporter::move_channel`]: super::fork_exec::Reporter::move_channel
+
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+
+use super::fork_exec::{Progress, Status};
+use crate::above_stdio::{above_stdio, above_stdio_keeping, FIRST_ABOVE_STDIO};
+
+#[cfg(target_os = "linux")]
+#[path = "moved_channel/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "moved_channel/macos.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+#[path = "moved_channel/exec_wait.rs"]
+mod exec_wait;
+#[cfg(target_os = "linux")]
+pub(crate) use exec_wait::{ExecWait, Execed};
+
+// The gate =====
+
+/// A new gate: this process's end, then the child's. Both are at 3 or above and close-on-exec, and a send
+/// on the child's raises no `SIGPIPE`. On macOS the caller holds `spawn_lock`, as for
+/// [`pipe::pair`](crate::pipe::pair).
+pub(crate) fn gate_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (parent, child) = platform::socket_pair()?;
+    Ok((above_stdio(parent)?, above_stdio(child)?))
+}
+
+/// Sends `data` on `gate`, the child's end of a [`gate_pair`], with `read` attached (`SCM_RIGHTS`). Never
+/// raises `SIGPIPE`. `Err` is the errno.
+///
+/// # Safety
+///
+/// `gate` and `read` are open. Callable in the child of a fork: it allocates nothing.
+pub(crate) unsafe fn send_channel(gate: RawFd, read: RawFd, data: &[u8]) -> Result<(), i32> {
+    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage};
+
+    // SAFETY: both are open for the call, by the caller's contract.
+    let (gate, read) = unsafe { (BorrowedFd::borrow_raw(gate), BorrowedFd::borrow_raw(read)) };
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let fds = [read];
+    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+        // The buffer is sized for this one message.
+        return Err(libc::EINVAL);
+    }
+    loop {
+        match sendmsg(gate, &[io::IoSlice::new(data)], &mut control, platform::SEND_FLAGS) {
+            Ok(sent) if sent == data.len() => return Ok(()),
+            // A message of a few bytes, the gate's first, is whole or not sent.
+            Ok(_) => return Err(libc::EIO),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.raw_os_error()),
+        }
+    }
+}
+
+/// What one non-blocking read of the gate found.
+#[derive(Debug)]
+pub(crate) enum Received {
+    /// The message is whole, and this is its descriptor, close-on-exec.
+    Channel(OwnedFd),
+    /// The message is whole, and its descriptor is not there.
+    Truncated,
+    /// No whole message yet.
+    Nothing,
+    /// Every copy of the child's end is closed.
+    End,
+}
+
+/// What one `recvmsg` answered.
+#[derive(Debug)]
+struct Part {
+    bytes: usize,
+    flags: ReturnFlags,
+    channel: Option<OwnedFd>,
+}
+
+/// One `recvmsg` of `gate` into `data`. Retries `EINTR`.
+fn recvmsg(gate: BorrowedFd<'_>, data: &mut [u8], flags: RecvFlags) -> Result<Part, Errno> {
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let message = rustix::io::retry_on_intr(|| {
+        rustix::net::recvmsg(gate, &mut [io::IoSliceMut::new(data)], &mut control, flags)
+    })?;
+    let channel = control.drain().find_map(|message| match message {
+        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+        _ => None,
+    });
+    Ok(Part {
+        bytes: message.bytes,
+        flags: message.flags,
+        channel,
+    })
+}
+
+/// Reads the one message of a gate, which a stream may hand over in parts.
+#[derive(Debug)]
+pub(crate) struct GateReader<'g> {
+    gate: BorrowedFd<'g>,
+    /// As long as the message's data, of which the first `arrived` bytes have come.
+    data: Vec<u8>,
+    arrived: usize,
+    channel: Option<OwnedFd>,
+    truncated: bool,
+}
+
+impl<'g> GateReader<'g> {
+    /// A reader of `gate`, this process's end, for a message of `len` bytes of data.
+    pub(crate) fn new(gate: BorrowedFd<'g>, len: usize) -> GateReader<'g> {
+        debug_assert!(len > 0, "a message with no data reads as the gate's end");
+        GateReader {
+            gate,
+            data: vec![0; len],
+            arrived: 0,
+            channel: None,
+            truncated: false,
+        }
+    }
+
+    /// One read, without blocking. Not called again once the message is whole. On macOS it takes
+    /// `spawn_lock` for the call, so the caller does not hold it.
+    pub(crate) fn read(&mut self) -> io::Result<Received> {
+        debug_assert!(self.data().is_none(), "the gate is read past its message");
+        let part = match platform::receive(self.gate, &mut self.data[self.arrived..]) {
+            Ok(part) => part,
+            Err(Errno::AGAIN) => return Ok(Received::Nothing),
+            Err(e) => return Err(e.into()),
+        };
+        if part.bytes == 0 {
+            return Ok(Received::End);
+        }
+        self.arrived += part.bytes;
+        self.truncated |= part.flags.contains(ReturnFlags::CTRUNC);
+        self.channel = self.channel.take().or(part.channel);
+        if self.data().is_none() {
+            return Ok(Received::Nothing);
+        }
+        Ok(match self.channel.take() {
+            Some(channel) if !self.truncated => Received::Channel(channel),
+            _ => Received::Truncated,
+        })
+    }
+
+    /// The message's data, once it is whole, whatever became of its descriptor.
+    pub(crate) fn data(&self) -> Option<&[u8]> {
+        (self.arrived == self.data.len()).then(|| &self.data[..])
+    }
+
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'g> {
+        self.gate
+    }
+}
+
+// The wait for the move =====
+
+/// The exit of a child, as the wait for its move looks at it and blocks on it.
+pub(crate) trait ExitEdge {
+    /// Whether the child has exited. Does not block.
+    fn exited(&self) -> io::Result<bool>;
+    /// Readable once the child has exited.
+    fn as_fd(&self) -> BorrowedFd<'_>;
+}
+
+/// How the wait for a child's move ended.
+#[derive(Debug)]
+pub(crate) enum MoveOutcome {
+    /// The child sent its channel, which `status` now reads.
+    Moved,
+    /// The channel holds a failure, or ended with no message: the child ended before its move.
+    Settled,
+    /// The child exited, and neither a message nor the channel's end came: another process holds the
+    /// channel's write end. The program did not start.
+    ExitedUnmoved,
+    /// The gate's message came without its descriptor (`MSG_CTRUNC`: this process is at
+    /// `RLIMIT_NOFILE`, or a security module refused it). The child has moved its channel and goes on.
+    Truncated,
+    /// The channel came, and could not be moved above stdio, with this error. The child goes on, as for
+    /// `Truncated`.
+    Unmovable(io::Error),
+    /// The gate or the channel could not be read, with this error. The child may have moved its channel,
+    /// or have ended.
+    Unknown(io::Error),
+    /// A look at the child's exit failed with this error, so a wait on it may fail too. The child may have
+    /// moved its channel, or have ended.
+    Unlooked(io::Error),
+}
+
+/// Waits, with no timeout, until the child whose exit is `child` has moved its channel, or shows it never
+/// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait.
+/// On [`MoveOutcome::Moved`], `status` reads the moved channel. The message's data is `gate`'s to give,
+/// whatever the outcome.
+///
+/// Each round reads, in this order: whether the child has exited, then the channel, then the gate, each
+/// without blocking. The child writes its records before its message, and sends that before its move
+/// closes the old channel, so a child seen exited has said all it will, and a message is never missed
+/// for the channel's end. Neither the exit's descriptor nor the gate may sit in a stdio slot: another
+/// thread may `dup2` over it.
+pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: &dyn ExitEdge) -> MoveOutcome {
+    debug_assert!(
+        child.as_fd().as_raw_fd() >= FIRST_ABOVE_STDIO,
+        "the child's exit descriptor sits in a stdio slot"
+    );
+    debug_assert!(
+        gate.as_fd().as_raw_fd() >= FIRST_ABOVE_STDIO,
+        "the gate sits in a stdio slot"
+    );
+    let mut gate_open = true;
+    loop {
+        let exited = match child.exited() {
+            Ok(exited) => exited,
+            Err(e) => return MoveOutcome::Unlooked(e),
+        };
+        let progress = match status.progress() {
+            Ok(progress) => progress,
+            Err(e) => return MoveOutcome::Unknown(e),
+        };
+        if let Progress::Failed(_) = progress {
+            return MoveOutcome::Settled;
+        }
+        if gate_open {
+            let arrived = gate.arrived;
+            match gate.read() {
+                Ok(Received::Channel(read)) => {
+                    return match above_stdio_keeping(read) {
+                        Ok(read) => match status.move_to(read) {
+                            Ok(()) => MoveOutcome::Moved,
+                            Err(e) => MoveOutcome::Unknown(e),
+                        },
+                        Err((e, _)) => MoveOutcome::Unmovable(e),
+                    };
+                }
+                Ok(Received::Truncated) => return MoveOutcome::Truncated,
+                // A part came: the rest may be there too, and an end seen above must not settle the wait
+                // before it is read.
+                Ok(Received::Nothing) if gate.arrived > arrived => continue,
+                Ok(Received::Nothing) => {}
+                // Every copy of the child's end is closed: its end stays readable, so it is not polled again.
+                Ok(Received::End) => gate_open = false,
+                Err(e) => return MoveOutcome::Unknown(e),
+            }
+        }
+        if let Progress::Ended { .. } = progress {
+            return MoveOutcome::Settled;
+        }
+        if exited {
+            return MoveOutcome::ExitedUnmoved;
+        }
+        #[cfg(test)]
+        crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Fd(gate.as_fd()));
+        let gate = gate_open.then(|| gate.as_fd());
+        if let Err(e) = crate::wait::poll_ready(&mut wake_set(status.as_fd(), child.as_fd(), gate)) {
+            return MoveOutcome::Unlooked(e.into());
+        }
+    }
+}
+
+/// What [`await_move`] blocks on: the channel, the child's exit, and the gate until its end.
+pub(super) fn wake_set<'a>(
+    channel: BorrowedFd<'a>,
+    child: BorrowedFd<'a>,
+    gate: Option<BorrowedFd<'a>>,
+) -> Vec<PollFd<'a>> {
+    [Some(channel), Some(child), gate]
+        .into_iter()
+        .flatten()
+        .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "moved_channel_tests.rs"]
+mod moved_channel_tests;
