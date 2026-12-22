@@ -247,6 +247,10 @@ pub(super) fn unreadable(stdin: Option<PipeWriter>) -> (Option<PipeWriter>, Pipe
     {
         let (end, peer) = resettable();
         drop(peer);
+        // macOS delivers the reset after the peer's close has returned.
+        let mut ends = [rustix::event::PollFd::new(&end, rustix::event::PollFlags::IN)];
+        while matches!(rustix::event::poll(&mut ends, None), Err(rustix::io::Errno::INTR)) {}
+        assert!(!ends[0].revents().is_empty(), "the reset arrived");
         (stdin, PipeReader::from(std::os::fd::OwnedFd::from(end)))
     }
     #[cfg(windows)]
