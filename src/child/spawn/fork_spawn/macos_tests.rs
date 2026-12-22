@@ -297,7 +297,13 @@ unsafe fn sends_and_fails_its_exec(kind: CloneKind) -> Result<Fork, i32> {
 fn a_child_that_sends_and_fails_its_exec_is_not_started() {
     let _holder = Holder;
     let (_hook, blocked) = no_block_allowed();
-    let started = start(sends_and_fails_its_exec, &suspended("/nonexistent/cosca-core"), None);
+    // Exactly named, so that no search refuses it before the exec.
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable("/nonexistent/cosca-core").arg("cosca-core");
+    let missing = crate::test_support::program(&cmd, Vec::new())
+        .start_suspended()
+        .expect("the attributes");
+    let started = start(sends_and_fails_its_exec, &missing, None);
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
     let failure = match started {
