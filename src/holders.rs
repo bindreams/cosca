@@ -83,8 +83,9 @@ use backend::Question;
 /// [`Error::Io`] when the file cannot be opened to ask about it
 /// ([`NotFound`](std::io::ErrorKind::NotFound) when there is none), or when the OS refuses the question.
 ///
-/// Linux: [`Error::Unsupported`] when the kernel refuses a call cosca requires, and
-/// [`Error::Unassessable`] when `/proc` cannot be read or is another pid namespace's.
+/// Linux: [`Error::Unsupported`] when the kernel refuses a call cosca requires (`openat2`, `pidfd_open`,
+/// `statx`), and [`Error::Unassessable`] when `/proc` cannot be read, is another pid namespace's, or fails a
+/// read for a reason that is not the process looked at, such as this process's descriptor table being full.
 ///
 /// # Examples
 ///
@@ -125,9 +126,10 @@ impl HolderReport {
         &self.holders
     }
 
-    /// How many processes cosca could not look at completely because the OS refused or failed a read; any of
-    /// them may use the file. More rights can help. Always 0 on Windows, which is asked about the file and
-    /// not about each process.
+    /// How many processes cosca could not look at completely because the OS did not let it (another user's
+    /// process, `hidepid=1`), or because the file behind one of their descriptors answered an error; any of
+    /// them may use the file. More rights can help with the first. Always 0 on Windows, which is asked about
+    /// the file and not about each process.
     pub fn refused(&self) -> usize {
         self.refused
     }

@@ -49,7 +49,12 @@ impl ProcScan {
 
     /// The scan that one pid's unreadable file ended.
     pub(crate) fn unreadable(&self, unreadable: Unreadable) -> Error {
-        self.end(self.failed.to_owned(), Some(Arc::new(unreadable.into_cause())))
+        self.ended_by(unreadable.into_cause())
+    }
+
+    /// The scan that `cause` ended.
+    pub(crate) fn ended_by(&self, cause: Error) -> Error {
+        self.end(self.failed.to_owned(), Some(Arc::new(cause)))
     }
 
     fn end(&self, detail: String, source: Option<Arc<Error>>) -> Error {

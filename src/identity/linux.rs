@@ -172,7 +172,7 @@ fn resolve_unreadable(kernel: &dyn Kernel, pid: RawPid, why: impl std::fmt::Disp
 /// Whether `kill(pid, 0)` answers `ESRCH`. It resolves `pid` in THIS process's pid namespace,
 /// which is the one a caller's pid lives in, so unlike a `/proc` read this answer does not
 /// depend on which namespace `/proc` describes.
-pub(crate) fn signal_says_no_such_process(kernel: &dyn Kernel, pid: RawPid) -> bool {
+pub(super) fn signal_says_no_such_process(kernel: &dyn Kernel, pid: RawPid) -> bool {
     signal_probe(kernel, pid) == SignalProbe::NoSuchProcess
 }
 

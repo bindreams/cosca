@@ -14,6 +14,7 @@ enum Call {
     PidfsIno,
     Poll,
     Openat2,
+    Statx,
 }
 
 /// A call that failed, and the errno it answered.
@@ -56,6 +57,14 @@ impl FailedCall {
         }
     }
 
+    /// A `statx` that answered `errno`.
+    pub(crate) const fn statx(errno: Errno) -> FailedCall {
+        FailedCall {
+            call: Call::Statx,
+            errno,
+        }
+    }
+
     /// The call's name, as an error says what failed.
     pub(crate) const fn name(&self) -> &'static str {
         match self.call {
@@ -63,6 +72,7 @@ impl FailedCall {
             Call::PidfsIno => "pidfs_ino",
             Call::Poll => "poll",
             Call::Openat2 => "openat2",
+            Call::Statx => "statx",
         }
     }
 
@@ -82,6 +92,8 @@ impl FailedCall {
             (Call::Openat2, Errno::NOSYS) => ("5.6", "ENOSYS"),
             (Call::Openat2, Errno::PERM) => ("5.6", "EPERM"),
             (Call::Openat2, Errno::NODEV) => ("5.6", "ENODEV"),
+            (Call::Statx, Errno::NOSYS) => ("4.11", "ENOSYS"),
+            (Call::Statx, Errno::PERM) => ("4.11", "EPERM"),
             _ => return None,
         };
         let name = self.name();

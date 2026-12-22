@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// What a descriptor's `fdinfo` shows of the file it has open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Shown {
-    /// Opened with `O_PATH`: it names the file and has not opened it. `false` where the flags cannot be read.
+    /// Opened with `O_PATH`: it names the file and has not opened it.
     pub(super) path_only: bool,
     /// The id of the mount it was opened through.
     pub(super) mount: Option<i32>,
@@ -25,6 +25,8 @@ impl Shown {
             .take_while(|line| !line.starts_with("mnt_id:"))
             .find_map(|line| line.strip_prefix("flags:"))
             .and_then(|octal| u32::from_str_radix(octal.trim(), 8).ok());
+        // The kernel prints them for every descriptor. Without them the descriptor is asked about.
+        debug_assert!(flags.is_some(), "fdinfo shows no flags: {text:?}");
         let mut lines = text.lines().skip_while(|line| !line.starts_with("mnt_id:"));
         Shown {
             path_only: flags.is_some_and(|flags| flags & libc::O_PATH as u32 != 0),
@@ -45,7 +47,14 @@ pub(super) struct Mounts(HashMap<i32, (u32, u32)>);
 impl Mounts {
     /// A line that does not parse leaves its mount unlisted.
     pub(super) fn parse(mountinfo: &[u8]) -> Mounts {
-        Mounts(String::from_utf8_lossy(mountinfo).lines().filter_map(mount).collect())
+        let text = String::from_utf8_lossy(mountinfo);
+        let mounts = text.lines().filter_map(|line| {
+            let mount = mount(line);
+            // The kernel prints every line in this format.
+            debug_assert!(mount.is_some(), "a mountinfo line does not parse: {line:?}");
+            mount
+        });
+        Mounts(mounts.collect())
     }
 
     /// The major and minor device number of the mount `id`'s file system, when the mount is listed.

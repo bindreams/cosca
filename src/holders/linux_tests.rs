@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use rustix::io::Errno;
-use rustix::process::Pid;
 
 use super::{Question, Shown, Target};
 use crate::error::{first_os_code, Error};
@@ -116,6 +115,76 @@ fn one_thread(fds: &[u32]) -> FakeKernel<'static> {
     process(&[PID]).on_descriptors(TABLE, Ok(fds))
 }
 
+// The file asked about =====
+
+/// The `mountinfo` of this process: the file asked about is on mount 30, of device 8:1; mount 50 is another
+/// file system's.
+const OWN_MOUNTINFO: &[u8] = b"30 1 8:1 / / rw - ext4 /dev/root rw\n50 30 0:50 / /net rw - nfs4 host:/ rw\n";
+
+/// The file asked about, an open `/dev/null` with this descriptor's `fdinfo` and `statx`, read by
+/// [`Target::of`] through `kernel`'s rows for it.
+fn target_over(
+    kernel: FakeKernel<'static>,
+    fdinfo: Result<&[u8], i32>,
+    statx: Result<FileId, i32>,
+) -> Result<Target, Error> {
+    let file = dev_null();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file).unsigned_abs();
+    let kernel = kernel
+        .on_read(&format!("thread-self/fdinfo/{fd}"), fdinfo)
+        .on_read("thread-self/mountinfo", Ok(OWN_MOUNTINFO))
+        .on_descriptor_file("thread-self/fd", fd, statx);
+    Target::of(&kernel, &HostKernel.open_proc().expect("/proc opens"), file)
+}
+
+/// The file asked about is read as a candidate's descriptor is, so a descriptor whose text shows another inode,
+/// or a mount of another device, is ruled out. Each candidate's `statx` would name the file, were it asked.
+///
+/// Mutants: the target's inode or mount is not read from its `fdinfo`; its device is not read from its
+/// `mountinfo`.
+#[skuld::test]
+fn the_file_asked_about_is_read_as_a_descriptor_is() {
+    let other_inode = b"pos:\t0\nflags:\t0100000\nmnt_id:\t30\nino:\t8\n".as_slice();
+    let other_device = b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n".as_slice();
+    for fdinfo in [other_inode, other_device] {
+        let kernel = one_thread(&[3])
+            .on_read("41/task/41/fdinfo/3", Ok(fdinfo))
+            .on_read("41/task/41/mountinfo", Ok(OWN_MOUNTINFO))
+            .on_descriptor_file(TABLE, 3, Ok(FILE))
+            .on_read("41/task/41/exe", Ok(b"/bin/holder"));
+        let question = Question {
+            kernel: &kernel,
+            dir: HostKernel.open_proc().expect("/proc opens"),
+            pids: Vec::new(),
+            target: target_over(FakeKernel::new(), Ok(FDINFO), Ok(FILE)).expect("the file asked about is read"),
+        };
+        assert_left_out(question.look(PID).expect("the question is answered"));
+    }
+}
+
+/// A `statx` that a filter refuses is the kernel's refusal; any other failure of it is not about a process.
+///
+/// Mutants: every failed `statx` is a refusal; none is.
+#[skuld::test]
+fn a_statx_of_the_file_asked_about_that_fails_fails_the_question() {
+    for (errno, refused) in [(libc::ENOSYS, true), (libc::EPERM, true), (libc::EIO, false)] {
+        let failed = target_over(FakeKernel::new(), Ok(FDINFO), Err(errno))
+            .err()
+            .expect("the question fails");
+        assert_eq!(
+            matches!(failed, Error::Unsupported { .. }),
+            refused,
+            "{errno}: {failed:?}"
+        );
+        assert_eq!(
+            matches!(failed, Error::Unassessable { .. }),
+            !refused,
+            "{errno}: {failed:?}"
+        );
+        assert_eq!(first_os_code(&failed), Some(errno), "{failed:?}");
+    }
+}
+
 // Descriptors =====
 
 /// The target's own mount may be unlisted too (detached, or outside the root directory).
@@ -172,7 +241,10 @@ fn only_a_descriptor_shown_to_be_another_file_is_ruled_out() {
 /// Mutant: ask first. The kernel has no row for the question, so it fails the test.
 #[skuld::test]
 fn a_descriptor_of_another_file_is_never_asked() {
-    let kernel = one_thread(&[3]).on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t30\nino:\t8\n"));
+    let kernel = one_thread(&[3]).on_read(
+        "41/task/41/fdinfo/3",
+        Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t30\nino:\t8\n"),
+    );
     assert_left_out(look(&kernel));
 }
 
@@ -180,8 +252,8 @@ fn a_descriptor_of_another_file_is_never_asked() {
 #[skuld::test]
 fn a_threads_mounts_are_read_once() {
     let kernel = one_thread(&[3, 4])
-        .on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t50\n"))
-        .on_read("41/task/41/fdinfo/4", Ok(b"mnt_id:\t50\n"))
+        .on_read("41/task/41/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
+        .on_read("41/task/41/fdinfo/4", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
         .on_read("41/task/41/mountinfo", Ok(b"50 1 0:50 / /net rw - nfs4 host:/ rw\n"));
     assert_left_out(look(&kernel));
     assert_eq!(kernel.reads_of("41/task/41/mountinfo"), 1);
@@ -404,7 +476,9 @@ fn a_read_that_fails_for_another_reason_fails_the_question() {
 /// Mutant: a refusal is counted.
 #[skuld::test]
 fn a_refused_read_fails_the_question() {
-    let other_mount = |kernel: FakeKernel<'static>| kernel.on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t50\n"));
+    let other_mount = |kernel: FakeKernel<'static>| {
+        kernel.on_read("41/task/41/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
+    };
     for kernel in [
         process(&[PID]).on_tids(PID, Err(libc::ENOSYS)),
         process(&[PID]).on_descriptors(TABLE, Err(libc::ENOSYS)),
@@ -424,7 +498,7 @@ fn a_refused_read_fails_the_question() {
 fn mounts_that_cannot_be_read_rule_out_no_descriptor() {
     for errno in [libc::EIO, libc::EACCES, libc::EINVAL] {
         let kernel = one_thread(&[3])
-            .on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t50\n"))
+            .on_read("41/task/41/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
             .on_read("41/task/41/mountinfo", Err(errno))
             .on_descriptor_file(TABLE, 3, Ok(FILE))
             .on_read("41/task/41/exe", Ok(b"/bin/holder"));
@@ -522,50 +596,19 @@ fn a_process_that_ended_during_the_look_is_neither_named_nor_counted() {
     assert_left_out(look(&released));
 }
 
-/// Where `pidfd_open` is refused there is no identity, and `kill(pid, 0)` says whether the pid is still held.
-/// `hidepid` answers the reads of a live process as those of one that is gone.
+/// Without `pidfd_open` no process or thread can be told from one that took its number, so its refusal
+/// ends the question, as does an identity read that fails for a reason that is not the process.
 ///
-/// Mutants: do not ask; no identity means ended; ask only when `41/stat` cannot be read.
+/// Mutant: an identity that cannot be read is `Unknown`, and the look goes on.
 #[skuld::test]
-fn without_an_identity_a_process_is_left_out_only_when_no_process_has_its_pid() {
-    let released = stat("X", PF_EXITING, 0);
-    for refusal in [Errno::PERM, Errno::NOSYS, Errno::MFILE] {
-        for (listing, main_stat, while_held) in [
-            (libc::ENOENT, Err(libc::ENOENT), assert_changed as fn(Look)),
-            (libc::ESRCH, Err(libc::ESRCH), assert_changed),
-            (libc::ENOENT, Ok(released.as_slice()), assert_changed),
-            (libc::EACCES, Err(libc::EACCES), assert_refused),
-        ] {
-            for (kill, counted) in [
-                (Err(Errno::SRCH), assert_left_out as fn(Look)),
-                (Ok(()), while_held),
-                (Err(Errno::PERM), while_held),
-            ] {
-                let kernel = process(&[PID])
-                    .on_pidfd_open(PID, Err(refusal))
-                    .on_tids(PID, Err(listing))
-                    .on_read("41/stat", main_stat)
-                    .on_signal_probe(Pid::from_raw(PID as i32).expect("a pid"), kill);
-                counted(look(&kernel));
-            }
-        }
+fn an_identity_that_cannot_be_read_fails_the_question() {
+    for errno in [Errno::PERM, Errno::NOSYS] {
+        let refused = look_at(&process(&[PID]).on_pidfd_open(PID, Err(errno))).expect_err("the question fails");
+        assert!(matches!(refused, Error::Unsupported { .. }), "{errno}: {refused:?}");
     }
-}
-
-/// The real kernel's answers about a pid above `PID_MAX_LIMIT`, with `pidfd_open` refused.
-///
-/// Mutant: do not ask `kill(pid, 0)`.
-#[skuld::test]
-fn a_pid_no_process_has_is_not_counted_where_pidfd_open_is_refused() {
-    let unheld = i32::MAX as u32;
-    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(unheld, Err(Errno::PERM));
-    let question = Question {
-        kernel: &kernel,
-        dir: HostKernel.open_proc().expect("/proc opens"),
-        pids: Vec::new(),
-        target: target(),
-    };
-    assert_left_out(question.look(unheld).expect("the question is answered"));
+    let failed = look_at(&process(&[PID]).on_pidfd_open(PID, Err(Errno::MFILE))).expect_err("the question fails");
+    assert!(matches!(failed, Error::Unassessable { .. }), "{failed:?}");
+    assert_eq!(first_os_code(&failed), Some(libc::EMFILE), "{failed:?}");
 }
 
 /// Every table was read and none has the file, then the threads cannot be listed again.

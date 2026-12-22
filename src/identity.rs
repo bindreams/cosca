@@ -724,7 +724,7 @@ pub(crate) use backend::{close as windows_close, open_classified as windows_open
 pub(crate) use backend::TERMINATE_EXIT_CODE as WINDOWS_TERMINATE_EXIT_CODE;
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::{pid_file, signal_says_no_such_process};
+pub(crate) use backend::pid_file;
 
 pub(crate) use backend::kernel::{HostKernel, Kernel};
 

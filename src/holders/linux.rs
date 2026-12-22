@@ -30,9 +30,7 @@ use super::{proved, Holder, Look};
 use crate::error::{Error, Report};
 use crate::identity::pid_file::{self, ReadOutcome, Unreadable};
 use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_state, PF_EXITING, PF_KTHREAD};
-use crate::identity::{
-    read_own, signal_says_no_such_process, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId,
-};
+use crate::identity::{read_own, FailedCall, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId};
 use crate::identity::{RawPid, ReadFailure, Resolved};
 
 const SCAN: ProcScan = ProcScan {
@@ -67,6 +65,8 @@ enum SearchOutcome {
 fn judged(outcome: SearchOutcome, stat: &[u8], listed: usize) -> SearchOutcome {
     let (Some(state), Some(flags), Some(threads)) = (parse_state(stat), parse_flags(stat), parse_num_threads(stat))
     else {
+        // A thread that exits mid-read can hand back a truncated record.
+        log::debug!("holders: a thread's stat does not parse, so its table is not proved: {stat:?}");
         return SearchOutcome::Refused;
     };
     let own = match state {
@@ -108,14 +108,14 @@ impl<'k> Question<'k> {
     }
 
     pub(super) fn look(&self, pid: RawPid) -> Result<Look, Error> {
-        let before = match self.identity(pid) {
+        let before = match self.identity(pid)? {
             Resolved::Gone => return Ok(Look::NotUsing),
             read => read.found(),
         };
         Ok(match self.search(pid)? {
             SearchOutcome::Found(tid) => {
                 let image = self.image(pid, tid)?;
-                let id = proved(before, self.identity(pid).found());
+                let id = proved(before, self.identity(pid)?.found());
                 Look::Uses(Holder {
                     pid,
                     id,
@@ -129,12 +129,9 @@ impl<'k> Question<'k> {
                 if self.has_ended(pid)? {
                     return Ok(Look::NotUsing);
                 }
-                match (before, self.identity(pid)) {
+                match (before, self.identity(pid)?) {
                     (_, Resolved::Gone) => Look::NotUsing,
                     (Some(before), Resolved::Found(after)) if before != after => Look::NotUsing,
-                    // Where `pidfd_open` is refused. `/proc` cannot say it: `hidepid` answers for a live
-                    // process as for one that is gone.
-                    (_, Resolved::Unknown) if signal_says_no_such_process(self.kernel, pid) => Look::NotUsing,
                     _ if unfinished == SearchOutcome::Changed => Look::Changed,
                     _ => Look::Refused,
                 }
@@ -142,8 +139,21 @@ impl<'k> Question<'k> {
         })
     }
 
-    fn identity(&self, pid: RawPid) -> Resolved<ProcessId> {
-        ProcessId::of_with(self.kernel, pid).0
+    /// The identity of `pid`, a process or a thread. `Unknown` only where nothing is known of why; a refused
+    /// call, or a read that failed for a reason the identity knows, ends the question.
+    fn identity(&self, pid: RawPid) -> Result<Resolved<ProcessId>, Error> {
+        let (resolved, cause) = ProcessId::of_with(self.kernel, pid);
+        if !matches!(resolved, Resolved::Unknown) {
+            return Ok(resolved);
+        }
+        let cause = match cause.into_refusal() {
+            Ok(refusal) => return Err(SCAN.refused(&refusal)),
+            Err(cause) => cause,
+        };
+        match cause.into_error(&format!("pid {pid}")) {
+            Some(error) => Err(SCAN.ended_by(error)),
+            None => Ok(Resolved::Unknown),
+        }
     }
 
     /// Searches the descriptor table of every thread of `pid`.
@@ -357,7 +367,13 @@ impl Target {
             match (failure.refusal(), failure) {
                 (Some(refusal), _) => SCAN.refused(&refusal),
                 (None, ReadFailure::Open(e)) => SCAN.unassessable("thread-self/fd could not be opened", Some(e)),
-                (None, ReadFailure::Read(e)) => Error::Io(e),
+                (None, ReadFailure::Read(e)) => {
+                    let statx = |errno| FailedCall::statx(rustix::io::Errno::from_raw_os_error(errno));
+                    match e.raw_os_error().and_then(|errno| statx(errno).refusal()) {
+                        Some(refusal) => SCAN.refused(&refusal),
+                        None => SCAN.unassessable("statx of the file asked about failed", Some(e)),
+                    }
+                }
             }
         })?;
         Ok(Target {
