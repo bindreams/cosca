@@ -1253,6 +1253,23 @@ fn esrch_at_the_reap_registration_adopts_a_running_child() {
     drop(stdin);
 }
 
+/// A reap registration refused with `ESRCH` leaves a reap kqueue that never fires for the child, so a
+/// look that finds it running is a recheck, never a wait on that kqueue.
+///
+/// Mutant: the refusal is not kept, so the look is `Running` on the reap kqueue.
+#[skuld::test]
+fn an_esrch_at_the_reap_registration_makes_a_running_look_a_recheck() {
+    use crate::os_process::child::{OsChild, TryObserveOutcome};
+
+    let (_child, stdin, _id, mac, kernel) = a_running_child_with_a_watch(|pid| {
+        FakeKernel::over(&HostKernel).on_subscribe_refused(reap_registration(pid), libc::ESRCH)
+    });
+    let look = mac.try_observe().expect("look");
+    assert!(matches!(look, TryObserveOutcome::Recheck), "{look:?}");
+    assert!(kernel.all_rows_taken(), "the reap registration consumed the refusal");
+    drop(stdin);
+}
+
 /// A child whose tracer began its exit, then lost its own tracer, is held by launchd with its
 /// `p_oppid` kept: its `NOTE_EXIT` reaches only launchd, so nothing wakes a wait on the reap kqueue.
 /// The look is `Recheck`, which the driver paces, not `Running` on that kqueue. This process's own

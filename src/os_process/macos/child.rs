@@ -55,14 +55,16 @@ impl ChildKqueues {
     pub(crate) fn arm(self, kernel: &dyn Kernel, pid: u32) -> Result<ArmedChild, Error> {
         let broken = |e: &Error| debug_assert!(false, "pid {pid}: a registration was refused: {e:?}");
         let exit = ExitWatch::arm(self.exit, kernel, pid).inspect_err(broken)?;
-        // An ESRCH here is not read as an exit: only the exit watch reports one.
-        register_child(kernel, &self.reap, pid)
+        // An ESRCH here is no news of the exit, which only the exit watch reports, but no event will
+        // come on `reap`: a running look is a recheck.
+        let unarmed = register_child(kernel, &self.reap, pid)
             .map_err(Error::Io)
             .inspect_err(broken)?;
         Ok(ArmedChild {
             pid,
             exit,
             reap: self.reap,
+            unarmed,
         })
     }
 }
@@ -72,6 +74,8 @@ pub(crate) struct ArmedChild {
     pid: u32,
     exit: ExitWatch,
     reap: Kqueue,
+    /// [`MacosChild`]'s.
+    unarmed: bool,
 }
 
 impl ArmedChild {
@@ -88,6 +92,7 @@ impl ArmedChild {
             unique,
             exit: self.exit,
             reap: self.reap,
+            unarmed: self.unarmed,
             tracer: Mutex::new(TracerWatch::default()),
         }
     }
@@ -106,6 +111,9 @@ pub(crate) struct MacosChild<K> {
     /// Armed for the child's exit, its reap and its signals, and for `SIGCHLD`: what the reap waiter
     /// drains and then waits on.
     reap: Kqueue,
+    /// The pid's registration on `reap` found it past registration (`ESRCH`): no event for the child
+    /// will come there.
+    unarmed: bool,
     /// The tracers `reap` also watches. Locked only inside `try_observe`, which has one caller at a time.
     tracer: Mutex<TracerWatch>,
 }
@@ -117,6 +125,7 @@ impl<K> std::fmt::Debug for MacosChild<K> {
             .field("unique", &self.unique)
             .field("exit", &self.exit)
             .field("reap", &self.reap)
+            .field("unarmed", &self.unarmed)
             .field("tracer", &self.tracer)
             .finish_non_exhaustive()
     }
@@ -124,8 +133,8 @@ impl<K> std::fmt::Debug for MacosChild<K> {
 
 impl<K: Kernel + Send> MacosChild<K> {
     /// Take over the child `pid`, whose unique id the spawn read as `unique`, asking `kernel`, which
-    /// the child then owns. A pid already past registration (`ESRCH`) is not a failure: the child
-    /// has exited, and `exited` says so. Any other refusal is, and the caller tears the child down.
+    /// the child then owns. A pid already past registration (`ESRCH`) is not a failure
+    /// ([`ChildKqueues::arm`]). Any other refusal is, and the caller tears the child down.
     pub(crate) fn new(kernel: K, pid: u32, unique: u64) -> Result<MacosChild<K>, Error> {
         Ok(ChildKqueues::new(&kernel)?.arm(&kernel, pid)?.adopt(kernel, unique))
     }
@@ -266,9 +275,10 @@ impl<K: Kernel + Send> OsChild for MacosChild<K> {
                         },
                     );
                 }
-                // The exit was seen, but nothing is there to consume and no tracer holds it: XNU is
-                // still finishing the exit. The exit kqueue stays readable, so this is read live.
-                if self.exit.exited()? {
+                // Nothing is there to consume and no tracer holds the child. `reap` will never fire
+                // if it is `unarmed`. If the exit was seen, XNU is still finishing it; the exit
+                // kqueue stays readable, so this is read live.
+                if self.unarmed || self.exit.exited()? {
                     return Ok(TryObserveOutcome::Recheck);
                 }
                 Ok(TryObserveOutcome::Running(WaitFor::Readable(self.reap.as_fd())))
