@@ -47,7 +47,7 @@ fn refusing_reads_of(prepared: super::PreparedMarker, pid: crate::identity::RawP
 }
 
 /// `prepared`, whose marker's sweeps read through `kernel`.
-fn reading_through(
+pub(super) fn reading_through(
     prepared: super::PreparedMarker,
     kernel: impl crate::identity::Kernel + Send + 'static,
 ) -> super::PreparedMarker {
@@ -1473,7 +1473,7 @@ fn a_pass_with_a_child_that_cannot_be_read_does_not_signal_it_and_is_incomplete(
 
 /// A [`member_command`] child that holds a marker installed on it, with the marker's parts. The caller
 /// holds `crate::spawn_lock()` for its whole body.
-fn held_child() -> (std::process::Child, super::PreparedMarker) {
+pub(super) fn held_child() -> (std::process::Child, super::PreparedMarker) {
     let mut cmd = member_command(0);
     let prepared = install_on(&mut cmd, &[]).expect("install the marker on the child");
     #[allow(
@@ -1888,31 +1888,6 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     }
 }
 
-/// A root whose resend in the group's step is refused, and which the same sweep's kill by identity then reaches, is
-/// in no error of the call: here the group's own send is refused too, so the root runs until that kill.
-///
-/// Mutant: the group's step keeps the refusal in its own answer.
-#[skuld::test]
-fn a_root_the_group_step_could_not_kill_and_the_identity_kill_reached_is_no_error() {
-    use crate::containment::dispatch::TreeKillOutcome;
-    use crate::os_process::fake::failed_signal;
-
-    let (mut child, stdin) = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
-    assert_eq!(child.containment(), crate::Containment::FdMarker);
-    let fake = child.proc.script_over(|f| f.signals([failed_signal(libc::EPERM)]));
-    let root = child.proc.hold(child.pid());
-    let refusing = crate::containment::unix::fault::refuse_group_sends();
-
-    let (outcome, wait) = child.tree.kill_unsettled(Some(&root)).split();
-
-    drop(refusing);
-    assert_eq!(fake.signal_calls().len(), 1, "the group's step resent to the root once");
-    assert!(matches!(outcome, TreeKillOutcome::Ran(Ok(()))), "{outcome:?}");
-    assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
-    drop(stdin);
-    crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
-}
-
 /// A kill skipped because the root was reaped elsewhere names what the marker would have done by the
 /// root's number: the walk always, and the group only when the mode made one.
 #[skuld::test]
@@ -1945,36 +1920,25 @@ fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
     );
 }
 
-/// A sweep's kill of a member that refuses it (a setuid-root root refuses its caller's `SIGKILL`) warns
-/// of the refusal once, though the member is both found by the walk and a holder of the marker.
+/// A sweep's kill of a member that refuses it (a setuid-root helper under a plain root refuses its caller's
+/// `SIGKILL`) warns of the refusal once, though the member is both found by the walk and a holder of the marker.
 ///
 /// Mutants: the sweep does not warn of it; it warns once for each channel that finds the member.
 #[skuld::test]
 fn a_sweep_warns_once_of_a_member_that_refuses_the_kill(#[fixture(setuid)] _group: &Group) {
-    use std::io::Read as _;
     crate::log_capture::install();
-    let mut cmd = crate::test_privilege::setuid_blocker_command();
-    cmd.contain();
-    cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
-    cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
-    cmd.stderr(crate::Stdio::null()).expect("stderr null");
-    let mut child = cmd.spawn().expect("spawn the setuid helper");
-    let stdin = child.stdin().expect("piped stdin");
-    let mut ready = [0u8; 1];
-    child
-        .stdout()
-        .expect("piped stdout")
-        .read_exact(&mut ready)
-        .expect("the helper reports ready");
-    assert_eq!(ready, *b"+");
+    let (child, stdin) = crate::test_privilege::root_over_setuid_blockers(1, |cmd| {
+        cmd.contain();
+    });
+    assert_eq!(child.containment(), crate::Containment::FdMarker);
     let mark = crate::log_capture::mark();
 
-    child.kill_tree().expect_err("the root refuses the kill");
+    child.kill_tree().expect_err("the helper refuses the kill");
 
     let warned = crate::log_capture::warns_since(mark, "was sent no SIGKILL");
     assert_eq!(warned.len(), 1, "{warned:?}");
     drop(stdin);
-    assert!(child.wait().expect("the helper exits on EOF").success());
+    crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 }
 
 /// A tree send of a chosen signal that a member of the tree's group refuses (a setuid-root helper under a

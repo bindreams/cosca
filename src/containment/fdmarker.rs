@@ -1625,3 +1625,7 @@ impl Marker {
 #[cfg(test)]
 #[path = "fdmarker_tests.rs"]
 pub(crate) mod fdmarker_tests;
+
+#[cfg(test)]
+#[path = "fdmarker_one_kill_tests.rs"]
+mod fdmarker_one_kill_tests;
