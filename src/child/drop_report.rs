@@ -28,8 +28,7 @@ pub(crate) enum PartKey {
 pub(crate) struct DropReport<'a> {
     /// The look at the root.
     pub(crate) view: &'a DropView,
-    /// What the drop did not do because the root's number is untrusted
-    /// ([`TreeKillOutcome::left_undone`](crate::containment::dispatch::TreeKillOutcome::left_undone)).
+    /// What the drop did not do because the root's number is untrusted.
     pub(crate) skipped: Option<String>,
     /// The contained tree's teardown failure, if it failed.
     pub(crate) tree: Option<String>,

@@ -5,16 +5,27 @@
 //! reports and, with the policy's warn, blocks ([`DropWait::settle`]) or, for the async `Child`,
 //! awaits ([`Child::tear_down_awaiting`]).
 
-use crate::child::owned::teardown::{BeginOutcome, Disposition, Kill, Remains, TeardownOutcome, TeardownWait};
+use crate::child::owned::teardown::{
+    BeginOutcome, Disposition, Kill, LookedAt, NotKilled, Remains, TeardownOutcome, TeardownWait,
+};
 #[cfg(unix)]
 use crate::child::owned::teardown::{FrontLook, FrontWait};
 use crate::child::owned::unreaped::Unreaped;
 use crate::child::Child;
-use crate::containment::dispatch::{TeardownCaller, TreeKillOutcome};
+use crate::containment::dispatch::TeardownCaller;
 #[cfg(unix)]
 use crate::containment::mechanism::{FrontReach, Release};
+use crate::containment::{Call, KillTree};
 #[cfg(unix)]
-use crate::elevation::front::{AloneStep, KillRootOutcome, RootStep};
+use crate::elevation::front::{AloneStep, Gated, KillRootOutcome, RootStep};
+use crate::error::Error;
+
+/// The drop's call to its tree's kill: nothing follows a drop, so a walk not made kills the root
+/// through its handle ([`Call::walk_follows`]).
+const DROP_CALL: Call<'static> = Call {
+    walk: None,
+    walk_follows: &|| false,
+};
 
 /// What a failed spawn's or run's teardown left of its child: its fate, the child itself if it could
 /// not be ended, and the teardown's failures (the error's `cleanup`).
@@ -153,42 +164,75 @@ impl Child {
         remains
     }
 
-    /// The first half of [`tear_down`](Self::tear_down), which never blocks: the signals, and what
-    /// can be settled without waiting. Nothing that names the tree by the root's number runs once
-    /// the root is reaped, or when its handle cannot say: the handle's own answer (`RootState`), or
-    /// the number no longer reading as this root. Each send by the group's number checks the root
-    /// again, as for [`kill_tree`](Child::kill_tree): the drop's tree kill is the mechanism's own,
-    /// the same answer as a tree call's ([`Tree::kill`](crate::containment::Tree::kill)).
-    /// An unreaped root stays a zombie, pinning its number, until its teardown settles.
+    /// The first half of [`tear_down`](Self::tear_down), which never blocks. A contained child's one kill
+    /// is its tree's ([`Tree::kill`](crate::containment::Tree::kill)); the root is then reaped if the
+    /// tree's record says it ended ([`Tree::root_ended`](crate::containment::Tree::root_ended)), and
+    /// looked at once, never waited for, if not. On Windows a root in a job whose kill failed is not
+    /// looked at: it counts as killed, since the job's close ends it. An uncontained root's one kill is
+    /// its own handle's. An unreaped root stays a zombie, pinning its number, until its teardown
+    /// settles.
     pub(crate) fn begin_tear_down(
         &mut self,
         caller: TeardownCaller,
         disposition: Disposition,
     ) -> BeginOutcome<Remains, DropWait> {
-        // Hard-kill the contained tree (if any) — on Linux cgroup.kill reaches an elevated
-        // subtree — then tear the direct child down. The dispatcher preserves the Unix
-        // kill-before-wait order and NEVER blocks on an unkillable elevated child.
         #[cfg(unix)]
         {
             self.begin_drop_unix(caller, disposition)
         }
         #[cfg(not(unix))]
         {
-            // The drop sends only: what it killed is waited for by the root's reap and the tree's drain.
-            let tree = self.tree.send_kill(Some(&self.proc.hold(self.pid())));
+            let warn_after = self.policy.teardown_warn_after;
+            if self.tree.require_contained().is_err() {
+                let parts = DropParts {
+                    caller,
+                    tree: None,
+                    unwalked: None,
+                };
+                let begun = self.proc.begin_tear_down(self.id, Kill { disposition }, warn_after);
+                return self.begun(parts, begun);
+            }
+            let killed = self
+                .tree
+                .kill(Some(&self.proc.hold(self.pid())), DROP_CALL, KillTree::SendOnly);
             let parts = DropParts {
                 caller,
-                tree: Some(tree),
+                tree: Some(killed.answer),
+                unwalked: killed.unwalked,
             };
-            let begun = self.proc.begin_tear_down(
-                self.id,
-                Kill {
+            if self.tree.root_ended() {
+                #[cfg(test)]
+                crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
+                let subject = self.proc.teardown_subject();
+                let wait = self
+                    .proc
+                    .begin_reap_after_tree_kill(self.id, subject, disposition, warn_after);
+                return BeginOutcome::Wait(DropWait {
+                    parts,
+                    wait: RootWait::Root(wait),
+                });
+            }
+            let torn = if self.tree.close_ends_members() {
+                // The tree's kill failed, and its close (a job's) ends the child. The tree drops with the handle,
+                // before the caller has this answer. Nothing is left to look at, wait for or hand back.
+                let said = format!(
+                    "the job's close ends {}",
+                    crate::os_process::child_named(Some(self.pid()))
+                );
+                TeardownOutcome::new(
+                    crate::error::ChildFate::Killed,
+                    crate::child::lifecycle::Wording::Collected(log::Level::Warn, said),
+                )
+            } else {
+                let look = self.proc.look_at_front(self.id, Ok(None), None);
+                NotKilled::in_words("the tree's kill did not end it".to_owned()).word(
+                    self.pid(),
+                    LookedAt::Child,
                     disposition,
-                    tree: None,
-                },
-                self.policy.teardown_warn_after,
-            );
-            self.begun(parts, begun)
+                    look,
+                )
+            };
+            BeginOutcome::Done(parts.finish(self, torn))
         }
     }
 
@@ -210,140 +254,177 @@ impl Child {
 
 #[cfg(unix)]
 impl Child {
-    /// [`begin_tear_down`](Self::begin_tear_down) on Unix, with one report of the event.
+    /// [`begin_tear_down`](Self::begin_tear_down) on Unix, with one report of the event. A live
+    /// elevation front gets no signal of its own: outside a cgroup it is sent nothing and stays running
+    /// and unreaped, named by the warn; a `HandBack` caller then takes it.
     fn begin_drop_unix(&mut self, caller: TeardownCaller, disposition: Disposition) -> BeginOutcome<Remains, DropWait> {
-        use crate::child::owned::teardown::Reach;
         use crate::error::ChildFate;
 
-        // A live elevation front gets no signal of its own: outside a cgroup it is sent nothing and
-        // stays running and unreaped, named by the warn; a `HandBack` caller then takes it. The
-        // rule reads first, so the look at the root is right before the kill it decides. The drop's
-        // own root kill is `begin_tear_down`'s, so the step never asks the rule for it.
-        let kill_tree = || {
-            let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
-            // The root handle names the root's group.
-            let root_handle = self.proc.hold(self.pid());
-            // The kill decides on the view's look, the one its report is worded from.
-            // The drop sends alone: the wait for what it killed is the root's reap and the leaf's drain.
-            let kill = {
-                let seen = crate::containment::Seen::new(&root_handle, view.look());
-                self.tree.send_kill(Some(&seen))
-            };
-            kill.log_skip(&view);
-            // A live member refused, or couldn't be confirmed — visible, not silently discarded. A
-            // mechanism failure (e.g. `EACCES`/`EIO` on `cgroup.kill`) is a real OS outcome, so it is
-            // reported, never asserted on.
-            let skipped = kill.left_undone(&view);
-            (view, kill, skipped)
+        let at = if self.proc.tracked_kind().front().is_some() {
+            LookedAt::Front
+        } else {
+            LookedAt::Child
         };
-        let killed = self.proc.kill_root(
-            Some(&self.tree),
-            |_| {
-                let torn = kill_tree();
-                if torn.1.completed() {
-                    AloneStep::Killed {
-                        result: Ok(()),
-                        carry: torn,
-                    }
-                } else {
-                    AloneStep::NotKilled(torn)
-                }
-            },
-            |_| RootStep::<std::convert::Infallible, _>::Answered(kill_tree()),
-        );
-        // `reached`: the rule's answer for a front its cgroup kill is the only kill of.
-        let (reached, (view, kill, skipped)) = match killed {
-            KillRootOutcome::Refused(unkillable) => {
-                // The leaf stays armed: its teardown kills what it holds, a front among it if it is
-                // in it. Run now, not at field drop, so the look at the front comes after it.
-                let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
-                let parts = DropParts {
-                    view,
-                    skipped: None,
-                    tree: None,
-                    disposition,
-                };
-                return self.begin_leaf_and_front(NotKilled::by(unkillable), parts);
+        if self.tree.require_contained().is_err() {
+            return self.begin_drop_uncontained(caller, disposition, at);
+        }
+        // The rule reads first, so the look at the root is right before the kill it decides; the kill
+        // decides on the view's look, the one its report is worded from.
+        let mut read = None;
+        let gated = self.proc.kill_contained(Some(&self.tree), |need| {
+            let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
+            let root = self.proc.hold_for_kill(self.pid(), need);
+            let seen = crate::containment::Seen::new(&root, view.look());
+            read = Some(view);
+            self.tree.kill(Some(&seen), DROP_CALL, KillTree::SendOnly)
+        });
+        // Refused: read after the rule, which sent nothing.
+        let mut view = read
+            .unwrap_or_else(|| crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree));
+        let untold = |view| DropParts {
+            view,
+            skipped: None,
+            tree: None,
+            unwalked: None,
+            disposition,
+            at,
+        };
+        let crate::containment::TreeKilledNow {
+            answer,
+            skipped,
+            unwalked,
+            wait: _,
+        } = match gated {
+            // The leaf stays armed: its teardown kills what it holds, a front among it if it is
+            // in it. Run now, not at field drop, so the look at the front comes after it.
+            Gated::Refused(unkillable) => {
+                return self.begin_leaf_and_front(NotKilled::by(unkillable), untold(view));
             }
-            KillRootOutcome::Contained { reached, carry } => (Some(reached), carry),
-            KillRootOutcome::Answered(torn) => (None, torn),
-            KillRootOutcome::Root { carry, .. } => match carry {},
+            Gated::FrontInCgroup {
+                killed,
+                reached,
+                wait: _,
+            } => {
+                let failed = killed.is_err();
+                let parts = DropParts {
+                    tree: Some(killed),
+                    ..untold(view)
+                };
+                if parts.view.leaves_root_alone() {
+                    return BeginOutcome::Done(parts.finish(self, TeardownOutcome::collected(ChildFate::Gone)));
+                }
+                let why = match reached {
+                    Ok(()) => return self.begin_reap(parts),
+                    // A kill that failed is final: the armed leaf writes no other.
+                    Err(unreached) if failed => NotKilled::in_words(unreached.why()),
+                    Err(unreached) => {
+                        let why = unreached.why();
+                        NotKilled::by_because(unreached.into_refusal(None), why)
+                    }
+                };
+                return self.begin_leaf_and_front(why, parts);
+            }
+            Gated::Killed(killed) => killed,
+        };
+        let action = skipped.as_ref().map(|skipped| {
+            view.take_skip(skipped.skip());
+            skipped.skip().action.clone()
+        });
+        let parts = DropParts {
+            // An untrusted number's skip leaves the tree undone unless this handle already killed it.
+            skipped: action.clone().filter(|_| !view.tree_killed),
+            view,
+            tree: Some(answer),
+            unwalked,
+            disposition,
+            at,
         };
         // A reaped root is neither killed nor waited for: its number may name another child by now.
         // Neither is a root this process does not pin (macOS: launchd holds its zombie). The view says
         // the root is another's to have reaped, never this handle's (it consumes at its drop), and
         // nothing was signalled, so its fate is `Gone`, as the classifier has it.
-        if view.leaves_root_alone() {
-            let torn = TeardownOutcome::collected(ChildFate::Gone);
-            let parts = DropParts {
-                view,
-                skipped,
-                tree: Some(kill),
-                disposition,
-            };
-            return BeginOutcome::Done(parts.finish(self, torn));
+        if parts.view.leaves_root_alone() {
+            return BeginOutcome::Done(parts.finish(self, TeardownOutcome::collected(ChildFate::Gone)));
         }
-        if let Some(reached) = reached {
-            // The tree kill's failure is the tree's, settled in `DropParts::finish`.
-            let not_reached = match reached {
-                Ok(()) => None,
-                Err(unreached) => Some(match kill.incomplete() {
-                    Some(failure) => NotKilled::in_words(failure),
-                    None => NotKilled::by(unreached),
-                }),
-            };
-            let parts = DropParts {
-                view,
-                skipped,
-                tree: Some(kill),
-                disposition,
-            };
-            return match not_reached {
-                // The cgroup kill ended it: reap it, sending nothing. The reap is the front's.
-                None => {
-                    let wait = self.proc.begin_reap_after_tree_kill(
-                        None,
-                        crate::elevation::front::front_named(Some(self.pid())),
-                        disposition,
-                        self.policy.teardown_warn_after,
-                    );
-                    BeginOutcome::Wait(DropWait {
-                        parts,
-                        wait: RootWait::Root(wait),
-                    })
-                }
-                // Never waited for. A kill that failed is final: the armed leaf writes no
-                // other. The front is looked at once the leaf is torn down.
-                Some(why) => self.begin_leaf_and_front(why, parts),
-            };
+        if self.tree.root_ended() {
+            return self.begin_reap(parts);
         }
-        // The tree kill above may have reached the root: if the root's own kill is refused,
-        // that kill is what ends it.
-        let begun = {
-            let reach = kill.completed().then_some(&self.tree as &dyn Reach);
-            self.proc.begin_tear_down(
-                self.id,
-                Kill {
-                    disposition,
-                    tree: reach,
-                },
-                self.policy.teardown_warn_after,
-            )
+        // Nothing is known to have ended the root: it is never waited for, and the warn names it.
+        let why = match (skipped.and_then(|skipped| (*skipped).into_root_failure()), &parts.tree) {
+            (Some(refused), _) => NotKilled::by(refused),
+            // The tree's clause of the same warn says how.
+            (None, Some(Err(_))) => NotKilled::in_words("the tree's kill failed".to_owned()),
+            (None, _) => NotKilled::in_words(match &action {
+                Some(action) => format!("the kill was skipped, and would {action}"),
+                None => "the kill completed, and nothing shows the child among what it ended".to_owned(),
+            }),
         };
+        self.begin_leaf_and_front(why, parts)
+    }
+
+    /// The drop of a child with no tree of its own (uncontained, or a nested member): the root's own
+    /// kill is its one kill, unless the rule refuses it.
+    fn begin_drop_uncontained(
+        &mut self,
+        caller: TeardownCaller,
+        disposition: Disposition,
+        at: LookedAt,
+    ) -> BeginOutcome<Remains, DropWait> {
+        // No containment reaches the root, so the rule never leaves it to one, and the root's kill is
+        // `begin_tear_down`'s.
+        let gated = self.proc.kill_root(
+            Some(&self.tree),
+            |_| AloneStep::<std::convert::Infallible, ()>::Answered(()),
+            |_| RootStep::<std::convert::Infallible, ()>::Answered(()),
+        );
+        let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
         let parts = DropParts {
             view,
-            skipped,
-            tree: Some(kill),
+            skipped: None,
+            tree: None,
+            unwalked: None,
             disposition,
+            at,
         };
+        match gated {
+            KillRootOutcome::Refused(unkillable) => return self.begin_leaf_and_front(NotKilled::by(unkillable), parts),
+            KillRootOutcome::Answered(()) => {}
+            KillRootOutcome::Contained { carry, .. } | KillRootOutcome::Root { carry, .. } => match carry {},
+        }
+        // As for a contained root: a reaped root, or one this process does not pin, is left alone.
+        if parts.view.leaves_root_alone() {
+            let torn = TeardownOutcome::collected(crate::error::ChildFate::Gone);
+            return BeginOutcome::Done(parts.finish(self, torn));
+        }
+        let begun = self
+            .proc
+            .begin_tear_down(self.id, Kill { disposition }, self.policy.teardown_warn_after);
         self.begun(parts, begun)
     }
 
-    /// A drop's end for an elevation front it cannot be sure its cgroup kill reached: its leaf is
-    /// torn down (killed through unless a kill was made, whose failure is final; drained; removed),
-    /// and then the front is looked at. The leaf's drain is the first of the teardown's waits, so
-    /// the first half only names it ([`RootWait::Leaf`]) and blocks on nothing. `why` is why the
-    /// front is not killed.
+    /// The reap of a root its tree's kill ended, which is sent nothing. A front's reap is worded as the
+    /// front's.
+    fn begin_reap(&mut self, parts: DropParts) -> BeginOutcome<Remains, DropWait> {
+        #[cfg(test)]
+        crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
+        let (id, subject) = match parts.at {
+            LookedAt::Front => (None, crate::elevation::front::front_named(Some(self.pid()))),
+            LookedAt::Child => (self.id, self.proc.teardown_subject()),
+        };
+        let wait =
+            self.proc
+                .begin_reap_after_tree_kill(id, subject, parts.disposition, self.policy.teardown_warn_after);
+        BeginOutcome::Wait(DropWait {
+            parts,
+            wait: RootWait::Root(wait),
+        })
+    }
+
+    /// A drop's end for a root no kill ended: an elevation front it cannot be sure its cgroup kill
+    /// reached, one the rule refused, or a root its tree's kill missed. Its leaf is torn down (killed
+    /// through unless a kill was made, whose failure is final; drained; removed), and then the root is
+    /// looked at once. The leaf's drain is the first of the teardown's waits, so the first half only
+    /// names it ([`RootWait::Leaf`]) and blocks on nothing. `why` is why the root is not killed.
     fn begin_leaf_and_front(&mut self, why: NotKilled, parts: DropParts) -> BeginOutcome<Remains, DropWait> {
         BeginOutcome::Wait(DropWait {
             parts,
@@ -360,27 +441,28 @@ impl Child {
     }
 
     /// The second half of [`begin_leaf_and_front`](Self::begin_leaf_and_front): the tree's resource is
-    /// released, so a leaf is killed through, drained and removed, and then the front is looked at
+    /// released, so a leaf is killed through, drained and removed, and then the root is looked at
     /// ([`look_at_front_after_leaf`](Self::look_at_front_after_leaf)), and worded as `why` says it
-    /// was not killed. The reach is the release's, read before its first step, which may remove the
-    /// leaf.
+    /// was not killed, as `parts` name it. The reach is the release's, read before its first step,
+    /// which may remove the leaf.
     fn look_at_front_after_releasing(
         &mut self,
         (release, reach): (Release, FrontReach),
         why: &NotKilled,
-        disposition: Disposition,
+        parts: &DropParts,
     ) -> TeardownOutcome {
         release.wait();
-        match self.look_at_front_after_leaf(reach) {
-            BeginOutcome::Done(look) => why.word_front(self.proc.pid(), disposition, look),
-            BeginOutcome::Wait(wait) => why.word_front(self.proc.pid(), disposition, wait.settle(&self.proc)),
-        }
+        let look = match self.look_at_front_after_leaf(reach) {
+            BeginOutcome::Done(look) => look,
+            BeginOutcome::Wait(wait) => wait.settle(&self.proc),
+        };
+        why.word(self.proc.pid(), parts.at, parts.disposition, look)
     }
 
-    /// The look at the front, once the leaf is gone, through
+    /// The look at the root, once the leaf is gone, through
     /// [`begin_look_at_front`](OwnedChild::begin_look_at_front), which waits for it only if its place
     /// says the kill reached it. A front is never killed through [`tear_down`](OwnedChild::tear_down):
-    /// that would orphan its program. How the look went is worded by [`word_front`].
+    /// that would orphan its program. How the look went is worded by [`NotKilled::word`].
     #[cfg_attr(
         not(target_os = "linux"),
         allow(unused_variables, reason = "only a Linux cgroup leaf has a subtree")
@@ -410,19 +492,23 @@ struct DropParts {
     /// The look at the root.
     #[cfg(unix)]
     view: crate::containment::DropView,
-    /// What the tree kill skipped ([`TreeKillOutcome::left_undone`]).
+    /// What the tree kill skipped, unless this handle had already killed the tree.
     #[cfg(unix)]
     skipped: Option<String>,
     /// Who tore the child down: it names itself in the report. On Unix the root view holds it.
     #[cfg(not(unix))]
     caller: TeardownCaller,
-    /// What the tree kill did, settled for the report only once the root's kill is known
-    /// ([`Tree::settle_for_drop`](crate::containment::Tree::settle_for_drop)). `None`: no tree
-    /// kill ran (a closed front's gate), so there is nothing to settle and nothing to mark.
-    tree: Option<TreeKillOutcome>,
-    /// How the look at an elevation front words a child that still runs.
+    /// The answer of the tree's one kill ([`Tree::kill`](crate::containment::Tree::kill)), settled in
+    /// it. `None`: no tree kill ran (an uncontained root, a closed front's gate).
+    tree: Option<Result<(), Error>>,
+    /// What the tree's kill killed over a walk not made.
+    unwalked: Option<crate::containment::UnwalkedKill>,
+    /// How the look at a root no kill ended words it while it still runs.
     #[cfg(unix)]
     disposition: Disposition,
+    /// What the root is, for the words of its reap or its look.
+    #[cfg(unix)]
+    at: LookedAt,
 }
 
 impl DropParts {
@@ -433,16 +519,16 @@ impl DropParts {
             view,
             skipped,
             tree,
+            unwalked,
             disposition: _,
+            at: _,
         } = self;
         let mut report = crate::child::drop_report::DropReport::new(&view);
         report.skipped = skipped;
         let mut remains = report.fold_clause(torn);
-        if let Some(kill) = tree {
-            if let Some(left) = child.tree.settle_for_drop(kill, remains.fate.not_running()) {
-                report.tree = Some(left.text);
-                remains = remains.after_tree_kill(left.failure);
-            }
+        if let Some(left) = tree.and_then(|answer| child.tree.left_for_drop(answer, unwalked.as_ref())) {
+            report.tree = Some(left.text);
+            remains = remains.after_tree_kill(left.failure);
         }
         report.emit(&child.reported);
         remains
@@ -453,11 +539,10 @@ impl DropParts {
     fn finish(self, child: &mut Child, torn: TeardownOutcome) -> Remains {
         let (warn, mut remains) = torn.take_warn(self.caller);
         let mut left = Vec::new();
-        if let Some(tree) = self.tree {
-            if let Some(tree_left) = child.tree.settle_for_drop(tree, remains.fate.not_running()) {
-                left.push(tree_left.text);
-                remains = remains.after_tree_kill(tree_left.failure);
-            }
+        let unwalked = self.unwalked.as_ref();
+        if let Some(tree_left) = self.tree.and_then(|answer| child.tree.left_for_drop(answer, unwalked)) {
+            left.push(tree_left.text);
+            remains = remains.after_tree_kill(tree_left.failure);
         }
         left.extend(warn);
         if !left.is_empty() {
@@ -500,36 +585,6 @@ enum RootWait {
     },
 }
 
-/// Why an elevation front was not killed: the words of the teardown's warn and, when an error says
-/// it, that error (the refusal of its kill), which is a failure of the teardown ahead of the look's.
-#[cfg(unix)]
-#[derive(Clone, Default)]
-struct NotKilled {
-    text: String,
-    failure: Option<std::sync::Arc<crate::error::Error>>,
-}
-
-#[cfg(unix)]
-impl NotKilled {
-    /// Not killed as `refusal` says.
-    fn by(refusal: crate::error::Error) -> NotKilled {
-        NotKilled {
-            text: crate::error::Report(&refusal).to_string(),
-            failure: Some(std::sync::Arc::new(refusal)),
-        }
-    }
-
-    /// Not killed for a reason that is words alone.
-    fn in_words(text: String) -> NotKilled {
-        NotKilled { text, failure: None }
-    }
-
-    /// [`word_front`], with the refusal, if there is one, ahead of the look's failures.
-    fn word_front(&self, pid: Option<u32>, disposition: Disposition, look: FrontLook) -> TeardownOutcome {
-        word_front(pid, &self.text, disposition, look).failing_first(self.failure.clone())
-    }
-}
-
 impl DropWait {
     /// Blocks until the root has exited and been reaped, warning once past the policy's threshold,
     /// then reports and says what became of the child.
@@ -540,16 +595,16 @@ impl DropWait {
             #[cfg(unix)]
             RootWait::Leaf { why } => {
                 let released = child.release_tree_for_front();
-                child.look_at_front_after_releasing(released, &why, parts.disposition)
+                child.look_at_front_after_releasing(released, &why, &parts)
             }
             #[cfg(all(unix, feature = "tokio"))]
             RootWait::Releasing { released, why } => {
                 let released = *released.expect("held until its wait completes");
-                child.look_at_front_after_releasing(released, &why, parts.disposition)
+                child.look_at_front_after_releasing(released, &why, &parts)
             }
             #[cfg(all(unix, feature = "tokio"))]
             RootWait::Front { wait, why } => {
-                why.word_front(child.proc.pid(), parts.disposition, wait.settle(&child.proc))
+                why.word(child.proc.pid(), parts.at, parts.disposition, wait.settle(&child.proc))
             }
         };
         parts.finish(child, torn)
@@ -580,7 +635,9 @@ impl DropWait {
             let (release, reach) = *released.take().expect("held until its wait completes");
             release.wait();
             match child.look_at_front_after_leaf(reach) {
-                BeginOutcome::Done(look) => return why.word_front(child.proc.pid(), self.parts.disposition, look),
+                BeginOutcome::Done(look) => {
+                    return why.word(child.proc.pid(), self.parts.at, self.parts.disposition, look)
+                }
                 BeginOutcome::Wait(wait) => self.wait = RootWait::Front { wait, why },
             }
         }
@@ -591,7 +648,7 @@ impl DropWait {
             #[cfg(unix)]
             RootWait::Front { wait, why } => {
                 let look = wait.settle_async(&mut child.proc).await;
-                why.word_front(child.proc.pid(), self.parts.disposition, look)
+                why.word(child.proc.pid(), self.parts.at, self.parts.disposition, look)
             }
         }
     }
@@ -619,67 +676,5 @@ impl Drop for Settling<'_> {
                 _ = wait.settle(self.child);
             }
         }
-    }
-}
-
-/// Words how a look at the elevation front `pid` (`None`: not known) went, as the outcome of its
-/// teardown: the front's [`Settlement`](crate::child::lifecycle::Settlement) words one it looked at,
-/// and a warn the others. `why` is why the caller did not kill the front. A front seen running (left
-/// running, or with its place or its leaf's subtree unreadable) is worded as handed back if
-/// `disposition` says the caller hands it back, and as left otherwise; no other look depends on it.
-#[cfg(unix)]
-pub(super) fn word_front(
-    pid: impl Into<Option<u32>>,
-    why: &dyn std::fmt::Display,
-    disposition: Disposition,
-    look: FrontLook,
-) -> TeardownOutcome {
-    use crate::child::owned::teardown::LookOutcome;
-
-    let front = crate::elevation::front::front_named(pid.into());
-    let FrontLook { fate, look } = look;
-    // A front seen running whose reach cannot be read: it is not known whether the cgroup kill ended it.
-    let unreadable = |cause: String| match disposition {
-        Disposition::Leave => {
-            format!("{front} is left unreaped: {cause}, so it is not known whether the cgroup kill ended it")
-        }
-        Disposition::HandBack => format!(
-            "{front} is running and unreaped: {cause}, so it is not known whether the cgroup kill \
-             ended it{}",
-            Disposition::HandBack.suffix(true)
-        ),
-    };
-    // A front seen running is still this process's.
-    let left = |warn: String| TeardownOutcome::left_uncollected(fate, warn);
-    match look {
-        LookOutcome::Ended(settlement) => {
-            TeardownOutcome::new(fate, settlement.wording(&front, None, Some(disposition)))
-                .failing(settlement.failure())
-        }
-        LookOutcome::LeftRunning => left(match disposition {
-            Disposition::Leave => format!(
-                "{front} is left running and unreaped: {why}, and a kill of the front would orphan \
-                 the elevated program"
-            ),
-            Disposition::HandBack => format!(
-                "{front} is running and unreaped: {why}, and a kill of the front would orphan \
-                 the elevated program{}",
-                Disposition::HandBack.suffix(true)
-            ),
-        }),
-        LookOutcome::PlaceUnreadable(e) => left(unreadable(format!(
-            "where it is cannot be read ({})",
-            crate::error::Report(&e)
-        )))
-        .failing([std::sync::Arc::new(
-            e.with_note(&format!("where {front} is cannot be read")),
-        )]),
-        LookOutcome::SubtreeUnreadable(e) => left(unreadable(format!(
-            "its leaf's subtree cannot be read ({})",
-            crate::error::Report(&e)
-        )))
-        .failing([std::sync::Arc::new(
-            e.with_note(&format!("the subtree of {front}'s leaf cannot be read")),
-        )]),
     }
 }

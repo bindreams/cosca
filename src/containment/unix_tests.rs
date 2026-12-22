@@ -101,7 +101,12 @@ fn kill_group_on_owned_group_succeeds() {
     let stdin = child.stdin.take().expect("piped stdin");
     let pgid = child.id() as i32;
     assert!(
-        kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default()).is_ok(),
+        kill_group(
+            pgid,
+            Some(&StatedRoot::unreaped_leading(child.id())),
+            &mut super::KillReach::default()
+        )
+        .is_ok(),
         "kill_group on owned group must succeed"
     );
     drop(stdin);
@@ -134,7 +139,7 @@ fn a_groups_kill_waits_through_the_kernel_its_spawn_started_with() {
     let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(STATED, Err(rustix::io::Errno::MFILE));
     let group = super::Group::process_group(child.id() as i32, spawn_kernel(kernel));
 
-    let (sent, mut wait) = group.kill(Some(&StatedRoot::unreaped())).split();
+    let (sent, mut wait) = group.kill(Some(&StatedRoot::unreaped_leading(child.id()))).split();
     sent.into_result().expect("the group's kill");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
@@ -189,8 +194,12 @@ fn kill_group_dooms_the_group_before_it_is_listed() {
         stdout.read_line(&mut line).expect("read to a line or EOF");
         *record.borrow_mut() = Some(line);
     });
-    kill_group(pgid, Some(&StatedRoot::unreaped()), &mut super::KillReach::default())
-        .expect("kill_group on an owned group");
+    kill_group(
+        pgid,
+        Some(&StatedRoot::unreaped_leading(child.id())),
+        &mut super::KillReach::default(),
+    )
+    .expect("kill_group on an owned group");
 
     let status = child.wait().expect("reap the leader");
     let line = seen.borrow_mut().take().expect("the hook ran in converge");
@@ -261,7 +270,7 @@ fn kill_group_on_an_all_zombie_group_is_ok() {
     assert!(
         kill_group(
             pid as i32,
-            Some(&StatedRoot::unreaped()),
+            Some(&StatedRoot::unreaped_leading(pid)),
             &mut super::KillReach::default()
         )
         .is_ok(),
@@ -379,6 +388,40 @@ mod group_kill_and_terminate {
         }
     }
 
+    /// A kill whose check right before its send fails is the skip of a look that read the same, whichever of the
+    /// two reads failed.
+    ///
+    /// Mutant: a failed check is a failed kill ([`TreeKillOutcome::Ran`]).
+    #[skuld::test]
+    fn a_group_kill_whose_check_fails_is_the_skip_of_a_look_that_fails() {
+        for root in [Root::ReapedElsewhere, Root::Unknown] {
+            for reads_before in [0, 1] {
+                let left = std::cell::Cell::new(reads_before);
+                let late = StatedRoot::with_state(PGID as u32, || match left.get() {
+                    0 => crate::containment::Root::state(&stated(root)),
+                    n => {
+                        left.set(n - 1);
+                        RootState::Unreaped
+                    }
+                });
+                let sends = crate::send_log::Capture::start();
+
+                let outcome = kill_group_tree(&crate::identity::HostKernel, PGID, Some(&late)).outcome();
+
+                let sent = sends
+                    .group_steps()
+                    .into_iter()
+                    .filter(|step| !matches!(step, crate::send_log::GroupStep::Check))
+                    .count();
+                assert_eq!(sent, 0, "{root:?} after {reads_before}");
+                let TreeKillOutcome::Skipped(skip) = outcome else {
+                    panic!("{root:?} after {reads_before} was answered {outcome:?}");
+                };
+                assert_skip(&skip, "kill", root);
+            }
+        }
+    }
+
     /// The terminate: the same decisions, with a skip ending the call, and on Linux, for a root its
     /// handle cannot answer for, leaving the root alone to the caller through its handle.
     #[skuld::test]
@@ -418,7 +461,7 @@ mod group_kill_and_terminate {
 /// Mutant: the error is folded into the text and no source is kept.
 #[skuld::test]
 fn a_send_refused_for_an_unsure_root_has_the_handles_error_as_its_source() {
-    use super::send_to_group;
+    use super::term_group;
     use crate::error::Error;
     use crate::signal::RootState;
 
@@ -427,8 +470,7 @@ fn a_send_refused_for_an_unsure_root_has_the_handles_error_as_its_source() {
         RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EPERM)))
     });
 
-    let refused = send_to_group(999_999, nix::sys::signal::Signal::SIGTERM, Some(&root))
-        .expect_err("a root that cannot say is no check that passes");
+    let refused = term_group(999_999, Some(&root)).expect_err("a root that cannot say is no check that passes");
 
     let Error::Unassessable { detail, .. } = &refused else {
         panic!("got {refused:?}");
@@ -629,7 +671,10 @@ const SAID: [(super::Reach, &str); 3] = [
         super::Reach::LeaderAlone,
         "SIGKILL was refused for the group and reached its leader alone",
     ),
-    (super::Reach::Nobody, "SIGKILL reached no member of the group"),
+    (
+        super::Reach::Nobody,
+        "the group's own SIGKILL reached none of its members",
+    ),
 ];
 
 /// A group whose listing is refused answers `Unsupported` naming the listing and the requirement, as a
@@ -797,5 +842,75 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
         );
         assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM), "{reach:?}");
         assert!(kernel.all_rows_taken(), "{reach:?}");
+    }
+}
+
+/// What each look at the root and each send to it found is folded into the kill's one answer: a root reached by a
+/// later send leaves no error of an earlier one, a root not reached is in the answer beside the mechanism's own
+/// failure, and a refusal goes first.
+///
+/// Mutants: a stored refusal, or a stored failed read, outlives the send that reached the root; the root's error is
+/// dropped; the mechanism's failure is answered before the refusal.
+#[skuld::test]
+fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root() {
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+    use crate::containment::RootReach::{self, NotReached, Reached, Unknown};
+    use crate::error::{first_os_code, Error};
+
+    type Found = (RootReach, Option<i32>);
+    let left = |reach, code| Error::of_member(7, "left", member_cause(code), reach == Unknown);
+    let (unread, refused, reached): (Found, Found, Found) = (
+        (Unknown, Some(libc::EIO)),
+        (NotReached, Some(libc::EPERM)),
+        (Reached, None),
+    );
+    // What was found of the root in order, whether the mechanism failed (`EMFILE`), the reach, and the codes of the
+    // answer, its own first.
+    let rows: [(&[Found], bool, RootReach, &[i32]); 8] = [
+        (&[], false, NotReached, &[]),
+        (&[unread, reached], false, Reached, &[]),
+        (&[refused, reached], false, Reached, &[]),
+        (&[reached, refused], false, Reached, &[]),
+        (&[unread, reached], true, Reached, &[libc::EMFILE]),
+        (&[unread], false, Unknown, &[libc::EIO]),
+        (&[unread], true, Unknown, &[libc::EMFILE, libc::EIO]),
+        (&[refused], true, NotReached, &[libc::EPERM, libc::EMFILE]),
+    ];
+    for (found, failed, reach, codes) in rows {
+        let row = (found, failed);
+        let mut killed = super::KillReach::default();
+        for &(reach, code) in found {
+            killed.found_root(reach, code.map(|code| left(reach, code)));
+        }
+        let ran = if failed {
+            Err(Unkilled::from(Error::Unassessable {
+                detail: "the mechanism failed".to_owned(),
+                source: Some(std::sync::Arc::new(member_cause(libc::EMFILE))),
+            }))
+        } else {
+            Ok(())
+        };
+        let (outcome, wait) = killed
+            .tree_kill(TreeKillOutcome::Ran(ran), &crate::identity::HostKernel)
+            .split();
+
+        assert_eq!(wait.root_reach(), reach, "{row:?}");
+        let TreeKillOutcome::Ran(answer) = outcome else {
+            panic!("{row:?}: {outcome:?}");
+        };
+        let answer = answer.map_err(Unkilled::into_error);
+        assert_eq!(answer.is_ok(), codes.is_empty(), "{row:?}: {answer:?}");
+        let Err(error) = answer else { continue };
+        assert_eq!(first_os_code(&error), codes.first().copied(), "{row:?}: {error:?}");
+        assert_eq!(
+            matches!(error, Error::Containment { .. }),
+            codes.contains(&libc::EPERM),
+            "{row:?}: {error:?}"
+        );
+        let said = crate::error::Report(&error).to_string();
+        for code in [libc::EIO, libc::EPERM, libc::EMFILE] {
+            let text = std::io::Error::from_raw_os_error(code).to_string();
+            assert_eq!(said.contains(&text), codes.contains(&code), "{row:?}: {said}");
+        }
     }
 }

@@ -212,10 +212,7 @@ pub(crate) fn said_of(torn: &TeardownOutcome) -> Option<(log::Level, String)> {
 
 /// The outcome of the real teardown `row` states, for a caller that does `disposition`.
 pub(crate) fn outcome(row: &Row, disposition: Disposition) -> TeardownOutcome {
-    let kill = crate::child::owned::teardown::Kill {
-        disposition,
-        tree: None,
-    };
+    let kill = crate::child::owned::teardown::Kill { disposition };
     // A kill is refused for want of permission: the only refusal a teardown over its own handle expects.
     let refused = || io::Error::new(io::ErrorKind::PermissionDenied, REFUSED);
     let signal = match row.kill {

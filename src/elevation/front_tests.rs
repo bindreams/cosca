@@ -305,9 +305,30 @@ fn a_front_whose_cgroup_read_is_refused_has_the_refusal_as_its_cause() {
     assert_refused_by_a_refusal(&r.expect_err("not shown reached"));
 }
 
+/// The reason a cgroup kill missed a front is worded without the front, for a caller that names it:
+/// the reason's words, then its cause.
+///
+/// Mutant: the reason is the refusal's whole text.
+#[cfg(unix)]
+#[skuld::test]
+fn a_front_unreached_by_its_cgroup_kill_has_its_reason_in_words_of_its_own() {
+    let unplaced = super::cgroup_kill_reached(Front::Sudo, PID, || Ok(false), || Err(Error::Io(os_error())));
+    assert_eq!(
+        unplaced.expect_err("not shown reached").why(),
+        format!(
+            "nothing shows the cgroup kill reached it (its cgroup could not be read) ({})",
+            crate::error::Report(&Error::Io(os_error()))
+        )
+    );
+    assert_eq!(
+        super::cgroup_not_killed(Front::Sudo, PID).why(),
+        "its cgroup was not killed"
+    );
+}
+
 #[skuld::test]
 fn a_front_whose_cgroup_kill_failed_has_the_failure_as_its_cause() {
-    let e = super::cgroup_kill_failed(Front::Sudo, PID, Error::Io(os_error()));
+    let e = super::cgroup_not_killed(Front::Sudo, PID).into_refusal(Some(Error::Io(os_error())));
     assert_refused_by_one_read(&e, "its cgroup kill failed");
 }
 
@@ -322,7 +343,7 @@ fn a_front_whose_cgroup_was_not_killed_says_so_and_the_report_prints_each_failur
 
     use crate::error::{ChildFate, Failures};
 
-    let refusal = super::cgroup_not_killed(Front::Sudo, PID);
+    let refusal = super::cgroup_not_killed(Front::Sudo, PID).into_refusal(None);
     assert!(std::error::Error::source(&refusal).is_none(), "{refusal:?}");
     let refusal_words = refusal.to_string();
     assert!(
@@ -492,7 +513,7 @@ fn reached_asking_in_turn(
             under_leaf
         },
     );
-    (r, asked.take())
+    (r.map_err(|unreached| unreached.into_refusal(None)), asked.take())
 }
 
 /// A front exited, or in its leaf after the write, was there for the kill.

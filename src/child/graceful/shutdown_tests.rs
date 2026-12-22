@@ -671,7 +671,7 @@ fn a_tree_shutdown_whose_sweep_did_not_reach_the_root_answers_by_one_look_at_it(
         assert!(
             matches!(&error, Error::Containment { detail, source: None }
             if *detail == format!(
-                "pid {}: graceful_shutdown_tree: the kill's listing did not find the root in the tree; its status is \
+                "pid {}: graceful_shutdown_tree: the kill did not find the root in the tree; its status is \
                  on the handle",
                 child.pid()
             )),
@@ -694,7 +694,7 @@ fn a_tree_shutdown_whose_sweep_did_not_reach_the_root_answers_by_one_look_at_it(
 }
 
 /// A tree shutdown after a send-only kill that reached the root reaps the root: the send recorded it, so the call
-/// does not answer that the kill's listing missed it.
+/// does not answer that the kill missed it.
 ///
 /// Mutant: the send-only kill drops the mechanism's word that it reached the root.
 #[skuld::test]

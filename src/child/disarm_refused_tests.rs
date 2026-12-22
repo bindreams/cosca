@@ -22,7 +22,9 @@ fn refusing_child_reporting(
     report: Option<crate::elevation::ElevationReport>,
 ) -> (Child, ExitGuard, ProcessId) {
     let (mut child, stdin) = held_uncontained_blocker_reporting(kill_on_drop, report);
-    child.tree = Tree::contained(Mechanism::Job(JobHandle::create_without_set_access_for_test()));
+    // The job holds its root, as every job a spawn makes does.
+    let job = JobHandle::create_without_set_access_for_test(&[child.process_handle()]);
+    child.tree = Tree::contained(Mechanism::Job(job));
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     (child, ExitGuard::new(Some(stdin), id), id)
 }

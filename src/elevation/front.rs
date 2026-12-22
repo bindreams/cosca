@@ -151,10 +151,12 @@ pub(crate) enum KillRootOutcome<K, R, A> {
 pub(crate) enum Gated<'a> {
     /// The rule refused before the kill (a live front nothing reaches): nothing was sent.
     Refused(Error),
-    /// A live front in a cgroup: the cgroup's kill was the only one, and `reached` is the rule's read
-    /// after it: `Ok` if it reached the front, else the refusal. `wait` is that kill's.
+    /// A live front in a cgroup: the cgroup's kill was the only one. `killed` is its answer, the tree's whatever
+    /// became of the front, and `wait` its wait. `reached` is the rule's read after it: `Ok` if it reached the
+    /// front, else why not ([`Unreached`]), which does not repeat the error of a kill that failed.
     FrontInCgroup {
-        reached: Result<(), Error>,
+        killed: Result<(), Error>,
+        reached: Result<(), Unreached>,
         wait: KillWait<'a>,
     },
     /// The tree's kill, root included.
@@ -178,11 +180,14 @@ impl OwnedChild {
         let need = match kill_gate(self.tracked_kind().front(), pid, || self.running(), placed) {
             Gate::Closed(refusal) => return KillRootOutcome::Refused(refusal),
             Gate::CgroupOnly(front) => {
-                let (reached, carry) = match alone(front) {
+                let (killed, failed, carry) = match alone(front) {
                     AloneStep::Answered(answer) => return KillRootOutcome::Answered(answer),
-                    AloneStep::Killed { result, carry } => (self.front_reached(front, reach, Some(result)), carry),
-                    AloneStep::NotKilled(carry) => (self.front_reached(front, reach, None), carry),
+                    AloneStep::Killed { result, carry } => (result.is_ok(), result.err(), carry),
+                    AloneStep::NotKilled(carry) => (false, None, carry),
                 };
+                let reached = self
+                    .front_reached(front, reach, killed)
+                    .map_err(|unreached| unreached.into_refusal(failed));
                 return KillRootOutcome::Contained { reached, carry };
             }
             Gate::Open => KillNeed::ThenRoot,
@@ -199,47 +204,42 @@ impl OwnedChild {
 
     /// The forced kill of a contained tree, with the rule applied: `kill` is the tree's one kill
     /// ([`Tree::kill`](crate::containment::Tree::kill)), which ends the root with the rest, and nothing is
-    /// sent to the root after it. `reach` is read as for [`kill_root`](Self::kill_root). `kill` is
-    /// given whether the root is a front the rule found exited: a refused kill of it is then `Ok`
-    /// ([`hold_for_kill`](OwnedChild::hold_for_kill)).
+    /// sent to the root after it. It is given what the rule saw of the root, for the root it kills through
+    /// ([`hold_for_kill`](Self::hold_for_kill)). `reach` is read as for [`kill_root`](Self::kill_root).
     pub(crate) fn kill_contained<'a>(
         &self,
         reach: Option<&dyn Reach>,
-        kill: impl FnOnce(bool) -> TreeKilledNow<'a>,
+        kill: impl FnOnce(KillNeed) -> TreeKilledNow<'a>,
     ) -> Gated<'a> {
         let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
         match kill_gate(self.tracked_kind().front(), self.pid(), || self.running(), placed) {
             Gate::Closed(refusal) => Gated::Refused(refusal),
             Gate::CgroupOnly(front) => {
-                let TreeKilledNow { answer, wait } = kill(false);
+                // A cgroup kill skips nothing by the root's number.
+                let TreeKilledNow { answer, wait, .. } = kill(KillNeed::ThenRoot);
                 Gated::FrontInCgroup {
-                    reached: self.front_reached(front, reach, Some(answer)),
+                    reached: self.front_reached(front, reach, answer.is_ok()),
+                    killed: answer,
                     wait,
                 }
             }
-            Gate::Open => Gated::Killed(kill(false)),
-            Gate::Exited => Gated::Killed(kill(true)),
+            Gate::Open => Gated::Killed(kill(KillNeed::ThenRoot)),
+            Gate::Exited => Gated::Killed(kill(KillNeed::Exited)),
         }
     }
 
-    /// What the rule reads after the cgroup kill of the live `front` it left to its cgroup: `killed`,
-    /// the kill's answer (`None`: no kill completed). Nothing is signalled after it: it could only be
+    /// What the rule reads after the cgroup kill of the live `front` it left to its cgroup, if the kill
+    /// completed (`killed`). Nothing is signalled after it: it could only be
     /// refused. Whether the kill landed is read through the front's place, not through
     /// `Reach::reached`: a front the kill ended and another thread reaped has no place left, and has
     /// exited.
-    fn front_reached(
-        &self,
-        front: Front,
-        reach: Option<&dyn Reach>,
-        killed: Option<Result<(), Error>>,
-    ) -> Result<(), Error> {
+    fn front_reached(&self, front: Front, reach: Option<&dyn Reach>, killed: bool) -> Result<(), Unreached> {
         let pid = self.pid();
-        let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
-        match killed {
-            Some(Ok(())) => cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed),
-            Some(Err(e)) => Err(cgroup_kill_failed(front, pid, e)),
-            None => Err(cgroup_not_killed(front, pid)),
+        if !killed {
+            return Err(cgroup_not_killed(front, pid));
         }
+        let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
+        cgroup_kill_reached(front, pid, || self.running().map(|running| !running), placed)
     }
 
     /// [`kill_root`](Self::kill_root) for a caller with no containment kill to make: the root's own
@@ -413,6 +413,7 @@ fn kill_gate(
 type Unread = Vec<(&'static str, Error)>;
 
 /// A refusal's reason: its words and, if any, its cause.
+#[derive(Debug)]
 struct Reason {
     words: String,
     cause: Option<std::sync::Arc<Error>>,
@@ -457,7 +458,7 @@ fn cgroup_kill_reached(
     pid: impl Into<Option<u32>>,
     exited: impl Fn() -> io::Result<bool>,
     under_leaf: impl FnOnce() -> Result<bool, Error>,
-) -> Result<(), Error> {
+) -> Result<(), Unreached> {
     let pid = pid.into();
     let mut unread = Unread::new();
     match exited() {
@@ -484,23 +485,48 @@ fn cgroup_kill_reached(
             cause,
         },
     };
-    Err(refused(front, pid, Act::Kill, Some(reason)))
+    Err(Unreached { front, pid, reason })
 }
 
-/// The refusal of a kill of the front `pid` whose cgroup kill failed with `error`: nothing else was
-/// sent, since a kill of the front itself would orphan its elevated program.
-fn cgroup_kill_failed(front: Front, pid: impl Into<Option<u32>>, error: Error) -> Error {
-    let reason = Reason {
-        words: "its cgroup kill failed".to_owned(),
-        cause: Some(std::sync::Arc::new(error)),
-    };
-    refused(front, pid, Act::Kill, Some(reason))
+/// No cgroup kill of the live `front` `pid` completed. Why one failed is the tree's to say.
+fn cgroup_not_killed(front: Front, pid: impl Into<Option<u32>>) -> Unreached {
+    Unreached {
+        front,
+        pid: pid.into(),
+        reason: Reason::words("its cgroup was not killed"),
+    }
 }
 
-/// The refusal alone, without the tree's failure; use [`cgroup_kill_failed`] where the failure is
-/// the cause.
-fn cgroup_not_killed(front: Front, pid: impl Into<Option<u32>>) -> Error {
-    refused(front, pid, Act::Kill, Some(Reason::words("its cgroup was not killed")))
+/// Why a cgroup kill is not shown to have reached the live `front` `pid`.
+#[derive(Debug)]
+pub(crate) struct Unreached {
+    front: Front,
+    pid: Option<u32>,
+    reason: Reason,
+}
+
+impl Unreached {
+    /// The refusal a kill call answers. `failed`: what the cgroup's kill failed with, which is then its cause.
+    pub(crate) fn into_refusal(self, failed: Option<Error>) -> Error {
+        let reason = match failed {
+            Some(error) => Reason {
+                words: "its cgroup kill failed".to_owned(),
+                cause: Some(std::sync::Arc::new(error)),
+            },
+            None => self.reason,
+        };
+        refused(self.front, self.pid, Act::Kill, Some(reason))
+    }
+
+    /// The reason in words, with its cause, for a caller that names the front itself (a drop's warn).
+    #[cfg(unix)]
+    pub(crate) fn why(&self) -> String {
+        let Reason { words, cause } = &self.reason;
+        match cause {
+            Some(cause) => format!("{words} ({})", crate::error::Report(&**cause)),
+            None => words.clone(),
+        }
+    }
 }
 
 /// The gate for a cooperative signal to the child `pid`, the `front` its spawn launched (if any):

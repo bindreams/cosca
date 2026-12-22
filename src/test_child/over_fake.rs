@@ -104,8 +104,12 @@ pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
 
 /// [`child_with`], launched by `sudo`: the root is an elevation front.
 pub(crate) fn front_with(root: &FakeProcess, fake: FakeContains) -> Child {
-    use crate::elevation::{Backend, ElevatedVia};
-    let report = crate::elevation::elevation_tests::report(ElevatedVia::Wrapped(Backend::Sudo));
+    elevated_with(crate::elevation::Backend::Sudo, root, fake)
+}
+
+/// [`child_with`], launched by `backend`.
+pub(crate) fn elevated_with(backend: crate::elevation::Backend, root: &FakeProcess, fake: FakeContains) -> Child {
+    let report = crate::elevation::elevation_tests::report(crate::elevation::ElevatedVia::Wrapped(backend));
     in_tree(child_reported(root, Some(report)), fake)
 }
 
@@ -140,6 +144,25 @@ pub(crate) fn tokio_child_reaching(root: &FakeProcess, members: &[ProcessId]) ->
         inner.stop = crate::stop::StopAction::asynchronous(|target| Box::pin(async move { stated_break(target) }));
     }
     crate::tokio::Child { inner }
+}
+
+/// A tree whose successive kills answer `outcomes`.
+pub(crate) fn tree_answering(
+    outcomes: impl IntoIterator<Item = crate::containment::dispatch::TreeKillOutcome>,
+) -> Tree {
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    Tree::contained(Mechanism::Fake(fake.answering_kills(outcomes)))
+}
+
+/// What a drop says of `tree` after its kill, which is given no root.
+pub(crate) fn left_by_a_drop(tree: &Tree) -> Option<crate::containment::dispatch::TreeLeft> {
+    use crate::containment::{Call, KillTree};
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+    let killed = tree.kill(None, call, KillTree::SendOnly);
+    tree.left_for_drop(killed.answer, killed.unwalked.as_ref())
 }
 
 /// A live held member and the write end of its stdin, which ends it.

@@ -1857,10 +1857,11 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
     }
 }
 
-/// The root's own kill by identity, delivered or under way, reports the root reached, which its owner
-/// waits for, whether or not it still holds the marker; one the OS refused does not.
+/// The root's own kill by identity, delivered, under way or finding the root already gone, reports the root
+/// reached, which its owner waits for, whether or not it still holds the marker; one the OS refused does not.
 ///
-/// Mutant: the marker reports the root reached for every kill that completed, or never.
+/// Mutants: the marker reports the root reached for every kill that completed, or never; a root found
+/// already gone is not reached.
 #[skuld::test]
 fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     use super::KillOutcome;
@@ -1871,16 +1872,45 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
     for (outcome, reached_root) in [
         (KillOutcome::Terminated, true),
         (KillOutcome::Exited, true),
-        (KillOutcome::AlreadyGone, false),
+        (KillOutcome::AlreadyGone, true),
         (refused(), false),
     ] {
         let mut reached = crate::containment::unix::KillReach::default();
         let mut state = super::SweepState::new(&mut reached);
         state.record(id, Sig::Kill, &outcome, true);
         drop(state);
-        assert_eq!(reached.root, reached_root, "{outcome:?}");
+        assert_eq!(
+            reached.root == crate::containment::RootReach::Reached,
+            reached_root,
+            "{outcome:?}"
+        );
         assert!(reached.members.is_empty(), "the root is no member: {outcome:?}");
     }
+}
+
+/// A root whose resend in the group's step is refused, and which the same sweep's kill by identity then reaches, is
+/// in no error of the call: here the group's own send is refused too, so the root runs until that kill.
+///
+/// Mutant: the group's step keeps the refusal in its own answer.
+#[skuld::test]
+fn a_root_the_group_step_could_not_kill_and_the_identity_kill_reached_is_no_error() {
+    use crate::containment::dispatch::TreeKillOutcome;
+    use crate::os_process::fake::failed_signal;
+
+    let (mut child, stdin) = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
+    assert_eq!(child.containment(), crate::Containment::FdMarker);
+    let fake = child.proc.script_over(|f| f.signals([failed_signal(libc::EPERM)]));
+    let root = child.proc.hold(child.pid());
+    let refusing = crate::containment::unix::fault::refuse_group_sends();
+
+    let (outcome, wait) = child.tree.kill_unsettled(Some(&root)).split();
+
+    drop(refusing);
+    assert_eq!(fake.signal_calls().len(), 1, "the group's step resent to the root once");
+    assert!(matches!(outcome, TreeKillOutcome::Ran(Ok(()))), "{outcome:?}");
+    assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
+    drop(stdin);
+    crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 }
 
 /// A kill skipped because the root was reaped elsewhere names what the marker would have done by the
@@ -1896,7 +1926,8 @@ fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
         let skipped = kill
             .skipped()
             .expect("the reaped root's kill by its number is skipped")
-            .to_owned();
+            .action
+            .clone();
         kill.into_result().expect("the holders-only sweep");
         skipped
     };

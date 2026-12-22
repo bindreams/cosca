@@ -300,7 +300,6 @@ impl Remote {
     }
 
     /// The exit code of the process, once it is gone (see [`wait_for_death`](Self::wait_for_death)).
-    #[cfg(feature = "tokio")]
     pub(crate) fn exit_code(&self) -> u32 {
         let mut code = 0u32;
         // SAFETY: `self.0` is live with `PROCESS_QUERY_LIMITED_INFORMATION`; `code` is a valid out-parameter.

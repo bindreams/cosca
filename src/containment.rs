@@ -59,8 +59,8 @@ pub enum Containment {
     /// after the send finds, which are sent `SIGKILL` again. [`kill_tree`](crate::Child::kill_tree)
     /// waits for those, the root among them. A process that moved itself to another group or session
     /// (`setpgid`, `setsid`), the root included, is outside the tree: it is neither killed nor waited
-    /// for. On Linux, a root whose own move to another group is under way during the send is killed
-    /// but not listed, so `kill_tree` does not wait for it.
+    /// for. One whose move out of the group overlaps the send may have been killed: it is outside the
+    /// tree too, and is not waited for.
     ProcessGroup,
     /// Unix session (`setsid`) + `killpg` of the session's first group, which the root leads. Its kill
     /// covers that group as for [`ProcessGroup`](Containment::ProcessGroup). The root, a session leader,
@@ -448,13 +448,13 @@ pub(crate) use root::{check_number, NotItsGroup};
 pub(crate) use skip::earlier_of;
 pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
 #[cfg(unix)]
-pub(crate) use skip::{SkipCall, Why};
-pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow};
+pub(crate) use skip::{SkipCall, SkippedKill, Why};
+pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow, UnwalkedKill};
 #[allow(
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"
 )]
-pub(crate) use tree_kill::{KillWait, TreeKill};
+pub(crate) use tree_kill::{KillWait, RootReach, TreeKill};
 
 #[cfg(target_os = "macos")]
 #[path = "containment/marker_eof.rs"]

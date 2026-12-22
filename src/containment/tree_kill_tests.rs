@@ -243,42 +243,59 @@ fn a_wait_error_still_waits_for_the_killed_root() {
     assert_eq!(format!("{failure:?}"), format!("{:?}", refused_unobserved(4242)));
 }
 
-/// The root's state is the mechanism's record of its own kill, set by `root_killed` to what it is
-/// told, either way, and a caller that gives the root's handle for a kill that did not land does not
+/// The root's state is the mechanism's record of its own kill, set by `root_reach` to what it is
+/// told, and a caller that gives the root's handle for a kill that did not land does not
 /// overwrite it. A kill that landed is waited for through the handle.
 ///
-/// Mutant: `with_root(.., false)` resets the state; or `root_killed(false)` leaves an earlier `true`.
+/// Mutant: `with_root(.., false)` resets the state; or `root_reach(NotReached)` leaves an earlier `Reached`.
 #[skuld::test]
-fn the_roots_state_is_set_by_root_killed_and_kept_by_with_root() {
+fn the_roots_state_is_set_by_root_reach_and_kept_by_with_root() {
+    use crate::containment::RootReach;
     let root = root_looking([Answer::Exited]);
-    let killed = |landed| {
+    let killed = |reach| {
         TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
-            .root_killed(landed)
+            .root_reach(reach)
             .split()
             .1
     };
 
-    assert!(killed(true).root_killed(), "a walk that killed the root says so");
-    assert!(!killed(false).root_killed(), "a walk that did not says so");
-    assert!(
-        !TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
-            .root_killed(true)
-            .root_killed(false)
+    assert_eq!(
+        killed(RootReach::Reached).root_reach(),
+        RootReach::Reached,
+        "a walk that killed the root says so"
+    );
+    assert_eq!(
+        killed(RootReach::NotReached).root_reach(),
+        RootReach::NotReached,
+        "a walk that did not says so"
+    );
+    assert_eq!(
+        TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
+            .root_reach(RootReach::Reached)
+            .root_reach(RootReach::NotReached)
             .split()
             .1
-            .root_killed(),
+            .root_reach(),
+        RootReach::NotReached,
         "the last answer is the state"
     );
-    assert!(
-        killed(true).with_root(&root, ROOT_PID, None, false).root_killed(),
+    assert_eq!(
+        killed(RootReach::Reached)
+            .with_root(&root, ROOT_PID, None, false)
+            .root_reach(),
+        RootReach::Reached,
         "a kill that did not land through the handle keeps what the walk recorded"
     );
     assert!(
-        killed(true).with_root(&root, ROOT_PID, None, true).waits_for_root(),
+        killed(RootReach::Reached)
+            .with_root(&root, ROOT_PID, None, true)
+            .waits_for_root(),
         "a kill that landed is waited for through the handle"
     );
     assert!(
-        !killed(false).with_root(&root, ROOT_PID, None, false).waits_for_root(),
+        !killed(RootReach::NotReached)
+            .with_root(&root, ROOT_PID, None, false)
+            .waits_for_root(),
         "a root whose kill did not land is not waited for"
     );
 }

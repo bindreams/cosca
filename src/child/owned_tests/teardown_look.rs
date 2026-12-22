@@ -296,7 +296,12 @@ mod worded {
     ) -> (TeardownOutcome, Vec<(log::Level, String)>) {
         let (torn, _) = look_logged(fake, Some(id()), reach, None);
         let mark = crate::log_capture::mark();
-        let worded = crate::child::word_front(PID, &WHY, disposition, torn);
+        let worded = crate::child::owned::teardown::NotKilled::in_words(WHY.to_string()).word(
+            PID,
+            crate::child::owned::teardown::LookedAt::Front,
+            disposition,
+            torn,
+        );
         (
             worded,
             crate::log_capture::records_since_on_current_thread(mark, "elevation front pid"),

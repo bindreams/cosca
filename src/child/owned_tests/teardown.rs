@@ -51,7 +51,6 @@ fn tear_down_logged(
         id,
         Kill {
             disposition: Disposition::Leave,
-            tree: None,
         },
         warn_after,
     );
@@ -234,66 +233,11 @@ fn left_of_a_refused_kill_of_a_running_child(disposition: Disposition) -> String
         .reaps([ReapAnswer::Running])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
     let child = OwnedChild::new(Box::new(fake), None);
-    let torn = child.tear_down(
-        Some(id()),
-        Kill {
-            disposition,
-            tree: None,
-        },
-        None,
-    );
+    let torn = child.tear_down(Some(id()), Kill { disposition }, None);
     assert_eq!(torn.fate(), ChildFate::Running { id: Some(id()) }, "{torn:?}");
     warn_of(&torn)
         .expect("a refused kill of a running child is warned of")
         .to_owned()
-}
-
-/// `tear_down(Kill)` over a child whose kill is refused and which is running, with `tree` saying
-/// whether a kill sent through its containment reached it. The fake answers a look "running", then
-/// the exit.
-fn refused_kill_with_a_tree_kill(tree: &FakeReach) -> (TeardownOutcome, FakeProcess) {
-    let fake = fake()
-        .reaps([ReapAnswer::Running, ReapAnswer::Exited(exit())])
-        .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let child = OwnedChild::new(Box::new(fake.clone()), None);
-    let torn = child.tear_down(
-        Some(id()),
-        Kill {
-            disposition: Disposition::HandBack,
-            tree: Some(tree),
-        },
-        None,
-    );
-    (torn, fake)
-}
-
-/// A refused kill of a child that a kill sent through its containment reached is not a child that
-/// still runs: that kill is asynchronous, so one look at the present moment races it. The exit is
-/// waited for, bounded by the kill, and nothing is left or handed back.
-///
-/// Mutants: the refused kill is followed by the one look; the wait is bounded; the reach is not asked
-/// about this child.
-#[skuld::test]
-fn a_refused_kill_of_a_child_the_tree_kill_reached_is_waited_for_and_reaped() {
-    let reach = FakeReach::answering(Ok(true));
-    let fake = fake()
-        .reaps([ReapAnswer::Running, ReapAnswer::Exited(exit())])
-        .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let child = OwnedChild::new(Box::new(fake.clone()), None);
-
-    let torn = child.tear_down(
-        Some(id()),
-        Kill {
-            disposition: Disposition::HandBack,
-            tree: Some(&reach),
-        },
-        None,
-    );
-
-    assert_eq!(torn.fate(), ChildFate::Reaped, "{torn:?}");
-    assert_eq!(warn_of(&torn), None, "{torn:?}");
-    assert_eq!(reach.asked(), [Some(PID)]);
-    assert_eq!(crate::wait::block_probe::take(), [None], "one unbounded block");
 }
 
 /// A refusal is classified by what the OS refused with: an I/O error is its own kind, any other
@@ -317,30 +261,6 @@ fn a_refusal_is_classified_by_what_it_is() {
         let child = OwnedChild::new(Box::new(fake().reaps([ReapAnswer::Exited(exit())])), None);
         let torn = child.look_after_refused_kill(Some(id()), refused, Disposition::Leave);
         assert_eq!(torn.remains().refused, Some(kind), "{described}");
-    }
-}
-
-/// A refused kill of a child that no tree kill reached is looked at once, never waited for: nothing
-/// asked it to exit. A reach that cannot say is the same.
-///
-/// Mutants: `Ok(false)` or `Err` is taken for `Ok(true)`.
-#[skuld::test]
-fn a_refused_kill_of_a_child_the_tree_kill_did_not_reach_is_looked_at_once() {
-    for answer in [Ok(false), Err(std::io::ErrorKind::Other)] {
-        let reach = FakeReach::answering(answer);
-        let (torn, fake) = refused_kill_with_a_tree_kill(&reach);
-
-        assert_eq!(
-            torn.fate(),
-            ChildFate::Running { id: Some(id()) },
-            "{answer:?}: {torn:?}"
-        );
-        assert!(
-            warn_of(&torn).is_some_and(|left| left.contains("handed back")),
-            "{answer:?}: {torn:?}"
-        );
-        assert_eq!(reach.asked(), [Some(PID)], "{answer:?}");
-        assert_eq!(fake.looks(), 1, "{answer:?}: one look");
     }
 }
 
@@ -682,7 +602,6 @@ fn the_first_half_of_a_teardown_of_a_reaped_child_is_done() {
         Some(id()),
         Kill {
             disposition: Disposition::Leave,
-            tree: None,
         },
         Some(due_now()),
     );
@@ -716,7 +635,6 @@ fn a_wait_left_by_a_delivered_kill_warns_past_the_threshold_it_was_begun_with() 
     let child = OwnedChild::new(Box::new(fake), None);
     let kill = Kill {
         disposition: Disposition::Leave,
-        tree: None,
     };
     let begun = child.begin_tear_down(Some(id()), kill, Some(due_now()));
     let BeginOutcome::Wait(wait) = begun else {
@@ -743,69 +661,6 @@ fn a_wait_settled_on_another_child_is_a_breach_even_for_children_without_a_pid()
     let wait = began_on.begin_reap_after_tree_kill(None, "the child".to_owned(), Disposition::Leave, None);
 
     _ = wait.settle(&other);
-}
-
-/// The wait a refused kill leaves when a kill sent through the containment reached the child warns
-/// past the threshold the teardown was given.
-///
-/// Mutant: `begin_tear_down`'s tree-kill arm begins the wait with no threshold.
-#[skuld::test]
-fn the_wait_after_a_refused_kill_a_tree_kill_reached_warns_past_the_threshold() {
-    let fake = fake_slow_to_exit().signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let reach = FakeReach::answering(Ok(true));
-    let child = OwnedChild::new(Box::new(fake), None);
-    let kill = Kill {
-        disposition: Disposition::Leave,
-        tree: Some(&reach),
-    };
-    let begun = child.begin_tear_down(Some(id()), kill, Some(due_now()));
-    let BeginOutcome::Wait(wait) = begun else {
-        panic!("a tree kill that reached the child leaves the reap pending: {begun:?}");
-    };
-    let mut torn = None;
-    let warns = slow_warns_during(|| torn = Some(wait.settle(&child)));
-    assert_eq!(torn.expect("settled").fate(), ChildFate::Reaped);
-    assert_eq!(warns, 1);
-}
-
-/// A root whose kill was refused but that a tree kill reached has its reap pending, and its hook is
-/// told the root's kill was refused, not sent: the pending wait is the tree kill's. The fixture hook
-/// that releases a child a kill ends has fired once by then, from the tree kill's wait.
-///
-/// Mutant: `tear_down_between` tells its hook `Sent` for every pending wait.
-#[skuld::test]
-fn the_hook_is_told_a_refused_root_a_tree_kill_reached_was_refused_though_its_reap_is_pending() {
-    use crate::child::owned::teardown::RootKill;
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    let fake = fake()
-        .reaps([ReapAnswer::Exited(exit())])
-        .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let reach = FakeReach::answering(Ok(true));
-    let child = OwnedChild::new(Box::new(fake), None);
-    let fired = Rc::new(Cell::new(0));
-    let _armed = crate::child::spawn::fault::set_between_kill_and_wait({
-        let fired = fired.clone();
-        move || fired.set(fired.get() + 1)
-    });
-    let mut seen = None;
-    let kill = Kill {
-        disposition: Disposition::Leave,
-        tree: Some(&reach),
-    };
-
-    let torn = child.tear_down_between(Some(id()), kill, None, |kill| {
-        seen = Some((kill, child.exit_seen(), fired.get()));
-        false
-    });
-
-    assert_eq!(
-        seen,
-        Some((RootKill::Refused, false, 1)),
-        "the root's kill was refused, its reap was pending, and the fixture hook had fired once"
-    );
-    assert_eq!(torn.fate(), ChildFate::Reaped, "{torn:?}");
 }
 
 /// The reap of a child a tree kill has just ended warns past the threshold it is given.

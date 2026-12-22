@@ -148,6 +148,7 @@ fn state_of_an_owned_group_is_cleared_and_the_signal_was_real() {
                 &HostKernel,
                 pgid,
                 Signal::SIGKILL,
+                // Outside the group, so the leader is one of the members the pass sends to.
                 Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
                 &mut crate::containment::unix::KillReach::default()
             ),
@@ -166,36 +167,30 @@ fn state_of_an_owned_group_is_cleared_and_the_signal_was_real() {
 }
 
 /// The members a group kill names for the wait after it leave out the root, which its owner waits for:
-/// the group's leader is the root here, its `SIGKILL` is delivered all the same, and the kill reports
-/// the root reached.
+/// the group's leader is the root here, and its `SIGKILL` is delivered all the same.
 ///
-/// Mutant: `converge` names every member whose resend was delivered, the root's included; or it does
-/// not report a root its listing found in the group.
+/// Mutant: `converge` names every member whose resend was delivered, the root's included.
 #[skuld::test]
 fn a_group_kill_names_no_root_among_the_members_it_reached() {
-    use std::os::unix::process::ExitStatusExt;
-
-    // Held for the fork itself — see `fdmarker_tests.rs`'s module docs.
-    let mut child = StdChild::spawn(&mut member_command(0));
-    await_member_ready(&mut child);
-    let pgid = child.id() as i32;
-    let root =
-        crate::test_support::stated_root::StatedRoot::with_state(child.id(), || crate::signal::RootState::Unreaped);
+    let (child, stdin) = crate::test_child::held_contained_blocker_without_cgroup(crate::Stdio::null());
+    let root = child.proc.hold(child.pid());
 
     let mut killed = crate::containment::unix::KillReach::default();
-    let verdict = state(&HostKernel, pgid, Signal::SIGKILL, Some(&root), &mut killed);
+    let verdict = state(
+        &HostKernel,
+        child.pid() as i32,
+        Signal::SIGKILL,
+        Some(&root),
+        &mut killed,
+    );
+    drop(stdin);
 
     assert!(matches!(verdict, GroupState::Cleared), "got {verdict:?}");
-    assert_eq!(
-        child.wait().expect("reap").signal(),
-        Some(libc::SIGKILL),
-        "the root was sent its kill"
-    );
+    crate::test_child::assert_killed("the root", child.wait().expect("reap"));
     assert!(
         killed.members.is_empty(),
         "the root is waited for through its owner: {killed:?}"
     );
-    assert!(killed.root, "the listing found the root in the group: {killed:?}");
 }
 
 /// A group whose only member is our own unreaped zombie is cleared: there is nothing left
@@ -213,7 +208,7 @@ fn state_of_an_all_zombie_group_is_cleared() {
                 &HostKernel,
                 pid as i32,
                 Signal::SIGKILL,
-                Some(&crate::test_support::stated_root::StatedRoot::unreaped()),
+                Some(&crate::test_support::stated_root::StatedRoot::unreaped_leading(pid)),
                 &mut crate::containment::unix::KillReach::default()
             ),
             GroupState::Cleared

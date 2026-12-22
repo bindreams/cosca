@@ -130,9 +130,11 @@ context ([tokio shutdown.rs]).
 
 ## 3. A `Drop` waits only for what a landed kill bounds
 
-With `kill_on_drop` set, a `Drop` kills the contained tree and the root through their handles, then
-blocks until the root's exit shows through its handle and is collected, and a cgroup leaf has
-drained and been removed. The async `Child` holds the sync one, so its `Drop` is the sync `Drop`.
+With `kill_on_drop` set, a `Drop` makes one kill: the contained tree's, which the containment
+mechanism owns whole, root included, or an uncontained root's through its handle. It then blocks
+until the root's exit shows through its handle and is collected, and a cgroup leaf has drained and
+been removed. A root that left its tree is outside that kill: the drop looks at it once, and warns
+with its pid if it still runs. The async `Child` holds the sync one, so its `Drop` is the sync `Drop`.
 The collect is the root handle's own reap (principle 4): its exit is observed first, with a
 `waitid(.., WNOWAIT)` that consumes nothing, and the one consuming `waitid` is the end of the
 handle's `OwnedChild`, armed or not, which never blocks. It waits in place on the dropping thread,
@@ -155,8 +157,8 @@ leaves the wait to the drop, which blocks the dropping thread: await `wait_tree(
 async `kill_tree()` future dropped after its kill was sent: the members stay killed, and only the
 wait stops.
 
-A drop with no landed kill does bounded work only: disarmed and never killed, or armed with a root
-kill that failed or could not be sent, so the root may still run. It may send a bounded number of
+A drop with no landed kill does bounded work only: disarmed and never killed, or armed with a kill
+that failed, could not be sent or did not reach the root, so the root may still run. It may send a bounded number of
 signals and write `cgroup.kill`, one bounded file write, and never waits for a process exit or a
 cgroup drain. On Linux 6.9+ the signals include the signal-0 send through the root's pidfd that
 decides whether a reaped root's process group is killed (principle 4). A leaf it leaves undrained
@@ -195,7 +197,10 @@ On evidence of a foreign reap at drop time, armed or not (`detach()` and `kill_o
 included), the drop neither signals nor waits for the root by its number, and logs what it skipped
 as principle 7 says (principle 5).
 
-On Windows the `Drop` terminates the tree and the root, then waits for the root.
+On Windows the `Drop` terminates the tree, or the root of an uncontained child, then waits for a root
+the kill reached. Where a job's kill fails, the job's close ends the child: the `Drop`, and the
+teardown after a failed run or a refused disarm, count it killed, wait for nothing and hand no child
+back.
 
 An [`Unreaped`](../src/child/owned/unreaped.rs) a tokio call hands back does not block when it is
 dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and logs one

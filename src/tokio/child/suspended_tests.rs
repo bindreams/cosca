@@ -928,9 +928,10 @@ mod on_windows {
         let mut cmd = blocker(false);
         let writer = hold_stdin(&mut cmd);
         let mut frozen = rt.block_on(cmd.spawn_suspended()).expect("spawn suspended");
-        frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
-            crate::containment::windows::JobHandle::create_without_set_access_for_test(),
-        ));
+        // The job holds its root, as every job a spawn makes does.
+        let handle = frozen.child.inner.process_handle();
+        let job = crate::containment::windows::JobHandle::create_without_set_access_for_test(&[handle]);
+        frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(job));
         frozen.wanted_kill_on_drop = false;
         (frozen, writer)
     }
@@ -1008,9 +1009,10 @@ mod on_windows {
         let mut cmd = blocker(false);
         let writer = hold_stdin(&mut cmd);
         let mut frozen = cmd.spawn_suspended().await.expect("spawn suspended");
-        frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
-            crate::containment::windows::JobHandle::create_without_set_access_for_test(),
-        ));
+        // The job holds its root, as every job a spawn makes does.
+        let handle = frozen.child.inner.process_handle();
+        let job = crate::containment::windows::JobHandle::create_without_set_access_for_test(&[handle]);
+        frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(job));
         frozen.wanted_kill_on_drop = false;
         let remote = Remote::open(frozen.pid());
         let torn_down_here = teardown_on_this_thread();
@@ -1050,9 +1052,10 @@ mod on_windows {
             let writer = hold_stdin(&mut cmd);
             cmd.set_elevation_report(Some(report(via.clone())));
             let mut frozen = cmd.spawn_suspended().await.expect("spawn suspended");
-            frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(
-                crate::containment::windows::JobHandle::create_without_set_access_for_test(),
-            ));
+            // The job holds its root, as every job a spawn makes does.
+            let handle = frozen.child.inner.process_handle();
+            let job = crate::containment::windows::JobHandle::create_without_set_access_for_test(&[handle]);
+            frozen.child.inner.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Job(job));
             frozen.wanted_kill_on_drop = false;
             let remote = Remote::open(frozen.pid());
 

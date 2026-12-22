@@ -490,22 +490,23 @@ pub enum Error {
     /// was collected (`Reaped`). When their teardown cannot end the child (a refused kill, or an
     /// elevation front, which is sent none) and it is not known to have been collected, they
     /// return it in `unreaped`; a tokio method's is dropped without blocking (see
-    /// [`Unreaped`](crate::Unreaped)). [`SuspendedChild::resume`](crate::SuspendedChild::resume)
-    /// and its tokio twin do not, for the frozen child they could not kill after a failed
-    /// release: they leave it running and warn, with `unreaped` `None` and `fate` `Running`, since
-    /// that thread may stay frozen, so waiting for the child could block for ever. The split by
-    /// arm is in `resume`'s `# Errors`.
+    /// [`Unreaped`](crate::Unreaped)). A child whose job's kill is refused (Windows) is not one of
+    /// them: the job's close ends it, and the fate is `Killed`.
+    /// [`SuspendedChild::resume`](crate::SuspendedChild::resume) and its tokio twin hand a child back
+    /// only when the job's kill ended it but the wait for its exit failed (Windows, the disarm
+    /// refusal): a frozen child they could not kill after a failed release is left running and warned,
+    /// with `unreaped` `None` and `fate` `Running`, since its thread may stay frozen, so waiting for
+    /// it could block for ever.
     ///
     /// A failed spawn, sync or tokio, hands back the child when the spawn or run could not end it:
     /// on Linux, when the identity read or the attach fails after the clone (an attach failure
     /// that proves the program never ran hands nothing back: it is not this variant), on macOS,
     /// when the identity read or the attach fails, or when the child's unique id arrived late (at
     /// least two of this process's descriptors 0 to 2 were closed at its spawn), on every Unix,
-    /// when the elevation backend's password write fails, and on Windows, when a
-    /// `kill_on_drop(false)` child's job refuses the disarm and the kill that follows is refused
-    /// too, or when a UAC child whose pid could not be read ([`ElevationErrorKind::Untracked`]) is
-    /// refused its kill. Dropping such an error blocks until the child exits (see
-    /// [`Unreaped`](crate::Unreaped)).
+    /// when the elevation backend's password write fails, and on Windows, when a `kill_on_drop(false)` child's job
+    /// refuses the disarm and the job's kill ended it but the wait for its exit failed, or when a UAC child whose pid
+    /// could not be read ([`ElevationErrorKind::Untracked`]) is refused its kill. Dropping such an error blocks until
+    /// the child exits (see [`Unreaped`](crate::Unreaped)).
     ///
     /// Two failed macOS spawns hand back no child (`unreaped` is `None`) and leave it, with a `warn`
     /// naming its pid. A child whose unique-id report could not be read, or is malformed, cannot be
@@ -701,6 +702,7 @@ pub enum ChildFate {
 impl ChildFate {
     /// Whether the child is not running: killed, reaped, or already gone. The one meaning of "the
     /// root is dead" that settles a tree kill's report.
+    #[cfg(unix)]
     pub(crate) fn not_running(&self) -> bool {
         matches!(self, ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone)
     }

@@ -17,7 +17,9 @@ async fn refusing_child(kill_on_drop: bool) -> (Child, ExitGuard, ProcessId) {
     let (mut child, stdin) = held_uncontained_blocker_async(kill_on_drop).await;
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let exit = ExitGuard::new(Some(stdin), id);
-    child.inner.tree = Tree::contained(Mechanism::Job(JobHandle::create_without_set_access_for_test()));
+    // The job holds its root, as every job a spawn makes does.
+    let job = JobHandle::create_without_set_access_for_test(&[child.inner.process_handle()]);
+    child.inner.tree = Tree::contained(Mechanism::Job(job));
     (child, exit, id)
 }
 

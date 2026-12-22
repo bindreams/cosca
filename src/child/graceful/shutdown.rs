@@ -402,17 +402,17 @@ fn look_after_failed_sweep(child: &Child, sweep: Error) -> (Error, Option<Error>
     }
 }
 
-/// The call's one look at the root, `child`'s, when no kill's listing found it in the tree: a sweep that succeeded
+/// The call's one look at the root, `child`'s, when no kill found it in the tree: a sweep that succeeded
 /// without reaching it, or a drained tree that did not show it. It does not wait. `Ok` for a root that is not running
 /// (it exited, as the grace's signal may have made it, or was reaped elsewhere): the reap collects it without
-/// waiting. Otherwise [`Error::Containment`], since no kill bounds its exit, which says only that the listing did not
+/// waiting. Otherwise [`Error::Containment`], since no kill bounds its exit, which says only that the kill did not
 /// find the root; the root stays with the handle. A look that fails is that failure.
 fn look_at_unreached_root(child: &Child) -> Result<(), Error> {
     let pid = child.pid();
     match child.proc.wait(Some(crate::wait::now())) {
         Ok(ChildWaitOutcome::DeadlinePassed) => Err(Error::Containment {
             detail: format!(
-                "pid {pid}: graceful_shutdown_tree: the kill's listing did not find the root in the tree; its status \
+                "pid {pid}: graceful_shutdown_tree: the kill did not find the root in the tree; its status \
                  is on the handle"
             ),
             source: None,

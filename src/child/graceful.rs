@@ -447,12 +447,12 @@ impl Child {
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) instead of waiting on a zombie that
     /// is not this process's to reap.
     ///
-    /// **A root the kill's listing did not find in the tree** is not waited for: no kill bounds its exit.
+    /// **A root the kill did not find in the tree** is not waited for: no kill bounds its exit.
     /// That is a process group's root that moved itself to another group (see
     /// [`Containment::ProcessGroup`](crate::Containment::ProcessGroup)), or a cgroup root moved out of its
     /// leaf, whether before the sweep or before a drain that skipped it. The call looks at it once. A root
     /// that has exited is collected and its status is the answer; otherwise the answer is
-    /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the listing did
+    /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the kill did
     /// not find it, and the root stays with this handle.
     ///
     /// **A cgroup root whose place cannot be read**, where no kill through this handle has reached it yet:
@@ -525,7 +525,7 @@ impl Child {
     /// sweep found it. One that exits after its look is still named (see [`Error::TimedOut`]). A mechanism that
     /// names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's drain was
     /// not seen, and `detail` says so. The call's other failures (the sweep's, that look's, the refused
-    /// cooperative signal's, the grace wait's) are below it, as for the untimed call. A root the kill's listing
+    /// cooperative signal's, the grace wait's) are below it, as for the untimed call. A root the kill
     /// did not find in the tree is answered by one look, as for the untimed call, whatever time is left.
     ///
     /// **What was not seen to exit stays with this handle.** The named members were sent the kill and had not

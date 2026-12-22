@@ -1521,16 +1521,11 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
 #[skuld::test]
 #[cfg_attr(debug_assertions, should_panic(expected = "only a tree walk leaves the root alone"))]
 fn a_root_left_over_a_handle_that_is_not_a_walk_asserts() {
-    use super::{TreeKillOutcome, TreeKilled, Unkilled};
-    _ = TreeKilled::default().settle(
-        Some(&non_walk()),
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: Vec::new(),
-            root: Some(Box::new(member_left(8))),
-            resolved: Vec::new(),
-        })),
-        false,
-    );
+    _ = crate::containment::mechanism::nothing_held(Err(super::Unkilled {
+        members: Vec::new(),
+        root: Some(Box::new(member_left(8))),
+        resolved: Vec::new(),
+    }));
 }
 
 // What a `TreeWalk` handle remembers of the members a kill left =====
@@ -1681,19 +1676,19 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
     ));
 }
 
-/// A `Child`'s `kill_tree` whose walk was not made answers the walk's own `Unassessable` and does not
-/// kill the root through its handle (its own retry walks from it). What it does with the held member
-/// follows the handle's own look at the root: a root it sees running, or cannot say has exited, keeps
-/// the member for the retry's walk (the call waits for nothing); a root it sees exited has no walk that
-/// reaches the member, so the call kills it by identity and waits for it. The fake mechanism kills
+/// A `Child`'s `kill_tree` whose walk was not made answers the walk's own `Unassessable`. What it does
+/// follows the handle's own look at the root: a root it sees running, or cannot say has exited, is not
+/// killed through its handle and keeps the member for the retry's walk from it (the call waits for
+/// nothing); a root it sees exited has no walk that follows, so the call kills it through its handle and
+/// the member by identity, and waits for the member. The fake mechanism kills
 /// nothing and states that it killed the member again, so the row reads the wait the sweep made of it;
 /// the kill itself is the settlement's (`a_settlement_of_a_walk_not_made_kills_the_held_members`). The
 /// fake's looks answer on every platform, the exited one included: the rule reads `exited_by`, not a
 /// peek.
 ///
-/// Mutants: the sweep kills the root over an unwalked walk; it answers that walk with another
-/// error; it kills the held member whatever the look says, or never kills it; a look that fails is
-/// taken as an exit.
+/// Mutants: the sweep kills a root it sees running over an unwalked walk; it answers that walk with
+/// another error; it kills the held member whatever the look says, or never kills it; a look that fails
+/// is taken as an exit.
 #[cfg(unix)]
 #[skuld::test]
 fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root_looks_exited() {
@@ -1732,38 +1727,20 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
             waited_for,
             "a root that looks {root_looks}: the held member is killed in the call only when no walk can reach it"
         );
-        assert!(
-            root.signal_calls().is_empty(),
-            "a root that looks {root_looks} is not killed"
+        let root_kills: &[crate::signal::Sig] = if killed_in_call {
+            &[crate::signal::Sig::Kill]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            root.signal_calls(),
+            root_kills,
+            "a root that looks {root_looks} is killed through its handle only when no walk follows"
         );
         // Released after the checks: the fake kills nothing, so only the end of the member's stdin ends it.
         drop((swept, stdin));
         member.wait().expect("reap the member");
     }
-}
-
-/// A `Child` whose tree holds no member has nothing to keep or kill over a walk not made, so its
-/// `kill_tree` answers the walk's error without a look at the root. The fake root has no look scripted,
-/// and a look past them panics.
-///
-/// Mutant: the sweep looks at the root whatever the tree holds.
-#[cfg(unix)]
-#[skuld::test]
-fn a_child_kill_tree_over_an_unwalked_walk_looks_at_no_root_when_the_tree_holds_nothing() {
-    use crate::containment::fake::FakeContains;
-    use crate::containment::Containment;
-    use crate::error::Error;
-    use crate::test_child::over_fake::{child_with, root_looking};
-    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
-    let root = root_looking([]);
-    let child = child_with(&root, fake.unwalked());
-
-    let swept = child.kill_tree_after("kill_tree", None, None);
-
-    let failure = swept.answer.as_ref().expect_err("the walk was not made");
-    assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
-    assert_eq!(root.looks(), 0, "no look at the root");
-    assert!(root.signal_calls().is_empty(), "the root is not killed");
 }
 
 /// A member whose identity was read and whose kill was refused is killed by identity again by the
@@ -1938,37 +1915,59 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
     }
 }
 
-/// The drop's warn over a walk not made claims a kill by identity only when the handle held members,
-/// and names the ones the settlement killed; the root is killed regardless, and the warn says so either
-/// way.
+/// A tree kill whose walk was not made, in a call no walk follows (a drop's), kills the root through
+/// its handle and the members the tree held by identity, and says so for the caller's warn; in a call
+/// a walk can follow it kills neither.
 ///
-/// Mutants: the warn claims kills over a tree that held nothing; it names no pid.
+/// Mutants: the root is not killed when no walk follows; it is killed when one does; the held member
+/// is killed when a walk follows; the orphaning goes unsaid.
 #[skuld::test]
-fn a_drop_over_a_walk_not_made_claims_only_the_kills_the_settlement_made() {
-    use super::TreeKilled;
-    let none_held = TreeKilled::default()
-        .settle_for_drop(Some(&walker()), unwalked(), true)
-        .expect("a walk not made is warned of")
-        .text;
-    assert!(none_held.contains("the snapshot failed"), "{none_held}");
-    assert!(none_held.contains("may be orphaned"), "{none_held}");
-    assert!(!none_held.contains("killed by identity"), "{none_held}");
+fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follows() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::treewalk::Listing;
+    use crate::containment::{Call, Containment, KillTree};
+    use crate::signal::Sig;
+    use crate::test_child::over_fake::{child_with, live_member, root_looking};
+    for walk_follows in [false, true] {
+        let (member, stdin, id) = live_member();
+        let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+        let root = root_looking([]);
+        let child = child_with(&root, fake.unwalked().killing_again([id]));
+        child.tree.hold_walked(
+            Listing {
+                members: vec![id],
+                complete: true,
+            },
+            None,
+        );
 
-    let (held, held_stdin) = crate::test_child::held_uncontained_blocker(false);
-    let held_id = held.id().expect(crate::test_child::IDENTITY_READ);
-    let killed = TreeKilled::default();
-    killed.hold(vec![held_id], true, None);
-    let warn = killed
-        .settle_for_drop(Some(&walker()), unwalked(), true)
-        .expect("a walk not made is warned of")
-        .text;
-    assert!(
-        warn.contains(&format!("killed by identity (pid {})", held_id.pid())),
-        "{warn}"
-    );
-    assert!(warn.contains("may be orphaned"), "{warn}");
-    drop(held_stdin);
-    crate::test_child::assert_killed("the held member", held.wait().expect("reap the member"));
+        let held = child.proc.hold(child.pid());
+        let killed = child.tree.kill(
+            Some(&held),
+            Call {
+                walk: None,
+                walk_follows: &|| walk_follows,
+            },
+            KillTree::SendOnly,
+        );
+
+        killed.answer.as_ref().expect_err("the walk was not made");
+        let (root_sends, members): (&[Sig], &[crate::identity::ProcessId]) = if walk_follows {
+            (&[], &[])
+        } else {
+            (&[Sig::Kill], &[id])
+        };
+        assert_eq!(root.signal_calls(), root_sends, "a walk follows: {walk_follows}");
+        assert_eq!(killed.wait.members(), members, "a walk follows: {walk_follows}");
+        let unwalked = (!walk_follows).then(|| crate::containment::UnwalkedKill {
+            members: vec![id],
+            root: true,
+        });
+        assert_eq!(killed.unwalked, unwalked, "a walk follows: {walk_follows}");
+        // Released after the checks: the fake kills nothing, so only the end of the member's stdin ends it.
+        drop((killed, held, stdin));
+        member.wait().expect("reap the member");
+    }
 }
 
 /// A settlement of a walk not made that a `Child` keeps for a walk from its running root kills
@@ -2545,24 +2544,20 @@ fn a_gone_root_over_a_member_that_exited_on_its_own_says_it_is_gone_each_time() 
 /// Mutants: the tree is `Killed` (no warn); the kind is `Earlier` ("left something running").
 #[skuld::test]
 fn a_drop_over_a_tree_whose_exit_flag_was_unread_warns_of_the_exit() {
-    use super::{TreeKillOutcome, TreeKilled};
-    let killed = TreeKilled::default();
-    killed
-        .settle(
-            Some(&walker()),
-            TreeKillOutcome::ExitUnread(crate::error::Error::Unassessable {
-                detail: "the exit flag could not be read".into(),
-                source: None,
-            }),
-            true,
-        )
-        .answer
-        .expect_err("the read's error is the answer");
+    use super::TreeKillOutcome;
+    use crate::test_child::over_fake::{left_by_a_drop, tree_answering};
+    let tree = tree_answering([skipped_kill("walk the process table", None)]);
+    tree.settle(
+        TreeKillOutcome::ExitUnread(crate::error::Error::Unassessable {
+            detail: "the exit flag could not be read".into(),
+            source: None,
+        }),
+        true,
+    )
+    .answer
+    .expect_err("the read's error is the answer");
 
-    let warn = killed
-        .settle_for_drop(Some(&walker()), skipped_kill("walk the process table", None), true)
-        .expect("an unvouched tree is warned of")
-        .text;
+    let warn = left_by_a_drop(&tree).expect("an unvouched tree is warned of").text;
 
     assert!(warn.contains("could not be vouched for"), "{warn}");
     assert!(warn.contains("whether the root's exit had begun"), "{warn}");
@@ -2571,60 +2566,52 @@ fn a_drop_over_a_tree_whose_exit_flag_was_unread_warns_of_the_exit() {
 }
 
 /// A drop that skips the kill over a tree it cannot vouch for warns of it, in words true of what
-/// `settle` found: members an earlier kill left that are gone now (a held member that exited or was
-/// killed by the settlement), or, when the cause is no longer known (members never identified, or
-/// members since gone), only that something was left running and no walk
-/// has checked what it forked. A tree that was killed, or never settled (a skipped kill has its own
-/// warn), says nothing here.
+/// the settlements found: held members that are gone now, or, when the cause is no longer known, only that
+/// something was left running and no walk has checked what it forked. A tree that was killed, or never
+/// settled (a skipped kill has its own warn), says nothing here.
 ///
 /// Mutants: the drop is silent over an unvouched tree; a text speaks of members after a walk left only
 /// the root; a text says "no longer tracked" of members known gone.
 #[skuld::test]
 fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
-    use super::{TreeKillOutcome, TreeKilled, Unkilled};
-    let skipped = || skipped_kill("walk the process table", None);
+    use super::{TreeKillOutcome, Unkilled};
+    use crate::test_child::over_fake::{left_by_a_drop, tree_answering};
+    // A tree whose drops skip their kill, settled first as `settled` says.
+    let skipping = |settled: Option<(TreeKillOutcome, bool)>| {
+        let tree = tree_answering([1, 2].map(|_| skipped_kill("walk the process table", None)));
+        let answer = settled.map(|(outcome, root_ended)| tree.settle(outcome, root_ended).answer);
+        (tree, answer)
+    };
+    let left = |members, root| {
+        TreeKillOutcome::Ran(Err(Unkilled {
+            members,
+            root,
+            resolved: Vec::new(),
+        }))
+    };
+    let root_left = || left(Vec::new(), Some(Box::new(member_left(1))));
+    let warned = |tree: &crate::containment::Tree| left_by_a_drop(tree).expect("an unvouched tree is warned of").text;
 
     // Held members that the settlement found gone.
-    let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
-    let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
-    let held_gone = tree_left_with(id.pid(), vec![id]);
-    let warn = held_gone
-        .settle_for_drop(Some(&walker()), skipped(), true)
-        .expect("an unvouched tree is warned of")
-        .text;
-    drop(stdin);
-    crate::test_child::assert_killed("the member", blocker.wait().expect("reap the member"));
+    let (held_gone, _) = skipping(None);
+    let id = crate::identity::ProcessId::from_parts_for_test(8, crate::identity::Key::for_test(1));
+    held_gone.hold_walked(
+        crate::containment::treewalk::Listing {
+            members: vec![id],
+            complete: true,
+        },
+        None,
+    );
+    let warn = warned(&held_gone);
     assert!(warn.contains("could not be vouched for"), "{warn}");
     assert!(warn.contains("skipped the kill"), "{warn}");
     assert!(warn.contains("are gone"), "{warn}");
     assert!(!warn.contains("no longer tracked"), "{warn}");
 
-    // Something left running that no settlement knows more of: a member of a handle that is not a walk,
-    // which holds no identity for it.
-    let root_left = || {
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: Vec::new(),
-            root: Some(Box::new(member_left(1))),
-            resolved: Vec::new(),
-        }))
-    };
-    let earlier = TreeKilled::default();
-    earlier
-        .settle(
-            Some(&non_walk()),
-            TreeKillOutcome::Ran(Err(Unkilled {
-                members: vec![member_left(8)],
-                root: None,
-                resolved: Vec::new(),
-            })),
-            true,
-        )
-        .answer
-        .expect_err("a member is running");
-    let warn = earlier
-        .settle_for_drop(Some(&walker()), skipped(), true)
-        .expect("an unvouched tree is warned of")
-        .text;
+    // Something left running that no settlement knows more of: a member with no identity.
+    let (earlier, answer) = skipping(Some((left(vec![member_left(8)], None), true)));
+    answer.expect("settled").expect_err("a member is running");
+    let warn = warned(&earlier);
     assert!(warn.contains("could not be vouched for"), "{warn}");
     assert!(warn.contains("skipped the kill"), "{warn}");
     assert!(warn.contains("left something running that it could not name"), "{warn}");
@@ -2633,31 +2620,19 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
 
     // A walk that saw the root running and left it, whose end the call did not see: the root was seen
     // running, whatever the kind the tree had.
-    let root_running = TreeKilled::default();
-    root_running
-        .settle(Some(&walker()), root_left(), false)
-        .answer
-        .expect_err("the root is running");
-    let warn = root_running
-        .settle_for_drop(Some(&walker()), skipped(), true)
-        .expect("an unvouched tree is warned of")
-        .text;
+    let (root_running, answer) = skipping(Some((root_left(), false)));
+    answer.expect("settled").expect_err("the root is running");
+    let warn = warned(&root_running);
     assert!(warn.contains("found the root running"), "{warn}");
     assert!(!warn.contains("had ended"), "{warn}");
     assert!(!warn.contains("members"), "{warn}");
 
     // A walk that left only the root, then a `kill_tree` that answered `Ok`: the drop says what that
     // call found, every time, not that it skipped a kill over something an earlier kill left.
-    let root_only = TreeKilled::default();
-    root_only
-        .settle(Some(&walker()), root_left(), true)
-        .answer
-        .expect("the root ended");
+    let (root_only, answer) = skipping(Some((root_left(), true)));
+    answer.expect("settled").expect("the root ended");
     for _ in 0..2 {
-        let warn = root_only
-            .settle_for_drop(Some(&walker()), skipped(), true)
-            .expect("an unvouched tree is warned of")
-            .text;
+        let warn = warned(&root_only);
         assert!(warn.contains("could not be vouched for"), "{warn}");
         assert!(warn.contains("found the root running"), "{warn}");
         assert!(warn.contains("never looked for"), "{warn}");
@@ -2667,36 +2642,10 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
         assert!(!warn.contains("earlier kill"), "{warn}");
     }
 
-    // The drop's own walk saw the root running, and its root kill ended it: no later settlement
-    // warns, so this one does.
-    let warn = TreeKilled::default()
-        .settle_for_drop(
-            Some(&walker()),
-            TreeKillOutcome::Ran(Err(Unkilled {
-                members: Vec::new(),
-                root: Some(Box::new(member_left(1))),
-                resolved: Vec::new(),
-            })),
-            true,
-        )
-        .expect("a walk that left the root is warned of")
-        .text;
-    assert!(warn.contains("could not be vouched for"), "{warn}");
-    assert!(warn.contains("found the root running"), "{warn}");
-    assert!(warn.contains("never looked for"), "{warn}");
-    assert!(!warn.contains("had ended"), "{warn}");
-    assert!(!warn.contains("members"), "{warn}");
-    assert!(!warn.contains("skipped the kill"), "{warn}");
-
-    let killed = TreeKilled::default();
-    killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
-        .answer
-        .expect("a complete kill");
-    assert!(killed.settle_for_drop(Some(&walker()), skipped(), true).is_none());
-    assert!(TreeKilled::default()
-        .settle_for_drop(Some(&walker()), skipped(), true)
-        .is_none());
+    let (killed, answer) = skipping(Some((TreeKillOutcome::Ran(Ok(())), true)));
+    answer.expect("settled").expect("a complete kill");
+    assert!(left_by_a_drop(&killed).is_none());
+    assert!(left_by_a_drop(&skipping(None).0).is_none());
 }
 
 /// A walk that saw the root running and left it un-vouches the tree, from any state and whatever

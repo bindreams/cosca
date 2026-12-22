@@ -327,7 +327,7 @@ fn tree_calls_with_group_send_answering(
 }
 
 /// A group's send that reached no process (`ESRCH`), then a refused listing: the `Unsupported` says the
-/// signal reached no member, not that it was sent.
+/// group's own signal reached none of its members, not that it was sent. (`kill_tree` then resends to the root.)
 ///
 /// Mutant: the group's `ESRCH` is read as a send that reached the group.
 #[cfg(target_os = "linux")]
@@ -336,16 +336,16 @@ fn a_refused_listing_after_a_group_send_that_reached_nobody_says_so(#[fixture(pi
     let (errno, name) = REFUSALS[0];
     for (call, signal, result) in tree_calls_with_group_send_answering(libc::ESRCH) {
         let detail = format!(
-            "{}; {signal} reached no member of the group, and the check of its members, any resend to them and \
-             the wait for them could not be made",
+            "{}; the group's own {signal} reached none of its members, and the check of its members, any resend \
+             to them and the wait for them could not be made",
             refused_detail(name)
         );
         assert_unsupported_saying(result, (errno, name), call, &detail);
     }
 }
 
-/// A group's send refused whole (`EPERM`) whose leader took the signal by its own send, then a refused
-/// listing: the `Unsupported` says the signal reached the leader alone.
+/// A group's send refused whole (`EPERM`), then a refused listing: the `Unsupported` says a `SIGTERM` reached the
+/// leader alone, by its own send, and that the group's own `SIGKILL`, which no such send follows, reached no member.
 ///
 /// Mutant: the leader's fallback is read as a send that reached the group.
 #[cfg(target_os = "linux")]
@@ -353,9 +353,12 @@ fn a_refused_listing_after_a_group_send_that_reached_nobody_says_so(#[fixture(pi
 fn a_refused_listing_after_a_send_that_reached_the_leader_alone_says_so(#[fixture(pidfd_group_signal)] _group: &Group) {
     let (errno, name) = REFUSALS[0];
     for (call, signal, result) in tree_calls_with_group_send_answering(libc::EPERM) {
+        let reached = match call {
+            "kill_tree" => format!("the group's own {signal} reached none of its members"),
+            _ => format!("{signal} was refused for the group and reached its leader alone"),
+        };
         let detail = format!(
-            "{}; {signal} was refused for the group and reached its leader alone, and the check of its members, \
-             any resend to them and the wait for them could not be made",
+            "{}; {reached}, and the check of its members, any resend to them and the wait for them could not be made",
             refused_detail(name)
         );
         assert_unsupported_saying(result, (errno, name), call, &detail);

@@ -3,6 +3,10 @@
 // A `Root` with stated answers.
 pub(crate) mod stated_root;
 
+// A root that exits as its kill is refused.
+#[cfg(unix)]
+pub(crate) mod exits_refusing;
+
 // The debugger stand-in is `ptrace` on macOS.
 #[cfg(target_os = "macos")]
 pub(crate) mod tracer;

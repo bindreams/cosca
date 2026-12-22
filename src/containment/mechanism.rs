@@ -75,7 +75,7 @@ pub(crate) trait Contains: fmt::Debug {
     fn kill(&self, root: Option<&dyn Root>) -> TreeKill<'_>;
 
     /// [`kill`](Self::kill) for a caller that waits for nothing: the kill is sent, and what it reached is
-    /// returned as `kill` names it, the root included ([`TreeKill::root_killed`]). Never waits. Only a
+    /// returned as `kill` names it, the root included ([`TreeKill::root_reach`]). Never waits. Only a
     /// cgroup leaf and a Job Object, whose `kill` reads the tree before the kill, override it: they send
     /// the bare kill their `kill` then sends, name no member, and say whether it reached the root.
     fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
@@ -145,6 +145,12 @@ pub(crate) trait Contains: fmt::Debug {
     /// `KILL_ON_JOB_CLOSE`, a cgroup leaf's `Drop` kill. `Ok` where there is none; only a Job's can
     /// fail (the OS refuses `SetInformationJobObject`), and the resource is then still armed.
     fn disarm(&self) -> std::io::Result<()>;
+
+    /// Windows: whether closing the resource it owns ends every member still in it, while not
+    /// [disarmed](Self::disarm): a Job Object's close does (`KILL_ON_JOB_CLOSE`). A tree walk owns
+    /// no resource.
+    #[cfg(windows)]
+    fn close_ends_members(&self) -> bool;
 
     /// Whether a kill sent through it would reach `pid` (which `pidfd` names, when there is one)
     /// whatever its credentials: only a cgroup's `cgroup.kill` does, and only while `pid` is in it. A
@@ -398,6 +404,16 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.disarm(),
             #[cfg(test)]
             Mechanism::Fake(m) => m.disarm(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn close_ends_members(&self) -> bool {
+        match self {
+            Mechanism::Job(m) => m.close_ends_members(),
+            Mechanism::Walk(m) => m.close_ends_members(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.close_ends_members(),
         }
     }
 

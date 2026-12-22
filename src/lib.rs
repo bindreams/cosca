@@ -18,8 +18,8 @@
 //! `contain` takes the strongest mechanism the host offers and fails the spawn when it cannot set
 //! one up; [`contain_with`](Command::contain_with)(`BestEffort`) takes a weaker one instead
 //! ([`ContainMode`]). [`kill_tree`](Child::kill_tree) kills the tree and waits for it. A drop kills
-//! the contained tree, then the child, unless the handle opted out with
-//! [`kill_on_drop(false)`](Command::kill_on_drop).
+//! the contained tree, or an uncontained child alone, and reaps the child, unless the handle opted out
+//! with [`kill_on_drop(false)`](Command::kill_on_drop).
 //!
 //! ```no_run
 //! fn serve() -> Result<(), cosca::error::Error> {

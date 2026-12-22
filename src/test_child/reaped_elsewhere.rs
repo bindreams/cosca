@@ -124,6 +124,16 @@ pub(crate) fn kill_own_child(pid: u32) {
     assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// Blocks until `pid`, this process's child that has been told to die, has exited, and leaves it unreaped.
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_for_exit_unreaped(pid: u32) {
+    // SAFETY: an all-zero `siginfo_t` is valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out-pointer.
+    let waited = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+    assert_eq!(waited, 0, "pid {pid}: {}", std::io::Error::last_os_error());
+}
+
 /// Reaps `pid`, this process's child that has been told to die, behind its handle's back, as an
 /// application with its own reaper does.
 pub(crate) fn reap_behind(pid: u32) {

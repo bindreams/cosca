@@ -113,15 +113,37 @@ impl Settled {
     }
 }
 
+/// Whether a mechanism's kill reached the root, as what the kill sent shows it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootReach {
+    /// Something the kill found shows it did not: the root refused it, or was not in the tree.
+    #[default]
+    NotReached,
+    /// A send that names the root, or one the root was found to have taken, reached it; or it had exited.
+    Reached,
+    /// Nothing shows it either way: the root's state or its place could not be read after the kill, or its own
+    /// send failed with an error that is no refusal.
+    Unknown,
+}
+
+impl RootReach {
+    /// The reach once `found` is known too: a reach shown wins over one not known, and that over none.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix kill learns its reach in steps"))]
+    pub(crate) fn and(self, found: RootReach) -> RootReach {
+        match (self, found) {
+            (RootReach::Reached, _) | (_, RootReach::Reached) => RootReach::Reached,
+            (RootReach::Unknown, _) | (_, RootReach::Unknown) => RootReach::Unknown,
+            (RootReach::NotReached, RootReach::NotReached) => RootReach::NotReached,
+        }
+    }
+}
+
 /// What a [`KillWait`] does about the root, which its owner holds.
 enum RootEnd<'a> {
-    /// Its kill did not land, or nothing says it did: it is not waited for, so a refused kill returns
-    /// the refusal instead of hanging.
-    NotKilled,
-    /// The mechanism reports that its kill reached it, and it is not waited for here: the tree records
-    /// it ([`Tree::kill`](crate::containment::Tree::kill)), and a caller that holds its owner's handle
-    /// waits through it ([`with_root`](KillWait::with_root)).
-    Killed,
+    /// It is not waited for here, whether or not the mechanism's kill reached it: the tree records the reach
+    /// ([`Tree::kill`](crate::containment::Tree::kill)), and a caller that holds its owner's handle waits
+    /// through it for one that was reached ([`with_root`](KillWait::with_root)).
+    NotWaited(RootReach),
     /// Its kill landed, and it is waited for through its owner's handle. `pid` is the root's, as its
     /// owner knows it, and `id` its identity, if its owner has one: a wait that ran out names it.
     Waited {
@@ -182,9 +204,9 @@ impl<'a> TreeKill<'a> {
         kill
     }
 
-    /// Whether the root's kill landed in the mechanism's own kill: the state is `landed`, either way.
-    pub(crate) fn root_killed(mut self, landed: bool) -> TreeKill<'a> {
-        self.wait.root = if landed { RootEnd::Killed } else { RootEnd::NotKilled };
+    /// Whether the mechanism's own kill reached the root.
+    pub(crate) fn root_reach(mut self, reach: RootReach) -> TreeKill<'a> {
+        self.wait.root = RootEnd::NotWaited(reach);
         self
     }
 
@@ -206,7 +228,7 @@ impl<'a> KillWait<'a> {
             members: Vec::new(),
             unobserved: Vec::new(),
             edge: None,
-            root: RootEnd::NotKilled,
+            root: RootEnd::NotWaited(RootReach::NotReached),
             kernel,
         }
     }
@@ -245,10 +267,13 @@ impl<'a> KillWait<'a> {
     }
 
     /// Whether the mechanism's kill reached the root, as the mechanism reported it
-    /// ([`TreeKill::root_killed`]). Read by the code that records it ([`Tree::kill`](crate::containment::Tree::kill)),
+    /// ([`TreeKill::root_reach`]). Read by the code that records it ([`Tree::kill`](crate::containment::Tree::kill)),
     /// and by a foreign `Process`'s walk, which has no record of its own.
-    pub(crate) fn root_killed(&self) -> bool {
-        matches!(self.root, RootEnd::Killed)
+    pub(crate) fn root_reach(&self) -> RootReach {
+        match self.root {
+            RootEnd::NotWaited(reach) => reach,
+            RootEnd::Waited { .. } => RootReach::Reached,
+        }
     }
 
     /// Whether the wait is for the root too ([`with_root`](Self::with_root)).
@@ -259,7 +284,7 @@ impl<'a> KillWait<'a> {
 
     /// Wait for the root, whose pid its owner knows as `pid` and whose identity is `id`, through its owner's
     /// handle if `landed`, whether its kill landed. A kill that did not land leaves what the mechanism recorded
-    /// ([`TreeKill::root_killed`]) as it is.
+    /// ([`TreeKill::root_reach`]) as it is.
     pub(crate) fn with_root(
         mut self,
         root: &'a dyn OsProcess,

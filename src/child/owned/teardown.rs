@@ -11,11 +11,13 @@
 //! - **Failed, whatever the error:** nothing asked the child to exit (an elevated child a plain
 //!   parent cannot signal fails with `EPERM` on Unix and `ACCESS_DENIED` on Windows, and so can a
 //!   handle that lost its rights), so the teardown never blocks on it: one look at the present
-//!   moment, which collects it if it has exited. The decision is on the observed answer and never on a flag saying elevation was asked for: a
-//!   child that gained privilege on its own (a setuid helper) fails the kill the same way, and a
-//!   blocking wait would hang the drop for ever. The exception is a child that a kill sent through
-//!   its containment ([`Reach::reached`]) reached: that kill is asynchronous and ends it, so a look
-//!   would race it, and the reap is the wait the kill bounds.
+//!   moment ([`OwnedChild::look_at_front`]), which collects it if it has exited. The decision is on
+//!   the observed answer and never on a flag saying elevation was asked for: a child that gained
+//!   privilege on its own (a setuid helper) fails the kill the same way, and a blocking wait would
+//!   hang the drop for ever.
+//!
+//! A child whose containment's kill ended it is not killed here: it is reaped
+//! ([`OwnedChild::begin_reap_after_tree_kill`]).
 //!
 //! # Split
 //!
@@ -29,12 +31,14 @@
 //!
 //! # Look
 //!
-//! An elevation front is sent nothing: a kill of it would orphan the elevated program. One look at
-//! the present moment collects it if it has exited. A running front is waited for only if
-//! [`Reach::reached`] says a kill sent elsewhere (a cgroup leaf's) reached it, since that kill bounds
-//! the wait; otherwise it is left running. [`FrontLook`] says how it went, as data, and is no
-//! [`TeardownOutcome`]: the caller knows why the front was not killed and whether it hands a running
-//! front back ([`Disposition`]), and words the look into one.
+//! A child no kill ended gets one look, never a wait: an elevation front, which is sent nothing (a
+//! kill of it would orphan the elevated program), a child whose kill was refused, and a root its
+//! containment's kill did not reach. One look at the present moment collects it if it has exited. A
+//! running child is waited for only if [`Reach::reached`] says a kill sent elsewhere (a cgroup leaf's)
+//! reached it, since that kill bounds the wait; otherwise it is left running. [`FrontLook`] says how
+//! it went, as data, and is no [`TeardownOutcome`]: the caller knows why the child was not killed
+//! ([`NotKilled`]) and whether it hands a running child back ([`Disposition`]), and words the look
+//! into one ([`NotKilled::word`]).
 
 use std::io;
 use std::sync::Arc;
@@ -103,11 +107,8 @@ pub(crate) fn kill_refused(refused: &impl std::fmt::Display) -> String {
 }
 
 /// How [`OwnedChild::tear_down`] kills the child, then settles it as the module doc says.
-pub(crate) struct Kill<'a> {
+pub(crate) struct Kill {
     pub(crate) disposition: Disposition,
-    /// Whether a kill already sent through the child's containment reached it; `None`: there is no
-    /// such kill.
-    pub(crate) tree: Option<&'a dyn Reach>,
 }
 
 /// Whether a kill sent elsewhere (a cgroup leaf's `cgroup.kill`) reached a child.
@@ -125,10 +126,6 @@ pub(crate) trait Reach {
 /// How the look at an elevation front went ([`OwnedChild::look_at_front`]). The policy words none
 /// of it: the caller knows why the front was not killed.
 #[derive(Debug)]
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "no Windows teardown words a front it looked at yet")
-)]
 pub(crate) enum LookOutcome {
     /// The look, or the wait after a kill sent elsewhere reached it, ended, and the settlement
     /// classifies how: reaped, reaped elsewhere, or failed.
@@ -146,11 +143,7 @@ pub(crate) enum LookOutcome {
 
 /// How a look at an elevation front went ([`OwnedChild::look_at_front`]): the front's fate, and the
 /// look as data. It is no [`TeardownOutcome`]: it has no clause until the caller, which knows why
-/// the front was not killed, words it (`child::word_front`).
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "no Windows teardown looks at a front through this yet")
-)]
+/// the child was not killed, words it ([`NotKilled::word`]).
 #[derive(Debug)]
 pub(crate) struct FrontLook {
     pub(crate) fate: ChildFate,
@@ -164,6 +157,142 @@ impl FrontLook {
             fate: settlement.fate(id),
             look: LookOutcome::Ended(settlement),
         }
+    }
+}
+
+/// The child a look is at, as the look's words name it ([`NotKilled::word`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookedAt {
+    /// An elevation front, which is sent nothing: a kill of it would orphan the elevated program.
+    #[cfg_attr(windows, allow(dead_code, reason = "no Windows spawn tracks a front"))]
+    Front,
+    /// Any other child.
+    Child,
+}
+
+/// Why a child that gets one look was not killed, or is not known to have been.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NotKilled {
+    text: String,
+    /// The refusal of its kill, if that is why: a failure of the teardown ahead of the look's.
+    refusal: Option<Arc<Error>>,
+}
+
+impl NotKilled {
+    /// Not killed as `refusal` says.
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "only a Unix drop's rule refuses a kill before the look")
+    )]
+    pub(crate) fn by(refusal: Error) -> NotKilled {
+        NotKilled {
+            text: crate::error::Report(&refusal).to_string(),
+            refusal: Some(Arc::new(refusal)),
+        }
+    }
+
+    /// Not killed as `refusal` says, worded as `why`, its reason without the child's own description:
+    /// the look names the child itself.
+    #[cfg(unix)]
+    pub(crate) fn by_because(refusal: Error, why: String) -> NotKilled {
+        NotKilled {
+            text: why,
+            refusal: Some(Arc::new(refusal)),
+        }
+    }
+
+    /// Not known to have been killed, for a reason that is words alone.
+    pub(crate) fn in_words(text: String) -> NotKilled {
+        NotKilled { text, refusal: None }
+    }
+
+    /// Words how the look at `pid` (`None`: not known), which `at` says what it is, went, as the outcome
+    /// of its teardown, with the refusal, if there is one, ahead of the look's failures. A look that
+    /// ended is worded by its [`Settlement`]; a child seen running (left running, or with its place or
+    /// its leaf's subtree unreadable) is worded as handed back if `disposition` says the caller hands
+    /// it back, and as left otherwise; no other look depends on it.
+    pub(crate) fn word(
+        &self,
+        pid: impl Into<Option<u32>>,
+        at: LookedAt,
+        disposition: Disposition,
+        look: FrontLook,
+    ) -> TeardownOutcome {
+        let pid = pid.into();
+        let why = &self.text;
+        // The clause's subject, and its whole line for a child left running.
+        let (subject, running) = match at {
+            LookedAt::Front => {
+                let front = crate::elevation::front::front_named(pid);
+                let running = match disposition {
+                    Disposition::Leave => format!(
+                        "{front} is left running and unreaped: {why}, and a kill of the front would orphan \
+                         the elevated program"
+                    ),
+                    Disposition::HandBack => format!(
+                        "{front} is running and unreaped: {why}, and a kill of the front would orphan \
+                         the elevated program{}",
+                        Disposition::HandBack.suffix(true)
+                    ),
+                };
+                (front, running)
+            }
+            LookedAt::Child => {
+                let child = child_named(pid);
+                let subject = match &self.refusal {
+                    Some(_) => format!("{child} {}", kill_refused(why)),
+                    None => format!("the tree's kill is not known to have reached {child} ({why})"),
+                };
+                // Still running: the caller that leaves it says so, and that nothing reaps it.
+                let running = match disposition {
+                    Disposition::Leave => format!("{subject}{LEAVING_RUNNING}"),
+                    Disposition::HandBack => format!("{subject}{}", Disposition::HandBack.suffix(true)),
+                };
+                (subject, running)
+            }
+        };
+        let named = match at {
+            LookedAt::Front => subject.clone(),
+            LookedAt::Child => child_named(pid),
+        };
+        // A child seen running whose reach cannot be read: it is not known whether the cgroup kill ended it.
+        let unreadable = |cause: String| match disposition {
+            Disposition::Leave => {
+                format!("{named} is left unreaped: {cause}, so it is not known whether the cgroup kill ended it")
+            }
+            Disposition::HandBack => format!(
+                "{named} is running and unreaped: {cause}, so it is not known whether the cgroup kill \
+                 ended it{}",
+                Disposition::HandBack.suffix(true)
+            ),
+        };
+        let FrontLook { fate, look } = look;
+        let left = |warn: String| TeardownOutcome::new(fate, Wording::Uncollected(warn));
+        let torn = match look {
+            LookOutcome::Ended(settlement) => {
+                let mut torn = TeardownOutcome::new(fate, settlement.wording(&subject, None, Some(disposition)))
+                    .failing(settlement.failure());
+                // A look after a refused kill keeps what it found, for the caller that words the root.
+                if self.refusal.is_some() {
+                    torn.refused_look = Some(Box::new(settlement));
+                }
+                torn
+            }
+            LookOutcome::LeftRunning => left(running),
+            LookOutcome::PlaceUnreadable(e) => left(unreadable(format!(
+                "where it is cannot be read ({})",
+                crate::error::Report(&e)
+            )))
+            .failing([Arc::new(e.with_note(&format!("where {named} is cannot be read")))]),
+            LookOutcome::SubtreeUnreadable(e) => left(unreadable(format!(
+                "its leaf's subtree cannot be read ({})",
+                crate::error::Report(&e)
+            )))
+            .failing([Arc::new(
+                e.with_note(&format!("the subtree of {named}'s leaf cannot be read")),
+            )]),
+        };
+        torn.failing_first(self.refusal.clone())
     }
 }
 
@@ -248,12 +377,6 @@ impl TeardownOutcome {
         }
     }
 
-    /// A teardown that left the child uncollected; `warn` says so.
-    #[cfg(unix)]
-    pub(crate) fn left_uncollected(fate: ChildFate, warn: String) -> TeardownOutcome {
-        TeardownOutcome::new(fate, Wording::Uncollected(warn))
-    }
-
     /// The outcome of a child whose fate is `fate`, and which `said` says what became of.
     pub(crate) fn new(fate: ChildFate, said: Wording) -> TeardownOutcome {
         TeardownOutcome {
@@ -272,7 +395,6 @@ impl TeardownOutcome {
     }
 
     /// This outcome, with `failure`, one that happened before the teardown's own, ahead of them.
-    #[cfg(unix)]
     pub(crate) fn failing_first(mut self, failure: Option<Arc<Error>>) -> TeardownOutcome {
         self.failures.splice(0..0, failure);
         self
@@ -414,9 +536,10 @@ pub(crate) enum RootKill {
     /// The root's exit is already recorded (`exit_seen`): the zombie is consumed at drop, and nothing
     /// was sent or is pending.
     Reaped,
-    /// The root's kill was refused. One look settled the root (it is still running, or gone), unless
-    /// a tree kill through [`Kill::tree`] reached it: its reap is then pending, as after a sent kill,
-    /// and the root may be a zombie still.
+    /// The root's kill was refused, and one look settled the root (it is still running, or gone); or
+    /// the root was sent no kill of its own because its tree's kill ended it
+    /// ([`begin_reap_after_tree_kill`](OwnedChild::begin_reap_after_tree_kill)): its reap is then
+    /// pending, and the root may be a zombie still.
     Refused,
 }
 
@@ -511,12 +634,7 @@ impl OwnedChild {
     ///
     /// Returns the child's fate, and what to say of how it went (the outcome's clause). It
     /// logs nothing but that slow-teardown warn.
-    pub(crate) fn tear_down(
-        &self,
-        id: Option<ProcessId>,
-        kill: Kill<'_>,
-        warn_after: Option<Duration>,
-    ) -> TeardownOutcome {
+    pub(crate) fn tear_down(&self, id: Option<ProcessId>, kill: Kill, warn_after: Option<Duration>) -> TeardownOutcome {
         self.tear_down_between(id, kill, warn_after, |_| false)
     }
 
@@ -530,7 +648,7 @@ impl OwnedChild {
     pub(crate) fn tear_down_between(
         &self,
         id: Option<ProcessId>,
-        kill: Kill<'_>,
+        kill: Kill,
         warn_after: Option<Duration>,
         between: impl FnOnce(RootKill) -> bool,
     ) -> TeardownOutcome {
@@ -558,10 +676,10 @@ impl OwnedChild {
     pub(crate) fn begin_tear_down(
         &self,
         id: Option<ProcessId>,
-        kill: Kill<'_>,
+        kill: Kill,
         warn_after: Option<Duration>,
     ) -> BeginOutcome<TeardownOutcome, TeardownWait> {
-        let Kill { disposition, tree } = kill;
+        let Kill { disposition } = kill;
         #[cfg(test)]
         super::seams::note_root_teardown();
         match self.signal(Sig::Kill) {
@@ -584,30 +702,7 @@ impl OwnedChild {
                 }
                 BeginOutcome::Wait(wait)
             }
-            Err(refused) => {
-                let reached = tree.map(|tree| tree.reached(self));
-                // Only logged: the look words the kill's refusal, and an unreadable reach changes no outcome.
-                if let Some(Err(unread)) = &reached {
-                    log::debug!(
-                        "{}: whether the tree kill reached it cannot be read ({}); looking as after a refused kill",
-                        child_named(self.pid()),
-                        crate::error::Report(unread)
-                    );
-                }
-                match reached {
-                    // The tree's kill reached it, and is asynchronous: one look would race it. Its exit
-                    // follows, so the reap is the wait that kill bounds.
-                    Some(Ok(true)) => BeginOutcome::Wait(self.begin_reap_after_tree_kill(
-                        id,
-                        self.teardown_subject(),
-                        disposition,
-                        warn_after,
-                    )),
-                    // No tree kill, one that missed the child, or one whose reach cannot be read: nothing
-                    // is shown to be ending it.
-                    _ => BeginOutcome::Done(self.look_after_refused_kill(id, refused, disposition)),
-                }
-            }
+            Err(refused) => BeginOutcome::Done(self.look_after_refused_kill(id, refused, disposition)),
         }
     }
 
@@ -615,10 +710,6 @@ impl OwnedChild {
     /// wait, so it is always pending. `subject` is what the clause calls the child:
     /// [`teardown_subject`](Self::teardown_subject) for a plain child, and the elevation front's
     /// name for a front. `warn_after` is as for [`tear_down`](Self::tear_down).
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only a Unix teardown reaps a front a tree kill ended")
-    )]
     pub(crate) fn begin_reap_after_tree_kill(
         &self,
         id: Option<ProcessId>,
@@ -636,7 +727,8 @@ impl OwnedChild {
         format!("teardown of {}", child_named(self.pid()))
     }
 
-    /// The one look after a kill that failed with `refused`, never a wait. `id` is the child's
+    /// The one look after a kill that failed with `refused` ([`look_at_front`](Self::look_at_front),
+    /// with no kill to wait on), worded as a plain child's ([`NotKilled::word`]). `id` is the child's
     /// identity, if the caller read one. A look that ended is also
     /// [`refused_look`](TeardownOutcome::refused_look).
     pub(crate) fn look_after_refused_kill(
@@ -645,36 +737,27 @@ impl OwnedChild {
         refused: Error,
         disposition: Disposition,
     ) -> TeardownOutcome {
-        // A child reaped elsewhere is read from the typed outcome, so it is `Gone` on every OS.
-        let settlement = Settlement::new(self.wait(Some(crate::wait::now())), false);
         let refused_kind = refusal_kind(&refused);
-        let subject = format!(
-            "{} {}",
-            child_named(self.pid()),
-            kill_refused(&crate::error::Report(&refused))
-        );
-        // Still running: the caller that leaves it says so, and that nothing reaps it.
-        let running = match disposition {
-            Disposition::Leave => format!("{subject}{LEAVING_RUNNING}"),
-            Disposition::HandBack => format!("{subject}{}", Disposition::HandBack.suffix(true)),
+        let why = NotKilled {
+            text: crate::error::Report(&refused).to_string(),
+            refusal: Some(Arc::new(refused.in_step("killing the child"))),
         };
-        let mut torn = TeardownOutcome::of_settlement(&settlement, id, &subject, Some(&running), disposition);
-        torn.refused_look = settlement.ended().then(|| Box::new(settlement));
+        let mut torn = why.word(
+            self.pid(),
+            LookedAt::Child,
+            disposition,
+            self.look_at_front(id, Ok(None), None),
+        );
         torn.refused = Some(refused_kind);
-        // The refusal first: it is what the failed wait (if any, in `of_settlement`) followed.
-        torn.failures.insert(0, Arc::new(refused.in_step("killing the child")));
         torn
     }
 
-    /// Looks at the elevation front this handle is, sending it nothing. A front that has exited is
-    /// reaped. One that has not is waited for if `reach` says its place is where a kill landed, and
-    /// otherwise left. `reach`: `Ok(None)` is no such kill, so a running front is always left;
-    /// `Err`: the subtree that kill went through could not be read, so whether it reached the front
-    /// is not known. `id` and `warn_after` are as for [`tear_down`](Self::tear_down).
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "no Windows teardown looks at a front through this yet")
-    )]
+    /// Looks once at the child this handle is, sending it nothing: an elevation front, or a child no
+    /// kill ended. One that has exited is reaped. One that has not is waited for if `reach` says its
+    /// place is where a kill landed, and otherwise left. `reach`: `Ok(None)` is no such kill, so a
+    /// running child is always left; `Err`: the subtree that kill went through could not be read, so
+    /// whether it reached the child is not known. `id` and `warn_after` are as for
+    /// [`tear_down`](Self::tear_down).
     pub(crate) fn look_at_front(
         &self,
         id: Option<ProcessId>,
@@ -690,10 +773,6 @@ impl OwnedChild {
     /// The first half of [`look_at_front`](Self::look_at_front), which never blocks:
     /// [`Done`](BeginOutcome::Done) unless the look finds the front dying, when the pending
     /// [`FrontWait`] is the wait that ends it.
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "no Windows teardown looks at a front through this yet")
-    )]
     pub(crate) fn begin_look_at_front(
         &self,
         id: Option<ProcessId>,

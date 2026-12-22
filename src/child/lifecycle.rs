@@ -177,7 +177,7 @@ impl Settlement {
 /// choose: its clause is a warn, so a clause that is not cannot be built for it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Wording {
-    /// Reaped by this process, or shown reaped elsewhere.
+    /// Reaped by this process, or shown reaped elsewhere; on Windows also ended by its job's close.
     Collected(log::Level, String),
     /// Still this process's: neither reaped by it nor shown reaped elsewhere; the text is a warn.
     Uncollected(String),

@@ -286,7 +286,7 @@ impl TeardownCaller {
 /// one look at it. The mechanism's kill decides on [`look`](Self::look), the same look the report
 /// is worded from.
 #[cfg(unix)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct DropView {
     /// The caller's name, prefixing its log lines.
     pub(crate) caller: TeardownCaller,
@@ -385,6 +385,22 @@ impl DropView {
         self.root.clone()
     }
 
+    /// Takes in the kill the mechanism skipped: the root is as the read that stopped the kill found it,
+    /// which is this view's own look, or the check right before the send. The `debug` record is all it
+    /// logs: the caller's one report says what the skip left undone. A reaped root's skip is the drop's
+    /// warn, and an unsettled root's is part of its state's.
+    pub(crate) fn take_skip(&mut self, skip: &Skip) {
+        self.root = skip.why.root_state();
+        let action = &skip.action;
+        let why = self.why_number_untrusted();
+        let (label, this) = (self.caller.label(), self.caller.this_event());
+        if self.tree_killed {
+            log::debug!("{label}: {why} and this handle already killed the tree, so {this} does not {action}");
+        } else if !matches!(self.root, RootState::Reaped) {
+            log::debug!("{label}: {why}, so {this} does not {action}");
+        }
+    }
+
     /// Why the root's number may not be trusted, for a log line or a note, with the error of a handle
     /// that could not say after it.
     pub(crate) fn why_number_untrusted(&self) -> String {
@@ -422,7 +438,7 @@ pub(crate) struct TreeKilled {
     reached: std::sync::Mutex<Vec<crate::identity::ProcessId>>,
 }
 
-/// The record that the root does not run: one flag, set and never cleared, shared by the tree
+/// The record that the root does not run: set and never cleared, shared by the tree
 /// ([`TreeKilled::root_ended`]) and the handle that sends the root its kill
 /// ([`OwnedChild`](crate::child::owned::OwnedChild)). The handle writes it at its one send of `SIGKILL`,
 /// when that send made the root's exit certain, so every caller that kills the root through it is
@@ -619,16 +635,50 @@ impl TreeKilled {
         KillClaim::Claimed(ClaimedKill(self))
     }
 
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only the Unix drop reads the state outside a kill")
-    )]
     pub(crate) fn status(&self) -> TreeStatus {
         match self.lock().state.vouching {
             Vouching::Never => TreeStatus::NotKilled,
             Vouching::Killed => TreeStatus::Killed,
             Vouching::Unvouched(kind) => TreeStatus::Unvouched(kind),
         }
+    }
+
+    /// What a drop says of the tree once its kill answered `answer`: what is left, or a tree it cannot
+    /// vouch for; `None` when nothing is. `unwalked`: what the kill killed over a walk not made.
+    pub(crate) fn left_for_drop(
+        &self,
+        answer: Result<(), Error>,
+        unwalked: Option<&crate::containment::UnwalkedKill>,
+    ) -> Option<TreeLeft> {
+        let (left, failure) = match answer {
+            Err(left) => (crate::error::Report(&left).to_string(), Some(left)),
+            Ok(()) => match self.status() {
+                TreeStatus::Unvouched(kind) => (kind.drop_text(), None),
+                TreeStatus::NotKilled | TreeStatus::Killed => return None,
+            },
+        };
+        let mut killed = Vec::new();
+        if let Some(unwalked) = unwalked {
+            if !unwalked.members.is_empty() {
+                let pids: Vec<String> = unwalked.members.iter().map(|id| id.pid().to_string()).collect();
+                killed.push(format!(
+                    "the members this handle held were killed by identity (pid {})",
+                    pids.join(", ")
+                ));
+            }
+            if unwalked.root {
+                killed.push("the root is killed regardless, so its other descendants may be orphaned".to_owned());
+            }
+        }
+        let after = if killed.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", killed.join(", and "))
+        };
+        Some(TreeLeft {
+            text: format!("contained-tree teardown did not fully succeed: {left}{after}"),
+            failure,
+        })
     }
 
     #[cfg(test)]
@@ -673,11 +723,6 @@ impl TreeKilled {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Whether the tree holds members: what a refused kill left, or a `SIGTERM` walk reached.
-    pub(crate) fn holds_members(&self) -> bool {
-        !self.lock().state.held.is_empty()
     }
 
     /// Holds `members`, which a `SIGTERM` walk found and reached, as members a later kill answers first
@@ -805,10 +850,6 @@ impl From<Error> for Unkilled {
 
 /// What a handle knows of its tree ([`TreeKilled::status`]), read without sending anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(unix),
-    allow(dead_code, reason = "only the Unix drop reads the state outside a kill")
-)]
 pub(crate) enum TreeStatus {
     /// Not killed by this handle, or killed and seen running on. A tree that drained with no kill is
     /// here too: a drain kills nothing, and what it showed of the root is
@@ -887,7 +928,7 @@ impl UnvouchedKind {
 
     /// The drop's warn for a settlement over a tree it cannot vouch for: a kind that came of a skipped
     /// kill says so.
-    fn drop_text(self) -> String {
+    pub(crate) fn drop_text(self) -> String {
         match self {
             UnvouchedKind::HeldMembersGone | UnvouchedKind::Earlier => {
                 format!("the drop skipped the kill, and {}", self.unvouched_text())
@@ -938,9 +979,10 @@ pub(crate) enum TreeKillOutcome {
     /// A `TreeWalk` walk could not be made (the snapshot could not be taken, or the root exists but
     /// could not be queried), so the walk killed NOTHING, the root included: killing the root anyway
     /// would reparent its descendants out of the ppid walk, so a retry could no longer find them. The
-    /// error says why. The settlement kills the members the tree holds by identity, unless a `Child`
-    /// keeps them for a walk from its running root ([`Keeping`]). Every other failure is a kill that was attempted, a `TreeWalk`'s
-    /// [`Error::MemberNotKilled`] included.
+    /// error says why. Where no walk from the root can follow ([`Keeping::Nothing`]), the tree's kill
+    /// ([`Tree::kill`](crate::containment::Tree::kill)) kills the root through its handle and the
+    /// settlement the members the tree holds by identity. Every other failure is a kill that was
+    /// attempted, a `TreeWalk`'s [`Error::MemberNotKilled`] included.
     Unwalked(Error),
     /// A `TreeWalk` walk found its root gone, or holding its pid no longer, or (Unix) exited and not
     /// yet reaped: its children were reparented at its exit, so there is no tree to
@@ -988,17 +1030,17 @@ pub(crate) enum TreeKillOutcome {
     SkippedHolders(Option<Result<(), Error>>),
 }
 
-/// What a `kill_tree` call's settlement keeps for the walk that may follow it
-/// ([`TreeKilled::settle_for_kill_tree`]): a fact of the caller, read from the root's own handle. It
-/// decides only a walk that was not made ([`TreeKillOutcome::Unwalked`]).
+/// What a kill's settlement keeps for the walk that may follow it
+/// ([`TreeKilled::settle_for_kill_tree`]), by whether a walk from the root can follow. It decides only
+/// a walk that was not made ([`TreeKillOutcome::Unwalked`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keeping {
-    /// The handle sees the root running (or cannot say it has exited), so a later `kill_tree` walks from
-    /// it and reaches the held members, and what they forked since, below it: the walk not made kills
-    /// nothing, the held members included, and answers its own error.
+    /// A walk from the root can follow (the root runs, or the look cannot say it has exited), and it
+    /// reaches the held members, and what they forked since, below it: the walk not made kills nothing,
+    /// the root and the held members included, and answers its own error.
     ForWalkFromRunningRoot,
-    /// Nothing is kept for such a walk: the handle sees the root exited (no walk reaches anything), the
-    /// caller is a foreign `Process`, or the call is a drop. The held members are killed by identity.
+    /// No walk from the root can follow, so nothing reaches what is not killed now: the held members are
+    /// killed by identity.
     Nothing,
 }
 
@@ -1113,11 +1155,11 @@ impl TreeKillOutcome {
         })
     }
 
-    /// What the kill skipped, as an action, when it was skipped.
+    /// The skip of a kill that was skipped.
     #[cfg(unix)]
-    pub(crate) fn skipped(&self) -> Option<&str> {
+    pub(crate) fn skipped(&self) -> Option<&Skip> {
         match self {
-            TreeKillOutcome::Skipped(skip) => Some(&skip.action),
+            TreeKillOutcome::Skipped(skip) => Some(skip),
             TreeKillOutcome::Ran(_)
             | TreeKillOutcome::SkippedHolders(_)
             | TreeKillOutcome::Answered(_)
@@ -1128,40 +1170,16 @@ impl TreeKillOutcome {
         }
     }
 
-    /// What a drop did not do, because the root's number is untrusted and this handle had not already
-    /// killed the tree: the tree it names may outlive the drop.
-    #[cfg(unix)]
-    pub(crate) fn left_undone(&self, view: &DropView) -> Option<String> {
-        self.skipped().filter(|_| !view.tree_killed).map(str::to_owned)
-    }
-
     /// Why and what a skipped kill left undone, for a cleanup's note.
     #[cfg(unix)]
     pub(crate) fn skip_note(&self, view: &DropView) -> Option<String> {
-        self.skipped().map(|action| {
+        self.skipped().map(|skip| {
             format!(
-                "{}, so its number may name another process, and the kill would {action}",
-                view.why_number_untrusted()
+                "{}, so its number may name another process, and the kill would {}",
+                view.why_number_untrusted(),
+                skip.action
             )
         })
-    }
-
-    /// A drop's or a cleanup's `debug` record of a kill the mechanism skipped, which logs nothing
-    /// above that: the caller's one report says what the skip left undone. A reaped root's skip is
-    /// the drop's warn, and an unsettled root's is part of its state's.
-    #[cfg(unix)]
-    pub(crate) fn log_skip(&self, view: &DropView) {
-        let TreeKillOutcome::Skipped(skip) = self else {
-            return;
-        };
-        // The drop's own look at the root words it, as its warn does.
-        let why = view.why_number_untrusted();
-        let (label, this, action) = (view.caller.label(), view.caller.this_event(), &skip.action);
-        if view.tree_killed {
-            log::debug!("{label}: {why} and this handle already killed the tree, so {this} does not {action}");
-        } else if !matches!(view.root, RootState::Reaped) {
-            log::debug!("{label}: {why}, so {this} does not {action}");
-        }
     }
 }
 
@@ -1274,10 +1292,10 @@ impl TreeKilled {
     ///
     /// A `Child`'s `kill_tree` reads `root_ended` from the tree's own kill
     /// ([`Tree::kill`](crate::containment::Tree::kill)): the mechanism's kill reached the root. A
-    /// walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) kills nothing: ending the root would
-    /// reparent its descendants out of a retry's walk, so the root stays. A foreign `Process`'s sweep
-    /// reads it from its walk, and a drop or a failed spawn's cleanup from the fate of the root kill
-    /// it made after the walk. The held members are killed by
+    /// walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) that a walk can follow kills nothing:
+    /// ending the root would reparent its descendants out of a retry's walk, so the root stays. A
+    /// foreign `Process`'s sweep reads it from its walk, and a failed spawn's cleanup from the fate of
+    /// the root kill it made after the walk. The held members are killed by
     /// identity, whichever the caller and whether the walk was made: a walk reaches only what is
     /// still under the root, and a member the handle holds may not be (a kill's refusal left it, or
     /// its parent or the root exited). The one exception is made before `settle`, by
@@ -1292,6 +1310,7 @@ impl TreeKilled {
     /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that holds
     /// anything else (a refused kill's leftovers, members of a separate `terminate_tree` or of an
     /// incomplete walk, an unvouched state) is not vouched: the answer is the held members' own.
+    #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip or failed spawn settles alone"))]
     pub(crate) fn settle(
         &self,
         mechanism: Option<&Mechanism>,
@@ -1302,9 +1321,10 @@ impl TreeKilled {
     }
 
     /// [`settle`](Self::settle), with `root_left`: the root's own kill through its handle, which a walk that
-    /// found no root ([`TreeKillOutcome::NoRoot`]) made, failed with this error, so the root may run. It is
-    /// something left running: the tree is not vouched for, even where the call's own walk listed it, and
-    /// the answer names the root beside what the walk came to.
+    /// found no root ([`TreeKillOutcome::NoRoot`]) or was not made ([`TreeKillOutcome::Unwalked`]) made,
+    /// failed with this error, so the root may run. It is something left running: the tree is not vouched
+    /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
+    /// came to.
     fn settle_with_root(
         &self,
         mechanism: Option<&Mechanism>,
@@ -1313,8 +1333,8 @@ impl TreeKilled {
         root_left: Option<Error>,
     ) -> Settled {
         debug_assert!(
-            root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..)),
-            "only a walk with no root kills the root through its handle"
+            root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_)),
+            "only a walk with no root, or one not made, kills the root through its handle"
         );
         let mut locked = self.lock();
         let state = &mut locked.state;
@@ -1462,46 +1482,10 @@ impl TreeKilled {
                 .map(|answer| answer.map(drop)),
         }
     }
-
-    /// [`settle`](Self::settle) for a drop: what is left when the tree is not settled, the text of the
-    /// drop's warn (worded here and only when it will be logged) and the error, if the settlement's
-    /// was one.
-    pub(crate) fn settle_for_drop(
-        &self,
-        mechanism: Option<&Mechanism>,
-        outcome: impl Into<TreeKillOutcome>,
-        root_ended: bool,
-    ) -> Option<TreeLeft> {
-        let outcome = outcome.into();
-        // A drop cannot retry a walk that was not made.
-        let unwalked = matches!(outcome, TreeKillOutcome::Unwalked(_));
-        let settled = self.settle(mechanism, outcome, root_ended);
-        let (left, failure) = match settled.answer {
-            Err(left) => (crate::error::Report(&left).to_string(), Some(left)),
-            Ok(SettleOutcome::Unvouched { kind }) => (kind.drop_text(), None),
-            Ok(SettleOutcome::Killed | SettleOutcome::Skipped { .. }) => return None,
-        };
-        let after = match (unwalked, &settled.killed_again[..]) {
-            (false, _) => String::new(),
-            (true, []) => "; the root is killed regardless, so its other descendants may be orphaned".to_owned(),
-            (true, killed) => {
-                let pids: Vec<String> = killed.iter().map(|id| id.pid().to_string()).collect();
-                format!(
-                    "; the members this handle held were killed by identity (pid {}), and the root is killed \
-                     regardless, so its other descendants may be orphaned",
-                    pids.join(", ")
-                )
-            }
-        };
-        Some(TreeLeft {
-            text: format!("contained-tree teardown did not fully succeed: {left}{after}"),
-            failure,
-        })
-    }
 }
 
 /// What a drop or a failed run's teardown found left of its contained tree
-/// ([`TreeKilled::settle_for_drop`]).
+/// ([`TreeKilled::left_for_drop`]).
 pub(crate) struct TreeLeft {
     /// The text of the teardown's warn.
     pub(crate) text: String,

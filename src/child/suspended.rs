@@ -296,10 +296,10 @@ impl SuspendedChild {
     /// [`Error::MayHaveStarted`], and the child has been reaped. `Ok` means the `execve` happened, or
     /// the child was killed right before it, which then shows in [`Child::wait`].
     ///
-    /// If the kill is refused and the child still runs, `unreaped` depends on the arm. After a failed
-    /// release it is `None`: the child is left and warned, with `fate` `Running`, since its initial
-    /// thread may stay frozen and waiting for it could block for ever. After a successful release
-    /// (the disarm refusal) it is `Some`: the child is handed back to settle.
+    /// `unreaped` is `None`, unless the job's kill ended the child but the wait for its exit failed (Windows, the
+    /// disarm refusal): then it is `Some`, uncollected. A child whose kill is refused and that still runs is left and
+    /// warned, with `fate` `Running`, since its initial thread may stay frozen and waiting for it could block for ever.
+    /// A refused job kill (Windows) does not leave it running: the job's close ends it, with `fate` `Killed`.
     pub fn resume(self) -> Result<Child, Error> {
         let SuspendedChild {
             mut child,

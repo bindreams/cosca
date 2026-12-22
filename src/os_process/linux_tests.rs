@@ -325,7 +325,6 @@ fn a_pidless_linux_child_is_signalled_and_reaped_through_its_pidfd() {
         None,
         Kill {
             disposition: Disposition::Leave,
-            tree: None,
         },
         None,
     );

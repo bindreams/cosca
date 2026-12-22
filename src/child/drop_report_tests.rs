@@ -329,6 +329,55 @@ fn finish_elevated_names_the_root_the_first_walk_saw_running_when_the_early_tree
     drop(handed_back);
 }
 
+/// Linux (macOS answers a kill of a zombie with success): a real root of another user that has exited and is
+/// unreaped keeps its credentials, so the kernel refuses it the drop's kill. The drop reaps it and warns of no
+/// failed kill. A group's kill, sent by its number or through the root's pidfd, warns of nothing; a walk that found
+/// no root warns that it made no walk, as over any exited root, and says nothing of a refusal.
+///
+/// Mutants: the refusal is taken as a running root's, so the drop warns and leaves the zombie.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_drop_of_an_exited_root_of_another_user_reaps_it_and_reports_no_failed_kill(#[fixture(setuid)] _group: &Group) {
+    crate::log_capture::install();
+    for walk in [false, true] {
+        let (child, stdin) = crate::test_privilege::spawn_setuid_blocker_in(|cmd| {
+            if walk {
+                cmd.contain_with(ContainMode::TreeWalk);
+            } else {
+                crate::test_child::contain_without_cgroup(cmd);
+            }
+        });
+        let pid = child.pid();
+        drop(stdin);
+        crate::test_child::wait_until_zombie(pid);
+        assert_eq!(
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL
+            ),
+            Err(nix::errno::Errno::EPERM),
+            "control: the exited root refuses a kill"
+        );
+        let mark = crate::log_capture::mark();
+
+        drop(child);
+
+        assert!(
+            !crate::test_child::is_unreaped_child(pid),
+            "walk {walk}: the drop reaped it"
+        );
+        let warns = warns_since(mark, "");
+        if walk {
+            assert!(
+                matches!(warns.as_slice(), [warn] if warn.contains("no walk ran") && !warn.contains(&refusal())),
+                "{warns:?}"
+            );
+        } else {
+            assert!(warns.is_empty(), "{warns:?}");
+        }
+    }
+}
+
 /// A failed spawn's cleanup whose first tree kill left a member that refuses the kill, whose root
 /// kill ended the root without collecting its exit (so it is handed back and the drop's tree kill is
 /// made early), and whose early tree kill finds the member gone but its walk leaves the root, whose
@@ -394,9 +443,9 @@ fn finish_elevated_reports_an_early_tree_kill_that_ends_unvouched_after_a_member
     handed_back.wait();
 }
 
-/// A teardown whose walk left only the root, and whose root someone else had reaped when the
-/// teardown's kill of it came, does not vouch for the tree: the walk saw the root running. The
-/// teardown's own warn says so, and the tree is not marked killed.
+/// A teardown whose walk left only the root, and whose root someone else reaped after the walk's kill
+/// of it, does not vouch for the tree: the walk saw the root running. The teardown sends the root no
+/// kill of its own, its own warn says so, and the tree is not marked killed.
 ///
 /// Mutants: the root counts as ended only when this handle's own kill ended it (`Reaped`, `Killed`);
 /// the tree is marked killed; the teardown is silent.
@@ -408,12 +457,12 @@ fn a_walk_that_left_only_the_root_is_settled_by_a_root_someone_else_reaped() {
     let (mut child, writer) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Root);
     let exit = crate::test_child::ExitGuard::new(Some(writer), child.id().expect(crate::test_child::IDENTITY_READ));
     let mark = crate::log_capture::mark();
-    // The walk's send of the root's kill goes through this handle too: it is answered first, and the
-    // teardown's own kill is the refused one.
-    child.proc.script_over(|f| {
-        f.signals([Ok(crate::signal::Sent::Delivered), refused()]).reaps([
-            crate::os_process::fake::ReapAnswer::Foreign(crate::os_process::child::Foreign::Gone),
-        ])
+    // The walk's send of the root's kill goes through this handle: it is the only one.
+    let fake = child.proc.script_over(|f| {
+        f.signals([Ok(crate::signal::Sent::Delivered)])
+            .reaps([crate::os_process::fake::ReapAnswer::Foreign(
+                crate::os_process::child::Foreign::Gone,
+            )])
     });
 
     let torn = child.tear_down(
@@ -422,7 +471,8 @@ fn a_walk_that_left_only_the_root_is_settled_by_a_root_someone_else_reaped() {
     );
     child.kill_on_drop = false;
 
-    assert_eq!(torn.fate, crate::error::ChildFate::Gone);
+    assert_eq!(fake.signal_calls(), [crate::signal::Sig::Kill], "the walk's kill alone");
+    assert_eq!(torn.fate, crate::error::ChildFate::Killed);
     let warns = warns_since(mark, "");
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(warns[0].contains("could not be vouched for"), "{warns:?}");
@@ -519,6 +569,44 @@ fn finish_elevated_names_the_failure_of_the_look_after_a_refused_kill() {
     assert!(
         matches!(&**cleanup.iter().nth(1).expect("the failed look"), crate::error::Error::Io(e) if e.kind() == std::io::ErrorKind::Other),
         "{cleanup:?}"
+    );
+    handed_back.wait();
+}
+
+/// A failed spawn's cleanup over a front the rule saw exited: the walk's kill of it is refused, and nothing looks again
+/// whether it has exited.
+///
+/// Mutant: the root of the cleanup's tree kill reads its exit again, though the rule saw it.
+#[cfg(unix)]
+#[skuld::test]
+fn finish_elevated_does_not_look_again_at_a_front_the_rule_saw_exited() {
+    use crate::child::front_kill_tests::{cat, spawn_as};
+    use crate::elevation::{Backend, ElevatedVia};
+    use crate::os_process::child::{ExitRecord, PeekOutcome};
+    use crate::os_process::fake::{Answer, ReapAnswer};
+
+    let mut cmd = cat();
+    cmd.contain_with(ContainMode::TreeWalk);
+    // The marker would kill the root by its identity, not through the handle the script is over.
+    #[cfg(target_os = "macos")]
+    cmd.suppress_fd_marker();
+    let (mut child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+    let fake = child.proc.script_over(|f| {
+        f.peeks_always(|| Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default()))))
+            .signals([refused(), refused(), refused()])
+            .exits([Answer::Err(std::io::ErrorKind::InvalidData)])
+            .reaps([ReapAnswer::Err(std::io::ErrorKind::InvalidData)])
+    });
+
+    let failure = crate::child::spawn::finish_elevated(child, failed_write()).expect_err("the spawn fails");
+    let error = crate::error::Error::from(failure);
+    let (kills, looks) = (fake.signal_calls().len(), fake.looks());
+    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, stdin);
+
+    assert_eq!(
+        (kills, looks),
+        (2, 1),
+        "the walk's kill of the root and the root's own, and the one look of the wait for it"
     );
     handed_back.wait();
 }

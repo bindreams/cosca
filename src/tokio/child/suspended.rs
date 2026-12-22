@@ -149,8 +149,8 @@ impl SuspendedChild {
     /// A teardown needs a runtime, for its hop. Where it has none:
     ///
     /// - A refused disarm is torn down on the calling thread, as the child's drop would: the call
-    ///   blocks it until the child is reaped, and the error carries the teardown's real fate and the
-    ///   child it handed back.
+    ///   blocks it until a child the kill reached is reaped, and the error carries the teardown's real
+    ///   fate.
     /// - After a failed release, the task that was to run the teardown is dropped on the calling
     ///   thread, and the child it held is dropped as its handle's drop does.
     ///
@@ -167,9 +167,9 @@ impl SuspendedChild {
     /// this error too, on macOS only one that had already exited when the `SIGCONT` was sent: a kill
     /// still in flight may give `Ok`, and shows in [`Child::wait`]. On Windows the same error, with
     /// cause [`Error::Io`], is returned when the command had
-    /// `kill_on_drop(false)` and the job refused the disarm. A child whose kill is refused is left
-    /// and warned, with `unreaped` `None` after a failed release, and handed back after the disarm's
-    /// refusal, as for the sync [`SuspendedChild::resume`](crate::SuspendedChild::resume). The same
+    /// `kill_on_drop(false)` and the job refused the disarm. A child is handed back only when the
+    /// job's kill ended it but the wait for its exit failed, and a refused kill is as for the sync
+    /// [`SuspendedChild::resume`](crate::SuspendedChild::resume). The same
     /// error, with `fate` [`ChildFate::Unknown`], when a drop stood in for the teardown (see Runtime):
     /// its cause is still the release's (or the disarm's) failure, and the `cleanup` says that the
     /// teardown did not run.
@@ -215,7 +215,7 @@ impl SuspendedChild {
         };
         let torn_down = match Hop::enter(RESUME) {
             // No pool to hop to: the teardown blocks this thread, as the child's drop would, and
-            // reports the fate it found and the child it could not end.
+            // reports the fate it found.
             Err(_) => Ok(child.inner.tear_down_refused_commit()),
             Ok(hop) => {
                 // The disarm was refused, so the job still holds the child armed, whatever the

@@ -11,7 +11,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::Members;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
-use crate::containment::mechanism::{nothing_held, Contains, KillLeftOutcome};
+use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::treewalk::{Left, Listing};
@@ -37,12 +37,16 @@ pub(crate) struct FakeContains {
     unobserved: Vec<u32>,
     /// Whether its kill states that its walk was not made.
     unwalked: bool,
-    /// Whether its kill that leaves nothing running states that it did not reach the root.
-    misses_root: bool,
+    /// What its kill states of the root, where a row states it; else a stated answer reached no root, and a
+    /// kill that leaves nothing running reached it.
+    root_reach: Option<crate::containment::RootReach>,
     /// Windows: the members it states it names, and what it states it could not name or list
     /// ([`Contains::member_ids`]).
     #[cfg(windows)]
     members: StatedMembers,
+    /// Windows: whether closing it ends its members ([`Contains::close_ends_members`]).
+    #[cfg(windows)]
+    close_ends_members: bool,
     /// What each [`send_kill`](Contains::send_kill) answers, in order, once; a send past them is the
     /// kill that leaves nothing running.
     kill_answers: Mutex<VecDeque<TreeKillOutcome>>,
@@ -141,9 +145,11 @@ impl FakeContains {
             #[cfg(unix)]
             unobserved: Vec::new(),
             unwalked: false,
-            misses_root: false,
+            root_reach: None,
             #[cfg(windows)]
             members: StatedMembers::default(),
+            #[cfg(windows)]
+            close_ends_members: false,
             kill_answers: Mutex::default(),
             terminate_answers: Mutex::default(),
             sends: sends.clone(),
@@ -167,6 +173,13 @@ impl FakeContains {
     pub(crate) fn with_marker_edge(mut self, marker: crate::containment::fdmarker::Marker) -> FakeContains {
         debug_assert_eq!(self.kind, Containment::FdMarker, "a marker edge is a marker tree's");
         self.edge = Some(marker);
+        self
+    }
+
+    /// Windows: a mechanism whose close ends its members, as an armed job's does.
+    #[cfg(windows)]
+    pub(crate) fn ended_by_its_close(mut self) -> FakeContains {
+        self.close_ends_members = true;
         self
     }
 
@@ -227,7 +240,15 @@ impl FakeContains {
     /// A mechanism whose kill that leaves nothing running states that it did not reach the root, as a
     /// process group's does for a root that moved to another group.
     pub(crate) fn missing_the_root(mut self) -> FakeContains {
-        self.misses_root = true;
+        self.root_reach = Some(crate::containment::RootReach::NotReached);
+        self
+    }
+
+    /// A mechanism whose kill states that it cannot tell whether it reached the root, as a process
+    /// group's does when its listing after the send failed.
+    #[cfg(unix)]
+    pub(crate) fn unsure_of_the_root(mut self) -> FakeContains {
+        self.root_reach = Some(crate::containment::RootReach::Unknown);
         self
     }
 
@@ -268,8 +289,9 @@ impl Contains for FakeContains {
     }
 
     /// The next answer [`answering_kills`](FakeContains::answering_kills) stated, which reached no root,
-    /// else a kill that leaves nothing running, the root included unless
-    /// [`missing_the_root`](FakeContains::missing_the_root). Either states the members it reached.
+    /// else a kill that leaves nothing running, the root included; either reaches the root as a row
+    /// states it ([`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`). Either
+    /// states the members it reached.
     fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
         self.record("kill");
         if let Some(gate) = &self.gate {
@@ -281,7 +303,9 @@ impl Contains for FakeContains {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
         if let Some(answer) = stated {
-            return TreeKill::of(answer, &*self.kernel).reaching(self.killed.iter().copied());
+            return TreeKill::of(answer, &*self.kernel)
+                .reaching(self.killed.iter().copied())
+                .root_reach(self.root_reach.unwrap_or_default());
         }
         if self.unwalked {
             let error = crate::error::Error::Unassessable {
@@ -292,7 +316,7 @@ impl Contains for FakeContains {
         }
         let kill = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &*self.kernel)
             .reaching(self.killed.iter().copied())
-            .root_killed(!self.misses_root);
+            .root_reach(self.root_reach.unwrap_or(crate::containment::RootReach::Reached));
         #[cfg(unix)]
         let kill = self
             .unobserved
@@ -303,8 +327,9 @@ impl Contains for FakeContains {
 
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
         KillLeftOutcome {
+            result,
+            left: Vec::new(),
             killed: self.killed_again.clone(),
-            ..nothing_held(result)
         }
     }
 
@@ -370,6 +395,11 @@ impl Contains for FakeContains {
     fn disarm(&self) -> std::io::Result<()> {
         self.record("disarm");
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn close_ends_members(&self) -> bool {
+        self.close_ends_members
     }
 
     #[cfg(unix)]

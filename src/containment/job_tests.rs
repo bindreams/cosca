@@ -217,7 +217,7 @@ fn disarm_after_kill_tree_clears_kill_on_job_close() {
 /// Mutant: `Job::disarm` drops the error.
 #[skuld::test]
 fn a_refused_disarm_is_returned_as_an_io_error() {
-    let job = Job(crate::containment::windows::JobHandle::create_without_set_access_for_test());
+    let job = Job(crate::containment::windows::JobHandle::create_without_set_access_for_test(&[]));
 
     let err = job
         .disarm()

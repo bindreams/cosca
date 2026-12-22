@@ -57,8 +57,8 @@ Send>`, so the spawn body below the entry is not generic. The child's box owns i
 leaf, the placement probe's box, the macOS fd marker, the tree walk (`Walker`), the process group
 (`Group`) and the Job Object (`JobHandle`) each own a clone of the `Arc`: a tree outlives the box.
 A mechanism's `TreeKill` is built over its kernel, so the wait for the members it reached re-opens
-them through that kernel. The Job's drain takes the process list through its kernel. The Group's listing,
-the Job's listing and the drain's other reads still read the host. The
+them through that kernel. The Job's drain takes the process list through its kernel, and the Group's
+kill its listing. The Group's terminate, the Job's listing and the drain's other reads still read the host. The
 spawn's own reads ask it as `&dyn Kernel`. A foreign
 `Process`'s graceful call makes one kernel for the call and every read of it goes through that. A
 borrow, a `Box` and an `Arc` of a kernel are kernels, so the walks, which open one process per
@@ -207,9 +207,9 @@ In order:
      refused kill or a running elevation front, hands it back as `Unreaped`, in
      `Error::MayHaveStarted`: the Linux and macOS spawns do, and so does `finish_elevated`; the
      `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for
-     the async ones), and so does the Windows `kill_on_drop(false)` disarm refusal
-     (`Child::commit_kill_on_drop`). `SuspendedChild::resume` runs it too; `# Errors` there has the
-     split by arm.
+     the async ones). The Windows `kill_on_drop(false)` disarm refusal
+     (`Child::commit_kill_on_drop`) and `SuspendedChild::resume` run it too, and hand a child back
+     only when the job's kill ended it but the wait for its exit failed.
    - macOS children with no box are stated limits: one whose id was never read is left; one whose
      kqueue the kernel refused is killed through its unique id, its marker's holders swept, warned
      of and never waited on.

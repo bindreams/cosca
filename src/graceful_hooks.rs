@@ -14,8 +14,7 @@ pub(crate) enum HookPoint {
     BeforeReap,
     /// `graceful_shutdown`: after the grace ran out, before the escalation.
     BeforeEscalation,
-    /// The sync `Child`'s kill-on-drop teardown: after the root kill returned `Ok`, before the
-    /// blocking wait for the root.
+    /// The kill-on-drop teardown: after the kill that ended the root, before the wait for it.
     AfterDropKill,
     /// A tree call (`kill_tree`, `terminate_tree`, `graceful_shutdown_tree`), a drop, a failed
     /// spawn's cleanup: after its one look at the root, before anything is sent.

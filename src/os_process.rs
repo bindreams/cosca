@@ -59,6 +59,11 @@ pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
     fn os_handle(&self) -> child::OsHandle<'_>;
 }
 
+/// Whether `os` has exited, reaped or not: one look ([`OsProcess::exited`]), with no wait.
+pub(crate) fn has_exited(os: &dyn OsProcess) -> Result<bool, Error> {
+    Ok(matches!(os.exited()?, Exit::Exited))
+}
+
 /// The wait [`OsProcess::exit_wait`] makes: `Send`, so the asynchronous driver's future is.
 pub(crate) type ExitWait<'a> = Box<dyn drive::Waitable<Output = ()> + Send + 'a>;
 

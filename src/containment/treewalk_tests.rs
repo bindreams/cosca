@@ -1338,6 +1338,24 @@ fn hard_kill_of_a_root_it_may_read_but_not_terminate_is_an_error_naming_it() {
     assert!(child.is_running(), "a refused kill must leave the process running");
 }
 
+/// A root that exits as its kill is refused (a zombie of another user's keeps its credentials) is not left by the
+/// walk.
+///
+/// Mutant: the refusal is taken as a running root's.
+#[cfg(unix)]
+#[skuld::test]
+fn hard_kill_of_a_root_that_exits_as_it_refuses_the_kill_leaves_nothing() {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let held = child.proc.hold(child.pid());
+    let root = crate::test_support::exits_refusing::ExitsRefusing::new(&held, stdin);
+
+    super::hard_kill(&crate::identity::HostKernel, id, &root)
+        .outcome()
+        .into_result()
+        .expect("the root had exited");
+}
+
 /// A member the OS refuses the signal is left running, and `hard_kill`'s error carries the refusal's
 /// OS error, so a caller can tell it from one that could not be read. A setuid-root helper refuses
 /// the kill of its caller. Mutant: the refusal is flattened to text.

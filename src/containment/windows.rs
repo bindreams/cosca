@@ -149,13 +149,18 @@ impl JobHandle {
         unsafe { AssignProcessToJobObject(self.raw, HANDLE(process.cast())) }.map_err(win32_io_error)
     }
 
-    /// Test-only: an empty job reached through a handle without `JOB_OBJECT_SET_ATTRIBUTES`, so the
-    /// OS refuses `SetInformationJobObject` on it with `ERROR_ACCESS_DENIED`: a real refusal of
-    /// `disarm`, which a handle the crate made itself never gives.
-    pub(crate) fn create_without_set_access_for_test() -> JobHandle {
+    /// Test-only: a job holding the processes at `members`, reached through a handle without
+    /// `JOB_OBJECT_SET_ATTRIBUTES`, so the OS refuses `SetInformationJobObject` on it with
+    /// `ERROR_ACCESS_DENIED`: a real refusal of `disarm`, which a handle the crate made itself never
+    /// gives.
+    pub(crate) fn create_without_set_access_for_test(members: &[std::os::windows::io::RawHandle]) -> JobHandle {
         use windows::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 
-        JobHandle::create_empty_for_test().duplicate_with_access_for_test(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE)
+        let job = JobHandle::create_empty_for_test();
+        for &member in members {
+            job.assign_for_test(member).expect("assign the member to the job");
+        }
+        job.duplicate_with_access_for_test(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE)
     }
 
     /// Test-only: another handle to this job with only `access`: without `JOB_OBJECT_TERMINATE` the
@@ -437,14 +442,23 @@ impl JobHandle {
     }
 }
 
+/// Whether the job's kill, which answered `sent`, reached the root: a process cannot leave its job.
+fn root_reach(sent: &crate::containment::dispatch::TreeKillOutcome) -> crate::containment::RootReach {
+    use crate::containment::RootReach;
+    match sent {
+        crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) => RootReach::Reached,
+        _ => RootReach::NotReached,
+    }
+}
+
 impl crate::containment::Contains for JobHandle {
     /// `Ok` says the job was told to terminate every member, however it was spawned (see
     /// [`hard_kill`](JobHandle::hard_kill)). See [`list_members`](JobHandle::list_members) for what
-    /// is named and why. A process cannot leave its job, so a kill that landed reached the root.
+    /// is named and why.
     fn kill(&self, root: Option<&dyn crate::containment::Root>) -> crate::containment::TreeKill<'_> {
         let (members, unobserved) = self.list_members(root.map(crate::containment::Root::pid));
         let sent = self.bare_kill();
-        let landed = matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())));
+        let reach = root_reach(&sent);
         crate::containment::TreeKill::listed(
             sent,
             members,
@@ -452,15 +466,14 @@ impl crate::containment::Contains for JobHandle {
             crate::containment::drain_edge::DrainEdge::Job(self),
             &*self.kernel,
         )
-        .root_killed(landed)
+        .root_reach(reach)
     }
 
-    /// The bare `TerminateJobObject`: no member is listed, for a caller that waits for none. A process
-    /// cannot leave its job, so a kill that landed reached the root.
+    /// The bare `TerminateJobObject`: no member is listed, for a caller that waits for none.
     fn send_kill(&self, _root: Option<&dyn crate::containment::Root>) -> crate::containment::TreeKill<'_> {
         let sent = self.bare_kill();
-        let landed = matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())));
-        crate::containment::TreeKill::of(sent, &*self.kernel).root_killed(landed)
+        let reach = root_reach(&sent);
+        crate::containment::TreeKill::of(sent, &*self.kernel).root_reach(reach)
     }
 
     /// The job's own listing, the root left out; each member it could not name, worded for a send. A pid
@@ -507,6 +520,10 @@ impl crate::containment::Contains for JobHandle {
     /// Clears `KILL_ON_JOB_CLOSE` (see [`disarm`](JobHandle::disarm)).
     fn disarm(&self) -> io::Result<()> {
         JobHandle::disarm(self)
+    }
+
+    fn close_ends_members(&self) -> bool {
+        true
     }
 }
 

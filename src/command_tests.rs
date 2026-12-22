@@ -561,6 +561,67 @@ fn a_failure_after_the_spawn_hands_back_a_child_whose_kill_is_refused(
     assert!(status.success(), "the helper exits on EOF: {status:?}");
 }
 
+/// Windows: a run-to-completion helper that fails after its spawn, and whose job's kill is refused, does not
+/// hand the child back: the job closes with the helper's handle and ends it. The error says it was killed and
+/// holds the refusal, and one warn says both.
+///
+/// Mutants: the child is handed back as running; the job stays open, so the child runs to its end once its stdin
+/// closes; the warn omits the job's close, or says the refusal twice.
+#[cfg(windows)]
+#[skuld::test]
+fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_the_child() {
+    use crate::containment::{Mechanism, Tree};
+    use crate::test_frozen::{Remote, RELEASED_EXIT_CODE};
+    use windows::Win32::System::SystemServices::JOB_OBJECT_QUERY;
+
+    crate::log_capture::install();
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["cmd.exe", "/d", "/c", &format!("more >nul & exit {RELEASED_EXIT_CODE}")]);
+    cmd.stdin(stdin).expect("set stdin");
+    cmd.stdout(crate::Stdio::null()).expect("set stdout");
+    cmd.contain();
+    let mut child = cmd.spawn().expect("spawn");
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    // The child's own job, through a handle the OS refuses `TerminateJobObject` on.
+    let refusing = child
+        .tree
+        .job_for_test()
+        .expect("a job")
+        .duplicate_with_access_for_test(JOB_OBJECT_QUERY);
+    child.tree = Tree::contained(Mechanism::Job(refusing));
+    // Opened while `child` holds the process, so the pid names nothing else.
+    let remote = Remote::open(id.pid());
+    let mark = crate::log_capture::mark();
+
+    let error = super::after_the_spawn(crate::error::Error::Io(std::io::Error::other("pump")), child);
+
+    let crate::error::Error::MayHaveStarted { cleanup, .. } = &error else {
+        panic!("expected MayHaveStarted, got {error:?}");
+    };
+    let cleanup = cleanup.clone().expect("the refused kill is in the cleanup");
+    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
+    assert_eq!(fate, crate::error::ChildFate::Killed);
+    assert!(handed_back.is_none(), "a child the job's close ends was handed back");
+    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert_eq!(crate::error::first_os_code(&**cleanup.first()), Some(5), "{cleanup:?}");
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    let ends = format!("the job's close ends child {}", id.pid());
+    assert!(warns[0].contains(&ends), "{warns:?}");
+    let refusal = crate::error::Report(&**cleanup.first()).to_string();
+    assert_eq!(warns[0].matches(&refusal).count(), 1, "{refusal:?} in {warns:?}");
+
+    // Closes the child's stdin: a close that killed nothing lets it run to its end.
+    drop(handed_back);
+    remote.wait_for_death();
+    assert_ne!(
+        remote.exit_code(),
+        RELEASED_EXIT_CODE as u32,
+        "the job's close must end the child"
+    );
+}
+
 // A run-to-completion helper that fails after its spawn =====
 
 /// The answer of a run-to-completion helper that failed after its spawn: the program may have
