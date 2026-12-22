@@ -15,7 +15,7 @@ use rustix::process::{Pid, PidfdFlags};
 
 use super::{GroupSent, Kernel, Support};
 use crate::identity::{
-    pidfd_pid_in, FileId, HostKernel, PidfdTarget, ProcDir, ProcOpenFailure, RawPid, ReadFailure, Record,
+    pidfd_pid_in, HostKernel, OpenFile, PidfdTarget, ProcDir, ProcOpenFailure, RawPid, ReadFailure, Record,
 };
 
 pub(crate) struct FakeKernel<'a> {
@@ -38,7 +38,7 @@ pub(crate) struct FakeKernel<'a> {
     /// A descriptor table (`<pid>/task/<tid>/fd`) and what listing it answers.
     descriptors: Vec<(String, Listing)>,
     /// A descriptor table, a number in it, and the file behind it or the raw errno of the `statx`.
-    descriptor_files: Vec<(String, u32, Result<FileId, i32>)>,
+    descriptor_files: Vec<(String, u32, Result<OpenFile, i32>)>,
     share_descriptors: Vec<(RawPid, RawPid, Result<bool, Errno>)>,
     signal_probes: Vec<(Pid, OpenWait, Result<(), Errno>)>,
     /// How many times `signal_probe` has been asked, whoever answered.
@@ -533,7 +533,7 @@ impl<'a> FakeKernel<'a> {
     }
 
     /// The file behind descriptor `fd` of `table` is `answer`, or the raw errno of its `statx`.
-    pub(crate) fn on_descriptor_file(mut self, table: &str, fd: u32, answer: Result<FileId, i32>) -> Self {
+    pub(crate) fn on_descriptor_file(mut self, table: &str, fd: u32, answer: Result<OpenFile, i32>) -> Self {
         self.descriptor_files.push((table.to_owned(), fd, answer));
         self
     }
@@ -851,7 +851,7 @@ impl Kernel for FakeKernel<'_> {
         }
     }
 
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
         let row = self
             .descriptor_files
             .iter()

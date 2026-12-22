@@ -12,7 +12,7 @@ use rustix::process::Pid;
 use super::open_tests::LiveNonLeaderTid;
 use crate::error::Error;
 use crate::identity::{
-    proc_view_with, FakeKernel, FileId, HostKernel, Kernel, ProcDir, ProcOpenFailure, ProcView, ReadFailure,
+    proc_view_with, FakeKernel, HostKernel, Kernel, OpenFile, ProcDir, ProcOpenFailure, ProcView, ReadFailure,
     UNREADABLE_STATUS_REASON,
 };
 use crate::test_child::fixture_path;
@@ -228,7 +228,7 @@ impl Kernel for PauseKernel<'_> {
         self.inner.descriptors(dir, table)
     }
 
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
         self.inner.descriptor_file(dir, table, fd)
     }
 

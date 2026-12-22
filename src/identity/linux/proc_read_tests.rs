@@ -220,7 +220,9 @@ fn a_descriptor_number_above_the_pid_limit_is_listed() {
 
 // Descriptors =====
 
-/// Mutant: the link is not followed.
+/// The mount is `fdinfo`'s `mnt_id`, from Linux 5.8.
+///
+/// Mutants: the link is not followed; the mount is not asked for.
 #[skuld::test]
 fn a_descriptor_gives_the_file_it_has_open() {
     use std::os::fd::AsRawFd as _;
@@ -237,6 +239,14 @@ fn a_descriptor_gives_the_file_it_has_open() {
 
     let listed = dir.descriptors("thread-self/fd").expect("list the descriptors");
 
+    let fdinfo = dir.read(&format!("thread-self/fdinfo/{fd}")).expect("read its fdinfo");
+    let mount = String::from_utf8(fdinfo)
+        .expect("UTF-8")
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse::<i32>().ok());
+
     assert!(listed.contains(&fd), "{fd} in {listed:?}");
-    assert_eq!(dir.descriptor_file("thread-self/fd", fd).expect("statx"), expected);
+    let open = dir.descriptor_file("thread-self/fd", fd).expect("statx");
+    assert_eq!(open.id, expected);
+    assert_eq!(open.mount, Some(mount.expect("fdinfo shows the mount")));
 }

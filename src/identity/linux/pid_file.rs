@@ -13,7 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use super::kernel::Kernel;
-use super::proc_read::{read_own, FileId, OwnUnreadable, ProcDir, ReadFailure};
+use super::proc_read::{read_own, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
 use super::refusal::Refusal;
 use crate::error::io_context;
 
@@ -218,7 +218,7 @@ pub(crate) fn read_descriptor_file(
     pid: u32,
     tid: u32,
     fd: u32,
-) -> Result<ReadOutcome<io::Result<FileId>>, Unreadable> {
+) -> Result<ReadOutcome<io::Result<OpenFile>>, Unreadable> {
     match kernel.descriptor_file(dir, &format!("{pid}/task/{tid}/fd"), fd) {
         Err(ReadFailure::Read(e)) => Ok(ReadOutcome::Read(Err(e))),
         read => classify(

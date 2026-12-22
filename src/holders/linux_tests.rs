@@ -10,7 +10,7 @@ use super::{Question, Shown, Target};
 use crate::error::{first_os_code, Error};
 use crate::holders::{of_with, Holder, Look};
 use crate::identity::stat_parse::{stat_fixture_with_threads, PF_EXITING, PF_KTHREAD};
-use crate::identity::{FakeKernel, FileId, HostKernel, Kernel as _};
+use crate::identity::{FakeKernel, FileId, HostKernel, Kernel as _, OpenFile};
 
 const PID: u32 = 41;
 const TID: u32 = 42;
@@ -19,6 +19,12 @@ const OTHER_TABLE: &str = "41/task/42/fd";
 
 const FILE: FileId = FileId { dev: (8, 1), ino: 7 };
 const OTHER_FILE: FileId = FileId { dev: (8, 1), ino: 8 };
+/// What `statx` says of a descriptor of [`FILE`] before Linux 5.8, with no mount.
+const OPEN: OpenFile = OpenFile { id: FILE, mount: None };
+const OTHER_OPEN: OpenFile = OpenFile {
+    id: OTHER_FILE,
+    mount: None,
+};
 /// The `fdinfo` of a descriptor of [`FILE`].
 const FDINFO: &[u8] = b"pos:\t0\nflags:\t0100000\nmnt_id:\t30\nino:\t7\n";
 
@@ -138,7 +144,7 @@ const OWN_MOUNTINFO: &[u8] = b"30 1 8:1 / / rw - ext4 /dev/root rw\n50 30 0:50 /
 fn target_over(
     kernel: FakeKernel<'static>,
     fdinfo: Result<&[u8], i32>,
-    statx: Result<FileId, i32>,
+    statx: Result<OpenFile, i32>,
 ) -> Result<Target, Error> {
     let file = dev_null();
     let fd = std::os::fd::AsRawFd::as_raw_fd(&file).unsigned_abs();
@@ -162,15 +168,52 @@ fn the_file_asked_about_is_read_as_a_descriptor_is() {
         let kernel = one_thread(&[3])
             .on_read("41/task/41/fdinfo/3", Ok(fdinfo))
             .on_read("41/task/41/mountinfo", Ok(OWN_MOUNTINFO))
-            .on_descriptor_file(TABLE, 3, Ok(FILE))
+            .on_descriptor_file(TABLE, 3, Ok(OPEN))
             .on_read("41/task/41/exe", Ok(b"/bin/holder"));
         let question = Question {
             kernel: &kernel,
             dir: HostKernel.open_proc().expect("/proc opens"),
             pids: Vec::new(),
-            target: target_over(FakeKernel::new(), Ok(FDINFO), Ok(FILE)).expect("the file asked about is read"),
+            target: target_over(FakeKernel::new(), Ok(FDINFO), Ok(OPEN)).expect("the file asked about is read"),
         };
         assert_left_out(question.look(PID).expect("the question is answered"));
+    }
+}
+
+/// A caller that is not dumpable may not read its own `fdinfo` before Linux 5.14. The question goes on with
+/// nothing shown of the file asked about, its mount taken from `statx` where that says it (5.8 on): a
+/// descriptor on another device is then ruled out, and without the mount it is asked about.
+///
+/// Mutants: the question fails on `EACCES`; `statx`'s mount is ignored.
+#[skuld::test]
+fn a_caller_that_cannot_read_its_own_fdinfo_still_asks() {
+    let on_another_device = || {
+        one_thread(&[3])
+            .on_read("41/task/41/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
+            .on_read("41/task/41/mountinfo", Ok(OWN_MOUNTINFO))
+            .on_descriptor_file(TABLE, 3, Ok(OPEN))
+            .on_read("41/task/41/exe", Ok(b"/bin/holder"))
+    };
+    for (statx, ruled_out) in [(Some(30), true), (None, false)] {
+        let target = target_over(
+            FakeKernel::new(),
+            Err(libc::EACCES),
+            Ok(OpenFile { id: FILE, mount: statx }),
+        )
+        .expect("the question goes on");
+        let kernel = on_another_device();
+        let question = Question {
+            kernel: &kernel,
+            dir: HostKernel.open_proc().expect("/proc opens"),
+            pids: Vec::new(),
+            target,
+        };
+        let look = question.look(PID).expect("the question is answered");
+        if ruled_out {
+            assert_left_out(look);
+        } else {
+            assert_named(look);
+        }
     }
 }
 
@@ -329,7 +372,7 @@ fn a_match_outweighs_a_refused_descriptor() {
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
         .on_descriptor_file(TABLE, 3, Err(libc::EACCES))
         .on_read("41/task/41/fdinfo/4", Ok(FDINFO))
-        .on_descriptor_file(TABLE, 4, Ok(FILE))
+        .on_descriptor_file(TABLE, 4, Ok(OPEN))
         .on_read("41/task/41/exe", Ok(b"/bin/holder"));
 
     let holder = assert_named(look(&kernel));
@@ -384,7 +427,7 @@ fn a_process_whose_threads_cannot_be_listed_is_counted() {
 fn a_holder_whose_program_cannot_be_read_is_named_without_it() {
     let kernel = one_thread(&[3])
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
-        .on_descriptor_file(TABLE, 3, Ok(FILE))
+        .on_descriptor_file(TABLE, 3, Ok(OPEN))
         .on_read("41/task/41/exe", Err(libc::EACCES));
     let holder = assert_named(look(&kernel));
     assert!(holder.id().is_some(), "{holder:?}");
@@ -396,7 +439,7 @@ fn a_holder_whose_program_cannot_be_read_is_named_without_it() {
 fn a_pid_that_changed_holder_during_the_look_has_no_identity() {
     let kernel = one_thread(&[3])
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
-        .on_descriptor_file(TABLE, 3, Ok(FILE))
+        .on_descriptor_file(TABLE, 3, Ok(OPEN))
         .on_read("41/task/41/exe", Ok(b"/bin/holder"))
         .on_pidfs_ino_after_opens(PID, 1, Ok(Some(2)));
 
@@ -417,7 +460,7 @@ fn opened_by_the_other(kernel: FakeKernel<'static>) -> FakeKernel<'static> {
     kernel
         .on_descriptors(OTHER_TABLE, Ok(&[3]))
         .on_read("41/task/42/fdinfo/3", Ok(FDINFO))
-        .on_descriptor_file(OTHER_TABLE, 3, Ok(FILE))
+        .on_descriptor_file(OTHER_TABLE, 3, Ok(OPEN))
         .on_read("41/task/42/exe", Ok(b"/bin/holder"))
 }
 
@@ -443,7 +486,7 @@ fn the_main_threads_table_is_read_first() {
     let kernel = process(&[TID, PID])
         .on_descriptors(TABLE, Ok(&[3]))
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
-        .on_descriptor_file(TABLE, 3, Ok(FILE))
+        .on_descriptor_file(TABLE, 3, Ok(OPEN))
         .on_read("41/task/41/exe", Ok(b"/bin/holder"))
         .on_share_descriptors(PID, TID, Ok(false))
         .on_descriptors(OTHER_TABLE, Ok(&[]));
@@ -603,7 +646,7 @@ fn mounts_that_cannot_be_read_rule_out_no_descriptor() {
         let kernel = one_thread(&[3])
             .on_read("41/task/41/fdinfo/3", Ok(b"pos:\t0\nflags:\t0100000\nmnt_id:\t50\n"))
             .on_read("41/task/41/mountinfo", Err(errno))
-            .on_descriptor_file(TABLE, 3, Ok(FILE))
+            .on_descriptor_file(TABLE, 3, Ok(OPEN))
             .on_read("41/task/41/exe", Ok(b"/bin/holder"));
         assert_named(look(&kernel));
     }
@@ -821,6 +864,6 @@ fn the_report_says_how_many_processes_could_not_be_looked_at() {
 fn the_file_system_has_the_last_word() {
     let kernel = one_thread(&[3])
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
-        .on_descriptor_file(TABLE, 3, Ok(OTHER_FILE));
+        .on_descriptor_file(TABLE, 3, Ok(OTHER_OPEN));
     assert_left_out(look(&kernel));
 }

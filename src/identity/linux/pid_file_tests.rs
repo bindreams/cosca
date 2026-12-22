@@ -286,7 +286,10 @@ fn a_threads_entry_has_the_rule_of_its_kind() {
         }
     }
 
-    let file = crate::identity::FileId { dev: (8, 1), ino: 7 };
+    let file = crate::identity::OpenFile {
+        id: crate::identity::FileId { dev: (8, 1), ino: 7 },
+        mount: None,
+    };
     let kernel = FakeKernel::new()
         .on_descriptor_file("4242/task/4243/fd", 3, Err(libc::ENOENT))
         .on_descriptor_file("4242/task/4243/fd", 4, Ok(file));

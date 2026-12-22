@@ -9,7 +9,7 @@ use super::{ProbeEnd, SetupStep};
 use crate::containment::cgroup::fault;
 use crate::containment::cgroup::test_support::{alone, kill_record};
 use crate::identity::{
-    spawn_kernel, FakeKernel, FileId, HostKernel, Kernel, ProcDir, ProcOpenFailure, ReadFailure, Support,
+    spawn_kernel, FakeKernel, HostKernel, Kernel, OpenFile, ProcDir, ProcOpenFailure, ReadFailure, Support,
 };
 use crate::log_capture::warns_since;
 use crate::test_groups::{cgroup, pidfd_get_info, Group};
@@ -1591,7 +1591,7 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
         HostKernel.descriptors(dir, table)
     }
 
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
         HostKernel.descriptor_file(dir, table, fd)
     }
 

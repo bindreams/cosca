@@ -106,6 +106,29 @@ fn a_holder_of_a_fifo_is_named() {
     kill_release_reap(&child, sock);
 }
 
+/// A process that is not dumpable (after `setuid`, or `PR_SET_DUMPABLE` 0) may not read its own `fdinfo`
+/// before Linux 5.14. nextest runs each test in a process of its own, so the flag stays in this one. What the
+/// own `fdinfo` read gave is printed, for the oldest kernel's lane.
+///
+/// Mutant: the question fails on its own `fdinfo`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_caller_that_is_not_dumpable_names_a_holder() {
+    use std::os::fd::AsRawFd as _;
+
+    let (_dir, path) = file();
+    let (child, sock) = hold_file(&path, &[]);
+    // SAFETY: `prctl(PR_SET_DUMPABLE)` takes integers and changes only this process's flag.
+    let set = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    assert_eq!(set, 0, "PR_SET_DUMPABLE: {}", std::io::Error::last_os_error());
+    let own = std::fs::File::open(&path).expect("open the file");
+    let fdinfo = std::fs::read_to_string(format!("/proc/thread-self/fdinfo/{}", own.as_raw_fd()));
+    eprintln!("a process that is not dumpable reads its own fdinfo: {fdinfo:?}");
+
+    assert_named(&path, &child);
+    kill_release_reap(&child, sock);
+}
+
 /// `O_PATH` names the file and does not open it: such a descriptor can neither read nor write it.
 ///
 /// Mutant: the flag is not looked at.

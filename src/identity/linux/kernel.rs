@@ -11,7 +11,7 @@ use rustix::fs::{fstat, fstatfs};
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, test_kill_process, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
 
-use super::proc_read::{FileId, ProcDir, ProcOpenFailure, ReadFailure};
+use super::proc_read::{OpenFile, ProcDir, ProcOpenFailure, ReadFailure};
 use crate::identity::{RawPid, Record};
 
 /// `PIDFD_THREAD`: open a pidfd for a thread that is not a thread-group leader. rustix has no
@@ -67,7 +67,7 @@ pub(crate) trait Kernel: Sync {
     /// `AT_STATX_DONT_SYNC`. It can still wait for the server of the file's mount, so it is asked only
     /// about a descriptor `/proc`'s text does not rule out. A failure says whether the `openat2` of
     /// `table` or the `statx` failed.
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure>;
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure>;
 
     /// Whether two threads share one descriptor table: `kcmp(KCMP_FILES)`. It needs the right to read
     /// both threads' `fd`. A kernel without it or a seccomp profile (Docker's default one) refuses it,
@@ -262,7 +262,7 @@ impl Kernel for HostKernel {
         dir.descriptors(table)
     }
 
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
         dir.descriptor_file(table, fd)
     }
 
@@ -339,7 +339,7 @@ forward_kernel! {
     fn pids(&self, dir: &ProcDir) -> Result<Vec<u32>, ReadFailure>;
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure>;
     fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure>;
-    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<FileId, ReadFailure>;
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure>;
     fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno>;
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;

@@ -30,7 +30,7 @@ use super::{proved, Holder, Look};
 use crate::error::{Error, Report};
 use crate::identity::pid_file::{self, ReadOutcome, Unreadable};
 use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_state, PF_EXITING, PF_KTHREAD};
-use crate::identity::{read_own, FailedCall, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId};
+use crate::identity::{read_own, FailedCall, FileId, Kernel, OpenFile, OwnUnreadable, ProcDir, ProcScan, ProcessId};
 use crate::identity::{RawPid, ReadFailure, Resolved};
 
 const SCAN: ProcScan = ProcScan {
@@ -260,7 +260,7 @@ impl<'k> Question<'k> {
             let file = format!("{table}/{fd}");
             let opened = pid_file::read_descriptor_file(self.kernel, &self.dir, pid, tid, fd);
             match self.searched(pid, &file, opened)? {
-                Ok(Ok(id)) if id == self.target.id => return Ok(SearchOutcome::Found(tid)),
+                Ok(Ok(OpenFile { id, .. })) if id == self.target.id => return Ok(SearchOutcome::Found(tid)),
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => outcome = outcome.max(file_answered(pid, &file, &e)),
                 Err(unfinished) => outcome = outcome.max(unfinished),
@@ -363,16 +363,33 @@ impl Target {
     /// What `/proc` and `statx` say of `file`, read as a candidate's descriptor is. `thread-self`, since the
     /// calling thread may have a table of its own.
     fn of(kernel: &dyn Kernel, dir: &ProcDir, file: std::fs::File) -> Result<Target, Error> {
-        let own = |path: &str| {
-            read_own(kernel, dir, path).map_err(|unreadable| match unreadable {
-                OwnUnreadable::Refused(refusal) => SCAN.refused(&refusal),
-                OwnUnreadable::Failed(e) => SCAN.unassessable(&format!("{path} could not be read"), Some(e)),
-            })
+        let ended = |path: &str, unreadable| match unreadable {
+            OwnUnreadable::Refused(refusal) => SCAN.refused(&refusal),
+            OwnUnreadable::Failed(e) => SCAN.unassessable(&format!("{path} could not be read"), Some(e)),
         };
         let fd = file.as_raw_fd().unsigned_abs();
-        let shown = Shown::parse(&own(&format!("thread-self/fdinfo/{fd}"))?);
-        let mounts = Mounts::parse(&own("thread-self/mountinfo")?);
-        let id = kernel.descriptor_file(dir, "thread-self/fd", fd).map_err(|failure| {
+        let fdinfo = format!("thread-self/fdinfo/{fd}");
+        let shown = match read_own(kernel, dir, &fdinfo) {
+            Ok(text) => Shown::parse(&text),
+            // Before Linux 5.14 a process that is not dumpable may not read its own `fdinfo`, which is then
+            // root's, mode 0500. Nothing is shown, and `statx` decides every descriptor it does not rule out.
+            Err(OwnUnreadable::Failed(e)) if e.raw_os_error() == Some(libc::EACCES) => {
+                log::debug!(
+                    "holders: {fdinfo} was not read ({report}): no descriptor is ruled out by its text",
+                    report = Report(&e)
+                );
+                Shown {
+                    path_only: false,
+                    mount: None,
+                    ino: None,
+                }
+            }
+            Err(unreadable) => return Err(ended(&fdinfo, unreadable)),
+        };
+        let mountinfo = "thread-self/mountinfo";
+        let mounts =
+            Mounts::parse(&read_own(kernel, dir, mountinfo).map_err(|unreadable| ended(mountinfo, unreadable))?);
+        let open = kernel.descriptor_file(dir, "thread-self/fd", fd).map_err(|failure| {
             match (failure.refusal(), failure) {
                 (Some(refusal), _) => SCAN.refused(&refusal),
                 (None, ReadFailure::Open(e)) => SCAN.unassessable("thread-self/fd could not be opened", Some(e)),
@@ -385,8 +402,13 @@ impl Target {
                 }
             }
         })?;
+        // One kernel field, `fdinfo`'s where it is read, else `statx`'s.
+        let shown = Shown {
+            mount: shown.mount.or(open.mount),
+            ..shown
+        };
         Ok(Target {
-            id,
+            id: open.id,
             device: shown.mount.and_then(|mount| mounts.device(mount)),
             shown,
             _file: file,

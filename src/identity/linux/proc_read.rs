@@ -215,15 +215,23 @@ impl ProcDir {
 
     /// The file behind descriptor `fd` of `table`. The `statx` follows the magic link, so it is relative
     /// to `table`, opened as every path here is, and opens nothing itself.
-    pub(super) fn descriptor_file(&self, table: &str, fd: u32) -> Result<FileId, ReadFailure> {
+    pub(super) fn descriptor_file(&self, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
         let table = self
             .open_beneath(table, OFlags::PATH | OFlags::DIRECTORY)
             .map_err(ReadFailure::Open)?;
-        let found = statx(&table, fd.to_string(), AtFlags::STATX_DONT_SYNC, StatxFlags::INO)
-            .map_err(|e| ReadFailure::Read(e.into()))?;
-        Ok(FileId {
-            dev: (found.stx_dev_major, found.stx_dev_minor),
-            ino: found.stx_ino,
+        let mask = StatxFlags::INO | StatxFlags::MNT_ID;
+        let found =
+            statx(&table, fd.to_string(), AtFlags::STATX_DONT_SYNC, mask).map_err(|e| ReadFailure::Read(e.into()))?;
+        let mount = StatxFlags::from_bits_retain(found.stx_mask)
+            .contains(StatxFlags::MNT_ID)
+            .then(|| i32::try_from(found.stx_mnt_id).ok())
+            .flatten();
+        Ok(OpenFile {
+            id: FileId {
+                dev: (found.stx_dev_major, found.stx_dev_minor),
+                ino: found.stx_ino,
+            },
+            mount,
         })
     }
 
@@ -244,6 +252,14 @@ pub(crate) struct FileId {
     /// Major and minor.
     pub(crate) dev: (u32, u32),
     pub(crate) ino: u64,
+}
+
+/// What `statx` says of the file a descriptor has open: which file, and, from Linux 5.8, the id of the mount
+/// it was opened through. [`FileId`] alone tells files apart: one file seen through two mounts is one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenFile {
+    pub(crate) id: FileId,
+    pub(crate) mount: Option<i32>,
 }
 
 /// The inode of procfs's root directory (`PROC_ROOT_INO`).

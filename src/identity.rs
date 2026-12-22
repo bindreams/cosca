@@ -789,7 +789,7 @@ pub(crate) use backend::proc_view::UNREADABLE_STATUS_REASON;
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_read::ProcOpenFailure;
 #[cfg(target_os = "linux")]
-pub(crate) use backend::proc_read::{read_own, utf8, FileId, OwnUnreadable, ProcDir, ReadFailure};
+pub(crate) use backend::proc_read::{read_own, utf8, FileId, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_scan::ProcScan;
 #[cfg(target_os = "linux")]
