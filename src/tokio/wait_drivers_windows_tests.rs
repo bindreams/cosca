@@ -194,8 +194,8 @@ fn a_kill_that_waits_for_exits_alone_needs_no_runtime() {
 /// whether or not the Job has drained, and before the stop action and the kill.
 ///
 /// Mutants, per call: it does not ask (it waits, or ends in the failure of a snapshot that could not run); it
-/// asks after the stop or the kill; `wait_tree_timeout` or `graceful_shutdown_tree_timeout` does not ask at a
-/// zero timeout.
+/// asks after the stop or the kill; `wait_tree_timeout`, `kill_tree_timeout` or `graceful_shutdown_tree_timeout`
+/// does not ask at a zero timeout.
 #[skuld::test]
 fn a_call_that_watches_a_job_drain_outside_a_runtime_is_refused_before_it_sends_anything() {
     let (mut inner, stdin) = held_contained_blocker(crate::Stdio::null());
@@ -213,6 +213,12 @@ fn a_call_that_watches_a_job_drain_outside_a_runtime_is_refused_before_it_sends_
     let refused = |state: &str, child: &mut Child| {
         let case = |call: &str| format!("{call}, {state}");
         outside.assert_refuses(&case("kill_tree"), child.kill_tree());
+        for timeout in [FAR, Duration::ZERO] {
+            outside.assert_refuses(
+                &case(&format!("kill_tree_timeout({timeout:?})")),
+                child.kill_tree_timeout(timeout),
+            );
+        }
         for grace in [FAR, Duration::ZERO] {
             outside.assert_refuses(&case("graceful_shutdown_tree"), child.graceful_shutdown_tree(grace));
             outside.assert_refuses(

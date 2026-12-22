@@ -378,7 +378,8 @@ pub enum Error {
     /// A timeout the caller gave a call ran out before what the call waited for happened, as
     /// [`Child::terminate_timeout`](crate::Child::terminate_timeout),
     /// [`Child::graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout), their tree and `tokio`
-    /// twins, [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout) and
+    /// twins, [`Child::kill_tree_timeout`](crate::Child::kill_tree_timeout),
+    /// [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout) and
     /// [`Process::graceful_shutdown_tree_timeout`](crate::Process::graceful_shutdown_tree_timeout) give one. The call
     /// stopped waiting at the timeout: what it waited for may still happen, or may have.
     ///
@@ -386,8 +387,9 @@ pub enum Error {
     /// [`terminate_timeout`](crate::Child::terminate_timeout)'s `wait_exit`: the root, when it has an identity. From
     /// the console-event proxy: empty. From a graceful shutdown: see
     /// [`Child::graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout) and
-    /// [`Child::graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout). From a `Process`'s
-    /// tree call: see [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout). `detail` says what
+    /// [`Child::graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout). From a tree kill:
+    /// see [`Process::kill_tree_timeout`](crate::Process::kill_tree_timeout) and
+    /// [`Child::kill_tree_timeout`](crate::Child::kill_tree_timeout). `detail` says what
     /// was waited for, with the pid where there is one. `source` is what went wrong below the timeout, if anything:
     /// from a graceful shutdown, the call's other failures (the sweep's, the refused cooperative signal's, the grace
     /// wait's, a member whose exit could not be observed, a last look at the root that failed).

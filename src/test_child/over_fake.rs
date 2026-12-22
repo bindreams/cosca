@@ -137,13 +137,25 @@ pub(crate) fn holders_only_skip(child: &Child) -> crate::containment::Skip {
 /// [`child_reaching`], as a tokio `Child`.
 #[cfg(feature = "tokio")]
 pub(crate) fn tokio_child_reaching(root: &FakeProcess, members: &[ProcessId]) -> crate::tokio::Child {
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    tokio_child_with(root, fake.reaching(members.iter().copied()))
+}
+
+/// [`child_with`], as a tokio `Child`.
+#[cfg(feature = "tokio")]
+pub(crate) fn tokio_child_with(root: &FakeProcess, fake: FakeContains) -> crate::tokio::Child {
     #[cfg_attr(unix, allow(unused_mut, reason = "only Windows swaps the stop for an async one"))]
-    let mut inner = child_reaching(root, members);
+    let mut inner = child_with(root, fake);
     #[cfg(windows)]
     {
         inner.stop = crate::stop::StopAction::asynchronous(|target| Box::pin(async move { stated_break(target) }));
     }
     crate::tokio::Child { inner }
+}
+
+/// The root's identity, as a `TimedOut` names it: none when the child has none.
+pub(crate) fn the_root(child: &Child) -> Vec<ProcessId> {
+    child.id().into_iter().collect()
 }
 
 /// A tree whose successive kills answer `outcomes`.

@@ -47,9 +47,9 @@ pub(crate) struct FakeContains {
     /// Windows: whether closing it ends its members ([`Contains::close_ends_members`]).
     #[cfg(windows)]
     close_ends_members: bool,
-    /// What each [`send_kill`](Contains::send_kill) answers, in order, once; a send past them is the
-    /// kill that leaves nothing running.
-    kill_answers: Mutex<VecDeque<TreeKillOutcome>>,
+    /// What each [`send_kill`](Contains::send_kill) answers, in order, once, and the members it reached where
+    /// the answer states them (else `killed`); a send past them is the kill that leaves nothing running.
+    kill_answers: Mutex<VecDeque<(TreeKillOutcome, Option<Vec<ProcessId>>)>>,
     /// What each [`send_terminate`](Contains::send_terminate) answers, in order, once; a send past them
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
@@ -190,7 +190,23 @@ impl FakeContains {
         *self
             .kill_answers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcomes.into_iter().collect();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            outcomes.into_iter().map(|outcome| (outcome, None)).collect();
+        self
+    }
+
+    /// [`answering_kills`](Self::answering_kills), each kill stating the members it reached.
+    pub(crate) fn answering_kills_reaching(
+        self,
+        answers: impl IntoIterator<Item = (TreeKillOutcome, Vec<ProcessId>)>,
+    ) -> FakeContains {
+        *self
+            .kill_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = answers
+            .into_iter()
+            .map(|(outcome, reached)| (outcome, Some(reached)))
+            .collect();
         self
     }
 
@@ -302,9 +318,9 @@ impl Contains for FakeContains {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
-        if let Some(answer) = stated {
+        if let Some((answer, reached)) = stated {
             return TreeKill::of(answer, &*self.kernel)
-                .reaching(self.killed.iter().copied())
+                .reaching(reached.unwrap_or_else(|| self.killed.clone()))
                 .root_reach(self.root_reach.unwrap_or_default());
         }
         if self.unwalked {

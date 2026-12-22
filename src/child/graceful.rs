@@ -530,11 +530,11 @@ impl Child {
     ///
     /// **What was not seen to exit stays with this handle.** The named members were sent the kill and had not
     /// finished exiting; a root whose kill was refused was not, and may run on. A later [`wait`](Child::wait) or
-    /// [`kill_tree`](Child::kill_tree) goes on from there, and the handle's drop waits for them (see
-    /// [`Command::kill_on_drop`](crate::Command::kill_on_drop)), which blocks the dropping thread until they have
-    /// exited (principle 3). [`kill_tree`](Child::kill_tree) finishes the job on every containment;
-    /// [`wait_tree`](Child::wait_tree) does where the containment has a drain edge, and is `Unsupported` on
-    /// process-group, session and tree-walk containment.
+    /// [`kill_tree`](Child::kill_tree) goes on from there. An armed drop waits for a root the kill reached and,
+    /// under [`CgroupV2`](crate::Containment::CgroupV2), for the tree's leaf to drain, but for no other named member
+    /// (see [`Command::kill_on_drop`](crate::Command::kill_on_drop)). [`kill_tree`](Child::kill_tree) finishes the
+    /// job on every containment; [`wait_tree`](Child::wait_tree) does where the containment has a drain edge, and is
+    /// `Unsupported` on process-group, session and tree-walk containment.
     ///
     /// Everything else is as for [`graceful_shutdown_tree`](Child::graceful_shutdown_tree): the stop action,
     /// what each mechanism's grace watches, a root reaped by something else, a root launchd holds, and why a

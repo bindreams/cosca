@@ -5,11 +5,10 @@ use std::time::Duration;
 use super::run_ready;
 use crate::child::owned::ChildWaitOutcome;
 use crate::error::Error;
-use crate::identity::ProcessId;
 use crate::os_process::child::ExitRecord;
 use crate::os_process::fake::{Answer, ReapAnswer};
 use crate::signal::{Sent, Sig};
-use crate::test_child::over_fake::{child_over, killed_root, root_looking};
+use crate::test_child::over_fake::{child_over, killed_root, root_looking, the_root};
 use crate::wait::block_probe;
 
 /// Mutant: a future that is ready is polled again or its value dropped.
@@ -153,10 +152,6 @@ fn a_reap_that_ran_into_the_deadline_is_a_timeout_naming_the_root() {
 
 fn exited() -> ReapAnswer {
     ReapAnswer::Exited(ExitRecord::Status(std::process::ExitStatus::default()))
-}
-
-fn the_root(child: &crate::Child) -> Vec<ProcessId> {
-    child.id().into_iter().collect()
 }
 
 /// A lone shutdown whose timeout has passed when its grace would start still sends the kill: the grace is cut

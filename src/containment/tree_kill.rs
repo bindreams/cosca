@@ -328,7 +328,7 @@ impl<'a> KillWait<'a> {
             }
         }
         if let RootEnd::Waited { os: root, pid, id } = root {
-            let unsettled = unseen.after_root(id, crate::os_process::drive::exited_until(root, by));
+            let unsettled = unseen.after_root(pid, id, crate::os_process::drive::exited_until(root, by));
             settle_root(kernel, root, pid, unsettled, &mut members, &mut reported);
         }
         if let Some(edge) = edge {
@@ -363,7 +363,7 @@ impl<'a> KillWait<'a> {
             }
         }
         if let RootEnd::Waited { os: root, pid, id } = root {
-            let unsettled = unseen.after_root(id, crate::tokio::drive::exited_until(root, by).await);
+            let unsettled = unseen.after_root(pid, id, crate::tokio::drive::exited_until(root, by).await);
             settle_root(kernel, root, pid, unsettled, &mut members, &mut reported);
         }
         if let Some(edge) = edge {
@@ -383,8 +383,8 @@ struct Unseen {
     bounded: bool,
     /// The members and the root that were running when the deadline ran out, in the order waited for.
     running: Vec<ProcessId>,
-    /// The root was running when the deadline ran out, and its owner knows no identity for it.
-    root_unnamed: bool,
+    /// The pid of the root, which was running when the deadline ran out and whose owner knows no identity for it.
+    root_unnamed: Option<u32>,
     /// The tree's drain edge had not fired when the deadline ran out.
     drain_unseen: bool,
 }
@@ -395,7 +395,7 @@ impl Unseen {
             unobserved: unnamed.into_iter().map(|unnamed| unnamed.why).collect(),
             bounded,
             running: Vec::new(),
-            root_unnamed: false,
+            root_unnamed: None,
             drain_unseen: false,
         }
     }
@@ -418,16 +418,16 @@ impl Unseen {
         }
     }
 
-    /// The wait for the root, whose identity its owner knows as `id`, ended as `waited`. Whether the root is
-    /// unsettled: its exit was not seen, or not observed.
-    fn after_root(&mut self, id: Option<ProcessId>, waited: Result<bool, Error>) -> bool {
+    /// The wait for the root, whose pid its owner knows as `pid` and whose identity as `id`, ended as `waited`.
+    /// Whether the root is unsettled: its exit was not seen, or not observed.
+    fn after_root(&mut self, pid: u32, id: Option<ProcessId>, waited: Result<bool, Error>) -> bool {
         match waited {
             Ok(exited) => {
                 self.exited_or_running(exited);
                 if !exited {
                     match id {
                         Some(id) => self.running.push(id),
-                        None => self.root_unnamed = true,
+                        None => self.root_unnamed = Some(pid),
                     }
                 }
                 !exited
@@ -460,7 +460,7 @@ impl Unseen {
     /// The answer: `Ok` when every exit was seen, [`Error::TimedOut`] when one was not, else the failures of
     /// the exits that could not be observed.
     fn answer(self) -> Result<(), Error> {
-        let named = !self.running.is_empty() || self.root_unnamed;
+        let named = !self.running.is_empty() || self.root_unnamed.is_some();
         if !named && !self.drain_unseen {
             return answer_of(self.unobserved);
         }
@@ -472,8 +472,12 @@ impl Unseen {
             (true, false) => "the call was waiting for the processes its kill reached to exit",
             (false, _) => "the call was waiting for the killed tree to drain: the tree's drain was not seen",
         };
+        let detail = match self.root_unnamed {
+            Some(pid) => format!("{detail}; the root, pid {pid}, was not seen to exit"),
+            None => detail.to_owned(),
+        };
         Err(Error::TimedOut {
-            detail: detail.to_owned(),
+            detail,
             members: self.running,
             source: None,
         }

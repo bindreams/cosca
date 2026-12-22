@@ -389,6 +389,23 @@ impl Child {
         self.kill_tree_after("kill_tree", None).wait_async(None).await
     }
 
+    /// As the sync [`Child::kill_tree_timeout`](crate::Child::kill_tree_timeout), awaited; `timeout` is counted on
+    /// tokio's clock.
+    ///
+    /// # Runtime
+    ///
+    /// As [`kill_tree`](Self::kill_tree). At a zero `timeout` every wait is one look, so it needs no driver; on
+    /// Windows a child in a Job Object still needs a runtime.
+    pub async fn kill_tree_timeout(&self, timeout: std::time::Duration) -> Result<(), Error> {
+        self.inner.require_contained()?;
+        require_drivers_within(self.tree_wait_kind(), timeout);
+        // Taken before the sweep, which the timeout covers too.
+        let deadline = crate::stop::Deadline::tokio(timeout);
+        self.kill_tree_after("kill_tree_timeout", None)
+            .wait_async(deadline)
+            .await
+    }
+
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait, as the sync
     /// [`Child::send_kill_tree`](crate::Child::send_kill_tree) does: `Ok` says every member was
     /// reached, not that any has exited. It blocks no runtime thread; [`wait_tree`](Self::wait_tree)

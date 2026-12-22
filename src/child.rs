@@ -84,6 +84,10 @@ mod group_route_tests;
 #[path = "child/root_kill_record_tests.rs"]
 mod root_kill_record_tests;
 
+#[cfg(test)]
+#[path = "child/kill_tree_timeout_tests.rs"]
+mod kill_tree_timeout_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/root_left_group_tests.rs"]
 mod root_left_group_tests;
@@ -510,8 +514,7 @@ impl Child {
     ///
     /// **A root `/proc` hides** under `CgroupV2` (when, see [`wait_tree`](Child::wait_tree)'s limit) is
     /// counted as reached by the kill: if it has left its leaf, the call waits until it exits. A caller
-    /// that needs a deadline uses [`send_kill_tree`](Child::send_kill_tree), then
-    /// [`wait_tree_timeout`](Child::wait_tree_timeout), which answers `MembersRemain` at it; a
+    /// that needs a deadline uses [`kill_tree_timeout`](Child::kill_tree_timeout); a
     /// [`kill`](Child::kill) from another thread reaches the root through its pidfd wherever this
     /// process may signal it. A live elevated front that hides is not counted reached: the call is
     /// [`ElevationErrorKind::Unkillable`](crate::error::ElevationErrorKind::Unkillable), as
@@ -599,10 +602,39 @@ impl Child {
     /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
-    /// that only sends.
+    /// that only sends. A caller that cannot wait without a bound uses
+    /// [`kill_tree_timeout`](Child::kill_tree_timeout).
     pub fn kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.kill_tree_after("kill_tree", None, None).wait(None)
+    }
+
+    /// [`kill_tree`](Self::kill_tree) in which the wait for what the kill reached (each member, the root and the
+    /// tree's own drain) ends by `timeout` from the call's start. A `timeout` too large for the clock is no bound, as
+    /// for [`wait_tree_timeout`](Child::wait_tree_timeout).
+    ///
+    /// **The kill is always sent.** `Duration::ZERO` sends it and looks once at each member, the root and the drain.
+    /// The timeout does not cut the send, so the call can outlast it. That includes waiting for a kill of this tree
+    /// that another call is sending: that kill may fail and leave the send to this call.
+    ///
+    /// **`Ok` promises what `kill_tree`'s `Ok` does.**
+    ///
+    /// **When the timeout runs out the answer is [`Error::TimedOut`]**: `members` are the members the kill reached,
+    /// and the root when the kill reached it and it has an identity, that were running at their final look. A
+    /// mechanism that names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's
+    /// drain was not seen, and `detail` says so; a root with no identity is named in `detail` by its pid, so it can
+    /// be empty for that too. `source` holds the kill's other failures.
+    ///
+    /// **What was not seen to exit stays with this handle**, as after
+    /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout). A later `kill_tree` or
+    /// `kill_tree_timeout` waits for the named members again. An armed drop waits for a root the kill reached and,
+    /// under [`CgroupV2`](crate::Containment::CgroupV2), for the tree's leaf to drain, but for no other named member
+    /// (see [`Command::kill_on_drop`](crate::Command::kill_on_drop)).
+    pub fn kill_tree_timeout(&self, timeout: std::time::Duration) -> Result<(), Error> {
+        self.require_contained()?;
+        // Taken before the sweep, which the timeout covers too.
+        let deadline = crate::stop::Deadline::real(timeout);
+        self.kill_tree_after("kill_tree_timeout", None, None).wait(deadline)
     }
 
     /// [`kill_tree`](Self::kill_tree) that sends and does not wait: the tree is killed, and the call
