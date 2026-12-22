@@ -66,9 +66,9 @@ impl Process {
     /// refused.
     ///
     /// **`Ok` means every member the walk killed has exited**, and so has the root: the call waits
-    /// for each, with no deadline. A member forked after the walk's snapshot is not seen, and a parent
-    /// that exits during the call, the root included, hides its children from the walk. On macOS a
-    /// member whose own exit had begun before the snapshot may not be seen either: it needs no kill.
+    /// for each, with no deadline. `Ok` says nothing of a process the walk does not reach
+    /// ([`Containment::TreeWalk`](crate::Containment::TreeWalk) lists them). On macOS a member whose
+    /// own exit had begun before the walk's read may not be seen either: it needs no kill.
     /// On Linux below 6.9 a member that was killed and reaped, and whose pid was taken again within
     /// its own start tick, is waited for in its successor's place. A member whose exit cannot be observed is
     /// an [`Error::Unassessable`] naming it, returned once the others have been waited for. [`send_kill_tree`](Process::send_kill_tree) only sends.
@@ -224,7 +224,9 @@ impl Process {
     /// nothing, so its outcome is always [`NotSent`](crate::stop::SendOutcome::NotSent).
     ///
     /// **What `Ok` says.** A failed signal is only warned of, so `Ok` does not say any signal reached a
-    /// process: every send may have failed or found its process gone.
+    /// process: every send may have failed or found its process gone. Nor does `Ok` say anything of a
+    /// process the walk does not reach: [`Containment::TreeWalk`](crate::Containment::TreeWalk) lists
+    /// them, and says what the call answers for one it cannot read.
     pub fn terminate_tree(&self) -> Result<(), crate::stop::StopError> {
         self.terminate_tree_with(&crate::identity::HostKernel)
     }

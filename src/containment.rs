@@ -106,10 +106,28 @@ pub enum Containment {
     /// A program started without cosca during the spawn can inherit the marker too: see
     /// [`spawn_lock`](crate::spawn_lock).
     FdMarker,
-    /// Identity-aware descendant enumeration at teardown. Misses reparented orphans, and the children
-    /// of a parent that exits during the call, the root included. It names the
-    /// tree by the root's identity, so a spawn whose root's identity the OS refuses to report
-    /// (see [`Child::id`](crate::Child::id)) fails with that error rather than returning one.
+    /// Identity-aware descendant enumeration at teardown. It reaches only the processes linked to the
+    /// root by parent when it reads the process list. Not reached, each with its subtree:
+    ///
+    /// - a process forked after that read;
+    /// - a process that an intermediate parent's earlier exit unlinked from the root (a daemon's double
+    ///   fork);
+    /// - a child whose parent, the root included, gives up its pid before the walk has proved it as
+    ///   that child's parent, or on Unix exits before the walk has read the child;
+    /// - on Linux, a process that `/proc` hides (a `hidepid` mount option other than 0);
+    /// - a process whose identity cannot be read, or whose parent the walk cannot prove still holds
+    ///   its pid.
+    ///
+    /// A `kill_tree` reports each process of the last kind as an
+    /// [`Error::MemberNotKilled`](crate::error::Error::MemberNotKilled); on Unix a `terminate_tree` warns
+    /// of it and still answers `Ok`. On macOS a process anywhere on the host that refuses the listing's
+    /// read of its parent fails the listing itself: no walk is made, and both calls fail. On Windows a
+    /// walk does not count one that the process list's order shows was created before its parent. There
+    /// `terminate_tree` walks only if its stop action does. The default action does not;
+    /// `stop::send_wm_close` does, and warns of such a process if it posted to a window, or else fails.
+    ///
+    /// It names the tree by the root's identity, so a spawn whose root's identity the OS refuses to
+    /// report (see [`Child::id`](crate::Child::id)) fails with that error rather than returning one.
     TreeWalk,
     /// A nested member of an ancestor's containment, spawned below a root that marks its descendants
     /// ([`Nesting::Mark`]; see [`ContainMode`] for the exception). It owns no tree, drives no teardown
@@ -284,8 +302,13 @@ pub enum ContainMode {
     /// [`Error::Containment`]: crate::error::Error::Containment
     BestEffort,
     /// Identity-aware process-tree walk at teardown — selectable directly (e.g.
-    /// for a child known to `setsid` out of a process group). The spawn fails if the OS refuses to
-    /// report the root's identity.
+    /// for a child known to `setsid` out of a process group). On Linux and Windows the spawn gets
+    /// [`Containment::TreeWalk`], which says what the walk reaches. A cgroup (Linux, where the host
+    /// offers one) or a Job Object (Windows), which [`Strongest`](ContainMode::Strongest) picks,
+    /// keeps a member whatever its parent link. On macOS this mode installs the fd marker too, and
+    /// the spawn gets [`Containment::FdMarker`], which also holds a process that keeps the marker's
+    /// descriptor. Where the marker cannot be installed, or the spawn is elevated through a wrapper,
+    /// it gets `TreeWalk`. The spawn fails if the OS refuses to report the root's identity.
     TreeWalk,
     /// Unix session containment via `setsid`: the child becomes a session leader
     /// and process-group leader, detached from any controlling terminal.

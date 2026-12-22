@@ -430,14 +430,13 @@ impl Child {
     /// Hard-kill the contained tree. Requires an actionable containment mechanism
     /// (errors `Unsupported` otherwise — use `kill()` for a lone process).
     ///
-    /// **macOS `Containment::FdMarker` is stricter than the paragraph above:** `Err` there
-    /// means at least one known or suspected tree member could not be assessed or signalled
-    /// this call — not merely "some descendant's identity transiently failed to resolve and
-    /// was left running," which the rest of this doc comment calls acceptable. The tree may
-    /// still be partially alive after such an `Err`. This is a real, expected outcome on a
-    /// real host (e.g. a member that `exec`s a setuid binary becomes unqueryable), not a bug
-    /// to route around by ignoring the `Result`. `Err` can also mean the tree was still forking
-    /// when the sweep stopped: a process forked during the last pass may be left running.
+    /// **macOS `Containment::FdMarker`:** `Err` means at least one known or suspected tree member
+    /// could not be assessed or signalled this call. Unlike `TreeWalk`'s [`Error::MembersLeft`]
+    /// (below), it does not name which. The tree may still be partially alive after such an `Err`.
+    /// This is a real, expected outcome on a real host (e.g. a member that `exec`s a setuid binary
+    /// becomes unqueryable), not a bug to route around by ignoring the `Result`. `Err` can also mean
+    /// the tree was still forking when the sweep stopped: a process forked during the last pass may
+    /// be left running.
     ///
     /// The mechanism's kill is the one kill, and it ends the root with the rest: nothing is sent to the
     /// root after it, and a kill that failed is the answer, holding what it left. Where the mechanism
@@ -456,6 +455,9 @@ impl Child {
     /// process group or session, a tree walk); and the root only when that kill reached it. A call that
     /// comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
     /// leaves the tree to this call.
+    ///
+    /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
+    /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
     ///
     /// On the `TreeWalk` mechanism, an [`Error::Unassessable`] (or `Unsupported`) means the
     /// process table could not be read or trusted, so the descendants could not be found: NOTHING
@@ -496,12 +498,11 @@ impl Child {
     /// tree is still running and this process cannot bring it down.
     ///
     /// **A `hidepid`-restricted Linux host can still return `Ok` with a live refuser left
-    /// running.** `/proc` is this mechanism's only way to confirm the group cleared, and
-    /// `hidepid=invisible`/`hidepid=2` hides a foreign-uid process from it entirely — the
-    /// ordinary setuid-in-a-container case. That member is then never listed, never
-    /// classified, never signaled, and the group can report cleared regardless. No fix
-    /// exists within this mechanism: the pid is never learned, and `killpg`'s own return
-    /// value is not trustworthy evidence either.
+    /// running.** `/proc` is this mechanism's only way to confirm the group cleared, and a
+    /// `hidepid` mount option other than 0 makes a foreign-uid member's record there unreadable —
+    /// the ordinary setuid-in-a-container case. That member is then never listed, never
+    /// classified, never signaled, and the group can report cleared regardless. cosca does
+    /// not look for it. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it.
     ///
     /// **Kernel requirement.** Under [`CgroupV2`](crate::Containment::CgroupV2) the kill needs
     /// the `cgroup.kill` fork-race fix: see [`Command::kill_on_drop`](crate::Command::kill_on_drop).
@@ -585,7 +586,8 @@ impl Child {
     /// [`Containment::ProcessGroup`]). On macOS "exited" is a zombie or gone, not
     /// merely a fired exit edge, so [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive) never reads
     /// `Alive` for a member afterwards. What it waits on is what its mechanism's
-    /// kill reached, and a member forked after the kill's listing is not seen. On a cgroup leaf, a
+    /// kill reached: a member forked after the kill's listing is not seen. On macOS one already
+    /// exiting at that listing may not be seen either; it needs no kill. On a cgroup leaf, a
     /// member another process moves across the leaf's boundary while the call runs is a stated
     /// limit, in both directions. A member found outside the leaf after the kill is taken to have
     /// left before it, so one moved out after the kill reached it is not waited for, though it was
@@ -750,9 +752,9 @@ impl Child {
     /// [covers the tree](crate::StopTarget::covers_tree), and what the call answers is what the action
     /// answers. By default that is `SIGTERM` via `killpg`/cgroup, or `CTRL_BREAK` to the job/console
     /// group. **Signal-only:** does not wait or reap. Requires an actionable containment mechanism
-    /// (errors `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism a
-    /// descendant whose identity transiently fails to resolve is intentionally left
-    /// unsignaled; `kill_tree` is the guaranteed hard teardown.
+    /// (errors `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
+    /// [`Containment::TreeWalk`] says what the signal reaches, and what the call answers for a
+    /// process the walk cannot read.
     ///
     /// What the rest of this documentation says of "the signal" is what the default action does, and
     /// what `stop::send_signal` does on a tree target with its signal. An
@@ -791,13 +793,11 @@ impl Child {
     /// here, [`Unknown`](crate::stop::SendOutcome::Unknown) for the proxy's). A caller that only wants the tree
     /// gone calls [`kill_tree`](Child::kill_tree) after any error.
     ///
-    /// **macOS `Containment::FdMarker` is stricter than the paragraph above:** `Err` there
-    /// means at least one known or suspected tree member could not be assessed or signalled
-    /// this call — not merely "some descendant's identity transiently failed to resolve and
-    /// was left running," which the rest of this doc comment calls acceptable. The tree may
-    /// still be partially alive after such an `Err`. This is a real, expected outcome on a
-    /// real host (e.g. a member that `exec`s a setuid binary becomes unqueryable), not a bug
-    /// to route around by ignoring the `Result`.
+    /// **macOS `Containment::FdMarker`:** `Err` means at least one known or suspected tree member
+    /// could not be assessed or signalled this call, whereas a `TreeWalk` signal only warns of a
+    /// refused send. The tree may still be partially alive after such an `Err`. This is a real,
+    /// expected outcome on a real host (e.g. a member that `exec`s a setuid binary becomes
+    /// unqueryable), not a bug to route around by ignoring the `Result`.
     ///
     /// On the Unix process-group and session mechanisms this returns
     /// [`Error::Containment`] when a live member of the
@@ -812,8 +812,8 @@ impl Child {
     /// the leaf and pids. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
     /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the
-    /// residual `hidepid` gap on Linux, a root reaped by something else, and a reap between a check
-    /// and its send, which may send the `SIGTERM` to a number another process holds.
+    /// process group's `hidepid` gap on Linux, a root reaped by something else, and a reap between a
+    /// check and its send, which may send the `SIGTERM` to a number another process holds.
     ///
     /// **macOS, a root the handle cannot vouch for.** If the root is `Unpinned` (launchd holds its
     /// zombie, see [`kill`](Child::kill)) or `Unknown`, nothing that names the tree by the root's

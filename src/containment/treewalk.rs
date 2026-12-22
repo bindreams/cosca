@@ -6,10 +6,11 @@
 //! Unlike a kernel container, this mechanism has no enforced membership: at
 //! teardown it takes a `(pid, ppid)` snapshot of the host, walks the ppid chain
 //! down from the root, and kills each *genuine* descendant by identity. It is
-//! best-effort and reports as [`crate::containment::Containment::TreeWalk`]: it
-//! misses reparented orphans (a child whose parent exited before the walk read the
-//! child, so its ppid no longer chains to the root), a descendant whose parent exits while the walk
-//! runs, the root included, with its subtree (see the parent read below), and broker-spawned escapes. On Windows it also
+//! best-effort and reports as [`crate::containment::Containment::TreeWalk`], whose doc lists what it
+//! misses: among them reparented orphans (on Unix, a child whose parent exited before the walk read
+//! the child, so its ppid no longer chains to the root), a child whose parent, the root included,
+//! gives up its pid before the walk has proved it as that child's parent, with its subtree (see the
+//! parent read below), and broker-spawned escapes. On Windows it also
 //! misses a genuine descendant whose creator exited and whose creator's pid now belongs to a later
 //! in-tree process, with its subtree (see the parent-order rule below).
 //!
@@ -87,10 +88,12 @@
 //! A snapshot row's ppid is only a number. The resolver reads the candidate again, and its parent
 //! number and id (on Windows, also the order key) all come from that one read, so they describe the
 //! same process. A candidate whose parent number is not the accepted parent's pid is dropped, and so is one whose accepted
-//! parent no longer holds that pid when the read is done. So a descendant whose parent exits while
-//! the walk runs is dropped with its subtree: Linux and macOS reparent it, so its record names its
-//! new parent; Windows never updates the creator pid, which still names the dead parent, and the
-//! read cannot tell that from a pid that changed hands. On Windows a candidate whose key does not
+//! parent no longer holds that pid when the read is done. So a child whose parent gives up its pid
+//! before that proof is dropped with its subtree: the proof cannot tell that from a pid that changed
+//! hands. On Linux and macOS so is a child whose parent exits before its read, for the exit
+//! reparents it and its record names its new parent. On Windows the creator pid is never updated,
+//! and a parent that exited still holds its pid while a handle to it is open, so its child is kept.
+//! On Windows a candidate whose key does not
 //! follow the bound (above) is dropped as `Gone` in the same read, before the parent is proved: a
 //! process that cannot be the child is not a member the walk failed to assess. A candidate whose own
 //! read fails (no record, on Windows no sequence number, or a parent number that cannot be read) goes to the proof of the accepted parent
