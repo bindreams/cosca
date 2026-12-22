@@ -9,7 +9,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use super::{conclude, prepare_hold, start, start_held_via, start_via, OnFailure, Started};
+use super::platform::conclude;
+use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::in_child::InChild;
@@ -780,7 +781,7 @@ fn assert_unmovable_pidfd_ends_the_child(failure: Result<Started, SpawnFailure>)
     assert!(
         crate::error::Report(&cause)
             .to_string()
-            .contains(super::UNMOVABLE_PIDFD),
+            .contains(super::platform::UNMOVABLE_PIDFD),
         "{cause:?}"
     );
     let pid = CLONED.get().expect("the clone ran");
@@ -1132,9 +1133,10 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
 
     use super::fork_exec::{Failure, Progress};
-    use super::MoveOutcome;
-    use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
+    use super::platform::{verdict, Verdict, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
+    use super::DIED_BEFORE_EXEC;
     use crate::child::owned::teardown::Past;
+    use crate::child::spawn::moved_channel::MoveOutcome;
     use crate::error::{first_os_code, Report};
 
     const PID: u32 = 4_000_001;
@@ -1268,7 +1270,7 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
 
     let of = |call, errno: i32| {
         let failure = Failure::Step(StepFailure {
-            kind: super::mark_kind(call),
+            kind: super::platform::mark_kind(call),
             value: errno as u16,
         });
         super::failed(4_000_001, failure, None)
@@ -1299,12 +1301,12 @@ fn a_failed_walk_of_close_fds_names_the_step_and_the_call() {
 }
 
 /// The held spawn of `/bin/true` through `fork`, as `spawn` makes it, with no containment.
-fn start_held_over(fork: ForkFn) -> Result<(Started, super::Hold), SpawnFailure> {
+fn start_held_over(fork: ForkFn) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     start_held_of(fork, &program_of("/bin/true", &["true"]))
 }
 
 /// [`start_held_over`] of `program`.
-fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, super::Hold), SpawnFailure> {
+fn start_held_of(fork: ForkFn, program: &Program) -> Result<(Started, crate::child::spawn::hold::Hold), SpawnFailure> {
     let mut steps = InChild::default();
     let gate = prepare_hold(&crate::identity::HostKernel, &mut steps, program).expect("ready the hold");
     GATE.set(gate.as_raw_fd());
@@ -1429,7 +1431,7 @@ fn a_held_spawn_whose_gate_cannot_be_read_fails_not_started_and_leaves_no_child(
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNREADABLE), "{said}");
+    assert!(said.contains(super::platform::UNREADABLE), "{said}");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     assert_cloned_child_reaped();
 }
@@ -1548,7 +1550,7 @@ fn a_held_spawn_whose_pidfd_cannot_be_moved_fails_not_started() {
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNMOVABLE_PIDFD), "{said}");
+    assert!(said.contains(super::platform::UNMOVABLE_PIDFD), "{said}");
     assert_cloned_child_reaped();
 }
 
@@ -1621,7 +1623,7 @@ fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_t
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::UNLOOKED), "{said}");
+    assert!(said.contains(super::platform::UNLOOKED), "{said}");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     reap_cloned_child();
     assert!(!marker.exists(), "the program never ran");
