@@ -894,8 +894,8 @@ fn fixture_hold_a_file_undumpable() {
     assert_eq!(set, 0, "PR_SET_DUMPABLE: {}", std::io::Error::last_os_error());
     eprintln!("{HOLDING_LINE}");
     let mut byte = [0_u8; 1];
-    // Only end of file is expected; whatever comes, the file is held until then.
-    let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
+    // The driver writes nothing: the read ends when it closes the pipe.
+    std::io::Read::read(&mut std::io::stdin(), &mut byte).expect("read stdin until it closes");
 }
 
 /// A process of this user that is not dumpable has its descriptor table owned by root: the kernel's own

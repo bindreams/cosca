@@ -249,10 +249,14 @@ impl<'k> Question<'k> {
                 let Some(mount) = shown.mount else {
                     return Ok(None);
                 };
-                if mounts.get().is_none() {
-                    let _ = mounts.set(self.mounts(pid, tid)?);
-                }
-                Ok(mounts.get().and_then(|mounts: &Mounts| mounts.device(mount)))
+                let mounts = match mounts.get() {
+                    Some(mounts) => mounts,
+                    None => {
+                        let read = self.mounts(pid, tid)?;
+                        mounts.get_or_init(|| read)
+                    }
+                };
+                Ok(mounts.device(mount))
             };
             if !self.target.may_be(&shown, device)? {
                 continue;
