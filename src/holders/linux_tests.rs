@@ -11,6 +11,7 @@ use crate::error::{first_os_code, Error};
 use crate::holders::{of_with, Holder, Look};
 use crate::identity::stat_parse::{stat_fixture_with_threads, PF_EXITING, PF_KTHREAD};
 use crate::identity::{FakeKernel, FileId, HostKernel, Kernel as _, OpenFile};
+use crate::test_groups::{root, unprivileged, Group};
 
 const PID: u32 = 41;
 const TID: u32 = 42;
@@ -866,4 +867,93 @@ fn the_file_system_has_the_last_word() {
         .on_read("41/task/41/fdinfo/3", Ok(FDINFO))
         .on_descriptor_file(TABLE, 3, Ok(OTHER_OPEN));
     assert_left_out(look(&kernel));
+}
+
+// On the host =====
+
+/// The env var that names the file [`fixture_hold_a_file_undumpable`] holds.
+const HELD_ENV: &str = "COSCA_TESTCFG_HOLDERS_HELD";
+/// The line [`fixture_hold_a_file_undumpable`] writes to stderr once it holds the file and is not dumpable.
+const HOLDING_LINE: &str = "COSCA_HOLDERS_HOLDING";
+
+/// Opens the file [`HELD_ENV`] names, stops being dumpable, says so, and holds it until its stdin closes.
+#[skuld::test]
+fn fixture_hold_a_file_undumpable() {
+    if !crate::test_child::is_fixture_reexec() {
+        return;
+    }
+    let path = std::env::var_os(HELD_ENV).expect("the file to hold is named");
+    let _held = std::fs::File::open(path).expect("open the file");
+    // SAFETY: `prctl(PR_SET_DUMPABLE)` takes integers and changes only this process's flag.
+    let set = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    assert_eq!(set, 0, "PR_SET_DUMPABLE: {}", std::io::Error::last_os_error());
+    eprintln!("{HOLDING_LINE}");
+    let mut byte = [0_u8; 1];
+    // Only end of file is expected; whatever comes, the file is held until then.
+    let _ = std::io::Read::read(&mut std::io::stdin(), &mut byte);
+}
+
+/// A process of this user that is not dumpable has its descriptor table owned by root: the kernel's own
+/// `EACCES`, where `stat` is still readable, is a refusal.
+///
+/// Mutants: a hidden table means the process does not use the file; it means the process changed.
+#[skuld::test]
+fn a_holder_the_caller_may_not_look_at_is_refused(#[fixture(unprivileged)] _group: &Group) {
+    use std::io::BufRead as _;
+
+    let file = tempfile::NamedTempFile::new().expect("a temporary file");
+    let mut cmd = crate::test_child::fixture_command(crate::test_child::fixture_path!(fixture_hold_a_file_undumpable));
+    cmd.env(HELD_ENV, file.path()).stdin(std::process::Stdio::piped());
+    let mut child = crate::test_spawn::spawn(&mut cmd).expect("spawn the holder");
+    let mut lines = std::io::BufReader::new(child.stderr.take().expect("its stderr is piped")).lines();
+    let holding = lines.by_ref().map_while(Result::ok).any(|line| line == HOLDING_LINE);
+
+    let looked = holding.then(|| {
+        let question = Question::ask(&HostKernel, file.path()).expect("ask who uses the file");
+        question.look(child.id())
+    });
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait for the holder");
+
+    let looked = looked.unwrap_or_else(|| panic!("the holder ended before it held the file: {status}"));
+    let look = looked.expect("the question is answered");
+    assert_refused(look);
+    assert!(status.success(), "the holder: {status}");
+}
+
+/// Root reads what another user's process has open, its `mountinfo` and its threads, and every kernel
+/// thread's entries, so one answer it alone gets that ends the question is a failure only root sees.
+///
+/// Mutant: any read root alone can make fails the question.
+#[skuld::test]
+fn a_root_caller_names_another_users_holder(#[fixture(root)] _group: &Group) {
+    use std::os::unix::process::CommandExt as _;
+
+    let file = tempfile::NamedTempFile::new().expect("a temporary file");
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("infinity")
+        .stdin(std::fs::File::open(file.path()).expect("open the file"))
+        .uid(65534)
+        .gid(65534);
+    // The descriptor is in place before `exec`, and `spawn` returns after it.
+    let mut child = crate::test_spawn::spawn(&mut cmd).expect("spawn the holder");
+    let id = crate::identity::ProcessId::of_with(&HostKernel, child.id()).0.found();
+
+    let report = crate::holders::of(file.path());
+    child.kill().expect("kill the holder");
+    child.wait().expect("reap the holder");
+
+    let report = report.expect("the question is answered");
+    let holder = report
+        .holders()
+        .iter()
+        .find(|holder| holder.pid() == child.id())
+        .unwrap_or_else(|| panic!("the holder is named: {report:?}"));
+    assert_eq!(
+        holder.id(),
+        Some(id.expect("the holder's identity is read")),
+        "{holder:?}"
+    );
+    let image = holder.image().expect("its program is read");
+    assert_eq!(image.file_name(), Some(std::ffi::OsStr::new("sleep")), "{image:?}");
 }

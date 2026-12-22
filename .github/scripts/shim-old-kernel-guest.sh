@@ -2,7 +2,9 @@
 # Runs inside the virtme-ng guest of the "Shim on Linux" steps in ci.yaml. Checks which kernel booted, then runs the
 # elevation shim's tests and the fork-exec core's (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the vfork
 # release and the spawn's records) on it: first as the unprivileged user that built them, with a setuid-root copy
-# of the test binary for the test that refuses one, then as root for the tests that need root. It
+# of the test binary for the test that refuses one, then as root for the tests that need root. `holders::of`'s
+# tests run as that user too: on the oldest kernel `fdinfo` shows no inode and is not readable by a process that
+# is not dumpable, and `statx` names no mount. It
 # writes <result file> only on full success ("ok <tag> <uname -r>"); the host step reads that file,
 # so a guest that failed, or never ran, cannot pass the job.
 # Usage: shim-old-kernel-guest.sh <kernel tag, such as v5.6> <result file> <uid> <gid> <test binary>
@@ -71,6 +73,18 @@ for name in foreign_writer_of_a_is_refused owner_exit_before_answer_is_123 owner
     a_child_fd_on_the_status_channels_number_does_not_hide_a_failed_exec \
     a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed; do
     passed "$unpriv_log" "$name"
+done
+
+# `holders::of`'s, as the same user. The test that is not dumpable prints whether it could read its own `fdinfo`.
+holders_log="$(mktemp)"
+setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+    cargo nextest run --locked --no-fail-fast --no-tests=fail --lib --test holders --success-output immediate \
+    -E 'test(holders::) | binary(holders)' >"$holders_log" 2>&1 || status=$?
+cat "$holders_log"
+((status == 0)) || exit "$status"
+for name in a_caller_that_is_not_dumpable_names_a_holder a_holder_the_caller_may_not_look_at_is_refused \
+    a_process_that_has_the_file_open_is_named a_caller_that_cannot_read_its_own_fdinfo_still_asks; do
+    passed "$holders_log" "$name"
 done
 
 # The tests that need root: pid namespaces, a tracer, a real uid switch.

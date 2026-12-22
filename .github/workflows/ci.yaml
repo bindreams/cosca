@@ -785,7 +785,7 @@ jobs:
             ~/.cache/virtme-ng/v6.1/amd64
           key: virtme-ng-mainline-v5.6-v6.1-amd64
 
-      # The guest runs `cargo nextest run --lib` on this checkout, so the library's tests are built here first. The
+      # The guest runs `cargo nextest run --lib`, and `--test holders`, on this checkout, so they are built here first. The
       # test that refuses a setuid copy of the shim runs a setuid-root copy of the test binary, which the guest makes;
       # the binary is built here, as the user who owns the checkout.
       - name: "Shim on Linux: build the tests and the test binary"
@@ -794,7 +794,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo nextest run --locked --lib --no-run
+          cargo nextest run --locked --lib --test holders --no-run
           testbin="$(cargo build --locked --bin cosca_testbin --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "cosca_testbin") | .executable' \
             | grep -v '^null$' | grep . | head -n1)"
