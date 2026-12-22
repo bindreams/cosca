@@ -482,6 +482,14 @@ fn a_refused_fork_is_not_started_with_its_errno() {
 const FULL_TABLE_MARKER: &str = "COSCA_TESTCFG_START_FULL_TABLE";
 const FULL_TABLE_CASE: &str = "COSCA_TESTCFG_START_FULL_TABLE_CASE";
 
+/// The fork, then a soft descriptor limit of 3 in the parent.
+///
+/// A real full table holds no descriptor at or above its limit; this one does. XNU's `poll` adds a knote per
+/// descriptor, and growing the process's knote list to a number at or above the soft limit fails, which `poll`
+/// answers with `POLLNVAL` on an open descriptor (`kq_add_knote`, `poll_nocancel`). So the list is first grown
+/// to cover the highest descriptor open: no new one can be made under the lowered limit, so it covers every
+/// descriptor the start polls.
+///
 /// # Safety
 ///
 /// As [`ForkFn`]'s.
@@ -489,6 +497,19 @@ unsafe fn then_a_full_table(kind: CloneKind) -> Result<Fork, i32> {
     // SAFETY: the caller's contract.
     let fork = unsafe { forked_alone(kind) }?;
     if let Fork::Parent(_) = &fork {
+        let highest = *crate::test_support::descriptors_of(std::process::id() as libc::pid_t)
+            .keys()
+            .next_back()
+            .expect("a descriptor is open");
+        let mut fds = libc::pollfd {
+            fd: highest,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd`, and a zero timeout.
+        let polled = unsafe { libc::poll(&mut fds, 1, 0) };
+        assert!(polled >= 0, "poll {highest}: {}", std::io::Error::last_os_error());
+        assert_eq!(fds.revents & libc::POLLNVAL, 0, "poll {highest}: not open");
         // SAFETY: valid `rlimit`s.
         unsafe {
             let mut saved: libc::rlimit = std::mem::zeroed();
