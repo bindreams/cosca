@@ -103,7 +103,7 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `NotSent`, `NotYet`, `Unknown`); the producer says which (an error found by a check after a send that went
   out is `Sent`; an answer that cannot say whether the event went out is `Unknown`; a proxy that found no
   console for a child that has not connected its console yet is `NotYet`; a send that reached no process,
-  an empty group or leaf, one whose every member refused it, or (macOS) a process whose exit had begun,
+  an empty group or leaf, a group, leaf or tree walk whose every member refused it, or (macOS) a process whose exit had begun,
   which the kernel took no signal for (`Sent::Exited`), is `NotSent` whatever its answer). A root's
   record names a stop only for a send that went out or may have, so a later error never says a stop was sent
   before it when none was. After the action returns,

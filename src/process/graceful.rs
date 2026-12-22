@@ -346,13 +346,15 @@ impl Process {
     ///
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
-    /// is `Ok` when every one is gone. A root that had exited before the call is
+    /// is `Ok` when every one is gone. A process forked after that walk is not seen, and may still run
+    /// after an `Ok`. A root that had exited before the call is
     /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
     /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk
     /// cannot be made (the process table cannot be read), they are killed and waited for, the root's
     /// reparented ones included, and the call is the walk's error. Children one of them forked after
-    /// that walk are not seen (the limit of [`kill_tree`](Process::kill_tree)). The root is not
-    /// killed, and a retry walks from it.
+    /// that walk are not seen (the limit of [`kill_tree`](Process::kill_tree)), nor does a retry find them:
+    /// their parent's death took them out of the root's tree. The root is not killed, and a retry walks from
+    /// it.
     ///
     /// A caller that cannot wait without a bound uses
     /// [`graceful_shutdown_tree_timeout`](Process::graceful_shutdown_tree_timeout).

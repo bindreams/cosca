@@ -825,9 +825,9 @@ impl Child {
     /// here, [`Unknown`](crate::stop::SendOutcome::Unknown) for the proxy's). A caller that only wants the tree
     /// gone calls [`kill_tree`](Child::kill_tree) after any error.
     ///
-    /// **macOS `Containment::FdMarker`:** `Err` means at least one known or suspected tree member
-    /// could not be assessed or signalled this call, whereas a `TreeWalk` signal only warns of a
-    /// refused send. The tree may still be partially alive after such an `Err`. This is a real,
+    /// **`Containment::TreeWalk`, and macOS `Containment::FdMarker`:** `Err` can mean that at least one
+    /// known or suspected tree member could not be assessed or signalled this call; every other one was
+    /// signalled all the same. The tree may still be partially alive after such an `Err`. This is a real,
     /// expected outcome on a real host (e.g. a member that `exec`s a setuid binary becomes
     /// unqueryable), not a bug to route around by ignoring the `Result`.
     ///
