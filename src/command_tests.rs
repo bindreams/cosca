@@ -577,7 +577,9 @@ fn a_failure_after_the_spawn_whose_job_kill_is_refused_says_the_jobs_close_ends_
     crate::log_capture::install();
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(["cmd.exe", "/d", "/c", &format!("more >nul & exit {RELEASED_EXIT_CODE}")]);
+    // `set /p` is `cmd`'s own read: the job's close has no `more.com` to end first, after which `cmd`
+    // could still exit with the code.
+    cmd.args(["cmd.exe", "/d", "/c", &format!("set /p x= & exit {RELEASED_EXIT_CODE}")]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.stdout(crate::Stdio::null()).expect("set stdout");
     cmd.contain();
