@@ -247,10 +247,10 @@ fn bad_base_is_its_own_error() {
         );
         match got {
             Err(Error::Io(e)) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{program:?}: {e}");
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidFilename, "{program:?}: {e}");
                 assert_eq!(e.to_string(), "current_dir(\"\") names no directory", "{program:?}");
             }
-            other => panic!("{program:?}: expected Io(NotFound), got {other:?}"),
+            other => panic!("{program:?}: expected Io(InvalidFilename), got {other:?}"),
         }
     }
 }

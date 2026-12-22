@@ -184,16 +184,16 @@ pub(crate) fn complete_base(
 
 /// The checks a lookup makes on a base as written, before anything reads or completes it: no
 /// interior NUL, which Win32 would truncate at, and not empty. `""` names no directory, and
-/// completing it would silently yield this process's cwd; it is `NotFound`, as the POSIX spawn's
-/// `chdir("")` reports.
+/// completing it would silently yield this process's cwd; it is `InvalidFilename`, the kind of
+/// `CreateProcessW`'s own answer to `""`.
 ///
 /// Every spawn route reaches it: a Windows spawn completes `current_dir` before its routes split
-/// (`windows_raw::SpawnEnv`). `tests/raw_windows.rs` pins `NotFound` on both backends.
+/// (`windows_raw::SpawnEnv`).
 fn check_current_dir(dir: &Path) -> Result<(), Error> {
     ensure_no_nul_wide("working directory", dir.as_os_str())?;
     if dir.as_os_str().is_empty() {
         return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidFilename,
             "current_dir(\"\") names no directory",
         )));
     }

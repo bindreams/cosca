@@ -187,7 +187,8 @@ pub struct Target {
 /// - A name with a separator is no search. On POSIX the answer is the entry a spawn hands its
 ///   launch, a directory or device included, which the launch then refuses.
 /// - On both hosts a relative name's base that is missing or not a directory is the base's own
-///   error, never `None`; a bare or absolute name's directory is left to the spawn.
+///   error, never `None`; for a bare or absolute name such a base is left to the spawn. An empty
+///   base is refused on Windows for every name, as a spawn refuses an empty `current_dir`.
 ///
 /// `env` is the child's whole environment. The `PATH` searched is the one [`Env::get`] answers, as are
 /// the `=X:` entries a Windows drive-relative name is completed from. An entry no child can be given
@@ -196,7 +197,8 @@ pub struct Target {
 /// # Errors
 ///
 /// `InvalidInput` for a name [`classify`] refuses, and for the refusals that depend on the base;
-/// the base's own error; and the error of an entry the search cannot examine that `policy` does not
+/// [`InvalidFilename`](std::io::ErrorKind::InvalidFilename) for an empty base on Windows; the
+/// base's own error; and the error of an entry the search cannot examine that `policy` does not
 /// pass over, naming the entry and the candidate, with the OS code down its `source()` chain.
 ///
 /// # Examples

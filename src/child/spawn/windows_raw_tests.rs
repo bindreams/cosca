@@ -947,8 +947,8 @@ fn an_empty_current_dir_is_refused_on_both_arms() {
     for (arm, cmd) in [("Search", search), ("Exact", exact)] {
         let env = spawn_env_with(&cmd, || panic!("{arm}: must not read the cwd")).unwrap();
         match target(&cmd, &env) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{arm}: {e}"),
-            Err(other) => panic!("{arm}: expected Io(NotFound), got {other:?}"),
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidFilename, "{arm}: {e}"),
+            Err(other) => panic!("{arm}: expected Io(InvalidFilename), got {other:?}"),
             Ok(_) => panic!("{arm}: an empty current_dir must be refused"),
         }
     }
