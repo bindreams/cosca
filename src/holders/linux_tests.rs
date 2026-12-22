@@ -40,6 +40,11 @@ fn dev_null() -> std::fs::File {
 }
 
 fn look(kernel: &FakeKernel) -> Look {
+    look_at(kernel).expect("the question is answered")
+}
+
+/// [`look`], with the error that ends the question.
+fn look_at(kernel: &FakeKernel) -> Result<Look, Error> {
     let question = Question {
         kernel,
         dir: HostKernel.open_proc().expect("/proc opens"),
@@ -47,6 +52,11 @@ fn look(kernel: &FakeKernel) -> Look {
         target: target(),
     };
     question.look(PID)
+}
+
+/// [`process`] whose checked `/proc` reads `self/stat`, so that an `EPERM` is `hidepid`'s.
+fn hidepid(tids: &[u32]) -> FakeKernel<'static> {
+    process(tids).on_read("self/stat", Ok(b""))
 }
 
 #[track_caller]
@@ -108,8 +118,10 @@ fn one_thread(fds: &[u32]) -> FakeKernel<'static> {
 
 // Descriptors =====
 
+/// The target's own mount may be unlisted too (detached, or outside the root directory).
+///
 /// Mutants: the inode numbers are not compared; the mounts' ids are compared in place of their devices; a
-/// mount that is not listed is taken for another file system's.
+/// mount that is not listed is taken for another file system's, the descriptor's or the target's.
 #[skuld::test]
 fn only_a_descriptor_shown_to_be_another_file_is_ruled_out() {
     /// What reading the device of the descriptor's mount gives.
@@ -120,16 +132,22 @@ fn only_a_descriptor_shown_to_be_another_file_is_ruled_out() {
     }
     use Device::{NotRead, Read};
 
-    let target = target();
-    for (mount, ino, device, expected) in [
-        (Some(30), Some(7), NotRead, true),
-        (Some(30), Some(8), NotRead, false),
-        (Some(30), None, NotRead, true),
-        (Some(41), Some(7), Read(Some((8, 1))), true),
-        (Some(41), Some(7), Read(Some((0, 50))), false),
-        (Some(41), None, Read(Some((0, 50))), false),
-        (Some(41), Some(7), Read(None), true),
-        (None, None, NotRead, true),
+    let listed = target();
+    let unlisted = Target {
+        device: None,
+        ..target()
+    };
+    for (target, mount, ino, device, expected) in [
+        (&listed, Some(30), Some(7), NotRead, true),
+        (&listed, Some(30), Some(8), NotRead, false),
+        (&listed, Some(30), None, NotRead, true),
+        (&listed, Some(41), Some(7), Read(Some((8, 1))), true),
+        (&listed, Some(41), Some(7), Read(Some((0, 50))), false),
+        (&listed, Some(41), None, Read(Some((0, 50))), false),
+        (&listed, Some(41), Some(7), Read(None), true),
+        (&listed, None, None, NotRead, true),
+        (&unlisted, Some(41), Some(7), Read(Some((0, 50))), true),
+        (&unlisted, Some(41), None, Read(None), true),
     ] {
         let shown = Shown {
             path_only: false,
@@ -138,9 +156,14 @@ fn only_a_descriptor_shown_to_be_another_file_is_ruled_out() {
         };
         let may_be = target.may_be(&shown, || match device {
             NotRead => panic!("{shown:?}: the device is read"),
-            Read(device) => device,
+            Read(device) => Ok::<_, std::convert::Infallible>(device),
         });
-        assert_eq!(may_be, expected, "{shown:?}, {device:?}");
+        let target_device = target.device;
+        assert_eq!(
+            may_be,
+            Ok(expected),
+            "{shown:?}, {device:?}, the target's {target_device:?}"
+        );
     }
 }
 
@@ -164,18 +187,26 @@ fn a_threads_mounts_are_read_once() {
     assert_eq!(kernel.reads_of("41/task/41/mountinfo"), 1);
 }
 
-/// Either read of it. A descriptor gone since the listing may have been closed or moved to a number already
-/// passed, and a moved file looks like a closed one: the process changed. Any other failure is the OS's.
+/// A descriptor gone since the listing may have been closed or moved to a number already passed, and a moved
+/// file looks like a closed one: the process changed. A descriptor `/proc` does not show, or whose file answers
+/// an error, is the OS's refusal.
 ///
 /// Mutants: a descriptor that is gone is skipped; every error is a refusal; every error is a change.
 #[skuld::test]
 fn a_descriptor_that_does_not_answer_counts_the_process() {
     for (errno, counted) in [
-        (libc::EIO, assert_refused as fn(Look)),
+        (libc::EACCES, assert_refused as fn(Look)),
         (libc::ENOENT, assert_changed),
         (libc::ESRCH, assert_changed),
     ] {
         counted(look(&one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(errno))));
+    }
+    for (errno, counted) in [
+        (libc::EIO, assert_refused as fn(Look)),
+        (libc::EACCES, assert_refused),
+        (libc::ENOENT, assert_changed),
+        (libc::ESRCH, assert_changed),
+    ] {
         let shown = one_thread(&[3]).on_read("41/task/41/fdinfo/3", Ok(FDINFO));
         counted(look(&shown.on_descriptor_file(TABLE, 3, Err(errno))));
     }
@@ -186,7 +217,7 @@ fn a_descriptor_that_does_not_answer_counts_the_process() {
 /// Mutants: the last failure wins; the first failure wins.
 #[skuld::test]
 fn a_refusal_outweighs_a_change() {
-    for (first, second) in [(libc::EIO, libc::ENOENT), (libc::ENOENT, libc::EIO)] {
+    for (first, second) in [(libc::EACCES, libc::ENOENT), (libc::ENOENT, libc::EACCES)] {
         let kernel = one_thread(&[3, 4])
             .on_read("41/task/41/fdinfo/3", Err(first))
             .on_read("41/task/41/fdinfo/4", Err(second));
@@ -244,11 +275,10 @@ fn a_process_whose_threads_cannot_be_listed_is_counted() {
     for (errno, counted) in [
         (libc::EACCES, assert_refused as fn(Look)),
         (libc::EPERM, assert_refused),
-        (libc::EMFILE, assert_refused),
         (libc::ENOENT, assert_changed),
         (libc::ESRCH, assert_changed),
     ] {
-        counted(look(&process(&[PID]).on_tids(PID, Err(errno))));
+        counted(look(&hidepid(&[PID]).on_tids(PID, Err(errno))));
     }
 }
 
@@ -349,6 +379,57 @@ fn a_process_whose_threads_changed_is_counted() {
 fn a_table_that_may_not_be_listed_counts_the_process() {
     let kernel = process(&[PID]).on_descriptors(TABLE, Err(libc::EACCES));
     assert_refused(look(&kernel));
+}
+
+/// A failure that says nothing of the process, such as this process's descriptor table being full, ends the
+/// question: a count would say that more rights can help.
+///
+/// Mutant: such a failure is a refusal.
+#[skuld::test]
+fn a_read_that_fails_for_another_reason_fails_the_question() {
+    for errno in [libc::EMFILE, libc::EIO] {
+        for kernel in [
+            process(&[PID]).on_tids(PID, Err(errno)),
+            process(&[PID]).on_descriptors(TABLE, Err(errno)),
+            one_thread(&[3]).on_read("41/task/41/fdinfo/3", Err(errno)),
+            one_thread(&[]).on_read("41/task/41/stat", Err(errno)),
+        ] {
+            let failed = look_at(&kernel).expect_err("the question fails");
+            assert!(matches!(failed, Error::Unassessable { .. }), "{failed:?}");
+            assert_eq!(first_os_code(&failed), Some(errno), "{failed:?}");
+        }
+    }
+}
+
+/// Mutant: a refusal is counted.
+#[skuld::test]
+fn a_refused_read_fails_the_question() {
+    let other_mount = |kernel: FakeKernel<'static>| kernel.on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t50\n"));
+    for kernel in [
+        process(&[PID]).on_tids(PID, Err(libc::ENOSYS)),
+        process(&[PID]).on_descriptors(TABLE, Err(libc::ENOSYS)),
+        // A filter that refuses every `openat2` refuses the re-check of an `EPERM` too.
+        process(&[PID])
+            .on_tids(PID, Err(libc::EPERM))
+            .on_read("self/stat", Err(libc::EPERM)),
+        other_mount(one_thread(&[3])).on_read("41/task/41/mountinfo", Err(libc::ENOSYS)),
+    ] {
+        let refused = look_at(&kernel).expect_err("the question fails");
+        assert!(matches!(refused, Error::Unsupported { .. }), "{refused:?}");
+    }
+}
+
+/// Mutant: mounts that cannot be read rule every other mount out.
+#[skuld::test]
+fn mounts_that_cannot_be_read_rule_out_no_descriptor() {
+    for errno in [libc::EIO, libc::EACCES, libc::EINVAL] {
+        let kernel = one_thread(&[3])
+            .on_read("41/task/41/fdinfo/3", Ok(b"mnt_id:\t50\n"))
+            .on_read("41/task/41/mountinfo", Err(errno))
+            .on_descriptor_file(TABLE, 3, Ok(FILE))
+            .on_read("41/task/41/exe", Ok(b"/bin/holder"));
+        assert_named(look(&kernel));
+    }
 }
 
 /// An exiting thread's table is gone before its files are closed, and then lists as empty or fails. What that is
@@ -484,7 +565,7 @@ fn a_pid_no_process_has_is_not_counted_where_pidfd_open_is_refused() {
         pids: Vec::new(),
         target: target(),
     };
-    assert_left_out(question.look(unheld));
+    assert_left_out(question.look(unheld).expect("the question is answered"));
 }
 
 /// Every table was read and none has the file, then the threads cannot be listed again.
@@ -492,8 +573,12 @@ fn a_pid_no_process_has_is_not_counted_where_pidfd_open_is_refused() {
 /// Mutants: a second listing that fails says nothing; it is always a change; it is always a refusal.
 #[skuld::test]
 fn a_second_listing_of_the_threads_that_fails_counts_the_process() {
-    let listed_again = |errno| one_thread(&[]).on_tids_after(PID, 1, Err(errno));
-    for errno in [libc::EACCES, libc::EPERM, libc::EMFILE] {
+    let listed_again = |errno| {
+        hidepid(&[PID])
+            .on_descriptors(TABLE, Ok(&[]))
+            .on_tids_after(PID, 1, Err(errno))
+    };
+    for errno in [libc::EACCES, libc::EPERM] {
         assert_refused(look(&listed_again(errno)));
     }
     for errno in [libc::ENOENT, libc::ESRCH] {
@@ -521,9 +606,9 @@ fn the_kernel_shows_that_a_process_has_ended() {
         target: target(),
     };
 
-    let ended = question.has_ended(pid);
-    let looked_at = question.look(pid);
-    let running = question.has_ended(std::process::id());
+    let ended = question.has_ended(pid).expect("its stat is read");
+    let looked_at = question.look(pid).expect("the question is answered");
+    let running = question.has_ended(std::process::id()).expect("its stat is read");
 
     child.wait().expect("reap `true`");
     assert_eq!((ended, running), (true, false));
@@ -573,7 +658,7 @@ fn the_report_says_how_many_processes_could_not_be_looked_at() {
         (report.holders().len(), report.refused(), report.changed())
     };
 
-    assert_eq!(counts(host().on_tids(PID, Err(libc::EMFILE))), (0, 1, 0));
+    assert_eq!(counts(host().on_tids(PID, Err(libc::EACCES))), (0, 1, 0));
 
     let changed = host()
         .on_tids(PID, Ok(&[PID]))

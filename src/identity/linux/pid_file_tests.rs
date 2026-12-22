@@ -1,7 +1,7 @@
 //! `pid_file::read` decides a failed read from the call that failed and its errno alone: a scan
 //! covers all of `/proc`, and a `kill(pid, 0)` probe of a foreign uid's process fails under `hidepid`.
 
-use super::{read, read_link, ReadOutcome};
+use super::{read, read_descriptor_file, read_descriptors, read_link, read_task, read_tasks, ReadOutcome, Unreadable};
 use crate::identity::{FakeKernel, HostKernel, Kernel};
 
 /// The call a row's errno answers for.
@@ -213,6 +213,104 @@ fn a_failed_link_read_is_what_its_call_and_errno_say() {
             (got, want) => panic!("{name}: expected {want:?}, got {got:?}"),
         }
     }
+}
+
+/// What a failed read of a thread's entries is, where its kind has a rule of its own: a listing whose
+/// `getdents` answers `ENOENT` lost its task after the open; an `fdinfo` whose `read(2)` answers
+/// `ENOENT` lost its descriptor; a `mountinfo` whose open answers `EINVAL` lost its namespaces. The
+/// same errno of a `stat` says nothing of the pid. The `statx` behind a descriptor is the file's own
+/// answer.
+///
+/// Mutants: a listing, an `fdinfo` or a `mountinfo` is classed as a `stat`; the `statx`'s errno is
+/// classed as the table's.
+#[skuld::test]
+fn a_threads_entry_has_the_rule_of_its_kind() {
+    use Call::{Open, Read};
+
+    /// Which read of the thread 4243 of 4242.
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Threads,
+        Table,
+        /// The thread's file of this name.
+        File(&'static str),
+    }
+    use Entry::{File, Table, Threads};
+
+    let rows = [
+        (Threads, Read, libc::ENOENT, Want::Exited),
+        (Table, Read, libc::ENOENT, Want::Exited),
+        (Table, Open, libc::ENOENT, Want::Missing),
+        (File("stat"), Read, libc::ENOENT, Want::Unreadable("could not be read")),
+        (File("fdinfo/3"), Read, libc::ENOENT, Want::Missing),
+        (File("fdinfo/3"), Open, libc::EACCES, Want::Hidden),
+        (File("mountinfo"), Open, libc::EINVAL, Want::Exited),
+        (File("stat"), Open, libc::EINVAL, Want::Unreadable("could not be read")),
+    ];
+    let dir = HostKernel.open_proc().expect("/proc opens");
+    for (entry, call, errno, want) in rows {
+        let name = format!("{entry:?}, {call:?} {errno}");
+        let kernel = FakeKernel::new();
+        let path = |file: &str| format!("4242/task/4243/{file}");
+        let read_file = |kernel: FakeKernel<'static>, file: &str| match call {
+            Open => kernel.on_read(&path(file), Err(errno)),
+            Read => kernel.on_read_failing_after_open(&path(file), errno),
+        };
+        let read = match entry {
+            Threads => {
+                let kernel = match call {
+                    Open => kernel.on_tids(4242, Err(errno)),
+                    Read => kernel.on_tids_failing_after_open(4242, errno),
+                };
+                without_value(read_tasks(&kernel, &dir, 4242))
+            }
+            Table => {
+                let kernel = match call {
+                    Open => kernel.on_descriptors(&path("fd"), Err(errno)),
+                    Read => kernel.on_descriptors_failing_after_open(&path("fd"), errno),
+                };
+                without_value(read_descriptors(&kernel, &dir, 4242, 4243))
+            }
+            File(file) => without_value(read_task(&read_file(kernel, file), &dir, 4242, 4243, file)),
+        };
+        match (read, want) {
+            (Ok(ReadOutcome::Exited(why)), Want::Exited)
+            | (Ok(ReadOutcome::Missing(why)), Want::Missing)
+            | (Ok(ReadOutcome::Hidden(why)), Want::Hidden) => {
+                assert_eq!(why.raw_os_error(), Some(errno), "{name}: the entry's own error is why");
+            }
+            (Err(unreadable), Want::Unreadable(words)) => {
+                assert!(unreadable.to_string().contains(words), "{name}: {unreadable}");
+            }
+            (got, want) => panic!("{name}: expected {want:?}, got {got:?}"),
+        }
+    }
+
+    let file = crate::identity::FileId { dev: (8, 1), ino: 7 };
+    let kernel = FakeKernel::new()
+        .on_descriptor_file("4242/task/4243/fd", 3, Err(libc::ENOENT))
+        .on_descriptor_file("4242/task/4243/fd", 4, Ok(file));
+    let statx = read_descriptor_file(&kernel, &dir, 4242, 4243, 3);
+    assert!(
+        matches!(&statx, Ok(ReadOutcome::Read(Err(e))) if e.raw_os_error() == Some(libc::ENOENT)),
+        "the file's own answer: {statx:?}"
+    );
+    let found = read_descriptor_file(&kernel, &dir, 4242, 4243, 4);
+    assert!(
+        matches!(found, Ok(ReadOutcome::Read(Ok(id))) if id == file),
+        "{found:?}"
+    );
+}
+
+/// `read` without the value it read, for a table of reads of several types.
+fn without_value<T>(read: Result<ReadOutcome<T>, Unreadable>) -> Result<ReadOutcome<()>, Unreadable> {
+    read.map(|outcome| match outcome {
+        ReadOutcome::Read(_) => ReadOutcome::Read(()),
+        ReadOutcome::Exited(e) => ReadOutcome::Exited(e),
+        ReadOutcome::Missing(e) => ReadOutcome::Missing(e),
+        ReadOutcome::Hidden(e) => ReadOutcome::Hidden(e),
+        ReadOutcome::Refused(refusal) => ReadOutcome::Refused(refusal),
+    })
 }
 
 /// A file that is not `stat` is read the same way, and named in the failure.

@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use self::shown::{Mounts, Shown};
 use super::{proved, Holder, Look};
 use crate::error::{Error, Report};
+use crate::identity::pid_file::{self, ReadOutcome, Unreadable};
 use crate::identity::stat_parse::{parse_flags, parse_num_threads, parse_state, PF_EXITING, PF_KTHREAD};
 use crate::identity::{
     read_own, signal_says_no_such_process, FileId, Kernel, OwnUnreadable, ProcDir, ProcScan, ProcessId,
@@ -59,15 +60,6 @@ enum SearchOutcome {
     Refused,
     /// This thread has the file open.
     Found(RawPid),
-}
-
-/// What a read that failed says of the search.
-fn unread(failure: &ReadFailure) -> SearchOutcome {
-    let (ReadFailure::Open(e) | ReadFailure::Read(e)) = failure;
-    match e.raw_os_error() {
-        Some(libc::ENOENT | libc::ESRCH) => SearchOutcome::Changed,
-        _ => SearchOutcome::Refused,
-    }
 }
 
 /// What `outcome`, of a thread's table, is worth by the thread's `stat`, read after it. `listed` is how many
@@ -115,14 +107,14 @@ impl<'k> Question<'k> {
         self.pids.clone()
     }
 
-    pub(super) fn look(&self, pid: RawPid) -> Look {
+    pub(super) fn look(&self, pid: RawPid) -> Result<Look, Error> {
         let before = match self.identity(pid) {
-            Resolved::Gone => return Look::NotUsing,
+            Resolved::Gone => return Ok(Look::NotUsing),
             read => read.found(),
         };
-        match self.search(pid) {
+        Ok(match self.search(pid)? {
             SearchOutcome::Found(tid) => {
-                let image = self.image(pid, tid);
+                let image = self.image(pid, tid)?;
                 let id = proved(before, self.identity(pid).found());
                 Look::Uses(Holder {
                     pid,
@@ -134,8 +126,8 @@ impl<'k> Question<'k> {
             unfinished @ (SearchOutcome::Changed | SearchOutcome::Refused) => {
                 // Before the identity: a main thread already released shows no thread count, whether the process
                 // exited or another thread took its pid (`execve`). The identity then tells which.
-                if self.has_ended(pid) {
-                    return Look::NotUsing;
+                if self.has_ended(pid)? {
+                    return Ok(Look::NotUsing);
                 }
                 match (before, self.identity(pid)) {
                     (_, Resolved::Gone) => Look::NotUsing,
@@ -147,7 +139,7 @@ impl<'k> Question<'k> {
                     _ => Look::Refused,
                 }
             }
-        }
+        })
     }
 
     fn identity(&self, pid: RawPid) -> Resolved<ProcessId> {
@@ -159,21 +151,21 @@ impl<'k> Question<'k> {
     /// A listing can skip a live thread when another ends meanwhile, and a thread started since can have the
     /// table of one that ended. Neither happened where each thread's `stat` counts as many as were listed, and
     /// all of them are listed again afterwards.
-    fn search(&self, pid: RawPid) -> SearchOutcome {
-        let tids = match self.kernel.tids(&self.dir, pid) {
+    fn search(&self, pid: RawPid) -> Result<SearchOutcome, Error> {
+        let tids = match self.searched(pid, "task", pid_file::read_tasks(self.kernel, &self.dir, pid))? {
             Ok(tids) => tids,
-            Err(failure) => return unread(&failure),
+            Err(outcome) => return Ok(outcome),
         };
         let mut outcome = SearchOutcome::Absent;
         // The main thread's first: a thread is skipped only for sharing a table already read.
         let others = tids.iter().copied().filter(|tid| *tid != pid);
         for tid in std::iter::once(pid).chain(others) {
-            outcome = outcome.max(self.search_thread(pid, tid, tids.len()));
+            outcome = outcome.max(self.search_thread(pid, tid, tids.len())?);
             if let SearchOutcome::Found(_) = outcome {
-                return outcome;
+                return Ok(outcome);
             }
         }
-        outcome.max(match self.kernel.tids(&self.dir, pid) {
+        let again = match self.searched(pid, "task", pid_file::read_tasks(self.kernel, &self.dir, pid))? {
             Ok(now) => {
                 let now: HashSet<RawPid> = now.into_iter().collect();
                 if tids.iter().all(|tid| now.contains(tid)) {
@@ -182,93 +174,162 @@ impl<'k> Question<'k> {
                     SearchOutcome::Changed
                 }
             }
-            Err(failure) => unread(&failure),
-        })
+            Err(outcome) => outcome,
+        };
+        Ok(outcome.max(again))
     }
 
     /// Searches the descriptor table of the thread `tid` of `pid`, one of `listed`.
-    fn search_thread(&self, pid: RawPid, tid: RawPid, listed: usize) -> SearchOutcome {
+    fn search_thread(&self, pid: RawPid, tid: RawPid, listed: usize) -> Result<SearchOutcome, Error> {
         // No answer is no skip, which only saves time. Two threads without a table compare as sharing one.
         let shared = tid != pid && self.kernel.share_descriptors(pid, tid) == Ok(true);
         let outcome = if shared {
             SearchOutcome::Absent
         } else {
-            self.read_table(pid, tid)
+            self.read_table(pid, tid)?
         };
         if let SearchOutcome::Found(_) = outcome {
-            return outcome;
+            return Ok(outcome);
         }
-        match self.kernel.read(&self.dir, &format!("{pid}/task/{tid}/stat")) {
+        let stat = pid_file::read_task(self.kernel, &self.dir, pid, tid, "stat");
+        Ok(match self.searched(pid, &format!("task/{tid}/stat"), stat)? {
             Ok(stat) => judged(outcome, &stat, listed),
-            Err(failure) => unread(&failure),
-        }
+            Err(unfinished) => unfinished,
+        })
     }
 
-    fn read_table(&self, pid: RawPid, tid: RawPid) -> SearchOutcome {
-        let thread = format!("{pid}/task/{tid}");
-        let table = format!("{thread}/fd");
-        let fds = match self.kernel.descriptors(&self.dir, &table) {
+    fn read_table(&self, pid: RawPid, tid: RawPid) -> Result<SearchOutcome, Error> {
+        let table = format!("task/{tid}/fd");
+        let fds = match self.searched(
+            pid,
+            &table,
+            pid_file::read_descriptors(self.kernel, &self.dir, pid, tid),
+        )? {
             Ok(fds) => fds,
-            Err(failure) => return unread(&failure),
+            Err(outcome) => return Ok(outcome),
         };
         let mounts = OnceCell::new();
         let mut outcome = SearchOutcome::Absent;
         for fd in fds {
-            let file = match self.kernel.read(&self.dir, &format!("{thread}/fdinfo/{fd}")) {
-                Ok(fdinfo) => {
-                    let shown = Shown::parse(&fdinfo);
-                    // The copies of this question's own descriptor in a forked child, and another program's
-                    // question.
-                    if shown.path_only {
-                        continue;
-                    }
-                    let device = || mounts.get_or_init(|| self.mounts(&thread)).device(shown.mount?);
-                    if !self.target.may_be(&shown, device) {
-                        continue;
-                    }
-                    self.kernel.descriptor_file(&self.dir, &table, fd)
-                }
-                Err(failure) => Err(failure),
-            };
-            match file {
-                Ok(id) if id == self.target.id => return SearchOutcome::Found(tid),
-                Ok(_) => {}
+            let fdinfo = pid_file::read_task(self.kernel, &self.dir, pid, tid, &format!("fdinfo/{fd}"));
+            let fdinfo = match self.searched(pid, &format!("task/{tid}/fdinfo/{fd}"), fdinfo)? {
+                Ok(fdinfo) => fdinfo,
                 // Also one that is gone since the listing: closed, or moved to a number already passed.
-                Err(failure) => outcome = outcome.max(unread(&failure)),
+                Err(unfinished) => {
+                    outcome = outcome.max(unfinished);
+                    continue;
+                }
+            };
+            let shown = Shown::parse(&fdinfo);
+            // The copies of this question's own descriptor in a forked child, and another program's
+            // question.
+            if shown.path_only {
+                continue;
+            }
+            let device = || -> Result<Option<(u32, u32)>, Error> {
+                let Some(mount) = shown.mount else {
+                    return Ok(None);
+                };
+                if mounts.get().is_none() {
+                    let _ = mounts.set(self.mounts(pid, tid)?);
+                }
+                Ok(mounts.get().and_then(|mounts: &Mounts| mounts.device(mount)))
+            };
+            if !self.target.may_be(&shown, device)? {
+                continue;
+            }
+            let file = format!("{table}/{fd}");
+            let opened = pid_file::read_descriptor_file(self.kernel, &self.dir, pid, tid, fd);
+            match self.searched(pid, &file, opened)? {
+                Ok(Ok(id)) if id == self.target.id => return Ok(SearchOutcome::Found(tid)),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => outcome = outcome.max(file_answered(pid, &file, &e)),
+                Err(unfinished) => outcome = outcome.max(unfinished),
             }
         }
-        outcome
+        Ok(outcome)
     }
 
-    /// The mounts `thread` lists; none where they cannot be read, which rules out no descriptor.
-    fn mounts(&self, thread: &str) -> Mounts {
-        match self.kernel.read(&self.dir, &format!("{thread}/mountinfo")) {
-            Ok(mountinfo) => Mounts::parse(&mountinfo),
-            Err(_) => Mounts::default(),
-        }
+    /// What `read` of `pid`'s `file` says of the look: its value, the look's outcome without it, or the error
+    /// that ends the question. A counted failure is logged at debug.
+    fn searched<T>(
+        &self,
+        pid: RawPid,
+        file: &str,
+        read: Result<ReadOutcome<T>, Unreadable>,
+    ) -> Result<Result<T, SearchOutcome>, Error> {
+        let (outcome, why) = match read {
+            Ok(ReadOutcome::Read(value)) => return Ok(Ok(value)),
+            Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e)) => (SearchOutcome::Changed, e),
+            Ok(ReadOutcome::Hidden(e)) => (SearchOutcome::Refused, e),
+            Ok(ReadOutcome::Refused(refusal)) => return Err(SCAN.refused(&refusal)),
+            Err(unreadable) => return Err(SCAN.unreadable(unreadable)),
+        };
+        log::debug!(
+            "holders: {pid}/{file} was not read ({report}): the process is counted as {outcome:?}",
+            report = Report(&why)
+        );
+        Ok(Err(outcome))
+    }
+
+    /// The mounts the thread `tid` of `pid` lists: none where they cannot be read, which rules out no
+    /// descriptor. A refusal ends the question.
+    fn mounts(&self, pid: RawPid, tid: RawPid) -> Result<Mounts, Error> {
+        Ok(
+            match pid_file::read_task(self.kernel, &self.dir, pid, tid, "mountinfo") {
+                Ok(ReadOutcome::Read(mountinfo)) => Mounts::parse(&mountinfo),
+                Ok(ReadOutcome::Refused(refusal)) => return Err(SCAN.refused(&refusal)),
+                unread => {
+                    log::debug!(
+                        "holders: {pid}/task/{tid}/mountinfo was not read, so no mount is ruled out: {unread:?}"
+                    );
+                    Mounts::default()
+                }
+            },
+        )
     }
 
     /// Whether `pid` has exited, reaped or not: its main thread has ended and no other is left. An ended main
-    /// thread alone is no proof: others may run, or have taken its pid (`execve`).
-    fn has_ended(&self, pid: RawPid) -> bool {
-        self.kernel
-            .read(&self.dir, &format!("{pid}/stat"))
-            .is_ok_and(|stat| matches!(parse_state(&stat), Some(b'Z' | b'X')) && parse_num_threads(&stat) == Some(1))
+    /// thread alone is no proof: others may run, or have taken its pid (`execve`). Only a `stat` that was read
+    /// is proof; a refusal ends the question.
+    fn has_ended(&self, pid: RawPid) -> Result<bool, Error> {
+        Ok(match pid_file::read(self.kernel, &self.dir, pid, "stat") {
+            Ok(ReadOutcome::Read(stat)) => {
+                matches!(parse_state(&stat), Some(b'Z' | b'X')) && parse_num_threads(&stat) == Some(1)
+            }
+            Ok(ReadOutcome::Refused(refusal)) => return Err(SCAN.refused(&refusal)),
+            _ => false,
+        })
     }
 
-    /// The program `pid` runs, read from its thread `tid`, which has not ended as the main thread may have.
-    fn image(&self, pid: RawPid, tid: RawPid) -> Option<PathBuf> {
-        match self.kernel.read_link(&self.dir, &format!("{pid}/task/{tid}/exe")) {
-            Ok(target) => Some(PathBuf::from(OsString::from_vec(target))),
-            Err(failure) => {
-                log::debug!(
-                    "holders: the program of pid {pid} could not be read ({report})",
-                    report = Report(&failure.into_io())
-                );
-                None
-            }
-        }
+    /// The program `pid` runs, read from its thread `tid`, which has not ended as the main thread may have:
+    /// `None` where it cannot be read. A refusal ends the question.
+    fn image(&self, pid: RawPid, tid: RawPid) -> Result<Option<PathBuf>, Error> {
+        Ok(
+            match pid_file::read_task_link(self.kernel, &self.dir, pid, tid, "exe") {
+                Ok(ReadOutcome::Read(target)) => Some(PathBuf::from(OsString::from_vec(target))),
+                Ok(ReadOutcome::Refused(refusal)) => return Err(SCAN.refused(&refusal)),
+                unread => {
+                    log::debug!("holders: the program of pid {pid} could not be read: {unread:?}");
+                    None
+                }
+            },
+        )
     }
+}
+
+/// What the file behind `pid`'s descriptor `file` answering `e` to its `statx` says of the look: one gone
+/// since it was listed is a change, any other answer is the file system's own. Logged at debug.
+fn file_answered(pid: RawPid, file: &str, e: &std::io::Error) -> SearchOutcome {
+    let outcome = match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ESRCH) => SearchOutcome::Changed,
+        _ => SearchOutcome::Refused,
+    };
+    log::debug!(
+        "holders: the file of {pid}/{file} answered {report}: the process is counted as {outcome:?}",
+        report = Report(e)
+    );
+    outcome
 }
 
 /// The file asked about. `_file` keeps its inode and its mount from being reused during the question.
@@ -309,20 +370,21 @@ impl Target {
 
     /// Whether a descriptor may be this file. `false` only where `/proc` proves it is another one: one open
     /// inode has one number, and is on one file system. Equal numbers prove nothing (btrfs repeats them
-    /// between subvolumes). `device` reads the device of the descriptor's mount, when it is listed.
-    fn may_be(&self, shown: &Shown, device: impl FnOnce() -> Option<(u32, u32)>) -> bool {
+    /// between subvolumes). `device` reads the device of the descriptor's mount, when it is listed; its error
+    /// is the answer.
+    fn may_be<E>(&self, shown: &Shown, device: impl FnOnce() -> Result<Option<(u32, u32)>, E>) -> Result<bool, E> {
         if let (Some(own), Some(other)) = (self.shown.ino, shown.ino) {
             if own != other {
-                return false;
+                return Ok(false);
             }
         }
         if shown.mount.is_none() || shown.mount == self.shown.mount {
-            return true;
+            return Ok(true);
         }
-        match (self.device, device()) {
+        Ok(match (self.device, device()?) {
             (Some(own), Some(other)) => own == other,
             _ => true,
-        }
+        })
     }
 }
 

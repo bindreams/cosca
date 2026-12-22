@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-use super::{proved, Holder};
+use super::{proved, Holder, Look};
 use crate::error::{win32_io_error, Error, Report};
 use crate::identity::windows_file_streams::each_alternate_stream;
 use crate::identity::{windows_image_path, Kernel, ProcessId, RawPid};
@@ -41,13 +41,13 @@ impl<'k> Question<'k> {
         self.users.clone()
     }
 
-    pub(super) fn look(&self, pid: RawPid) -> Holder {
+    pub(super) fn look(&self, pid: RawPid) -> Result<Look, Error> {
         let id = proved(self.before.get(&pid).copied(), self.after.get(&pid).copied());
-        Holder {
+        Ok(Look::Uses(Holder {
             pid,
             id,
             image: id.and_then(|id| image(self.kernel, id)),
-        }
+        }))
     }
 }
 

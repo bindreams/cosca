@@ -526,6 +526,12 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
+    /// Listing the descriptor table `table` opens it, and the listing itself fails with the raw `errno`.
+    pub(crate) fn on_descriptors_failing_after_open(mut self, table: &str, errno: i32) -> Self {
+        self.descriptors.push((table.to_owned(), Err((ReadCall::Read, errno))));
+        self
+    }
+
     /// The file behind descriptor `fd` of `table` is `answer`, or the raw errno of its `statx`.
     pub(crate) fn on_descriptor_file(mut self, table: &str, fd: u32, answer: Result<FileId, i32>) -> Self {
         self.descriptor_files.push((table.to_owned(), fd, answer));

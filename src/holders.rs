@@ -204,7 +204,7 @@ fn of_with(kernel: &dyn Kernel, path: &Path) -> Result<HolderReport, Error> {
         changed: 0,
     };
     for pid in others(question.candidates(), std::process::id()) {
-        report.add(question.look(pid));
+        report.add(question.look(pid)?);
     }
     Ok(report)
 }
@@ -228,16 +228,9 @@ enum Look {
     Refused,
 }
 
-#[cfg(windows)]
-impl From<Holder> for Look {
-    fn from(holder: Holder) -> Look {
-        Look::Uses(holder)
-    }
-}
-
 impl HolderReport {
-    fn add(&mut self, look: impl Into<Look>) {
-        match look.into() {
+    fn add(&mut self, look: Look) {
+        match look {
             Look::Uses(holder) => self.holders.push(holder),
             Look::NotUsing => {}
             Look::Changed => self.changed += 1,
