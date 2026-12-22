@@ -557,8 +557,9 @@ pub(super) fn release_with_a_signalled_root(who: &str, mut child: StdChild, sign
 /// `HostKernel`", "the kill ignores a start time that differs", each in `hard_kill` and in
 /// `terminate`: the descendant is signalled.
 ///
-/// A member whose identity cannot be read at kill time is `Unassessable`. `hard_kill` returns it and
-/// warns of nothing; `terminate`, which cannot, warns.
+/// A member whose identity cannot be read at kill time is `Unassessable`: `hard_kill` and `terminate`
+/// both return an error naming it, and warn of nothing. It refused no signal, so `terminate`'s error is
+/// `Unassessable` too. Mutant: "every member `terminate` did not signal is a refusal".
 #[skuld::test]
 fn every_id_walk_re_verifies_a_descendants_kill_through_its_kernel() {
     crate::log_capture::install();
@@ -579,21 +580,28 @@ fn every_id_walk_re_verifies_a_descendants_kill_through_its_kernel() {
                 .live_without_pidfs(descendant.pid(), pidfd_of(descendant.pid()))
                 .on_read_after(&format!("{}/stat", descendant.pid()), 2, answer);
             let result = walk(&kernel, root);
-            // A refused kill leaves the descendant running, so `hard_kill` names it; `terminate` is
-            // best effort. A descendant shown as another process is gone, not left behind.
+            // A descendant shown as another process is gone, not left behind.
             let warned: Vec<_> = crate::log_capture::warns_since(mark, "treewalk:")
                 .into_iter()
                 .filter(|said| said.contains(&descendant.pid().to_string()))
                 .collect();
-            if name == "hard_kill" && !shows_a_new_owner {
+            assert_eq!(
+                warned,
+                Vec::<String>::new(),
+                "{name}, new owner {shows_a_new_owner}: an error is the report"
+            );
+            if shows_a_new_owner {
+                assert!(result.is_ok(), "{name}: {result:?}");
+            } else if name == "hard_kill" {
                 assert_not_killed(result, descendant.pid(), &[]);
-                assert_eq!(warned, Vec::<String>::new(), "the error is the report");
             } else {
-                assert!(result.is_ok(), "{name}, new owner {shows_a_new_owner}: {result:?}");
-                assert_eq!(
-                    warned.len(),
-                    usize::from(name == "terminate" && !shows_a_new_owner),
-                    "{name}, new owner {shows_a_new_owner}: {warned:?}"
+                let err = result.expect_err("the descendant was not signalled");
+                assert!(matches!(err, Error::Unassessable { .. }), "{err:?}");
+                let below = err.failures_below();
+                assert!(
+                    matches!(below[..], [Error::Unassessable { detail, .. }]
+                        if detail.starts_with(&format!("pid {}:", descendant.pid()))),
+                    "{below:?}"
                 );
             }
             release_with_a_signalled_root(name, child, signo);
@@ -620,11 +628,10 @@ fn root_whose_descendants_pidfd_open_answers(
 }
 
 /// A descendant the walk cannot read is not signalled, and `hard_kill` and `Process::kill_tree`
-/// are an error naming it and why, so a caller does not take the tree for killed. `terminate` is best
-/// effort and stays `Ok`. Mutants: "an `Unknown` read is dropped as `Gone`": `Ok`; "`kill_tree`
-/// drops the walk's error"; "`terminate` reports the incomplete walk".
+/// are an error naming it and why, so a caller does not take the tree for killed. Mutants: "an
+/// `Unknown` read is dropped as `Gone`": `Ok`; "`kill_tree` drops the walk's error".
 #[skuld::test]
-fn a_descendant_that_cannot_be_read_makes_hard_kill_and_kill_tree_err_naming_it_and_leaves_terminate_ok() {
+fn a_descendant_that_cannot_be_read_makes_hard_kill_and_kill_tree_err_naming_it() {
     let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let cause = format!("pid {} identity could not be read", descendant.pid());
     let left = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root))
@@ -643,24 +650,63 @@ fn a_descendant_that_cannot_be_read_makes_hard_kill_and_kill_tree_err_naming_it_
         &[&cause],
     );
     release_with_a_signalled_root("kill_tree", child, libc::SIGKILL);
+}
 
-    let (child, root, _, kernel) = root_with_an_unreadable_descendant();
-    super::terminate(
-        &kernel,
-        root,
-        &super::ByIdentity::new(&kernel, root),
-        crate::containment::TreeStop::default(),
-    )
-    .0
-    .into_tree_result()
-    .expect("best effort");
-    release_with_a_signalled_root("terminate", child, libc::SIGTERM);
+/// `terminate_tree` signals what the walk read, and is an error naming the descendant it could not
+/// read, with why. Mutants: "`terminate` drops the walk's unread candidates": `Ok`; "the outcome is
+/// `NotSent`".
+#[skuld::test]
+fn a_descendant_that_cannot_be_read_makes_terminate_tree_err_naming_it_with_the_signal_sent() {
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
+
+    let err = open_live(root)
+        .terminate_tree_with(&kernel)
+        .expect_err("a descendant was not read");
+
+    assert_eq!(
+        err.outcome(),
+        crate::stop::SendOutcome::Sent,
+        "the root took it: {err:?}"
+    );
+    assert!(matches!(err.error(), Error::Unassessable { .. }), "{err:?}");
+    let below = err.error().failures_below();
+    assert!(
+        matches!(below[..], [Error::Unassessable { detail, .. }] if detail.starts_with(&format!("pid {}:", descendant.pid()))),
+        "{below:?}"
+    );
+    let said = crate::error::Report(err.error()).to_string();
+    assert!(said.contains("identity could not be read"), "{said}");
+    release_with_a_signalled_root("terminate_tree", child, libc::SIGTERM);
+}
+
+/// A tree whose root refuses the `SIGTERM` and whose descendant cannot be read: the refusal decides the
+/// variant and comes first, the unread descendant is beside it, and nothing was sent. Mutants: "the
+/// unread candidate is dropped beside a refusal"; "an unread candidate decides the variant".
+#[skuld::test]
+fn a_refusal_beside_a_descendant_that_cannot_be_read_is_first_and_nothing_was_sent() {
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
+    let process = open_live(root);
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = process.terminate_tree_with(&kernel);
+    drop(refused);
+
+    let err = answer.expect_err("nobody was signalled");
+    assert_eq!(err.outcome(), crate::stop::SendOutcome::NotSent, "{err:?}");
+    assert!(matches!(err.error(), Error::Containment { .. }), "{err:?}");
+    let below = err.error().failures_below();
+    let [Error::Containment { detail: refusal, .. }, Error::Unassessable { detail: unread, .. }] = below[..] else {
+        panic!("the refusal, then the unread descendant: {below:?}");
+    };
+    assert!(refusal.starts_with(&format!("pid {}:", root.pid())), "{refusal}");
+    assert!(unread.starts_with(&format!("pid {}:", descendant.pid())), "{unread}");
+    release(child);
 }
 
 /// A member the walk could not read is reported once, wherever it is reported from: through the real
-/// `resolve_or_drop`, `hard_kill` and `children` name it in their error and the walk warns of nothing;
-/// `terminate`, which returns none, warns of it once, with its pid and why. Mutant: "the walk warns of
-/// a candidate it drops" (the error that names it then reports it a second time).
+/// `resolve_or_drop`, `hard_kill`, `children` and `terminate` name it in their error and warn of
+/// nothing. Mutants: "the walk warns of a candidate it drops" (the error that names it then reports it
+/// a second time); "`terminate` warns of it too".
 #[skuld::test]
 fn a_descendant_that_cannot_be_read_is_reported_once() {
     crate::log_capture::install();
@@ -702,14 +748,12 @@ fn a_descendant_that_cannot_be_read_is_reported_once() {
     )
     .0
     .into_tree_result()
-    .expect("best effort");
-    let warned = warns_naming(mark, descendant);
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(
-        warned[0].contains(&format!("pid {} dropped from the walk", descendant.pid())),
-        "{warned:?}"
+    .expect_err("a descendant was not read");
+    assert_eq!(
+        warns_naming(mark, descendant),
+        Vec::<String>::new(),
+        "the error is the report"
     );
-    assert!(warned[0].contains("identity could not be read"), "{warned:?}");
     release_with_a_signalled_root("terminate", child, libc::SIGTERM);
 }
 

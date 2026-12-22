@@ -107,8 +107,8 @@
 //! not a member and is dropped silently. The walk returns them in [`Walk::unassessed`] beside its
 //! members, so no caller takes a short list for the whole tree: [`hard_kill`] returns each as a
 //! member left behind, the fd marker's sweep reports itself incomplete, and `ProcessId::children`
-//! is an error ([`Walk::complete_members`]). The walk logs nothing: its caller reports, once. A
-//! caller with no error to return for them says each (`warn_unassessed`).
+//! is an error ([`Walk::complete_members`]), and so is a `terminate`. The walk logs nothing: its caller
+//! reports, once. The fd marker's sweep, whose error does not name them, warns of each.
 //!
 //! A process the walk cannot read is not a member only when the listing's order shows it. On Windows
 //! that includes a process it cannot open (one the caller may not query), whose creator pid is never
@@ -134,6 +134,8 @@ use crate::containment::{Containment, Root, RootReach, Skip, TerminateOutcome, T
 #[cfg(not(windows))]
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::Error;
+#[cfg(unix)]
+use crate::error::Failures;
 use crate::identity::Resolved;
 use crate::identity::{resolution_of, Kernel, OrderKey, ProcessId, RawPid, Resolution, SpawnKernel};
 use crate::os_process::OsProcess;
@@ -283,8 +285,8 @@ pub(crate) enum KillOutcome {
     /// The pid holds no process, or holds a different one - nothing to kill.
     AlreadyGone,
     /// A live-or-unassessable process we did not signal, with why. The only outcome that can leave a
-    /// process running. Warns of nothing: the caller that reports it ([`hard_kill`]) or cannot
-    /// (`warn_if_not_attempted`) says it.
+    /// process running. Warns of nothing: the caller reports it ([`hard_kill`], `terminate`, the fd
+    /// marker's sweep).
     NotAttempted(Error),
 }
 
@@ -304,8 +306,8 @@ impl KillOutcome {
 }
 
 /// Warn of a best-effort kill of `id` with `signal` that sent nothing to a process that may be
-/// running, for a caller that returns no error for it ([`terminate`], the fd marker's sweep).
-#[cfg(unix)]
+/// running, for the fd marker's sweep, whose error does not name it.
+#[cfg(target_os = "macos")]
 pub(crate) fn warn_if_not_attempted(id: ProcessId, signal: Sig, outcome: &KillOutcome) {
     if let KillOutcome::NotAttempted(why) = outcome {
         log::warn!(
@@ -372,10 +374,10 @@ fn not_asked(pid: RawPid, why: Error) -> Error {
     }
 }
 
-/// Warn of each candidate in `unassessed` the walk could not read, for a caller with no error to
-/// return for them (`terminate`, the fd marker's sweep). The others report theirs in the error
-/// ([`hard_kill`], `ProcessId::children`, `Contains::member_ids`), so a member is reported once.
-#[cfg(unix)]
+/// Warn of each candidate in `unassessed` the walk could not read, for the fd marker's sweep, whose error
+/// does not name them. The others report theirs in the error ([`hard_kill`], `terminate`,
+/// `ProcessId::children`, `Contains::member_ids`), so a member is reported once.
+#[cfg(target_os = "macos")]
 pub(crate) fn warn_unassessed(unassessed: &[(RawPid, Error)]) {
     for (pid, why) in unassessed {
         log::warn!(
@@ -759,7 +761,8 @@ fn unproved(pid: RawPid, error: Error) -> Error {
 }
 
 /// The one send to a walked member, through `opened`'s handle: nothing is sent to a process that is
-/// gone, or that another process's pid names now.
+/// gone, or that another process's pid names now. A member that refused and has exited refused nothing
+/// ([`settle_refusal`](crate::containment::root::settle_refusal)).
 #[cfg(any(unix, windows))]
 fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Error>, sig: Sig) -> KillOutcome {
     match opened {
@@ -767,7 +770,11 @@ fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Er
             // Test seam: makes the member exit between its open and its send.
             #[cfg(all(test, windows))]
             fault::run_before_terminate();
-            KillOutcome::of(os.signal(sig))
+            KillOutcome::of(crate::containment::root::settle_refusal(
+                id.pid(),
+                os.signal(sig),
+                || crate::os_process::has_exited(&*os),
+            ))
         }
         Ok(None) => {
             log::debug!(
@@ -1327,14 +1334,12 @@ pub(crate) mod fault {
 /// Unix: the same snapshot + identity walk with the signal `how` carries (root then descendants) —
 /// cooperative shutdown that still re-verifies identity before each signal, so it
 /// reaches the whole genuine tree that the walk could assess. A walk that cannot be made sends nothing
-/// ([`SendAnswer::NotSent`], as [`hard_kill`]'s walk errors). Unlike `hard_kill` it does not report a
-/// candidate the walk could not assess ([`Walk::unassessed`]), nor a member whose signal was not
-/// sent: they are warned of and not signalled, and the send is still `Sent(Ok(()))`.
+/// ([`SendAnswer::NotSent`], as [`hard_kill`]'s walk errors). A process that refused the signal, the root
+/// included, and a candidate the walk could not assess ([`Walk::unassessed`]) are the answer's error
+/// ([`unsignalled`]); every other one is signalled all the same.
 ///
 /// Not on Windows, where the caller's stop function sends the event and [`terminate_tree`] takes its
 /// answer from `how`: the walk lists no member there.
-///
-/// Best-effort by design.
 ///
 /// The root's signal goes through [`Root::signal`] of `held`, as [`hard_kill`]'s kill does.
 ///
@@ -1345,10 +1350,10 @@ pub(crate) mod fault {
 /// them, and its [`Listing`] is not complete. So is the listing of a walk whose members were signalled
 /// though the flag could not be read; with no member found, that error is the walk's.
 ///
-/// How the send went is a [`SendAnswer`]. The [`Listing`] is beside it exactly when it is
-/// [`Sent`](SendAnswer::Sent) or [`NoneReached`](SendAnswer::NoneReached) (a walk whose every signal found its
-/// process gone, or failed), and that is always `Ok(())`: a failed signal to the root or a member is only
-/// warned of. Asserted in debug before the pair is handed on.
+/// How the send went is a [`SendAnswer`]: [`Sent`](SendAnswer::Sent) when the signal reached a process,
+/// [`NoneReached`](SendAnswer::NoneReached) when every process was gone, refused it or could not be
+/// assessed. The [`Listing`] is beside it exactly then, whether or not the answer holds an error. Asserted in
+/// debug before the pair is handed on.
 #[cfg(not(windows))]
 pub(crate) fn terminate(
     kernel: &dyn Kernel,
@@ -1375,11 +1380,12 @@ pub(crate) fn terminate(
         // A root whose exit has begun, and whose walk finds no member, sends nothing, whether or not the
         // walk could read every candidate: a signal to its zombie reaches no one, and the exit may have
         // reparented every child. Read before the root's own signal, which would begin its exit.
+        // `None`: the flag could not be read.
         let begun = match exit_begun(kernel, &table, root) {
             Ok(true) if walk.members.is_empty() => {
                 break 'walk (SendAnswer::RootExited(exited_root_error(root.pid())), None);
             }
-            Ok(begun) => begun,
+            Ok(begun) => Some(begun),
             Err(unreadable) if walk.members.is_empty() => break 'walk not_sent(unreadable),
             // The members are signalled as before the flag was read; the listing cannot vouch for the tree.
             Err(unreadable) => {
@@ -1389,35 +1395,43 @@ pub(crate) fn terminate(
                     pid = root.pid(),
                     report = crate::error::Report(&unreadable)
                 );
-                true
+                None
             }
         };
-        // Best effort by contract: a candidate that could not be read is warned of and not signalled.
-        warn_unassessed(&walk.unassessed);
+        let Walk {
+            members,
+            mut unassessed,
+        } = walk;
+        // A root whose exit had begun, or whose flag could not be read, may have had children reparented out
+        // of the walk.
+        let complete = unassessed.is_empty() && begun == Some(false);
         let sig = how.sig();
-        let mut reached = false;
-        let mut note = |id: ProcessId, outcome: KillOutcome| {
-            warn_if_not_attempted(id, sig, &outcome);
-            reached |= matches!(outcome, KillOutcome::Terminated);
+        let (mut reached, mut refused) = (false, Vec::new());
+        let mut note = |id: ProcessId, outcome: KillOutcome| match outcome {
+            KillOutcome::Terminated => reached = true,
+            KillOutcome::Exited | KillOutcome::AlreadyGone => {}
+            // No refusal: the process could not be opened or proved to be the one walked.
+            KillOutcome::NotAttempted(why @ (Error::Unassessable { .. } | Error::Unsupported { .. })) => {
+                unassessed.push((id.pid(), why));
+            }
+            KillOutcome::NotAttempted(why) => refused.push((id.pid(), why)),
         };
-        note(root, KillOutcome::of(held.signal(sig)));
-        for id in &walk.members {
+        let to_root = crate::containment::root::settle_refusal(root.pid(), held.signal(sig), || match begun {
+            Some(true) => Ok(true),
+            Some(false) | None => held.exited(),
+        });
+        note(root, KillOutcome::of(to_root));
+        for id in &members {
             note(*id, kill_by_identity(kernel, *id, sig));
         }
+        let checked = unsignalled(root.pid(), sig, refused, unassessed);
         (
-            // A signal that reached no one (every send answered gone, or failed and was warned of) went out to
-            // no process.
             if reached {
-                SendAnswer::Sent(Ok(()))
+                SendAnswer::Sent(checked)
             } else {
-                SendAnswer::NoneReached(Ok(()))
+                SendAnswer::NoneReached(checked)
             },
-            Some(Listing {
-                // A root whose exit had begun, or whose flag could not be read, may have had children
-                // reparented out of the walk.
-                complete: walk.unassessed.is_empty() && !begun,
-                members: walk.members,
-            }),
+            Some(Listing { members, complete }),
         )
     };
     #[cfg(not(unix))]
@@ -1432,19 +1446,56 @@ pub(crate) fn terminate(
         )
     };
     debug_assert!(
-        paired.1.is_some() == matches!(paired.0, SendAnswer::Sent(Ok(())) | SendAnswer::NoneReached(Ok(()))),
-        "a walk's listing is beside `Sent(Ok(()))` or `NoneReached(Ok(()))` and beside no other outcome: {:?}",
+        paired.1.is_some() == matches!(paired.0, SendAnswer::Sent(_) | SendAnswer::NoneReached(_)),
+        "a walk's listing is beside `Sent` or `NoneReached` and beside no other outcome: {:?}",
         paired.0
     );
     paired
 }
 
-/// The members a cooperative walk found and signalled, the root apart.
+/// What a cooperative walk of the tree rooted at `root` answers for the processes that refused `sig`
+/// (`refused`) and those that could not be assessed (`unassessed`): `Ok` when there are none, else each as
+/// one failure below the error, the refusals first. A refusal decides the variant: an
+/// [`Error::Containment`], and without one an [`Error::Unassessable`].
+#[cfg(unix)]
+fn unsignalled(
+    root: RawPid,
+    sig: Sig,
+    refused: Vec<(RawPid, Error)>,
+    unassessed: Vec<(RawPid, Error)>,
+) -> Result<(), Error> {
+    let (refusals, unread) = (refused.len(), unassessed.len());
+    let each = refused
+        .into_iter()
+        .map(|(pid, why)| Error::of_member(pid, "refused the signal", why, false))
+        .chain(
+            unassessed
+                .into_iter()
+                .map(|(pid, why)| Error::of_member(pid, "could not be assessed", why, true)),
+        );
+    let Some(failures) = Failures::collect(each.map(Arc::new)) else {
+        return Ok(());
+    };
+    let source = Some(failures.into_cause());
+    if refusals == 0 {
+        return Err(Error::Unassessable {
+            detail: format!("{unread} process(es) in the tree of pid {root} could not be assessed and got no {sig}"),
+            source,
+        });
+    }
+    let mut detail = format!("{refusals} process(es) in the tree of pid {root} refused the {sig}");
+    if unread > 0 {
+        detail.push_str(&format!("; additionally, {unread} could not be assessed and got none"));
+    }
+    Err(Error::Containment { detail, source })
+}
+
+/// The members a cooperative walk found, the root apart.
 #[derive(Debug)]
 pub(crate) struct Listing {
     pub(crate) members: Vec<ProcessId>,
-    /// The walk assessed every candidate, so `members` list the tree whole as the walk saw it; one it
-    /// could not read is warned of, and a listing without it cannot vouch for the tree.
+    /// The walk assessed every candidate, so `members` list the tree whole as the walk saw it; a listing
+    /// without one it could not read cannot vouch for the tree.
     pub(crate) complete: bool,
 }
 
@@ -1530,8 +1581,8 @@ pub(crate) fn terminate_tree(
                 (outcome, listing)
             }
             // `NotSent` is an error that comes before the first signal: the process table could not be
-            // read or the walk made. A failed signal to the root or a member is only warned of, so it
-            // is `Sent { Ok }`.
+            // read or the walk made. A process that refused the signal is an error of `Sent`, or of
+            // `NoneReached` when no process took it.
             #[cfg(not(windows))]
             {
                 let (sent, listing) = terminate(kernel, root, owner.unwrap_or(&ByIdentity::new(kernel, root)), how);

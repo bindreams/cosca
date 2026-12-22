@@ -111,13 +111,13 @@ fn foreign_terminate_tree_sigterms_the_root_and_its_descendant() {
     tree.assert_died_of_sigterm();
 }
 
-// A walk that finds a live root and a live member, and whose every send fails, is `Ok`: a failed send is
-// only warned of, and a send that reached no process is no error. Both sends are attempted (recorded),
-// and the kernel refuses each.
+// A walk that finds a live root and a live member, and whose every send is refused, is an error naming
+// both, and says nothing was sent. Both sends are attempted (recorded): the root's refusal does not stop
+// the walk.
 //
-// Mutant: `terminate_tree_with` answers a `StopError` whenever the walk's outcome is `NotSent`.
+// Mutants: the walk's refusals are dropped; the root's refusal ends the walk.
 #[skuld::test]
-fn foreign_terminate_tree_whose_every_send_fails_is_ok() {
+fn foreign_terminate_tree_whose_every_send_is_refused_names_every_member() {
     let tree = foreign::blocked_tree();
     let p = crate::Process::open_pid(tree.root.id())
         .expect("open")
@@ -128,8 +128,47 @@ fn foreign_terminate_tree_whose_every_send_fails_is_ok() {
     let answer = p.terminate_tree();
     drop(refused);
 
-    answer.expect("a walk whose every send failed is Ok");
     foreign::assert_tree_sigtermed(&sends, tree.root.id(), tree.grandchild);
+    foreign::assert_refused_by_all(answer, &[tree.root.id(), tree.grandchild]);
+}
+
+// The refusal of the `SIGTERM` walk does not end the call: the grace and the sweep follow, and a sweep
+// that clears the tree drops the refusal, with a debug line.
+//
+// Mutants: `begin_graceful` answers the refusal and nothing is swept; the refusal is the call's answer
+// after a sweep that cleared the tree.
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_whose_sigterms_are_refused_sweeps_and_is_ok() {
+    crate::log_capture::install();
+    let mut tree = foreign::blocked_tree();
+    let pid = tree.root.id();
+    let p = crate::Process::open_pid(pid).expect("open").expect("running");
+    let _armed = release_at(HookPoint::AfterTerminate, crate::signal::seams::refuse_kills());
+    let mark = crate::log_capture::mark();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO);
+
+    answer.expect("the sweep cleared the tree");
+    let status = tree.root.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "got {status:?}");
+    foreign::assert_superseded_refusal_logged(mark, pid);
+}
+
+// A sweep that is refused too is the answer, with the `SIGTERM` walk's refusal below it.
+//
+// Mutant: the refusal is dropped whatever the sweep answered.
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_whose_every_send_is_refused_joins_the_sigterm_refusal_to_the_sweeps() {
+    let tree = foreign::blocked_tree();
+    let p = crate::Process::open_pid(tree.root.id())
+        .expect("open")
+        .expect("running");
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = p.graceful_shutdown_tree(Duration::ZERO);
+    drop(refused);
+
+    foreign::assert_left_beside_a_refused_sigterm(answer, tree.root.id());
 }
 
 // The graceful path of the tree shutdown: the walk's `SIGTERM`s are asserted at `AfterTerminate`,

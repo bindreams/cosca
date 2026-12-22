@@ -265,8 +265,7 @@ fn a_child_whose_parent_cannot_be_proved_again_is_unassessed_and_a_gone_child_is
 }
 
 /// The error for that child names the parent whose proof failed and the child it dropped. The walk
-/// and `children`' list of a walk (`ProcessId::children` is a query) log nothing; the warn of a
-/// caller with no error to return ([`super::warn_unassessed`]) says it once. Mutants: "the error
+/// and `children`' list of a walk (`ProcessId::children` is a query) log nothing. Mutants: "the error
 /// names the parent alone"; "the walk or `children` warns".
 #[skuld::test]
 fn a_child_whose_parent_cannot_be_proved_is_reported_by_an_error_naming_both() {
@@ -303,16 +302,6 @@ fn a_child_whose_parent_cannot_be_proved_is_reported_by_an_error_naming_both() {
         [],
         "a query logs nothing"
     );
-
-    let walked = super::walk_from(&kernel(), root(), &EDGES, Recursive::Yes)
-        .expect("the root reads")
-        .expect("the root is live");
-    let mark = crate::log_capture::mark();
-    super::warn_unassessed(&walked.unassessed);
-    let warned = crate::log_capture::records_since_on_current_thread(mark, "");
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert_eq!(warned[0].0, log::Level::Warn);
-    assert!(names_both(&warned[0].1), "{warned:?}");
 }
 
 /// On a host whose pidfds have no inode the proof is the ticks compare: the root's `stat` shows the

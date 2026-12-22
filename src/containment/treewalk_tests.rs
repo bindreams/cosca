@@ -939,7 +939,7 @@ fn the_anchor_hands_out_a_bound_only_on_windows() {
 
 /// `resolve_or_drop` is a named discard site: an access-denied descendant must be dropped
 /// from the walk as an error naming it, never be silently folded in with a gone pid. The walk's
-/// caller reports it ([`super::warn_unassessed`]), so the walk itself logs nothing.
+/// caller reports it, so the walk itself logs nothing.
 #[cfg(windows)]
 #[skuld::test]
 fn resolve_or_drop_drops_an_access_denied_pid_as_an_error() {
@@ -1501,36 +1501,171 @@ fn process_kill_tree_returns_every_refusing_member_and_warns_of_none(
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 }
 
-/// `terminate` is best effort: a member that refuses the `SIGTERM` is warned of once, with its pid and
-/// the OS's refusal, and the call is `Ok`.
+/// `terminate_tree` of a tree whose root takes the `SIGTERM` and one member refuses it is an error that
+/// names the member with the OS's refusal, says the signal went out, and is the only report.
 ///
-/// Mutants: the refusal is not warned of; it is warned of twice.
+/// Mutants: the answer is `Ok`; its outcome is `NotSent`; the refusal is warned of too.
 #[cfg(unix)]
 #[skuld::test]
-fn terminate_warns_once_of_a_member_that_refuses_the_signal(#[fixture(setuid)] _group: &crate::test_groups::Group) {
+fn terminate_tree_with_a_member_that_refuses_the_signal_is_an_error_naming_it(
+    #[fixture(setuid)] _group: &crate::test_groups::Group,
+) {
     crate::log_capture::install();
     let (child, stdin) = crate::test_privilege::root_over_setuid_blockers(1, |_| {});
+    let process = crate::Process::open_pid(child.pid()).expect("open").expect("running");
+    let members = process.id().children(crate::Recursive::Yes).expect("the helper");
+    let [helper] = members[..] else {
+        panic!("the helper is the root's one descendant: {members:?}");
+    };
     let mark = crate::log_capture::mark();
 
-    let id = child.id().expect(crate::test_child::IDENTITY_READ);
-    let kernel = crate::identity::HostKernel;
-    super::terminate(
-        &kernel,
-        id,
-        &super::ByIdentity::new(&kernel, id),
-        crate::containment::TreeStop::default(),
-    )
-    .0
-    .into_tree_result()
-    .expect("best effort");
+    let err = process.terminate_tree().expect_err("the helper refuses the signal");
 
-    let os = std::io::Error::from_raw_os_error(libc::EPERM);
-    let warned = crate::log_capture::warns_since(mark, "was sent no SIGTERM");
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].starts_with("treewalk: pid "), "{warned:?}");
-    assert!(warned[0].contains(&os.to_string()), "{warned:?}");
+    assert_eq!(
+        err.outcome(),
+        crate::stop::SendOutcome::Sent,
+        "the root took it: {err:?}"
+    );
+    assert!(matches!(err.error(), Error::Containment { .. }), "{err:?}");
+    let below = err.error().failures_below();
+    let [refused] = below[..] else {
+        panic!("only the helper refused: {below:?}");
+    };
+    assert!(
+        matches!(refused, Error::Containment { detail, .. } if detail.starts_with(&format!("pid {}:", helper.pid()))),
+        "{refused:?}"
+    );
+    assert_eq!(crate::error::first_os_code(refused), Some(libc::EPERM), "{refused:?}");
+    let warned = crate::log_capture::warns_since(mark, &format!("pid {}", helper.pid()));
+    assert_eq!(warned, Vec::<String>::new(), "the error is the report");
     drop(stdin);
     child.wait().expect("reap the root");
+}
+
+/// A root that exits as it refuses the `SIGTERM` (a zombie of another user's keeps its credentials) is
+/// gone, not a refusal.
+///
+/// Mutant: the root's refusal is taken as a running root's.
+#[cfg(unix)]
+#[skuld::test]
+fn terminate_of_a_root_that_exits_as_it_refuses_the_signal_is_ok_and_reached_nobody() {
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    let held = child.proc.hold(child.pid());
+    let root = crate::test_support::exits_refusing::ExitsRefusing::new(&held, stdin);
+
+    let (answer, _) = super::terminate(
+        &crate::identity::HostKernel,
+        id,
+        &root,
+        crate::containment::TreeStop::default(),
+    );
+
+    assert!(
+        matches!(answer, super::SendAnswer::NoneReached(Ok(()))),
+        "the root had exited: {answer:?}"
+    );
+}
+
+/// A member that has exited and is not reaped refuses nothing, whatever the kernel answers the signal.
+///
+/// Mutant: the member's refusal is taken as a running member's.
+#[cfg(unix)]
+#[skuld::test]
+fn a_signal_refused_for_a_member_that_has_exited_is_no_refusal() {
+    use crate::signal::{Sig, Signal};
+    let (child, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    drop(stdin);
+    crate::test_child::wait_until_zombie(child.pid());
+
+    for sig in [Sig::Graceful(Signal::Term), Sig::Kill] {
+        let refused = crate::signal::seams::refuse_kills();
+        let outcome = super::kill_by_identity(&crate::identity::HostKernel, id, sig);
+        drop(refused);
+        assert!(
+            matches!(outcome, super::KillOutcome::Exited | super::KillOutcome::AlreadyGone),
+            "{sig}: {outcome:?}"
+        );
+    }
+    child.wait().expect("reap the blocker");
+}
+
+/// [`a_signal_refused_for_a_member_that_has_exited_is_no_refusal`], refused by the kernel: the member is
+/// an exited setuid-root helper.
+///
+/// Mutant: the member's refusal is taken as a running member's.
+#[cfg(unix)]
+#[skuld::test]
+fn a_signal_the_kernel_refuses_for_an_exited_member_of_another_user_is_no_refusal(
+    #[fixture(setuid)] _group: &crate::test_groups::Group,
+) {
+    let (child, stdin) = crate::test_privilege::spawn_setuid_blocker();
+    let id = child.id().expect(crate::test_child::IDENTITY_READ);
+    drop(stdin);
+    crate::test_child::wait_until_zombie(child.pid());
+
+    let outcome = super::kill_by_identity(
+        &crate::identity::HostKernel,
+        id,
+        crate::signal::Sig::Graceful(crate::signal::Signal::Term),
+    );
+
+    assert!(
+        matches!(outcome, super::KillOutcome::Exited | super::KillOutcome::AlreadyGone),
+        "{outcome:?}"
+    );
+    assert!(child.wait().expect("reap the helper").success());
+}
+
+/// The root of a `TreeWalk` tree, then its descendants in the order a walk finds them.
+#[cfg(target_os = "linux")]
+fn walked_pids(root: ProcessId) -> Vec<RawPid> {
+    let members = root.children(crate::Recursive::Yes).expect("the root's descendants");
+    assert!(!members.is_empty(), "the root has descendants");
+    std::iter::once(root).chain(members).map(|id| id.pid()).collect()
+}
+
+/// A `Child` on a `TreeWalk` tree answers as a foreign `Process` does. Linux only: on macOS an fd marker
+/// holds such a `Child`.
+///
+/// Mutant: the walk's refusals are dropped.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error() {
+    let (child, _stdin, _stdout) = crate::test_child::ready_tree(crate::test_child::TERM_SURVIVOR_TREE_ARGV, |cmd| {
+        cmd.contain_with(crate::ContainMode::TreeWalk);
+    });
+    let pids = walked_pids(child.id().expect(crate::test_child::IDENTITY_READ));
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = child.terminate_tree();
+    drop(refused);
+
+    crate::test_child::foreign::assert_refused_by_all(answer, &pids);
+    child.kill_tree().expect("end the tree");
+}
+
+/// [`a_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error`], awaited.
+///
+/// Mutant: the walk's refusals are dropped.
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+#[skuld::test]
+async fn an_async_treewalk_childs_terminate_tree_whose_every_send_is_refused_is_an_error() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let (child, _stdin, _stdout) =
+        crate::test_child::ready_tree_async(crate::test_child::TERM_SURVIVOR_TREE_ARGV, |cmd| {
+            cmd.contain_with(crate::ContainMode::TreeWalk);
+        })
+        .await;
+    let pids = walked_pids(child.id().expect(crate::test_child::IDENTITY_READ));
+    let refused = crate::signal::seams::refuse_kills();
+
+    let answer = child.terminate_tree().await;
+    drop(refused);
+
+    crate::test_child::foreign::assert_refused_by_all(answer, &pids);
+    child.kill_tree().await.expect("end the tree");
 }
 
 /// A `SIGTERM` walk whose every send found its process gone, or with its exit under way (the root's handle
