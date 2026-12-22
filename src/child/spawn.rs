@@ -916,8 +916,6 @@ fn leave_child_without_id(
     holders: Option<crate::containment::Tree>,
     policy: SpawnPolicy,
 ) -> SpawnFailure {
-    use crate::containment::{Call, KillTree};
-
     debug_assert!(
         holders.is_none() || (front.is_none() && could_have_started),
         "the marker of a front, or of a child that cannot have started, is not swept"
@@ -926,22 +924,9 @@ fn leave_child_without_id(
     if could_have_started {
         fault::capture(ProcessId::of(pid));
     }
-    // The sweep's answer, and whether the child was among the holders it reached.
-    let swept = holders.as_ref().map(|tree| {
-        let killed = tree.kill(
-            None,
-            Call {
-                walk: None,
-                walk_follows: &|| false,
-            },
-            KillTree::Waiting,
-        );
-        debug_assert!(killed.skipped.is_none(), "a marker with no root skips no root");
-        // Before the wait consumes the members: the child is unreaped, so its pid still names it.
-        let among = killed.wait.members().iter().any(|id| id.pid() == pid);
-        let waited = wait_for_killed_holders(killed.wait, pid, policy);
-        (killed.answer, waited, among)
-    });
+    let swept = holders
+        .as_ref()
+        .map(|holders| sweep_marker_holders(holders, pid, policy, || ()));
     if !could_have_started {
         log::warn!(
             "child {pid} died before exec; nothing is signalled or waited on by pid, so its status is not collected"
@@ -954,7 +939,12 @@ fn leave_child_without_id(
             ", and it may still be running; its tree, if it started one, was not killed".to_owned(),
             None,
         ),
-        Some((answer, waited, among)) => {
+        Some(MarkerSweep {
+            answer,
+            waited,
+            among,
+            between: (),
+        }) => {
             let mut tree = format!("; {}", holders_swept(answer.as_ref().err()));
             if let Err(waited) = &waited {
                 tree.push_str(&format!(
@@ -982,6 +972,54 @@ fn leave_child_without_id(
     SpawnFailure::started(error, fate, None)
         .with_detail(FrontFate::LeftUnreaped.detail(front, Some(pid)))
         .with_cleanup(left)
+}
+
+/// macOS: what [`sweep_marker_holders`] did.
+#[cfg(target_os = "macos")]
+struct MarkerSweep<R> {
+    /// The kill's answer.
+    answer: Result<(), Error>,
+    /// The wait's, for the holders it killed.
+    waited: Result<(), Error>,
+    /// Whether the child was among the holders the kill reached.
+    among: bool,
+    /// What the caller's step between the two returned.
+    between: R,
+}
+
+/// macOS: kills the holders of the marker of the unreaped child `pid` (`holders`, a
+/// [`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)), runs `between`, and waits for
+/// the holders to exit, with `policy`'s threshold for the wait's warn.
+///
+/// A caller that ends the child itself does so in `between`: the wait makes a kqueue per member still there,
+/// and a reaped child needs none.
+#[cfg(target_os = "macos")]
+fn sweep_marker_holders<R>(
+    holders: &crate::containment::Tree,
+    pid: u32,
+    policy: SpawnPolicy,
+    between: impl FnOnce() -> R,
+) -> MarkerSweep<R> {
+    use crate::containment::{Call, KillTree};
+
+    let killed = holders.kill(
+        None,
+        Call {
+            walk: None,
+            walk_follows: &|| false,
+        },
+        KillTree::Waiting,
+    );
+    debug_assert!(killed.skipped.is_none(), "a marker with no root skips no root");
+    // While the child is unreaped, so that its pid names it.
+    let among = killed.wait.members().iter().any(|id| id.pid() == pid);
+    let between = between();
+    MarkerSweep {
+        answer: killed.answer,
+        waited: wait_for_killed_holders(killed.wait, pid, policy),
+        among,
+        between,
+    }
 }
 
 /// macOS: the wait for the holders a sweep of child `pid`'s marker killed. Past `policy`'s threshold

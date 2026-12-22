@@ -55,7 +55,8 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
   teardown does);
 - on macOS, the wait for the killed holders of the fd marker of a child with no unique id, the child
-  among them when it held the marker (`wait_for_killed_holders` in
+  among them when it held the marker, and of a start-suspended child whose start failed after its
+  program may have started, once the child itself is reaped (`wait_for_killed_holders` in
   [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish exiting holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
   ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;

@@ -9,7 +9,8 @@
 //! `posix_spawn(SETEXEC | START_SUSPENDED)`, [`Program::exec`]) or the child's exit closes ([`ExecWait`]).
 //!
 //! The id is in hand once the message's first eight bytes are, whatever the child did after it sent them. A
-//! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it. One whose id never came is
+//! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it; if its program may have
+//! started, its marker's holders are killed too. One whose id never came is
 //! given up ([`leave_child_without_id`]): nothing shows that its pid still names it.
 //!
 //! The kqueues of the box and the gate are made before the fork, and this process reads its own unique id
@@ -18,20 +19,23 @@
 
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, may_have_started, not_started, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
 use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
 use crate::child::spawn::in_child::{InChild, Step};
-use crate::child::spawn::leave_child_without_id;
 use crate::child::spawn::moved_channel::{await_move, gate_pair, send_part, ExecWait, Execed, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::unique_report::refused_error;
-use crate::child::spawn::{SpawnFailure, SpawnLockGuard};
+use crate::child::spawn::{
+    leave_child_without_id, note_group_left_running, sweep_marker_holders, Diagnosis, MarkerSweep, SpawnFailure,
+    SpawnLockGuard,
+};
 use crate::containment::Prepared;
-use crate::error::{io_context, Error};
+use crate::error::{io_context, Error, Failures};
 use crate::identity::{Kernel, RawPid, SpawnKernel, UniqRead};
 use crate::os_process::fork::{CloneKind, ForkFn};
 use crate::os_process::macos::child::{ArmedChild, ChildKqueues};
@@ -147,8 +151,8 @@ pub(in crate::child::spawn) struct Started {
 
 /// Spawns `program`, which must be start-suspended ([`Program::start_suspended`]), after `steps`, under `lock`
 /// ([`clone_child`] releases it). Returns once the child has reached its exec, stopped there, with `prepared`
-/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child with no id may have its marker's
-/// holders swept.
+/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program,
+/// with or without its id, has its marker's holders swept.
 pub(in crate::child::spawn) fn start_suspended(
     program: &Program,
     steps: InChild,
@@ -214,8 +218,14 @@ pub(in crate::child::spawn) fn start_suspended_via(
             return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
                 Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
                 Ok(Err(cause)) => Err(not_started(owned, cause, Past::WaitMayFail, policy)),
-                Ok(Ok(Execed::Garbled(e))) => Err(may_have_started(owned, Error::Io(io_context(GARBLED, e)), policy)),
-                Err(e) => Err(may_have_started(owned, e, policy)),
+                Ok(Ok(Execed::Garbled(e))) => Err(swept_and_torn_down(
+                    owned,
+                    pid,
+                    Error::Io(io_context(GARBLED, e)),
+                    prepared,
+                    policy,
+                )),
+                Err(e) => Err(swept_and_torn_down(owned, pid, e, prepared, policy)),
             };
         }
         (outcome @ (MoveOutcome::Settled | MoveOutcome::ExitedUnmoved), unique) => {
@@ -235,7 +245,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
         }
         (outcome, Some(unique)) => {
             let owned = adopt(armed, kernel, unique);
-            return Err(may_have_started(owned, cause(outcome), policy));
+            return Err(swept_and_torn_down(owned, pid, cause(outcome), prepared, policy));
         }
         (outcome, None) => {
             debug_assert!(
@@ -263,6 +273,33 @@ pub(in crate::child::spawn) fn start_suspended_via(
 /// The box of the child `armed` watches, whose unique id is `unique`.
 fn adopt(armed: ArmedChild, kernel: SpawnKernel, unique: u64) -> OwnedChild {
     OwnedChild::new(Box::new(armed.adopt(kernel, unique)), None)
+}
+
+/// The failed start of the child `pid`, in `owned`, for `cause`, after which its program may be running: the
+/// holders of its marker, if it is a contained root with one, are killed, the child is ended through its box,
+/// and then the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the
+/// failure's `cleanup`, before what failed of the child's teardown.
+fn swept_and_torn_down(
+    owned: OwnedChild,
+    pid: u32,
+    cause: Error,
+    prepared: Prepared,
+    policy: SpawnPolicy,
+) -> SpawnFailure {
+    let mut why = Diagnosis::default();
+    note_group_left_running(&prepared, pid, &mut why);
+    let end = || tear_down_started(owned, policy, &mut why);
+    let Some(holders) = prepared.marker_holders() else {
+        return may_have_started(cause, None, end());
+    };
+    let MarkerSweep {
+        answer,
+        waited,
+        among: _,
+        between: torn_down,
+    } = sweep_marker_holders(&holders, pid, policy, end);
+    let swept = [answer.err(), waited.err()].into_iter().flatten().map(Arc::new);
+    may_have_started(cause, Failures::collect(swept), torn_down)
 }
 
 /// The error of the child `pid`, which ended before its move, from what its channel says (`progress`).

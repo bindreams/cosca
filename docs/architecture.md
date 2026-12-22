@@ -185,7 +185,9 @@ In order:
      wrote on the spawn core's status channel, which `fork_spawn` reads and records on the leaf. On
      macOS the identity and attach arms tear down through `held_teardown` as Linux's do (a refused
      kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
-     start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). On Windows `held_teardown::tear_down_failed_spawn`
+     start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
+     may have started its program first has its marker's holders killed, if it is a contained root
+     with an fd marker, and they are waited for once the child is reaped. On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
      teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails no spawn,

@@ -37,7 +37,7 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, may_have_started, not_started, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
 use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
@@ -46,7 +46,7 @@ use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{await_move, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
-use crate::child::spawn::{named, SpawnFailure, SpawnLockGuard, Start};
+use crate::child::spawn::{named, Diagnosis, SpawnFailure, SpawnLockGuard, Start};
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
 use crate::error::{io_context, Error};
 use crate::identity::{FailedCall, Kernel, SpawnKernel, ViewUnreadable};
@@ -483,7 +483,10 @@ pub(super) fn conclude(
             return Err(match gate {
                 // Another thread may have `dup2`'d over the slot: a wait on it may fail.
                 Some(_) => not_started(owned, cause, Past::WaitMayFail, on_failure.policy),
-                None => may_have_started(owned, cause, on_failure.policy),
+                None => {
+                    let torn_down = tear_down_started(owned, on_failure.policy, &mut Diagnosis::default());
+                    may_have_started(cause, None, torn_down)
+                }
             });
         }
     };

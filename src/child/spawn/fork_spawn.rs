@@ -12,7 +12,7 @@ use super::{held_teardown, Diagnosis, SpawnFailure, SpawnLockGuard};
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::{Disposition, Past};
 use crate::child::owned::OwnedChild;
-use crate::error::Error;
+use crate::error::{Error, Failures};
 use crate::os_process::fork::ForkFn;
 
 #[cfg_attr(target_os = "linux", path = "fork_spawn/linux.rs")]
@@ -116,16 +116,23 @@ pub(super) fn not_started(owned: OwnedChild, cause: Error, past: Past, policy: S
     SpawnFailure::NotStartedWithChild { cause, fate: torn.fate }
 }
 
-/// The failed spawn of the child in `owned` for `cause`, after which the child may be running: it is torn
-/// down as it is, as any other failure of a held child.
-pub(super) fn may_have_started(owned: OwnedChild, cause: Error, policy: SpawnPolicy) -> SpawnFailure {
+/// Tears down the child in `owned`, which may be running, as any other failure of a held child does. `why`
+/// leads the teardown's one warn. Returns the failure's detail beside it.
+fn tear_down_started(owned: OwnedChild, policy: SpawnPolicy, why: &mut Diagnosis) -> (Option<String>, Torn) {
     let how = held_teardown::HeldTeardown {
         id: None,
         reach: None,
         disposition: Disposition::HandBack,
         policy,
     };
-    let (detail, torn) = held_teardown::tear_down_held(owned, how, &mut Diagnosis::default());
+    held_teardown::tear_down_held(owned, how, why)
+}
+
+/// The failed spawn for `cause` of a child that may have started its program, and which
+/// [`tear_down_started`] ended as `torn_down` says. `swept` is what failed in a sweep of its tree before that,
+/// which goes first in the failure's `cleanup`.
+fn may_have_started(cause: Error, swept: Option<Failures>, torn_down: (Option<String>, Torn)) -> SpawnFailure {
+    let (detail, torn) = torn_down;
     let Torn {
         fate,
         unreaped,
@@ -133,6 +140,7 @@ pub(super) fn may_have_started(owned: OwnedChild, cause: Error, policy: SpawnPol
     } = torn;
     SpawnFailure::started(cause, fate, unreaped)
         .with_detail(detail)
+        .with_cleanup(swept)
         .with_cleanup(cleanup)
 }
 

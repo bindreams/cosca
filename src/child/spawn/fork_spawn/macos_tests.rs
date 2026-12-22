@@ -150,9 +150,9 @@ fn assert_holder_alive() {
     );
 }
 
-/// The failure of a start that must not succeed.
+/// The failure of a start that must fail.
 #[track_caller]
-fn not_started_failure(started: Result<(Started, Prepared), SpawnFailure>) -> SpawnFailure {
+fn failed_start(started: Result<(Started, Prepared), SpawnFailure>) -> SpawnFailure {
     match started {
         Err(failure) => failure,
         Ok((started, _)) => {
@@ -166,7 +166,7 @@ fn not_started_failure(started: Result<(Started, Prepared), SpawnFailure>) -> Sp
 /// The error of a start that did not start, with no child kept.
 #[track_caller]
 fn not_started(started: Result<(Started, Prepared), SpawnFailure>) -> Error {
-    match not_started_failure(started) {
+    match failed_start(started) {
         SpawnFailure::NotStarted(e) => e,
         other => panic!("expected `not started`, got {other:?}"),
     }
@@ -306,7 +306,7 @@ fn a_child_that_exits_after_its_id_is_reaped() {
     drop(hook);
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
-    let (cause, fate) = not_started_failure(started).expect_not_started_with_child();
+    let (cause, fate) = failed_start(started).expect_not_started_with_child();
     assert_eq!(fate, ChildFate::Reaped, "{cause:?}");
     let pid = child_pid();
     assert!(is_reaped(pid), "the child {pid} was reaped");
@@ -515,7 +515,7 @@ unsafe fn without_free_descriptors(kind: CloneKind) -> Result<Fork, i32> {
 /// Mutant: the id is ignored when the channel settles the wait.
 #[skuld::test]
 fn a_child_that_cannot_make_the_moved_pipe_is_reaped_naming_the_call() {
-    let failure = not_started_failure(start(without_free_descriptors, &suspended("/usr/bin/true"), None));
+    let failure = failed_start(start(without_free_descriptors, &suspended("/usr/bin/true"), None));
     let (error, fate) = failure.expect_not_started_with_child();
     assert_eq!(fate, ChildFate::Reaped, "{error:?}");
     crate::test_child::assert_no_child_of_this_thread("the child with no pipe");
@@ -648,12 +648,14 @@ unsafe fn then_a_full_table(kind: CloneKind) -> Result<Fork, i32> {
     Ok(fork)
 }
 
-/// A start whose table is full once the child has forked gets the gate's message without its descriptor,
-/// with the id: the child is torn down through its box, killed and reaped, with no warn about a child
-/// with no id. The table stays full through the teardown, which needs no descriptor beyond the box's. Runs
-/// re-exec'd: it lowers this process's descriptor limit.
+/// A contained start whose table is full once the child has forked gets the gate's message without its
+/// descriptor, with the id: the child is torn down through its box, killed and reaped, with no warn about a
+/// child with no id. The table stays full through the teardown, which needs no descriptor beyond the box's:
+/// the marker's holders, the child among them, are waited for once it is reaped, so no kqueue is made for
+/// it. Runs re-exec'd: it lowers this process's descriptor limit.
 ///
-/// Mutant: the id is dropped with the descriptor (the failure takes the no-id arm).
+/// Mutants: the id is dropped with the descriptor (the failure takes the no-id arm); the holders are waited
+/// for before the child is reaped (`cleanup` holds the refused kqueue).
 #[skuld::test]
 fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
     if !crate::test_child::is_marked_fixture_reexec(FULL_TABLE_MARKER) {
@@ -666,7 +668,11 @@ fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
     }
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
-    let started = start(then_a_full_table, &suspended("/usr/bin/true"), None);
+    let started = start(
+        then_a_full_table,
+        &suspended("/usr/bin/true"),
+        Some(ContainMode::Strongest),
+    );
     if let Some(saved) = LIMIT.with(Cell::take) {
         // SAFETY: a valid `rlimit`.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
@@ -678,13 +684,66 @@ fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
             panic!("a start whose gate message came without its descriptor started");
         }
     };
-    let (cause, fate) = failure.expect_may_have_started_with();
-    assert_eq!(fate, ChildFate::Reaped, "{cause:?}");
+    assert_reaped_with_no_cleanup(failure);
     assert_eq!(
         crate::log_capture::warns_since(mark, "cannot be shown to be ours"),
         Vec::<String>::new()
     );
     crate::test_child::assert_no_child_of_this_thread("the torn-down child");
+}
+
+/// `failure` may have started its program, its child is reaped, and nothing of the teardown failed.
+#[track_caller]
+fn assert_reaped_with_no_cleanup(failure: SpawnFailure) {
+    let Error::MayHaveStarted {
+        fate, cleanup, source, ..
+    } = Error::from(failure)
+    else {
+        panic!("the start answered that its program did not start");
+    };
+    assert_eq!(fate, ChildFate::Reaped, "{source:?}");
+    assert!(cleanup.is_none(), "{cleanup:?}");
+}
+
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn sends_no_channel_then_waits(kind: CloneKind) -> Result<Fork, i32> {
+    note_childs_gate();
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        // SAFETY: async-signal-safe, in the child.
+        Fork::Child => unsafe {
+            if let Ok(id) = crate::identity::own_unique_id() {
+                send_from_child(&id.to_ne_bytes());
+                send_from_child(&[0]);
+            }
+            loop {
+                libc::pause();
+            }
+        },
+        parent => Ok(parent),
+    }
+}
+
+/// A contained start that fails with its child's id in hand kills every holder of its marker, not the child
+/// alone: a process the program started may hold it. The child is reaped through its box, and the start
+/// returns once the holder is dead.
+///
+/// Mutant: the arm does not sweep the marker's holders.
+#[skuld::test]
+fn a_contained_start_that_fails_with_its_id_kills_the_markers_holders() {
+    let _holder = Holder;
+    let started = start(
+        sends_no_channel_then_waits,
+        &suspended("/usr/bin/true"),
+        Some(ContainMode::Strongest),
+    );
+    assert_reaped_with_no_cleanup(failed_start(started));
+    let holder = holder_pid().expect("a holder was forked").unsigned_abs();
+    assert!(!has_not_exited(holder), "the holder {holder} is still running");
+    let pid = child_pid();
+    assert!(is_reaped(pid), "the child {pid} was reaped");
 }
 
 /// # Safety
