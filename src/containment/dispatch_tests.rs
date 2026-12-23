@@ -1516,22 +1516,22 @@ fn a_held_member_that_exited_and_still_holds_its_pid_is_not_named_as_left() {
 }
 
 /// A held member that is gone says nothing of the process that has its pid now: the one the walk could not
-/// read is named.
+/// read is named. A live process holds the pid here, and the settlement leaves it alone.
 ///
 /// Mutant: the member and the walk's process are matched although the member is gone.
 #[skuld::test]
 fn a_process_the_walk_could_not_read_under_the_pid_of_a_member_that_is_gone_is_named() {
-    let (member, stdin, id) = crate::test_child::over_fake::live_member();
-    drop(stdin);
-    member.wait().expect("reap the member");
-    // On Windows an open handle keeps the pid.
-    drop(member);
+    let (now, stdin, id) = crate::test_child::over_fake::live_member();
+    let gone = stated_id(id.pid());
 
-    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(gone, &walker());
 
     assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[1]))]);
     assert_eq!(killed_again, []);
     assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
+    drop(stdin);
+    let status = now.wait().expect("reap the process");
+    assert!(status.success(), "it was sent nothing: {status:?}");
 }
 
 /// A complete walk over a tree whose earlier walk met a process it could not read says so, once the
