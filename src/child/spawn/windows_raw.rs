@@ -82,7 +82,7 @@ use crate::child::spawn::{
     ResolvedStdioEnds, SpawnFailure,
 };
 use crate::child::Child;
-use crate::command::{Command, CommandInput, EnvOp, ExecutableSpec};
+use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
@@ -148,7 +148,7 @@ pub(crate) fn spawn_raw(
         child_ends,
         parent_ends,
         replaced_std_live,
-    } = resolve_stdio(&fds, cmd.flags_request().new_console).not_started()?;
+    } = resolve_stdio(&fds, cmd.get_new_console()).not_started()?;
 
     // Classify each resolved child end (0/1/2 + fd >= 3) and encode the dense 0..=maxfd MSVCRT
     // fd-table the child CRT reads back from `lpReserved2`.
@@ -394,14 +394,14 @@ pub(crate) fn spawn_env_with(
     let block = child_env.into_block();
     let child = Env::from_block(&block);
     let drive_dirs = DriveDirs::with_probe(&child, Path::is_dir);
-    let run_dir = complete_base(cmd.cwd(), process_cwd, &drive_dirs).map_err(Refusal::of);
+    let run_dir = complete_base(cmd.get_current_dir(), process_cwd, &drive_dirs).map_err(Refusal::of);
     let probed = drive_dirs.probed();
     Ok(SpawnEnv {
         reading,
         block,
         child,
         run_dir,
-        named: cmd.cwd().is_some(),
+        named: cmd.get_current_dir().is_some(),
         probed,
     })
 }
@@ -538,7 +538,7 @@ fn spawn_step(
 pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
     let dir = || env.run_dir().map(Path::to_path_buf);
     let drive_dirs = env.drive_dirs();
-    match cmd.executable_spec() {
+    match cmd.get_executable() {
         Some(ExecutableSpec::Search(p)) => search(p, cmd, env, &drive_dirs, dir),
         Some(ExecutableSpec::Exact(p)) => exact_in(p, dir, &drive_dirs),
         None => search(
@@ -554,10 +554,10 @@ pub(crate) fn target(cmd: &Command, env: &SpawnEnv) -> Result<Target, Error> {
 /// The refusal of a command with no `executable()` and no [`program_token`], naming which input
 /// has none.
 fn no_program(cmd: &Command) -> Error {
-    Error::Io(std::io::Error::other(match cmd.input() {
-        CommandInput::Empty => "no program specified",
-        CommandInput::Argv(_) => "empty argv",
-        CommandInput::CommandLine(_) => "empty or whitespace-only command line with no executable() set",
+    Error::Io(std::io::Error::other(match cmd.get_arguments() {
+        Arguments::Empty => "no program specified",
+        Arguments::Argv(_) => "empty argv",
+        Arguments::CommandLine(_) => "empty or whitespace-only command line with no executable() set",
     }))
 }
 
@@ -575,7 +575,7 @@ fn search(
         dir,
         &env.child,
         drive_dirs,
-        cmd.lookup_policy(),
+        cmd.get_on_lookup_error(),
         &windows_system_dirs,
     )?
     .ok_or_else(|| {
@@ -684,7 +684,10 @@ fn set_inherit(h: HANDLE) -> Result<(), Error> {
 /// `raw_executable()` if set, else the `argv[0]` / command-line first token. Runs before resolution.
 /// The shared gate refuses an interior NUL in the token too, first.
 pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
-    let token = cmd.executable_path().map(PathBuf::from).or_else(|| program_token(cmd));
+    let token = cmd
+        .get_executable()
+        .map(|exe| exe.path().to_path_buf())
+        .or_else(|| program_token(cmd));
     if let Some(prog) = token {
         reject_batch_path(&prog)?;
     }
@@ -696,10 +699,10 @@ pub(crate) fn reject_batch_program(cmd: &Command) -> Result<(), Error> {
 /// [`crate::quote::windows::first_token_wide`]'s doc on empty/whitespace-only input), which
 /// [`target`] refuses when `executable()` is unset too.
 pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
-    match cmd.input() {
-        CommandInput::Empty => None,
-        CommandInput::Argv(argv) => argv.first().map(PathBuf::from),
-        CommandInput::CommandLine(line) => {
+    match cmd.get_arguments() {
+        Arguments::Empty => None,
+        Arguments::Argv(argv) => argv.first().map(PathBuf::from),
+        Arguments::CommandLine(line) => {
             let wide: Vec<u16> = line.encode_wide().collect();
             crate::quote::windows::first_token_wide(&wide).map(|t| PathBuf::from(OsString::from_wide(&t)))
         }
@@ -712,13 +715,13 @@ pub(crate) fn program_token(cmd: &Command) -> Option<PathBuf> {
 /// joined via the MSVCRT quoter.
 fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
     debug_assert!(
-        cmd.executable_path().is_some() || program_token(cmd).is_some(),
+        cmd.get_executable().is_some() || program_token(cmd).is_some(),
         "the command has no program, and target did not refuse it"
     );
-    match cmd.input() {
+    match cmd.get_arguments() {
         // executable() alone, no argv/commandline: the OS uses lpApplicationName as argv[0].
-        CommandInput::Empty => Ok(Vec::new()),
-        CommandInput::Argv(argv) => {
+        Arguments::Empty => Ok(Vec::new()),
+        Arguments::Argv(argv) => {
             let mut wides: Vec<Vec<u16>> = Vec::with_capacity(argv.len());
             // Named by argv index: the command line is one joined string, so an unindexed label
             // would leave the caller to find which of `args([..])` carried the NUL. Index 0 is
@@ -730,7 +733,7 @@ fn raw_program_and_line(cmd: &Command) -> Result<Vec<u16>, Error> {
             let refs: Vec<&[u16]> = wides.iter().map(Vec::as_slice).collect();
             Ok(crate::quote::windows::join_wide(&refs))
         }
-        CommandInput::CommandLine(line) => {
+        Arguments::CommandLine(line) => {
             ensure_no_nul_wide("command line", line)?;
             Ok(line.encode_wide().collect())
         }

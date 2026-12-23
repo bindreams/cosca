@@ -51,7 +51,7 @@ fn assert_spawn_suspended_is_refused() {
         let named = mode.unwrap_or(SuspendMode::Portable);
         assert!(op.contains(&format!("{named:?}")), "{mode:?}: {op}");
         assert!(
-            !cmd.sync().kill_on_drop_flag(),
+            !cmd.sync().get_kill_on_drop(),
             "{mode:?}: the refusal must leave the command as it was"
         );
     }
@@ -218,7 +218,7 @@ mod on_windows {
         };
         assert!(op.contains("elevate"), "{op}");
         assert!(
-            cmd.sync().fds().contains_key(&crate::Fd::STDIN),
+            cmd.sync().get_stdin().is_some(),
             "a refusal before anything is taken must leave the stdio configuration in place"
         );
     }
@@ -254,11 +254,11 @@ mod on_windows {
         };
         assert!(op.contains("HoldBeforeExec"), "{op}");
         assert!(
-            !cmd.sync().kill_on_drop_flag(),
+            !cmd.sync().get_kill_on_drop(),
             "the refusal must leave kill_on_drop as it was"
         );
         assert!(
-            cmd.sync().fds().contains_key(&crate::Fd::STDIN),
+            cmd.sync().get_stdin().is_some(),
             "a refusal before anything is taken must leave the stdio configuration in place"
         );
     }
@@ -278,11 +278,11 @@ mod on_windows {
         };
         assert!(op.contains("HoldBeforeExec"), "{op}");
         assert!(
-            !cmd.sync().kill_on_drop_flag(),
+            !cmd.sync().get_kill_on_drop(),
             "the refusal must leave kill_on_drop as it was"
         );
         assert!(
-            cmd.sync().fds().contains_key(&crate::Fd::STDIN),
+            cmd.sync().get_stdin().is_some(),
             "a refusal before anything is taken must leave the stdio configuration in place"
         );
     }
@@ -299,7 +299,7 @@ mod on_windows {
 
             assert!(err.fate().is_none(), "nothing started, got {err:?}");
             assert!(matches!(err, Error::Io(_)), "got {err:?}");
-            assert_eq!(cmd.sync().kill_on_drop_flag(), kill_on_drop);
+            assert_eq!(cmd.sync().get_kill_on_drop(), kill_on_drop);
             assert!(cmd.sync().flags_request().suspended.is_none());
         }
     }
@@ -625,7 +625,7 @@ mod on_windows {
                 );
                 assert_eq!(io_kind(&err), io_kind(&plain), "raw={raw}");
                 assert_eq!(err.fate(), plain.fate(), "raw={raw}");
-                assert_eq!(cmd.sync().kill_on_drop_flag(), kill_on_drop, "raw={raw}");
+                assert_eq!(cmd.sync().get_kill_on_drop(), kill_on_drop, "raw={raw}");
                 assert!(cmd.sync().flags_request().suspended.is_none(), "raw={raw}");
             }
         }
@@ -1138,7 +1138,7 @@ mod on_windows {
 
             drop(cmd.spawn_suspended().await.expect("spawn suspended"));
 
-            assert_eq!(cmd.sync().kill_on_drop_flag(), kill_on_drop);
+            assert_eq!(cmd.sync().get_kill_on_drop(), kill_on_drop);
             assert!(cmd.sync().flags_request().suspended.is_none());
         }
     }

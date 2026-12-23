@@ -578,8 +578,8 @@ fn resolve_bare_extensionless_name_appends_exe() {
 }
 // ── The lookup's base ────────────────────────────────────────
 //
-// The lookup reads the CHILD's cwd (`Command::cwd()` when set, else the parent's — see
-// `crate::lookup::ResolveInput::cwd`'s doc), so the base must honour a `Command::cwd()`
+// The lookup reads the CHILD's cwd (`Command::get_current_dir()` when set, else the parent's — see
+// `crate::lookup::ResolveInput::cwd`'s doc), so the base must honour a `Command::get_current_dir()`
 // override rather than being seeded from `std::env::current_dir()`. Otherwise the documented
 // escape hatch breaks: "write `./helper` to reach the current directory explicitly" would land on
 // the PARENT's ambient directory, the exact directory this crate exists to stop trusting.
@@ -609,7 +609,7 @@ fn find_falls_back_to_the_process_cwd_when_no_base_is_given() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_b1_fallback.exe")).unwrap();
 
-    // A `None` base mirrors an unset `Command::cwd()` — the doc says that means "the parent's",
+    // A `None` base mirrors an unset `Command::get_current_dir()` — the doc says that means "the parent's",
     // i.e. the real process cwd, so the `None` fallback must still reach it rather than resolving
     // nothing. See `crate::lookup::lookup_tests::empty_path_elements_are_skipped`'s doc for why
     // exercising that needs a re-exec'd child.

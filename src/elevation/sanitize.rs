@@ -114,9 +114,27 @@ impl EnvSanitizer {
         EnvSanitizer { policy: Policy::None }
     }
 
+    /// Whether `name=value`, given with [`Command::env`](crate::Command::env), passes this sanitizer on an
+    /// elevated spawn through `sudo`, `doas` or `pkexec`, or by a caller already root. A var that passes can
+    /// still be filtered by the backend's own policy (see
+    /// [`ElevationReport::stripped_env`](crate::elevation::ElevationReport::stripped_env)), and a kept name
+    /// outside `[A-Za-z_][A-Za-z0-9_]*` makes the spawn fail with
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported).
+    ///
+    /// Nothing asks the sanitizer on Windows, or on macOS with [`Auth::Gui`](crate::elevation::Auth::Gui)
+    /// under [`Backend::Auto`](crate::elevation::Backend::Auto): an elevated spawn there refuses every `.env()`.
+    pub fn keeps(&self, name: &OsStr, value: &OsStr) -> bool {
+        match &self.policy {
+            Policy::None => true,
+            Policy::Allowlist { allow } => allow.contains(name),
+            Policy::Filter(f) => f(name, value),
+            Policy::Denylist { keep } => keep.contains(name) || !is_denied(name),
+        }
+    }
+
     /// Partition `env` into `(kept, stripped)`, both sorted by key.
     // Consumed by the POSIX spawn arms via `posix::rewrite` (sync + async); the Windows elevation
-    // path sanitizes nothing here, so it is dead on non-unix.
+    // path refuses every `.env()`, so it is dead on non-unix.
     #[cfg_attr(
         not(unix),
         allow(dead_code, reason = "consumed by the POSIX spawn arms via posix::rewrite")
@@ -125,13 +143,7 @@ impl EnvSanitizer {
         let mut kept: Vec<(OsString, OsString)> = Vec::new();
         let mut stripped: Vec<OsString> = Vec::new();
         for (k, v) in env {
-            let keep = match &self.policy {
-                Policy::None => true,
-                Policy::Allowlist { allow } => allow.contains(&k),
-                Policy::Filter(f) => f(&k, &v),
-                Policy::Denylist { keep } => keep.contains(&k) || !is_denied(&k),
-            };
-            if keep {
+            if self.keeps(&k, &v) {
                 kept.push((k, v));
             } else {
                 log::info!("sanitize_env dropped {} before elevating", k.to_string_lossy());
