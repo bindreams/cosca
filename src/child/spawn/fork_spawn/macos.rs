@@ -94,9 +94,9 @@ impl StartCall {
 }
 
 /// The child's first step: it reads its own unique id and sends it over the gate, then moves its status
-/// channel and sends the new read end with one more byte. The id goes before every call that can fail after
-/// it, so the parent has it whichever does. Owns the child's end of the gate, which is close-on-exec: no later
-/// step uses its number, so the fd map may take it.
+/// channel and sends the new read end with one more byte. The id goes first, so the parent has it whichever
+/// later call fails. Owns the child's end of the gate, which is close-on-exec: no later step uses its number,
+/// so the fd map may take it.
 pub(crate) struct MoveStep {
     gate: OwnedFd,
 }

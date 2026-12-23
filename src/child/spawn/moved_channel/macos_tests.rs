@@ -61,8 +61,7 @@ fn a_gate_send_to_a_gone_peer_leaves_the_child_alive() {
 /// A channel this process has no number for still leaves the message's data. Runs re-exec'd: it lowers this
 /// process's descriptor limit.
 ///
-/// At a full table XNU fails `recvmsg` with `EMFILE` and leaves the data queued (macOS 15 (Intel),
-/// <https://github.com/bindreams/cosca/actions/runs/51107527283>).
+/// At a full table XNU fails `recvmsg` with `EMFILE` and leaves the data queued (measured on macOS 15, Intel).
 #[skuld::test]
 fn a_channel_that_finds_the_table_full_still_leaves_the_id() {
     if !crate::test_child::is_marked_fixture_reexec(FULL_TABLE_MARKER) {

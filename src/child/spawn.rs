@@ -2530,8 +2530,8 @@ pub(crate) mod fault {
         AfterIdentityRead,
         /// macOS: right before the spawn adopts the unique id its child reported (builds its
         /// `MacosChild`, or abandons a child it cannot adopt, as a late one), after every descriptor
-        /// the spawn held for the report is closed. A start-suspended spawn's start adopts the id
-        /// itself: there, right after the start returns its child.
+        /// the spawn held for the report is closed. For a start-suspended spawn, whose start adopts
+        /// the id itself, this is right after the start returns.
         #[cfg(target_os = "macos")]
         BeforeAdopt,
         /// macOS: right before the teardown of a child whose unique id came late.

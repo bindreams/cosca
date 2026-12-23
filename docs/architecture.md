@@ -237,9 +237,7 @@ In order:
        before the fork, was granted), when the child is killed before that send or the send fails, or
        when this process cannot read the gate, or look at the child's exit, before it has the id. On
        std's route it is a child whose report holds no id
-       although std's spawn succeeded. A full descriptor table does not cost the id: XNU fails the
-       read of the message with `EMFILE` and keeps its data, which a second read takes (measured on
-       macOS 15; `moved_channel/macos.rs`).
+       although std's spawn succeeded.
      - A start-suspended child with no id that may have started, and is a contained root with an fd
        marker, has the marker's holders swept and waited for, the child among them when it held the
        marker. Its fate is `Killed` only if the sweep's kill and wait succeeded with the child among
@@ -330,7 +328,7 @@ In order:
    core's child execs only the one path it is given, with no `/bin/sh` retry of `ENOEXEC` (a file
    removed after the search fails with `ENOENT`). Every macOS spawn that is not start-suspended
    launches through std, which is handed the path and whose `execvp` gives a file with no `#!` to
-   `/bin/sh`, until macOS forks itself for those too. A Windows
+   `/bin/sh`. A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
    the child there. The uncontained std route, where std reads the environment again at

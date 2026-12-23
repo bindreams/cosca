@@ -226,7 +226,7 @@ unsafe fn send_from_child(data: &[u8]) {
     }
 }
 
-// The child's way through its move (M2) =====
+// The child's way through its move =====
 
 /// # Safety
 ///
