@@ -341,8 +341,8 @@ impl<'a> UnrootedWait<'a> {
         &self.members
     }
 
-    /// The wait records in `record` that everything it waits for has exited, once it has seen that. One that runs out,
-    /// fails or is dropped records nothing.
+    /// The wait ends `record` as soon as it has seen every member with no identity exit, whatever comes of the rest of
+    /// what it waits for. One that did not see that records nothing.
     pub(crate) fn records_exits_in(&mut self, record: UnidentifiedKill) {
         self.wait.unidentified = Some(record);
     }
@@ -478,8 +478,9 @@ impl<'a> KillWait<'a> {
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Real));
         let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
-        let mut unseen = Unseen::new(unnamed, deadline.is_some(), unidentified);
-        for member in once_each(members) {
+        let members: Vec<Awaited<'_>> = once_each(members).collect();
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified);
+        for member in members {
             let name = member.name();
             settled.extend(name.identity());
             if unseen.after_member(name, wait_for(kernel, member, by)) {
@@ -516,8 +517,9 @@ impl<'a> KillWait<'a> {
         let edge_by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
         let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
-        let mut unseen = Unseen::new(unnamed, deadline.is_some(), unidentified);
-        for member in once_each(members) {
+        let members: Vec<Awaited<'_>> = once_each(members).collect();
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified);
+        for member in members {
             let name = member.name();
             settled.extend(name.identity());
             if unseen.after_member(name, wait_for_async(kernel, member, by).await) {
@@ -550,18 +552,30 @@ struct Unseen {
     running_unidentified: Vec<String>,
     /// The tree's drain edge had not fired when the deadline ran out.
     drain_unseen: bool,
-    /// Where a wait that saw everything exit records it ([`UnrootedWait::records_exits_in`]).
+    /// How many of the members with no identity were not seen to exit. The last one's exit ends `unidentified`.
+    unidentified_left: usize,
+    /// The record of those members ([`UnrootedWait::records_exits_in`]).
     unidentified: Option<UnidentifiedKill>,
 }
 
 impl Unseen {
-    fn new(unnamed: Vec<Unnamed>, bounded: bool, unidentified: Option<UnidentifiedKill>) -> Unseen {
+    /// Before the wait for `members`, each named once.
+    fn new(
+        unnamed: Vec<Unnamed>,
+        bounded: bool,
+        members: &[Awaited<'_>],
+        unidentified: Option<UnidentifiedKill>,
+    ) -> Unseen {
         Unseen {
             unobserved: unnamed.into_iter().map(|unnamed| unnamed.why).collect(),
             bounded,
             running: Vec::new(),
             running_unidentified: Vec::new(),
             drain_unseen: false,
+            unidentified_left: members
+                .iter()
+                .filter(|member| member.name().identity().is_none())
+                .count(),
             unidentified,
         }
     }
@@ -572,11 +586,11 @@ impl Unseen {
         match waited {
             Ok(exited) => {
                 self.exited_or_running(exited);
-                if !exited {
-                    match name.identity() {
-                        Some(id) => self.running.push(id),
-                        None => self.running_unidentified.push(format!("pid {}", name.pid())),
-                    }
+                match (name.identity(), exited) {
+                    (Some(_), true) => {}
+                    (Some(id), false) => self.running.push(id),
+                    (None, true) => self.unidentified_exited(),
+                    (None, false) => self.running_unidentified.push(format!("pid {}", name.pid())),
                 }
                 !exited
             }
@@ -584,6 +598,14 @@ impl Unseen {
                 self.unobserved.push(exit_unobserved(name.pid(), why));
                 true
             }
+        }
+    }
+
+    /// A member with no identity was seen to exit.
+    fn unidentified_exited(&mut self) {
+        self.unidentified_left -= 1;
+        if let (0, Some(record)) = (self.unidentified_left, &self.unidentified) {
+            record.record_seen();
         }
     }
 
@@ -626,16 +648,12 @@ impl Unseen {
         debug_assert!(exited || self.bounded, "a wait with no deadline ends only on an exit");
     }
 
-    /// The answer: `Ok` when every exit was seen, which it records, [`Error::TimedOut`] when one was not, else the
+    /// The answer: `Ok` when every exit was seen, [`Error::TimedOut`] when one was not, else the
     /// failures of the exits that could not be observed.
     fn answer(self) -> Result<(), Error> {
         let named = !self.running.is_empty() || !self.running_unidentified.is_empty();
         if !named && !self.drain_unseen {
-            let answer = answer_of(self.unobserved);
-            if let (Ok(()), Some(record)) = (&answer, &self.unidentified) {
-                record.record_seen();
-            }
-            return answer;
+            return answer_of(self.unobserved);
         }
         let detail = match (named, self.drain_unseen) {
             (true, true) => {

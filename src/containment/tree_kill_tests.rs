@@ -1186,6 +1186,20 @@ fn a_kill_tree_after_a_wait_that_failed_or_was_dropped_on_a_member_with_no_ident
     _ = member.wait();
 }
 
+/// What the kill of a group answers below 6.9 once something else reaped the root.
+#[cfg(target_os = "linux")]
+fn skipped_over_a_reaped_root() -> TreeKillOutcome {
+    use crate::containment::{Refusal, Skip, Why};
+
+    TreeKillOutcome::Skipped(Skip {
+        action: "kill its process group (pgid 4242)".to_owned(),
+        why: Why::MayNameAnother(Refusal::ReapedElsewhere(ROOT_PID), None),
+        root_alone: false,
+        no_holder_reached: false,
+        holders: None,
+    })
+}
+
 /// A `kill_tree` after a send-only kill that reached a member with no identity cannot look for that member once
 /// something else reaped the root. Every such call answers that: the tree was killed, and the member's exit was not
 /// seen and cannot be any more. It logs no warning beside the error, and the tree stays killed.
@@ -1194,27 +1208,16 @@ fn a_kill_tree_after_a_wait_that_failed_or_was_dropped_on_a_member_with_no_ident
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_kill_tree_that_can_no_longer_find_a_member_with_no_identity_says_its_exit_was_not_seen() {
-    use crate::containment::{Refusal, Skip, Why};
-
     crate::log_capture::install();
     let (member, writer, _) = live_member();
     let root = root_reaped_elsewhere(false);
     let (fake, sends) = FakeContains::new(Containment::Session, false);
-    let skipped = || {
-        TreeKillOutcome::Skipped(Skip {
-            action: "kill its process group (pgid 4242)".to_owned(),
-            why: Why::MayNameAnother(Refusal::ReapedElsewhere(ROOT_PID), None),
-            root_alone: false,
-            no_holder_reached: false,
-            holders: None,
-        })
-    };
     let child = child_with(
         &root,
         fake.answering_kills_reaching([
             (TreeKillOutcome::Ran(Ok(())), vec![in_its_group(&member)]),
-            (skipped(), Vec::new()),
-            (skipped(), Vec::new()),
+            (skipped_over_a_reaped_root(), Vec::new()),
+            (skipped_over_a_reaped_root(), Vec::new()),
         ]),
     );
     child.send_kill_tree().expect("the kill was sent");
@@ -1251,6 +1254,105 @@ fn a_kill_tree_that_can_no_longer_find_a_member_with_no_identity_says_its_exit_w
     assert_eq!(*sends.lock().expect("the sends"), ["kill"; 3]);
     drop(writer);
     _ = member.wait();
+}
+
+/// What a second call says of a tree whose first call ran out of time, where the kill can be sent no more. Once each
+/// member with no identity was seen to exit, the second call sends nothing and says of whatever still runs what the
+/// first said, as for a tree whose every member has an identity. While one was not, the second call is about that
+/// member. `child` makes the child, and `kill` calls its `kill_tree_timeout` with no time.
+///
+/// Mutants: only a wait that saw everything exit ends the record; the first exit of any member ends it; the first exit
+/// of a member with no identity ends it.
+#[cfg(target_os = "linux")]
+fn kills_after_one_that_ran_out<C>(
+    child: impl Fn(&FakeProcess, FakeContains) -> C,
+    kill: impl Fn(&C) -> Result<(), Error>,
+) {
+    use crate::containment::{MemberName, RootReach};
+
+    let (gone, gone_writer, gone_id) = live_member();
+    let (running, writer, running_id) = live_member();
+    let (gone_number, running_number) = (in_its_group(&gone), in_its_group(&running));
+    drop(gone_writer);
+    _ = gone.wait();
+    let (gone_id, running_id) = (MemberName::from(gone_id), MemberName::from(running_id));
+    // What the first kill reached: the members, and the root, which runs. Then whether every member with no identity
+    // has exited.
+    let cases = [
+        ("only an identity", vec![running_id], RootReach::NotReached, true),
+        (
+            "an identity runs",
+            vec![gone_number, running_id],
+            RootReach::NotReached,
+            true,
+        ),
+        (
+            "an earlier identity runs",
+            vec![running_id, gone_number],
+            RootReach::NotReached,
+            true,
+        ),
+        ("the root runs", vec![gone_number], RootReach::Reached, true),
+        (
+            "a number runs",
+            vec![running_number, gone_id],
+            RootReach::NotReached,
+            false,
+        ),
+        (
+            "one of two numbers runs",
+            vec![gone_number, running_number],
+            RootReach::NotReached,
+            false,
+        ),
+    ];
+    let mut waiting_for_the_identity = Vec::new();
+    for (name, reached, root_reach, all_seen) in cases {
+        let root = unreaped_root([Answer::Running, Answer::Running]);
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let fake = match root_reach {
+            RootReach::Reached => fake.reaching_the_root(),
+            _ => fake,
+        };
+        let killed = child(
+            &root,
+            fake.answering_kills_reaching([
+                (TreeKillOutcome::Ran(Ok(())), reached),
+                (skipped_over_a_reaped_root(), Vec::new()),
+            ]),
+        );
+
+        let first = kill(&killed).expect_err(name);
+        let second = kill(&killed).expect_err(name);
+
+        assert!(matches!(first, Error::TimedOut { .. }), "{name}: {first:?}");
+        if all_seen {
+            assert_eq!(format!("{second:?}"), format!("{first:?}"), "{name}");
+            assert_eq!(*sends.lock().expect("the sends"), ["kill"], "{name}");
+            if root_reach == RootReach::NotReached {
+                waiting_for_the_identity.push((name, killed));
+            }
+        } else {
+            assert!(
+                matches!(&second, Error::Unassessable { detail, .. }
+                    if detail.contains("reached a member with no identity, whose exit was not seen")),
+                "{name}: {second:?}"
+            );
+            assert_eq!(*sends.lock().expect("the sends"), ["kill", "kill"], "{name}");
+        }
+    }
+    drop(writer);
+    _ = running.wait();
+    for (name, killed) in waiting_for_the_identity {
+        kill(&killed).unwrap_or_else(|e| panic!("{name}: every member has exited: {e:?}"));
+    }
+}
+
+/// See [`kills_after_one_that_ran_out`].
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_kill_tree_that_ran_out_ends_the_record_once_it_saw_each_member_with_no_identity_exit() {
+    kills_after_one_that_ran_out(child_with, |child| child.kill_tree_timeout(std::time::Duration::ZERO));
 }
 
 /// The wait of one kill says nothing of a member that a later kill reached: that one is still to be found again.
@@ -1822,6 +1924,60 @@ mod awaited {
         child.kill_tree().await.expect("a killed tree answers Ok");
 
         assert_eq!(*sends.lock().expect("the sends"), ["kill"]);
+    }
+
+    /// See [`kills_after_one_that_ran_out`](super::kills_after_one_that_ran_out).
+    #[cfg(target_os = "linux")]
+    #[skuld::test]
+    fn a_tokio_kill_tree_that_ran_out_ends_the_record_once_it_saw_each_member_with_no_identity_exit() {
+        let runtime = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        super::kills_after_one_that_ran_out(crate::test_child::over_fake::tokio_child_with, |child| {
+            runtime.block_on(child.kill_tree_timeout(std::time::Duration::ZERO))
+        });
+    }
+
+    /// A `kill_tree` future dropped while it waits for a member with an identity has already seen the one with none
+    /// exit: the next call sends nothing.
+    ///
+    /// Mutant: the record is ended when the whole wait is over.
+    #[cfg(target_os = "linux")]
+    #[skuld::test]
+    async fn a_tokio_kill_tree_dropped_after_it_saw_a_member_with_no_identity_exit_leaves_nothing_to_send_again() {
+        use crate::containment::MemberName;
+
+        let (gone, gone_writer, _) = live_member();
+        let name = super::in_its_group(&gone);
+        drop(gone_writer);
+        _ = gone.wait();
+        let (running, writer, id) = live_member();
+        let root = super::unreaped_root([]);
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let child = crate::test_child::over_fake::tokio_child_with(
+            &root,
+            fake.answering_kills_reaching([
+                (TreeKillOutcome::Ran(Ok(())), vec![name, MemberName::from(id)]),
+                (super::skipped_over_a_reaped_root(), Vec::new()),
+            ]),
+        );
+
+        {
+            let mut killing = pin!(child.kill_tree());
+            assert!(
+                killing
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "a running member is waited for"
+            );
+        }
+        drop(writer);
+        child.kill_tree().await.expect("every member has exited");
+
+        assert_eq!(*sends.lock().expect("the sends"), ["kill"]);
+        _ = running.wait();
     }
 
     /// See [`waits_that_check_the_group_of_a_member_with_no_identity`](super::waits_that_check_the_group_of_a_member_with_no_identity).

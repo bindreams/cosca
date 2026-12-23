@@ -552,7 +552,7 @@ struct Locked {
 pub(crate) struct UnidentifiedKill(std::sync::Arc<std::sync::OnceLock<()>>);
 
 impl UnidentifiedKill {
-    /// Everything the kill's wait was for has exited, so no member is left to find.
+    /// Every member with no identity that the kill reached has exited, so none is left to find.
     pub(crate) fn record_seen(&self) {
         _ = self.0.set(());
     }
