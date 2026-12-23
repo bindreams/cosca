@@ -192,7 +192,7 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
         .env(ENV, env_value(&token_fd.to_string(), test))
         .envs(env.iter().copied())
         // The body writes to this test's own output, not to pipes read here: a process it leaves behind holds
-        // that output, which nextest reports as a leak and a read to EOF would wait for.
+        // that output. A read to EOF would wait for it; nextest, where it captures, reports it as a leak.
         .stdin(Stdio::null());
     // SAFETY: only `fcntl` runs between fork and exec, which is async-signal-safe. The pipe
     // is close-on-exec, so this clears the flag in the child alone.
