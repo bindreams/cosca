@@ -130,7 +130,9 @@ jobs:
             arch: amd64
             # Native Intel. The image retires 2027-11-29; macos-26-intel follows it.
             runner: macos-15-intel
-            timeout: 37
+            # 1.5x about 45 min: a run with a cold sccache was cut at 37 (runs 51227087501 and 51180833328); a warm one
+            # takes about 30.
+            timeout: 67
             target: x86_64-apple-darwin
             nextest: exec python3 .github/scripts/run-nextest.py
           - os: windows
