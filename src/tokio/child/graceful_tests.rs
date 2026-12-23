@@ -204,8 +204,13 @@ async fn async_the_root_through_its_pidfd_awaits_the_grace() {
         tree.answering_terminates([TerminateOutcome::RootThroughPidfd(skip)]),
     ));
     let SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, _, acted) =
-        crate::child::graceful::shutdown::signal_tree_cooperatively(&child, std::time::Duration::from_secs(3600), None)
-            .await
+        crate::child::graceful::shutdown::signal_tree_cooperatively(
+            &child,
+            &crate::containment::treewalk::WalkToken::new(),
+            std::time::Duration::from_secs(3600),
+            None,
+        )
+        .await
     else {
         panic!("the default stop did not end on the root's pidfd");
     };
@@ -1142,4 +1147,83 @@ async fn a_timed_async_shutdown_arms_its_grace_wait_on_tokios_clock_at_the_neare
             "grace {grace:?}, timeout {timeout:?}: {armed:?}"
         );
     }
+}
+
+/// Awaited: the grace waits for every member that a walk of the call signalled, beside the listed ones. The call is
+/// pending on one member at a time, and each time the test ends the next one, so one that is not waited for is
+/// running when the call resolves.
+///
+/// Mutants: as the sync row's (`child/graceful/shutdown_tests.rs`).
+#[skuld::test]
+async fn async_graceful_shutdown_tree_waits_for_the_members_every_walk_of_the_call_signalled() {
+    use std::future::Future as _;
+
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::identity::Liveness;
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::{Answer, ReapAnswer};
+    use crate::test_child::over_fake::{live_member, root_looking, stated_stop, tokio_child_with};
+
+    crate::tokio::test_runtime::assert_current_thread();
+    let (mut held, mut ids, mut writers) = (Vec::new(), Vec::new(), std::collections::VecDeque::new());
+    for _ in 0..3 {
+        let (member, writer, id) = live_member();
+        held.push(member);
+        ids.push(id);
+        writers.push_back(writer);
+    }
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    let root = root_looking([Answer::Exited; 2]).reaps([ReapAnswer::Exited(exit)]);
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    let fake = fake
+        .naming([ids[0]])
+        .signalling([vec![ids[0], ids[1]], vec![ids[1], ids[2]]]);
+    let mut child = tokio_child_with(&root, fake);
+    child.inner.stop = crate::stop::StopAction::asynchronous(|target| {
+        Box::pin(async move {
+            stated_stop(target)?;
+            stated_stop(target)
+        })
+    });
+
+    let mut call = std::pin::pin!(child.graceful_shutdown_tree(Duration::from_secs(3600)));
+    let answer = std::future::poll_fn(|cx| {
+        let polled = call.as_mut().poll(cx);
+        if polled.is_pending() {
+            drop(writers.pop_front());
+        }
+        polled
+    })
+    .await;
+
+    let left: Vec<_> = ids.iter().filter(|id| id.is_alive() != Liveness::Dead).collect();
+    assert!(left.is_empty(), "not waited for: {left:?}, {answer:?}");
+    answer.expect("every member exited in the grace");
+}
+
+/// Awaited: the grace does not wait for the calling process, which cannot exit while it awaits the call.
+///
+/// Mutant: the calling process is waited for (the call is pending on it).
+#[cfg(unix)]
+#[skuld::test]
+async fn async_graceful_shutdown_tree_does_not_wait_for_the_calling_process() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::os_process::child::ExitRecord;
+    use crate::os_process::fake::{Answer, ReapAnswer};
+    use crate::test_child::over_fake::{root_looking, tokio_child_with};
+
+    let exit = ExitRecord::Status(std::process::ExitStatus::default());
+    let root = root_looking([Answer::Exited; 2]).reaps([ReapAnswer::Exited(exit)]);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let mut child = tokio_child_with(&root, fake.naming([crate::identity::ProcessId::current()]));
+
+    let polled = crate::tokio::drive::drive_tests::poll_once(child.graceful_shutdown_tree(Duration::from_secs(3600)));
+
+    let std::task::Poll::Ready(answer) = polled else {
+        panic!("the call waits for its own process");
+    };
+    answer.expect("the root exited in the grace");
+    assert_eq!(sends.lock().unwrap().as_slice(), ["terminate", "kill"]);
 }

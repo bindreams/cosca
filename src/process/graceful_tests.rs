@@ -777,3 +777,203 @@ async fn tokio_process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_
         [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
     );
 }
+
+// The grace and the calling process =====
+
+/// A `Process` whose tree this process is in, as the kernel handed to the call states it, and nobody is
+/// signalled but what stands in for it: a send to this process's pid goes to a stand-in, which ignores
+/// `SIGTERM`. The root exits on the `SIGTERM`.
+#[cfg(target_os = "linux")]
+pub(crate) struct AboveTheCaller {
+    pub(crate) process: crate::Process,
+    pub(crate) kernel: crate::identity::SpawnKernel,
+    pub(crate) swept: Swept,
+}
+
+#[cfg(target_os = "linux")]
+impl AboveTheCaller {
+    pub(crate) fn new() -> AboveTheCaller {
+        use crate::child::front_cgroup_tests::pidfd_of;
+        use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Key, ProcessId};
+        use crate::os_process::fake::Answer;
+
+        const ROOT_INO: u64 = 900;
+        const CALLER_INO: u64 = 5;
+        let caller = std::process::id();
+        let root = blocker();
+        let stand_in = spawn_term_ignoring_blocker();
+        // The root is stated to be no child of this process, which it is.
+        let stat = |pid: u32, ppid: u32| {
+            format!("{pid} (x) S {ppid} {ppid} 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1000 0 0").into_bytes()
+        };
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_pids(Ok(&[root.id(), caller]))
+            .on_read(&format!("{}/stat", root.id()), Ok(&stat(root.id(), 1)))
+            .on_read(&format!("{caller}/stat"), Ok(&stat(caller, root.id())))
+            .on_pidfd_open(root.id(), Ok(pidfd_of(root.id())))
+            .on_pidfs_ino(root.id(), Ok(Some(ROOT_INO)))
+            .on_pidfd_open(caller, Ok(pidfd_of(stand_in.id())))
+            .on_pidfs_ino(caller, Ok(Some(CALLER_INO)));
+        let fake = crate::test_child::over_fake::root_looking([Answer::Exited, Answer::Exited])
+            .signals([Ok(crate::signal::Sent::Delivered), Ok(crate::signal::Sent::Delivered)]);
+        AboveTheCaller {
+            process: crate::Process {
+                id: ProcessId::from_parts_for_test(root.id(), Key::Pidfs(ROOT_INO)),
+                os: Box::new(fake),
+            },
+            kernel: spawn_kernel(kernel),
+            swept: Swept { stand_in, _root: root },
+        }
+    }
+
+    /// The tokio `Process` and the kernel of the call, and what tells whether the caller was swept.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn into_tokio(self) -> (crate::tokio::Process, crate::identity::SpawnKernel, Swept) {
+        (self.process.into(), self.kernel, self.swept)
+    }
+}
+
+/// The processes that stand in for an [`AboveTheCaller`]'s.
+#[cfg(target_os = "linux")]
+pub(crate) struct Swept {
+    /// The process whose pidfd this process's pid opens as.
+    stand_in: StdChild,
+    /// The process whose number the root has. Its stdin ends it.
+    _root: StdChild,
+}
+
+#[cfg(target_os = "linux")]
+impl Swept {
+    /// The calling process was signalled as any member, by the sends of `sends`: the `SIGTERM`, then the sweep's
+    /// `SIGKILL`, which ended its stand-in.
+    pub(crate) fn assert_the_caller_was_swept(mut self, sends: &Capture) {
+        use crate::signal::Sig;
+
+        let caller = std::process::id();
+        let sent: Vec<_> = sends.entries().into_iter().map(|(pid, sig, _)| (pid, sig)).collect();
+        assert!(
+            matches!(&sent[..], [first, swept @ ..] if *first == (caller, Sig::Graceful(crate::Signal::Term))
+                && !swept.is_empty() && swept.iter().all(|send| *send == (caller, Sig::Kill))),
+            "{sent:?}"
+        );
+        let status = self.stand_in.wait().expect("reap the stand-in");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    }
+}
+
+// The calling process is in the tree of an ancestor. The grace does not wait for it, for it cannot exit during the
+// call; the signal and the sweep treat it as any member.
+//
+// Mutants: the calling process is waited for (a block armed for the grace); the sweep spares it.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_does_not_wait_for_the_calling_process() {
+    let tree = AboveTheCaller::new();
+    let sends = Capture::start();
+    let _blocks = crate::wait::block_probe::on_each_block(|block| {
+        assert_eq!(
+            block.armed, None,
+            "the call waits in the grace, where only its own process runs"
+        );
+    });
+
+    let answer = tree
+        .process
+        .shutdown_tree(&tree.kernel, Duration::from_secs(3600), None);
+
+    answer.expect("every member was killed");
+    tree.swept.assert_the_caller_was_swept(&sends);
+}
+
+/// A `Process` of this very process, whose handle is `fake`: a signal to the root goes to the fake.
+pub(crate) fn of_the_caller(fake: &crate::os_process::fake::FakeProcess) -> crate::Process {
+    crate::Process {
+        id: crate::identity::ProcessId::current(),
+        os: Box::new(fake.clone()),
+    }
+}
+
+// The root is the calling process itself. The grace does not wait for it either, so the only look at it is the
+// sweep's, once it was killed.
+//
+// Mutant: the root is waited for in the grace (a second look).
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_of_the_calling_process_does_not_wait_for_it() {
+    use crate::os_process::fake::Answer;
+    use crate::signal::{Sent, Sig};
+
+    let fake = crate::test_child::over_fake::root_looking([Answer::Exited, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)]);
+    let process = of_the_caller(&fake);
+    let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+
+    let answer = process.shutdown_tree(&kernel, Duration::from_secs(3600), None);
+
+    answer.expect("the root was killed");
+    assert_eq!(
+        fake.signal_calls(),
+        [Sig::Graceful(crate::Signal::Term), Sig::Kill],
+        "it is signalled as any root"
+    );
+    assert_eq!(fake.looks(), 1, "the sweep's look alone");
+}
+
+// What the walk could not read is no failure of a zero grace =====
+
+/// A tree whose root and one member ignore `SIGTERM`, and a kernel that cannot open the member during the
+/// `SIGTERM` walk (`EMFILE`), and can after it.
+#[cfg(target_os = "linux")]
+pub(crate) fn tree_with_a_member_the_term_walk_cannot_read() -> (
+    foreign::SurvivorTree,
+    std::sync::Arc<crate::identity::FakeKernel<'static>>,
+    String,
+) {
+    use crate::child::front_cgroup_tests::pidfd_of;
+    use crate::identity::{FakeKernel, HostKernel};
+
+    let tree = tree_of(&[
+        "sh",
+        "-c",
+        "trap '' TERM; exec 3<&0; cat <&3 3<&- >/dev/null & echo r; exec cat <&3 >/dev/null",
+    ]);
+    let [member] = tree.members[..] else {
+        panic!("one member: {:?}", tree.members);
+    };
+    let stat = format!("{}/stat", member.pid());
+    // The table of each walk reads the member's `stat` once, before the walk opens it.
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(member.pid(), Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open_after_reads(member.pid(), &stat, 2, Ok(pidfd_of(member.pid())));
+    (tree, std::sync::Arc::new(kernel), stat)
+}
+
+// With no grace left when the root's wait returned, a candidate the `SIGTERM` walk could not read is no failure of
+// the call: nobody would have waited for it, and the sweep reached it.
+//
+// Mutant: the candidate fails the call whatever is left of the grace.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_with_no_grace_is_ok_whatever_its_sigterm_walk_could_not_read() {
+    let (mut tree, kernel, stat) = tree_with_a_member_the_term_walk_cannot_read();
+    let walked = at(HookPoint::AfterTerminate, {
+        let kernel = std::sync::Arc::clone(&kernel);
+        move || {
+            assert_eq!(
+                kernel.reads_of(&stat),
+                1,
+                "the kernel's rows are stated for one read a walk"
+            )
+        }
+    });
+
+    let answer = tree
+        .process
+        .shutdown_tree(&crate::identity::spawn_kernel(kernel), Duration::ZERO, None);
+
+    walked.assert_fired();
+    answer.expect("the sweep killed the tree");
+    assert_eq!(tree.members[0].is_alive(), crate::identity::Liveness::Dead);
+    let status = tree.child.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}

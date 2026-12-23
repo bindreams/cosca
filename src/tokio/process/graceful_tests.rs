@@ -253,3 +253,73 @@ async fn async_foreign_graceful_shutdown_graceful_path() {
     let status = child.wait().expect("reap");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
 }
+
+/// Async twin of `foreign_graceful_shutdown_tree_does_not_wait_for_the_calling_process`: the first poll goes past
+/// the grace to the sweep, which kills the calling process as any member.
+///
+/// Mutant: the calling process is waited for (the first poll ends in the grace, with only the `SIGTERM` sent).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_does_not_wait_for_the_calling_process() {
+    let tree = crate::process::graceful::graceful_tests::AboveTheCaller::new();
+    let sends = Capture::start();
+    let (process, kernel, swept) = tree.into_tokio();
+
+    let _first =
+        crate::tokio::drive::drive_tests::poll_once(process.shutdown_tree(&kernel, Duration::from_secs(3600), None));
+
+    swept.assert_the_caller_was_swept(&sends);
+}
+
+/// Async twin of `foreign_graceful_shutdown_tree_of_the_calling_process_does_not_wait_for_it`.
+///
+/// Mutant: the root is waited for in the grace (a second look).
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_of_the_calling_process_does_not_wait_for_it() {
+    use crate::os_process::fake::Answer;
+    use crate::signal::Sent;
+
+    let fake = crate::test_child::over_fake::root_looking([Answer::Exited, Answer::Exited])
+        .signals([Ok(Sent::Delivered), Ok(Sent::Delivered)]);
+    let process = crate::tokio::Process::from(crate::process::graceful::graceful_tests::of_the_caller(&fake));
+    let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+
+    let answer = process.shutdown_tree(&kernel, Duration::from_secs(3600), None).await;
+
+    answer.expect("the root was killed");
+    assert_eq!(fake.looks(), 1, "the sweep's look alone");
+}
+
+/// Async twin of `foreign_graceful_shutdown_tree_with_no_grace_is_ok_whatever_its_sigterm_walk_could_not_read`.
+///
+/// Mutant: the candidate fails the call whatever is left of the grace.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_with_no_grace_is_ok_whatever_its_sigterm_walk_could_not_read() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let (mut tree, kernel, stat) =
+        crate::process::graceful::graceful_tests::tree_with_a_member_the_term_walk_cannot_read();
+    let process = crate::tokio::Process::open_pid(tree.child.id())
+        .expect("open")
+        .expect("running");
+    let walked = at(HookPoint::AfterTerminate, {
+        let kernel = std::sync::Arc::clone(&kernel);
+        move || {
+            assert_eq!(
+                kernel.reads_of(&stat),
+                1,
+                "the kernel's rows are stated for one read a walk"
+            )
+        }
+    });
+
+    let answer = process
+        .shutdown_tree(&crate::identity::spawn_kernel(kernel), Duration::ZERO, None)
+        .await;
+
+    walked.assert_fired();
+    answer.expect("the sweep killed the tree");
+    assert_eq!(tree.members[0].is_alive(), crate::identity::Liveness::Dead);
+    let status = tree.child.wait().expect("reap the root");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}

@@ -340,13 +340,16 @@ impl Child {
     /// |---|---|---|
     /// | cgroup v2, Windows Job Object | every member, as the kernel counts them | unless the tree drained in the grace |
     /// | macOS fd marker, which is also what `TreeWalk` is there | every process that holds the marker: one that closed it is not waited for | always |
-    /// | `TreeWalk` on Linux | the root, then each member the call listed before its stop action ran | always |
+    /// | `TreeWalk` on Linux | the root, then each member that the call listed before its stop action ran or that the action's sends signalled | always |
     /// | `TreeWalk` on Windows, `ProcessGroup`, `Session` | the root alone | always |
     /// | a foreign [`Process`](crate::Process) (Unix) | the root, then each member the call's `SIGTERM` walk listed | always |
     ///
-    /// Listed members are waited for one at a time, all within the one grace. A member forked after the
-    /// listing is not waited for; the sweep looks for it. A member that could not be listed or watched does
-    /// not stop the wait for the others, and is a watch failure (below).
+    /// Those members are waited for one at a time, all within the one grace. One forked after the action's last
+    /// send is not waited for; the sweep looks for it. A member that could not be listed or watched does not stop
+    /// the wait for the others, and is a watch failure (below) if the root exited with grace left; with none left
+    /// nobody would have waited for it, and it is logged at `debug`. The calling process, where it is such a
+    /// member itself, is not waited for, since it cannot exit during the call; the signal and the sweep treat it as
+    /// any other. (The kernel's count and the marker, in the first two rows, do include it.)
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a

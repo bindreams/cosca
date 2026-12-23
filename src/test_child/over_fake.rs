@@ -52,6 +52,14 @@ fn stop_over_a_fake() -> crate::stop::StopAction {
     return crate::stop::StopAction::sync(stated_break);
 }
 
+/// One send of a stop action over a fake: `SIGTERM` on Unix, [`stated_break`] on Windows.
+pub(crate) fn stated_stop(target: &crate::StopTarget<'_>) -> Result<(), crate::error::Error> {
+    #[cfg(unix)]
+    return crate::stop::send_signal(target, crate::Signal::Term);
+    #[cfg(windows)]
+    stated_break(target)
+}
+
 /// Windows: a break that went out, as a stop over a fake states it: a tree target hands the fake mechanism
 /// the answer of that send, and a root target sends nothing.
 #[cfg(windows)]

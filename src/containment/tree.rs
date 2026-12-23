@@ -6,11 +6,12 @@ use crate::containment::dispatch::{Keeping, KillClaim, Settled, TreeKillOutcome,
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
-use crate::containment::mechanism::{Contains, Mechanism};
+use crate::containment::mechanism::{Contains, Mechanism, Members};
 use crate::containment::root::kill_root;
 use crate::containment::treewalk::{Listing, WalkToken};
 use crate::containment::{Containment, KillWait, Root, TerminateOutcome, TreeStop};
 use crate::error::Error;
+use crate::identity::ProcessId;
 #[cfg(unix)]
 use crate::signal::Sig;
 
@@ -431,7 +432,7 @@ impl Tree {
     /// [`require_contained`](Self::require_contained): a tree with no mechanism panics in every build,
     /// and a released tree is asserted in debug.
     #[cfg(windows)]
-    pub(crate) fn member_ids(&self, root: u32) -> Result<crate::containment::mechanism::Members, Error> {
+    pub(crate) fn member_ids(&self, root: u32) -> Result<Members, Error> {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::member_ids on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
@@ -439,10 +440,19 @@ impl Tree {
         mechanism.member_ids(root)
     }
 
-    /// The members the grace of a graceful shutdown waits for ([`Contains::grace_members`]). As for
-    /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained).
-    pub(crate) fn grace_members(&self) -> Result<crate::containment::mechanism::Members, Error> {
-        self.for_the_grace().grace_members()
+    /// The members of the tree now, for the grace of a graceful shutdown to wait for
+    /// ([`Contains::grace_members`]); a listing that could not be made names none and is one of the `unnamed`.
+    /// As for [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained).
+    pub(crate) fn grace_members(&self) -> Members {
+        self.for_the_grace().grace_members().unwrap_or_else(|unlisted| Members {
+            named: Vec::new(),
+            unnamed: vec![unlisted],
+        })
+    }
+
+    /// The members the walks of `call` signalled and the handle still holds ([`TreeKilled::signalled_by`]).
+    pub(crate) fn signalled_by(&self, call: &WalkToken) -> Vec<ProcessId> {
+        self.killed.signalled_by(call)
     }
 
     /// The kernel the grace re-opens those members through.

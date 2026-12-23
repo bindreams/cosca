@@ -14,6 +14,7 @@ use super::fault;
 use super::{take_forced_sweep, take_forced_watch_error, Child, SignalTreeCooperativelyOutcome};
 use crate::child::owned::ChildWaitOutcome;
 use crate::containment::dispatch::Swept;
+use crate::containment::treewalk::WalkToken;
 use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::identity::ProcessId;
@@ -235,9 +236,11 @@ pub(crate) async fn stop_root<W: Waits>(w: &W, deadline: Option<Deadline>) -> Re
 /// `graceful_shutdown_tree`'s cooperative stop: the child's stop action, run on a target that stands for the
 /// tree, and what the call goes on from. Only [`Child::after_tree_stop`] reads the record, once the action
 /// has returned, awaited or not: the root a prepared send holds is dropped with the send, before the
-/// grace, and never lives in an async caller's state. The action's waits end by `deadline`.
+/// grace, and never lives in an async caller's state. The action's waits end by `deadline`. `walk` is the
+/// call's own token, which its sends' walks are held under.
 pub(crate) async fn signal_tree_cooperatively<W: Waits>(
     w: &W,
+    walk: &WalkToken,
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> SignalTreeCooperativelyOutcome {
@@ -245,8 +248,7 @@ pub(crate) async fn signal_tree_cooperatively<W: Waits>(
     if let Some(forced) = w.child().forced_in_place_of_the_stop() {
         return forced;
     }
-    let call = crate::containment::treewalk::WalkToken::new();
-    let target = StopTarget::tree(w.child(), TreeCall::Shutdown { walk: &call, grace }).with_deadline(deadline);
+    let target = StopTarget::tree(w.child(), TreeCall::Shutdown { walk, grace }).with_deadline(deadline);
     let acted = w.stop(&target).await;
     w.child().after_tree_stop(target, acted)
 }
@@ -296,6 +298,8 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
+    let pid = w.child().pid();
+    let call = || format!("graceful_shutdown_tree({pid})");
     // Before the stop action runs: the root can exit while it does, which reparents its children out of a
     // walk, and an action of the caller's own may send nothing that would list them.
     let listed = w.child().tree.grace_members();
@@ -303,10 +307,14 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
     // nothing, and the sweep follows at once.
-    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, grace, deadline).await {
+    let own_walks = WalkToken::new();
+    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, &own_walks, grace, deadline).await {
         SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),
         SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, None, false),
-        SignalTreeCooperativelyOutcome::End(e) => return Err(e),
+        SignalTreeCooperativelyOutcome::End(e) => {
+            crate::graceful::log_unnamed(call, listed.unnamed);
+            return Err(e);
+        }
         #[cfg(target_os = "linux")]
         SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) => {
             let ended = root_through_pidfd(w, &skip, started, sig, grace, deadline).await;
@@ -325,8 +333,6 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::AfterTerminate);
 
-    let pid = w.child().pid();
-    let call = || format!("graceful_shutdown_tree({pid})");
     // Watch-Err ordering: sweep + reap first, then surface (see `Child::graceful_shutdown`).
     //
     // `drained`: the tree's drain edge proved every member exited (`permits_skipping_sweep`), so the
@@ -346,7 +352,11 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         let by = Deadline::grace_by(deadline, grace, W::PROCESS_WAIT_CLOCK);
         let driver = &*w;
         let root = root_exited_within(driver, by, grace).await.map(|(exited, _)| exited);
-        let watch = crate::graceful::watch_tree(root, listed, |id| driver.member_exited(id, by)).await;
+        // A process forked while the stop action ran is in no listing made before it; the walk that sent it
+        // the signal knows it.
+        let members = listed.and(driver.child().tree.signalled_by(&own_walks));
+        let over = || by.is_some_and(|by| by.passed());
+        let watch = crate::graceful::watch_tree(call, root, members, over, |id| driver.member_exited(id, by)).await;
         (false, watch.into_failure())
     };
     if drained {

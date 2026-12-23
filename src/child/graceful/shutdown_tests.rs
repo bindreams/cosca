@@ -4,11 +4,17 @@ use std::time::Duration;
 
 use super::run_ready;
 use crate::child::owned::ChildWaitOutcome;
+use crate::containment::fake::FakeContains;
+use crate::containment::Containment;
 use crate::error::Error;
+use crate::identity::{Liveness, ProcessId};
 use crate::os_process::child::ExitRecord;
-use crate::os_process::fake::{Answer, ReapAnswer};
+use crate::os_process::fake::{Answer, FakeProcess, ReapAnswer};
 use crate::signal::{Sent, Sig};
-use crate::test_child::over_fake::{child_over, killed_root, root_looking, the_root};
+use crate::stop::StopAction;
+use crate::test_child::over_fake::{
+    child_over, child_with, killed_root, live_member, root_looking, stated_stop, the_root,
+};
 use crate::wait::block_probe;
 
 /// Mutant: a future that is ready is polled again or its value dropped.
@@ -769,4 +775,178 @@ fn a_kill_tree_after_a_timed_out_tree_shutdown_waits_for_the_members_its_kill_re
         drop(_blocking);
         _ = member.wait();
     }
+}
+
+// Whom the grace of a tree waits for =====
+
+const GRACE: Duration = Duration::from_secs(3600);
+
+/// A root whose look in the grace answers `look`, and that has exited at the sweep's, with its exit record there
+/// for the reap.
+fn reaped_root(look: Answer) -> FakeProcess {
+    root_looking([look, Answer::Exited]).reaps([ReapAnswer::Exited(ExitRecord::Status(
+        std::process::ExitStatus::default(),
+    ))])
+}
+
+/// The members of a grace, and a hook by which each of its blocks ends the next of them. One that the call does
+/// not wait for is running when the call returns.
+struct GraceMembers {
+    held: Vec<(crate::Child, ProcessId)>,
+    _blocks: Box<dyn std::any::Any>,
+}
+
+impl GraceMembers {
+    fn new(count: usize) -> GraceMembers {
+        let (mut held, mut writers) = (Vec::new(), std::collections::VecDeque::new());
+        for _ in 0..count {
+            let (member, writer, id) = live_member();
+            held.push((member, id));
+            writers.push_back(writer);
+        }
+        let _blocks = Box::new(block_probe::on_each_block(move |_| drop(writers.pop_front())));
+        GraceMembers { held, _blocks }
+    }
+
+    fn ids(&self) -> Vec<ProcessId> {
+        self.held.iter().map(|(_, id)| *id).collect()
+    }
+
+    /// Every member had exited when the call answered `answer`.
+    #[track_caller]
+    fn assert_each_waited_for(&self, answer: &dyn std::fmt::Debug) {
+        let left: Vec<_> = self
+            .ids()
+            .into_iter()
+            .filter(|id| id.is_alive() != Liveness::Dead)
+            .collect();
+        assert!(left.is_empty(), "not waited for: {left:?}, {answer:?}");
+    }
+}
+
+/// The grace waits for every member that a walk of the call signalled, whichever of the stop action's sends made
+/// it, beside the members the call listed before the action ran: one that only a walk found, as one forked
+/// while the action ran is, has the grace too.
+///
+/// Mutants: the grace waits for the listing alone; for the last walk's members alone; for the first walk's.
+#[skuld::test]
+fn graceful_shutdown_tree_waits_for_the_members_every_walk_of_the_call_signalled() {
+    let members = GraceMembers::new(3);
+    let ids = members.ids();
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    let mut child = child_with(
+        &reaped_root(Answer::Exited),
+        fake.naming([ids[0]])
+            .signalling([vec![ids[0], ids[1]], vec![ids[1], ids[2]]]),
+    );
+    child.stop = StopAction::sync(|target| {
+        stated_stop(target)?;
+        stated_stop(target)
+    });
+
+    let answer = child.graceful_shutdown_tree(GRACE);
+
+    members.assert_each_waited_for(&answer);
+    answer.expect("every member exited in the grace");
+}
+
+/// A listing that could not be made before the stop action ran leaves the members its send signalled to wait for,
+/// and is a failure of the call.
+///
+/// Mutant: a failed listing ends the grace at the root.
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_waits_for_the_members_it_signalled_when_it_could_not_list_the_tree() {
+    let members = GraceMembers::new(2);
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    let child = child_with(
+        &reaped_root(Answer::Exited),
+        fake.unable_to_list("no table").signalling([members.ids()]),
+    );
+
+    let answer = child.graceful_shutdown_tree(GRACE);
+
+    members.assert_each_waited_for(&answer);
+    assert!(
+        matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail == "no table"),
+        "{answer:?}"
+    );
+}
+
+/// The calling process can be in its child's tree, where it is in the child's session or group. The grace does not
+/// wait for it, for it cannot exit during the call. The sweep runs as for any tree.
+///
+/// Mutant: the calling process is waited for (the call blocks).
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_does_not_wait_for_the_calling_process() {
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&reaped_root(Answer::Exited), fake.naming([ProcessId::current()]));
+    let _blocks = block_probe::on_each_block(|_| panic!("the call waits, and only its own process runs"));
+
+    let answer = child.graceful_shutdown_tree(GRACE);
+
+    answer.expect("the root exited in the grace");
+    assert_eq!(sends.lock().unwrap().as_slice(), ["terminate", "kill"]);
+}
+
+/// With no grace left when the root's wait returned, what the call could not name or list is no failure of it: the
+/// answer is the root's status, whether the root had exited or not, and the sweep ran. The call says at debug, once,
+/// what it could not name.
+///
+/// Mutants: the call fails for a member it would not have waited for; it fails when the root had exited.
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_with_no_grace_left_answers_the_status_whatever_it_could_not_name() {
+    let failures: [fn(FakeContains) -> FakeContains; 2] = [
+        |fake| fake.unable_to_name("the stated failure"),
+        |fake| fake.unable_to_list("the stated failure"),
+    ];
+    crate::log_capture::install();
+    for failing in failures {
+        for look in [Answer::Exited, Answer::Running] {
+            let mark = crate::log_capture::mark();
+            let (fake, sends) = FakeContains::new(Containment::Session, false);
+            let child = child_with(&reaped_root(look), failing(fake));
+
+            let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+            assert_eq!(answer.expect("no grace to fail"), std::process::ExitStatus::default());
+            assert_eq!(sends.lock().unwrap().as_slice(), ["terminate", "kill"]);
+            assert_one_debug_record(mark);
+        }
+    }
+}
+
+/// A stop action that failed ends the call before any grace, so what the call could not list is logged and the
+/// answer is the action's.
+///
+/// Mutants: the listing's failure is dropped with no record; it joins the action's error.
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_that_ends_at_its_stop_logs_what_it_could_not_list() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let mut child = child_with(&root_looking([]), fake.unable_to_list("the stated failure"));
+    child.stop = StopAction::sync(|_| Err(Error::Io(std::io::Error::other("the action's own"))));
+
+    let answer = child.graceful_shutdown_tree(GRACE);
+
+    let error = answer.expect_err("the action failed");
+    let report = crate::error::Report(&error).to_string();
+    assert!(!report.contains("the stated failure"), "{report}");
+    assert_eq!(sends.lock().unwrap().as_slice(), [""; 0]);
+    assert_one_debug_record(mark);
+}
+
+/// The call logged what the fake stated it could not name or list once since `mark`, at debug.
+#[cfg(unix)]
+#[track_caller]
+fn assert_one_debug_record(mark: usize) {
+    let records = crate::log_capture::records_since_on_current_thread(mark, "the stated failure");
+    assert!(
+        matches!(&records[..], [(log::Level::Debug, _)]),
+        "one debug record: {records:?}"
+    );
 }

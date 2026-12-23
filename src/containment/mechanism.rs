@@ -49,6 +49,18 @@ pub(crate) struct Members {
     pub(crate) unnamed: Vec<Error>,
 }
 
+impl Members {
+    /// These members and `others`, each process once.
+    pub(crate) fn and(mut self, others: Vec<ProcessId>) -> Members {
+        for id in others {
+            if !self.named.contains(&id) {
+                self.named.push(id);
+            }
+        }
+        self
+    }
+}
+
 /// One way the OS names a process tree. Implemented by the mechanism types (`CgroupLeaf`, `JobHandle`,
 /// `Group`, `Marker`, `Walker`) and by the test fake; a [`Tree`](crate::containment::Tree) holds one
 /// as a [`Mechanism`] and asks it nothing about which it is.
@@ -130,8 +142,8 @@ pub(crate) trait Contains: fmt::Debug {
 
     /// The members a graceful shutdown's grace waits for after the root, one by one, on a mechanism with no
     /// [`drain_edge`](Self::drain_edge), and each it could not name, which the call reports as a failure of
-    /// that wait. `graceful_shutdown_tree` asks once, before its stop action runs. It sends nothing and logs
-    /// nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge,
+    /// that wait if there was grace left for it. `graceful_shutdown_tree` asks once, before its stop action runs,
+    /// and adds the members that the action's sends signalled. It sends nothing and logs nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge,
     /// or the root alone.
     fn grace_members(&self) -> Result<Members, Error> {
         Ok(Members::default())

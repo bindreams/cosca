@@ -732,7 +732,8 @@ impl TreeKilled {
     /// that walked, if it will sweep: the returned token is the one its sweep may vouch with, `Some`
     /// only for a complete walk, and tags the members it reached. A member held already (the same
     /// process, by pid and start identity, in either kind) is held once, and is tagged by the call
-    /// that reached it now. The vouching follows [`Vouching::under_held`].
+    /// that reached it now. The vouching follows [`Vouching::under_held`]. `call` itself notes `members`,
+    /// complete or not ([`signalled_by`](Self::signalled_by)).
     pub(crate) fn hold(
         &self,
         members: Vec<crate::identity::ProcessId>,
@@ -742,6 +743,9 @@ impl TreeKilled {
         use crate::containment::treewalk::Left;
 
         let walk = call.filter(|_| complete).cloned();
+        if let Some(call) = call {
+            call.note_signalled(&members);
+        }
         let mut locked = self.lock();
         let state = &mut locked.state;
         let mut held = state.held.clone();
@@ -764,6 +768,28 @@ impl TreeKilled {
             *state = TreeState::new(state.vouching.under_held(false), held);
         }
         walk
+    }
+
+    /// The members held now that a walk of `call` signalled, by whichever of its walks and whether or not
+    /// that walk was complete: whom the grace of `call` waits for beside its own listing. One that a kill has
+    /// settled since is held no more.
+    pub(crate) fn signalled_by(
+        &self,
+        call: &crate::containment::treewalk::WalkToken,
+    ) -> Vec<crate::identity::ProcessId> {
+        use crate::containment::treewalk::Left;
+
+        let signalled = call.signalled();
+        self.lock()
+            .state
+            .held
+            .iter()
+            .filter_map(|member| match member {
+                Left::Resolved(id) | Left::Termed { id, .. } => Some(*id),
+                Left::Unread { .. } => None,
+            })
+            .filter(|id| signalled.contains(id))
+            .collect()
     }
 }
 

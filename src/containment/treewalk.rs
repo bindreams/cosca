@@ -1035,15 +1035,26 @@ pub(crate) enum Left {
     Termed { id: ProcessId, walk: Option<WalkToken> },
 }
 
-/// A call that walked a tree with `SIGTERM` and will sweep it: the tag of the members its complete
-/// walk reached ([`Left::Termed`]), which that call's own sweep asks the settlement about. One value
-/// per call, equal only to its own clones.
+/// A call that walks a tree with `SIGTERM` and will sweep it: the tag of the members its complete
+/// walk reached ([`Left::Termed`]), which that call's own sweep asks the settlement about, and the record of
+/// every member that any of its walks signalled, whom its grace waits for. One value per call, equal only to
+/// its own clones.
 #[derive(Debug, Clone)]
-pub(crate) struct WalkToken(Arc<()>);
+pub(crate) struct WalkToken(Arc<std::sync::Mutex<std::collections::HashSet<ProcessId>>>);
 
 impl WalkToken {
     pub(crate) fn new() -> WalkToken {
-        WalkToken(Arc::new(()))
+        WalkToken(Arc::default())
+    }
+
+    /// A walk of the call signalled `members`.
+    pub(crate) fn note_signalled(&self, members: &[ProcessId]) {
+        self.signalled().extend(members);
+    }
+
+    /// The members that the call's walks signalled so far.
+    pub(crate) fn signalled(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<ProcessId>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

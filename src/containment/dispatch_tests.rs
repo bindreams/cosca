@@ -2470,6 +2470,57 @@ fn a_walk_that_finds_members_on_a_killed_tree_unvouches_it_until_its_own_complet
     }
 }
 
+/// The members a call signalled are those that any of its walks reached and the tree still holds: of every walk,
+/// complete or not, and also one that a refused kill had left (`Resolved`) or that another call's walk reached
+/// since. Another call's are not among them, and one that a kill settled is not either.
+///
+/// Mutants: only a complete walk's members count; only the last walk's; the tag on the held member decides, so
+/// another call's later walk takes it over, and a `Resolved` one never counts; every held member counts; a settled
+/// member still counts.
+#[skuld::test]
+fn the_members_a_call_signalled_are_those_of_its_own_walks_that_are_still_held() {
+    use super::{TreeKillOutcome, TreeKilled, Unkilled};
+    use crate::containment::treewalk::WalkToken;
+    use crate::identity::{Key, ProcessId};
+    let member = |pid| ProcessId::from_parts_for_test(pid, Key::for_test(1));
+    let (own, other) = (WalkToken::new(), WalkToken::new());
+
+    let killed = TreeKilled::default();
+    assert_eq!(killed.signalled_by(&own), [], "nothing was walked");
+    killed.hold(vec![member(11), member(12)], true, Some(&own));
+    killed.hold(vec![member(12), member(13)], false, Some(&own));
+    killed.hold(vec![member(11), member(14)], true, Some(&other));
+    killed.hold(vec![member(15)], true, None);
+    assert_eq!(killed.signalled_by(&own), [member(11), member(12), member(13)]);
+    assert_eq!(killed.signalled_by(&other), [member(11), member(14)]);
+
+    let own = WalkToken::new();
+    let killed = TreeKilled::default();
+    let refused = Unkilled {
+        members: vec![member_left(11)],
+        root: None,
+        resolved: vec![member(11)],
+    };
+    killed
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Err(refused)), true)
+        .answer
+        .expect_err("a member was left");
+    assert_eq!(killed.signalled_by(&own), [], "a refused kill is no walk of the call");
+    killed.hold(vec![member(11)], true, Some(&own));
+    assert_eq!(killed.signalled_by(&own), [member(11)], "held as what a kill left");
+
+    let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
+    let own = WalkToken::new();
+    let killed = TreeKilled::default();
+    killed.hold(vec![id], true, Some(&own));
+    assert_eq!(killed.signalled_by(&own), [id]);
+    _ = killed.settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true);
+    assert_eq!(killed.signalled_by(&own), [], "a kill settled it");
+    drop(stdin);
+    _ = blocker.wait();
+}
+
 /// The kind of an unvouched tree survives a held member whose kill by identity is refused and that then
 /// exits: `RootSeenRunning`, held, refused, gone, is still `RootSeenRunning`. A setuid-root helper
 /// refuses the kill of its caller.

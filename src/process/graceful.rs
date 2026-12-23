@@ -14,7 +14,7 @@ use crate::containment::tree_kill::wait_for_member;
 use crate::containment::treewalk::{Listing, WalkToken, Walker};
 use crate::containment::{SendAnswer, Tree};
 use crate::error::Error;
-use crate::identity::SpawnKernel;
+use crate::identity::{spawn_kernel, HostKernel, SpawnKernel};
 use crate::stop::{ClockKind, Deadline};
 
 impl Process {
@@ -336,16 +336,19 @@ impl Process {
     /// `Unsupported`).
     ///
     /// The members are waited for after the root, one at a time, all within the one grace, and one that
-    /// ignores the signal uses it up. The table of
+    /// ignores the signal uses it up. The calling process, where it is the root or a member, is not waited for,
+    /// since it cannot exit during the call; the signal and the sweep treat it as any other. The table of
     /// [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) sets this beside a `Child`'s
     /// mechanisms.
     ///
     /// A grace-watch failure does not strand the tree between the soft signal and the sweep:
     /// the wait goes on for every other process it can watch, the hard sweep still runs, and the watch
-    /// error is surfaced afterward. A sweep failure is the call's error, and the watch failure joins
-    /// it as a peer, as for [`graceful_shutdown`](Process::graceful_shutdown). The sweep's errors
-    /// are those of [`kill_tree`](Process::kill_tree); one that left members running carries the watch
-    /// failure in its `others`.
+    /// error is surfaced afterward. A process the walk could not read is such a failure if the root exited
+    /// with grace left; else nobody would have waited for it, and it is logged at `debug`. A sweep failure
+    /// is the call's error, and the watch failure joins it as a peer, as for
+    /// [`graceful_shutdown`](Process::graceful_shutdown). The sweep's errors are those of
+    /// [`kill_tree`](Process::kill_tree); one that left members running carries the watch failure in its
+    /// `others`.
     ///
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
@@ -360,7 +363,7 @@ impl Process {
     /// A caller that cannot wait without a bound uses
     /// [`graceful_shutdown_tree_timeout`](Process::graceful_shutdown_tree_timeout).
     pub fn graceful_shutdown_tree(&self, grace: Duration) -> Result<(), Error> {
-        self.shutdown_tree(grace, None)
+        self.shutdown_tree(&spawn_kernel(HostKernel), grace, None)
     }
 
     /// [`graceful_shutdown_tree`](Process::graceful_shutdown_tree) in which every wait the call makes ends by
@@ -372,22 +375,31 @@ impl Process {
     /// `Ok` and the expiry answer are those of [`kill_tree_timeout`](Process::kill_tree_timeout). Windows:
     /// `Unsupported`, as for `graceful_shutdown_tree`.
     pub fn graceful_shutdown_tree_timeout(&self, grace: Duration, timeout: Duration) -> Result<(), Error> {
-        self.shutdown_tree(grace, Deadline::real(timeout))
+        self.shutdown_tree(&spawn_kernel(HostKernel), grace, Deadline::real(timeout))
     }
 
-    /// Both graceful tree shutdowns: every wait ends by `deadline` (`None`: no bound).
-    fn shutdown_tree(&self, grace: Duration, deadline: Option<Deadline>) -> Result<(), Error> {
-        let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
-        let mut settling = self.begin_graceful(&kernel)?;
+    /// Both graceful tree shutdowns, reading through `kernel`: every wait ends by `deadline` (`None`: no
+    /// bound).
+    fn shutdown_tree(&self, kernel: &SpawnKernel, grace: Duration, deadline: Option<Deadline>) -> Result<(), Error> {
+        let mut settling = self.begin_graceful(kernel)?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
 
         let call = format!("graceful_shutdown_tree({})", self.id.pid());
-        let grace_end = Deadline::grace_end(deadline, grace, ClockKind::Real);
-        let root = crate::os_process::drive::exited_until(&*self.os, grace_end);
-        let watch = run_ready(crate::graceful::watch_tree(root, Ok(settling.take_listed()), |id| {
-            std::future::ready(wait_for_member(&*kernel, id, grace_end))
-        }));
+        let by = Deadline::grace_by(deadline, grace, ClockKind::Real);
+        let grace_end = by.and_then(|by| by.at_on(ClockKind::Real));
+        let root = if crate::graceful::is_caller(self.id) {
+            Ok(false)
+        } else {
+            crate::os_process::drive::exited_until(&*self.os, grace_end)
+        };
+        let watch = run_ready(crate::graceful::watch_tree(
+            || call.clone(),
+            root,
+            settling.take_listed(),
+            || by.is_some_and(|by| by.passed()),
+            |id| std::future::ready(wait_for_member(&**kernel, id, grace_end)),
+        ));
         crate::graceful::after_tree_grace(&call, watch.into_failure(), || {
             self.kill_tree_settling("graceful_shutdown_tree", &settling, deadline)
         })
@@ -418,4 +430,4 @@ impl Settling {
 
 #[cfg(test)]
 #[path = "graceful_tests.rs"]
-mod graceful_tests;
+pub(crate) mod graceful_tests;

@@ -265,7 +265,9 @@ impl Child {
     /// **A root reaped by something else, a root its handle cannot vouch for, one launchd
     /// holds, one the kill did not find in the tree, and a cgroup root whose place cannot be read
     /// or `/proc` hides** are answered as for the sync
-    /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), with the grace awaited.
+    /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), with the grace awaited. As
+    /// there, a member that is the calling process is signalled and swept, but not waited for: it cannot exit during
+    /// the call.
     ///
     /// The wait for the members the sweep killed, and for the root, has no bound: a caller that cannot wait for
     /// them without one uses [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout), and the

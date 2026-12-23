@@ -116,8 +116,7 @@ impl Deadline {
     }
 
     /// Whether this deadline has passed, now on its own clock.
-    #[cfg(any(target_os = "linux", windows))]
-    fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         self.clock.now() >= self.at
     }
 

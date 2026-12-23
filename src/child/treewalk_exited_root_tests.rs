@@ -305,6 +305,61 @@ fn graceful_shutdown_tree_lists_the_members_before_an_action_that_ends_the_root(
     );
 }
 
+/// A member forked while the stop action runs is in no listing made before it, and the action's own `SIGTERM`
+/// walk reaches it: the call waits the grace for it, and it ends by itself there, as its `done` shows. The member
+/// ignores the signal and lives until its input ends, which the test does at the call's first wait past the root.
+///
+/// Mutant: the grace waits only for the members listed before the action (the sweep kills this one, and nothing is
+/// reported).
+#[skuld::test]
+fn graceful_shutdown_tree_waits_the_grace_for_a_member_forked_while_its_stop_action_ran() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    /// Ends the tree's stdin, which the stop action shares, when it drops.
+    struct EndsStdin(Arc<Mutex<Option<crate::PipeWriter>>>);
+    impl Drop for EndsStdin {
+        fn drop(&mut self) {
+            drop(self.0.lock().expect("no panic holds the stdin").take());
+        }
+    }
+
+    let argv = [
+        "sh",
+        "-c",
+        "exec 3<&0; echo r; read _ <&3; (trap '' TERM; echo f; cat <&3 >/dev/null; echo done) & wait",
+    ];
+    let pipes: Arc<Mutex<Option<crate::PipeReader>>> = Arc::default();
+    let stdin: Arc<Mutex<Option<crate::PipeWriter>>> = Arc::default();
+    let (to_the_root, from_the_root) = (Arc::clone(&stdin), Arc::clone(&pipes));
+    let (child, writer, reader) = crate::test_child::ready_tree(argv, |cmd| {
+        cmd.contain_with(ContainMode::TreeWalk).graceful_stop(move |target| {
+            let mut stdin = to_the_root.lock().expect("no panic holds the stdin");
+            stdin.as_mut().expect("the tree's stdin").write_all(b"\n")?;
+            let mut forked = [0u8; 2];
+            let mut stdout = from_the_root.lock().expect("no panic holds the stdout");
+            stdout.as_mut().expect("the tree's stdout").read_exact(&mut forked)?;
+            assert_eq!(&forked, b"f\n", "the member is forked, and ignores the SIGTERM");
+            crate::stop::send_signal(target, crate::Signal::Term)
+        });
+    });
+    *stdin.lock().expect("the stdin") = Some(writer);
+    *pipes.lock().expect("the stdout") = Some(reader);
+    let (after_term, _blocks) =
+        crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), EndsStdin(Arc::clone(&stdin)));
+
+    let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+    after_term.assert_fired();
+    let stdout = pipes.lock().expect("the stdout").take().expect("the tree's stdout");
+    assert_eq!(
+        crate::test_child::signal_reports_to_end(stdout),
+        ["done"],
+        "the member ended by itself: {answer:?}"
+    );
+    assert_sigtermed(answer.expect("every member exited in the grace"));
+}
+
 /// A tree every member of which ends on the `SIGTERM` is the common case: the call answers the root's
 /// status, and the drop does not warn.
 ///

@@ -15,7 +15,7 @@ use crate::identity::{Liveness, ProcessId, RawPid};
 use crate::os_process::OsProcess;
 
 #[path = "process/graceful.rs"]
-mod graceful;
+pub(crate) mod graceful;
 
 /// An open handle on a process, held since [`open`](Self::open). Acts through the handle
 /// (`kill`, `terminate`, `wait*`, `graceful_shutdown`) reach this process or report it gone; never

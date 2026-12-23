@@ -1529,8 +1529,8 @@ fn graceful_shutdown_tree_waits_for_the_root_and_the_members_within_one_grace() 
     _ = member.wait();
 }
 
-/// A member the listing could not name, and a listing that could not be made, are the grace's watch failure:
-/// the sweep still runs, and the failure is the call's answer after it.
+/// With grace left when the root exited, a member the listing could not name, and a listing that could not be made,
+/// are the grace's watch failure: the sweep still runs, and the failure is the call's answer after it.
 ///
 /// Mutants: the failure is dropped (`Ok`); it ends the call before the sweep (no kill).
 #[cfg(unix)]
@@ -1551,7 +1551,7 @@ fn graceful_shutdown_tree_reports_what_its_grace_could_not_list_after_the_sweep(
         let (fake, sends) = FakeContains::new(Containment::Session, false);
         let child = child_with(&root, failing(fake));
 
-        let answer = child.graceful_shutdown_tree(Duration::ZERO);
+        let answer = child.graceful_shutdown_tree(Duration::from_secs(3600));
 
         assert!(
             matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail == "the stated failure"),

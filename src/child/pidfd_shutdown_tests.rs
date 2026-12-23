@@ -105,6 +105,7 @@ fn run(
     ));
     let outcome = super::shutdown::run_ready(super::shutdown::signal_tree_cooperatively(
         &super::shutdown::BlockingDriver(&child),
+        &crate::containment::treewalk::WalkToken::new(),
         std::time::Duration::from_secs(3600),
         None,
     ));
@@ -316,8 +317,9 @@ fn a_timed_root_through_its_pidfd_arms_its_grace_wait_at_the_timeout_not_the_gra
         tree.answering_terminates([TerminateOutcome::RootThroughPidfd(skip())]),
     ));
     let driver = BlockingDriver(&child);
+    let walk = crate::containment::treewalk::WalkToken::new();
     let SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) = run_ready(
-        signal_tree_cooperatively(&driver, std::time::Duration::from_secs(3600), None),
+        signal_tree_cooperatively(&driver, &walk, std::time::Duration::from_secs(3600), None),
     ) else {
         panic!("the default stop did not end on the root's pidfd");
     };

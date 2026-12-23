@@ -51,6 +51,9 @@ pub(crate) struct FakeContains {
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
     terminate_answers: Mutex<VecDeque<TerminateOutcome>>,
+    /// The members each [`send_terminate`](Contains::send_terminate) states its walk signalled, in order,
+    /// once; a send past them states no listing.
+    signalled: Mutex<VecDeque<Vec<ProcessId>>>,
     sends: Sends,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
@@ -147,6 +150,7 @@ impl FakeContains {
             close_ends_members: false,
             kill_answers: Mutex::default(),
             terminate_answers: Mutex::default(),
+            signalled: Mutex::default(),
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
             gate: None,
@@ -216,6 +220,13 @@ impl FakeContains {
             .terminate_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = outcomes.into_iter().collect();
+        self
+    }
+
+    /// A mechanism whose successive [`send_terminate`](Contains::send_terminate)s state that they walked the
+    /// tree whole and signalled `listings`.
+    pub(crate) fn signalling(self, listings: impl IntoIterator<Item = Vec<ProcessId>>) -> FakeContains {
+        *self.signalled.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = listings.into_iter().collect();
         self
     }
 
@@ -380,7 +391,17 @@ impl Contains for FakeContains {
                 earlier,
             }
         });
-        (sent, None)
+        let signalled = self
+            .signalled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        let listing = signalled.map(|members| Listing {
+            members,
+            complete: true,
+            unread: Vec::new(),
+        });
+        (sent, listing)
     }
 
     #[cfg(windows)]

@@ -277,21 +277,34 @@ fn member(pid: u32) -> ProcessId {
     ProcessId::from_parts_for_test(pid, crate::identity::Key::for_test(1))
 }
 
-/// Runs [`watch_tree`] over `listed`, whose members answer `answers` in turn: what it saw, and the pids it
-/// waited for, in order.
+/// The grace that [`watched`] states: left throughout, or over once that many members were waited for.
+#[derive(Clone, Copy)]
+enum Grace {
+    Left,
+    OverAfter(usize),
+}
+
+/// Runs [`watch_tree`] over `listed` in `grace`, whose members answer `answers` in turn (one past them
+/// is still running): what it saw, and the pids it waited for, in order.
 fn watched(
     root: Result<bool, Error>,
-    listed: Result<Members, Error>,
+    listed: Members,
+    grace: Grace,
     answers: Vec<Result<bool, Error>>,
 ) -> (TreeWatch, Vec<u32>) {
     let mut answers = answers.into_iter();
-    let mut waited = Vec::new();
-    let watch = run_ready(watch_tree(root, listed, |id| {
-        waited.push(id.pid());
-        std::future::ready(answers.next().expect("one wait per stated answer"))
-    }));
+    let waited = std::cell::RefCell::new(Vec::new());
+    let over = || match grace {
+        Grace::Left => false,
+        Grace::OverAfter(waits) => waited.borrow().len() >= waits,
+    };
+    let member_exited = |id: ProcessId| {
+        waited.borrow_mut().push(id.pid());
+        std::future::ready(answers.next().unwrap_or(Ok(false)))
+    };
+    let watch = run_ready(watch_tree(|| CALL.to_owned(), root, listed, over, member_exited));
     assert_eq!(answers.len(), 0, "every stated answer is used");
-    (watch, waited)
+    (watch, waited.into_inner())
 }
 
 fn naming(pids: &[u32]) -> Members {
@@ -307,7 +320,8 @@ fn naming(pids: &[u32]) -> Members {
 /// Mutant: only the root is waited for.
 #[skuld::test]
 fn watch_tree_waits_for_every_listed_member_in_turn() {
-    let (watch, waited) = watched(Ok(true), Ok(naming(&[11, 12, 13])), vec![Ok(true), Ok(true), Ok(true)]);
+    let exits = vec![Ok(true), Ok(true), Ok(true)];
+    let (watch, waited) = watched(Ok(true), naming(&[11, 12, 13]), Grace::Left, exits);
     assert_eq!(waited, [11, 12, 13]);
     assert!(matches!(watch.root, Ok(true)), "{watch:?}");
     assert!(watch.into_failure().is_none());
@@ -320,12 +334,13 @@ fn watch_tree_waits_for_every_listed_member_in_turn() {
 /// the root's.
 #[skuld::test]
 fn watch_tree_ends_at_the_first_process_still_running() {
-    let (watch, waited) = watched(Ok(false), Ok(naming(&[11, 12])), vec![]);
+    let (watch, waited) = watched(Ok(false), naming(&[11, 12]), Grace::OverAfter(0), vec![]);
     assert_eq!(waited, Vec::<u32>::new());
     assert!(matches!(watch.root, Ok(false)), "{watch:?}");
     assert!(watch.into_failure().is_none());
 
-    let (watch, waited) = watched(Ok(true), Ok(naming(&[11, 12, 13])), vec![Ok(true), Ok(false)]);
+    let answers = vec![Ok(true), Ok(false)];
+    let (watch, waited) = watched(Ok(true), naming(&[11, 12, 13]), Grace::OverAfter(2), answers);
     assert_eq!(waited, [11, 12]);
     assert!(matches!(watch.root, Ok(true)), "the root exited: {watch:?}");
     assert!(watch.into_failure().is_none());
@@ -343,7 +358,8 @@ fn watch_tree_waits_for_the_others_when_one_cannot_be_watched() {
     };
     let (watch, waited) = watched(
         Err(containment("root")),
-        Ok(listed),
+        listed,
+        Grace::Left,
         vec![Ok(true), Err(io_error("refused")), Ok(true)],
     );
     assert_eq!(waited, [11, 12, 13]);
@@ -359,16 +375,106 @@ fn watch_tree_waits_for_the_others_when_one_cannot_be_watched() {
     );
 }
 
-/// A listing that could not be made is the watch failure as it is, and names nobody to wait for.
+/// Members of which pid 11 is named, and two are not.
+fn partly_named() -> Members {
+    Members {
+        unnamed: vec![containment("the first unnamed"), containment("the second unnamed")],
+        ..naming(&[11])
+    }
+}
+
+/// What the current thread logged of [`CALL`] since `mark`.
+fn logged_since(mark: usize) -> Vec<(log::Level, String)> {
+    crate::log_capture::records_since_on_current_thread(mark, CALL)
+}
+
+/// With the grace over when the root's wait returned, nobody would have been waited for, so what could not be
+/// named is no failure, whatever the root's wait answered: it is logged at debug, in one record that names each.
 ///
-/// Mutant: it is dropped.
+/// Mutants: an unnamed member is a failure whatever is left of the grace; it is dropped with no record; each has a
+/// record of its own.
 #[skuld::test]
-fn watch_tree_reports_a_listing_that_could_not_be_made() {
-    let (watch, waited) = watched(Ok(true), Err(io_error("no table")), vec![]);
-    assert_eq!(waited, Vec::<u32>::new());
-    let failure = watch.into_failure();
+fn watch_tree_logs_what_it_could_not_name_when_the_grace_is_over() {
+    crate::log_capture::install();
+    for root in [Ok(true), Ok(false), Err(containment("root"))] {
+        let root_failed = root.is_err();
+        let mark = crate::log_capture::mark();
+
+        let (watch, waited) = watched(root, partly_named(), Grace::OverAfter(0), vec![]);
+
+        assert_eq!(waited, Vec::<u32>::new());
+        let failure = watch.into_failure();
+        assert_eq!(failure.is_some(), root_failed, "the root's failure alone: {failure:?}");
+        assert!(failure.is_none_or(|e| failures_below(&e).is_empty()));
+        let records = logged_since(mark);
+        let [(log::Level::Debug, text)] = &records[..] else {
+            panic!("one debug record: {records:?}");
+        };
+        assert!(
+            text.contains("the first unnamed") && text.contains("the second unnamed"),
+            "{text}"
+        );
+    }
+}
+
+/// With grace left when the root's wait returned, the call would have waited for what could not be named, so each
+/// is a failure, and is not logged beside it.
+///
+/// Mutants: an unnamed member is only logged; it is logged and a failure.
+#[skuld::test]
+fn watch_tree_fails_for_what_it_could_not_name_with_grace_left() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let (watch, waited) = watched(Ok(true), partly_named(), Grace::Left, vec![Ok(true)]);
+
+    assert_eq!(waited, [11]);
+    let failure = watch.into_failure().expect("the grace would have waited for them");
     assert!(
-        matches!(&failure, Some(Error::Io(e)) if e.to_string() == "no table"),
+        matches!(&failure, Error::Containment { detail, .. } if detail == "the first unnamed"),
         "{failure:?}"
     );
+    assert_eq!(failures_below(&failure).len(), 1, "{failure:?}");
+    assert_eq!(logged_since(mark), []);
+}
+
+/// The grace can end while a member that exited is waited for: nobody after that member is waited for.
+///
+/// Mutant: only a member's answer ends the wait (the next is waited for with no grace left).
+#[skuld::test]
+fn watch_tree_waits_for_nobody_once_the_grace_is_over() {
+    let (watch, waited) = watched(Ok(true), naming(&[11, 12]), Grace::OverAfter(1), vec![Ok(true)]);
+    assert_eq!(waited, [11]);
+    assert!(watch.into_failure().is_none());
+}
+
+/// The calling process cannot exit while it is in the call, so the grace does not wait for it when it is in the
+/// tree. The others are waited for.
+///
+/// Mutants: the calling process is waited for; it ends the wait for the members after it.
+#[skuld::test]
+fn watch_tree_leaves_the_calling_process_out() {
+    let listed = naming(&[11, std::process::id(), 13]);
+    let (watch, waited) = watched(Ok(true), listed, Grace::Left, vec![Ok(true), Ok(true)]);
+    assert_eq!(waited, [11, 13]);
+    assert!(watch.into_failure().is_none());
+}
+
+/// The union of two listings names each process once, by identity: another process that has a listed one's number
+/// since is a member of its own.
+///
+/// Mutants: a member of both is named twice; one of the second listing alone is dropped; the pid alone tells them
+/// apart.
+#[skuld::test]
+fn members_and_others_are_each_named_once() {
+    let reused = ProcessId::from_parts_for_test(11, crate::identity::Key::for_test(2));
+    let listed = Members {
+        unnamed: vec![containment("unnamed")],
+        ..naming(&[11, 12])
+    };
+
+    let union = listed.and(vec![member(12), member(13), reused, member(13)]);
+
+    assert_eq!(union.named, [member(11), member(12), member(13), reused]);
+    assert_eq!(union.unnamed.len(), 1);
 }
