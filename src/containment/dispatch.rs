@@ -143,6 +143,16 @@ impl Prepared {
         })
     }
 
+    /// macOS: whether the child is a contained root whose tree the attach can name only by the root's
+    /// identity: one with a marker, or a tree walk's. A group or a session is named by the root's pid, and
+    /// a nested member owns no tree.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn names_tree_by_identity(&self) -> bool {
+        self.is_root
+            && self.mode.is_some()
+            && (self.marker.is_some() || matches!(self.mode, Some(ContainMode::TreeWalk)))
+    }
+
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
     /// placement report on.
     #[cfg(target_os = "linux")]
@@ -157,7 +167,7 @@ impl Prepared {
         self.cgroup_leaf.is_some() && self.mode.is_some_and(ContainMode::is_strict)
     }
 
-    /// End the placement verdict of a spawn that failed while the caller still holds its child:
+    /// Linux: ends the placement verdict of a spawn that failed while the caller still holds its child:
     /// take the verdict, as `attach` would, so the leaf answers only for the tree and
     /// never for the child the caller will reap. Nothing is taken without a leaf, or once the
     /// verdict is taken. A child the leaf does not hold is only logged: the leaf answers for the
@@ -166,12 +176,8 @@ impl Prepared {
     /// The verdict that says the program never ran comes back as the attach's own not-started
     /// failure ([`not_started_failure`]), so a failed spawn that finds the child's identity gone
     /// answers as the attach would have.
-    #[cfg(unix)]
-    pub(crate) fn settle_verdict(
-        &mut self,
-        #[cfg(target_os = "linux")] child: ChildHandle<'_>,
-    ) -> Option<AttachFailure> {
-        #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_verdict(&mut self, child: ChildHandle<'_>) -> Option<AttachFailure> {
         if let Some(leaf) = self.cgroup_leaf.as_mut().filter(|leaf| leaf.holds_verdict_to_take()) {
             if let Err(reason) = leaf.take_placement(child) {
                 let path = leaf.path().display().to_string();

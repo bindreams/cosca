@@ -9,7 +9,7 @@ use std::process::Stdio as StdStdio;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::child::drop_teardown::Torn;
 use crate::child::owned::OwnedChild;
 #[cfg(unix)]
@@ -649,23 +649,32 @@ fn spawn_reported<S: Start>(
     );
     #[cfg(windows)]
     let id = windows_identity_or_keep(pid, resolved, cause, &mut why);
+    // Whether a refused check fails the spawn here, and not in the attach.
+    #[cfg(target_os = "macos")]
+    let refusal_fails = prepared.names_tree_by_identity();
+    #[cfg(target_os = "linux")]
+    let refusal_fails = false;
     #[cfg(unix)]
     let id = match resolved {
         crate::identity::Resolved::Found(id) => Ok(id),
         // Kept with no identity; see `Child::id`.
-        crate::identity::Resolved::Unknown => Err(kept_without_identity(pid, cause, &mut why)),
+        crate::identity::Resolved::Unknown if !refusal_fails => Err(kept_without_identity(pid, cause, &mut why)),
+        // Reaped by another party, or a refusal the containment cannot do without.
+        #[cfg(target_os = "macos")]
+        other => {
+            let error = identity_check_error(other, cause, &mut why);
+            return Err(fork_spawn::swept_and_torn_down(
+                owned, pid, error, prepared, policy, &mut why,
+            ));
+        }
         // A vanish is not a refusal: the child was reaped by another party.
+        #[cfg(target_os = "linux")]
         other => {
             // Settle the leaf's verdict before any kill, so the kill never races its reads.
-            let never_ran = settle_before_teardown(
-                &mut prepared,
-                #[cfg(target_os = "linux")]
-                handle,
-            );
+            let never_ran = prepared.settle_verdict(handle);
             // A child the leaf's verdict says never ran its program (its hook ended it before
             // `exec`) is the attach's not-started failure, whoever reaped it: its zombie is gone,
             // but the verdict is not. So is a held child, never released.
-            #[cfg(target_os = "linux")]
             if never_ran.is_some() || S::HOLDS {
                 let error = match never_ran {
                     Some(failure) => failure.cause,
@@ -675,19 +684,10 @@ fn spawn_reported<S: Start>(
                 let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
-            // Only Linux's verdict says so.
-            #[cfg(not(target_os = "linux"))]
-            let _ = never_ran;
             // The containment goes first, whoever reaped the root: the teardown below waits for a contained
             // front that the leaf's kill reached, and says what became of it.
-            #[cfg(target_os = "linux")]
             let failed_kills = prepared.tear_down(handle);
-            #[cfg(target_os = "linux")]
             owe_failed_kills(failed_kills.as_ref(), &mut why);
-            #[cfg(target_os = "macos")]
-            if front.is_none() {
-                note_group_left_running(&prepared, pid, &mut why);
-            }
             let error = spawn_identity_error(other, cause);
             // A child the teardown could not end comes back in the error.
             let (
@@ -701,20 +701,17 @@ fn spawn_reported<S: Start>(
                 owned,
                 held_teardown::HeldTeardown {
                     id: None,
-                    #[cfg(target_os = "linux")]
                     reach: subtree.as_ref().map(|subtree| subtree as &dyn Reach),
-                    #[cfg(target_os = "macos")]
-                    reach: None,
                     disposition: crate::child::owned::teardown::Disposition::HandBack,
                     policy,
                 },
                 &mut why,
             );
-            let failure = SpawnFailure::started(error, child_fate, unreaped).with_detail(detail);
             // The containment's kills came before the teardown's.
-            #[cfg(target_os = "linux")]
-            let failure = failure.with_cleanup(failed_kills);
-            return Err(failure.with_cleanup(cleanup));
+            return Err(SpawnFailure::started(error, child_fate, unreaped)
+                .with_detail(detail)
+                .with_cleanup(failed_kills)
+                .with_cleanup(cleanup));
         }
     };
     #[cfg(test)]
@@ -745,9 +742,7 @@ fn spawn_reported<S: Start>(
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
             #[cfg(target_os = "macos")]
-            if id_read.is_some() {
-                assert_attach_cannot_fail(&failure.cause);
-            }
+            assert_attach_cannot_fail(&failure.cause);
             #[cfg(unix)]
             return Err(held_teardown::tear_down_after_failed_attach(
                 owned,
@@ -821,7 +816,8 @@ fn owe_failed_kills(failed: Option<&Failures>, why: &mut Diagnosis) {
     }
 }
 
-/// macOS: an attach given a verified identity reads nothing, so it cannot fail.
+/// macOS: an attach reads nothing, and one that needs the root's identity is made only with it, so it
+/// cannot fail.
 #[cfg(target_os = "macos")]
 pub(crate) fn assert_attach_cannot_fail(error: &Error) {
     #[cfg(test)]
@@ -974,13 +970,14 @@ struct MarkerSweep<R> {
     answer: Result<(), Error>,
     /// The wait's, for the holders it killed.
     waited: Result<(), Error>,
-    /// Whether the child was among the holders the kill reached.
+    /// Whether the child was among the holders the kill reached. Only of an unreaped child: once it is
+    /// reaped, its pid can name another holder.
     among: bool,
     /// What the caller's step between the two returned.
     between: R,
 }
 
-/// macOS: kills the holders of the marker of the unreaped child `pid` (`holders`, a
+/// macOS: kills the holders of the marker of the child `pid`, whoever reaped it (`holders`, a
 /// [`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)), runs `between`, and waits for
 /// the holders to exit, with `policy`'s threshold for the wait's warn.
 ///
@@ -1004,7 +1001,7 @@ fn sweep_marker_holders<R>(
         KillTree::Waiting,
     );
     debug_assert!(killed.skipped.is_none(), "a marker with no root skips no root");
-    // While the child is unreaped, so that its pid names it.
+    // Before `between`, which may reap the child.
     let among = killed.wait.members().iter().any(|id| id.pid() == pid);
     let between = between();
     MarkerSweep {
@@ -2007,14 +2004,15 @@ pub(crate) fn resolve_identity(
 /// no step warns, the diagnosis is logged on its own when it is dropped.
 ///
 /// The keep rule: a child kept without an identity ([`kept_without_identity`]) owes no failure for
-/// the check that left it so, so that text is held apart. It leads a fold, and is logged at `debug`
-/// if nothing folds it. A note added after the keep is the failure's own, and still warns.
+/// the check that left it so, and a spawn that fails for the check has it in its error, so that text is
+/// held apart. It leads a fold, and is logged at `debug` if nothing folds it. A note added after that is
+/// the failure's own, and still warns.
 #[derive(Debug, Default)]
 pub(crate) struct Diagnosis {
     owed: Option<String>,
-    /// The text of the check that left the child kept, taken out of `owed` by the keep.
+    /// The text of the failed check, taken out of `owed` once an error carries the check.
     kept_check: Option<String>,
-    /// The error of the failed check, until [`kept_without_identity`] builds the spawn's error from it.
+    /// The error of the failed check, until [`identity_check_error`] builds the spawn's error from it.
     failed_check: Option<std::io::Error>,
 }
 
@@ -2086,31 +2084,38 @@ impl Drop for Diagnosis {
     }
 }
 
-/// The `Unknown` arm of an identity read, for every spawn: the child is kept with no identity, and
-/// a containment that needs one fails the attach with the returned error. The error is the failed
-/// check's own when the read was `Found` and the check through the handle failed (its error is the
-/// source), and the read's `cause` otherwise. The keep is logged at `debug`. The failed check then
-/// warns only if a failed attach's teardown folds it in; a note added after the keep warns as usual.
+/// The `Unknown` arm of an identity read, for every spawn that goes on without the identity: the child is
+/// kept with none, and a containment that needs one fails the attach with the returned error
+/// ([`identity_check_error`]). The keep is logged at `debug`. The failed check then warns only if a failed
+/// attach's teardown folds it in; a note added after the keep warns as usual.
 pub(crate) fn kept_without_identity(pid: u32, cause: crate::identity::UnknownCause, why: &mut Diagnosis) -> Error {
-    let (error, said) = match why.failed_check.take() {
+    let error = identity_check_error(crate::identity::Resolved::Unknown, cause, why);
+    let said = if why.kept_check.is_some() {
         // `kept_check` logs the check's error once; this line says only its own layer.
-        Some(source) => {
-            let error = Error::Unassessable {
-                detail: "the spawned child's identity could not be checked against its handle".into(),
-                source: Some(Error::io_cause(source)),
-            };
-            let said = error.to_string();
-            (error, said)
-        }
-        None => {
-            let error = spawn_identity_error(crate::identity::Resolved::Unknown, cause);
-            let said = crate::error::Report(&error).to_string();
-            (error, said)
-        }
+        error.to_string()
+    } else {
+        crate::error::Report(&error).to_string()
     };
     log::debug!("child {pid}: {said}; the child is kept without an identity");
-    why.kept_check = why.owed.take();
     error
+}
+
+/// The error of an identity check that came to `outcome`, which is not `Found`: the failed check's own when
+/// the read was `Found` and the check through the handle failed (its error is the source), else
+/// [`spawn_identity_error`]'s. The error then carries the failed check, so `why` holds it as kept.
+fn identity_check_error(
+    outcome: crate::identity::Resolved<ProcessId>,
+    cause: crate::identity::UnknownCause,
+    why: &mut Diagnosis,
+) -> Error {
+    let Some(source) = why.failed_check.take() else {
+        return spawn_identity_error(outcome, cause);
+    };
+    why.kept_check = why.owed.take();
+    Error::Unassessable {
+        detail: "the spawned child's identity could not be checked against its handle".into(),
+        source: Some(Error::io_cause(source)),
+    }
 }
 
 /// The identity of a just-spawned Windows child from its handle read, or the keep without one
@@ -2155,13 +2160,10 @@ pub(crate) fn attach_or_fault(
         if let Ok(id) = &id {
             fault::capture(crate::identity::Resolved::Found(*id));
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             let mut prepared = prepared;
-            prepared.settle_verdict(
-                #[cfg(target_os = "linux")]
-                child,
-            );
+            prepared.settle_verdict(child);
         }
         // Model a REAL attach failure, which surfaces as `Error::Containment` (not `Error::Io`), so
         // the tests assert production behavior rather than the seam's fabricated variant.
@@ -2279,20 +2281,6 @@ impl FrontFate {
         };
         Some(format!("{what}; {fate}"))
     }
-}
-
-/// Settle `prepared`'s placement verdict in a failure arm after the fork, before the child is torn
-/// down, so the teardown never races the verdict's reads. A verdict that says the program never ran
-/// comes back as the attach's not-started failure.
-#[cfg(unix)]
-pub(crate) fn settle_before_teardown(
-    prepared: &mut crate::containment::Prepared,
-    #[cfg(target_os = "linux")] child: crate::containment::ChildHandle<'_>,
-) -> Option<crate::containment::dispatch::AttachFailure> {
-    prepared.settle_verdict(
-        #[cfg(target_os = "linux")]
-        child,
-    )
 }
 
 /// macOS: owes `why` that a failed spawn's cleanup sends the process group of the root `pid` nothing,

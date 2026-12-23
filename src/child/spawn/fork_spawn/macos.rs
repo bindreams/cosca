@@ -228,8 +228,16 @@ pub(in crate::child::spawn) fn start_suspended_via(
                     Error::Io(io_context(GARBLED, e)),
                     prepared,
                     policy,
+                    &mut Diagnosis::default(),
                 )),
-                Err(e) => Err(swept_and_torn_down(owned, pid, e, prepared, policy)),
+                Err(e) => Err(swept_and_torn_down(
+                    owned,
+                    pid,
+                    e,
+                    prepared,
+                    policy,
+                    &mut Diagnosis::default(),
+                )),
             };
         }
         (outcome @ (MoveOutcome::Settled | MoveOutcome::ExitedUnmoved), unique) => {
@@ -249,7 +257,14 @@ pub(in crate::child::spawn) fn start_suspended_via(
         }
         (MoveOutcome::Failed(why), Some(unique)) => {
             let owned = adopt(armed, unique);
-            return Err(swept_and_torn_down(owned, pid, why.error(), prepared, policy));
+            return Err(swept_and_torn_down(
+                owned,
+                pid,
+                why.error(),
+                prepared,
+                policy,
+                &mut Diagnosis::default(),
+            ));
         }
         (MoveOutcome::Failed(why), None) => why,
         // Asserted above.
@@ -266,21 +281,28 @@ fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
     OwnedChild::new(Box::new(armed.adopt(unique)), None)
 }
 
-/// The failed start of the child `pid`, in `owned`, for `cause`, after which its program may be running: the
-/// holders of its marker, if it is a contained root with one, are killed, the child is ended through its box,
-/// and then the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the
-/// failure's `cleanup`, before what failed of the child's teardown.
-fn swept_and_torn_down(
+/// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose program may be running: the holders of
+/// its marker, if it is a contained root with one, are killed, the child is ended through its box, and then
+/// the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the failure's
+/// `cleanup`, before what failed of the child's teardown. `why` leads the teardown's one warn.
+///
+/// An elevation front is sent nothing, and neither are its marker's holders, which are what it started.
+pub(in crate::child::spawn) fn swept_and_torn_down(
     owned: OwnedChild,
     pid: u32,
     cause: Error,
     prepared: Prepared,
     policy: SpawnPolicy,
+    why: &mut Diagnosis,
 ) -> SpawnFailure {
-    let mut why = Diagnosis::default();
-    note_group_left_running(&prepared, pid, &mut why);
-    let end = || tear_down_started(owned, policy, &mut why);
-    let Some(holders) = prepared.marker_holders() else {
+    let holders = if owned.tracked_kind().front().is_some() {
+        None
+    } else {
+        note_group_left_running(&prepared, pid, why);
+        prepared.marker_holders()
+    };
+    let end = || tear_down_started(owned, policy, why);
+    let Some(holders) = holders else {
         return may_have_started(cause, None, end());
     };
     let MarkerSweep {

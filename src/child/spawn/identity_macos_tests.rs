@@ -1097,6 +1097,130 @@ fn await_grandchild_before(tree: &Rc<RefCell<Option<super::late_report_tests::Tr
     move || tree.borrow_mut().as_mut().expect("the tree").await_grandchild()
 }
 
+// The identity check of a contained root with a tree =====
+
+/// Spawns a contained tree ([`tree_spawn`]), launched by `elevation` if any, that fails at its identity
+/// check: `at_check` gets the root's pid and the spawn's kernel right before the check, once the
+/// grandchild runs. Returns the spawn's error, the root's pid, the tree's ends, and the log's mark from
+/// before the spawn.
+pub(crate) fn fail_a_tree_at_its_identity_check(
+    elevation: Option<crate::elevation::ElevationReport>,
+    at_check: impl FnOnce(u32, &FakeKernel<'static>) + 'static,
+) -> (Error, u32, super::late_report_tests::Tree, usize) {
+    crate::log_capture::install();
+    let (mut cmd, tree) = tree_spawn();
+    cmd.set_elevation_report(elevation);
+    let pid = Rc::new(Cell::new(0));
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(SpawnPoint::AfterIdentityRead, {
+        let await_grandchild = await_grandchild_before(&tree);
+        let (pid, kernel) = (Rc::clone(&pid), Arc::clone(&kernel));
+        move || {
+            await_grandchild();
+            pid.set(fault::spawn_pid());
+            at_check(pid.get(), &kernel);
+        }
+    });
+    let mark = crate::log_capture::mark();
+    let error = spawn_over(&mut cmd, kernel).expect_err("a contained spawn that fails its identity check fails");
+    assert_ne!(pid.get(), 0, "the hook must have run");
+    let tree = tree.borrow_mut().take().expect("the tree");
+    (error, pid.get(), tree, mark)
+}
+
+/// Refuses the next peek of `pid`, the identity check's.
+pub(crate) fn refuse_the_check(pid: u32, kernel: &FakeKernel<'static>) {
+    kernel.state_peek(pid, Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+}
+
+/// A contained root that the check finds gone (killed and reaped by another party) may have left
+/// processes that hold its marker: the failed spawn kills them.
+///
+/// Mutant: the arm tears the root down and sweeps nothing.
+#[skuld::test]
+fn a_contained_child_found_gone_has_its_markers_holders_killed() {
+    let (error, _, tree, _) = fail_a_tree_at_its_identity_check(None, |pid, _| {
+        // SAFETY: `pid` is this test's own unreaped child.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        reap_by_pid(pid);
+    });
+    assert!(!tree.grandchild_survived(), "the marker's holders are killed");
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert!(vanished(&cause), "{cause:?}");
+    assert_eq!(fate, crate::error::ChildFate::Gone);
+}
+
+/// A contained root whose check is refused fails the spawn, which kills the marker's holders and reaps
+/// the root. The spawn's one warn says that the process group was sent nothing.
+///
+/// Mutants: a root with a marker is not one whose tree its identity names, so the attach fails and
+/// sweeps nothing; the group's note is made only for a child found gone.
+#[skuld::test]
+fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() {
+    let (error, pid, tree, mark) = fail_a_tree_at_its_identity_check(None, refuse_the_check);
+    assert!(!tree.grandchild_survived(), "the marker's holders are killed");
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
+    assert_eq!(fate, crate::error::ChildFate::Reaped);
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(
+        warns[0].contains(&format!(
+            "members of the process group of pid {pid} may be left running"
+        )),
+        "{warns:?}"
+    );
+}
+
+/// A tree walk's root with no marker is named only by its identity too, so a refused check fails the spawn
+/// with the check's error, and the root, which has no holders to sweep, is reaped.
+///
+/// Mutant: only a root with a marker is one whose tree its identity names.
+#[skuld::test]
+fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
+    let (mut cmd, _writer) = sync_blocker();
+    cmd.contain_with(crate::ContainMode::TreeWalk).suppress_fd_marker();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let _hook = fault::set_at(SpawnPoint::AfterIdentityRead, {
+        let kernel = Arc::clone(&kernel);
+        move || refuse_the_check(fault::spawn_pid(), &kernel)
+    });
+    let outcome = spawn_over(&mut cmd, kernel);
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(
+        outcome.expect_err("a tree walk without an identity fails the spawn"),
+    );
+    assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
+    assert_eq!(fate, crate::error::ChildFate::Reaped);
+}
+
+/// A sweep whose pid listing fails is one failure in the spawn's `cleanup`, and no warn repeats it. Two
+/// listings are refused and the sweep makes one: a second sweep would add a second failure.
+///
+/// Mutants: the sweep's failure is logged and dropped; the holders are swept again after the root's end.
+#[skuld::test]
+fn a_failed_sweep_of_a_child_that_failed_its_identity_check_is_one_cleanup_failure() {
+    let (error, _, tree, mark) = fail_a_tree_at_its_identity_check(None, |pid, kernel| {
+        refuse_the_check(pid, kernel);
+        kernel.state_pids(Err(libc::EIO));
+        kernel.state_pids(Err(libc::EIO));
+    });
+    // Released whatever the blind sweep did to it.
+    _ = tree.grandchild_survived();
+    let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
+        .iter()
+        .map(|failure| crate::error::said(&**failure))
+        .collect();
+    assert!(
+        cleanup.len() == 1 && cleanup[0].contains("unreadable on at least one pass"),
+        "the failed sweep is the one failure: {cleanup:?}"
+    );
+    assert_eq!(
+        crate::log_capture::warns_since(mark, "unreadable on at least one pass"),
+        Vec::<String>::new(),
+        "a failure the error carries is not also warned"
+    );
+}
+
 // A child with no unique id =====
 
 /// A contained root started the std route's way: `prepare`'s steps over `kernel`, `fds` mapped, in one

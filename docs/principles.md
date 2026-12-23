@@ -55,9 +55,10 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   root to exit before the second sweep of its tree, then settles the reap as every failed spawn's
   teardown does);
 - on macOS, the wait for the killed holders of the fd marker of a child with no unique id, the child
-  among them when it held the marker, and of a start-suspended child whose start failed after its
-  program may have started, once the child itself is reaped (`wait_for_killed_holders` in
-  [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish exiting holds it;
+  among them when it held the marker, of a start-suspended child whose start failed after its
+  program may have started, and of a child that failed its identity check, once the child itself is
+  reaped (`wait_for_killed_holders` in [`spawn.rs`](../src/child/spawn.rs)): a holder slow to finish
+  exiting holds it;
 - on Linux, the wait for a child it killed that its status channel showed never ran the program
   ([`conclude`](../src/child/spawn/fork_spawn/linux.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
@@ -284,7 +285,8 @@ cleanup of an abandoned spawn does the same while its child is unreaped, and sen
 reaped child nothing. The cleanup of a spawn that fails at its identity read sends the group
 nothing, whatever the root's state. These last two `warn` once that members of the root's process
 group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
-root whose spawn fails at its identity read warns the same.
+root whose spawn fails at its identity read warns the same; if the root is contained with an fd
+marker, the marker's holders are killed first, by their own identities.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
 member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
 other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member

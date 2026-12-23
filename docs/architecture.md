@@ -204,12 +204,13 @@ In order:
      kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
      start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
      may have started its program first has its marker's holders killed, if it is a contained root
-     with an fd marker, and they are waited for once the child is reaped. On Windows `held_teardown::tear_down_failed_spawn`
+     with an fd marker, and they are waited for once the child is reaped; so has a child that fails its
+     identity check, except a front (`fork_spawn`'s `swept_and_torn_down` for both). On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
      teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails no spawn,
      a UAC launch's included: the child is kept with no identity, `id()` is `None`, and only a
-     containment that needs one fails the attach. A Windows spawn reads the identity of the handle
+     containment that needs one fails the spawn. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
      finds the child or cannot say, so no Windows spawn fails on it. For a
