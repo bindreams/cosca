@@ -72,13 +72,14 @@ pub(crate) fn tear_down_held(child: OwnedChild, how: HeldTeardown<'_>, why: &mut
 /// Tears `child` down after a failed spawn or attach that proved it never ran the program (on Linux
 /// it ended before `exec`, as its status channel or its placement report shows; on Windows it is still
 /// suspended): killed and reaped, whether or not it is an elevation front, which never ran its
-/// `sudo`. A kill the OS refuses (on Linux a seccomp filter or a security module can) leaves the
-/// child, and the warn says so. A held child then ends itself once its gate closes, and stays a zombie
-/// until this process exits. Its failures are said in the failed spawn's one warn, led by `why`; a
-/// not-started error has no place for them, and the child is never handed back.
+/// `sudo`.
 ///
-/// `id`: the identity the spawn read, `None` when that read failed. A child whose wait fails is left, as
-/// `abandon_unreported` leaves one, and the warn says so.
+/// A child whose kill the OS refuses (on Linux a seccomp filter or a security module can) or whose wait
+/// fails is left, never handed back: a held one then ends itself once its gate closes, any other is
+/// ending already, and either can stay a zombie until this process exits. A not-started error has no
+/// place for the teardown's failures: they go in the failed spawn's one warn, led by `why`.
+///
+/// `id`: the identity the spawn read, `None` when that read failed.
 pub(crate) fn tear_down_unexecuted(
     child: OwnedChild,
     id: Option<ProcessId>,
