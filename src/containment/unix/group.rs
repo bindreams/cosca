@@ -295,9 +295,8 @@ fn list_by_number(
 fn number_in_group(kernel: &dyn crate::identity::Kernel, pgid: i32, pid: RawPid) -> Option<bool> {
     let target = crate::identity::probe::signal_target(pid).and_then(rustix::process::Pid::from_raw);
     debug_assert!(target.is_some(), "/proc listed pid {pid}");
-    match kernel.process_group(target?) {
-        Ok(group) => Some(group == pgid),
-        Err(rustix::io::Errno::SRCH) => Some(false),
+    match crate::os_process::linux::open::group_of_number(kernel, target?) {
+        Ok(group) => Some(group == Some(pgid)),
         Err(e) => {
             log::debug!(
                 "containment::unix::group::members: getpgid({pid}) failed, so whether it is in pgid {pgid} is not \
@@ -957,12 +956,14 @@ fn root_place(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) 
 /// [`root_place`] by the group of `root`'s pid, which named the root if signal 0 through its pidfd finds it
 /// unreaped after the read. `EPERM` finds it too: the kernel looks up the process before it checks the permission.
 #[cfg(target_os = "linux")]
-fn root_group(_: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
     use nix::errno::Errno;
     let pid = root.pid();
-    let group = match nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))) {
-        Ok(group) => group.as_raw(),
-        Err(Errno::ESRCH) => return RootPlace::Exited,
+    let number = crate::identity::probe::signal_target(pid).and_then(rustix::process::Pid::from_raw);
+    let number = number.expect("a root's pid is a process's");
+    let group = match crate::os_process::linux::open::group_of_number(kernel, number) {
+        Ok(Some(group)) => group,
+        Ok(None) => return RootPlace::Exited,
         Err(e) => return RootPlace::Unreadable(Error::Io(e.into())),
     };
     let Some(pidfd) = root.pidfd() else {

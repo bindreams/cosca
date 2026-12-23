@@ -432,6 +432,45 @@ fn a_root_whose_group_cannot_be_proved_is_of_unknown_reach_with_the_cause_in_the
     }
 }
 
+/// The root's group is the one the kill's own kernel tells: that place alone decides what the root is sent and
+/// whether it was reached. Here this process, held by its pidfd, stands for the root.
+///
+/// Mutants: the host is asked instead; a failed ask is another group; a free number is another group.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_roots_group_is_asked_of_the_kills_kernel() {
+    use std::os::fd::AsFd as _;
+
+    use rustix::io::Errno;
+
+    const GROUP: i32 = 1234;
+    let pid = std::process::id();
+    let pidfd = crate::containment::cgroup::test_support::pidfd_of(pid);
+    for (group, sent, expected) in [
+        (Ok(GROUP), &[Sig::Kill][..], RootReach::Reached),
+        (Ok(GROUP + 1), &[], RootReach::NotReached),
+        (Err(Errno::SRCH), &[], RootReach::Reached),
+        (Err(Errno::ACCESS), &[], RootReach::Unknown),
+    ] {
+        let kernel = kernel(Listed::Nothing, GROUP).on_process_group(pid, group);
+        let root = StatedRoot::unreaped()
+            .with_pidfd(pidfd.as_fd(), &HostKernel)
+            .answering(Sent::Delivered);
+
+        let (reach, answer) = pass(&kernel, GROUP, &root);
+
+        assert_eq!(root.signal_calls(), sent, "{group:?}");
+        assert_eq!(reach, expected, "{group:?}");
+        match answer {
+            Ok(()) => assert_ne!(expected, RootReach::Unknown, "{group:?}"),
+            Err(error) => {
+                assert_eq!(expected, RootReach::Unknown, "{group:?}: {error:?}");
+                assert_eq!(first_os_code(&error), Some(libc::EACCES), "{group:?}: {error:?}");
+            }
+        }
+    }
+}
+
 /// A root whose group's read is refused is sent nothing, and its reach is not known, with the errno in the answer.
 ///
 /// Mutant: an unreadable group is another group, so the root is not reached.
