@@ -1186,6 +1186,73 @@ fn a_kill_tree_after_a_wait_that_failed_or_was_dropped_on_a_member_with_no_ident
     _ = member.wait();
 }
 
+/// A `kill_tree` after a send-only kill that reached a member with no identity cannot look for that member once
+/// something else reaped the root. Every such call answers that: the tree was killed, and the member's exit was not
+/// seen and cannot be any more. It logs no warning beside the error, and the tree stays killed.
+///
+/// Mutants: the answer is a skipped kill's (it "did not kill its process group", with a warning); the answer is `Ok`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_kill_tree_that_can_no_longer_find_a_member_with_no_identity_says_its_exit_was_not_seen() {
+    use crate::containment::{Refusal, Skip, Why};
+
+    crate::log_capture::install();
+    let (member, writer, _) = live_member();
+    let root = root_reaped_elsewhere(false);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let skipped = || {
+        TreeKillOutcome::Skipped(Skip {
+            action: "kill its process group (pgid 4242)".to_owned(),
+            why: Why::MayNameAnother(Refusal::ReapedElsewhere(ROOT_PID), None),
+            root_alone: false,
+            no_holder_reached: false,
+            holders: None,
+        })
+    };
+    let child = child_with(
+        &root,
+        fake.answering_kills_reaching([
+            (TreeKillOutcome::Ran(Ok(())), vec![in_its_group(&member)]),
+            (skipped(), Vec::new()),
+            (skipped(), Vec::new()),
+        ]),
+    );
+    child.send_kill_tree().expect("the kill was sent");
+
+    for call in ["first", "second"] {
+        let mark = crate::log_capture::mark();
+        let error = child.kill_tree().expect_err("the member's exit was not seen");
+
+        let Error::Unassessable {
+            detail,
+            source: Some(source),
+        } = &error
+        else {
+            panic!("{call}: {error:?}");
+        };
+        assert_eq!(
+            detail,
+            "kill_tree(): an earlier call killed the tree, and that kill reached a member with no identity, whose \
+             exit was not seen and can no longer be observed; this call sent nothing",
+            "{call}"
+        );
+        assert!(
+            matches!(&**source, Error::Unassessable { detail, source: None }
+                if detail.starts_with("the root (pid 4242) was reaped elsewhere")),
+            "{call}: {source:?}"
+        );
+        let warns = crate::log_capture::warns_since(mark, "");
+        assert!(
+            warns.is_empty(),
+            "{call}: a returned error is not logged too: {warns:?}"
+        );
+        assert!(child.tree.is_killed(), "{call}: the tree stays killed");
+    }
+    assert_eq!(*sends.lock().expect("the sends"), ["kill"; 3]);
+    drop(writer);
+    _ = member.wait();
+}
+
 /// The wait of one kill says nothing of a member that a later kill reached: that one is still to be found again.
 ///
 /// Mutant: a finished wait ends the record of whichever kill ran last.

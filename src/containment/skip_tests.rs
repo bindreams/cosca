@@ -548,10 +548,10 @@ fn a_skipped_kill_whose_holders_failed_leaves_the_drop_a_warn_in_either_order() 
 /// A skipped call over a tree this handle already killed is moot when its reason is one a kill does
 /// not outlive (an untrusted root): a kill and a terminate answer `Ok`
 /// and warn of nothing. A root reaped elsewhere outlives the kill, so it is the control: it answers
-/// an error and warns.
+/// an error. A terminate warns of it too; a kill does not, since its error says the whole of it.
 ///
 /// Mutants: an untrusted skip over a killed tree answers `Unassessable`; a moot skip warns; the
-/// control is moot.
+/// control is moot; a terminate of a killed tree is worded as a kill of one.
 #[skuld::test]
 fn a_skipped_call_over_a_killed_tree_is_moot_when_a_kill_does_not_outlive_its_reason() {
     crate::log_capture::install();
@@ -588,10 +588,45 @@ fn a_skipped_call_over_a_killed_tree_is_moot_when_a_kill_does_not_outlive_its_re
                 );
             } else {
                 answer.expect_err("a root reaped elsewhere leaves the tree in doubt");
-                assert_eq!(warns.len(), 1, "{name}, {signal:?}: {warns:?}");
+                let warned = usize::from(!matches!(signal, crate::signal::Sig::Kill));
+                assert_eq!(warns.len(), warned, "{name}, {signal:?}: {warns:?}");
             }
         }
     }
+}
+
+/// A kill skipped over a tree this handle already killed says what it sent the root through its handle, and holds the
+/// reason of the skip and then the failure of that send below its variant.
+///
+/// Mutants: the root's failure is dropped; it is the answer in place of the member's; the answer says nothing was sent.
+#[skuld::test]
+fn a_skipped_kill_over_a_killed_tree_keeps_the_roots_failure_and_the_reason() {
+    use crate::error::Error;
+    let refused = Error::Unassessable {
+        detail: "the root's signal failed".into(),
+        source: Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EPERM))),
+    };
+    let delivered = format!("killed the root through its {ROOT_HANDLE}, which names it exactly");
+    let failed = format!("sent nothing to the root: the kill of the root through its {ROOT_HANDLE} failed");
+    let answer = |sent, said: &str| {
+        let answer = kill_call("skip_killed_probe_h1")
+            .answer(&killed(true), skip(unsure(libc::EACCES)), Some(sent))
+            .answer
+            .expect_err("the member's exit was not seen");
+        let Error::Unassessable { detail, .. } = &answer else {
+            panic!("{said}: {answer:?}");
+        };
+        assert!(
+            detail.contains("whose exit was not seen") && detail.ends_with(&format!("this call {said}")),
+            "{detail}"
+        );
+        answer
+    };
+
+    let answered = answer(Ok(crate::signal::Sent::Delivered), &delivered);
+    assert_eq!(crate::error::first_os_code(&answered), Some(libc::EACCES));
+    let answered = answer(Err(refused), &failed);
+    assert_eq!(codes_below(&answered), [Some(libc::EACCES), Some(libc::EPERM)]);
 }
 
 /// A moot skip is decided under the settlement's own lock: over a tree that was killed and then

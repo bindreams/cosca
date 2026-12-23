@@ -520,9 +520,9 @@ mod call {
         }
 
         /// The call's answer to a settled skip, whose settlement answered `answer`. One `warn` names what
-        /// was skipped and what was sent (a skip over an untrusted root never warns: its error says it).
-        /// The error is the settlement's if it left members, else the root signal's, else `Unassessable`;
-        /// the call's other failures join it. `Ok` only for a moot skip ([`Skip::is_moot`]).
+        /// was skipped and what was sent (a skip over an untrusted root, or of a kill of a killed tree, never warns:
+        /// its error says it). The error is the settlement's if it left members, else the root signal's, else
+        /// `Unassessable`; the call's other failures join it. `Ok` only for a moot skip ([`Skip::is_moot`]).
         pub(crate) fn word(&self, answer: Result<(), Error>, skipped: SkippedKill) -> Result<(), Error> {
             let SkippedKill {
                 skip,
@@ -535,6 +535,10 @@ mod call {
             if over_killed && skip.moot_after_kill() {
                 self.log_moot(&skip, root.as_ref());
                 return answer;
+            }
+            if over_killed && matches!(self.signal, Sig::Kill) {
+                debug_assert!(answer.is_ok(), "a killed tree holds no member to leave");
+                return Err(self.unseen_exit(&skip, &went, root));
             }
             let held = (!killed_again.is_empty()).then(|| {
                 let pids: Vec<String> = killed_again.iter().map(|id| id.pid().to_string()).collect();
@@ -569,6 +573,33 @@ mod call {
                 (Ok(()), root) => Error::Unassessable { detail, source: cause }.with_peers(root.map(Arc::new)),
             };
             Err(answer)
+        }
+
+        /// The answer of a kill skipped over a tree this handle already killed. Such a tree is killed again only to find
+        /// a member with no identity whose exit no call has seen
+        /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)), so that exit is what the skip leaves open.
+        fn unseen_exit(&self, skip: &Skip, went: &Went, root: Option<Error>) -> Error {
+            let reason = Error::Unassessable {
+                detail: skip.why.said(),
+                source: skip.why.cause(),
+            };
+            Error::Unassessable {
+                detail: format!(
+                    "{}(): an earlier call killed the tree, and that kill reached a member with no identity, whose \
+                     exit was not seen and can no longer be observed; this call {}{}",
+                    self.op,
+                    went.said(None, false),
+                    self.earlier_said()
+                ),
+                source: Some(Arc::new(reason)),
+            }
+            .with_peers(root.map(Arc::new))
+        }
+
+        /// What the same operation sent before this call, as the last clause of a detail; empty if nothing.
+        fn earlier_said(&self) -> String {
+            self.earlier
+                .map_or_else(String::new, |sent| format!(", though {sent} was sent before it"))
         }
 
         /// The one settlement of a skip of a call sending `signal`, whatever its kind; `holders` is the
@@ -681,10 +712,7 @@ mod call {
         /// The detail of a skip whose root's number cannot be trusted (macOS), `why`. It never warns,
         /// so the error holds it.
         fn untrusted_detail(&self, skipped: &str, why: &str, swept: bool, sent: &str) -> String {
-            let (root_pid, op) = (self.pid, self.op);
-            let earlier = self
-                .earlier
-                .map_or_else(String::new, |sent| format!(", though {sent} was sent before it"));
+            let (root_pid, op, earlier) = (self.pid, self.op, self.earlier_said());
             let because = if swept {
                 ""
             } else {
@@ -733,14 +761,12 @@ mod call {
                 matches!(skip.why, Why::MayNameAnother(..)),
                 "only a skip that may name another process is worded here"
             );
-            let earlier = self
-                .earlier
-                .map_or_else(String::new, |sent| format!(", though {sent} was sent before it"));
             format!(
-                "{}(): {}; it did not {}, and {sent}{earlier}",
+                "{}(): {}; it did not {}, and {sent}{}",
                 self.op,
                 skip.why.said(),
-                skip.action
+                skip.action,
+                self.earlier_said()
             )
         }
 
