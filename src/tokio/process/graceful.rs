@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use super::Process;
+use crate::containment::tree_kill::wait_for_member_async;
 use crate::error::Error;
+use crate::identity::{spawn_kernel, HostKernel, SpawnKernel};
 use crate::stop::{ClockKind, Deadline};
 use crate::tokio::drive::exited_held;
 use crate::tokio::wait::{require_drivers, require_drivers_within, WaitKind};
@@ -36,9 +38,9 @@ impl Process {
     }
 
     /// Cooperative-then-forced shutdown of the foreign process's tree: `SIGTERM`-walk, wait
-    /// up to `grace` for the **root** to exit, then a hard identity-walk sweep. Best-effort
-    /// (the `TreeWalk` contract); no `ExitStatus`. Unix only (Windows `terminate_tree` is
-    /// `Unsupported`).
+    /// up to `grace` for the root and then each member that walk listed to exit, as the sync call does, then
+    /// a hard identity-walk sweep. Best-effort (the `TreeWalk` contract); no `ExitStatus`. Unix only (Windows
+    /// `terminate_tree` is `Unsupported`).
     ///
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
@@ -54,7 +56,7 @@ impl Process {
     /// it killed: missing either, tokio panics before anything is signalled.
     pub async fn graceful_shutdown_tree(&self, grace: Duration) -> Result<(), Error> {
         require_drivers(WaitKind::Exit);
-        self.shutdown_tree(grace, None).await
+        self.shutdown_tree(&spawn_kernel(HostKernel), grace, None).await
     }
 
     /// [`Process::graceful_shutdown_tree_timeout`](crate::Process::graceful_shutdown_tree_timeout), awaited.
@@ -65,23 +67,37 @@ impl Process {
     /// nothing is waited for.
     pub async fn graceful_shutdown_tree_timeout(&self, grace: Duration, timeout: Duration) -> Result<(), Error> {
         require_drivers_within(WaitKind::Exit, timeout);
-        self.shutdown_tree(grace, Deadline::tokio(timeout)).await
+        self.shutdown_tree(&spawn_kernel(HostKernel), grace, Deadline::tokio(timeout))
+            .await
     }
 
-    /// Both graceful tree shutdowns: every wait ends by `deadline` (`None`: no bound).
-    async fn shutdown_tree(&self, grace: Duration, deadline: Option<Deadline>) -> Result<(), Error> {
-        let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
-        let settling = self.inner.begin_graceful(&kernel)?;
+    /// Both graceful tree shutdowns, reading through `kernel`: every wait ends by `deadline` (`None`: no
+    /// bound).
+    async fn shutdown_tree(
+        &self,
+        kernel: &SpawnKernel,
+        grace: Duration,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Error> {
+        let settling = self.inner.begin_graceful(kernel)?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
-        let grace_end = Deadline::grace_end(deadline, grace, ClockKind::ASYNC_PROCESS_WAIT);
-        let watch = crate::tokio::drive::exited_until(self.inner.os(), grace_end).await;
+        let by = Deadline::grace_by(deadline, grace, ClockKind::ASYNC_PROCESS_WAIT);
+        let grace_end = by.and_then(|by| by.at_on(ClockKind::ASYNC_PROCESS_WAIT));
+        let root = crate::tokio::drive::exited_until(self.inner.os(), grace_end).await;
+        let watch = crate::graceful::watch_tree(
+            root,
+            settling.held_members(),
+            || by.is_some_and(|by| by.passed()),
+            |id| wait_for_member_async(settling.kernel(), id, grace_end),
+        )
+        .await;
         let swept = self
             .inner
             .kill_tree_settling_async("graceful_shutdown_tree", &settling, deadline)
             .await;
         let call = format!("graceful_shutdown_tree({})", self.id().pid());
-        crate::graceful::after_sweep(&call, swept, watch)
+        crate::graceful::after_sweep(&call, swept, watch.into_failure())
     }
 }
 

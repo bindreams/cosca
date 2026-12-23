@@ -102,6 +102,15 @@ pub(crate) fn child_with(root: &FakeProcess, fake: FakeContains) -> Child {
     in_tree(child_over(root), fake)
 }
 
+/// Has the tree of `child` hold `member`, as a separate `terminate_tree` whose walk reached it does.
+pub(crate) fn hold(child: &Child, member: ProcessId) {
+    let listing = crate::containment::treewalk::Listing {
+        members: vec![member],
+        complete: true,
+    };
+    child.tree.hold_walked(listing, None);
+}
+
 /// [`child_with`], launched by `sudo`: the root is an elevation front.
 pub(crate) fn front_with(root: &FakeProcess, fake: FakeContains) -> Child {
     elevated_with(crate::elevation::Backend::Sudo, root, fake)

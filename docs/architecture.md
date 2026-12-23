@@ -247,7 +247,8 @@ In order:
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
    left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
    call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
-   mechanism hands the result back);
+   mechanism hands the result back). The grace of a graceful shutdown on a mechanism with no drain edge
+   waits for the root and then for those same held members (`Tree::held_members`): it lists nobody itself;
    the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
    awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
    answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its

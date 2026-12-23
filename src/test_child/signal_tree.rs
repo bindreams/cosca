@@ -5,9 +5,10 @@
 //! them received.
 //!
 //! A [`Mode`] names the signals a member reports. A member prints `<root|leaf> SIG<NAME>` for one, and
-//! then exits, except for [`Mode::ThenTerm`]'s `SIGUSR1`, after which it goes on. The leaf prints `r`
-//! once it holds every signal of the mode, so a signal sent after the test reads it is always reported.
-//! When a member's stdin ends with nothing reported it prints `<root|leaf> eof`.
+//! then exits, except for [`Mode::ThenTerm`]'s `SIGUSR1` and the leaf of [`Mode::LeafOutlives`], after
+//! which it goes on. The leaf prints `r` once it holds every signal of the mode, so a signal sent after
+//! the test reads it is always reported. When a member's stdin ends before a signal ended it, it prints
+//! `<root|leaf> eof`.
 //!
 //! A handler for each signal of the mode (from `signal-hook`) sets the signal's flag and then writes one
 //! byte, without blocking, to a pipe of the member's own. The main thread waits for its stdin and that
@@ -51,6 +52,8 @@ pub(crate) enum Mode {
     Reporting,
     /// `SIGUSR1`, reported and the member goes on, and `SIGTERM`, reported and ending it.
     ThenTerm,
+    /// `SIGTERM`, reported and ending the root; the leaf reports it and goes on until its stdin ends.
+    LeafOutlives,
 }
 
 impl Mode {
@@ -58,11 +61,12 @@ impl Mode {
         match self {
             Mode::Reporting => "reporting",
             Mode::ThenTerm => "then-term",
+            Mode::LeafOutlives => "leaf-outlives",
         }
     }
 
     fn parse(name: &str) -> Mode {
-        [Mode::Reporting, Mode::ThenTerm]
+        [Mode::Reporting, Mode::ThenTerm, Mode::LeafOutlives]
             .into_iter()
             .find(|mode| mode.name() == name)
             .unwrap_or_else(|| die(&format!("no mode {name:?}")))
@@ -73,13 +77,15 @@ impl Mode {
         match self {
             Mode::Reporting => &[Signal::SIGHUP, Signal::SIGTERM, Signal::SIGUSR1, Signal::SIGUSR2],
             Mode::ThenTerm => &[Signal::SIGUSR1, Signal::SIGTERM],
+            Mode::LeafOutlives => &[Signal::SIGTERM],
         }
     }
 
-    fn ends_on(self, signal: Signal) -> bool {
+    fn ends(self, member: TreeMember, signal: Signal) -> bool {
         match self {
             Mode::Reporting => true,
             Mode::ThenTerm => signal == Signal::SIGTERM,
+            Mode::LeafOutlives => matches!(member, TreeMember::Root),
         }
     }
 }
@@ -119,6 +125,11 @@ fn mode_of(member: TreeMember, rest: &[OsString]) -> Mode {
 /// The arguments, after the test binary's path, that start the root of a tree of `mode`.
 pub(crate) fn argv(mode: Mode) -> Vec<OsString> {
     ROOT.argv(&[OsStr::new(mode.name())])
+}
+
+/// This test binary, as a command that starts the root of a tree of `mode`.
+pub(crate) fn command(mode: Mode) -> std::process::Command {
+    ROOT.command(&[OsStr::new(mode.name())])
 }
 
 /// The exit code of a member that could not set itself up: a panic's.
@@ -296,7 +307,7 @@ fn start_leaf(mode: Mode) -> std::process::Child {
 
 fn report_signal(member: TreeMember, mode: Mode, signal: Signal) {
     report(&format!("{} {}\n", member.name(), signal.as_str()));
-    if mode.ends_on(signal) {
+    if mode.ends(member, signal) {
         std::process::exit(0);
     }
 }

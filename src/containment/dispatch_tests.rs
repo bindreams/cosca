@@ -3967,3 +3967,59 @@ mod frozen_attach {
         }
     }
 }
+
+/// The held members are every one whose identity was read, whichever call reached it: this call's walk, complete or
+/// not, another call's, a separate terminate's, and one that a kill was refused. One that was never read has no
+/// identity to wait by, and a settled one is held no more.
+///
+/// Mutants: only this call's members; only those of a complete walk; only those a walk reached, not a refused one.
+#[skuld::test]
+fn the_held_members_are_every_one_read_whichever_call_reached_it() {
+    use super::{TreeKillOutcome, TreeKilled, Unkilled};
+    use crate::containment::treewalk::WalkToken;
+    use crate::identity::{Key, ProcessId};
+    // No process has these numbers.
+    let ids: Vec<ProcessId> = (0..5)
+        .map(|n| ProcessId::from_parts_for_test(0x7fff_fff0 + n, Key::for_test(1)))
+        .collect();
+    let killed = TreeKilled::default();
+    assert_eq!(killed.held_members(), []);
+    let refused = TreeKillOutcome::Ran(Err(Unkilled {
+        members: vec![refused_member(ids[0]), member_left(7).into()],
+        root: None,
+    }));
+    killed
+        .settle(Some(&walker()), refused)
+        .answer
+        .expect_err("two members were left");
+    let (this, other) = (WalkToken::new(), WalkToken::new());
+
+    killed.hold(vec![ids[1]], false, Some(&this));
+    killed.hold(vec![ids[2]], true, Some(&this));
+    killed.hold(vec![ids[3]], true, Some(&other));
+    killed.hold(vec![ids[4]], true, None);
+
+    let mut held = killed.held_members();
+    held.sort_by_key(ProcessId::pid);
+    assert_eq!(held, ids);
+}
+
+/// A member that a later call killed is settled, and held no more.
+///
+/// Mutant: the settlement keeps it for the grace.
+#[skuld::test]
+fn a_settled_member_is_not_among_the_held_ones() {
+    use super::{TreeKillOutcome, TreeKilled};
+    let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
+    let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
+    let killed = TreeKilled::default();
+    killed.hold(vec![id], true, None);
+    assert_eq!(killed.held_members(), [id]);
+
+    let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None));
+
+    assert_eq!(settled.killed_again, [id], "{:?}", settled.answer);
+    assert_eq!(killed.held_members(), []);
+    drop(stdin);
+    crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
+}

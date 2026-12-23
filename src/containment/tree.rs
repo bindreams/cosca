@@ -434,6 +434,22 @@ impl Tree {
         self.killed.hold(listing.members, listing.complete, call)
     }
 
+    /// The members a graceful shutdown's grace waits for after the root, on a tree with no
+    /// [`drain_edge`](Self::drain_edge) ([`TreeKilled::held_members`]).
+    pub(crate) fn held_members(&self) -> Vec<crate::identity::ProcessId> {
+        self.killed.held_members()
+    }
+
+    /// The kernel the grace re-opens those members through. As for [`kill`](Self::kill), the caller has checked
+    /// [`require_contained`](Self::require_contained).
+    pub(crate) fn kernel(&self) -> &dyn crate::identity::Kernel {
+        let Holder::Contained(mechanism) = &self.holder else {
+            unreachable!("Tree::kernel on a tree that is not contained: the tree calls check require_contained at their public entry");
+        };
+        debug_assert!(!self.released, "a grace over a released tree");
+        mechanism.kernel()
+    }
+
     /// Whether a kill sent through the mechanism would reach `pid` whatever its credentials (see
     /// [`Contains::would_reach`]): `false` for a tree that is none or delegated.
     #[cfg(unix)]

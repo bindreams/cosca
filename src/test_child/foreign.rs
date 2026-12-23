@@ -98,9 +98,34 @@ impl BlockedTree {
 /// on the root, and `members` are the descendants' identities.
 pub(crate) struct SurvivorTree {
     pub(crate) child: StdChild,
-    _stdout: ChildStdout,
+    stdout: ChildStdout,
     pub(crate) process: crate::Process,
     pub(crate) members: Vec<crate::identity::ProcessId>,
+}
+
+impl SurvivorTree {
+    /// Asserts what a [`leaf_outliving_tree`] reported to its end: both members got the `SIGTERM`, and
+    /// nothing but the end of its stdin ended the leaf.
+    pub(crate) fn assert_the_leaf_ended_by_itself(mut self) {
+        let mut said = String::new();
+        self.stdout.read_to_string(&mut said).expect("the tree's reports");
+        let mut reports: Vec<_> = said.lines().collect();
+        reports.sort_unstable();
+        assert_eq!(reports, super::LEAF_OUTLIVING_REPORTS);
+        let status = self.child.wait().expect("reap the root");
+        assert_eq!(status.code(), Some(0), "the root's own exit: {status:?}");
+    }
+
+    /// The report lines of the tree, sorted, read to the end of its stdout.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reports_to_end(mut self) -> Vec<String> {
+        let mut said = String::new();
+        self.stdout.read_to_string(&mut said).expect("the tree's reports");
+        self.child.wait().expect("reap the root");
+        let mut reports: Vec<_> = said.lines().map(str::to_owned).collect();
+        reports.sort_unstable();
+        reports
+    }
 }
 
 pub(crate) fn survivor_tree() -> SurvivorTree {
@@ -109,12 +134,17 @@ pub(crate) fn survivor_tree() -> SurvivorTree {
 
 /// [`survivor_tree`] over `argv`, which prints `r\n` once its descendants exist.
 pub(crate) fn tree_of(argv: &[&str]) -> SurvivorTree {
-    let mut child = StdChild::spawn(
-        Command::new(argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped()),
-    );
+    tree_from(Command::new(argv[0]).args(&argv[1..]))
+}
+
+/// A tree whose root exits on the `SIGTERM`, and whose one member reports it and goes on until its stdin
+/// ends ([`Mode::LeafOutlives`](super::signal_tree::Mode::LeafOutlives)).
+pub(crate) fn leaf_outliving_tree() -> SurvivorTree {
+    tree_from(&mut super::signal_tree::command(super::signal_tree::Mode::LeafOutlives))
+}
+
+fn tree_from(command: &mut Command) -> SurvivorTree {
+    let mut child = StdChild::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut ready = [0u8; 2];
     stdout.read_exact(&mut ready).expect("the readiness line");
@@ -126,7 +156,7 @@ pub(crate) fn tree_of(argv: &[&str]) -> SurvivorTree {
     assert!(!members.is_empty(), "the subshell is a descendant of the root");
     SurvivorTree {
         child,
-        _stdout: stdout,
+        stdout,
         process,
         members,
     }

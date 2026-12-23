@@ -763,6 +763,18 @@ impl TreeKilled {
         }
         walk
     }
+
+    /// The members held now whose identity was read, whichever call reached them: the ones a later kill can
+    /// still reach once the root is gone, so the ones a graceful shutdown's grace waits for.
+    pub(crate) fn held_members(&self) -> Vec<crate::identity::ProcessId> {
+        let locked = self.lock();
+        locked
+            .state
+            .held
+            .iter()
+            .filter_map(crate::containment::treewalk::Left::id)
+            .collect()
+    }
 }
 
 /// A tree kill that did not complete, and every member it left running. It reports none of them:

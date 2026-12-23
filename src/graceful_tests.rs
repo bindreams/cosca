@@ -2,8 +2,10 @@
 
 use std::cell::Cell;
 
-use super::{after_grace, after_tree_grace};
+use super::{after_grace, after_tree_grace, watch_tree, TreeWatch};
+use crate::child::graceful::shutdown::run_ready;
 use crate::error::{said, Error};
+use crate::identity::ProcessId;
 
 /// The call a pure policy row names, as a caller's `graceful_shutdown_tree(pid)` does.
 const CALL: &str = "graceful_shutdown_tree(7)";
@@ -144,7 +146,7 @@ fn after_grace_a_kill_error_with_a_slot_keeps_its_variant() {
 
 #[skuld::test]
 fn after_tree_grace_sweeps_even_when_the_root_exited() {
-    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, Ok(true), s));
+    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, None, s));
     out.expect("a successful sweep is done");
     assert_eq!(sweeps, 1);
 }
@@ -154,7 +156,7 @@ fn after_tree_grace_an_io_sweep_error_stays_the_answer_and_the_watch_error_is_a_
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let (out, sweeps) = counted(Err(io_error("sweep")), |s| {
-        after_tree_grace(CALL, Err(io_error("watch")), s)
+        after_tree_grace(CALL, Some(io_error("watch")), s)
     });
     assert!(matches!(&out, Err(Error::Io(e)) if e.to_string() == "sweep"), "{out:?}");
     assert_eq!(sweeps, 1);
@@ -192,7 +194,7 @@ fn a_sweep_that_left_members_carries_the_refusal_and_the_watch_error_in_others()
         "{texts:?}"
     );
 
-    let out = after_tree_grace(CALL, Err(io_error("watch")), || Err(left()));
+    let out = after_tree_grace(CALL, Some(io_error("watch")), || Err(left()));
     assert!(
         matches!(&out, Err(Error::MembersLeft { others: Some(o), .. }) if said(o) == crate::error::io_said("watch")),
         "{out:?}"
@@ -202,7 +204,7 @@ fn a_sweep_that_left_members_carries_the_refusal_and_the_watch_error_in_others()
 #[skuld::test]
 fn after_tree_grace_a_sweep_error_with_a_slot_keeps_its_variant() {
     let (out, _) = counted(Err(containment("sweep")), |s| {
-        after_tree_grace(CALL, Err(io_error("watch")), s)
+        after_tree_grace(CALL, Some(io_error("watch")), s)
     });
     assert!(
         matches!(&out, Err(Error::Containment { detail, source: Some(cause) })
@@ -263,7 +265,127 @@ fn message_of(r: Result<std::process::ExitStatus, Error>) -> String {
 
 #[skuld::test]
 fn after_tree_grace_reports_the_watch_error_after_the_sweep() {
-    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, Err(io_error("watch")), s));
+    let (out, sweeps) = counted(Ok(()), |s| after_tree_grace(CALL, Some(io_error("watch")), s));
     assert!(message(out).contains("watch"));
     assert_eq!(sweeps, 1);
+}
+
+// watch_tree =====
+
+fn member(pid: u32) -> ProcessId {
+    ProcessId::from_parts_for_test(pid, crate::identity::Key::for_test(1))
+}
+
+/// The grace that [`watched`] states: left throughout, or over once that many members were waited for.
+#[derive(Clone, Copy)]
+enum Grace {
+    Left,
+    OverAfter(usize),
+}
+
+/// Runs [`watch_tree`] over `members` in `grace`, which answer `answers` in turn (one past them
+/// is still running): what it saw, and the pids it waited for, in order.
+fn watched(
+    root: Result<bool, Error>,
+    members: Vec<ProcessId>,
+    grace: Grace,
+    answers: Vec<Result<bool, Error>>,
+) -> (TreeWatch, Vec<u32>) {
+    let mut answers = answers.into_iter();
+    let waited = std::cell::RefCell::new(Vec::new());
+    let over = || match grace {
+        Grace::Left => false,
+        Grace::OverAfter(waits) => waited.borrow().len() >= waits,
+    };
+    let member_exited = |id: ProcessId| {
+        waited.borrow_mut().push(id.pid());
+        std::future::ready(answers.next().unwrap_or(Ok(false)))
+    };
+    let watch = run_ready(watch_tree(root, members, over, member_exited));
+    assert_eq!(answers.len(), 0, "every stated answer is used");
+    (watch, waited.into_inner())
+}
+
+fn members(pids: &[u32]) -> Vec<ProcessId> {
+    pids.iter().copied().map(member).collect()
+}
+
+/// The grace is every member's: each is waited for in turn, and a tree that exited in the grace is no
+/// failure.
+///
+/// Mutant: only the root is waited for.
+#[skuld::test]
+fn watch_tree_waits_for_every_member_in_turn() {
+    let exits = vec![Ok(true), Ok(true), Ok(true)];
+    let (watch, waited) = watched(Ok(true), members(&[11, 12, 13]), Grace::Left, exits);
+    assert_eq!(waited, [11, 12, 13]);
+    assert!(matches!(watch.root, Ok(true)), "{watch:?}");
+    assert!(watch.into_failure().is_none());
+}
+
+/// A process still running when the grace ends ends the wait: the grace is one instant, so nobody after it is
+/// waited for. The root's answer is the root's own, whatever a member's was. Neither is a failure.
+///
+/// Mutants: the wait goes on past a root, or a member, that outlived the grace; a member's answer is folded into
+/// the root's.
+#[skuld::test]
+fn watch_tree_ends_at_the_first_process_still_running() {
+    let (watch, waited) = watched(Ok(false), members(&[11, 12]), Grace::OverAfter(0), vec![]);
+    assert_eq!(waited, Vec::<u32>::new());
+    assert!(matches!(watch.root, Ok(false)), "{watch:?}");
+    assert!(watch.into_failure().is_none());
+
+    let answers = vec![Ok(true), Ok(false)];
+    let (watch, waited) = watched(Ok(true), members(&[11, 12, 13]), Grace::Left, answers);
+    assert_eq!(waited, [11, 12]);
+    assert!(matches!(watch.root, Ok(true)), "the root exited: {watch:?}");
+    assert!(watch.into_failure().is_none());
+}
+
+/// A process that cannot be watched does not stop the wait for the others, and every such failure is in the
+/// watch failure: the root's, then each member's, which names its pid.
+///
+/// Mutants: the first failure ends the wait; a failure is dropped.
+#[skuld::test]
+fn watch_tree_waits_for_the_others_when_one_cannot_be_watched() {
+    let (watch, waited) = watched(
+        Err(containment("root")),
+        members(&[11, 12, 13]),
+        Grace::Left,
+        vec![Err(io_error("refused")), Err(io_error("refused")), Ok(true)],
+    );
+    assert_eq!(waited, [11, 12, 13]);
+    let failure = watch.into_failure().expect("three failures");
+    assert!(
+        matches!(&failure, Error::Containment { detail, .. } if detail == "root"),
+        "{failure:?}"
+    );
+    let below = failures_below(&failure);
+    assert!(
+        below.len() == 2 && below[0].contains("pid 11") && below[1].contains("pid 12"),
+        "{below:?}"
+    );
+}
+
+/// The grace can end while a member that exited is waited for: nobody after that member is waited for.
+///
+/// Mutant: only a member's answer ends the wait (the next is waited for with no grace left).
+#[skuld::test]
+fn watch_tree_waits_for_nobody_once_the_grace_is_over() {
+    let (watch, waited) = watched(Ok(true), members(&[11, 12]), Grace::OverAfter(1), vec![Ok(true)]);
+    assert_eq!(waited, [11]);
+    assert!(watch.into_failure().is_none());
+}
+
+/// The calling process is waited for as any other member: another of its threads can handle the signal, clean up
+/// and exit while the call waits.
+///
+/// Mutant: it is left out.
+#[skuld::test]
+fn watch_tree_waits_for_the_calling_process_as_for_any_member() {
+    let own = std::process::id();
+    let answers = vec![Ok(true), Ok(true), Ok(true)];
+    let (watch, waited) = watched(Ok(true), members(&[11, own, 13]), Grace::Left, answers);
+    assert_eq!(waited, [11, own, 13]);
+    assert!(watch.into_failure().is_none());
 }

@@ -770,3 +770,45 @@ fn a_kill_tree_after_a_timed_out_tree_shutdown_waits_for_the_members_its_kill_re
         _ = member.wait();
     }
 }
+
+/// The grace of a tree with no drain edge waits, after the root, for every member the tree holds then: one that a
+/// separate terminate reached before the call, and one that another call reaches while this one waits for the root.
+/// Both live until the call's first wait past the root.
+///
+/// Mutants: the root alone is waited for; the held members are read before the root's wait (the second is missed).
+#[skuld::test]
+fn graceful_shutdown_tree_waits_for_every_member_the_tree_holds_after_the_root() {
+    use std::rc::Rc;
+
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::identity::Liveness;
+    use crate::test_child::over_fake::{child_with, hold, live_member};
+
+    let (before, before_writer, before_id) = live_member();
+    let (during, during_writer, during_id) = live_member();
+    let root = killed_root([Answer::Running, Answer::Exited, Answer::Exited]);
+    let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+    let child = Rc::new(child_with(&root, fake));
+    hold(&child, before_id);
+    let held_during = Rc::clone(&child);
+    let mut writers = Some((before_writer, during_writer));
+    let mut the_roots_wait = true;
+    let blocks = block_probe::on_each_block(move |_| {
+        if std::mem::take(&mut the_roots_wait) {
+            hold(&held_during, during_id);
+        } else {
+            drop(writers.take());
+        }
+    });
+
+    let answer = child.graceful_shutdown_tree(Duration::from_secs(3600));
+
+    let alive = [before_id.is_alive(), during_id.is_alive()];
+    drop(blocks);
+    answer.expect("the root and the members exited in the grace");
+    assert_eq!(alive, [Liveness::Dead, Liveness::Dead]);
+    for member in [before, during] {
+        _ = member.wait();
+    }
+}

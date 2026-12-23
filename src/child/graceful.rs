@@ -333,13 +333,25 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a drain edge
-    /// ([`CgroupV2`](crate::Containment::CgroupV2), [`JobObject`](crate::Containment::JobObject),
-    /// [`FdMarker`](crate::Containment::FdMarker)), the wait watches the *entire tree* drain. The hard sweep
-    /// below is skipped only when a `CgroupV2` or `JobObject` tree drains within `grace`: an `FdMarker` drain
-    /// is advisory, so its sweep always runs. On every other mechanism (`ProcessGroup`, `Session`, `TreeWalk`)
-    /// there is no kernel edge to observe descendants draining, so the wait watches the **root only** and the
-    /// sweep always runs afterward regardless of what it saw.
+    /// **What the grace waits for depends on the mechanism** ([`containment`](Child::containment)). It ends
+    /// early once all of it has exited, and a member that ignores the signal uses the grace up.
+    ///
+    /// | Mechanism | The grace waits for | The sweep runs |
+    /// |---|---|---|
+    /// | [`CgroupV2`](crate::Containment::CgroupV2), [`JobObject`](crate::Containment::JobObject) | every member, as the kernel counts them | unless the tree drained in the grace |
+    /// | [`FdMarker`](crate::Containment::FdMarker) | every process that holds the marker: one that closed it is not waited for | always |
+    /// | [`TreeWalk`](crate::Containment::TreeWalk) on Unix | the root, then each member a `SIGTERM` walk through this handle listed | always |
+    /// | [`TreeWalk`](crate::Containment::TreeWalk) on Windows, [`ProcessGroup`](crate::Containment::ProcessGroup), [`Session`](crate::Containment::Session) | the root alone | always |
+    /// | a foreign [`Process`](crate::Process) (Unix) | the root, then each member the call's own `SIGTERM` walk listed | always |
+    ///
+    /// A `TreeWalk`'s members are waited for one at a time, all within the one grace, and so is, on Windows too, a
+    /// member that an earlier `kill_tree` could not kill. A process forked after the last walk is not waited for; the sweep
+    /// finds it only if the root still runs. A member whose exit cannot be watched does not stop the wait for
+    /// the others, and is a watch failure (below). An action of the caller's own that makes no prepared send
+    /// walks nothing: when the root of a Unix `TreeWalk` then exits in the grace, its members are neither waited
+    /// for nor killed, unless an earlier call reached them, and the call is
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable). A caller inside the tree is signalled, waited
+    /// for and at the end of the grace killed like every other member, so the call may not return.
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a

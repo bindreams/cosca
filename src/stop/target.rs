@@ -116,8 +116,7 @@ impl Deadline {
     }
 
     /// Whether this deadline has passed, now on its own clock.
-    #[cfg(any(target_os = "linux", windows))]
-    fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         self.clock.now() >= self.at
     }
 
@@ -141,9 +140,19 @@ impl Deadline {
     /// that arms from an instant on that clock. `None` (no bound) for a grace too large for the clock, with no
     /// deadline.
     pub(crate) fn grace_end(deadline: Option<Deadline>, grace: Duration, clock: ClockKind) -> Option<Instant> {
+        Deadline::grace_by(deadline, grace, clock).and_then(|by| by.at_on(clock))
+    }
+
+    /// [`grace_end`](Self::grace_end) as a deadline, for a grace that several waits share: on `deadline`'s own
+    /// clock, or on `clock` with no deadline.
+    pub(crate) fn grace_by(deadline: Option<Deadline>, grace: Duration, clock: ClockKind) -> Option<Deadline> {
         match Deadline::cut(deadline, grace) {
-            Some((by, _)) => by.at_on(clock),
-            None => crate::wait::deadline_at(clock.now(), grace),
+            Some((by, _)) => Some(by),
+            None => crate::wait::deadline_at(clock.now(), grace).map(|at| Deadline {
+                at,
+                clock,
+                timeout: grace,
+            }),
         }
     }
 }

@@ -1895,6 +1895,160 @@ pub(crate) fn signal_then_term_tree_argv() -> Vec<std::ffi::OsString> {
     signal_tree_argv(signal_tree::Mode::ThenTerm)
 }
 
+/// The argv of a [`signal_tree`] whose root reports the `SIGTERM` and exits, and whose leaf reports it and
+/// goes on until its stdin ends, which it reports as `leaf eof`: a member that is still shutting down for as
+/// long as the test holds the stdin.
+#[cfg(target_os = "linux")]
+pub(crate) fn leaf_outliving_tree_argv() -> Vec<std::ffi::OsString> {
+    signal_tree_argv(signal_tree::Mode::LeafOutlives)
+}
+
+/// What a [`leaf_outliving_tree_argv`] tree reports, sorted, when nothing but the end of its stdin ended
+/// the leaf.
+#[cfg(unix)]
+pub(crate) const LEAF_OUTLIVING_REPORTS: [&str; 3] = ["leaf SIGTERM", "leaf eof", "root SIGTERM"];
+
+/// Ends `stdin` at the first blocking wait of a graceful tree shutdown that comes once `root`, a child of
+/// this process, has exited: the call is held after the `SIGTERM` until the root is a zombie, so that wait
+/// is not for the root. A call that waits for a member that lives on `stdin` ends it there; one that sweeps
+/// first has killed the member by then. `before_the_grace` runs once the root is a zombie. Keep the guards for the
+/// call, and assert that the first one fired.
+#[cfg(unix)]
+pub(crate) fn end_stdin_at_the_first_wait_past_the_root(
+    root: u32,
+    before_the_grace: impl FnOnce() + 'static,
+    stdin: impl Sized + 'static,
+) -> (crate::oneshot_hook::Armed, impl Sized) {
+    let exited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&exited);
+    let mut stdin = Some(stdin);
+    let blocks = crate::wait::block_probe::on_each_block(move |_| {
+        if seen.get() {
+            drop(stdin.take());
+        }
+    });
+    let after_term = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        wait_until_zombie(root);
+        before_the_grace();
+        exited.set(true);
+    });
+    (after_term, blocks)
+}
+
+/// The awaited [`end_stdin_at_the_first_wait_past_the_root`]: polls `call` until it first waits, ends
+/// `stdin`, then awaits the call.
+#[cfg(all(unix, feature = "tokio"))]
+pub(crate) async fn ending_stdin_at_the_first_wait_past_the_root<T>(
+    root: u32,
+    before_the_grace: impl FnOnce() + 'static,
+    stdin: impl Sized,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    use std::task::Poll;
+
+    let after_term = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        wait_until_zombie(root);
+        before_the_grace();
+    });
+    let mut call = std::pin::pin!(call);
+    let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    after_term.assert_fired();
+    drop(stdin);
+    match first {
+        Poll::Ready(answer) => answer,
+        Poll::Pending => call.await,
+    }
+}
+
+/// A kernel that refuses to open one process for part of a graceful tree shutdown: from
+/// [`refuse`](Self::refuse) until this drops.
+#[cfg(target_os = "linux")]
+pub(crate) struct RefusedOpen(std::sync::Arc<crate::identity::FakeKernel<'static>>);
+
+#[cfg(target_os = "linux")]
+impl RefusedOpen {
+    /// A path that nothing else reads: the first read of it starts the refusal, and the second ends it.
+    const MARK: &'static str = "self/comm";
+
+    /// The refusal of `member`'s opens, not started, and the kernel that makes it.
+    pub(crate) fn of(
+        member: crate::identity::ProcessId,
+    ) -> (Self, std::sync::Arc<crate::identity::FakeKernel<'static>>) {
+        let member = member.pid();
+        let kernel = std::sync::Arc::new(
+            crate::identity::FakeKernel::over(&crate::identity::HostKernel)
+                .on_pidfd_open_after_reads(member, Self::MARK, 1, Err(rustix::io::Errno::MFILE))
+                .on_pidfd_open_after_reads(
+                    member,
+                    Self::MARK,
+                    2,
+                    Ok(crate::child::front_cgroup_tests::pidfd_of(member)),
+                ),
+        );
+        (RefusedOpen(std::sync::Arc::clone(&kernel)), kernel)
+    }
+
+    /// What starts the refusal.
+    pub(crate) fn refuse(&self) -> impl FnOnce() + 'static {
+        let kernel = std::sync::Arc::clone(&self.0);
+        move || Self::mark(&kernel)
+    }
+
+    fn mark(kernel: &dyn crate::identity::Kernel) {
+        let proc = kernel.open_proc().expect("open /proc");
+        kernel.read(&proc, Self::MARK).expect("read the mark");
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RefusedOpen {
+    fn drop(&mut self) {
+        Self::mark(&self.0);
+    }
+}
+
+/// Has the walks and the grace of `child`, a `TreeWalk` tree that no call has reached yet, ask `kernel`.
+#[cfg(target_os = "linux")]
+pub(crate) fn walk_over(child: &mut crate::Child, kernel: impl crate::identity::Kernel + Send + 'static) {
+    use crate::containment::{treewalk::Walker, Mechanism, Tree};
+    assert_eq!(child.containment(), crate::Containment::TreeWalk);
+    let root = child.id().expect(IDENTITY_READ);
+    child.tree = Tree::contained(Mechanism::Walk(Walker::over(root, kernel)));
+    child.proc.link_tree(child.tree.root_ended_record());
+}
+
+/// The one child of `parent`.
+#[cfg(target_os = "linux")]
+pub(crate) fn only_child(parent: crate::identity::ProcessId) -> crate::identity::ProcessId {
+    let children = parent.children(crate::Recursive::No).expect("the children");
+    let [child] = children[..] else {
+        panic!("{parent:?} has one child: {children:?}");
+    };
+    child
+}
+
+/// Asserts that `error` is a graceful tree shutdown's report that the exit of `member` could not be watched, and
+/// nothing else.
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn assert_unwatched(error: &crate::error::Error, member: crate::identity::ProcessId) {
+    let text = error.to_string();
+    assert!(
+        matches!(error, crate::error::Error::Unassessable { .. })
+            && text.contains(&format!(
+                "pid {} is a member of the tree whose exit could not be watched",
+                member.pid()
+            )),
+        "{error:?}"
+    );
+    assert_eq!(crate::error::first_os_code(error), Some(libc::EMFILE), "{error:?}");
+    assert_eq!(
+        error.failures_below().len(),
+        1,
+        "the refusal alone is below it: {error:?}"
+    );
+}
+
 /// Sets `cmd` up to run `argv` with its stdin and stdout piped: the setup of [`ready_tree`] and
 /// [`ready_tree_async`].
 #[cfg(unix)]

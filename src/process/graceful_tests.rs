@@ -175,10 +175,16 @@ fn foreign_graceful_shutdown_graceful_path() {
 #[skuld::test]
 fn foreign_graceful_shutdown_tree_kills_a_member_that_ignores_the_sigterm_after_the_root_exits() {
     let mut tree = survivor_tree();
+    // With the root exited, a zero grace sweeps at once instead of waiting it out for the members.
+    let root = tree.child.id();
+    let root_exits = at(HookPoint::AfterTerminate, move || {
+        crate::test_child::wait_until_zombie(root)
+    });
 
     tree.process
-        .graceful_shutdown_tree(Duration::from_secs(30))
+        .graceful_shutdown_tree(Duration::ZERO)
         .expect("every member the walk found is killed");
+    root_exits.assert_fired();
 
     for member in &tree.members {
         assert_eq!(
@@ -189,6 +195,26 @@ fn foreign_graceful_shutdown_tree_kills_a_member_that_ignores_the_sigterm_after_
     }
     let status = tree.child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
+}
+
+// The grace is every held member's: the root exits on the `SIGTERM` at once, the leaf goes on until the
+// call waits for it, and the sweep then finds nobody to kill, as the leaf's own report of the end of its
+// input shows.
+//
+// Mutant: the grace waits for the root alone (the sweep kills the leaf, which reports no end).
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root() {
+    let mut tree = foreign::leaf_outliving_tree();
+    let stdin = tree.child.stdin.take().expect("piped stdin");
+    let (after_term, _blocks) =
+        crate::test_child::end_stdin_at_the_first_wait_past_the_root(tree.child.id(), || (), stdin);
+
+    tree.process
+        .graceful_shutdown_tree(Duration::from_secs(30))
+        .expect("every member exited in the grace");
+
+    after_term.assert_fired();
+    tree.assert_the_leaf_ended_by_itself();
 }
 
 // Every sweep kills the held members by identity: when the root has exited and the
@@ -838,4 +864,56 @@ async fn tokio_process_graceful_shutdown_tree_timeout_over_a_root_that_exits_in_
         fake.signal_calls(),
         [Sig::Graceful(crate::signal::Signal::Term), Sig::Kill]
     );
+}
+
+// As for a `Child` (`graceful_shutdown_tree_waits_for_the_members_its_walk_read_when_it_could_not_read_another`): the
+// member the call's walk could not open makes the call `Unassessable`, and the other gets its grace.
+//
+// Mutant: an incomplete walk ends the grace (the subshell is killed).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_waits_for_the_members_its_walk_read_when_it_could_not_read_another() {
+    use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
+    use crate::test_child::only_child;
+    let mut tree = survivor_tree();
+    let leaf = only_child(only_child(tree.process.id()));
+    let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(leaf.pid(), Err(rustix::io::Errno::MFILE));
+    let stdin = tree.child.stdin.take().expect("piped stdin");
+    let (after_term, _blocks) =
+        crate::test_child::end_stdin_at_the_first_wait_past_the_root(tree.child.id(), || (), stdin);
+
+    let answer = tree
+        .process
+        .shutdown_tree(&spawn_kernel(kernel), Duration::from_secs(30), None);
+
+    after_term.assert_fired();
+    assert_eq!(tree.reports_to_end(), ["leaf", "sub"], "{answer:?}");
+    assert!(
+        matches!(answer, Err(crate::error::Error::Unassessable { .. })),
+        "{answer:?}"
+    );
+}
+
+// As for a `Child` (`graceful_shutdown_tree_waits_for_the_others_when_a_member_cannot_be_opened_in_the_grace`).
+//
+// Mutants: the failed open ends the wait (the leaf is killed); it is dropped (`Ok`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn foreign_graceful_shutdown_tree_waits_for_the_others_when_a_member_cannot_be_opened_in_the_grace() {
+    let mut tree = survivor_tree();
+    let subshell = crate::test_child::only_child(tree.process.id());
+    let (refused, kernel) = crate::test_child::RefusedOpen::of(subshell);
+    let refuse = refused.refuse();
+    let stdin = tree.child.stdin.take().expect("piped stdin");
+    let (after_term, _blocks) =
+        crate::test_child::end_stdin_at_the_first_wait_past_the_root(tree.child.id(), refuse, (refused, stdin));
+
+    let answer = tree
+        .process
+        .shutdown_tree(&crate::identity::spawn_kernel(kernel), Duration::from_secs(30), None);
+
+    after_term.assert_fired();
+    let reports = tree.reports_to_end();
+    assert!(reports.iter().any(|report| report == "leaf"), "{reports:?}, {answer:?}");
+    crate::test_child::assert_unwatched(&answer.expect_err("a member was not watched"), subshell);
 }

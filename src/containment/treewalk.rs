@@ -1052,12 +1052,17 @@ impl Left {
         held
     }
 
-    /// Whether this member is the process `id`, by its identity: never for one that was not read.
-    pub(crate) fn names(&self, id: ProcessId) -> bool {
+    /// The member's identity: none for one that was not read.
+    pub(crate) fn id(&self) -> Option<ProcessId> {
         match self {
-            Left::Resolved(held) | Left::Termed { id: held, .. } => *held == id,
-            Left::Unread { .. } => false,
+            Left::Resolved(id) | Left::Termed { id, .. } => Some(*id),
+            Left::Unread { .. } => None,
         }
+    }
+
+    /// Whether this member is the process `id`, by its identity.
+    pub(crate) fn names(&self, id: ProcessId) -> bool {
+        self.id() == Some(id)
     }
 
     pub(crate) fn pid(&self) -> RawPid {
