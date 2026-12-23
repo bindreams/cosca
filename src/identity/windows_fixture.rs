@@ -259,10 +259,10 @@ impl RestrictedChild {
         // SAFETY: `self.handle` is our live, owned, full-access process handle.
         if let Err(e) = unsafe { TerminateProcess(self.handle(), 1) } {
             // Do NOT fall through to the wait for a running child: nothing asked it to exit, so the
-            // wait would park forever. One whose exit has begun is waited for: its exit code does not
-            // say that it has finished, and the fixture's job cannot wait for a child that denies
-            // `SYNCHRONIZE`.
-            if self.is_running() {
+            // wait would park forever. This handle holds every right, so "access denied" says that the
+            // child's exit has begun, and it is waited for. Its exit code cannot say so: it is
+            // `STILL_ACTIVE` until the last thread has ended.
+            if e.code() != windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() {
                 return Err(format!(
                     "fixture teardown: TerminateProcess(pid {}) failed: {e}",
                     self.pid()
