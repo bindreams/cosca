@@ -72,13 +72,13 @@ impl ChildKqueues {
 
 /// [`ChildKqueues`] registered on a child's pid.
 #[derive(Debug)]
-struct Watches {
+pub(super) struct Watches {
     /// Armed for the child's exit and never read: [`OsProcess::exited`], and [`observe`](Self::observe)'s
     /// "an exit was seen".
     exit: ExitWatch,
     /// Armed for the child's exit, its reap and its signals, and for `SIGCHLD`: what the reap waiter
     /// drains and then waits on.
-    reap: Kqueue,
+    pub(super) reap: Kqueue,
     /// The pid's registration on `reap` found it past registration (`ESRCH`): no event for the child
     /// will come there.
     unarmed: bool,
@@ -131,7 +131,7 @@ impl Watches {
 pub(crate) struct ArmedChild<K> {
     kernel: K,
     pid: u32,
-    watches: Watches,
+    pub(super) watches: Watches,
 }
 
 impl<K: Kernel + Send> ArmedChild<K> {

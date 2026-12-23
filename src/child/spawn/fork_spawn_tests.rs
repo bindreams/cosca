@@ -1093,16 +1093,8 @@ fn the_childs_signal_mask_is_the_spawning_threads() {
 /// Mutant: the `SIGPIPE` step is not run.
 #[skuld::test]
 fn the_childs_sigpipe_is_the_default() {
-    // SAFETY: querying this process's disposition for `SIGPIPE`, which a Rust runtime sets to ignored.
-    let mut ours = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    // SAFETY: a null new action only reads.
-    assert_eq!(
-        unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut ours) },
-        0
-    );
-    assert_eq!(
-        ours.sa_sigaction,
-        libc::SIG_IGN,
+    assert!(
+        crate::test_support::is_ignored(libc::SIGPIPE),
         "this process ignores SIGPIPE, as a Rust program's runtime does"
     );
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);

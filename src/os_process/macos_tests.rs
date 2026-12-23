@@ -25,7 +25,7 @@ use crate::test_support::kill_and_two_graceful_signals;
 use crate::test_support::tracer::{self, Mode, Report, Tracee};
 use crate::wait::exit_only::macos_tests::unique_of;
 use crate::wait::exit_only::Reap;
-use crate::wait::macos::reap_registration;
+use crate::wait::macos::{drain_exit_events, reap_registration, TracerWatch};
 
 // ExitWatch =====
 
@@ -121,7 +121,8 @@ fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
     assert!(matches!(child.try_reap().expect("reap"), Reap::Reaped(_)));
 }
 
-/// The descriptor a wait for the child's move blocks on turns readable at the child's exit.
+/// The descriptor a wait for the child's move blocks on turns readable at the child's exit, by the child's own
+/// `NOTE_EXIT`: a `SIGCHLD` of any child makes it readable too.
 ///
 /// Mutant: the look lends a kqueue that does not get the child's `NOTE_EXIT`.
 #[skuld::test]
@@ -133,11 +134,17 @@ fn an_armed_watch_turns_readable_at_the_childs_exit() {
         Exit::Running(WaitFor::Readable(edge)) => edge,
         other => panic!("the child runs: {other:?}"),
     };
-    assert!(!is_readable(edge).expect("look"), "the child runs");
+    let exited = || {
+        let (_reaped, exited) = drain_exit_events(&armed.watches.reap, id.pid(), &mut TracerWatch::default())
+            .expect("read the kqueue's events");
+        exited
+    };
+    assert!(!exited(), "the child runs");
     drop(child.stdin.take());
     // `NOTE_EXIT` precedes the zombie state, so the event is queued by now.
     wait_until_zombie(id.pid());
     assert!(is_readable(edge).expect("look"), "the child has exited");
+    assert!(exited(), "the child's exit is not among the events");
 }
 
 /// A live process this one did not fork, as one that took the child's pid before the watches were registered,

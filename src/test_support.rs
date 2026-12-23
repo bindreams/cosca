@@ -23,14 +23,31 @@ pub(crate) mod own_tracer;
 #[cfg(unix)]
 pub(crate) mod fork_holder;
 
+/// Whether this process ignores `signal`.
+#[cfg(unix)]
+pub(crate) fn is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid out-parameter, and a null new action only reads.
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut action), 0, "sigaction");
+        action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Enters, for good, a Seatbelt sandbox that denies this process `process-info*` and nothing else. Only a
 /// test that runs in a process of its own may call it.
 #[cfg(target_os = "macos")]
 pub(crate) fn deny_process_info() {
+    enter_sandbox(c"(version 1)(allow default)(deny process-info*)");
+}
+
+/// Enters, for good, the Seatbelt sandbox `profile` describes. Only a test that runs in a process of its own may
+/// call it.
+#[cfg(target_os = "macos")]
+pub(crate) fn enter_sandbox(profile: &std::ffi::CStr) {
     unsafe extern "C" {
         fn sandbox_init(profile: *const libc::c_char, flags: u64, errorbuf: *mut *mut libc::c_char) -> libc::c_int;
     }
-    let profile = c"(version 1)(allow default)(deny process-info*)";
     let mut error = std::ptr::null_mut();
     // SAFETY: a profile text (flags 0), and a pointer for the error text.
     let entered = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
