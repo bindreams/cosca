@@ -1181,9 +1181,5 @@ fn death_watch_an_exit_wins_over_a_ready_source() {
 mod test_harness;
 
 fn main() {
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

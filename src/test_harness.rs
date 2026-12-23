@@ -1,4 +1,17 @@
-//! Labels the lib's tests declare for skuld to select by.
+//! What the test binaries share: the start of a binary's suite, and the labels skuld selects by.
+
+#[path = "../cosca-path/src/test_temp_root.rs"]
+pub mod temp_root;
+
+/// Ends a test binary's `main`: applies the temp root, then runs the binary's tests. Call it before any
+/// thread exists and before any temp file is made.
+pub fn run_suite() -> ! {
+    temp_root::apply();
+    let mut runner = skuld::TestRunner::new();
+    runner.libtest_names();
+    runner.require_known_labels();
+    runner.run()
+}
 
 /// Marks a test run under a label selection, to check that selection does not leak into re-exec'd children.
 #[skuld::label]

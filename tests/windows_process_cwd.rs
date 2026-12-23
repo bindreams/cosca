@@ -417,10 +417,5 @@ mod drive_mapping_group {
 mod test_harness;
 
 fn main() {
-    #[cfg(windows)]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

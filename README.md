@@ -37,12 +37,13 @@ The suite signals process groups and creates cgroup leaves and Job Objects, so r
 ### The harness
 
 The lib and every integration test target run on [skuld](https://github.com/bindreams/skuld)
-(`harness = false` in `Cargo.toml`), not libtest. Each target's `main` calls `libtest_names()`,
-so test names keep libtest's `module::path::name` shape for nextest filters, and
+(`harness = false` in `Cargo.toml`), not libtest. Each target's `main` ends with
+`test_harness::run_suite()`, from [`src/test_harness.rs`](src/test_harness.rs). It calls
+`libtest_names()`, so test names keep libtest's `module::path::name` shape for nextest filters, and
 `require_known_labels()`, so a name in `SKULD_LABELS` that the binary doesn't declare fails at
-startup instead of selecting nothing (or, negated, everything). Labels are declared in
-[`src/test_harness.rs`](src/test_harness.rs). `SKULD_LABELS=<label>` selects a lane's tests, and
-only skuld binaries honour it: libtest binaries ignore it and would run whole.
+startup instead of selecting nothing (or, negated, everything). Labels are declared in the same
+file. `SKULD_LABELS=<label>` selects a lane's tests, and only skuld binaries honour it: libtest
+binaries ignore it and would run whole.
 
 Libtest's `#[test]` never runs in a `harness = false` target, so
 [`.github/libtest-lint`](.github/libtest-lint/src/main.rs) fails on any such attribute in a tracked
@@ -83,7 +84,7 @@ many short-lived executables, which an antivirus scans one by one unless the dir
 - Only what the tests take from `tempfile`'s default moves; paths they choose themselves (`/tmp`,
   `std::env::temp_dir()`) do not.
 
-A new test target's `main` must call `apply` from
+Parsing and resolution are in
 [`cosca-path/src/test_temp_root.rs`](cosca-path/src/test_temp_root.rs).
 
 ### Doc tests
