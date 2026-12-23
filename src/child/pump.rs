@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::child::lifecycle::{status_of_outcome, Orphaned};
+use crate::child::lifecycle::status_of_outcome;
 use crate::child::Child;
 use crate::error::Error;
 use crate::os_process::drive::RunOutcome;
@@ -55,7 +55,7 @@ pub(crate) fn communicate(
     let status = if ended.served {
         child
             .reap_outcome(deadline)
-            .and_then(|outcome| status_of_outcome(child.proc.pid(), outcome, Orphaned::Warn))
+            .and_then(|outcome| status_of_outcome(child.proc.pid(), outcome))
     } else {
         Ok(None)
     };
@@ -76,7 +76,7 @@ pub(crate) async fn communicate_async(
     let ended = pump.end(ran, &mut child.pipes);
     let status = if ended.served {
         let outcome = child.reap_outcome_async(deadline).await;
-        outcome.and_then(|outcome| status_of_outcome(child.proc.pid(), outcome, Orphaned::Warn))
+        outcome.and_then(|outcome| status_of_outcome(child.proc.pid(), outcome))
     } else {
         Ok(None)
     };

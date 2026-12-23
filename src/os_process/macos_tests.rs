@@ -947,7 +947,7 @@ fn a_refused_exit_read_is_unassessable_with_its_errno_as_the_source_and_words_no
             "pid 77: its exit watch has not fired, and whether it has exited could not be read",
         ),
     ] {
-        let err = super::exit_read_refused(77, libc::EPERM, situation);
+        let err = super::exit_read_refused(77, super::PidinfoFailure::Errno(libc::EPERM), situation);
         let Error::Unassessable { detail, .. } = &err else {
             panic!("{err:?}");
         };

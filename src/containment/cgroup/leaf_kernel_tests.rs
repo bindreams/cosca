@@ -172,6 +172,30 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
     }
 }
 
+/// A root whose exit the call already saw was reached by a leaf kill that landed: its place, whose read would fail here,
+/// is not read, and nothing is unobserved.
+///
+/// Mutant: the place of a root whose exit was seen is read.
+#[skuld::test]
+fn the_leafs_kill_reached_a_root_whose_exit_was_seen_without_placing_it() {
+    use crate::signal::RootState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+    let kernel = FakeKernel::over(&HostKernel)
+        .same_view()
+        .on_read(&format!("{STATED}/cgroup"), Err(libc::EIO));
+    let leaf = leaf_over(kernel, dir.path());
+    let stated = crate::test_support::stated_root::StatedRoot::with_state(STATED, || RootState::Unreaped);
+    let seen = crate::containment::Seen::new(&stated, RootState::Reaped);
+
+    let (_, wait) = Contains::kill(&leaf, Some(&seen)).split();
+
+    assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
+    let named: Vec<Option<u32>> = wait.unobserved_for_test().iter().map(|unnamed| unnamed.pid).collect();
+    assert!(named.is_empty(), "nothing is unobserved: {named:?}");
+}
+
 /// The leaf's kill reached a root another reaper took: its place reads `ESRCH` (`PIDFD_GET_INFO`) or
 /// fails (`/proc`), and its pidfd polls readable, so it exited in the tree and nothing is unobserved.
 ///

@@ -354,8 +354,6 @@ pub(crate) struct DropView {
     /// ([`RootState`](crate::signal::RootState)), or `Reaped` when the root's number shows the reap
     /// the handle could not.
     pub(crate) root: RootState,
-    /// This handle already killed the tree completely.
-    pub(crate) tree_killed: bool,
 }
 
 #[cfg(unix)]
@@ -376,7 +374,6 @@ impl DropView {
         root_pid: u32,
         id: Option<crate::identity::ProcessId>,
         proc: &crate::child::owned::OwnedChild,
-        tree: &Tree,
     ) -> DropView {
         let label = caller.label();
         let (now, unread) = proc.number_holder(root_pid);
@@ -398,12 +395,7 @@ impl DropView {
         } else {
             state
         };
-        let view = DropView {
-            caller,
-            root_pid,
-            root,
-            tree_killed: tree.is_killed(),
-        };
+        let view = DropView { caller, root_pid, root };
         if now.is_unknown() && !handle_reaped {
             let why = unread
                 .into_error(&format!("pid {root_pid}"))
@@ -447,9 +439,7 @@ impl DropView {
         let action = &skip.action;
         let why = self.why_number_untrusted();
         let (label, this) = (self.caller.label(), self.caller.this_event());
-        if self.tree_killed {
-            log::debug!("{label}: {why} and this handle already killed the tree, so {this} does not {action}");
-        } else if !matches!(self.root, RootState::Reaped) {
+        if !matches!(self.root, RootState::Reaped) {
             log::debug!("{label}: {why}, so {this} does not {action}");
         }
     }
@@ -469,8 +459,8 @@ impl DropView {
 /// settlement left. `settle` holds the lock across its kills by identity, which take a `Kernel` and
 /// a `ProcessId` and never reach a `TreeKilled`, so the lock is not re-entered.
 ///
-/// A drop that skips a number-named kill reads it to see whether it has anything to warn about
-/// ([`DropView`]); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
+/// A drop reads it after its kill to see whether it has anything to warn about
+/// ([`left_for_drop`](Self::left_for_drop)); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
 ///
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills

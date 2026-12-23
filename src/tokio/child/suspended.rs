@@ -2,6 +2,7 @@
 //! instruction. See [`Command::spawn_suspended_with`](crate::tokio::Command::spawn_suspended_with).
 
 use super::Child;
+use crate::child::drop_teardown::Torn;
 use crate::child::owned::teardown::Disposition;
 use crate::child::refused_commit;
 use crate::child::suspended::platform::{release, resolve, spawn_held, ExecWait, Hold};
@@ -11,7 +12,7 @@ use crate::identity::ProcessId;
 use crate::os_process::drive;
 use crate::tokio::child::async_policy;
 use crate::tokio::spawn::{on_pool, spawn_failure};
-use crate::tokio::wait::{on_blocking_pool, Hop, Unjoined};
+use crate::tokio::wait::{on_blocking_pool, Hop, HopValue, Unjoined};
 use crate::tokio::Command;
 use crate::{SuspendMode, Suspension};
 
@@ -246,6 +247,13 @@ async fn program_started(mut wait: ExecWait) -> Result<(), ResumeFailure> {
         exec_outcome(crate::tokio::drive::run_until_done(&mut wait).await)
     } else {
         exec_outcome(drive::run_until_done(&mut wait))
+    }
+}
+
+/// No failure to warn of here: the teardown still makes its own warn, though not of every failure.
+impl HopValue for Torn {
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+        (None, self)
     }
 }
 

@@ -37,7 +37,7 @@ use crate::child::spawn::{
 };
 use crate::containment::Prepared;
 use crate::error::{io_context, Error, Failures};
-use crate::identity::{Kernel, RawPid, SpawnKernel, UniqRead};
+use crate::identity::{Kernel, RawPid, SpawnKernel};
 use crate::os_process::fork::{CloneKind, ForkFn};
 use crate::os_process::macos::child::{ArmedChild, ChildKqueues};
 use crate::os_process::macos::fork::fork_libc;
@@ -128,18 +128,18 @@ const MESSAGE_LEN: usize = std::mem::size_of::<u64>() + 1;
 
 /// This process's unique id, which its child's `p_puniqueid` is until the child's exec. A refusal fails the
 /// start: the child, which has this process's credentials and sandbox, would be refused its own id too, and a
-/// child with no id cannot be reaped. Called before `spawn_lock` is taken: the read may log.
+/// child with no id cannot be reaped.
 pub(in crate::child::spawn) fn own_id(kernel: &dyn Kernel) -> Result<u64, Error> {
-    let errno = match kernel.unique_info(std::process::id() as RawPid) {
-        UniqRead::Found(info) => return Ok(info.unique_id),
-        UniqRead::Refused(errno) => errno,
-        UniqRead::Gone => libc::ESRCH,
+    let cause = match kernel.unique_info(std::process::id() as RawPid).read() {
+        Ok(Some(info)) => return Ok(info.unique_id),
+        Ok(None) => io::Error::from_raw_os_error(libc::ESRCH),
+        Err(failure) => failure.into(),
     };
     Err(Error::Unassessable {
         detail: "this process could not read its own unique id, which a start-suspended child must do; no child was \
                  started"
             .into(),
-        source: Some(Error::io_cause(io::Error::from_raw_os_error(errno))),
+        source: Some(Error::io_cause(cause)),
     })
 }
 

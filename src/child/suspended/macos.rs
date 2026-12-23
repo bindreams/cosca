@@ -13,7 +13,7 @@ use crate::child::Child;
 use crate::command::Command;
 use crate::containment::dispatch::TeardownCaller;
 use crate::error::Error;
-use crate::identity::{Kernel, RawPid, ReadErr};
+use crate::identity::{Kernel, PidinfoFailure, RawPid, ReadErr};
 use crate::os_process::child::{ExitRecord, PeekOutcome};
 use crate::os_process::drive::{self, Step, Waitable};
 use crate::signal::{Sent, Sig, Signal};
@@ -141,9 +141,10 @@ impl Waitable for Frozen<'_> {
         let info = match self.child.kernel().short_bsd(self.pid) {
             Ok(info) => info,
             Err(ReadErr::Gone) => return Err(gone()),
-            Err(ReadErr::Refused(errno)) => return Err(read_refused(errno)),
-            // The host kernel has warned of it.
-            Err(ReadErr::Partial { .. }) => return Err(read_refused(libc::EIO)),
+            Err(ReadErr::Refused(errno)) => return Err(read_refused(PidinfoFailure::Errno(errno))),
+            Err(ReadErr::Partial { wrote, expected }) => {
+                return Err(read_refused(PidinfoFailure::Partial { wrote, expected }))
+            }
         };
         // `Running`: the pid still has the child's unique id, so the read was the child's.
         match self.child.peek()? {
@@ -194,11 +195,11 @@ fn gone() -> Error {
     ))
 }
 
-/// A state read of the child that failed with `errno`.
-fn read_refused(errno: i32) -> Error {
+/// A state read of the child that failed as `failure` says.
+fn read_refused(failure: PidinfoFailure) -> Error {
     Error::Io(crate::error::io_context(
         "reading whether the child has stopped at the start of its program",
-        io::Error::from_raw_os_error(errno),
+        failure.into(),
     ))
 }
 

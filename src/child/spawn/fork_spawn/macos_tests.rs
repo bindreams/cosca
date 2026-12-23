@@ -563,21 +563,29 @@ fn a_process_refused_its_own_unique_id_starts_no_child() {
     ) else {
         return;
     };
-    let kernel = Arc::new(
-        FakeKernel::over(&HostKernel).on_unique_info(std::process::id() as RawPid, UniqRead::Refused(libc::EPERM)),
-    );
-    let mut cmd = crate::Command::new();
-    cmd.raw_executable("/usr/bin/true").arg("true");
-    let started = crate::child::suspended::spawn_suspended_with_kernel(
-        &mut cmd,
-        crate::SuspendMode::StartSuspended,
-        Arc::clone(&kernel),
-    );
-    let error = crate::child::spawn::failure::expect_not_started(started.expect_err("the start read no unique id"));
-    assert!(matches!(error, Error::Unassessable { .. }), "{error:?}");
-    assert_eq!(crate::error::first_os_code(&error), Some(libc::EPERM), "{error:?}");
-    assert!(kernel.all_rows_taken(), "the start read its own id");
-    crate::test_child::assert_no_child_of_this_thread("the start that was refused");
+    let partial = UniqRead::Partial { wrote: 8, expected: 56 };
+    for (answer, says) in [
+        (
+            UniqRead::Refused(libc::EPERM),
+            std::io::Error::from_raw_os_error(libc::EPERM).to_string(),
+        ),
+        (partial, "8 of 56 bytes".to_owned()),
+    ] {
+        let kernel = Arc::new(FakeKernel::over(&HostKernel).on_unique_info(std::process::id() as RawPid, answer));
+        let mut cmd = crate::Command::new();
+        cmd.raw_executable("/usr/bin/true").arg("true");
+        let started = crate::child::suspended::spawn_suspended_with_kernel(
+            &mut cmd,
+            crate::SuspendMode::StartSuspended,
+            Arc::clone(&kernel),
+        );
+        let error = crate::child::spawn::failure::expect_not_started(started.expect_err("the start read no unique id"));
+        assert!(matches!(error, Error::Unassessable { .. }), "{error:?}");
+        let said = crate::error::said(&error);
+        assert!(said.contains(&says), "{says}: {said}");
+        assert!(kernel.all_rows_taken(), "the start read its own id");
+        crate::test_child::assert_no_child_of_this_thread("the start that was refused");
+    }
 }
 
 /// Each call of the move is found by its kind, with its own error.

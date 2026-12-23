@@ -4,10 +4,10 @@
 
 use crate::child::spawn::SpawnFailure;
 use crate::command::Command;
-use crate::error::ChildFate;
+use crate::error::{ChildFate, Error};
 
 use super::child::{async_policy, Child};
-use super::wait::{Hop, Unjoined};
+use super::wait::{Hop, HopValue, Unjoined};
 
 /// Spawn `cmd` and apply its `kill_on_drop`: the sync spawn, on the pool. The child's last step
 /// happens there too, so a future dropped before it ends leaves a child that is dropped as
@@ -32,6 +32,23 @@ pub(crate) async fn spawn_with<K: crate::identity::Kernel + Send + 'static>(
     .map(Child::from_sync)
 }
 
+/// The command, and what the work that took it made.
+impl<R: HopValue> HopValue for (Command, R) {
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+        let (cmd, made) = self;
+        let (failure, rest) = made.into_failure();
+        (failure, (cmd, rest))
+    }
+}
+
+/// The failure is the whole error the caller would have got: what the teardown did with the child, and what
+/// failed in it, as well as the cause.
+impl<T: Send + 'static> HopValue for Result<T, SpawnFailure> {
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+        self.map_err(Error::from).into_failure()
+    }
+}
+
 /// What a spawn's hop onto the pool failing says of the program.
 pub(super) fn spawn_failure(unjoined: Unjoined) -> SpawnFailure {
     match unjoined {
@@ -48,7 +65,7 @@ pub(super) fn spawn_failure(unjoined: Unjoined) -> SpawnFailure {
 /// `cmd` as [`Command::new`] makes it; a dropped future's task still runs to its end, dropping what
 /// it made. With no runtime nothing is moved and `cmd` is as it was; when the runtime's shutdown
 /// cancels the task before it ran, `run` did not run: the error says so (see [`Hop`]).
-pub(super) async fn on_pool<R: Send + 'static>(
+pub(super) async fn on_pool<R: HopValue>(
     cmd: &mut Command,
     what: &'static str,
     run: impl FnOnce(&mut Command) -> R + Send + 'static,

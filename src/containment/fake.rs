@@ -247,7 +247,6 @@ impl FakeContains {
     }
 
     /// A mechanism whose kill states that its walk was not made ([`TreeKillOutcome::Unwalked`]).
-    #[cfg_attr(windows, allow(dead_code, reason = "only a Unix row states an unwalked walk"))]
     pub(crate) fn unwalked(mut self) -> FakeContains {
         self.unwalked = true;
         self
