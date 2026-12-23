@@ -36,7 +36,7 @@ impl CgroupLeaf {
         // The leaf's drop makes this step again and reports what remains. A leaf that is occupied
         // is the expected failure; one already gone is proof of a drain. Any other failure
         // (EACCES, EIO) is the environment's, so it is logged, never asserted.
-        if let Err(e) = self.remove_else_kill() {
+        if let Err(super::RemovalFailure { rmdir: e, .. }) = self.remove_else_kill() {
             let occupied = matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
             if !occupied && !super::removed_after_drain(&e) {
                 log::debug!(

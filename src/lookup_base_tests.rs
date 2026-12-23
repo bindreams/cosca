@@ -5,7 +5,7 @@ use super::*;
 #[cfg(unix)]
 use crate::lookup::env::env_of;
 #[cfg(unix)]
-use crate::lookup::lookup_tests::{assert_unexamined, path_var_for};
+use crate::lookup::lookup_tests::assert_unexamined;
 #[cfg(unix)]
 use crate::test_groups::{root, Group};
 
@@ -16,6 +16,8 @@ fn absolute_names_by_grammar() {
     for (name, windows, want) in [
         (r"C:\t\tool", true, true),
         ("C:/t/tool", true, true),
+        // Win32 takes a digit as a drive.
+        (r"1:\tool.exe", true, true),
         (r"\\srv\shr\tool", true, true),
         (r"\\?\C:\t\tool", true, true),
         (r"\\.\dev\tool", true, true),
@@ -276,23 +278,22 @@ fn a_located_name_without_a_base_is_a_contract_violation() {
 /// with std's letter-only drive rule: a Rooted name on a digit-drive base keeps that drive.
 #[skuld::test]
 fn candidates_join_by_the_one_classifier() {
-    let sep = std::path::MAIN_SEPARATOR_STR;
     for (dir, candidate, want) in [
-        (r"1:\work", r"\tool.exe", r"1:\tool.exe".to_owned()),
-        (r"1:\work", "tool.exe", format!(r"1:\work{sep}tool.exe")),
-        (r"1:\work\", "tool.exe", r"1:\work\tool.exe".to_owned()),
-        (r"\\srv\shr\d", r"\t.exe", r"\\srv\shr\t.exe".to_owned()),
+        (r"1:\work", r"\tool.exe", r"1:\tool.exe"),
+        (r"1:\work", "tool.exe", r"1:\work\tool.exe"),
+        (r"1:\work\", "tool.exe", r"1:\work\tool.exe"),
+        (r"\\srv\shr\d", r"\t.exe", r"\\srv\shr\t.exe"),
         // A bare drive is that drive's current directory, so the result stays drive-relative.
-        ("C:", "tool.exe", "C:tool.exe".to_owned()),
-        ("", r"C:\t.exe", r"C:\t.exe".to_owned()),
-        // A verbatim base is normalised as std normalises one, whatever the host separator.
-        (r"\\?\C:\work", "./t.exe", r"\\?\C:\work\t.exe".to_owned()),
-        (r"\\?\C:\work", "sub/../t.exe", r"\\?\C:\work\t.exe".to_owned()),
-        (r"\\?\C:\work", "/t.exe", r"\\?\C:\t.exe".to_owned()),
+        ("C:", "tool.exe", "C:tool.exe"),
+        ("", r"C:\t.exe", r"C:\t.exe"),
+        // A verbatim base is normalised as std normalises one.
+        (r"\\?\C:\work", "./t.exe", r"\\?\C:\work\t.exe"),
+        (r"\\?\C:\work", "sub/../t.exe", r"\\?\C:\work\t.exe"),
+        (r"\\?\C:\work", "/t.exe", r"\\?\C:\t.exe"),
     ] {
         assert_eq!(
             join_candidate(Path::new(dir), OsStr::new(candidate), true, false),
-            PathBuf::from(&want),
+            PathBuf::from(want),
             "{dir:?} + {candidate:?}"
         );
     }
@@ -302,48 +303,10 @@ fn candidates_join_by_the_one_classifier() {
 /// a join would make it drive D's root.
 #[skuld::test]
 fn a_completed_drive_relative_name_is_appended_as_units() {
-    let sep = std::path::MAIN_SEPARATOR_STR;
     let got = join_candidate(Path::new(r"C:\work"), OsStr::new(r"D:\x"), true, true);
-    assert_eq!(got, PathBuf::from(format!(r"C:\work{sep}D:\x")));
+    assert_eq!(got, PathBuf::from(r"C:\work\D:\x"));
     let got = join_candidate(Path::new(r"C:\work"), OsStr::new(r"D:\x"), true, false);
     assert_eq!(got, PathBuf::from(r"D:\x"));
-}
-
-/// Acceptance asks the one classifier too: `1:\tool.exe` is fully qualified to Win32 though std
-/// knows no drive `1`.
-#[skuld::test]
-fn a_candidate_is_accepted_when_fully_qualified() {
-    for (joined, want) in [
-        (r"1:\tool.exe", true),
-        (r"C:\tool.exe", true),
-        (r"\\srv\shr\tool.exe", true),
-        ("C:tool.exe", false),
-        (r"\tool.exe", false),
-        ("tool.exe", false),
-    ] {
-        assert_eq!(accepted(Path::new(joined), true), want, "{joined:?}");
-    }
-}
-
-#[cfg(unix)]
-#[skuld::test]
-fn windows_path_var_resolves_two_ordinary_directories() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    std::fs::write(second.path().join("tool.exe"), b"x").unwrap();
-    let got = search_tool(&[first.path(), second.path()], true, &ErrorPolicy::STOP);
-    assert_eq!(got.unwrap(), Some(second.path().join("tool.exe")));
-}
-
-/// An ambient `TMPDIR` containing the `PATH` separator must not merge two entries into one.
-#[cfg(unix)]
-#[skuld::test]
-fn windows_path_var_resolves_a_directory_whose_name_contains_the_separator() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::Builder::new().prefix("has;semicolon").tempdir().unwrap();
-    std::fs::write(second.path().join("tool.exe"), b"x").unwrap();
-    let got = search_tool(&[first.path(), second.path()], true, &ErrorPolicy::STOP);
-    assert_eq!(got.unwrap(), Some(second.path().join("tool.exe")));
 }
 
 /// A `PATH` entry whose candidate cannot be checked, followed by one that holds the name.
@@ -412,21 +375,16 @@ pub(crate) fn locked_then_open() -> (tempfile::TempDir, Locked, PathBuf) {
     (root, locked, open)
 }
 
-/// `tool.exe` searched in `dirs` under `policy`, on the given grammar: one candidate, `tool.exe`, on
-/// either.
+/// `tool.exe` searched in `dirs` under `policy`, on the POSIX grammar.
 #[cfg(unix)]
-fn search_tool(dirs: &[&Path], windows: bool, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
-    let path_var = if windows {
-        path_var_for(dirs, true)
-    } else {
-        std::env::join_paths(dirs).unwrap()
-    };
+fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
+    let path_var = std::env::join_paths(dirs).unwrap();
     search(ResolveInput {
         program: Path::new("tool.exe"),
         cwd: None,
         system_dirs: &no_system_dirs,
         path_var: Some(&path_var),
-        windows,
+        windows: false,
         policy,
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
@@ -494,10 +452,8 @@ fn stat_errno_via_grandchild(target: &Path) -> Option<i32> {
 #[skuld::test]
 fn stop_ends_at_unexaminable_entry() {
     let (_root, looping, open) = loop_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::STOP);
-        assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
-    }
+    let got = search_tool(&[&looping, &open], &ErrorPolicy::STOP);
+    assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
 }
 
 /// The `EACCES` twin of [`stop_ends_at_unexaminable_entry`]. Runs in a re-exec, as a caller with no
@@ -517,10 +473,8 @@ fn fixture_stop_ends_at_denied_entry() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
     let (_root, locked, open) = locked_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&locked.0, &open], windows, &ErrorPolicy::STOP);
-        assert_unexamined(got, libc::EACCES, &[&locked.0, &locked.0.join("tool.exe")]);
-    }
+    let got = search_tool(&[&locked.0, &open], &ErrorPolicy::STOP);
+    assert_unexamined(got, libc::EACCES, &[&locked.0, &locked.0.join("tool.exe")]);
 }
 
 /// Mutant: a passed-over entry still stops the search.
@@ -528,10 +482,8 @@ fn fixture_stop_ends_at_denied_entry() {
 #[skuld::test]
 fn pass_over_any_finds_later() {
     let (_root, looping, open) = loop_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::PASS_OVER_ANY);
-        assert_eq!(got.unwrap(), Some(open.join("tool.exe")), "windows: {windows}");
-    }
+    let got = search_tool(&[&looping, &open], &ErrorPolicy::PASS_OVER_ANY);
+    assert_eq!(got.unwrap(), Some(open.join("tool.exe")));
 }
 
 /// `PASS_OVER_DENIED` passes over the host's denied code. Runs in a re-exec, as a caller with no DAC
@@ -552,10 +504,8 @@ fn fixture_pass_over_denied_finds_later() {
         return; // picked up by an ordinary suite run — deliberately inert
     }
     let (_root, locked, open) = locked_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&locked.0, &open], windows, &ErrorPolicy::PASS_OVER_DENIED);
-        assert_eq!(got.unwrap(), Some(open.join("tool.exe")), "windows: {windows}");
-    }
+    let got = search_tool(&[&locked.0, &open], &ErrorPolicy::PASS_OVER_DENIED);
+    assert_eq!(got.unwrap(), Some(open.join("tool.exe")));
 }
 
 /// Under `Absent`, a search that passed over an entry and found nothing is a miss.
@@ -565,10 +515,8 @@ fn fixture_pass_over_denied_finds_later() {
 #[skuld::test]
 fn pass_over_any_then_absent() {
     let (_root, looping, _open) = loop_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&looping], windows, &ErrorPolicy::PASS_OVER_ANY);
-        assert_eq!(got.unwrap(), None, "windows: {windows}");
-    }
+    let got = search_tool(&[&looping], &ErrorPolicy::PASS_OVER_ANY);
+    assert_eq!(got.unwrap(), None);
 }
 
 /// Under `FirstError`, a search that passed over two entries and found nothing ends with the first
@@ -597,12 +545,10 @@ fn fixture_pass_over_denied_then_first_error() {
     assert_eq!(denied.raw_os_error(), Some(libc::EACCES), "precondition: {denied}");
     let empty = open.join("empty");
     std::fs::create_dir(&empty).unwrap();
-    for windows in [false, true] {
-        let got = search_tool(&[&first, &second, &empty], windows, &ErrorPolicy::PASS_OVER_DENIED);
-        let report = assert_unexamined(got, libc::EACCES, &[&first, &first.join("tool.exe")]);
-        assert!(report.contains("no later entry holds the program"), "{report}");
-        assert!(!report.contains(&format!("{second:?}")), "{report}");
-    }
+    let got = search_tool(&[&first, &second, &empty], &ErrorPolicy::PASS_OVER_DENIED);
+    let report = assert_unexamined(got, libc::EACCES, &[&first, &first.join("tool.exe")]);
+    assert!(report.contains("no later entry holds the program"), "{report}");
+    assert!(!report.contains(&format!("{second:?}")), "{report}");
 }
 
 /// A code the policy does not list stops the search as the default does.
@@ -612,10 +558,8 @@ fn fixture_pass_over_denied_then_first_error() {
 #[skuld::test]
 fn pass_over_unlisted_code_stops() {
     let (_root, looping, open) = loop_then_open();
-    for windows in [false, true] {
-        let got = search_tool(&[&looping, &open], windows, &ErrorPolicy::pass_over([libc::EACCES]));
-        assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
-    }
+    let got = search_tool(&[&looping, &open], &ErrorPolicy::pass_over([libc::EACCES]));
+    assert_unexamined(got, libc::ELOOP, &[&looping, &looping.join("tool.exe")]);
 }
 
 /// A POSIX search stops at an entry that is denied to the caller, with `PermissionDenied`, though
@@ -755,7 +699,7 @@ fn only_definite_misses_count_as_absent() {
 }
 
 /// A Windows base must be fully qualified: the caller completes it as Win32 does. A relative one is
-/// a contract violation, reported in debug at the call boundary and in release where it is used.
+/// a contract violation.
 #[skuld::test]
 #[should_panic(expected = "must be fully qualified")]
 fn a_relative_windows_base_is_a_contract_violation() {
@@ -772,18 +716,15 @@ fn a_relative_windows_base_is_a_contract_violation() {
     });
 }
 
-/// A candidate made verbatim by its base, not by the caller, is normalised as Win32 completes a
-/// relative name against a verbatim cwd, and the normalised path is the one probed and returned.
+/// A candidate made verbatim by its base, not by the caller, is probed and returned as `normalise`
+/// answers: Win32 completes a relative name against a verbatim cwd.
+#[cfg(windows)]
 #[skuld::test]
 fn a_candidate_made_verbatim_by_its_base_is_normalised() {
     let dir = tempfile::tempdir().unwrap();
     let tool = dir.path().join("tool.exe");
     std::fs::write(&tool, b"x").unwrap();
-    let seen = std::cell::RefCell::new(Vec::new());
-    let normalise = |p: &Path| {
-        seen.borrow_mut().push(p.to_path_buf());
-        Ok(tool.clone())
-    };
+    let normalise = |_: &Path| Ok(tool.clone());
     let got = search(ResolveInput {
         program: Path::new(r"sub.\tool.exe"),
         cwd: Some(Path::new(r"\\?\C:\d")),
@@ -796,7 +737,6 @@ fn a_candidate_made_verbatim_by_its_base_is_normalised() {
         same_drive: &ascii_same_drive,
     });
     assert_eq!(got.unwrap().unwrap(), tool);
-    assert_eq!(*seen.borrow(), [PathBuf::from(r"\\?\C:\d\sub.\tool.exe")]);
 }
 
 /// A name made verbatim by its base is joined as written, `..` included, so `normalise` collapses

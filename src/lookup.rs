@@ -79,7 +79,7 @@
 // makes the name's refusal. `search` is byte-level and takes its grammar as `ResolveInput::windows`
 // rather than using `std::path`, whose parsing is host-specific (`Path::new("C:tool").prefix()` is
 // `None` off Windows), and the OS state it needs (system directories, normalisation, a drive's
-// directory) as `ResolveInput`'s closures, so both grammars' rules run from any host.
+// directory) as `ResolveInput`'s closures, so both grammars' string rules run on any host.
 //
 // A refusal is made explicitly and early (`refusal`, at the front, and `check_base`'s, before the
 // base is probed and any candidate), never left to fall out of candidate filtering: that reports
@@ -322,8 +322,7 @@ pub(crate) struct ResolveInput<'a> {
     /// on `PATH` (a dev toolchain install, an `%LOCALAPPDATA%\...\WindowsApps` shim) shadow e.g.
     /// `System32\find.exe`, a way to load the wrong binary that `CreateProcessW`'s own order
     /// (`System32` ahead of `PATH`) prevents. The caller supplies this closure (rather than this
-    /// module calling `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` itself) so the rule stays
-    /// testable from a POSIX host, exactly like `windows` below.
+    /// module calling `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` itself).
     pub system_dirs: &'a dyn Fn() -> Result<Vec<PathBuf>, Error>,
     /// The `PATH` the CHILD will see, after `env()`/`env_clear()`.
     pub path_var: Option<&'a OsStr>,
@@ -1024,7 +1023,7 @@ fn ends_with_ignore_ascii_case(bytes: &[u8], suffix: &[u8]) -> bool {
 /// a literal path character on Windows.
 ///
 /// Stripping is what keeps a quoted entry alive at all: leaving the quotes IN would fail the
-/// `is_absolute()` filter the caller applies afterwards (a leading `"` is not a recognised drive
+/// [`is_absolute_name`] filter the caller applies afterwards (a leading `"` is not a recognised drive
 /// prefix), so the entry would be SILENTLY DROPPED rather than erroring.
 ///
 /// On POSIX, `"` is an ordinary filename character and `;` is not a separator: quoting is
@@ -1116,10 +1115,10 @@ fn is_absence(e: &std::io::Error) -> bool {
     }
 }
 
-/// `candidate` under `dir`: on the Windows grammar by [`join::join`], the one Windows join, with
-/// the host's separator since the result is probed on this host; otherwise `PathBuf::join`. An empty
-/// `dir` is an absolute name's own location. With `as_units` (a completed drive-relative name) the
-/// candidate is [`join::append`]ed as units, whatever it parses to.
+/// `candidate` under `dir`: on the Windows grammar by [`join::join`], the one Windows join;
+/// otherwise `PathBuf::join`. An empty `dir` is an absolute name's own location. With `as_units` (a
+/// completed drive-relative name) the candidate is [`join::append`]ed as units, whatever it parses
+/// to.
 fn join_candidate(dir: &Path, candidate: &OsStr, windows: bool, as_units: bool) -> PathBuf {
     if !windows {
         return dir.join(candidate);
@@ -1127,18 +1126,10 @@ fn join_candidate(dir: &Path, candidate: &OsStr, windows: bool, as_units: bool) 
     if dir.as_os_str().is_empty() {
         return PathBuf::from(candidate);
     }
-    let sep = std::path::MAIN_SEPARATOR_STR;
     if as_units {
-        return PathBuf::from(join::append(dir.as_os_str(), candidate, sep));
+        return PathBuf::from(join::append(dir.as_os_str(), candidate, "\\"));
     }
-    PathBuf::from(join::join(dir.as_os_str(), candidate, sep))
-}
-
-/// Whether a joined candidate is fully qualified, so no current directory, the process's or a
-/// drive's, decides which file it names. Either reading counts: `std`'s knows the host's grammar
-/// (and on Windows only letter drives), [`is_absolute_name`] the simulated one.
-fn accepted(joined: &Path, windows: bool) -> bool {
-    joined.is_absolute() || is_absolute_name(joined.as_os_str(), windows)
+    PathBuf::from(join::join(dir.as_os_str(), candidate, "\\"))
 }
 
 /// Whether `name` is rooted (`\x`) and `base` a verbatim (`\\?\`) or device (`\\.\`) path: a name
@@ -1181,8 +1172,8 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
         input.cwd.is_some() || !input.windows || !needs_base(name, input.windows),
         "{name:?} needs a base, and none was given"
     );
-    debug_assert!(
-        !input.windows || input.cwd.is_none_or(|cwd| accepted(cwd, true)),
+    assert!(
+        !input.windows || input.cwd.is_none_or(|cwd| is_absolute_name(cwd.as_os_str(), true)),
         "a Windows base must be fully qualified: {:?}",
         input.cwd
     );
@@ -1225,15 +1216,11 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
         // no cwd is read for it.
         Shape::Located if drive_based.is_none() && !needs_base(name, input.windows) => vec![PathBuf::new()],
         Shape::Located => vec![match base {
-            // Either reading counts: `std` knows only the host's grammar (and on Windows, only
-            // letter drives), this module's classifier only the simulated one.
-            Some(cwd) if accepted(cwd, input.windows) => cwd.to_path_buf(),
-            // POSIX: probed as given. The OS reads a relative base against the directory this
-            // process inherited, with no path of it, which is the directory the child reads the
-            // name against (it `chdir`s into `cwd` itself, so the name is not joined to `cwd`
-            // again: the spawn keeps the name, see `Invocation::find`).
-            Some(cwd) if !input.windows => cwd.to_path_buf(),
-            Some(cwd) => unreachable!("a Windows base must be fully qualified: {cwd:?}"),
+            // A relative POSIX base is probed as given: the OS reads it against the directory this
+            // process inherited, with no path of it, which is the directory the child reads the name
+            // against (it `chdir`s into `cwd` itself, so the name is not joined to `cwd` again: the
+            // spawn keeps the name, see `Invocation::find`).
+            Some(cwd) => cwd.to_path_buf(),
             None if !input.windows => PathBuf::new(),
             // A caller that supplies its own base passes `None` only for a name that
             // `needs_base` says needs none. Reading the process cwd here instead would be a second
@@ -1288,7 +1275,7 @@ pub(crate) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
             // directory. This single check is also what keeps the contract every backend relies on:
             // the answer is always absolute, except a POSIX located name, which is read against the
             // inherited directory and is no search.
-            if !accepted(&joined, input.windows) && (input.windows || shape != Shape::Located) {
+            if !is_absolute_name(joined.as_os_str(), input.windows) && (input.windows || shape != Shape::Located) {
                 continue;
             }
             let probed = if made_verbatim {

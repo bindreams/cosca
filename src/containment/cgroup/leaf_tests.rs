@@ -1913,6 +1913,8 @@ fn an_armed_drop_after_a_failed_kill_does_not_write_it_again() {
     assert!(fake.leaf.exists(), "the leaf is left behind");
     let warns = crate::log_capture::records_since(mark, "cgroup.kill failed");
     assert_eq!(warns.len(), 1, "the failed kill is warned once: {warns:?}");
+    let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(warns[0].contains(&refusal), "it says the OS error: {warns:?}");
 }
 
 /// An armed `Drop` after a `cgroup.kill` that landed (`kill_tree()`) waits for that kill's drain and
@@ -2393,9 +2395,6 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_parent_still_removes_the_leaf(#[f
     let (levels, _) = drop_under_a_mount(leaf, parent, name, stdin);
     let removed = !leaf_path.exists();
     let status = member.wait().expect("reap the member");
-    if !removed {
-        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-    }
 
     assert!(removed, "the real leaf must be killed through and removed");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
@@ -2444,10 +2443,9 @@ fn cgroup_an_armed_drop_whose_openat2_is_refused_kills_the_tree_and_reports_the_
         .join()
         .expect("the dropping thread");
         let status = member.wait().expect("reap the member");
+        assert!(leaf_path.exists(), "{errno_name}: the drop cannot remove the leaf");
         // This thread's `openat2` is not filtered.
-        if leaf_path.exists() {
-            crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-        }
+        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
 
         assert_eq!(
             status.signal(),
@@ -3424,30 +3422,31 @@ fn a_gone_leafs_kill_is_the_teardowns_one_write() {
     assert!(warns.is_empty(), "the removal wrote again: {warns:?}");
 }
 
-/// The teardown that makes the `cgroup.kill` write and the one that finds it made word its failure
-/// the same.
+/// The teardown that makes the `cgroup.kill` write and the one that finds it made answer with one
+/// failure, which keeps the write's errno.
 ///
-/// Mutant: the writing path answers with the failure's whole chain, the recorded one with its text.
+/// Mutant: the record keeps the failure without its cause.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_failed_leaf_kill_is_worded_the_same_by_the_writer_and_by_a_later_teardown() {
+fn a_failed_leaf_kill_is_answered_the_same_to_the_writer_and_to_a_later_teardown() {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-kill-wording");
     std::fs::create_dir(&leaf_path).expect("create the leaf");
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(leaf_path);
     let _write_fails = crate::containment::cgroup::fault::fail_next_kill_write();
 
-    let written = leaf.kill_unless_written();
-    let found = leaf.kill_unless_written();
+    let written = leaf.kill_unless_written().expect_err("the write is refused");
+    let found = leaf.kill_unless_written().expect_err("the refusal is final");
 
-    assert_eq!(written, Err(std::io::Error::from_raw_os_error(libc::EIO).to_string()));
-    assert_eq!(found, written);
+    assert_eq!(crate::error::first_os_code(&written), Some(libc::EIO), "{written:?}");
+    assert!(std::sync::Arc::ptr_eq(&written, &found), "{written:?} / {found:?}");
 }
 
 /// A failed `cgroup.kill` of an abandoned spawn is warned once when the `rmdir` then succeeds: the
 /// removal reports nothing, so the abandonment's one warn carries it.
 ///
-/// Mutant: the failed kill is logged at `debug` and the successful removal says nothing.
+/// Mutants: the failed kill is logged at `debug` and the successful removal says nothing; the warn leaves the OS
+/// error out.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn an_abandoned_spawns_failed_leaf_kill_is_warned_when_the_removal_succeeds() {
@@ -3466,6 +3465,8 @@ fn an_abandoned_spawns_failed_leaf_kill_is_warned_when_the_removal_succeeds() {
     assert!(!leaf_path.exists(), "the leaf is removed");
     let warns = crate::log_capture::records_since_on_current_thread(mark, "cgroup.kill failed");
     assert_eq!(warns.len(), 1, "the failed kill is warned once: {warns:?}");
+    let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(warns[0].1.contains(&refusal), "it says the OS error: {warns:?}");
 }
 
 /// A spawn abandoned with no report recorded cannot tell whether its child forked, but a child with

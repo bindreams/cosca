@@ -1,11 +1,6 @@
-//! A REAL Windows ACL proof for what [`search`] does at a candidate it cannot examine.
-//!
-//! `src/lookup_base_tests.rs` has Unix-side tests that simulate the Windows grammar
-//! (`windows: true`) on a Unix HOST, using a directory this process is denied read access to —
-//! useful for pinning what each [`ErrorPolicy`] does, but not a real Windows `ERROR_ACCESS_DENIED`
-//! (raw code 5) from a real Windows ACL, since they do not run on a Windows host. This file is
-//! that: it builds an actual deny ACE with the Win32 Authorization APIs and checks the policies
-//! against it.
+//! What each [`ErrorPolicy`] does, on the Windows grammar, at a candidate [`search`] cannot examine:
+//! a real `ERROR_ACCESS_DENIED` (raw code 5) from a deny ACE built with the Win32 Authorization APIs.
+//! `src/lookup_base_tests.rs` covers the POSIX grammar.
 //!
 //! # Where the deny ACE has to sit
 //!
