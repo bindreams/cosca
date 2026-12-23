@@ -543,16 +543,28 @@ pub fn escape_report_field(value: &str) -> String {
     out
 }
 
-/// Read exactly the one report line a `report-console-identity` child writes before it blocks. A
-/// child that panicked after connecting reaches us as EOF (an empty line), which fails the
-/// caller's field lookup loudly instead of hanging.
+/// Read the one report line a testbin mode writes before it blocks. Panics if the report is lost, as when
+/// the writer panics after connecting.
 #[cfg(windows)]
 pub fn read_report_line(sock: &TcpStream) -> String {
+    try_read_report_line(sock).expect("read report line")
+}
+
+/// [`read_report_line`] that returns its failure instead of panicking. A connection that ends before the line's
+/// `\n` is [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof).
+#[cfg(windows)]
+pub fn try_read_report_line(sock: &TcpStream) -> std::io::Result<String> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(sock.try_clone().expect("clone report socket"));
     let mut line = String::new();
-    reader.read_line(&mut line).expect("read report line");
-    line
+    reader.read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("the report was lost: the connection closed after {line:?}, before a whole line"),
+        ));
+    }
+    Ok(line)
 }
 
 /// Point a tree root's stdout/stderr at null. Its descendants inherit them, and a descendant that

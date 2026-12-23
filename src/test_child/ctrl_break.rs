@@ -500,7 +500,7 @@ pub(crate) fn drive_reporter(test: &str, addr_env: &str, configure: impl FnOnce(
 }
 
 /// [`drive_reporter`] for a reporter started on the desktop `desktop` of this process's window station
-/// ([`Desktop`](super::desktop::Desktop)), so a window it or its members open is not on the screen.
+/// ([`Desktop`](super::desktop::Desktop), which says what stays off the screen).
 /// [`Command`](crate::Command) has no desktop setter and production code does not grow one for a test, so
 /// the reporter is started with `CreateProcessW`.
 pub(crate) fn drive_reporter_on_desktop(test: &str, addr_env: &str, desktop: &str) {

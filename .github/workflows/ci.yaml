@@ -192,8 +192,13 @@ jobs:
       - name: Build tests
         run: cargo nextest run --locked --no-run --target ${{ matrix.target }} --profile ci
 
+      # The `DEFAULT_TERMINAL` group's `new_console()` tests may open terminal windows. A CI runner is the sandbox, so
+      # every step that runs them consents. Only Windows has such tests.
       - name: Run tests
         timeout-minutes: 10
+        env: &default_terminal
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
         run: ${{ matrix.nextest }} tests cargo nextest run --locked --target ${{ matrix.target }}
 
       # The Windows tests that map a drive letter (`DefineDosDeviceW`, visible to the whole logon
@@ -218,6 +223,9 @@ jobs:
         env:
           COSCA_TEST_CTRL_PROXY: "1"
           COSCA_TEST_CTRL_PROXY_CONSENT: "1"
+          # One of these tests is in the `DEFAULT_TERMINAL` group too.
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
           SKULD_LABELS: ctrl_proxy
         run: >-
           ${{ matrix.nextest }} ctrl-proxy
@@ -233,6 +241,9 @@ jobs:
         env:
           COSCA_TEST_WM_CLOSE: "1"
           COSCA_TEST_WM_CLOSE_CONSENT: "1"
+          # One of these tests is in the `DEFAULT_TERMINAL` group too.
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
           SKULD_LABELS: wm_close
         run: >-
           ${{ matrix.nextest }} wm-close
@@ -245,6 +256,7 @@ jobs:
 
       - name: Run tests (pty feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} pty cargo nextest run --locked --features pty --target ${{ matrix.target }}
 
 
@@ -253,6 +265,7 @@ jobs:
 
       - name: Run tests (tokio feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} tokio cargo nextest run --locked --features tokio --target ${{ matrix.target }}
 
       # The `TRACER` group attaches a tracer to the tests' own children, as a debugger would; a CI
@@ -275,6 +288,7 @@ jobs:
 
       - name: Run tests (serde feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} serde cargo nextest run --locked --features serde --target ${{ matrix.target }}
 
       # The steps above run the root package only.

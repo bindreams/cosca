@@ -17,7 +17,7 @@ use crate::test_child::ctrl_break::{
     report_done, spawn_member, spawn_uncontained_member, Handler, STATUS_CONTROL_C_EXIT,
 };
 use crate::test_child::desktop::Desktop;
-use crate::test_groups::{ctrl_proxy, Group};
+use crate::test_groups::{ctrl_proxy, default_terminal, Group};
 use crate::ContainMode;
 
 /// The call on `child`, which only the break ends: the root's status once the call has ended it, with
@@ -156,12 +156,14 @@ const NEW_CONSOLE_TEST: &str = "child::graceful::ctrl_break_proxy_tests::fixture
 const NEW_CONSOLE_ADDR_ENV: &str = "COSCA_FIXTURE_NEW_CONSOLE_DEFAULT_ADDR";
 
 /// A contained root with `new_console()` is stopped by the default through the proxy, in every call, as a
-/// `no_window()` one is: its console is not ours, and the group it leads is in that console. The root and
-/// its console window are on a desktop made for the test, which is not on the screen: the checks run in a
-/// reporter started there. Mutant: the default sends the direct break for a child that leads a group (the
-/// record is a direct send, and the root, which no group of ours reaches, is not ended).
+/// `no_window()` one is: its console is not ours, and the group it leads is in that console. The checks run
+/// in a reporter on a desktop made for the test. Mutant: the default sends the direct break for a child that leads a
+/// group (the record is a direct send, and the root, which no group of ours reaches, is not ended).
 #[skuld::test]
-fn a_new_console_contained_root_is_stopped_through_the_proxy(#[fixture(ctrl_proxy)] _group: &Group) {
+fn a_new_console_contained_root_is_stopped_through_the_proxy(
+    #[fixture(ctrl_proxy)] _proxy: &Group,
+    #[fixture(default_terminal)] _terminal: &Group,
+) {
     let name = format!("cosca-test-{}", std::process::id());
     let _desktop = Desktop::create(&name);
     ctrl_break::drive_reporter_on_desktop(NEW_CONSOLE_TEST, NEW_CONSOLE_ADDR_ENV, &name);

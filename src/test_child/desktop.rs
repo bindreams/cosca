@@ -1,6 +1,8 @@
 //! A desktop made for a test. Only the input desktop is on the screen, so a window a process opens on
-//! another desktop of this window station is never seen. A `new_console()` child gets a visible window
-//! and `Command` has no show-state setter, so a test that starts one starts it on such a desktop.
+//! another desktop of this window station is not seen. The exception is a console that Windows hands to
+//! a default terminal such as Windows Terminal, whose window is on the input desktop. `Command` has no show-state
+//! setter, so a test that starts a `new_console()` child starts it on such a desktop, which hides the window only
+//! where no default terminal takes it.
 
 use std::ffi::c_void;
 

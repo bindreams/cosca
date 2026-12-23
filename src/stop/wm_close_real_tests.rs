@@ -38,7 +38,7 @@ use crate::test_child::desktop::Desktop;
 use crate::test_child::over_fake::child_with;
 use crate::test_child::wm_close_gui::{Gui, Mode, Plan};
 use crate::test_child::wm_close_station::{asked_lines, on_an_interactive_station, ROLE as HOST};
-use crate::test_groups::{wm_close, Group};
+use crate::test_groups::{default_terminal, wm_close, Group};
 use crate::test_reexec::SCRUBBED_ENV;
 use crate::test_spawn::console_flags::Console;
 use crate::test_spawn::raw_spawn::{spawn_locked_raw_with, RawOptions, RawStdio};
@@ -129,7 +129,10 @@ fn a_process_with_only_a_hidden_window_is_refused_and_asked_nothing(#[fixture(wm
 /// post to a console window would be `CTRL_CLOSE_EVENT` for every process on the console. Mutant: the class is
 /// not read (the listing holds the console window as an ordinary one).
 #[skuld::test]
-fn a_consoles_window_is_in_the_listing_as_one_and_is_never_asked(#[fixture(wm_close)] _group: &Group) {
+fn a_consoles_window_is_in_the_listing_as_one_and_is_never_asked(
+    #[fixture(wm_close)] _wm_close: &Group,
+    #[fixture(default_terminal)] _terminal: &Group,
+) {
     let gui = Gui::start(&Plan::new(Mode::Console), |_| {});
     let handle: isize = gui
         .startup
