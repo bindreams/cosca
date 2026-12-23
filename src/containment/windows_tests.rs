@@ -2115,7 +2115,7 @@ fn caller_has_console_is_true_under_cargo_test() {
 
 /// The `Err` arm's production, via the fault seam — a live `GetConsoleProcessList` cannot be
 /// made to fail. This exercises the fault-injection scaffolding, not a real API failure; the
-/// consumption side is covered by `invalid_handle_with_a_failed_probe_stays_io`.
+/// consumption side is covered by `a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone`.
 #[skuld::test]
 fn console_probe_error_surfaces() {
     super::fault::set_force_console_probe_error(true);
@@ -2190,21 +2190,44 @@ fn terminate_classifies_a_real_no_console_failure() {
     assert!(matches!(e, crate::error::Error::NoConsole { .. }), "got {e:?}");
 }
 
+/// A probe that fails leaves the send's failure as it is, whatever its code. The error returned is the send's, so
+/// only the probe's failure is logged, once.
+///
+/// Mutants: the warn repeats the send's failure; the probe's failure is dropped.
 #[skuld::test]
-fn invalid_handle_with_a_failed_probe_stays_io() {
-    let probe = Err(std::io::Error::from_raw_os_error(87)); // ERROR_INVALID_PARAMETER
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_INVALID_HANDLE), probe);
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+fn a_failed_probe_keeps_the_sends_code_and_is_warned_of_alone() {
+    const PROBE_FAILED: i32 = 87; // ERROR_INVALID_PARAMETER
+    crate::log_capture::install();
+    for sent in [ERROR_INVALID_HANDLE, ERROR_ACCESS_DENIED] {
+        let mark = crate::log_capture::mark();
+        let e = super::classify_ctrl_event_failure(4242, io_err(sent), Err(io_err(PROBE_FAILED)));
+        assert!(
+            matches!(&e, crate::error::Error::Io(e) if e.raw_os_error() == Some(sent)),
+            "{sent}: got {e:?}"
+        );
+        let records = crate::log_capture::records_since_on_current_thread(mark, "");
+        assert!(
+            matches!(records.as_slice(), [(log::Level::Warn, text)]
+                if text.contains("4242")
+                    && text.contains(&format!("os error {PROBE_FAILED}"))
+                    && text.contains("whether this process has a console")
+                    && !text.contains("CTRL_BREAK")),
+            "{sent}: {records:?}"
+        );
+    }
 }
 
+/// Mutant: a returned failure is warned of.
 #[skuld::test]
 fn a_different_failure_code_stays_io_whatever_the_probe_says() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     for console in [Ok(true), Ok(false)] {
         let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), console);
         assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
     }
-    let e = super::classify_ctrl_event_failure(1, io_err(ERROR_ACCESS_DENIED), Err(io_err(87)));
-    assert!(matches!(e, crate::error::Error::Io(_)), "got {e:?}");
+    let records = crate::log_capture::records_since_on_current_thread(mark, "");
+    assert!(records.is_empty(), "{records:?}");
 }
 
 // The console facts the creation-flag word settles, one test per row. Nine inputs, three distinct
