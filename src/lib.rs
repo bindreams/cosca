@@ -500,6 +500,11 @@ mod shim_env_hooks;
 #[path = "../testbin/proxy_fixture.rs"]
 mod proxy_fixture;
 
+/// Shared with the testbins; the proxy's tests use it.
+#[cfg(all(test, windows))]
+#[path = "../testbin/ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
+
 #[cfg(test)]
 fn main() {
     // This binary is also the elevation shim in the shim's end-to-end tests: a process started with

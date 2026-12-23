@@ -35,6 +35,11 @@ use env_names::{GC_PID_ADDR_ENV, TESTBIN_MODE_ENV};
 #[path = "console_identity.rs"]
 mod console_identity;
 
+/// Read by `console_identity`.
+#[cfg(windows)]
+#[path = "ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
+
 /// The death-watched accept shared with `tests/`: a plain `accept()` on a child's ack socket would
 /// hang forever if that child died before connecting.
 #[cfg(windows)]
