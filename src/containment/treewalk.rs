@@ -291,8 +291,8 @@ pub(crate) enum KillOutcome {
 impl KillOutcome {
     /// What `sent`, the answer of the one send to a process held by identity, achieved. The one
     /// reading of a send's answer for every per-member send of a walk and of a group's resend. A
-    /// refusal is the OS's own error, as `Process::kill` gives it. Already gone (`ESRCH`, or exited
-    /// when the call came) is success.
+    /// refusal is the OS's own error, as `Process::kill` gives it. Already gone (`ESRCH`), or its
+    /// exit begun when the call came, is success.
     pub(crate) fn of(sent: Result<Sent, Error>) -> KillOutcome {
         match sent {
             Ok(Sent::Delivered) => KillOutcome::Terminated,
@@ -791,7 +791,8 @@ pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId, signal: Sig) 
 }
 
 /// Terminate `id` through a handle opened by identity ([`open_by_identity`]). Already gone
-/// (unresolvable, or exiting when the call came) is success. Best-effort.
+/// (unresolvable) is success, and so is an exit begun when the call came ([`KillOutcome::Exited`]).
+/// Best-effort.
 #[cfg(windows)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcome {
     kill_opened(id, open_by_identity(kernel, id), Sig::Kill)
@@ -1572,3 +1573,7 @@ mod treewalk_blind_tests;
 #[cfg(all(test, windows))]
 #[path = "treewalk_failed_list_tests.rs"]
 mod treewalk_failed_list_tests;
+
+#[cfg(all(test, windows))]
+#[path = "treewalk_exit_begun_tests.rs"]
+mod treewalk_exit_begun_tests;

@@ -1615,13 +1615,15 @@ fn kill_by_identity_spares_a_stale_identity_and_kills_a_matching_one() {
 }
 
 /// A member that exits between `kill_by_identity`'s identity check and its `TerminateProcess`
-/// is gone, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
+/// is `Exited`, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
 /// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `NotAttempted` unconditionally.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
+fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone),
+        crate::test_own_process::test_path!(
+            kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_exited
+        ),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1639,20 +1641,20 @@ fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
 
     let outcome = super::kill_by_identity(&crate::identity::HostKernel, id);
     assert!(
-        matches!(outcome, super::KillOutcome::AlreadyGone),
+        matches!(outcome, super::KillOutcome::Exited),
         "a member that exited before the terminate has nothing left to kill: {outcome:?}"
     );
     assert!(!child.is_running(), "precondition: the hook ended the member");
 }
 
-/// A member whose exit is under way but not yet signalled is gone, not a failed kill, and
-/// `hard_kill` stays complete.
+/// A member whose exit is under way but not yet signalled is `Exited`, not a failed kill, so that
+/// `hard_kill` stays complete and waits for it.
 ///
-/// Mutant: a refusal is gone only once the process reads signalled, so this one warns and answers
+/// Mutant: a refusal is `Exited` only once the process reads signalled, so this one warns and answers
 /// `NotAttempted`.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone() {
+fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_exited() {
     use std::os::windows::io::AsRawHandle;
     let child = crate::test_child::spawn_more_blocker();
     let id = crate::identity::windows_identity_from_handle_result(
@@ -1669,7 +1671,7 @@ fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone()
         kernel.all_rows_taken(),
         "the kill reached TerminateProcess to be refused"
     );
-    assert!(matches!(outcome, super::KillOutcome::AlreadyGone), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::Exited), "{outcome:?}");
 }
 
 /// A walk guards itself by proving its root still holds its pid, so off macOS `kill_tree` and

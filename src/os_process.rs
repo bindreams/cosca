@@ -33,7 +33,8 @@ use std::os::windows::io::BorrowedHandle;
 /// One process, as the OS names it. `Send` so a driver may move it to a blocking thread, and
 /// `Sync` so one open serves a signal and a wait from different threads.
 pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
-    /// Send `sig`. [`Sent::Gone`] when the process is no longer the one opened.
+    /// Send `sig`. [`Sent::Exited`] when its exit has begun or finished and it is still the one opened (macOS,
+    /// Windows), [`Sent::Gone`] when it is no longer the one opened.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
     /// Look at the process once, without blocking. A [`Exit::Running`] look carries what to wait
@@ -226,7 +227,7 @@ pub(crate) fn open_pid_with<'k, K: crate::identity::Kernel + Send + 'k>(
 
 /// Hard-kill the held process. Already gone: `Ok`.
 pub(crate) fn kill(p: &dyn OsProcess) -> Result<(), Error> {
-    // `Gone` and `Delivered` are both success: nothing is left for the caller to do.
+    // `Delivered`, `Exited` and `Gone` are all success: nothing is left for the caller to do.
     p.signal(Sig::Kill).map(|_: Sent| ())
 }
 

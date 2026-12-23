@@ -201,7 +201,7 @@ impl<K: Kernel + Send> OsProcess for WindowsProcess<K> {
         match sig {
             Sig::Kill => match windows_terminate_held(&self.kernel, self.raw(), self.granted) {
                 Termination::Terminated => Ok(Sent::Delivered),
-                Termination::Exited => Ok(Sent::Gone),
+                Termination::Exited => Ok(Sent::Exited),
                 // The caller that goes on to report the refusal warns of it: a refusal warns once.
                 Termination::Failed(e) => {
                     log::debug!(

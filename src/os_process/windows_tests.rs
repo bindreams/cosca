@@ -115,12 +115,12 @@ fn kill_after_exit_is_ok() {
 }
 
 #[skuld::test]
-fn signal_after_exit_is_gone() {
+fn signal_after_exit_is_exited() {
     let (child, _stdin, id) = blocker();
     let p = open(id).unwrap().expect("a live process opens");
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Gone);
+    assert_eq!(p.signal(Sig::Kill).unwrap(), Sent::Exited);
 }
 
 #[skuld::test]

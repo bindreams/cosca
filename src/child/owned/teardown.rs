@@ -5,7 +5,7 @@
 //!
 //! Kill it, then settle it. What the kill answered decides.
 //!
-//! - **Delivered, or found nothing to signal (`Gone`):** the child is dead or dying, so the reap is
+//! - **Delivered, or found its exit begun (`Exited`) or nothing to signal (`Gone`):** the child is dead or dying, so the reap is
 //!   a blocking wait through [`OwnedChild::wait`]. A kill cannot be caught or refused on the way, so
 //!   the wait ends.
 //! - **Failed, whatever the error:** nothing asked the child to exit (an elevated child a plain

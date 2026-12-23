@@ -68,7 +68,8 @@ impl Process {
     /// **`Ok` means every member the walk killed has exited**, and so has the root: the call waits
     /// for each, with no deadline. `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`](crate::Containment::TreeWalk) lists them). On macOS a member whose
-    /// own exit had begun before the walk's read may not be seen either: it needs no kill.
+    /// own exit had begun before the walk's read may not be seen either: it needs no kill. On Windows
+    /// such a member is waited for as a killed one is.
     /// On Linux below 6.9 a member that was killed and reaped, and whose pid was taken again within
     /// its own start tick, is waited for in its successor's place. A member whose exit cannot be observed is
     /// an [`Error::Unassessable`] naming it, returned once the others have been waited for. [`send_kill_tree`](Process::send_kill_tree) only sends.

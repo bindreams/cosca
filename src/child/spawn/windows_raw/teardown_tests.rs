@@ -880,13 +880,13 @@ fn teardown_of_an_exiting_unsignalled_child_reaps_it() {
     );
 }
 
-/// The kill delivered nothing (the exit was under way), so, as on every OS, a failed wait shows
-/// nothing of what became of the child: `Unknown`. One scripted
+/// The kill found the exit under way, which is read as a kill that was delivered: the child is dying,
+/// so a failed wait leaves it `Killed`, its exit not collected. One scripted
 /// answer, so a second wait would be the real one and fail the count.
 ///
-/// Mutants: a failed wait is `Killed` whatever the kill did; the teardown skips its kill.
+/// Mutants: an exit under way is read as a child already gone (`Unknown`); the teardown skips its kill.
 #[skuld::test]
-fn teardown_of_an_exiting_child_with_a_failed_wait_is_unknown() {
+fn teardown_of_an_exiting_child_with_a_failed_wait_is_killed() {
     let owner = Suspended::spawn();
     let kernel = Arc::new(refusing_the_next_terminate());
     let (handle, fake) = handle_over(&owner, Arc::clone(&kernel), |fake| fake.reaps([ReapAnswer::Err(KIND)]));
@@ -902,6 +902,6 @@ fn teardown_of_an_exiting_child_with_a_failed_wait_is_unknown() {
         kernel.all_rows_taken(),
         "the kill reached TerminateProcess to be refused"
     );
-    assert_eq!(torn.fate(), ChildFate::Unknown, "{torn:?}");
+    assert_eq!(torn.fate(), ChildFate::Killed, "{torn:?}");
     assert_eq!(fake.looks(), 1, "the teardown made the wait that failed");
 }

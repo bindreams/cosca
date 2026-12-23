@@ -412,7 +412,7 @@ fn looks_and_a_signal_on_one_process_run_from_two_threads() {
         let killer = scope.spawn(|| p.signal(Sig::Kill));
         assert!(waiter.join().unwrap().unwrap(), "the wait ends when the process exits");
         let sent = killer.join().unwrap().unwrap();
-        assert!(matches!(sent, Sent::Delivered | Sent::Gone), "{sent:?}");
+        assert!(matches!(sent, Sent::Delivered), "{sent:?}");
     });
 }
 

@@ -84,17 +84,21 @@ pub(crate) fn drop_se_debug_privilege(_alone: &Completion) {
 }
 
 /// Gives the live process `pid`, which we created, an empty DACL: no by-pid open of it succeeds
-/// from now on, while a handle already held keeps the rights it was granted. For a test that
+/// from now on ([`restrict_opens_by_pid`]).
+pub(crate) fn deny_every_open_by_pid(pid: u32) {
+    restrict_opens_by_pid(pid, NO_ACE);
+}
+
+/// Lets by-pid opens of the live process `pid`, which we created, have the rights `granted` and no other from
+/// now on, while a handle already held keeps the rights it was granted. For a test that
 /// restricts a child the code under test has already started. The owner may always write the DACL,
 /// so the open for it is the one that is not refused. A token holding `SeDebugPrivilege` enabled
 /// opens it anyway: the caller first runs [`drop_se_debug_privilege`].
-pub(crate) fn deny_every_open_by_pid(pid: u32) {
+pub(crate) fn restrict_opens_by_pid(pid: u32, granted: u32) {
     // SAFETY: a plain open; the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_WRITE_DAC, false, pid) }.expect("OpenProcess(PROCESS_WRITE_DAC)");
-    let mut acl_buf = vec![0u32; 2];
+    let mut acl_buf = own_user_dacl(granted);
     let acl = acl_buf.as_mut_ptr().cast::<ACL>();
-    // SAFETY: `acl_buf` is 8 bytes, DWORD-aligned, and an empty ACL needs only its 8-byte header.
-    unsafe { InitializeAcl(acl, (acl_buf.len() * 4) as u32, ACL_REVISION) }.expect("InitializeAcl");
     let mut sd = SECURITY_DESCRIPTOR::default();
     let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _);
     // SAFETY: `sd` is a stack SECURITY_DESCRIPTOR; 1 is the only defined revision.
@@ -376,30 +380,9 @@ fn spawn_with_ace(alone: &Completion, granted: u32) -> RestrictedChild {
     )
 }
 
-/// Panics on any Win32 failure: a fixture that silently degrades would make its consumers
-/// pass vacuously. Runs `exe` with `args` (`raw_spawn`'s command line, `exe` always quoted). The child
-/// reads a piped stdin whose write end the [`RestrictedChild`] holds, and writes to `NUL`.
-///
-/// `console` is every creation flag but `CREATE_SUSPENDED`, which the spawn adds (`Console::Asked`):
-/// `CREATE_NO_WINDOW` or `DETACHED_PROCESS` for a hidden or absent console; `0` gives the child a
-/// visible console window.
-///
-/// The caller must not hold the spawn lock, which the spawn takes.
-fn spawn_with_ace_running(
-    alone: &Completion,
-    granted: u32,
-    exe: &std::path::Path,
-    args: &[&std::path::Path],
-    console: PROCESS_CREATION_FLAGS,
-) -> RestrictedChild {
-    use std::os::windows::io::AsHandle as _;
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    let null = std::fs::OpenOptions::new().write(true).open("NUL").expect("open NUL");
-
-    // Before the child is created, so no denial assertion can observe a token that still
-    // bypasses DACLs.
-    drop_se_debug_privilege(alone);
-
+/// A DACL that grants our own user SID `granted` and nobody anything else, or, for [`NO_ACE`], an empty one. The
+/// buffer is DWORD-aligned, as an [`ACL`] must be.
+fn own_user_dacl(granted: u32) -> Vec<u32> {
     // Our own user SID, from our own token. `token` is a real handle — closed below.
     let mut token = HANDLE::default();
     // SAFETY: GetCurrentProcess returns a pseudo-handle needing no close.
@@ -424,8 +407,7 @@ fn spawn_with_ace_running(
     unsafe { CloseHandle(token) }.expect("CloseHandle(process token)");
     info.expect("GetTokenInformation(TokenUser)");
     // SAFETY: the kernel wrote a TOKEN_USER at the head of an 8-aligned buffer, and
-    // `sid_buf` outlives every use of `sid` (dropped at the end of this function, after
-    // CreateProcessW).
+    // `sid_buf` outlives every use of `sid`: the ACE holds a copy.
     let sid = unsafe { (*sid_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
 
     // A DACL with ONE allow-ACE: everything it does not name is denied. u32-backed so the
@@ -438,6 +420,35 @@ fn spawn_with_ace_running(
         // SAFETY: `acl` is initialized above; `sid` is a valid SID owned by `sid_buf`.
         unsafe { AddAccessAllowedAce(acl, ACL_REVISION, granted, sid) }.expect("AddAccessAllowedAce");
     }
+    acl_buf
+}
+
+/// Panics on any Win32 failure: a fixture that silently degrades would make its consumers
+/// pass vacuously. Runs `exe` with `args` (`raw_spawn`'s command line, `exe` always quoted). The child
+/// reads a piped stdin whose write end the [`RestrictedChild`] holds, and writes to `NUL`.
+///
+/// `console` is every creation flag but `CREATE_SUSPENDED`, which the spawn adds (`Console::Asked`):
+/// `CREATE_NO_WINDOW` or `DETACHED_PROCESS` for a hidden or absent console; `0` gives the child a
+/// visible console window.
+///
+/// The caller must not hold the spawn lock, which the spawn takes.
+fn spawn_with_ace_running(
+    alone: &Completion,
+    granted: u32,
+    exe: &std::path::Path,
+    args: &[&std::path::Path],
+    console: PROCESS_CREATION_FLAGS,
+) -> RestrictedChild {
+    use std::os::windows::io::AsHandle as _;
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    let null = std::fs::OpenOptions::new().write(true).open("NUL").expect("open NUL");
+
+    // Before the child is created, so no denial assertion can observe a token that still
+    // bypasses DACLs.
+    drop_se_debug_privilege(alone);
+
+    let mut acl_buf = own_user_dacl(granted);
+    let acl = acl_buf.as_mut_ptr().cast::<ACL>();
 
     let mut sd = SECURITY_DESCRIPTOR::default();
     let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _);

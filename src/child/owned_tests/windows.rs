@@ -35,7 +35,7 @@ fn an_exit_seen_on_the_handle_is_cached() {
     assert!(b.owned.exit_seen());
 }
 
-/// A kill the OS refuses because the process is already exiting is `Gone`, and the kill makes no
+/// A kill the OS refuses because the process is already exiting is `Exited`, and the kill makes no
 /// look at the exit, let alone a wait for it. The child is released before the kill, so a kill that
 /// waited would fail the count, not hang.
 ///
@@ -50,7 +50,7 @@ fn kill_never_waits() {
     drop(stdin);
     assert_eq!(
         child.signal(Sig::Kill).expect("a refusal under way is no error"),
-        Sent::Gone
+        Sent::Exited
     );
     assert!(
         kernel.all_rows_taken(),

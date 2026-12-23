@@ -46,7 +46,7 @@ pub(crate) fn refusal() -> String {
 pub(crate) enum Kill {
     /// A signal reached the child.
     Delivered,
-    /// The child's exit had begun (macOS): nothing was delivered, and the kill is read as one that
+    /// The child's exit had begun (macOS, Windows): nothing was delivered, and the kill is read as one that
     /// was, the exit being what it asked for.
     Exited,
     /// The child was already gone: nothing to signal, and none reached it.

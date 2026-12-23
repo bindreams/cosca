@@ -584,7 +584,8 @@ impl Child {
     /// merely a fired exit edge, so [`ProcessId::is_alive`](crate::identity::ProcessId::is_alive) never reads
     /// `Alive` for a member afterwards. What it waits on is what its mechanism's
     /// kill reached: a member forked after the kill's listing is not seen. On macOS one already
-    /// exiting at that listing may not be seen either; it needs no kill. On a cgroup leaf, a
+    /// exiting at that listing may not be seen either; it needs no kill. On Windows a tree walk's
+    /// member whose exit has begun is waited for as a killed one is. On a cgroup leaf, a
     /// member another process moves across the leaf's boundary while the call runs is a stated
     /// limit, in both directions. A member found outside the leaf after the kill is taken to have
     /// left before it, so one moved out after the kill reached it is not waited for, though it was
