@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::child::spawn::fault::{self, SpawnPoint};
-use crate::child::spawn::unique_report;
 use crate::error::Error;
 use crate::identity::{short_info, FakeKernel, HostKernel, Kernel, UniqInfo, UniqRead, LAUNCHD};
 
@@ -47,27 +46,6 @@ pub(crate) fn end_unsignalled_and_reap(pid: u32) {
         libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGUSR1,
         "something other than the test signalled the child before it did: status {status:#x}"
     );
-}
-
-/// The argv of a program that writes `ran` to its stdout if it runs.
-pub(crate) const RAN_ARGV: [&str; 2] = ["/bin/echo", "ran"];
-
-/// A stdout for [`RAN_ARGV`], and the read end of the pipe it writes to.
-pub(crate) fn ran_marker() -> (crate::stdio::Stdio, std::io::PipeReader) {
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    let stdout = crate::stdio::Stdio::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
-    (stdout, reader)
-}
-
-/// Asserts the program of `cmd` did not run: nothing is on `reader` once every copy of the write end
-/// has closed. `cmd` is dropped first, since it holds one. A program that ran writes and exits, so
-/// the read ends.
-pub(crate) fn assert_program_did_not_run(cmd: impl Sized, mut reader: std::io::PipeReader) {
-    use std::io::Read;
-    drop(cmd);
-    let mut out = String::new();
-    reader.read_to_string(&mut out).expect("read the marker pipe");
-    assert!(out.is_empty(), "the program ran: {out:?}");
 }
 
 pub(crate) fn vanished(err: &Error) -> bool {
@@ -460,57 +438,6 @@ fn macos_resolve_identity_keys_the_child_by_its_report_and_reads_only_its_peek()
     _ = owned.wait(None);
 }
 
-/// The child's own read is refused (forced inside the child): the hook fails before `exec`, so the
-/// spawn is `Unassessable` and the program did not run.
-///
-/// Mutant: the hook execs anyway (the spawn still reports the refusal, but a child is left running).
-#[skuld::test]
-fn macos_sync_spawn_childs_own_read_refused_is_unassessable_and_the_program_does_not_run() {
-    let (stdout, reader) = ran_marker();
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(RAN_ARGV);
-    cmd.stdout(stdout).expect("set stdout");
-    let _forced = unique_report::seams::force_child_read_errno(libc::EPERM);
-    let err =
-        crate::child::spawn::failure::expect_not_started(cmd.spawn().expect_err("a refused own read fails the spawn"));
-    assert!(
-        matches!(err, Error::Unassessable { .. }),
-        "a refusal is Unassessable, not a vanish: {err:?}"
-    );
-    assert_program_did_not_run(cmd, reader);
-}
-
-// A child killed before it reports =====
-
-/// A child killed by a signal before it reports makes std return `Ok`; the spawn must say the child
-/// died before exec, with no made-up errno, and must not claim it is left running.
-///
-/// Mutant: a missing report is read as an errno, so the spawn fails `Unassessable` and warns that
-/// the child is left running.
-#[skuld::test]
-fn macos_sync_spawn_of_a_child_killed_before_its_report_says_it_died_before_exec() {
-    crate::log_capture::install();
-    let (mut cmd, _writer) = sync_blocker();
-    let _forced = unique_report::seams::force_child_killed_before_report();
-    let mark = crate::log_capture::mark();
-    let err = crate::child::spawn::failure::expect_not_started(
-        cmd.spawn().expect_err("a child that never reported cannot be adopted"),
-    );
-    let Error::Io(e) = &err else {
-        panic!("a child that died before exec is an io error, not a refusal: {err:?}")
-    };
-    assert!(e.to_string().contains("died before exec"), "{e}");
-    assert_eq!(e.raw_os_error(), None, "no errno is made up");
-    assert!(
-        crate::log_capture::contains_since(mark, "died before exec; nothing is signalled or waited on by pid"),
-        "a dead child is abandoned as a corpse"
-    );
-    assert!(
-        !crate::log_capture::contains_since(mark, "may still be running"),
-        "a dead child is not reported as possibly running"
-    );
-}
-
 /// The id the spawn adopts is the unique id of the live child: a kill passes the id check, and is
 /// sent. The blocker is released only after the kill, so a kill that sent nothing exits `0`.
 ///
@@ -528,41 +455,6 @@ fn macos_sync_spawn_adopts_the_live_childs_own_unique_id() {
     drop(sent);
     drop(writer);
     child.wait().expect("reap the killed child");
-}
-
-/// A spawn that fails before its hook reports (here the hook itself fails) keeps std's own error:
-/// the report is missing, and it is not the child's refusal.
-///
-/// Mutant: a missing report on a failed spawn is mapped to the refusal.
-#[skuld::test]
-fn macos_sync_spawn_failing_before_the_report_keeps_stds_error() {
-    let (mut cmd, _writer) = sync_blocker();
-    let _forced = unique_report::seams::force_hook_failure_before_report(libc::ENOENT);
-    let err = crate::child::spawn::failure::expect_not_started(cmd.spawn().expect_err("the hook fails the spawn"));
-    assert!(
-        matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::ENOENT)),
-        "std's error stays: {err:?}"
-    );
-}
-
-/// The spawn consults the child's report before it attaches the containment: a child that died
-/// before exec is that, whatever the attach would have said of its pid (with `SIGCHLD` ignored the
-/// tree-walk attach finds the zombie gone).
-///
-/// Mutant: the spawn attaches first, so the forced attach failure is the error.
-#[skuld::test]
-fn macos_sync_spawn_consults_the_report_before_attaching() {
-    let (mut cmd, _writer) = sync_blocker();
-    let _killed = unique_report::seams::force_child_killed_before_report();
-    fault::set_force_attach_failure(true);
-    let err = crate::child::spawn::failure::expect_not_started(
-        cmd.spawn().expect_err("a child that never reported cannot be adopted"),
-    );
-    fault::set_force_attach_failure(false);
-    assert!(
-        matches!(&err, Error::Io(e) if e.to_string().contains("died before exec")),
-        "the report decides before the attach does: {err:?}"
-    );
 }
 
 // The attach =====
@@ -701,394 +593,15 @@ fn macos_treewalk_attach_reads_nothing_by_pid() {
     );
 }
 
-const REFUSED_KQUEUE_MARKER: &str = "COSCA_TESTCFG_SPAWN_KQUEUE";
-// The case a fixture re-exec runs; the tests of one case ignore it.
-const REFUSED_KQUEUE_CASE_ENV: &str = "COSCA_TESTCFG_SPAWN_KQUEUE_CASE";
-
-/// The spawn's stated limit: a child whose exit watch cannot be armed (the kqueue is refused,
-/// `EMFILE`) has no box. The spawn sends it `SIGKILL` through its unique id, says in a `warn` that it
-/// has no handle and is not reaped, and fails with the refusal; the zombie stays until this process
-/// reaps it. The descriptor limit is lowered right before the spawn builds its `MacosChild`, once the
-/// spawn has closed every descriptor it held for the report, so the first kqueue the box makes is
-/// refused; it is process-wide, so the case runs in a fresh re-exec.
-///
-/// Mutants: the child is left running (it exits cleanly of its stdin's EOF below); the warn is
-/// dropped or does not say the tree is not killed; the error is not the refusal.
-#[skuld::test]
-fn macos_a_spawn_whose_kqueue_is_refused_kills_the_child_by_its_unique_id_and_says_so() {
-    if !crate::test_child::is_marked_fixture_reexec(REFUSED_KQUEUE_MARKER) {
-        crate::test_child::run_fixture_case(
-            crate::test_child::fixture_path!(
-                macos_a_spawn_whose_kqueue_is_refused_kills_the_child_by_its_unique_id_and_says_so
-            ),
-            REFUSED_KQUEUE_MARKER,
-            REFUSED_KQUEUE_CASE_ENV,
-            "",
-        );
-        return;
-    }
-    let (cmd, writer) = sync_blocker();
-    let refused = refused_kqueue_spawn(cmd, || (), writer, Refusing::KILLS);
-    assert!(refused.warn.contains("its tree was not killed"), "{}", refused.warn);
-}
-
-/// The same limit for a contained child with a marker: the spawn also sweeps the marker's holders, by
-/// the marker alone, so a descendant that holds it dies, and the warn says that the rest of the tree
-/// was not killed.
-///
-/// Mutants: the marker's holders are not swept (the descendant survives); the warn says nothing of
-/// the sweep.
-#[skuld::test]
-fn macos_a_spawn_whose_kqueue_is_refused_sweeps_the_marker_holders_of_its_tree() {
-    if !crate::test_child::is_marked_fixture_reexec(REFUSED_KQUEUE_MARKER) {
-        crate::test_child::run_fixture_case(
-            crate::test_child::fixture_path!(
-                macos_a_spawn_whose_kqueue_is_refused_sweeps_the_marker_holders_of_its_tree
-            ),
-            REFUSED_KQUEUE_MARKER,
-            REFUSED_KQUEUE_CASE_ENV,
-            "",
-        );
-        return;
-    }
-    let (cmd, tree) = tree_spawn();
-    // The grandchild runs, so it holds the marker, before the limit is lowered.
-    let refused = refused_kqueue_spawn(cmd, await_grandchild_before(&tree), (), Refusing::KILLS);
-    let tree = tree.borrow_mut().take().expect("the tree");
-    assert!(!tree.grandchild_survived(), "the marker's holders are swept");
-    assert!(
-        refused.warn.contains("its marker's holders were killed") && refused.warn.contains("the rest of its tree"),
-        "{}",
-        refused.warn
-    );
-}
-
-/// The cases of [`macos_a_spawn_whose_kqueue_is_refused_ends_the_child_as_the_limit_states`], one per
-/// fresh re-exec: the descriptor limit is process-wide.
-const REFUSED_KQUEUE_CASES: [&str; 5] = [
-    "front",
-    "late",
-    "kill refused",
-    "kill finds it gone",
-    "holders sweep fails",
-];
-
-/// Each way the stated limit's child ends, in fate, cause, `cleanup` and warn: an elevation front is
-/// sent nothing and its marker is not swept; a child whose id came late is the late report's error,
-/// with the refusal in `cleanup`, and is worded as late; a kill the kernel refuses leaves the child
-/// `Running` with the refusal in `cleanup`; a kill that finds the child gone is `Gone` and sent
-/// nothing; a holders' sweep that fails leaves its failure in `cleanup` and says so.
-///
-/// Mutants: a front is killed or its marker swept; the late child is worded as an unlate one, or its
-/// refusal is the cause; a refused kill is answered `Killed` or left out of `cleanup`; `Gone` is
-/// answered `Killed`; a failed holders' sweep is answered as a clean one.
-#[skuld::test]
-fn macos_a_spawn_whose_kqueue_is_refused_ends_the_child_as_the_limit_states() {
-    if !crate::test_child::is_marked_fixture_reexec(REFUSED_KQUEUE_MARKER) {
-        for case in REFUSED_KQUEUE_CASES {
-            crate::test_child::run_fixture_case(
-                crate::test_child::fixture_path!(
-                    macos_a_spawn_whose_kqueue_is_refused_ends_the_child_as_the_limit_states
-                ),
-                REFUSED_KQUEUE_MARKER,
-                REFUSED_KQUEUE_CASE_ENV,
-                case,
-            );
-        }
-        return;
-    }
-    let case = std::env::var(REFUSED_KQUEUE_CASE_ENV).expect("the re-exec names its case");
-    match case.as_str() {
-        "front" => refused_kqueue_of_a_front(),
-        "late" => refused_kqueue_of_a_late_child(),
-        "kill refused" => refused_kqueue_whose_kill_is_refused(),
-        "kill finds it gone" => refused_kqueue_whose_kill_finds_the_child_gone(),
-        "holders sweep fails" => refused_kqueue_whose_holders_sweep_fails(),
-        other => panic!("no case {other:?}"),
-    }
-}
-
-/// The text of each of `errors`, as [`crate::error::said`] has it.
-fn said_of(errors: &[&Error]) -> Vec<String> {
-    errors.iter().map(|e| crate::error::said(*e)).collect()
-}
-
-fn refused_kqueue_of_a_front() {
-    let (mut cmd, tree) = tree_spawn();
-    cmd.set_elevation_report(crate::child::front_kill_tests::sudo_report());
-    let refused = refused_kqueue_spawn(cmd, await_grandchild_before(&tree), (), Refusing::SENDS_NOTHING);
-    // The root was sent nothing, and its marker was not swept: the grandchild lives to say so.
-    let tree = tree.borrow_mut().take().expect("the tree");
-    assert!(tree.grandchild_survived(), "a front's marker is not swept");
-    assert_eq!(refused.fate(), crate::error::ChildFate::Running { id: None });
-    assert!(
-        refused
-            .warn
-            .contains("it is an elevation front, so nothing was sent to it")
-            && refused.warn.contains("its tree was not killed"),
-        "{}",
-        refused.warn
-    );
-    assert!(
-        refused.detail().is_some_and(|detail| detail.contains("left unreaped")),
-        "{:?}",
-        refused.detail()
-    );
-    assert_eq!(said_of(&refused.cleanup()), Vec::<String>::new());
-}
-
-fn refused_kqueue_of_a_late_child() {
-    let (cmd, tree) = tree_spawn();
-    let how = Refusing {
-        late: true,
-        killed: true,
-        kill_read: None,
-        listing_fails: false,
-    };
-    let refused = refused_kqueue_spawn(cmd, await_grandchild_before(&tree), (), how);
-    let tree = tree.borrow_mut().take().expect("the tree");
-    assert!(!tree.grandchild_survived(), "the marker's holders are swept");
-    // The cause is the late report's, not the refusal, which is the teardown's one failure.
-    assert!(
-        crate::error::said(refused.cause()).contains("exec cannot be confirmed"),
-        "{:?}",
-        refused.cause()
-    );
-    assert_eq!(refused.cleanup().len(), 1, "{:?}", refused.cleanup());
-    assert!(
-        refused.warn.contains("descriptors 0 to 2 were closed")
-            && refused.warn.contains(", and its exit could not be watched")
-            && refused.warn.contains("its marker's holders were killed"),
-        "{}",
-        refused.warn
-    );
-}
-
-fn refused_kqueue_whose_kill_is_refused() {
-    let (cmd, writer) = sync_blocker();
-    let how = Refusing {
-        kill_read: Some(REFUSED_KILL_READ),
-        ..Refusing::SENDS_NOTHING
-    };
-    let refused = refused_kqueue_spawn(cmd, || (), writer, how);
-    assert_eq!(refused.fate(), crate::error::ChildFate::Running { id: None });
-    assert!(refused.warn.contains("it could not be killed"), "{}", refused.warn);
-    let cleanup = said_of(&refused.cleanup());
-    assert!(
-        cleanup.len() == 1 && cleanup[0].contains("killing the child"),
-        "the refused kill is the teardown's one failure: {cleanup:?}"
-    );
-}
-
-fn refused_kqueue_whose_kill_finds_the_child_gone() {
-    let (cmd, writer) = sync_blocker();
-    let how = Refusing {
-        kill_read: Some(UniqRead::Gone),
-        ..Refusing::SENDS_NOTHING
-    };
-    let refused = refused_kqueue_spawn(cmd, || (), writer, how);
-    assert_eq!(refused.fate(), crate::error::ChildFate::Gone);
-    assert!(
-        refused
-            .warn
-            .contains("it was gone, or its pid names another process, so nothing was sent"),
-        "{}",
-        refused.warn
-    );
-    assert_eq!(said_of(&refused.cleanup()), Vec::<String>::new());
-}
-
-fn refused_kqueue_whose_holders_sweep_fails() {
-    let (cmd, tree) = tree_spawn();
-    let awaited = await_grandchild_before(&tree);
-    // The marker has no root, so its sweep takes one pass, which is blind.
-    let how = Refusing {
-        listing_fails: true,
-        ..Refusing::KILLS
-    };
-    let refused = refused_kqueue_spawn(cmd, awaited, (), how);
-    // Released whatever the blind sweep did to it.
-    _ = tree.borrow_mut().take().expect("the tree").grandchild_survived();
-    assert!(
-        refused.warn.contains("its marker's holders were not all killed")
-            && refused.warn.contains("and the rest of its tree was not"),
-        "{}",
-        refused.warn
-    );
-    let cleanup = said_of(&refused.cleanup());
-    assert!(
-        cleanup.len() == 1 && cleanup[0].contains("unreadable on at least one pass"),
-        "the failed sweep is the teardown's one failure: {cleanup:?}"
-    );
-}
-
-/// What a refused-kqueue case arranges besides the lowered limit, and expects of the spawn.
-#[derive(Clone, Copy)]
-struct Refusing {
-    /// The child's unique id comes late, as when std's spawn returns before the child's report.
-    late: bool,
-    /// The spawn kills the child through its unique id; otherwise it sends the child nothing.
-    killed: bool,
-    /// What the kill's id read of the child answers, a row of the spawn's kernel stated once the
-    /// child exists; `None`: the host's.
-    kill_read: Option<UniqRead>,
-    /// The spawn's one pid listing fails, a row of the spawn's kernel: its marker's sweep is blind.
-    listing_fails: bool,
-}
-
-impl Refusing {
-    const KILLS: Refusing = Refusing {
-        late: false,
-        killed: true,
-        kill_read: None,
-        listing_fails: false,
-    };
-    const SENDS_NOTHING: Refusing = Refusing {
-        late: false,
-        killed: false,
-        kill_read: None,
-        listing_fails: false,
-    };
-}
-
-/// What a spawn whose first kqueue was refused came to: its error (a [`Error::MayHaveStarted`] that
-/// hands no child back), and the one warn the spawn said of the child.
-struct Refused {
-    error: Error,
-    warn: String,
-}
-
-impl Refused {
-    /// The spawn's cause.
-    fn cause(&self) -> &Error {
-        let Error::MayHaveStarted { source, .. } = &self.error else {
-            panic!("a spawn of a child that may have started: {:?}", self.error);
-        };
-        source
-    }
-
-    fn fate(&self) -> crate::error::ChildFate {
-        let Error::MayHaveStarted { fate, .. } = &self.error else {
-            panic!("a spawn of a child that may have started: {:?}", self.error);
-        };
-        *fate
-    }
-
-    fn detail(&self) -> Option<&str> {
-        let Error::MayHaveStarted { detail, .. } = &self.error else {
-            panic!("a spawn of a child that may have started: {:?}", self.error);
-        };
-        detail.as_deref()
-    }
-
-    /// The failures of the spawn's teardown, in the order they happened.
-    fn cleanup(&self) -> Vec<&Error> {
-        let Error::MayHaveStarted { cleanup, .. } = &self.error else {
-            panic!("a spawn of a child that may have started: {:?}", self.error);
-        };
-        cleanup
-            .iter()
-            .flat_map(|failures| failures.iter())
-            .map(|e| &**e)
-            .collect()
-    }
-}
-
-/// Whether `error` is the refusal of a kqueue: `EMFILE`.
-fn is_emfile(error: &Error) -> bool {
-    matches!(error, Error::Io(e) if e.raw_os_error() == Some(libc::EMFILE))
-}
-
-/// Spawns `cmd` with its first kqueue refused, after `before` ran (in the spawn, before the limit is
-/// lowered), and `how` says what else is so. The refusal, the one warn naming the child and the
-/// child's death (by `SIGKILL` if the spawn kills it, else not by the spawn) are checked, and the
-/// zombie reaped. `end` is dropped to let a child that is not killed exit.
-fn refused_kqueue_spawn<E>(mut cmd: crate::Command, before: impl Fn() + 'static, end: E, how: Refusing) -> Refused {
-    crate::log_capture::install();
-    let _report: Box<dyn std::any::Any> = if how.late {
-        Box::new(unique_report::seams::find_the_report_unwritten())
-    } else {
-        Box::new(unique_report::seams::let_the_report_come_first())
-    };
-    let pid = Rc::new(Cell::new(None));
-    let refused = Rc::new(RefCell::new(None));
-    let kernel = Arc::new(FakeKernel::over(&HostKernel));
-    let _lower = fault::set_at(SpawnPoint::BeforeAdopt, {
-        let (pid, refused, kernel) = (Rc::clone(&pid), Rc::clone(&refused), Arc::clone(&kernel));
-        move || {
-            before();
-            pid.set(Some(fault::spawn_pid()));
-            if let Some(read) = how.kill_read {
-                kernel.state_unique_info(fault::spawn_pid(), read);
-            }
-            if how.listing_fails {
-                kernel.state_pids(Err(libc::EIO));
-            }
-            *refused.borrow_mut() = Some(crate::test_child::refuse_new_descriptors());
-        }
-    });
-    let mark = crate::log_capture::mark();
-    let spawned = spawn_over(&mut cmd, Arc::clone(&kernel));
-    drop(refused.borrow_mut().take());
-    let error = spawned.expect_err("a refused kqueue fails the spawn");
-    assert!(
-        kernel.all_rows_taken(),
-        "the spawn made every read its rows answer (`kill_read`, `listing_fails`)"
-    );
-    let pid = pid.get().expect("the first-read hook ran");
-    let warns = crate::log_capture::warns_since(mark, "could not be watched");
-    assert_eq!(warns.len(), 1, "{warns:?}");
-    let refused = Refused {
-        error,
-        warn: warns[0].clone(),
-    };
-    let Error::MayHaveStarted { unreaped, .. } = &refused.error else {
-        panic!("a spawn of a child that may have started: {:?}", refused.error);
-    };
-    assert!(unreaped.is_none(), "the spawn hands no child back");
-    // The refusal is the spawn's cause, unless the id came late: the cause is then the late report,
-    // and the refusal is the teardown's first failure.
-    if how.late {
-        assert!(
-            refused.cleanup().first().is_some_and(|e| is_emfile(e)),
-            "{:?}",
-            refused.error
-        );
-    } else {
-        assert!(is_emfile(refused.cause()), "{:?}", refused.error);
-    }
-    assert!(refused.warn.contains(&format!("child {pid}")), "{}", refused.warn);
-    if how.killed {
-        assert_eq!(
-            refused.fate(),
-            crate::error::ChildFate::Killed,
-            "killed through its unique id"
-        );
-        assert!(refused.warn.contains("SIGKILL"), "{}", refused.warn);
-        // Not the test's own signal: the child dies of the spawn's `SIGKILL`, not of the EOF that ends
-        // it otherwise. The zombie is still ours to reap.
-        drop(end);
-        let mut status = 0;
-        // SAFETY: `pid` is this test's own child, which the spawn left unreaped.
-        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-        assert_eq!(reaped, pid as libc::pid_t, "{}", std::io::Error::last_os_error());
-        assert!(
-            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
-            "the child was not killed by the spawn: status {status:#x}"
-        );
-    } else {
-        end_unsignalled_and_reap(pid);
-        drop(end);
-    }
-    refused
-}
-
-/// A contained [`TREE_ARGV`](super::late_report_tests::TREE_ARGV) command, and the ends of its tree the
+/// A contained [`TREE_ARGV`](crate::test_support::marked_tree::TREE_ARGV) command, and the ends of its tree the
 /// test keeps.
-fn tree_spawn() -> (crate::Command, Rc<RefCell<Option<super::late_report_tests::Tree>>>) {
-    let (tree, ends) = super::late_report_tests::tree_pipes();
+fn tree_spawn() -> (
+    crate::Command,
+    Rc<RefCell<Option<crate::test_support::marked_tree::Tree>>>,
+) {
+    let (tree, ends) = crate::test_support::marked_tree::tree_pipes();
     let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(super::late_report_tests::TREE_ARGV).contain();
+    cmd.args(crate::test_support::marked_tree::TREE_ARGV).contain();
     for (fd, end) in ends {
         cmd.fd(fd, end).expect("set the fd");
     }
@@ -1096,7 +609,7 @@ fn tree_spawn() -> (crate::Command, Rc<RefCell<Option<super::late_report_tests::
 }
 
 /// A hook that blocks until the grandchild of `tree` runs, so it holds the marker.
-fn await_grandchild_before(tree: &Rc<RefCell<Option<super::late_report_tests::Tree>>>) -> impl Fn() + 'static {
+fn await_grandchild_before(tree: &Rc<RefCell<Option<crate::test_support::marked_tree::Tree>>>) -> impl Fn() + 'static {
     let tree = Rc::clone(tree);
     move || tree.borrow_mut().as_mut().expect("the tree").await_grandchild()
 }
@@ -1117,7 +630,7 @@ fn unmarked_tree_walk(cmd: &mut crate::Command) {
 fn fail_a_tree_at_its_identity_check(
     contain: impl FnOnce(&mut crate::Command),
     at_check: impl FnOnce(u32, &Arc<FakeKernel<'static>>) + 'static,
-) -> (Error, u32, super::late_report_tests::Tree, usize) {
+) -> (Error, u32, crate::test_support::marked_tree::Tree, usize) {
     crate::log_capture::install();
     let (mut cmd, tree) = tree_spawn();
     contain(&mut cmd);
@@ -1437,6 +950,39 @@ fn no_id() -> Error {
         detail: "the child's unique id could not be read".to_owned(),
         source: None,
     }
+}
+
+/// What a spawn that has no handle for its child came to: its error (a [`Error::MayHaveStarted`] that
+/// hands no child back), and the one warn the spawn said of the child.
+struct Refused {
+    error: Error,
+    warn: String,
+}
+
+impl Refused {
+    fn fate(&self) -> crate::error::ChildFate {
+        let Error::MayHaveStarted { fate, .. } = &self.error else {
+            panic!("a spawn of a child that may have started: {:?}", self.error);
+        };
+        *fate
+    }
+
+    /// The failures of the spawn's teardown, in the order they happened.
+    fn cleanup(&self) -> Vec<&Error> {
+        let Error::MayHaveStarted { cleanup, .. } = &self.error else {
+            panic!("a spawn of a child that may have started: {:?}", self.error);
+        };
+        cleanup
+            .iter()
+            .flat_map(|failures| failures.iter())
+            .map(|e| &**e)
+            .collect()
+    }
+}
+
+/// The text of each of `errors`, as [`crate::error::said`] has it.
+fn said_of(errors: &[&Error]) -> Vec<String> {
+    errors.iter().map(|e| crate::error::said(*e)).collect()
 }
 
 /// What `leave_child_without_id` answered, and the one warn naming `pid` since `mark`, which must be the

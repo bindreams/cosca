@@ -1,15 +1,13 @@
 //! The program a unix launch runs, found in the parent by [`crate::lookup::find`] over the environment its
-//! caller gives, under the command's [policy](crate::Command::on_lookup_error). A child of the fork-exec core
-//! then only execs the path, and macOS's std route hands std the path (which contains a `/`, so std
-//! searches nothing).
+//! caller gives, under the command's [policy](crate::Command::on_lookup_error). The child of the fork-exec core
+//! then only execs the path.
 //!
 //! A failed search is the launch's error, before any clone or child.
 //!
 //! [`Exec`] is an invocation whose program is that file, and the only thing a [`Program`] is made from.
-//! Every launch takes one: the core's [`Program`] (every Linux spawn, and macOS's start-suspended one), the
-//! macOS std command (`Exec::std_command`) and the elevation shim's [`Program`]. [`Program`] is what the
-//! child's exec is given, built in the parent so that the child allocates nothing; `Program::exec` is the
-//! exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
+//! Every launch takes one: the core's [`Program`] (every spawn) and the elevation shim's. [`Program`] is
+//! what the child's exec is given, built in the parent so that the child allocates nothing;
+//! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
 use std::ffi::{CString, NulError, OsStr, OsString};
 use std::ops::Deref;
@@ -31,8 +29,7 @@ impl Invocation {
     /// caller wrote: `arg0` is set to it unless `executable()` set it.
     ///
     /// A bare name runs the file found. A name with a `/` stays as written, and is read after the child
-    /// enters its directory, so no path of this process's own directory is needed: `enter` is set for a
-    /// relative one in a child that has a directory.
+    /// enters its directory, so no path of this process's own directory is needed.
     ///
     /// An exactly named program is its own file. `ENOENT` for a miss; otherwise the search's error.
     pub(crate) fn find(mut self, env: &[(OsString, OsString)], policy: &ErrorPolicy) -> Result<Exec, Error> {
@@ -50,7 +47,6 @@ impl Invocation {
             NameKind::Bare => target.file.into_os_string(),
             NameKind::Relative | NameKind::Absolute => self.program.clone(),
         };
-        self.enter = target.kind == NameKind::Relative && self.cwd.is_some();
         let written = std::mem::replace(&mut self.program, file);
         self.arg0.get_or_insert(written);
         Ok(Exec(self))
@@ -66,21 +62,6 @@ impl Deref for Exec {
 
     fn deref(&self) -> &Invocation {
         &self.0
-    }
-}
-
-impl Exec {
-    /// macOS: the `std::process::Command` of this exec, with no environment, directory or stdio set. std
-    /// is handed a path with a `/` in it, which it does not search for.
-    #[cfg(target_os = "macos")]
-    pub(super) fn std_command(&self) -> std::process::Command {
-        use std::os::unix::process::CommandExt;
-        let mut c = std::process::Command::new(&self.program);
-        // std's argv[0] would be the program path, which drops the name `arg0` keeps.
-        let argv = self.argv();
-        c.arg0(argv[0]);
-        c.args(&argv[1..]);
-        c
     }
 }
 

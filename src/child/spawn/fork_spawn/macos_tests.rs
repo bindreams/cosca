@@ -1382,7 +1382,7 @@ fn a_stopped_child_does_not_hold_up_another_spawn() {
 /// process-wide.
 #[skuld::test]
 fn a_start_suspended_spawn_with_stdio_closed_runs_its_program() {
-    use crate::child::spawn::late_report_tests::null_stdio;
+    use crate::test_support::marked_tree::null_stdio;
 
     let Some(done) = own_process(
         test_path!(a_start_suspended_spawn_with_stdio_closed_runs_its_program),

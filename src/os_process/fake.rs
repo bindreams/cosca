@@ -180,6 +180,7 @@ impl FakeProcess {
 
     /// Answer `refusal` to [`OsChild::kill_refusal`]. Without it, a fake over a real child answers
     /// that child's, and any other panics.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn with_kill_refusal(self, refusal: KillRefusal) -> Self {
         self.script().kill_refusal = Some(refusal);
         self
@@ -187,6 +188,7 @@ impl FakeProcess {
 
     /// Answer `may_fail` to [`OsChild::wait_may_fail`]. Without it, a fake over a real child answers
     /// that child's, and any other panics.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn with_wait_may_fail(self, may_fail: bool) -> Self {
         self.script().wait_may_fail = Some(may_fail);
         self

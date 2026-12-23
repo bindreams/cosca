@@ -316,7 +316,7 @@ impl<'a> TreeKill<'a> {
     }
 
     /// What the kill did, for a caller that sends and does not wait.
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(any(windows, test))]
     pub(crate) fn outcome(self) -> TreeKillOutcome {
         self.report.outcome
     }

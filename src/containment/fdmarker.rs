@@ -587,20 +587,6 @@ pub(crate) mod fault {
         FAULT.with(|c| c.take())
     }
 
-    // Test-only: force the NEXT `sweep` on THIS thread to skip the root's identity kill. Take
-    // semantics: `sweep` consumes the flag, so arm and call on one thread.
-    thread_local! {
-        static FORCE_ROOT_KILL_NOOP: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(crate) fn set_force_root_kill_noop(on: bool) {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.set(on));
-    }
-
-    pub(crate) fn take_force_root_kill_noop() -> bool {
-        FORCE_ROOT_KILL_NOOP.with(|f| f.replace(false))
-    }
-
     type HolderSignal = (u32, nix::sys::signal::Signal);
 
     thread_local! {
@@ -1500,11 +1486,6 @@ impl Marker {
             return 0;
         }
         for id in new_walk {
-            // Test-only fault seam: skip the root's identity kill (take semantics, see `fault`).
-            #[cfg(test)]
-            if Some(id) == self.root && fault::take_force_root_kill_noop() {
-                continue;
-            }
             let is_root = Some(id) == self.root;
             // A root whose exit was seen is sent nothing: judging the send's answer could ask for that exit again.
             let outcome = if is_root && group_root.is_some_and(Root::exit_seen) {

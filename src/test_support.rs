@@ -11,6 +11,10 @@ pub(crate) mod exits_refusing;
 #[cfg(target_os = "macos")]
 pub(crate) mod tracer;
 
+// A contained root whose grandchild holds its marker.
+#[cfg(target_os = "macos")]
+pub(crate) mod marked_tree;
+
 // The foreign tracer: see the module doc.
 #[cfg(target_os = "linux")]
 pub(crate) mod foreign_tracer;

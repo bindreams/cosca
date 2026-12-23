@@ -26,16 +26,14 @@
 //! On the fork-exec core ([`run`](InChild::run)) the first step that fails is a record on the core's status
 //! channel, whose write end is on none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`);
 //! cgroup self-placement reports its outcome as a record on the same channel (see
-//! `containment::cgroup::placement_step`). On macOS's std route the steps are one `pre_exec` hook of std's
-//! (`InChild::register`), and a failure goes through std's error channel; there std does stdio
-//! itself, and a command with no step gets no hook, so std is free to take its `posix_spawn` route.
+//! `containment::cgroup::placement_step`).
 
 use std::ffi::CString;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, target_os = "macos"))]
 use std::os::unix::process::CommandExt;
 
 use super::fd_map;
@@ -211,51 +209,6 @@ impl InChild {
         self.hold = Some(step);
     }
 
-    /// Register the hook on `cmd`, unless there is no step. The hook owns every descriptor the steps
-    /// hold, so they stay open for as long as `cmd` does. Not the core's way: that runs [`run`](Self::run)
-    /// in the child of `child::spawn::fork_exec`. The hook has no status channel to move.
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn register(self, cmd: &mut std::process::Command) {
-        #[cfg(target_os = "macos")]
-        debug_assert!(self.moved.is_none(), "a std hook has no status channel to move");
-        if self.is_empty() {
-            return;
-        }
-        let mut steps = self;
-        // SAFETY: every step makes only raw syscalls on values made before the fork, and allocates
-        // nothing; see `run`.
-        unsafe { cmd.pre_exec(move || steps.run_in_hook().map_err(|failed| failed.error)) };
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn is_empty(&self) -> bool {
-        let Self {
-            #[cfg(target_os = "macos")]
-            moved,
-            stdio,
-            enter,
-            process_group,
-            sigpipe_default,
-            session,
-            close_inherited,
-            #[cfg(target_os = "macos")]
-            preserved,
-            fd_map,
-        } = self;
-        #[cfg(target_os = "macos")]
-        let other = moved.is_none() && preserved.is_empty();
-        #[cfg(not(target_os = "macos"))]
-        let other = true;
-        stdio.is_none()
-            && enter.is_none()
-            && !process_group
-            && !sigpipe_default
-            && !session
-            && close_inherited.is_none()
-            && other
-            && fd_map.is_none()
-    }
-
     /// Runs in the forked child of the core: every step in the module's order, stopping at the first
     /// failure, which names its step. Bound by the child's contract in `child::spawn::fork_exec`; the steps
     /// report on the core's channel through `reporter`.
@@ -270,12 +223,6 @@ impl InChild {
             #[cfg(target_os = "linux")]
             reporter,
         )
-    }
-
-    /// Runs in the child of std's spawn, as its `pre_exec` hook: [`run`](Self::run)'s steps after the move.
-    #[cfg(not(target_os = "linux"))]
-    fn run_in_hook(&mut self) -> Result<(), StepError> {
-        self.steps()
     }
 
     /// Every step after the move, in the module's order.

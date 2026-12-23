@@ -1203,32 +1203,37 @@ fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
     handed_back.wait();
 }
 
-/// macOS: a unique-id read the child itself is refused fails the spawn as `Unassessable`, naming
-/// the errno, and the hook stops the child before `exec`: the program did not run, and there is no
-/// child to leave behind.
+/// A piped stdout made while fds 0 and 1 are closed is a pipe on those two numbers, whose child end is
+/// already on fd 1: the program starts, and what it writes reaches the parent. Runs in a process of its own:
+/// closing 0 and 1 is process-wide.
 ///
-/// Mutant: the hook execs anyway (a child is left running); `Unassessable` mapped to `Io`; a spawn
-/// that succeeds with no identity.
-#[cfg(target_os = "macos")]
+/// Mutant: a source already on its own number keeps close-on-exec.
+#[cfg(unix)]
 #[skuld::test]
-fn a_refused_own_identity_read_is_unassessable_and_the_program_does_not_run() {
-    use crate::child::spawn::identity_macos_tests::{ran_marker, RAN_ARGV};
-    let (stdout, reader) = ran_marker();
-    let mut cmd = crate::test_child::command(Console::Hidden);
-    cmd.args(RAN_ARGV);
-    cmd.stdout(stdout).expect("set stdout");
-    let forced = crate::child::spawn::unique_report::seams::force_child_read_errno(libc::EPERM);
-    let err = cmd.spawn().err();
-    drop(forced);
+fn a_piped_stdout_with_fds_0_and_1_closed_reaches_the_parent() {
+    use crate::stdio::Stdio;
+    use crate::test_own_process::{own_process, test_path};
 
-    match expect_not_started(err.expect("a refused identity read must fail the spawn")) {
-        Error::Unassessable { detail, source } => {
-            assert!(detail.contains("did not start"), "{detail}");
-            assert_eq!(source.and_then(|e| crate::error::first_os_code(&*e)), Some(libc::EPERM));
-        }
-        other => panic!("expected Unassessable, got {other:?}"),
-    }
-    crate::child::spawn::identity_macos_tests::assert_program_did_not_run(cmd, reader);
+    let Some(done) = own_process(
+        test_path!(a_piped_stdout_with_fds_0_and_1_closed_reaches_the_parent),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["/bin/sh", "-c", "printf out"]);
+    // Opened before the close, so it is above stdio.
+    cmd.stdin(Stdio::from_file(
+        std::fs::File::open("/dev/null").expect("open /dev/null"),
+    ))
+    .expect("stdin");
+    cmd.stdout(Stdio::pipe()).expect("stdout");
+    let restore = crate::test_stdio::RestoreStdio::close(&done, &[0, 1]);
+    let output = cmd.spawn().and_then(|mut child| child.communicate(None));
+    drop(restore);
+    let output = output.expect("the program starts");
+    assert_eq!(output.stdout, b"out");
+    assert_eq!(output.status.code(), Some(0));
 }
 
 /// How many descriptors this process has open, from `/dev/fd`.

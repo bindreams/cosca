@@ -34,7 +34,6 @@ use crate::child::spawn::moved_channel::{
 };
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
-use crate::child::spawn::unique_report::refused_error;
 use crate::child::spawn::{
     identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_tree,
     Diagnosis, IdentityCheckError, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
@@ -96,6 +95,16 @@ impl StartCall {
             format!("the child's {call}"),
             io::Error::from_raw_os_error(errno),
         ))
+    }
+}
+
+/// The error for a child that could not read its own unique id (`errno`). It is a refusal, not a
+/// vanish.
+fn refused_error(errno: i32) -> Error {
+    Error::Unassessable {
+        detail: "the spawned child could not read its own unique id; it was stopped before exec, so the program did not start"
+            .into(),
+        source: Some(Error::io_cause(io::Error::from_raw_os_error(errno))),
     }
 }
 

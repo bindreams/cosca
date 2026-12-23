@@ -1,12 +1,11 @@
-//! How the ordinary Linux spawn finds its program: the parent searches ([`crate::lookup::posix`]),
-//! and the child only `execve`s what was found. One test per lookup rule.
+//! How the ordinary spawn finds its program: the parent searches ([`crate::lookup::posix`]),
+//! and the child only execs what was found. One test per lookup rule.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::Stdio;
 
 /// A script in `dir` called `name`, with `body` and `mode`.
 fn script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
@@ -176,14 +175,16 @@ fn a_located_name_that_names_a_non_file_is_permission_denied() {
     }
 }
 
-/// `argv[0]` is the name the caller wrote, not the path the search found.
+/// `argv[0]` is the name the caller wrote, not the path the search found. Linux only: the program reads its
+/// own `/proc/self/cmdline`.
 ///
 /// Mutant: `argv[0]` is the found path.
+#[cfg(target_os = "linux")]
 #[skuld::test]
 fn argv0_is_the_written_name_not_the_found_path() {
     let mut cmd = command();
     cmd.args(["cat", "/proc/self/cmdline"]).env("PATH", "/usr/bin:/bin");
-    cmd.stdout(Stdio::pipe()).expect("stdout");
+    cmd.stdout(crate::Stdio::pipe()).expect("stdout");
     let out = cmd.spawn().expect("spawn").communicate(None).expect("communicate");
     assert_eq!(out.stdout, b"cat\0/proc/self/cmdline\0");
 }
@@ -283,7 +284,15 @@ fn install_environment_with_path_twice(first: &Path, last: &Path) {
     std::mem::forget(entries);
     // SAFETY: `environ` is this process's own, and nothing else reads or writes the environment while
     // this re-exec runs its one test; the array is NULL-terminated and never freed.
-    unsafe { libc::environ = pointers.as_mut_ptr() };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::environ = pointers.as_mut_ptr()
+    };
+    // SAFETY: as above; `_NSGetEnviron` is the address of `environ`.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::_NSGetEnviron() = pointers.as_mut_ptr()
+    };
 }
 
 // A located name in a process whose own directory has no path =====
@@ -341,7 +350,11 @@ fn fixture_a_located_name_spawns_from_a_process_whose_directory_has_no_path() {
 /// Mutant: the child goes on to a later `PATH` entry when the file found is gone.
 #[skuld::test]
 fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
-    use crate::child::spawn::{child_env, fork_spawn, in_child::InChild, policy::SpawnPolicy, program::Program};
+    use crate::child::spawn::{
+        child_env,
+        in_child::{start_uncontained, InChild},
+        program::Program,
+    };
 
     let root = tempfile::tempdir().expect("tempdir");
     let (first, second) = (root.path().join("first"), root.path().join("second"));
@@ -372,19 +385,7 @@ fn a_file_removed_after_the_search_fails_the_spawn_with_enoent() {
     );
     let program = Program::of(&exec, env).expect("no NUL");
     std::fs::remove_file(&found).expect("remove the file the search found");
-    let lock = crate::child::spawn::spawn_lock();
-    let started = fork_spawn::start(
-        &program,
-        InChild::default(),
-        crate::identity::spawn_kernel(crate::identity::HostKernel),
-        fork_spawn::OnFailure {
-            policy: SpawnPolicy::SYNC,
-            elevation: None,
-            placement: None,
-            refusing_placement: false,
-        },
-        lock,
-    );
+    let started = start_uncontained(&program, InChild::default());
     let failure = match started {
         Err(failure) => failure,
         Ok(started) => panic!(

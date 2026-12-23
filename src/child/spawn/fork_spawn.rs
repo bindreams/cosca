@@ -162,7 +162,7 @@ mod macos_tests;
 #[path = "fork_spawn_tests.rs"]
 mod fork_spawn_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 #[path = "fork_spawn/lookup_tests.rs"]
 mod lookup_tests;
 
