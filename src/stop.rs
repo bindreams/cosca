@@ -293,6 +293,9 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 /// (a cgroup leaf's listing, a process group, a session, a walk, an fd marker's sweep; see the module
 /// doc for what the calling tree call does with the outcome).
 ///
+/// On Linux a send to a process group or session can answer `Ok` with a member that refused the signal, where the
+/// host tells this process nothing of that member: [`Child::kill_tree`](crate::Child::kill_tree) says which hosts do.
+///
 /// On a macOS [`FdMarker`](crate::Containment::FdMarker) tree that has a process group, a member can be sent
 /// the signal twice (see there). A handler that must run once per request tolerates a repeat, or the caller
 /// sends to the root target.
