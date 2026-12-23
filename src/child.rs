@@ -456,11 +456,12 @@ impl Child {
     /// have waited for it: the tree's drain where it proves the members gone (a cgroup, a Job Object),
     /// else each member the kill reached (a macOS marker, whose drain a live member can hold off, a
     /// process group or session, a tree walk); and the root only when that kill reached it. The exception on Linux:
-    /// where something else has reaped the root, or its handle cannot say, that member can no longer be looked for (on
-    /// 6.9+ the root's pidfd still finds it, unless its probe fails: see below). The tree stays killed, and each such
-    /// call is an [`Error::Unassessable`] saying that the member's exit was not seen, with no `warn`. A call that
-    /// comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
-    /// leaves the tree to this call.
+    /// where something else has reaped the root, that member can no longer be looked for (on 6.9+ the root's pidfd still
+    /// finds it: see below); where the root's handle cannot say whether it was reaped, or the pidfd's probe of the group
+    /// fails, it cannot be looked for in that call, and a later one can succeed. The tree stays killed, and each such
+    /// call is an [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no
+    /// `warn`. A call that comes while another thread's kill of the tree runs waits for that kill to settle; one that
+    /// failed leaves the tree to this call.
     ///
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
@@ -658,7 +659,8 @@ impl Child {
     /// kill, which waits for the tree's drain and the root's exit report (on Windows, for each job
     /// member a system process snapshot still names; the limits are stated at
     /// [`wait_tree`](Child::wait_tree)). A tree this handle already killed is sent nothing, and the call is `Ok`, also
-    /// where a [`kill_tree`](Self::kill_tree) of it answers that a member's exit can no longer be observed.
+    /// where a [`kill_tree`](Self::kill_tree) of it answers that a member's exit can no longer be observed, or could not
+    /// be looked for in that call.
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.send_kill_tree_after("send_kill_tree", None)

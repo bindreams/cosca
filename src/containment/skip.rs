@@ -115,6 +115,17 @@ impl Why {
         }
     }
 
+    /// Whether every later call is stopped too: the root was reaped elsewhere, so its number is free for good, and its
+    /// handle names no group. After a look or a probe that failed, a later one can succeed.
+    fn is_final(&self) -> bool {
+        match self {
+            Why::MayNameAnother(Refusal::ReapedElsewhere(_), None) => true,
+            Why::MayNameAnother(Refusal::ReapedElsewhere(_), Some(_))
+            | Why::MayNameAnother(Refusal::Unsure(..) | Refusal::Unpinned(_), _)
+            | Why::Untrusted { .. } => false,
+        }
+    }
+
     /// The error behind this reason, shared ([`crate::error::shared_io`]).
     pub(crate) fn cause(&self) -> Option<std::sync::Arc<Error>> {
         match self {
@@ -583,10 +594,15 @@ mod call {
                 detail: skip.why.said(),
                 source: skip.why.cause(),
             };
+            let unseen = if skip.why.is_final() {
+                "can no longer be observed"
+            } else {
+                "could not be looked for in this call"
+            };
             Error::Unassessable {
                 detail: format!(
                     "{}(): an earlier call killed the tree, and that kill reached a member with no identity, whose \
-                     exit was not seen and can no longer be observed; this call {}{}",
+                     exit was not seen and {unseen}; this call {}{}",
                     self.op,
                     went.said(None, false),
                     self.earlier_said()

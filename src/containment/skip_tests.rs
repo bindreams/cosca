@@ -629,6 +629,45 @@ fn a_skipped_kill_over_a_killed_tree_keeps_the_roots_failure_and_the_reason() {
     assert_eq!(codes_below(&answered), [Some(libc::EACCES), Some(libc::EPERM)]);
 }
 
+/// A kill skipped over a tree this handle already killed says that the member's exit can no longer be observed only
+/// where no later call can look for it: the root was reaped elsewhere, and its handle names no group. Where the look
+/// failed (the root's handle could not say, or the probe of its group failed), only this call could not look.
+///
+/// Mutants: every reason is worded as final; none is; a failed probe of a reaped root's group is worded as final.
+#[skuld::test]
+fn a_skipped_kill_over_a_killed_tree_says_whether_a_later_call_can_look_for_the_member() {
+    use crate::error::Error;
+
+    let probe = || {
+        Some(std::sync::Arc::new(Error::Unassessable {
+            detail: "the group's probe failed".into(),
+            source: None,
+        }))
+    };
+    let unsure = || Refusal::Unsure(PID, std::sync::Arc::new(std::io::Error::other("forced")));
+    let final_words = "whose exit was not seen and can no longer be observed; this call sent nothing";
+    let this_call = "whose exit was not seen and could not be looked for in this call; this call sent nothing";
+    let cases = [
+        (Why::MayNameAnother(Refusal::ReapedElsewhere(PID), None), final_words),
+        (Why::MayNameAnother(Refusal::ReapedElsewhere(PID), probe()), this_call),
+        (Why::MayNameAnother(unsure(), None), this_call),
+        (Why::MayNameAnother(unsure(), probe()), this_call),
+    ];
+    for (why, said) in cases {
+        let name = format!("{why:?}");
+
+        let answer = kill_call("skip_killed_probe_h2")
+            .answer(&killed(true), skip(why), None)
+            .answer
+            .expect_err("the member's exit was not seen");
+
+        let Error::Unassessable { detail, .. } = &answer else {
+            panic!("{name}: {answer:?}");
+        };
+        assert!(detail.ends_with(said), "{name}: {detail}");
+    }
+}
+
 /// A moot skip is decided under the settlement's own lock: over a tree that was killed and then
 /// moved off `Killed` (a later kill left a member), the skip is not moot and answers an error.
 ///
