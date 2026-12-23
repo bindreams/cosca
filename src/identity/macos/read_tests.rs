@@ -84,9 +84,10 @@ fn a_pid_reused_between_the_two_unique_id_reads_is_gone_to_the_process_asked_for
 /// A read that asks for no process in particular (the identity and the parent of a pid) answers for
 /// the process that holds the pid when the read ends: a holder that changed during the first read is
 /// not "no process", the pid still has one. Each change is a new fact, so the read goes on until two
-/// unique-id reads agree.
+/// unique-id reads agree, and each read made again logs that at `debug`.
 ///
-/// Mutant: a changed holder reads as `Gone` (the first read answers `Gone`, not process 200 or 300).
+/// Mutants: a changed holder reads as `Gone` (the first read answers `Gone`, not process 200 or 300); the
+/// loop logs nothing.
 #[skuld::test]
 fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
     let reused = |kernel: FakeKernel<'static>, from: u64, to: u64| {
@@ -95,12 +96,19 @@ fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
             .on_short_bsd(PID, Ok(short_info(7, libc::SRUN)))
             .on_unique_info(PID, unique(to))
     };
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let identity = reused(reused(FakeKernel::new(), 100, 200), 200, 300).on_record(PID, 300, short_info(9, libc::SRUN));
     assert_eq!(
         ProcessId::of_with(&identity, PID).0,
         Resolved::Found(ProcessId::from_parts(PID, 300))
     );
     assert!(identity.all_rows_taken());
+    let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
+    assert!(
+        matches!(&records[..], [(log::Level::Debug, _), (log::Level::Debug, _)]),
+        "{records:?}"
+    );
 
     let parent = reused(FakeKernel::new(), 100, 200).on_record(PID, 200, short_info(9, libc::SRUN));
     assert_eq!(super::ppid_of(&parent, PID), Resolved::Found(9));

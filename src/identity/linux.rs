@@ -52,7 +52,8 @@ use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
 use super::{
-    Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause,
+    log_read_again, Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind,
+    UnknownCause,
 };
 use crate::error::Error;
 
@@ -372,11 +373,6 @@ impl std::fmt::Display for HolderChange {
             HolderChange::Kind => "the opens before and after its stat read found two kinds of task",
         })
     }
-}
-
-/// Logs that a read of `pid` is made again because of `change`. Every such read logs.
-pub(crate) fn log_read_again(pid: RawPid, change: HolderChange) {
-    log::debug!("identity: pid {pid} changed holder during a read ({change}), so it is read again");
 }
 
 /// The identity of `pid`: its pidfd's inode on pidfs, else its `starttime` ticks, of the task

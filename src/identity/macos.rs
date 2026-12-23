@@ -286,7 +286,9 @@ fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Re
                     UnknownCause::default(),
                 );
             }
-            Bracketed::Other if expected.is_none() => {}
+            Bracketed::Other if expected.is_none() => {
+                super::log_read_again(pid, "its two unique-id reads name two processes");
+            }
             Bracketed::Other | Bracketed::Gone => return (Resolved::Gone, UnknownCause::default()),
             Bracketed::Refused(errno) => return (Resolved::Unknown, UnknownCause::of_pidinfo(errno)),
         }

@@ -737,6 +737,12 @@ pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
 #[cfg(unix)]
 pub(crate) use backend::group_member;
 
+/// Every read of a pid that is made again logs through this. `change`: what showed that the pid changed holder.
+#[cfg(unix)]
+pub(crate) fn log_read_again(pid: RawPid, change: impl std::fmt::Display) {
+    log::debug!("identity: pid {pid} changed holder during a read ({change}), so it is read again");
+}
+
 /// Whom [`group_member`] is asked about.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
@@ -797,7 +803,7 @@ pub(crate) use backend::call_error;
 pub(crate) use backend::prove::{prove, Opened, Proof};
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::{log_read_again, HolderChange, OfOpenedOutcome};
+pub(crate) use backend::{HolderChange, OfOpenedOutcome};
 
 #[cfg(target_os = "linux")]
 pub(crate) use backend::refusal::{FailedCall, Refusal};
