@@ -7,8 +7,8 @@ use crate::oneshot_hook::{arm, fire, Armed, OneShotHook};
 #[derive(Clone, Copy)]
 pub(crate) enum HookPoint {
     /// After `terminate_tree` (`graceful_shutdown`: `terminate`) returned `Ok` (or was held), or the
-    /// `SIGTERM` to a root its handle cannot answer for went out through its pidfd, before any drain
-    /// or exit watch.
+    /// `SIGTERM` to a root its handle cannot answer for went out through its pidfd, or the tree's freeze
+    /// fell short with nothing sent, before any drain or exit watch or the sweep.
     AfterTerminate,
     /// After the kill or sweep returned `Ok` (or was skipped), before the root is reaped.
     BeforeReap,

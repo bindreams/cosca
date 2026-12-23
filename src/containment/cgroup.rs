@@ -135,6 +135,12 @@ mod leaf;
 pub(crate) use leaf::*;
 
 #[cfg(target_os = "linux")]
+#[path = "cgroup/freeze.rs"]
+mod freeze;
+#[cfg(target_os = "linux")]
+pub(crate) use freeze::*;
+
+#[cfg(target_os = "linux")]
 #[path = "cgroup/contains.rs"]
 mod contains;
 

@@ -590,7 +590,13 @@ mod on_windows {
                     }
                     _ => {
                         let token = crate::containment::treewalk::WalkToken::new();
-                        let target = StopTarget::tree(&frozen.child, TreeCall::Shutdown(&token));
+                        let target = StopTarget::tree(
+                            &frozen.child,
+                            TreeCall::Shutdown {
+                                walk: &token,
+                                grace: std::time::Duration::ZERO,
+                            },
+                        );
                         let error = crate::stop::default(&target).expect_err("the child has not started");
                         let record = target.into_tree_record().expect("the send left a record");
                         (Some(record.outcome()), error)

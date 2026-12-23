@@ -425,7 +425,9 @@ impl Child {
 
     /// Send the graceful termination signal to the contained group — `SIGTERM` via
     /// `killpg`/cgroup, or `CTRL_BREAK` to the job/console group. **Signal-only:** does
-    /// not wait or reap. Requires an actionable containment mechanism (errors
+    /// not wait for the members to exit, and does not reap; on a Linux cgroup tree it awaits the tree's
+    /// freeze, with no bound, before it sends (the sync call says what holds that wait and what the freeze
+    /// cannot do). Requires an actionable containment mechanism (errors
     /// `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
     /// [`Containment::TreeWalk`](crate::Containment::TreeWalk) says what the signal reaches, and what
     /// the call answers for a process the walk cannot read.
@@ -441,8 +443,9 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// As [`terminate`](Child::terminate): the default action on Unix waits for nothing and needs no driver,
-    /// and on Windows needs a runtime if it goes through the console-event proxy; an
+    /// As [`terminate`](Child::terminate): the default action on Unix needs no driver (on a cgroup tree it
+    /// awaits the tree's freeze, which needs none without a timeout), and on Windows needs a runtime if it goes
+    /// through the console-event proxy; an
     /// action that awaits [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace
     /// needs, on Unix, a runtime with the IO **and** time drivers enabled. A call that answers `Unsupported`
     /// needs none.
@@ -462,7 +465,9 @@ impl Child {
     /// # Runtime
     ///
     /// As [`terminate_tree`](Child::terminate_tree), and as [`terminate_timeout`](Child::terminate_timeout) at a
-    /// zero `timeout`.
+    /// zero `timeout`. On a Linux cgroup tree a non-zero `timeout` with the default action needs the time
+    /// driver, for the wait for the tree's freeze, also when it has run out by the send, as
+    /// `tokio::stop::send_signal` says.
     ///
     /// # Panics
     ///

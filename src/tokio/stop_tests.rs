@@ -1443,3 +1443,36 @@ async fn async_wm_close_answers_an_exited_child_ok(#[fixture(wm_close)] _group: 
         .await
         .expect("an exited child is answered Ok");
 }
+
+/// The async `send_signal` on a tree its mechanism does not freeze (a session's group) waits for nothing,
+/// also in a timed call: a runtime with no driver sends it.
+///
+/// Mutant: "the call asks for drivers whatever the mechanism" (tokio panics).
+#[cfg(unix)]
+#[skuld::test]
+fn async_send_signal_on_a_tree_that_does_not_freeze_needs_no_driver() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use crate::stop::{Deadline, TreeCall};
+
+    let mut cmd = test_child::command(Console::Hidden);
+    cmd.args(test_child::BLOCKER_ARGV.iter().copied());
+    cmd.stdin(crate::Stdio::pipe()).expect("set stdin pipe");
+    cmd.stdout(crate::Stdio::null()).expect("set stdout null");
+    test_child::contain_without_cgroup(&mut cmd);
+    let mut child = cmd.spawn().expect("spawn");
+    let stdin = child.stdin().expect("piped stdin");
+    let runtime = ::tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    runtime
+        .block_on(async {
+            let target =
+                StopTarget::tree(&child, TreeCall::SignalOnly).with_deadline(Deadline::tokio(Duration::from_secs(1)));
+            stop::send_signal(&target, crate::Signal::Term).await
+        })
+        .expect("send_signal");
+    drop(stdin);
+    let status = child.wait().expect("reap");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "the blocker: {status:?}");
+}

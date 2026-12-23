@@ -93,16 +93,36 @@ pub(crate) fn summarize_cgroup_controllers(proc_self_cgroup: &str) -> (usize, St
     )
 )]
 pub(crate) fn parse_populated(contents: &str) -> Option<bool> {
-    for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("populated ") {
-            return match rest.trim() {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ => None,
-            };
-        }
-    }
-    None
+    events_flag(contents, "populated")
+}
+
+/// The `frozen` key of a cgroup v2 `cgroup.events`: `1` once every member of the cgroup is frozen.
+/// `None` as [`parse_populated`]'s.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "cgroup::freeze is this function's only caller and is linux-gated; kept host-agnostic"
+    )
+)]
+pub(crate) fn parse_frozen(contents: &str) -> Option<bool> {
+    events_flag(contents, "frozen")
+}
+
+/// The `0`/`1` value of `key` in `cgroup.events`.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "its callers' callers are linux-gated")
+)]
+fn events_flag(contents: &str, key: &str) -> Option<bool> {
+    contents.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?.strip_prefix(' ')?;
+        Some(match rest.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+    })?
 }
 
 /// One line of a cgroup v2 `cgroup.procs`.

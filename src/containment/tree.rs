@@ -170,6 +170,15 @@ impl Tree {
         edge
     }
 
+    /// Linux: [`Contains::tree_freezer`] of the mechanism; `None` also for a released tree.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tree_freezer(&self) -> Option<crate::containment::TreeFreezer<'_>> {
+        match &self.holder {
+            Holder::Contained(mechanism) if !self.released => mechanism.tree_freezer(),
+            Holder::Contained(_) | Holder::None | Holder::Delegated => None,
+        }
+    }
+
     /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers.
     pub(crate) fn require_drain_edge(&self) -> Result<DrainEdge<'_>, Error> {
         self.drain_edge().ok_or_else(|| Error::Unsupported {

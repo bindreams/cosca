@@ -437,6 +437,10 @@ mod tree;
 #[path = "containment/tree_kill.rs"]
 pub(crate) mod tree_kill;
 
+#[cfg(target_os = "linux")]
+#[path = "containment/tree_freeze.rs"]
+mod tree_freeze;
+
 #[path = "containment/root.rs"]
 mod root;
 
@@ -473,6 +477,8 @@ pub(crate) use skip::{SendAnswer, Skip, TerminateOutcome, TreeStop, UnsentKind};
 #[cfg(unix)]
 pub(crate) use skip::{SkipCall, SkippedKill, Why};
 pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow, UnwalkedKill};
+#[cfg(target_os = "linux")]
+pub(crate) use tree_freeze::{FreezeOutcome, TreeFreeze, TreeFreezer};
 #[allow(
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"

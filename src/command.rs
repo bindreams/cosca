@@ -891,6 +891,10 @@ impl Command {
     /// `Ok` says only that the front and everything still in the cgroup were killed. A killed
     /// process keeps its cgroup until it is freed, so a front the kill reached reads as in it.
     ///
+    /// A cgroup tree is stopped and killed through its leaf's `cgroup.freeze` and `cgroup.kill`. A
+    /// caller that can no longer write them (its credentials changed after the spawn) gets the kernel's
+    /// refusal, and nothing is sent.
+    ///
     /// An elevated program that moves its front out of the cgroup and back again around the kill
     /// can make that `Ok` false: the kill and a move are serialised, but nothing records which side
     /// of the kill the front was on. [`wait`](crate::Child::wait) stays truthful, and returns once

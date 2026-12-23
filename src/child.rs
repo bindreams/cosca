@@ -783,10 +783,18 @@ impl Child {
     /// group to stop. The action is given a [`StopTarget`](crate::StopTarget) that
     /// [covers the tree](crate::StopTarget::covers_tree), and what the call answers is what the action
     /// answers. By default that is `SIGTERM` via `killpg`/cgroup, or `CTRL_BREAK` to the job/console
-    /// group. **Signal-only:** does not wait or reap. Requires an actionable containment mechanism
-    /// (errors `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
-    /// [`Containment::TreeWalk`] says what the signal reaches, and what the call answers for a
-    /// process the walk cannot read.
+    /// group. **Signal-only:** does not wait for the members to exit, and does not reap. Requires an
+    /// actionable containment mechanism (errors `Unsupported` otherwise). Cooperative best-effort: on the
+    /// `TreeWalk` mechanism, [`Containment::TreeWalk`] says what the signal reaches, and what the call
+    /// answers for a process the walk cannot read.
+    ///
+    /// **Linux [`CgroupV2`](Containment::CgroupV2): the call waits for the freeze.** The default freezes the
+    /// tree for its send, and blocks the calling thread, with no bound, until every member is frozen. A
+    /// member in a wait the kernel does not interrupt (such as a FUSE request its own tree serves) holds the
+    /// call until that wait ends; [`terminate_tree_timeout`](Child::terminate_tree_timeout) bounds it. What
+    /// else the freeze cannot do (the calling process in the tree, the calling process ending while it holds
+    /// the freeze, another program writing the leaf's `cgroup.freeze`, credentials that changed after the
+    /// spawn) is listed under "When the freeze cannot do its job" in `stop::send_signal`.
     ///
     /// What the rest of this documentation says of "the signal" is what the default action does, and
     /// what `stop::send_signal` does on a tree target with its signal. An

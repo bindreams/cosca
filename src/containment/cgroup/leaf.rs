@@ -198,11 +198,12 @@ fn state_from_stat(stat: Vec<u8>) -> Result<char, StateUnknown> {
         .ok_or(StateUnknown::Unparsable(stat))
 }
 
-/// What [`CgroupLeaf::drain_step`] found.
+/// One step of a wait on a leaf's state ([`CgroupLeaf::drain_step`], `LeafFreeze::step_on`), which
+/// [`block_on_steps`] blocks on and the async drivers await.
 #[cfg(target_os = "linux")]
-pub(crate) enum DrainStep {
+pub(crate) enum LeafStep<T> {
     /// The wait's answer.
-    Done(crate::containment::TreeDrain),
+    Done(T),
     /// Block on `listener` until `deadline` (`None`: unbounded), then step again. Carries the
     /// caller's instant, not a duration: a duration would go stale between computing it and
     /// starting the wait.
@@ -210,6 +211,97 @@ pub(crate) enum DrainStep {
         listener: event_listener::EventListener,
         deadline: Option<std::time::Instant>,
     },
+}
+
+/// What [`CgroupLeaf::drain_step`] found.
+#[cfg(target_os = "linux")]
+pub(crate) type DrainStep = LeafStep<crate::containment::TreeDrain>;
+
+/// The answer of a wait on a leaf's state, and what the test probes call its blocks.
+#[cfg(target_os = "linux")]
+pub(crate) trait LeafWaitAnswer {
+    /// A thread's block on the pump's broadcast.
+    #[cfg(test)]
+    const BLOCK: crate::wait::block_probe::WaitObject<'static>;
+    /// A task's await of it.
+    #[cfg(all(test, feature = "tokio"))]
+    const AWAIT: crate::wait::block_probe::WaitObject<'static>;
+    /// The wait, for `RoundCheck`'s report.
+    #[cfg(test)]
+    const NAME: &'static str;
+}
+
+#[cfg(target_os = "linux")]
+impl LeafWaitAnswer for crate::containment::TreeDrain {
+    #[cfg(test)]
+    const BLOCK: crate::wait::block_probe::WaitObject<'static> = crate::wait::block_probe::WaitObject::Drain;
+    #[cfg(all(test, feature = "tokio"))]
+    const AWAIT: crate::wait::block_probe::WaitObject<'static> = crate::wait::block_probe::WaitObject::DrainAwait;
+    #[cfg(test)]
+    const NAME: &'static str = "wait_drained";
+}
+
+/// Block on the steps `step` takes until one answers: on each `Block`, until the pump's next
+/// broadcast or the step's deadline, whichever comes first. A timeout is looked at by the next step.
+#[cfg(target_os = "linux")]
+pub(crate) fn block_on_steps<T: LeafWaitAnswer>(
+    mut step: impl FnMut() -> Result<LeafStep<T>, crate::error::Error>,
+) -> Result<T, crate::error::Error> {
+    use event_listener::Listener as _;
+
+    // Only the bounded arm advances the frozen clock, so only it is checked.
+    #[cfg(test)]
+    let mut check = crate::wait::test_clock::RoundCheck::new(T::NAME);
+    loop {
+        match step()? {
+            LeafStep::Done(answer) => return Ok(answer),
+            LeafStep::Block {
+                listener,
+                deadline: None,
+            } => {
+                #[cfg(test)]
+                crate::wait::block_probe::blocking(None, T::BLOCK);
+                listener.wait();
+                #[cfg(test)]
+                fault::notify_wait_site_park(fault::WaitSitePark {
+                    deadline: None,
+                    woken: true,
+                });
+            }
+            LeafStep::Block {
+                listener,
+                deadline: Some(at),
+            } => {
+                #[cfg(test)]
+                check.round();
+                #[cfg(test)]
+                crate::wait::block_probe::blocking(
+                    Some(at.saturating_duration_since(std::time::Instant::now())),
+                    T::BLOCK,
+                );
+                #[cfg(test)]
+                let call_start = std::time::Instant::now();
+                #[cfg_attr(
+                    not(test),
+                    allow(unused_variables, reason = "`woken` is read only by the test-only recording below")
+                )]
+                let woken = wait_deadline_seamed(listener, at);
+                // Bounds what would otherwise be an unbounded spin under a mock clock a test
+                // forgot to advance: `at` is a real `Instant`, so once real time passes it
+                // this returns immediately every iteration, and only a frozen `remaining()`
+                // that never catches up would keep re-arming the same, already-past
+                // deadline forever. See `test_clock::advance_by_elapsed_if_frozen`'s own doc.
+                // A no-op outside tests and whenever the clock isn't frozen.
+                #[cfg(test)]
+                crate::wait::test_clock::advance_by_elapsed_if_frozen(call_start.elapsed());
+                #[cfg(test)]
+                fault::notify_wait_site_park(fault::WaitSitePark {
+                    deadline: Some(at),
+                    woken,
+                });
+            }
+        }
+    }
 }
 
 /// A member [`CgroupLeaf::list_members`] found in the leaf's subtree: its identity, and the cgroup id
@@ -272,7 +364,7 @@ pub(crate) struct CgroupLeaf {
     /// Nothing is done through it: see [`LeafDir`].
     pub(super) leaf_path: PathBuf,
     /// The leaf's directory and its parent, held from creation.
-    dir: LeafDir,
+    pub(super) dir: LeafDir,
     /// The kernel its spawn started with, which every read by a task's number asks (`/proc`, a pidfd):
     /// a clone of the child box's, since a failed spawn tears the leaf down before any box exists and
     /// `Child` drops its box before its tree.
@@ -280,7 +372,7 @@ pub(crate) struct CgroupLeaf {
     /// The leaf's drain watch, held from creation so that no wait on it ever lacks one. Read by
     /// the pump this watcher owns, which broadcasts each change to every wait.
     /// Boxed: its pump would make every `Mechanism` as large as a leaf.
-    watch: Box<Watcher>,
+    pub(super) watch: Box<Watcher>,
     /// Pre-opened `cgroup.procs` fd for the `pre_exec` write. Close-on-exec: the write happens
     /// between `fork` and `exec`, and no program this process starts may inherit it. Numbered
     /// 3 or above, so it never shares a number with the child's stdio. `None` once the
@@ -323,6 +415,10 @@ pub(crate) struct CgroupLeaf {
     /// or its abandonment) warns once and keeps waiting (principle 2); `None`: it does not. The
     /// spawn's policy sets it when the leaf is created.
     teardown_warn_after: Option<std::time::Duration>,
+    /// The calls holding the leaf frozen ([`freeze`](Self::freeze)). Locked only around the count
+    /// and the `cgroup.freeze` write, never across a wait.
+    /// Boxed to keep `Mechanism` small.
+    pub(super) freeze_holders: Box<std::sync::Mutex<FreezeHolders>>,
 }
 
 /// Why a spawn-side resource of a [`CgroupLeaf`] is missing.
@@ -692,62 +788,7 @@ impl CgroupLeaf {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-        use event_listener::Listener as _;
-
-        // Only the bounded arm advances the frozen clock, so only it is checked.
-        #[cfg(test)]
-        let mut check = crate::wait::test_clock::RoundCheck::new("wait_drained");
-        loop {
-            match self.drain_step(deadline)? {
-                DrainStep::Done(drain) => return Ok(drain),
-                DrainStep::Block {
-                    listener,
-                    deadline: None,
-                } => {
-                    #[cfg(test)]
-                    crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Drain);
-                    listener.wait();
-                    #[cfg(test)]
-                    fault::notify_wait_site_park(fault::WaitSitePark {
-                        deadline: None,
-                        woken: true,
-                    });
-                }
-                // A timeout is looked at by the next step, which reads the leaf once more.
-                DrainStep::Block {
-                    listener,
-                    deadline: Some(at),
-                } => {
-                    #[cfg(test)]
-                    check.round();
-                    #[cfg(test)]
-                    crate::wait::block_probe::blocking(
-                        Some(at.saturating_duration_since(std::time::Instant::now())),
-                        crate::wait::block_probe::WaitObject::Drain,
-                    );
-                    #[cfg(test)]
-                    let call_start = std::time::Instant::now();
-                    #[cfg_attr(
-                        not(test),
-                        allow(unused_variables, reason = "`woken` is read only by the test-only recording below")
-                    )]
-                    let woken = wait_deadline_seamed(listener, at);
-                    // Bounds what would otherwise be an unbounded spin under a mock clock a test
-                    // forgot to advance: `at` is a real `Instant`, so once real time passes it
-                    // this returns immediately every iteration, and only a frozen `remaining()`
-                    // that never catches up would keep re-arming the same, already-past
-                    // deadline forever. See `test_clock::advance_by_elapsed_if_frozen`'s own doc.
-                    // A no-op outside tests and whenever the clock isn't frozen.
-                    #[cfg(test)]
-                    crate::wait::test_clock::advance_by_elapsed_if_frozen(call_start.elapsed());
-                    #[cfg(test)]
-                    fault::notify_wait_site_park(fault::WaitSitePark {
-                        deadline: Some(at),
-                        woken,
-                    });
-                }
-            }
-        }
+        block_on_steps(|| self.drain_step(deadline))
     }
 
     /// One step of a wait on the leaf's drain, shared by the sync and async waits: read the leaf,
@@ -795,20 +836,22 @@ impl CgroupLeaf {
         if self.watch.saw_removal() || self.drain_now()? == TreeDrain::AllMembersExited {
             return Ok(Some(TreeDrain::AllMembersExited));
         }
-        match self.watch.failure() {
-            Some(failure) => {
-                let context = format!(
-                    "the drain of cgroup leaf {} can no longer be watched: {}",
-                    self.leaf_path.display(),
-                    failure.words
-                );
-                Err(crate::error::Error::Io(crate::error::io_context_or_other(
-                    context,
-                    failure.cause.as_ref().map(crate::error::shared_io),
-                )))
-            }
-            None => Ok(None),
-        }
+        self.watch_failure("drain").map_or(Ok(None), Err)
+    }
+
+    /// Why the pump that reports each change of the leaf's `cgroup.events` has stopped, if it has,
+    /// as the error of a wait for the leaf's `what` (`drain`, `freeze`).
+    pub(super) fn watch_failure(&self, what: &str) -> Option<crate::error::Error> {
+        let failure = self.watch.failure()?;
+        let context = format!(
+            "the {what} of cgroup leaf {} can no longer be watched: {}",
+            self.leaf_path.display(),
+            failure.words
+        );
+        Some(crate::error::Error::Io(crate::error::io_context_or_other(
+            context,
+            failure.cause.as_ref().map(crate::error::shared_io),
+        )))
     }
 
     /// Whether the leaf has drained, read now through the held leaf directory, without the watch.
@@ -1416,6 +1459,7 @@ impl CgroupLeaf {
             placed: super::PlacedAtRemoval::default(),
             removed: AtomicBool::new(false),
             teardown_warn_after,
+            freeze_holders: Default::default(),
         }
     }
 
@@ -2015,6 +2059,7 @@ pub(crate) fn create_leaf_under(
         placed: super::PlacedAtRemoval::default(),
         removed: AtomicBool::new(false),
         teardown_warn_after,
+        freeze_holders: Default::default(),
     })
 }
 

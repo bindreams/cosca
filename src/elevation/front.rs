@@ -46,7 +46,7 @@ pub(crate) fn front_named(pid: Option<u32>) -> String {
 
 /// Who the process an [`OwnedChild`] tracks is, as the spawn left it. It is derived from the spawn's
 /// elevation report ([`TrackedKind::of`]). The box's [`kill_root`](OwnedChild::kill_root) and
-/// `terminate_by` apply the rule this module states.
+/// `signal_gate` apply the rule this module states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackedKind {
     /// This process's own child: a plain spawn, an already-elevated parent's child.
@@ -267,14 +267,13 @@ impl OwnedChild {
         }
     }
 
-    /// The cooperative `signal`, sent by the caller's `send`, unless the rule refuses it: a live front
-    /// that relays no signal (osascript) or does not relay `signal` is refused, and nothing is sent.
+    /// Whether the rule lets the cooperative `signal` go: a live front that relays no signal (osascript)
+    /// or does not relay `signal` is refused, and the caller sends nothing.
+    ///
+    /// An open gate stays open: a front's kind is fixed at spawn and its exit is permanent, so only a
+    /// refusal can change. A send made after a wait that followed this check needs no second one.
     #[cfg(unix)]
-    pub(crate) fn terminate_by<T>(
-        &self,
-        signal: crate::signal::Signal,
-        send: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    pub(crate) fn signal_gate(&self, signal: crate::signal::Signal) -> Result<(), Error> {
         let front = self.tracked_kind().front();
         let gate = match terminate_gate(front, self.pid(), || self.running()) {
             Gate::Open | Gate::Exited => relay_gate(front, self.pid(), signal, || self.running()),
@@ -282,13 +281,13 @@ impl OwnedChild {
         };
         match gate {
             Gate::Closed(refusal) => Err(refusal),
-            Gate::Open | Gate::Exited => send(),
+            Gate::Open | Gate::Exited => Ok(()),
             Gate::CgroupOnly(_) => {
                 debug_assert!(
                     false,
                     "a cooperative signal's gate never leaves a front to a cgroup kill"
                 );
-                send()
+                Ok(())
             }
         }
     }

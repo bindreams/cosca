@@ -237,7 +237,10 @@ impl Child {
     /// failed with nothing else signalled) returns at once: there is nothing for a grace wait or sweep to act
     /// on yet.
     ///
-    /// **The grace starts when the stop action returns.** An action that does not return holds the call.
+    /// **The grace starts when the stop action returns.** An action that does not return holds the call. On a
+    /// cgroup leaf the `SIGTERM` waits for the tree's freeze at most the grace, cut to the timeout; a tree that
+    /// has not frozen by then, or whose freeze fails, is sent nothing and swept at once (see
+    /// `stop::send_signal`).
     ///
     /// **An action's error ends the call before its grace unless its last prepared send was made.** When
     /// the last prepared send of the child's stop action was refused, or failed before it was made, or the
@@ -313,6 +316,24 @@ impl StopWaits for Child {
 
     async fn root_exited_by(&self, by: Deadline) -> Result<bool, Error> {
         AsyncDriver(&self.inner).root_exited_by(by).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        within: Option<Duration>,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        AsyncDriver(&self.inner).tree_frozen(freeze, within).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen_by(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        by: Deadline,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        AsyncDriver(&self.inner).tree_frozen_by(freeze, by).await
     }
 
     #[cfg(windows)]

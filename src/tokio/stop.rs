@@ -7,9 +7,9 @@
 //! function here is the sync one of the same name over the same target, with its waits awaited: no
 //! runtime thread blocks and no wait for a process uses the blocking pool. That holds for these
 //! functions, not for an action that also calls the blocking ones of [`cosca::stop`](crate::stop) over
-//! the same target. A prepared function that sends and does not wait (`send_signal`,
-//! `send_ctrl_break_to_group`) is the sync function made `async`, so an action composes it as it
-//! composes the others. So is `send_wm_close`, whose awaits are only looks at the root.
+//! the same target. A prepared function that sends and does not wait (`send_ctrl_break_to_group`) is the
+//! sync function made `async`, so an action composes it as it composes the others. So is `send_wm_close`,
+//! whose awaits are only looks at the root. `send_signal` awaits a cgroup tree's freeze.
 //!
 //! [`tokio::Child::terminate`]: crate::tokio::Child::terminate
 
@@ -50,6 +50,26 @@ impl StopWaits for AsyncDriver<'_> {
         crate::tokio::drive::exited_until(self.0.proc.os_process(), by.at_on(ClockKind::ASYNC_PROCESS_WAIT)).await
     }
 
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        within: Option<Duration>,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        freeze
+            .wait_async(within.and_then(crate::tokio::wait::deadline_from))
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen_by(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        by: Deadline,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        freeze.wait_async(by.at_on(ClockKind::Tokio)).await
+    }
+
     #[cfg(windows)]
     type Proxy = crate::tokio::Child;
 
@@ -82,7 +102,8 @@ impl StopWaits for AsyncDriver<'_> {
 ///
 /// # Runtime
 ///
-/// On Unix it waits for nothing and needs no runtime. On Windows neither does the direct send, but a stop
+/// On Unix it is `send_signal` with `SIGTERM`, and needs what that needs. On Windows the direct send needs
+/// no runtime, but a stop
 /// through the console-event proxy needs a runtime, on which the proxy is started, and no driver. Outside one it
 /// panics as tokio does, before it looks at the child, so also for a child that has exited. A stop that can start
 /// no proxy needs none: one in a call given a zero timeout, or one for a child the proxy is refused for (cosca did
@@ -93,7 +114,7 @@ impl StopWaits for AsyncDriver<'_> {
 /// On Windows: see [`stop::default`](crate::stop::default#panics).
 pub async fn default(target: &StopTarget<'_>) -> Result<(), Error> {
     #[cfg(unix)]
-    return crate::stop::default(target);
+    return send_signal(target, crate::Signal::Term).await;
     #[cfg(windows)]
     {
         if !target.created_on_our_console() {
@@ -113,11 +134,28 @@ fn require_proxy_runtime(target: &StopTarget<'_>) {
     }
 }
 
-/// Unix: sends `signal`, and does not wait. As [`stop::send_signal`](crate::stop::send_signal), with the
-/// same rules, on a root target and on a tree target.
+/// Unix: sends `signal`. As [`stop::send_signal`](crate::stop::send_signal), with the same rules, on a root
+/// target and on a tree target, and the wait for a cgroup leaf's freeze awaited: no thread blocks. A future
+/// dropped during that wait sends nothing and lets go of its hold on the freeze: the leaf is thawed if this
+/// was the last call holding a freeze that cosca made. What the freeze cannot do is listed under "When the
+/// freeze cannot do its job" in the sync function's docs.
+///
+/// # Runtime
+///
+/// On a tree target whose tree freezes (a Linux cgroup leaf), the wait for the freeze is bounded by the call's
+/// timeout, and in `graceful_shutdown_tree` by its grace, cut to the timeout. A non-zero bound needs a runtime
+/// with the time driver, which the call asks for before it does anything, also when the bound has run out
+/// by then. An untimed `terminate_tree`'s send, and one with a zero timeout or grace, need no driver, nor does
+/// a send to any other target.
 #[cfg(unix)]
 pub async fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
-    crate::stop::send_signal(target, signal)
+    #[cfg(target_os = "linux")]
+    if target.covers_tree() && target.child().tree.tree_freezer().is_some() {
+        if let Some(within) = target.freeze_within() {
+            require_drivers_within(WaitKind::Freeze, within);
+        }
+    }
+    crate::stop::send_signal_with(&AsyncDriver(target.child()), target, signal).await
 }
 
 /// Windows: sends `CTRL_BREAK` to the child's console process group from this process, and does not wait.

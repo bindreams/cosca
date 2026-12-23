@@ -7,6 +7,8 @@ use std::fmt;
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::treewalk::{Left, Listing};
+#[cfg(target_os = "linux")]
+use crate::containment::TreeFreezer;
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::error::Error;
 use crate::identity::ProcessId;
@@ -128,6 +130,14 @@ pub(crate) trait Contains: fmt::Debug {
     /// The tree's own kernel edge for "no member runs" (a cgroup's `populated`, a job's process
     /// list, a marker pipe's EOF); `None` for a group, a session and a walk.
     fn drain_edge(&self) -> Option<DrainEdge<'_>>;
+
+    /// Linux: what freezes the tree for one cooperative send, so that no member forks between the listing
+    /// and its signal: a cgroup leaf's `cgroup.freeze`. Lent without acting; `None` for a mechanism that
+    /// cannot freeze its tree.
+    #[cfg(target_os = "linux")]
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        None
+    }
 
     /// The kernel the waits of this mechanism's kills re-open what they reached through
     /// ([`TreeKill`]), for a wait the tree makes with no kill of its own (over a tree already killed).
@@ -342,6 +352,17 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.drain_edge(),
             #[cfg(test)]
             Mechanism::Fake(m) => m.drain_edge(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        match self {
+            Mechanism::Cgroup(m) => m.tree_freezer(),
+            Mechanism::Group(m) => m.tree_freezer(),
+            Mechanism::Walk(m) => m.tree_freezer(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.tree_freezer(),
         }
     }
 

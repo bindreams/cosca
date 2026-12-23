@@ -19,6 +19,24 @@ pub(crate) trait StopWaits {
     /// runs on ([`Deadline::at_on`]), and arms from as it is, never from a duration derived from it.
     async fn root_exited_by(&self, by: Deadline) -> Result<bool, Error>;
 
+    /// Linux: until every member of the tree `freeze` holds is frozen, the tree is empty, or `within` is over
+    /// (`None`: no bound).
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        within: Option<Duration>,
+    ) -> Result<crate::containment::FreezeOutcome, Error>;
+
+    /// Linux: [`tree_frozen`](Self::tree_frozen) until the instant `by`, which the driver reads on the clock its
+    /// wait runs on ([`Deadline::at_on`]).
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen_by(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        by: Deadline,
+    ) -> Result<crate::containment::FreezeOutcome, Error>;
+
     /// Windows: the proxy's handle as this driver starts it: the sync `Child`, or the async one. Dropping
     /// it kills and reaps the proxy, so a call that ends or is dropped while it holds one ends the proxy.
     #[cfg(windows)]

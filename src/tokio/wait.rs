@@ -60,6 +60,9 @@ pub(crate) enum WaitKind {
     /// The `execve` of a released child, on a channel.
     #[cfg(target_os = "linux")]
     Exec,
+    /// A cgroup leaf's freeze, heard through the leaf's own pump: only its bound is tokio's.
+    #[cfg(target_os = "linux")]
+    Freeze,
 }
 
 /// Panics, as tokio does, unless the current runtime has what a wait for `kind` needs.
@@ -80,16 +83,25 @@ pub(crate) fn require_drivers(kind: WaitKind) {
     match kind {
         WaitKind::Exit | WaitKind::Drain => {
             require_io_driver();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "asks for the time driver; never polled, so it arms nothing"
-            )]
-            drop(::tokio::time::sleep(Duration::ZERO));
+            require_time_driver();
         }
         WaitKind::DrainLook => {}
         #[cfg(target_os = "linux")]
         WaitKind::Exec => require_io_driver(),
+        #[cfg(target_os = "linux")]
+        WaitKind::Freeze => require_time_driver(),
     }
+}
+
+/// A timer made without the time driver panics; this one is never polled, so it arms nothing.
+#[cfg(unix)]
+#[track_caller]
+fn require_time_driver() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "asks for the time driver; never polled, so it arms nothing"
+    )]
+    drop(::tokio::time::sleep(Duration::ZERO));
 }
 
 /// On Windows an exit is awaited through the OS's registered waits, and so are a child's pipes; neither needs

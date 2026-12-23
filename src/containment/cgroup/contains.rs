@@ -11,7 +11,7 @@ use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::tree_kill::Unnamed;
 use crate::containment::treewalk::Listing;
-use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
 impl std::fmt::Debug for CgroupLeaf {
@@ -132,6 +132,11 @@ impl Contains for CgroupLeaf {
 
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {
         Some(DrainEdge::Cgroup(self))
+    }
+
+    /// The leaf itself: its freeze ([`freeze`](CgroupLeaf::freeze)) freezes every cgroup under it too.
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        Some(TreeFreezer::Cgroup(self))
     }
 
     fn kernel(&self) -> &dyn crate::identity::Kernel {

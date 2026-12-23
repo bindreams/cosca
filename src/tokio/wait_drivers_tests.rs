@@ -480,6 +480,63 @@ fn wait_tree_over_a_leaf_is_refused_whether_or_not_the_roots_exit_is_reported() 
     }
 }
 
+/// The async `send_signal` to a tree that freezes asks for the time driver by the durations its call was
+/// given, never by the time left: the timeout, and in a shutdown the grace cut to it; a zero one, or none in
+/// `terminate_tree`, asks for nothing. The leaf is a drained directory, so a call that asks for nothing
+/// answers at its first poll.
+///
+/// Mutants: the ask reads the clock (the [`INSTANT`] rows answer); it asks by the grace alone, or by the
+/// timeout alone; it asks whatever the durations (the zero rows panic).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn send_signal_to_a_freezing_tree_asks_for_the_time_driver_by_the_calls_durations() {
+    use crate::containment::cgroup::{test_support::FakeLeaf, CgroupLeaf};
+    use crate::containment::treewalk::WalkToken;
+    use crate::containment::{Mechanism, Tree};
+    use crate::stop::TreeCall;
+
+    let zero = Duration::ZERO;
+    // (grace: `None` for terminate_tree, timeout, asks)
+    let rows = [
+        (None, None, false),
+        (None, Some(zero), false),
+        (None, Some(INSTANT), true),
+        (None, Some(FAR), true),
+        (Some(zero), None, false),
+        (Some(INSTANT), None, true),
+        (Some(FAR), None, true),
+        (Some(zero), Some(FAR), false),
+        (Some(FAR), Some(zero), false),
+        (Some(INSTANT), Some(FAR), true),
+        (Some(FAR), Some(INSTANT), true),
+        (Some(INSTANT), Some(INSTANT), true),
+    ];
+    let leaf = FakeLeaf::new("cosca-send-signal-drivers", false);
+    let mut inner = child_over(&root(true));
+    inner.tree = Tree::contained(Mechanism::Cgroup(CgroupLeaf::for_test_at(leaf.leaf.clone())));
+    inner.tree.drained(true);
+    let walk = WalkToken::new();
+    for (grace, timeout, asks) in rows {
+        let case = format!("grace: {grace:?}, timeout: {timeout:?}");
+        let call = grace.map_or(TreeCall::SignalOnly, |grace| TreeCall::Shutdown { walk: &walk, grace });
+        let target = || StopTarget::tree(&inner, call).with_deadline(timeout.and_then(Deadline::tokio));
+        if asks {
+            for lacking in LACKING.iter().filter(|lacking| !lacking.runtime || lacking.io) {
+                let target = target();
+                lacking.assert_refuses(&case, crate::tokio::stop::send_signal(&target, crate::Signal::Term));
+            }
+        } else {
+            let runtime = no_driver();
+            let _entered = runtime.enter();
+            let target = target();
+            drop(answered(
+                &case,
+                crate::tokio::stop::send_signal(&target, crate::Signal::Term),
+            ));
+        }
+    }
+}
+
 /// The same over a real tree: one that runs, and one that has drained with its root's exit reported. The
 /// root exits by itself: none of the refused calls reached it.
 fn calls_over_a_real_tree_are_refused() {

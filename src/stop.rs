@@ -163,6 +163,8 @@ mod wm_close;
 pub(crate) use action::StopAction;
 pub use outcome::{SendOutcome, StopError};
 pub(crate) use target::root_exited_within;
+#[cfg(target_os = "linux")]
+use target::tree_frozen_within;
 #[cfg(feature = "tokio")]
 pub(crate) use target::wait_exit_with;
 pub use target::StopTarget;
@@ -280,7 +282,7 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
     }
 }
 
-/// Unix: sends `signal`, and does not wait.
+/// Unix: sends `signal`, and does not wait for the target to act on it.
 ///
 /// A send is made inside the rules `terminate` applies, whoever calls this function, to the root and to
 /// the tree alike: an elevation front that does not relay `signal` to its program is refused with
@@ -293,9 +295,48 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 /// (a cgroup leaf's listing, a process group, a session, a walk, an fd marker's sweep; see the module
 /// doc for what the calling tree call does with the outcome).
 ///
+/// A Linux [`CgroupV2`](crate::Containment::CgroupV2) tree is frozen for the send (`cgroup.freeze`) and
+/// thawed after it, so no member forks between the listing and its signal. A send the front's rule refuses
+/// freezes nothing. The call blocks until every member is frozen, or until its bound: the call's timeout,
+/// and in `graceful_shutdown_tree` also its grace, which runs from the start of this wait. A member that
+/// cannot freeze (one in a wait the kernel does not interrupt, such as a FUSE request its own tree serves)
+/// holds the call until the bound, when the tree is thawed and nothing is sent; an untimed `terminate_tree`
+/// has no bound and waits for it. A bound already past before the freeze (a zero timeout or grace) writes
+/// nothing. In `graceful_shutdown_tree` a freeze that falls short goes straight to the sweep, with no grace
+/// waited, unless an earlier send of the stop action went out or the action goes on and answers `Ok`.
+/// Concurrent calls on one tree share the freeze: the last to return thaws it. A tree a third party froze
+/// stays frozen after the call.
+///
 /// On a macOS [`FdMarker`](crate::Containment::FdMarker) tree that has a process group, a member can be sent
 /// the signal twice (see there). A handler that must run once per request tolerates a repeat, or the caller
 /// sends to the root target.
+///
+/// # When the freeze cannot do its job
+///
+/// The limits of a cgroup tree's freeze, and what ends each:
+///
+/// - **A member that cannot freeze** holds an untimed `terminate_tree` (above) until its own wait ends.
+///   `kill_tree` from another thread ends the call once that wait can end, and `terminate_tree_timeout`
+///   bounds it.
+/// - **The calling process is in the tree.** It is a member like any other. If it is in the leaf or a
+///   cgroup under it, the freeze freezes it with the tree, and it stays frozen until another process writes
+///   `0` to the leaf's `cgroup.freeze` or kills it.
+/// - **The calling process ends while it holds the freeze** (a signal at its default action, `SIGKILL`, an
+///   abort, `std::process::exit` from another thread). No thaw runs: the tree stays frozen until another
+///   process writes `0` to the leaf's `cgroup.freeze` or kills the tree. The window is the wait for the
+///   freeze, which has no end in an untimed `terminate_tree` over a member that cannot freeze.
+/// - **Another program writes the leaf's `cgroup.freeze`** while a call runs. The file is cosca's to write
+///   then. A `0` written after the tree froze and before the send lets a member fork past the signal. A `0`
+///   written before every member is frozen makes the call wait until the tree is empty or the leaf is frozen
+///   again: a `1` written to the file, or `kill_tree` from another thread, ends the wait once a member's
+///   uninterruptible request has ended, and `terminate_tree_timeout` ends it at its timeout with nothing
+///   sent. After a call reported that its thaw was refused, the next call thaws the leaf even if another
+///   program has thawed it and frozen it again since.
+/// - **The caller can no longer write the leaf's files.** A cgroup tree is stopped and killed through its
+///   leaf's `cgroup.freeze` and `cgroup.kill`. A caller that can no longer write them (its credentials
+///   changed after the spawn) gets the kernel's refusal, and nothing is sent.
+/// - **A thaw the kernel refuses** leaves the tree frozen until `kill_tree` ends it or something writes `0`
+///   to the leaf's `cgroup.freeze`. It is the call's error.
 ///
 /// # Elevation fronts
 ///
@@ -317,33 +358,107 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///
 /// # Errors
 ///
-/// A refused send, or one the OS refused, as [`Child::terminate`](crate::Child::terminate) answers it.
+/// A refused send, or one the OS refused, as [`Child::terminate`](crate::Child::terminate) answers it. On
+/// a cgroup tree, with nothing sent: a refused or failed freeze, a timeout that passed before the tree froze
+/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). After the send, a failed
+/// thaw, below the send's own error when that failed too.
 #[cfg(unix)]
 pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
-    let child = target.child();
-    // Every send, to the root or to the tree, runs only once the front's rule has let it. The outer
-    // `Err` is the refusal, the inner `Result` the send's own answer.
-    let gated = child.proc.terminate_by(signal, || {
-        Ok(match target.scope() {
-            Scope::Root => {
-                let sent = child.proc.signal(crate::signal::Sig::Graceful(signal));
-                match &sent {
-                    Ok(crate::signal::Sent::Delivered) => target.note_root_sent(),
-                    // Not delivered: the root was gone, or its exit had begun. Nothing was sent.
-                    Ok(crate::signal::Sent::Gone | crate::signal::Sent::Exited) => target.note_root_gone(),
-                    Err(refusal) => target.note_not_sent(refusal, UnsentKind::NotSent),
-                }
-                sent.map(drop)
-            }
-            Scope::Tree(call) => target.send_tree(call, crate::containment::TreeStop::of(signal)),
-        })
-    });
-    match gated {
-        Err(refusal) => {
-            target.note_not_sent(&refusal, UnsentKind::NotSent);
-            Err(refusal)
+    crate::child::graceful::shutdown::run_ready(send_signal_with(
+        &crate::child::graceful::shutdown::BlockingDriver(target.child()),
+        target,
+        signal,
+    ))
+}
+
+/// Unix: the one body of [`send_signal`], for the driver that blocks and the one that awaits, which
+/// differ only in the wait for a frozen tree. The front's rule is checked first, for both scopes: a refusal
+/// is the answer, and nothing is frozen. A tree whose mechanism freezes it goes on to `send_frozen`.
+#[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(unused_variables, reason = "only a Linux cgroup leaf's freeze waits")
+)]
+pub(crate) async fn send_signal_with<D: StopWaits>(
+    driver: &D,
+    target: &StopTarget<'_>,
+    signal: crate::Signal,
+) -> Result<(), Error> {
+    // Not checked again after the freeze's wait: an open gate stays open (`OwnedChild::signal_gate`).
+    if let Err(refusal) = target.child().proc.signal_gate(signal) {
+        target.note_not_sent(&refusal, UnsentKind::NotSent);
+        return Err(refusal);
+    }
+    #[cfg(target_os = "linux")]
+    if let Scope::Tree(_) = target.scope() {
+        if let Some(freezer) = target.child().tree.tree_freezer() {
+            return send_frozen(driver, target, signal, freezer).await;
         }
-        Ok(sent) => sent,
+    }
+    send_signal_now(target, signal)
+}
+
+/// Linux: [`send_signal_with`] on a tree `freezer` freezes: frozen for the send, and thawed after it, so no
+/// member forks between the listing and its signal. The wait for the freeze ends by
+/// [`StopTarget::freeze_bound`]. Where the freeze falls short, nothing is sent, with no fallback to an
+/// unfrozen send, and the shortfall is the call's error, which [`StopTarget::note_unfrozen`] records. A
+/// thaw that fails after the send is its error, below the send's when that failed too; a graceful shutdown,
+/// which can go on to succeed, also logs it at `warn`.
+#[cfg(target_os = "linux")]
+async fn send_frozen<D: StopWaits>(
+    driver: &D,
+    target: &StopTarget<'_>,
+    signal: crate::Signal,
+    freezer: crate::containment::TreeFreezer<'_>,
+) -> Result<(), Error> {
+    let unfrozen = |shortfall: Error, attempted: bool| {
+        target.note_unfrozen(&shortfall, attempted);
+        Err(shortfall)
+    };
+    let bound = target.freeze_bound();
+    if let Some(passed) = bound.passed() {
+        return unfrozen(target.unfrozen_before(passed), false);
+    }
+    let freeze = match freezer.freeze() {
+        Ok(freeze) => freeze,
+        Err(refused) => return unfrozen(refused, true),
+    };
+    let sent = match tree_frozen_within(driver, &freeze, bound).await {
+        // A tree that emptied goes on to the send, which finds no member.
+        Ok(None) => send_signal_now(target, signal),
+        Ok(Some(bound)) => unfrozen(target.unfrozen_by(bound), true),
+        Err(failed) => unfrozen(failed, true),
+    };
+    let thaw = match freeze.thaw() {
+        Ok(()) => return sent,
+        Err(thaw) => thaw,
+    };
+    let call = format!("send_signal({})", target.pid());
+    if matches!(target.scope(), Scope::Tree(TreeCall::Shutdown { .. })) {
+        log::warn!("{call}: {}", crate::error::Report(&thaw));
+    }
+    Err(match sent {
+        Ok(()) => thaw,
+        Err(sent) => sent.with_peers_or_warn(&call, [thaw]),
+    })
+}
+
+/// Unix: `signal` to the target, once the front's rule has let it ([`send_signal_with`]).
+#[cfg(unix)]
+fn send_signal_now(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {
+    let child = target.child();
+    match target.scope() {
+        Scope::Root => {
+            let sent = child.proc.signal(crate::signal::Sig::Graceful(signal));
+            match &sent {
+                Ok(crate::signal::Sent::Delivered) => target.note_root_sent(),
+                // Not delivered: the root was gone, or its exit had begun. Nothing was sent.
+                Ok(crate::signal::Sent::Gone | crate::signal::Sent::Exited) => target.note_root_gone(),
+                Err(refusal) => target.note_not_sent(refusal, UnsentKind::NotSent),
+            }
+            sent.map(drop)
+        }
+        Scope::Tree(call) => target.send_tree(call, crate::containment::TreeStop::of(signal)),
     }
 }
 
@@ -753,3 +868,7 @@ pub(crate) async fn send_wm_close_with<D: StopWaits>(driver: &D, target: &StopTa
 #[cfg(test)]
 #[path = "stop_tests.rs"]
 mod stop_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "stop/tree_freeze_tests.rs"]
+mod tree_freeze_tests;

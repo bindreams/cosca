@@ -252,7 +252,10 @@ async fn ask<D: StopWaits>(
             &mut proxy,
             crate::wait::teardown_warn::LATE,
             |after| warn_still_waiting(Some(proxy_pid), record.pid, event, after),
-            target.deadline(),
+            // The OS measures the proxy's wait on the real clock.
+            target
+                .deadline()
+                .and_then(|deadline| deadline.at_on(super::ClockKind::Real)),
         )
         .await;
     // Dropped before the match so a failed wait, and a deadline that ran out, have ended the proxy before

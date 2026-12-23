@@ -75,25 +75,29 @@ fn spawn_nobody_front() -> (crate::Child, PipeWriter) {
     (child, stdin)
 }
 
-/// While it lives, this thread has no `CAP_KILL` in its effective set: its signal to another user's
-/// process is refused. Capabilities are per thread, so the test's own thread is the only one
-/// affected; the guard puts the capability back.
+/// While it lives, this thread lacks one capability in its effective set. Capabilities are per thread,
+/// so the test's own thread is the only one affected; the guard puts the capability back.
 #[must_use = "the capability returns as soon as the guard is dropped"]
-pub(crate) struct WithoutKillCap(rustix::thread::CapabilitySets);
+pub(crate) struct WithoutCap(rustix::thread::CapabilitySets);
 
-impl WithoutKillCap {
-    /// Drops `CAP_KILL`, and asserts a signal to `pid`, another user's process, is now refused.
-    pub(crate) fn refusing(pid: u32) -> WithoutKillCap {
-        use rustix::thread::{capabilities, set_capabilities, CapabilitySet};
+impl WithoutCap {
+    /// Drops `cap`, which the thread must hold.
+    pub(crate) fn dropping(cap: rustix::thread::CapabilitySet) -> WithoutCap {
+        use rustix::thread::{capabilities, set_capabilities};
         let saved = capabilities(None).expect("capget");
         assert!(
-            saved.effective.contains(CapabilitySet::KILL),
-            "the cgroup lane runs as root, with CAP_KILL: {saved:?}"
+            saved.effective.contains(cap),
+            "the cgroup lane runs as root, with {cap:?}: {saved:?}"
         );
         let mut without = saved;
-        without.effective.remove(CapabilitySet::KILL);
-        set_capabilities(None, without).expect("capset without CAP_KILL");
-        let guard = WithoutKillCap(saved);
+        without.effective.remove(cap);
+        set_capabilities(None, without).expect("capset without the capability");
+        WithoutCap(saved)
+    }
+
+    /// Drops `CAP_KILL`, and asserts a signal to `pid`, another user's process, is now refused.
+    pub(crate) fn refusing(pid: u32) -> WithoutCap {
+        let guard = WithoutCap::dropping(rustix::thread::CapabilitySet::KILL);
         let target = rustix::process::Pid::from_raw(pid as i32).expect("a positive pid");
         assert_eq!(
             rustix::process::test_kill_process(target),
@@ -104,9 +108,9 @@ impl WithoutKillCap {
     }
 }
 
-impl Drop for WithoutKillCap {
+impl Drop for WithoutCap {
     fn drop(&mut self) {
-        rustix::thread::set_capabilities(None, self.0).expect("capset to restore CAP_KILL");
+        rustix::thread::set_capabilities(None, self.0).expect("capset to restore the capability");
     }
 }
 
@@ -838,7 +842,7 @@ fn cgroup_drop_of_a_front_outside_its_leaf_leaves_it_running_and_kills_the_rest(
 fn cgroup_kill_of_a_front_that_refuses_signals_is_ok(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = spawn_nobody_front();
     {
-        let _refusing = WithoutKillCap::refusing(child.pid());
+        let _refusing = WithoutCap::refusing(child.pid());
         child.kill().expect("the cgroup kill ends the front");
         child.kill_tree().expect("the cgroup kill ends the front");
     }
@@ -857,7 +861,7 @@ fn cgroup_drop_of_a_front_that_refuses_signals_reaps_it(#[fixture(cgroup)] _grou
     release.observe(child.pid());
     let mark = crate::log_capture::mark();
     {
-        let _refusing = WithoutKillCap::refusing(child.pid());
+        let _refusing = WithoutCap::refusing(child.pid());
         drop(child);
     }
     release.assert_killed();
@@ -871,7 +875,7 @@ fn cgroup_drop_of_a_front_that_refuses_signals_reaps_it(#[fixture(cgroup)] _grou
 fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = spawn_nobody_front();
     let pid = child.pid();
-    let _refusing = WithoutKillCap::refusing(pid);
+    let _refusing = WithoutCap::refusing(pid);
     let reaps = crate::child::spawn::fault::record_teardown_reaps();
     // Closed at the teardown's wait: a front nothing killed then exits 0, and the status below fails.
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
@@ -1009,7 +1013,7 @@ fn cgroup_kill_of_an_exited_front_that_refuses_signals_is_ok(#[fixture(cgroup)] 
     drop(stdin);
     crate::test_child::wait_until_zombie(pid);
     {
-        let _refusing = WithoutKillCap::refusing(pid);
+        let _refusing = WithoutCap::refusing(pid);
         child.kill().expect("an exited front is killed like any exited child");
         child
             .kill_tree()
