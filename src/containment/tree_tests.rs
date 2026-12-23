@@ -326,6 +326,25 @@ fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
     }
 }
 
+/// A wait on a tree with no containment answers what its tree calls answer, and so advises none of them. A
+/// contained mechanism with no drain edge is advised to use them.
+///
+/// Mutant: a tree with no containment is answered with the advice to call `kill_tree()`/`terminate_tree()`,
+/// which it refuses.
+#[skuld::test]
+fn a_wait_on_a_tree_with_no_containment_advises_no_tree_call() {
+    for tree in [Tree::none(), Tree::delegated()] {
+        let refused = tree.require_contained().expect_err("no containment");
+        let err = tree.wait_drained(None).expect_err("no containment");
+        assert_eq!(err.to_string(), refused.to_string());
+    }
+
+    let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+    let tree = Tree::contained(Mechanism::Fake(fake));
+    let err = tree.wait_drained(None).expect_err("no drain edge");
+    assert!(err.to_string().contains("kill_tree()/terminate_tree()"), "{err}");
+}
+
 /// A cgroup leaf's release consumes it: the tree still reports a cgroup, a settle still answers, and
 /// the awaited steps of the release have nothing left to take.
 ///

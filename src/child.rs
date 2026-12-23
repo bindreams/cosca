@@ -270,16 +270,15 @@ impl Child {
     }
 
     /// The tree-teardown mechanism for this child: a nested member reports
-    /// [`Containment::Delegated`], an uncontained child [`Containment::None`]. Use
-    /// [`Containment::can_teardown`] to predict whether `kill_tree`/`terminate_tree`
-    /// act or return `Unsupported`.
+    /// [`Containment::Delegated`], an uncontained child [`Containment::None`]. [`Containment`] says
+    /// which tree calls each variant serves.
     pub fn containment(&self) -> Containment {
         self.tree.containment()
     }
 
     /// The entry check of `kill_tree`, `send_kill_tree`, `terminate_tree(_timeout)` and
-    /// `graceful_shutdown_tree(_timeout)`, sync and async; callees do not re-check. `wait_tree(_timeout)` asks
-    /// whether the tree has a drain edge instead, and does not call this.
+    /// `graceful_shutdown_tree(_timeout)`, sync and async; callees do not re-check. `wait_tree(_timeout)` does
+    /// not call this: its check is [`Tree::require_drain_edge`](crate::containment::Tree::require_drain_edge).
     pub(crate) fn require_contained(&self) -> Result<(), Error> {
         self.tree.require_contained()
     }

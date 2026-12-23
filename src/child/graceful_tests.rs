@@ -691,10 +691,10 @@ fn a_look_at_the_root_that_is_not_ready_after_a_failed_sweep_does_not_wait() {
 
 // The invariant under test: only an AUTHORITATIVE drain-observable mechanism (cgroup v2, Windows
 // job object — kernel-owned membership a live process cannot leave without exiting) may skip
-// the hard sweep when a tree drains on its own within `grace`. macOS's fd marker IS
-// drain-observable (`can_observe_drain()` is true) but its EOF is advisory — see `TreeDrain`'s
-// own doc — so it must land in the same "sweep always runs" bucket as a mechanism with no drain
-// edge at all, not the "skip the sweep" bucket. Proven by forcing `kill_tree` to fail: the call
+// the hard sweep when a tree drains on its own within `grace`. macOS's fd marker has a
+// drain edge, but its EOF is advisory — see `TreeDrain`'s own doc — so it must land in the same
+// "sweep always runs" bucket as a mechanism with no drain edge at all, not the "skip the sweep"
+// bucket. Proven by forcing `kill_tree` to fail: the call
 // only comes back `Ok` if that branch was never entered. Both arms are real, exercised
 // assertions on every platform, not a skip.
 //

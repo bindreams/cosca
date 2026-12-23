@@ -196,14 +196,8 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace-wait watches, and when the sweep is skipped,** are as for the sync
+    /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
     ///
     /// **Windows.** What the default signals, what it refuses, what the grace costs and what success
     /// proves are those of the sync [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
