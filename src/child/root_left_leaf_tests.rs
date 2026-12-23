@@ -198,7 +198,11 @@ fn held_cat_in_cgroup() -> (crate::Command, crate::PipeWriter) {
     (cmd, writer)
 }
 
-/// What a drained `graceful_shutdown_tree_timeout` whose read of the root's place failed with `EIO`
+/// Non-zero, so the freeze is not skipped and the send is reached. None of it is waited: a drained leaf
+/// answers the freeze wait at its first read, and the call ends at the send's read.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What a drained `graceful_shutdown_tree` whose read of the root's place failed with `EIO`
 /// left: the call's answer must be that read's error, and the root, which nothing reaped, still runs.
 fn assert_ended_on_the_read(shutdown: Result<std::process::ExitStatus, crate::error::Error>, exited: bool) {
     let error = shutdown.expect_err("an unreadable place ends the call");
@@ -210,7 +214,7 @@ fn assert_ended_on_the_read(shutdown: Result<std::process::ExitStatus, crate::er
     assert!(!exited, "the handle keeps the root, which runs on");
 }
 
-/// `graceful_shutdown_tree_timeout` over a leaf that drained because its root was moved out, whose read
+/// `graceful_shutdown_tree` over a leaf that drained because its root was moved out, whose read
 /// of the root's place fails (`EIO`), ends with that read's error, and the handle keeps the root.
 ///
 /// Mutant: the failed read is dropped, so the call goes on as for a root outside its leaf.
@@ -229,7 +233,7 @@ fn a_drained_shutdown_whose_roots_place_cannot_be_read_ends_on_the_read(#[fixtur
     move_out_of_its_leaf(child.pid());
 
     let unreadable = kernel.state_every_pid_read("cgroup", Err(libc::EIO));
-    let shutdown = child.graceful_shutdown_tree_timeout(Duration::ZERO, Duration::ZERO);
+    let shutdown = child.graceful_shutdown_tree(GRACE);
     drop(unreadable);
     let exited = child
         .proc
@@ -268,9 +272,7 @@ async fn async_a_drained_shutdown_whose_roots_place_cannot_be_read_ends_on_the_r
     move_out_of_its_leaf(pid);
 
     let unreadable = kernel.state_every_pid_read("cgroup", Err(libc::EIO));
-    let shutdown = child
-        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::ZERO)
-        .await;
+    let shutdown = child.graceful_shutdown_tree(GRACE).await;
     drop(unreadable);
     let exited = child
         .inner

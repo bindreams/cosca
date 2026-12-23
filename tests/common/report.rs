@@ -29,8 +29,6 @@ thread_local! {
     static LAST_REPORTED_ID: Cell<Option<ProcessId>> = const { Cell::new(None) };
     static LAST_REPORTED_LIVENESS: Cell<Option<Liveness>> = const { Cell::new(None) };
     static LAST_REPORTED_CONTAINED: Cell<Option<bool>> = const { Cell::new(None) };
-    #[cfg(feature = "tokio")]
-    static LAST_ASYNC_ROOT: Cell<Option<ProcessId>> = const { Cell::new(None) };
     static REAPABLE_AFTER_RELEASE: RefCell<Option<Rc<Cell<Option<u32>>>>> = const { RefCell::new(None) };
 }
 
@@ -92,19 +90,6 @@ pub fn last_reported_grandchild_id() -> Option<ProcessId> {
     LAST_REPORTED_ID.with(Cell::get)
 }
 
-/// Blocks until the root of the async tree most recently spawned on this thread has exited. An
-/// async `Child`'s drop only sends the kill, so a test whose helper panicked calls this before
-/// returning: the root inherited the test's stdio and must be gone by then. Waits by identity.
-#[cfg(feature = "tokio")]
-pub fn wait_for_last_async_root() {
-    let id = LAST_ASYNC_ROOT
-        .with(Cell::get)
-        .expect("an async tree helper recorded its root before panicking");
-    cosca::Process::open(id)
-        .and_then(|root| root.map_or(Ok(()), |root| root.wait()))
-        .expect("wait for the async tree's root");
-}
-
 fn record(pid: u32) {
     LAST_REPORTED.with(|c| c.set(Some(pid)));
     LAST_REPORTED_ID.with(|c| c.set(None));
@@ -146,13 +131,8 @@ fn drop_skipped_its_kill(mark: usize) -> bool {
 /// [`log_mark`](super::log_mark) taken, after [`install_log_capture`](super::install_log_capture),
 /// before the helper ran.
 ///
-/// What ends the grandchild depends on the tree. A Linux cgroup or process-group tree of an
-/// `*_ending_a_failure` helper was ended by its `kill_tree` before the unwind and asserted dead
-/// there, so the drop proves nothing about it: the drop's own kill of an orphaned grandchild is the
-/// library's tests, `cgroup_drop_of_an_exited_unreaped_root_kills_its_orphaned_descendant` (sync and
-/// tokio) and `dropping_an_exited_but_unreaped_process_group_child_still_kills_the_group`. Any other
-/// tree's grandchild is ended by that drop's tree kill, or by itself first: the unwind closes the
-/// sockets and the listener, then drops the `Child` last (`Held`'s field order).
+/// What ends the grandchild is that drop's tree kill, or the grandchild itself, once the unwind has closed
+/// its socket.
 ///
 /// The grandchild must have been a live member of the containment when identified, and the drop
 /// must not have skipped its kill; both are asserted so the wait cannot hang. On a skipped kill
@@ -314,7 +294,6 @@ fn release(stream: TcpStream) {
 pub async fn report_grandchild_async(report: ::tokio::net::TcpListener, root: &mut cosca::tokio::Child) -> ProcessId {
     use ::tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    LAST_ASYNC_ROOT.with(|c| c.set(root.id()));
     let root_pid = root.pid();
     let std_stream = super::accept::accept_or_die_async(&report, root).await;
     drop(report);

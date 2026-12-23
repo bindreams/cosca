@@ -22,6 +22,10 @@ pub(crate) struct Prepared {
     /// elevated spawn is refused (see [`front_refused`](crate::containment::cgroup::front_refused)).
     #[cfg(target_os = "linux")]
     pub unplaceable: Option<crate::error::Error>,
+    /// Whether the child is an elevation front ([`watch_front`](Prepared::watch_front)), whose process
+    /// group a failed spawn's [`tear_down`](Prepared::tear_down) sends nothing.
+    #[cfg(target_os = "linux")]
+    pub front: bool,
     /// The marker pipe for a contained macOS root. `None` for a nested member, an
     /// uncontained or elevation-derived spawn, or a failed install of any mode but `Strongest`
     /// (which degrades to the process group, or the tree walk for `TreeWalk`).
@@ -89,6 +93,28 @@ pub(crate) enum GroupUnkilled {
     Refused(nix::errno::Errno),
 }
 
+#[cfg(target_os = "linux")]
+impl GroupUnkilled {
+    /// The failure of a teardown that left the process group of the root `pid` unkilled for this reason.
+    fn into_failure(self, pid: u32) -> Arc<Error> {
+        let killing = format!("killing the process group of {}", crate::child::spawn::named(Some(pid)));
+        match self {
+            GroupUnkilled::NoFlag => Arc::new(Error::Unsupported {
+                op: killing,
+                platform: "linux",
+                detail: "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
+                         filter on this thread), so nothing was sent to the group, whose number may name \
+                         another group"
+                    .to_owned(),
+                source: None,
+            }),
+            GroupUnkilled::Refused(errno) => {
+                Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
+            }
+        }
+    }
+}
+
 impl Prepared {
     /// macOS: says at `warn`, once, that this spawn's marker could not be installed, if it could not. For
     /// the spawn to call with `spawn_lock` released and no child started.
@@ -151,40 +177,58 @@ impl Prepared {
     }
 
     /// Whether the root's process group is its containment: the root is a Session or process-group
-    /// root, and no cgroup leaf provably took it, as `attach` would decide. A child whose placement
-    /// report could not be read may be in its process group as well as in its leaf. On Linux the leaf's
-    /// verdict is taken first ([`settle_verdict`](Self::settle_verdict)).
+    /// root, and no cgroup leaf holds all it can have started. A leaf does when the child provably entered
+    /// it, and always under `Strongest`, whose child enters the leaf or never runs the program. A
+    /// `BestEffort` child whose placement report could not be read may have run it in the process group.
+    /// On Linux the leaf's verdict is taken first.
     #[cfg(unix)]
     pub(crate) fn group_is_containment(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let taken_by_a_leaf = self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in());
+        let taken_by_a_leaf =
+            self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in()) || self.refuses_failed_placement();
         #[cfg(not(target_os = "linux"))]
         let taken_by_a_leaf = false;
         self.is_root && !taken_by_a_leaf && matches!(self.mode, Some(mode) if !matches!(mode, ContainMode::TreeWalk))
     }
 
-    /// Linux: `SIGKILL`, through `child`'s pidfd, the process group of a spawn that failed before its
-    /// attach, while the group has a member, where the spawn's kernel has
-    /// `PIDFD_SIGNAL_PROCESS_GROUP` ([`kill_group_through_pidfd`]). The pidfd names the group exactly,
-    /// whoever reaped the root. Only a root whose group is its containment is sent it: a Session
-    /// root, or a process-group root with no cgroup leaf or one its leaf did not take, as `attach`
-    /// would decide. The leaf's verdict is settled first ([`settle_verdict`](Self::settle_verdict)); a
-    /// leaf that took the child kills it with the leaf. `Err` is why nothing killed the group, whose
-    /// members may be left running.
+    /// Linux: ends the containment of a spawn that failed after its clone and before its attach made a
+    /// tree, once the leaf's verdict is taken. The spawn tears `child` itself down after it.
+    ///
+    /// The process group goes first, if it is the containment ([`group_is_containment`](Self::group_is_containment))
+    /// and `child` is no elevation front, which is sent nothing: `SIGKILL` through `child`'s pidfd
+    /// ([`kill_group_through_pidfd`]), which names the group exactly, whoever reaped the root. Then the
+    /// leaf ([`tear_down_leaf`](Self::tear_down_leaf)). Answers with each kill that failed, in that order,
+    /// for the caller to report.
     #[cfg(target_os = "linux")]
-    pub(crate) fn kill_group_before_attach(&self, child: ChildHandle<'_>) -> Result<(), GroupUnkilled> {
-        if !self.group_is_containment() {
-            return Ok(());
-        }
-        kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
+    pub(crate) fn tear_down(self, child: ChildHandle<'_>) -> Option<Failures> {
+        let group = if self.group_is_containment() && !self.front {
+            kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
+                .err()
+                .map(|unkilled| unkilled.into_failure(child.pid))
+        } else {
+            None
+        };
+        Failures::merged(Failures::collect(group), self.tear_down_leaf())
     }
 
-    /// Watch the elevation front `pid` this spawn forked: its cgroup leaf, if it has one, records
-    /// the front's place before its removal (see `CgroupLeaf::watch_front`).
+    /// Linux: the part of [`tear_down`](Self::tear_down) for a child that never ran its program, so left
+    /// nothing in its process group: removes the leaf, killed through if it is occupied and the child may
+    /// have entered it. Answers with a refused `cgroup.kill`, for the caller to report.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tear_down_leaf(self) -> Option<Failures> {
+        Failures::collect(self.cgroup_leaf.and_then(|leaf| leaf.tear_down_failed_spawn()))
+    }
+
+    /// The spawn forked the elevation front `pid`: its process group is sent nothing by
+    /// [`tear_down`](Self::tear_down), and its cgroup leaf, if it has one, records its place before the
+    /// leaf's removal (see `CgroupLeaf::watch_front`).
     pub(crate) fn watch_front(&mut self, pid: u32) {
         #[cfg(target_os = "linux")]
-        if let Some(leaf) = self.cgroup_leaf.as_mut() {
-            leaf.watch_front(pid);
+        {
+            self.front = true;
+            if let Some(leaf) = self.cgroup_leaf.as_mut() {
+                leaf.watch_front(pid);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = pid;
@@ -368,12 +412,6 @@ impl DropView {
         matches!(self.root, RootState::Unknown(_) | RootState::Unpinned)
     }
 
-    /// This process does not pin the root (macOS: launchd holds it), and nothing else shows it
-    /// reaped: its pid is not ours to signal or wait on.
-    pub(crate) fn unpinned_root(&self) -> bool {
-        matches!(self.root, RootState::Unpinned)
-    }
-
     /// Whether the root itself is neither signalled nor waited on: it is reaped, or this process
     /// does not pin it (so its pid is not ours).
     pub(crate) fn leaves_root_alone(&self) -> bool {
@@ -495,7 +533,8 @@ struct TreeState {
     vouching: Vouching,
     /// What a kill left, or a `SIGTERM` walk reached: empty when nothing is held, in every state. Every
     /// later kill and drop answers them first: the root's death reparents them out of a later walk, so
-    /// the handle kills the ones whose identity was read again and reports the others again. The two
+    /// the handle kills by identity those it read that the call's kill did not handle, and reports the
+    /// others again. The two
     /// kinds are told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` and
     /// `Unread` are leftovers of a kill that did not kill them, `Termed` members of a `SIGTERM` walk,
     /// which nothing has refused.
@@ -685,9 +724,15 @@ impl TreeKilled {
         unwalked: Option<&crate::containment::UnwalkedKill>,
     ) -> Option<TreeLeft> {
         let (left, failure) = match answer {
-            Err(left) => (crate::error::Report(&left).to_string(), Some(left)),
+            Err(left) => (crate::error::Report(&left).to_string(), left),
             Ok(()) => match self.status() {
-                TreeStatus::Unvouched(kind) => (kind.drop_text(), None),
+                TreeStatus::Unvouched(kind) => (
+                    kind.drop_text(),
+                    Error::Unassessable {
+                        detail: kind.unvouched_text(),
+                        source: None,
+                    },
+                ),
                 TreeStatus::NotKilled | TreeStatus::Killed => return None,
             },
         };
@@ -777,10 +822,7 @@ impl TreeKilled {
         let state = &mut locked.state;
         let mut held = state.held.clone();
         for id in members {
-            match held.iter_mut().find(|member| match member {
-                Left::Resolved(held_id) | Left::Termed { id: held_id, .. } => *held_id == id,
-                Left::Unread { .. } => false,
-            }) {
+            match held.iter_mut().find(|member| member.names(id)) {
                 Some(Left::Termed { walk: tagged, .. }) => {
                     if walk.is_some() {
                         tagged.clone_from(&walk);
@@ -804,32 +846,37 @@ impl TreeKilled {
 pub(crate) struct Unkilled {
     /// Every member left but the root. For a walk, in the order it found them; for a mechanism that
     /// is not a walk, its one error.
-    pub(crate) members: Vec<Error>,
+    pub(crate) members: Vec<MemberLeft>,
     /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
     /// Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
-    /// The members of `members` whose identity a `TreeWalk` walk read, and whose kill was refused: a
-    /// later kill can kill them again by it. The others were never read.
-    pub(crate) resolved: Vec<crate::identity::ProcessId>,
+}
+
+/// One of the [`Unkilled::members`].
+#[derive(Debug)]
+pub(crate) struct MemberLeft {
+    pub(crate) error: Error,
+    /// The member's identity, when a `TreeWalk` walk read it and its kill was refused: a later kill can
+    /// kill it again by it. `None` for one never read, and for an error that names no member.
+    pub(crate) id: Option<crate::identity::ProcessId>,
+}
+
+/// With no identity.
+impl From<Error> for MemberLeft {
+    fn from(error: Error) -> MemberLeft {
+        MemberLeft { error, id: None }
+    }
 }
 
 impl Unkilled {
-    /// The first member left: a member before the root. A kill that completed is not an `Unkilled`,
-    /// so there is one.
-    #[cfg(unix)]
-    pub(crate) fn first(&self) -> &Error {
-        self.members
-            .first()
-            .or(self.root.as_deref())
-            .expect("an incomplete kill left a member")
-    }
-
-    /// [`first`](Self::first), owned, for the tests that read what a walk returned.
-    #[cfg(test)]
+    /// The first member left (a member before the root), owned. A kill that completed is not an
+    /// `Unkilled`, so there is one.
+    #[cfg(any(test, windows))]
     pub(crate) fn into_error(self) -> Error {
         self.members
             .into_iter()
             .next()
+            .map(|member| member.error)
             .or(self.root.map(|root| *root))
             .expect("an incomplete kill left a member")
     }
@@ -843,7 +890,7 @@ impl Unkilled {
     /// `root_ended`: the root is not running, so a root the walk left is not left.
     pub(crate) fn unsettled(self, root_ended: bool) -> Result<(), Error> {
         let root = self.root.filter(|_| !root_ended).map(|root| *root);
-        let left = self.members.into_iter().chain(root);
+        let left = self.members.into_iter().map(|member| member.error).chain(root);
         let (mut members, mut unnamed) = (Vec::new(), Vec::new());
         for error in left {
             if matches!(error, Error::MemberNotKilled { .. }) {
@@ -872,9 +919,8 @@ impl Unkilled {
 impl From<Error> for Unkilled {
     fn from(error: Error) -> Unkilled {
         Unkilled {
-            members: vec![error],
+            members: vec![error.into()],
             root: None,
-            resolved: Vec::new(),
         }
     }
 }
@@ -1075,6 +1121,44 @@ pub(crate) enum Keeping {
     Nothing,
 }
 
+/// What a tree kill did, for its settlement. Only
+/// [`TreeKill::handling`](crate::containment::TreeKill::handling) states what a kill handled, so a report made
+/// of an outcome alone is of a kill that made no walk.
+#[derive(Debug)]
+pub(crate) struct KillReport {
+    pub(crate) outcome: TreeKillOutcome,
+    /// The members the kill's own walk tried to kill, by identity: each was killed, had exited, was gone or
+    /// refused. The settlement tries none of them again.
+    handled: Vec<crate::identity::ProcessId>,
+}
+
+impl From<TreeKillOutcome> for KillReport {
+    fn from(outcome: TreeKillOutcome) -> KillReport {
+        KillReport {
+            outcome,
+            handled: Vec::new(),
+        }
+    }
+}
+
+impl KillReport {
+    /// This report, of a kill whose walk tried `members`.
+    pub(super) fn handling(self, members: Vec<crate::identity::ProcessId>) -> KillReport {
+        KillReport {
+            handled: members,
+            ..self
+        }
+    }
+
+    /// This report for the sweep of the call `call` ([`TreeKillOutcome::in_call`]).
+    pub(crate) fn in_call(self, call: Option<&crate::containment::treewalk::WalkToken>) -> KillReport {
+        KillReport {
+            outcome: self.outcome.in_call(call),
+            ..self
+        }
+    }
+}
+
 /// A kill that ran: what [`Tree::kill`] and the paths that send by hand return.
 impl From<Result<(), Unkilled>> for TreeKillOutcome {
     fn from(result: Result<(), Unkilled>) -> TreeKillOutcome {
@@ -1148,73 +1232,9 @@ impl TreeKillOutcome {
             TreeKillOutcome::ExitUnread(error) => Err(Unkilled::from(error)),
         }
     }
-
-    /// Whether the kill reached the front it was made for: it ran and left nothing, the root
-    /// included. The one predicate of every gate that asks, with a cgroup
-    /// front, whether the cgroup kill ended it.
-    #[cfg(unix)]
-    pub(crate) fn completed(&self) -> bool {
-        matches!(self, TreeKillOutcome::Ran(Ok(())) | TreeKillOutcome::Answered(Ok(())))
-    }
-
-    /// Why the kill did not leave the tree killed, or `None` when it [`completed`](Self::completed):
-    /// the first member a kill left, or what a skip left undone. For the text of a gate or a log line
-    /// that reads it: its error is worded as the whole chain, through [`Report`](crate::error::Report).
-    #[cfg(unix)]
-    pub(crate) fn incomplete(&self) -> Option<String> {
-        if self.completed() {
-            return None;
-        }
-        let word = |error: &Error| crate::error::Report(error).to_string();
-        Some(match self {
-            TreeKillOutcome::Ran(Err(left)) | TreeKillOutcome::Answered(Err(left)) => word(left.first()),
-            TreeKillOutcome::Skipped(Skip {
-                holders: Some(Err(error)),
-                ..
-            })
-            | TreeKillOutcome::SkippedHolders(Some(Err(error))) => word(error),
-            TreeKillOutcome::Skipped(Skip { action, .. }) => {
-                format!("the kill was skipped, and would {action}")
-            }
-            TreeKillOutcome::SkippedHolders(_) => "the kill was skipped".to_owned(),
-            TreeKillOutcome::Unwalked(error) | TreeKillOutcome::ExitUnread(error) => word(error),
-            TreeKillOutcome::NoRoot(pid, _) => word(&Self::no_root_error(*pid)),
-            TreeKillOutcome::RootExiting(pid, _) => word(&Self::exiting_root_error(*pid)),
-            TreeKillOutcome::Ran(Ok(())) | TreeKillOutcome::Answered(Ok(())) => {
-                unreachable!("a completed kill has nothing left")
-            }
-        })
-    }
-
-    /// The skip of a kill that was skipped.
-    #[cfg(unix)]
-    pub(crate) fn skipped(&self) -> Option<&Skip> {
-        match self {
-            TreeKillOutcome::Skipped(skip) => Some(skip),
-            TreeKillOutcome::Ran(_)
-            | TreeKillOutcome::SkippedHolders(_)
-            | TreeKillOutcome::Answered(_)
-            | TreeKillOutcome::Unwalked(_)
-            | TreeKillOutcome::ExitUnread(_)
-            | TreeKillOutcome::NoRoot(..)
-            | TreeKillOutcome::RootExiting(..) => None,
-        }
-    }
-
-    /// Why and what a skipped kill left undone, for a cleanup's note.
-    #[cfg(unix)]
-    pub(crate) fn skip_note(&self, view: &DropView) -> Option<String> {
-        self.skipped().map(|skip| {
-            format!(
-                "{}, so its number may name another process, and the kill would {}",
-                view.why_number_untrusted(),
-                skip.action
-            )
-        })
-    }
 }
 
-/// A settlement's answer and the members it killed again, which the kill's wait adds to its wait
+/// A settlement's answer and the held members it killed, which the kill's wait adds to its wait
 /// ([`KillWait::reaching`](crate::containment::KillWait::reaching)).
 pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
     pub(crate) answer: A,
@@ -1222,7 +1242,7 @@ pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
 }
 
 impl<A> Settled<A> {
-    /// An answer that killed nothing again.
+    /// An answer that killed no held member.
     pub(crate) fn of(answer: A) -> Settled<A> {
         Settled {
             answer,
@@ -1310,9 +1330,9 @@ impl TreeKilled {
     /// that writes the state. The mechanism decides what a kill left held
     /// ([`Contains::kill_left`](crate::containment::Contains::kill_left)); the settlement records it.
     /// `mechanism`: what names the tree, `None` for a tree that is none or delegated, which holds
-    /// nothing. `root_ended`: the root is not running (killed, or already dead), so a root the walk
-    /// left is not left. `Ok` when nothing is left, else the error that holds every member left
-    /// ([`Unkilled::unsettled`]).
+    /// nothing. A root the walk left is left: a caller that knows the root ended settles through
+    /// [`settle_for_kill_tree`](Self::settle_for_kill_tree). `Ok` when nothing is left, else the error that
+    /// holds every member left ([`Unkilled::unsettled`]).
     ///
     /// It decides under the one lock of the state, by it and the outcome, and leaves the state
     /// by the rule on [`TreeState`]. The members a `TreeWalk` state holds are answered first, whatever
@@ -1321,16 +1341,12 @@ impl TreeKilled {
     /// an unvouched one (held members that are all gone, or left so earlier) it is
     /// [`TreeKillOutcome::no_root_after_kills_error`].
     ///
-    /// A `Child`'s `kill_tree` reads `root_ended` from the tree's own kill
-    /// ([`Tree::kill`](crate::containment::Tree::kill)): the mechanism's kill reached the root. A
-    /// walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) that a walk can follow kills nothing:
-    /// ending the root would reparent its descendants out of a retry's walk, so the root stays. A
-    /// foreign `Process`'s sweep reads it from its walk, and a failed spawn's cleanup from the fate of
-    /// the root kill it made after the walk. The held members are killed by
-    /// identity, whichever the caller and whether the walk was made: a walk reaches only what is
-    /// still under the root, and a member the handle holds may not be (a kill's refusal left it, or
-    /// its parent or the root exited). The one exception is made before `settle`, by
-    /// [`settle_for_kill_tree`](Self::settle_for_kill_tree): a `Child` that sees its root running
+    /// A walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) that a walk can follow kills nothing:
+    /// ending the root would reparent its descendants out of a retry's walk, so the root stays. The held
+    /// members the call's kill did not handle are killed by identity, whichever the caller and whether the
+    /// walk was made: a walk reaches only what is still under the root, and a member the handle holds may not be (a
+    /// kill's refusal left it, or its parent or the root exited). The one exception is made before `settle`,
+    /// by [`settle_for_kill_tree`](Self::settle_for_kill_tree): a `Child` that sees its root running
     /// keeps them over a walk not made, for the retry's walk from that root.
     ///
     /// A gone root whose outcome names a call ([`TreeKillOutcome::in_call`]) is that call's sweep, and
@@ -1341,17 +1357,22 @@ impl TreeKilled {
     /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that holds
     /// anything else (a refused kill's leftovers, members of a separate `terminate_tree` or of an
     /// incomplete walk, an unvouched state) is not vouched: the answer is the held members' own.
-    #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip or failed spawn settles alone"))]
-    pub(crate) fn settle(
-        &self,
-        mechanism: Option<&Mechanism>,
-        outcome: impl Into<TreeKillOutcome>,
-        root_ended: bool,
-    ) -> Settled {
-        self.settle_with_root(mechanism, outcome.into(), root_ended, None)
+    ///
+    /// For a skip, which is made before any walk: its kill handled no held member.
+    #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
+    pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, outcome: impl Into<TreeKillOutcome>) -> Settled {
+        self.settle_with_root(mechanism, KillReport::from(outcome.into()), false, None)
     }
 
-    /// [`settle`](Self::settle), with `root_left`: the root's own kill through its handle, which a walk that
+    /// [`settle`](Self::settle) of a kill that may have walked. A held member the kill handled, by its
+    /// identity ([`KillReport`]), is settled by that kill: the settlement does not try it again.
+    ///
+    /// `root_ended`: the root is not running (killed, or already dead), so a
+    /// root the walk left is not left. A `Child`'s `kill_tree` reads it from the tree's own kill
+    /// ([`Tree::kill`](crate::containment::Tree::kill)), whose mechanism reached the root, and a foreign
+    /// `Process`'s sweep from its walk.
+    ///
+    /// `root_left`: the root's own kill through its handle, which a walk that
     /// found no root ([`TreeKillOutcome::NoRoot`]) or was not made ([`TreeKillOutcome::Unwalked`]) made,
     /// failed with this error, so the root may run. It is something left running: the tree is not vouched
     /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
@@ -1359,10 +1380,11 @@ impl TreeKilled {
     fn settle_with_root(
         &self,
         mechanism: Option<&Mechanism>,
-        outcome: TreeKillOutcome,
+        report: KillReport,
         root_ended: bool,
         root_left: Option<Error>,
     ) -> Settled {
+        let KillReport { outcome, handled } = report;
         debug_assert!(
             root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_)),
             "only a walk with no root, or one not made, kills the root through its handle"
@@ -1371,7 +1393,12 @@ impl TreeKilled {
         let state = &mut locked.state;
         let was_killed = state.vouching == Vouching::Killed;
         // Copied, not taken: the state is written once, at the end, so an unwind between leaves it as it was.
-        let held = state.held.clone();
+        let held = state
+            .held
+            .iter()
+            .filter(|member| !handled.iter().any(|id| member.names(*id)))
+            .cloned()
+            .collect();
         let (gone_root_pid, call) = match &outcome {
             TreeKillOutcome::NoRoot(pid, call) | TreeKillOutcome::RootExiting(pid, call) => (Some(*pid), call.as_ref()),
             _ => (None, None),
@@ -1472,18 +1499,28 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
+    /// it. Every other outcome is settled whatever `keeping` says. `root_ended` and `root_left`: as for
     /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
         mechanism: Option<&Mechanism>,
-        outcome: impl Into<TreeKillOutcome>,
+        report: impl Into<KillReport>,
         root_ended: bool,
         keeping: Keeping,
         root_left: Option<Error>,
     ) -> Settled<Result<(), Error>> {
-        match (outcome.into(), keeping) {
-            (TreeKillOutcome::Unwalked(error), Keeping::ForWalkFromRunningRoot) => {
+        match (report.into(), keeping) {
+            (
+                KillReport {
+                    outcome: TreeKillOutcome::Unwalked(error),
+                    handled,
+                },
+                Keeping::ForWalkFromRunningRoot,
+            ) => {
+                debug_assert!(
+                    handled.is_empty() && root_left.is_none(),
+                    "a walk not made handles no member, and a root kept for the retry's walk is sent no kill"
+                );
                 let mut members = {
                     let locked = self.lock();
                     let state = &locked.state;
@@ -1501,15 +1538,14 @@ impl TreeKilled {
                 members.push(error);
                 Settled::of(
                     Unkilled {
-                        members,
+                        members: members.into_iter().map(MemberLeft::from).collect(),
                         root: None,
-                        resolved: Vec::new(),
                     }
                     .unsettled(false),
                 )
             }
-            (outcome, _) => self
-                .settle_with_root(mechanism, outcome, root_ended, root_left)
+            (report, _) => self
+                .settle_with_root(mechanism, report, root_ended, root_left)
                 .map(|answer| answer.map(drop)),
         }
     }
@@ -1520,9 +1556,9 @@ impl TreeKilled {
 pub(crate) struct TreeLeft {
     /// The text of the teardown's warn.
     pub(crate) text: String,
-    /// The tree kill's failure, as an error: absent when the tree is only not vouched for, which is a
-    /// state, not a failure.
-    pub(crate) failure: Option<Error>,
+    /// What is left, as an error: the tree kill's failure, or an `Unassessable` for a tree that is
+    /// only not vouched for.
+    pub(crate) failure: Error,
 }
 
 /// Whether a spawn of `mode` is the root of a tree of its own, for an environment that carries the
@@ -1711,6 +1747,8 @@ pub(crate) fn prepare(
             cgroup_leaf: None,
             #[cfg(target_os = "linux")]
             unplaceable: None,
+            #[cfg(target_os = "linux")]
+            front: false,
             #[cfg(target_os = "macos")]
             marker: None,
             #[cfg(target_os = "macos")]
@@ -1724,7 +1762,7 @@ pub(crate) fn prepare(
     }
     // Linux: session mode or (cgroup v2 + process group).
     // Mechanism selection via `unix_setup_for` (setsid/pgroup mutual exclusivity):
-    // Session → setsid only; Strongest/TreeWalk → process_group(0) + try cgroup.
+    // Session → setsid only; Strongest/BestEffort → process_group(0) + try cgroup; TreeWalk → neither.
     #[cfg(target_os = "linux")]
     {
         if is_root && mode.is_some() {
@@ -1737,6 +1775,7 @@ pub(crate) fn prepare(
                         is_root,
                         cgroup_leaf: None, // cgroup not used for Session
                         unplaceable: None,
+                        front: false,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
@@ -1748,11 +1787,12 @@ pub(crate) fn prepare(
                         is_root,
                         cgroup_leaf: None,
                         unplaceable: None,
+                        front: false,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
                 UnixSetup::ProcessGroup => {
-                    // Strongest: set a new process group + try cgroup.
+                    // Strongest and BestEffort: a new process group, whether or not there is a cgroup leaf.
                     steps.process_group();
                 }
             }
@@ -1795,6 +1835,7 @@ pub(crate) fn prepare(
                 is_root,
                 cgroup_leaf: leaf,
                 unplaceable,
+                front: false,
                 kernel: std::sync::Arc::clone(kernel),
             });
         }
@@ -1803,6 +1844,7 @@ pub(crate) fn prepare(
             is_root,
             cgroup_leaf: None,
             unplaceable: None,
+            front: false,
             kernel: std::sync::Arc::clone(kernel),
         });
     }
@@ -1854,6 +1896,8 @@ pub(crate) fn prepare(
         cgroup_leaf: None,
         #[cfg(target_os = "linux")]
         unplaceable: None,
+        #[cfg(target_os = "linux")]
+        front: false,
         #[cfg(target_os = "macos")]
         marker,
         #[cfg(target_os = "macos")]
@@ -1883,9 +1927,6 @@ pub(crate) struct AttachFailure {
         allow(dead_code, reason = "read only by the Linux and Windows arms of the spawn")
     )]
     pub(crate) not_started: bool,
-    /// Linux: a look at the child's pidfd failed in the attach, so a wait on it may fail too.
-    #[cfg(target_os = "linux")]
-    pub(crate) pidfd_unlooked: bool,
     /// Windows: the root's initial thread, held suspended by the proof that the program never ran,
     /// until the caller has ended the process (see [`ProvenRoot`](crate::containment::windows::ProvenRoot)).
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
@@ -1925,44 +1966,39 @@ pub(crate) fn not_started_failure(
         "cgroup v2: the program did not run: {report}",
         report = crate::error::Report(&reason)
     );
-    let pidfd_unlooked = reason.pidfd_unlooked();
     let cause = Error::Containment { detail, source }.with_peers(reason.into_read_failure().map(Error::io_cause));
     Ok(AttachFailure {
         cause,
         cleanup: None,
         not_started: true,
-        pidfd_unlooked,
         #[cfg(windows)]
         proven: None,
     })
 }
 
-/// The failure of an attach whose child has no proven placement (`reason`, in the leaf at `path`): the
-/// spawn could not read the child's status channel, so the child may be in the leaf, in its process group
-/// (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on it, in
-/// any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is dropped here, which
-/// kills through it (nothing proves it holds nothing of the child's). A child that exec'd outside the leaf
-/// may have forked into its process group, so that is killed through the `child`'s pidfd too where `kernel`
-/// has the flag, and a group nothing killed is the failure's `cleanup`. The read's errno is the error's
-/// source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
+/// The failure of an attach whose child has no proven placement (`reason`, in `prepared`'s leaf):
+/// the spawn could not read the child's status channel, so the child may be in the leaf, in its process
+/// group (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on
+/// it, in any mode: the failure is the spawn's, whose teardown ends the child, and the containment is ended
+/// here ([`Prepared::tear_down`]), each kill that failed in the failure's `cleanup`. The read's errno is the
+/// error's source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
 #[cfg(target_os = "linux")]
 fn unproven_failure(
-    leaf: crate::containment::cgroup::CgroupLeaf,
+    prepared: Prepared,
     reason: crate::containment::cgroup::NotPlaced,
-    path: &str,
     errno: i32,
     child: ChildHandle<'_>,
-    kernel: &dyn crate::identity::Kernel,
 ) -> AttachFailure {
     log::debug!(
         "cgroup v2: the child's placement is unknown: {report}",
         report = crate::error::Report(&reason)
     );
-    drop(leaf);
-    let pidfd_unlooked = reason.pidfd_unlooked();
-    let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
-        .err()
-        .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
+    let leaf = prepared
+        .cgroup_leaf
+        .as_ref()
+        .expect("only a child with a leaf has a placement to prove");
+    let path = leaf.path().display().to_string();
+    let cleanup = prepared.tear_down(child);
     let cause = Error::Containment {
         detail: format!(
             "cgroup v2: the spawn could not read the child's status channel, so it is not known whether the \
@@ -1973,7 +2009,6 @@ fn unproven_failure(
     .with_peers(reason.into_read_failure().map(Error::io_cause));
     AttachFailure {
         cleanup,
-        pidfd_unlooked,
         ..AttachFailure::from(cause)
     }
 }
@@ -1984,8 +2019,6 @@ impl From<Error> for AttachFailure {
             cause,
             cleanup: None,
             not_started: false,
-            #[cfg(target_os = "linux")]
-            pidfd_unlooked: false,
             #[cfg(windows)]
             proven: None,
         }
@@ -2081,12 +2114,13 @@ fn attach_tree(
                         // process group set pre-spawn is the real container; the leaf is
                         // removed without writing cgroup.kill.
                         Err(reason) => {
-                            let path = leaf.path().display().to_string();
                             // A report the spawn could not read proves nothing: no containment is built
                             // on it, and the leaf, which may hold the child, is killed through.
                             if let crate::containment::cgroup::NotEntered::Unknown(errno) = reason.report() {
-                                return Err(unproven_failure(leaf, reason, &path, errno, child, &*prepared.kernel));
+                                prepared.cgroup_leaf = Some(leaf);
+                                return Err(unproven_failure(prepared, reason, errno, child));
                             }
+                            let path = leaf.path().display().to_string();
                             leaf.remove_unentered();
                             let strict = prepared.mode.is_some_and(ContainMode::is_strict);
                             return match not_started_failure(reason, &path, strict) {

@@ -275,7 +275,7 @@ fn modes_this_platform_lacks_are_unsupported() {
         let named = mode.unwrap_or(SuspendMode::Portable);
         assert!(op.contains(&format!("{named:?}")), "{mode:?}: {op}");
         assert!(
-            !cmd.kill_on_drop_flag(),
+            !cmd.get_kill_on_drop(),
             "{mode:?}: the refusal must leave the command as it was"
         );
     }
@@ -299,7 +299,7 @@ fn start_suspended_with_elevate_is_unsupported_on_macos() {
         panic!("expected Unsupported, got {err:?}");
     };
     assert!(op.contains("StartSuspended") && op.contains("elevate"), "{op}");
-    assert!(!cmd.kill_on_drop_flag(), "the refusal must leave the command as it was");
+    assert!(!cmd.get_kill_on_drop(), "the refusal must leave the command as it was");
 }
 
 /// Linux: a held spawn with `elevate()` is refused, naming both, before the command is touched; so is
@@ -331,7 +331,7 @@ fn hold_before_exec_with_elevate_is_unsupported_on_linux() {
         );
         assert_eq!(*platform, "linux");
         assert!(
-            !cmd.kill_on_drop_flag(),
+            !cmd.get_kill_on_drop(),
             "{mode:?}: the refusal must leave the command as it was"
         );
     }
@@ -428,7 +428,7 @@ mod on_windows {
         };
         assert!(op.contains("elevate"), "{op}");
         assert!(
-            cmd.fds().contains_key(&crate::Fd::STDIN),
+            cmd.get_stdin().is_some(),
             "a refusal before anything is taken must leave the stdio configuration in place"
         );
     }
@@ -459,12 +459,9 @@ mod on_windows {
             panic!("expected Unsupported, got {err:?}");
         };
         assert!(op.contains("HoldBeforeExec"), "{op}");
+        assert!(!cmd.get_kill_on_drop(), "the refusal must leave kill_on_drop as it was");
         assert!(
-            !cmd.kill_on_drop_flag(),
-            "the refusal must leave kill_on_drop as it was"
-        );
-        assert!(
-            cmd.fds().contains_key(&crate::Fd::STDIN),
+            cmd.get_stdin().is_some(),
             "a refusal before anything is taken must leave the stdio configuration in place"
         );
     }
@@ -590,7 +587,13 @@ mod on_windows {
                     }
                     _ => {
                         let token = crate::containment::treewalk::WalkToken::new();
-                        let target = StopTarget::tree(&frozen.child, TreeCall::Shutdown(&token));
+                        let target = StopTarget::tree(
+                            &frozen.child,
+                            TreeCall::Shutdown {
+                                walk: &token,
+                                grace: std::time::Duration::ZERO,
+                            },
+                        );
                         let error = crate::stop::default(&target).expect_err("the child has not started");
                         let record = target.into_tree_record().expect("the send left a record");
                         (Some(record.outcome()), error)
@@ -833,7 +836,7 @@ mod on_windows {
 
                 assert!(err.fate().is_none(), "raw={raw}: nothing started, got {err:?}");
                 assert!(matches!(err, Error::Io(_)), "raw={raw}: got {err:?}");
-                assert_eq!(cmd.kill_on_drop_flag(), kill_on_drop, "raw={raw}");
+                assert_eq!(cmd.get_kill_on_drop(), kill_on_drop, "raw={raw}");
                 assert!(cmd.flags_request().suspended.is_none(), "raw={raw}");
             }
         }
@@ -1129,7 +1132,7 @@ mod on_windows {
 
             drop(frozen);
 
-            assert_eq!(cmd.kill_on_drop_flag(), kill_on_drop);
+            assert_eq!(cmd.get_kill_on_drop(), kill_on_drop);
             assert!(cmd.flags_request().suspended.is_none());
             teardown.assert_reaps_killed();
         }

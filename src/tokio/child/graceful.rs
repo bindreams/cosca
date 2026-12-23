@@ -196,14 +196,8 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace-wait watches, and when the sweep is skipped,** are as for the sync
+    /// [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
     ///
     /// **Windows.** What the default signals, what it refuses, what the grace costs and what success
     /// proves are those of the sync [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
@@ -237,7 +231,10 @@ impl Child {
     /// failed with nothing else signalled) returns at once: there is nothing for a grace wait or sweep to act
     /// on yet.
     ///
-    /// **The grace starts when the stop action returns.** An action that does not return holds the call.
+    /// **The grace starts when the stop action returns.** An action that does not return holds the call. On a
+    /// cgroup leaf the `SIGTERM` waits for the tree's freeze at most the grace, cut to the timeout; a tree that
+    /// has not frozen by then, or whose freeze fails, is sent nothing and swept at once (see
+    /// `stop::send_signal`).
     ///
     /// **An action's error ends the call before its grace unless its last prepared send was made.** When
     /// the last prepared send of the child's stop action was refused, or failed before it was made, or the
@@ -313,6 +310,24 @@ impl StopWaits for Child {
 
     async fn root_exited_by(&self, by: Deadline) -> Result<bool, Error> {
         AsyncDriver(&self.inner).root_exited_by(by).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        within: Option<Duration>,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        AsyncDriver(&self.inner).tree_frozen(freeze, within).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen_by(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        by: Deadline,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        AsyncDriver(&self.inner).tree_frozen_by(freeze, by).await
     }
 
     #[cfg(windows)]

@@ -8,10 +8,7 @@ use std::path::{Path, PathBuf};
 use windows::core::HRESULT;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
-use crate::harness::{
-    plant_batch, probe_dir, read_self_report, read_self_report_image, shell_execute, shell_execute_with,
-    BoundedCallState, LaunchOutcome,
-};
+use crate::harness::{plant_batch, probe_dir, read_self_report, read_self_report_image, shell_execute, LaunchOutcome};
 use crate::windows_probe::{mark_test_passed, same_file, PROBE_MARKERS_ENV};
 
 /// An elevated argv[0] such as `C:\dir\tool` reaches `ShellExecuteEx` as an
@@ -27,7 +24,7 @@ fn does_shellexecute_apply_pathext_to_an_absolute_extensionless_lpfile(#[fixture
     plant_batch(&bat, &marker);
     let lp_file = dir.path().join("tool"); // absolute, extensionless, does not exist
 
-    let outcome = shell_execute(&lp_file, None, None).expect("probe must be measurable");
+    let outcome = shell_execute(&lp_file, None, None, None).expect("probe must be measurable");
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
             // A genuine negative: the shell looked for `tool` and found nothing to launch, which
@@ -83,7 +80,7 @@ fn control_an_absolute_batch_path_does_launch(#[fixture(shell_probes)] _group: &
     let bat = dir.path().join("tool.bat");
     plant_batch(&bat, &marker);
 
-    let outcome = shell_execute(&bat, None, None).expect("probe must be measurable");
+    let outcome = shell_execute(&bat, None, None, None).expect("probe must be measurable");
     match outcome {
         LaunchOutcome::NotLaunched(e) => panic!(
             "PROBE control-absolute-bat: the shell declined to launch anything ({e}), so the harness \
@@ -130,7 +127,7 @@ fn does_shellexecute_search_lpdirectory_for_a_pathless_lpfile(#[fixture(shell_pr
     plant_batch(&bat, &marker);
 
     // Path-less, extensionless: only a search can find anything.
-    let outcome = shell_execute(Path::new("tool"), Some(dir.path()), None).expect("probe must be measurable");
+    let outcome = shell_execute(Path::new("tool"), Some(dir.path()), None, None).expect("probe must be measurable");
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
             println!("PROBE pathless-lpFile-with-lpDirectory: launched=false ({e})");
@@ -202,14 +199,8 @@ fn does_shellexecute_search_lpdirectory_for_a_pathless_lpfile_as_exefile(#[fixtu
     let exe_report = dir.path().join("lpdir-exefile-exe-report.txt");
     let params = format!("--report-to \"{}\"", exe_report.display());
 
-    let outcome = shell_execute_with(
-        Path::new("tool"),
-        Some(dir.path()),
-        Some(&params),
-        Some("exefile"),
-        &BoundedCallState::default(),
-    )
-    .expect("probe must be measurable");
+    let outcome = shell_execute(Path::new("tool"), Some(dir.path()), Some(&params), Some("exefile"))
+        .expect("probe must be measurable");
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
             println!("PROBE pathless-lpFile-with-lpDirectory-as-exefile: launched=false ({e})");

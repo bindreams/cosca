@@ -69,7 +69,7 @@ fn sudo_stdin_uses_dash_s() {
     let argv = build_argv(
         Backend::Sudo,
         OsStr::new("/usr/bin/sudo"),
-        &Auth::Stdin(crate::elevation::Secret::new("pw")),
+        &Auth::Stdin(crate::Secret::new("pw")),
         OsStr::new("id"),
         &[],
         &[],
@@ -180,11 +180,11 @@ mod shim_argv;
 #[cfg(unix)]
 mod rewrite_tests {
     use super::super::{password_line, rewrite_with, PendingPassword, PosixRewrite};
-    use crate::command::{Command, CommandInput, EnvOp};
+    use crate::command::{Command, EnvOp};
     use crate::elevation::plan::{BackendSet, FrontState, Host, Os};
     use crate::elevation::{Auth, Backend, ElevatedStdio, ElevatedVia};
     use crate::error::Error;
-    use crate::stdio::{Fd, ResolvedStdio, Stdio};
+    use crate::stdio::{Stdio, StdioKind};
     use crate::test_child::Console;
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -209,10 +209,10 @@ mod rewrite_tests {
     }
 
     pub(super) fn derived_argv(rw: &PosixRewrite) -> Vec<OsString> {
-        match rw.derived.input() {
-            CommandInput::Argv(v) => v.clone(),
-            other => panic!("expected Argv, got {other:?}"),
-        }
+        let crate::command::Arguments::Argv(argv) = rw.derived.get_arguments() else {
+            panic!("an argv, not {:?}", rw.derived.get_arguments());
+        };
+        argv.clone()
     }
 
     #[skuld::test]
@@ -244,7 +244,10 @@ mod rewrite_tests {
             .iter()
             .any(|o| matches!(o, EnvOp::Set(k, _) if k == "LD_PRELOAD")));
         // The caller's Command is untouched (no double-wrap on reuse).
-        assert!(matches!(c.input(), CommandInput::Argv(v) if v == &[OsString::from("id"), OsString::from("-u")]));
+        assert_eq!(
+            c.get_arguments(),
+            &crate::command::Arguments::Argv(vec!["id".into(), "-u".into()])
+        );
         assert_eq!(c.env_ops().len(), 2, "caller env ops must be intact");
     }
 
@@ -302,10 +305,10 @@ mod rewrite_tests {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
-            .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
+            .elevation_auth(Auth::Stdin(crate::Secret::new("pw")));
         let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
-        // Stdio::from_file(reader) resolves to ResolvedStdio::File(_).
-        assert!(matches!(rw.derived.fds().get(&Fd::STDIN), Some(ResolvedStdio::File(_))));
+        // The password channel is a file (the pipe's read end).
+        assert_eq!(rw.derived.get_stdin(), Some(StdioKind::File));
         assert!(
             rw.password_write.is_some(),
             "the password write is deferred to after spawn"
@@ -322,7 +325,7 @@ mod rewrite_tests {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
-            .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
+            .elevation_auth(Auth::Stdin(crate::Secret::new("pw")));
         c.stdin(Stdio::pipe()).unwrap();
         assert!(matches!(
             rewrite_on(&mut c, &sudo_host()),
@@ -381,7 +384,10 @@ mod rewrite_tests {
         assert_eq!(report.via, ElevatedVia::AlreadyElevated);
         assert_eq!(report.stripped_env, vec![OsString::from("LD_PRELOAD")]);
         // The derived program is the ORIGINAL command, not a backend.
-        assert!(matches!(derived.input(), CommandInput::Argv(v) if v == &[OsString::from("id"), OsString::from("-u")]));
+        assert_eq!(
+            derived.get_arguments(),
+            &crate::command::Arguments::Argv(vec!["id".into(), "-u".into()])
+        );
         // The dangerous var is gone from the derived env even under root.
         assert!(!derived
             .env_ops()
@@ -574,7 +580,7 @@ mod rewrite_tests {
         let (mut reader, writer) = std::io::pipe().unwrap();
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new("pw"),
+            secret: crate::Secret::new("pw"),
         };
         pp.write_after_spawn().expect("password delivered");
         let mut buf = Vec::new();
@@ -589,7 +595,7 @@ mod rewrite_tests {
         drop(reader);
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new("pw"),
+            secret: crate::Secret::new("pw"),
         };
         assert!(
             pp.write_after_spawn().is_ok(),
@@ -607,7 +613,7 @@ mod rewrite_tests {
         let secret_bytes = vec![b'x'; 1 << 20]; // 1 MiB, far exceeds the ~64 KiB pipe buffer
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new(secret_bytes.clone()),
+            secret: crate::Secret::new(secret_bytes.clone()),
         };
         let drain = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -687,7 +693,7 @@ mod rewrite_tests {
         c.args(["/usr/bin/id", "-u"]).elevation_auth(Auth::Gui);
         let rw = rewrite_on(&mut c, &macos_gui_host(false)).expect("macos gui rewrite");
         let derived = rw.derived;
-        let CommandInput::Argv(argv) = derived.input() else {
+        let crate::command::Arguments::Argv(argv) = derived.get_arguments() else {
             panic!("argv expected")
         };
         assert_eq!(argv[0], OsString::from("/usr/bin/osascript"));
@@ -809,7 +815,7 @@ mod rewrite_tests {
              an elevated contained spawn would claim a guarantee sudo's closefrom destroys"
         );
         assert_eq!(
-            derived.contain_request().mode,
+            derived.get_contain_mode(),
             Some(crate::ContainMode::Strongest),
             "the caller's containment REQUEST must still cross the rewrite unchanged — only the \
              fd marker specifically is suppressed, not containment as a whole"

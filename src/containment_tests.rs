@@ -132,22 +132,6 @@ fn containment_display_names_the_mechanism() {
 }
 
 #[skuld::test]
-fn containment_can_teardown() {
-    assert!(!Containment::None.can_teardown());
-    assert!(!Containment::Delegated.can_teardown());
-    for c in [
-        Containment::CgroupV2,
-        Containment::JobObject,
-        Containment::ProcessGroup,
-        Containment::Session,
-        Containment::FdMarker,
-        Containment::TreeWalk,
-    ] {
-        assert!(c.can_teardown(), "{c:?} must be teardown-capable");
-    }
-}
-
-#[skuld::test]
 fn nesting_defaults_to_mark() {
     assert_eq!(Nesting::default(), Nesting::Mark);
 }
@@ -175,7 +159,6 @@ fn best_effort_contains_a_child_and_kill_tree_ends_it() {
     let mut child = cmd.spawn().expect("spawn");
     let stdin = child.stdin().expect("piped stdin");
 
-    assert!(child.containment().can_teardown(), "got {}", child.containment());
     child.kill_tree().expect("kill_tree");
     drop(stdin);
     assert!(!child.wait().expect("wait").success(), "the child was killed");
@@ -193,7 +176,6 @@ async fn best_effort_contains_an_async_child_and_kill_tree_ends_it() {
     let mut child = cmd.spawn().await.expect("spawn");
     let stdin = child.stdin().expect("piped stdin");
 
-    assert!(child.containment().can_teardown(), "got {}", child.containment());
     child.kill_tree().await.expect("kill_tree");
     drop(stdin);
     assert!(!child.wait().await.expect("wait").success(), "the child was killed");

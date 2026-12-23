@@ -37,12 +37,13 @@ The suite signals process groups and creates cgroup leaves and Job Objects, so r
 ### The harness
 
 The lib and every integration test target run on [skuld](https://github.com/bindreams/skuld)
-(`harness = false` in `Cargo.toml`), not libtest. Each target's `main` calls `libtest_names()`,
-so test names keep libtest's `module::path::name` shape for nextest filters, and
+(`harness = false` in `Cargo.toml`), not libtest. Each target's `main` ends with
+`test_harness::run_suite()`, from [`src/test_harness.rs`](src/test_harness.rs). It calls
+`libtest_names()`, so test names keep libtest's `module::path::name` shape for nextest filters, and
 `require_known_labels()`, so a name in `SKULD_LABELS` that the binary doesn't declare fails at
-startup instead of selecting nothing (or, negated, everything). Labels are declared in
-[`src/test_harness.rs`](src/test_harness.rs). `SKULD_LABELS=<label>` selects a lane's tests, and
-only skuld binaries honour it: libtest binaries ignore it and would run whole.
+startup instead of selecting nothing (or, negated, everything). Labels are declared in the same
+file. `SKULD_LABELS=<label>` selects a lane's tests, and only skuld binaries honour it: libtest
+binaries ignore it and would run whole.
 
 Libtest's `#[test]` never runs in a `harness = false` target, so
 [`.github/libtest-lint`](.github/libtest-lint/src/main.rs) fails on any such attribute in a tracked
@@ -83,7 +84,7 @@ many short-lived executables, which an antivirus scans one by one unless the dir
 - Only what the tests take from `tempfile`'s default moves; paths they choose themselves (`/tmp`,
   `std::env::temp_dir()`) do not.
 
-A new test target's `main` must call `apply` from
+Parsing and resolution are in
 [`cosca-path/src/test_temp_root.rs`](cosca-path/src/test_temp_root.rs).
 
 ### Doc tests
@@ -125,6 +126,7 @@ with a consent column of "yes" fails without `<GROUP>_CONSENT=1`.
 | `ELEVATION_ROUTES`   | Windows token and logon probes: derived tokens, scratch accounts, a scheduled task        | yes     | off        |
 | `CTRL_PROXY`         | Windows tests that run the console-event proxy, which sends Ctrl+C or Ctrl+Break          | yes     | off        |
 | `WM_CLOSE`           | Windows tests that open windows, desktops and a window station and post `WM_CLOSE`        | yes     | off        |
+| `DEFAULT_TERMINAL`   | Windows tests whose new consoles your default terminal may show on your screen            | yes     | off        |
 | `PIDFD_GROUP_SIGNAL` | tests that need Linux 6.9+ (`pidfd_send_signal` on a process group)                       | no      | on         |
 | `PIDFD_GET_INFO`     | tests that need Linux 6.13+ (`PIDFD_GET_INFO` answers a cgroup id)                        | no      | on         |
 | `UNPRIVILEGED`       | tests that mean something only without privilege (`RLIMIT_NPROC` does not bind root)      | no      | on         |
@@ -155,6 +157,11 @@ create desktops and a window station, start a process on one of them, and post `
 desktop. It needs `COSCA_TEST_WM_CLOSE_CONSENT=1`, which CI's Windows job sets, and fails without it; on your own
 machine set `COSCA_TEST_WM_CLOSE=0` to skip it. Its window station test also needs an elevated Administrator, because
 Windows lets only members of Administrators name a window station.
+
+`DEFAULT_TERMINAL` (`COSCA_TEST_DEFAULT_TERMINAL`, Windows) holds the tests that start a `new_console()` child, whose
+console Windows may hand to your default terminal, which shows it in a window. It needs
+`COSCA_TEST_DEFAULT_TERMINAL_CONSENT=1`, which CI's Windows job sets, and fails without it; on your own machine set
+`COSCA_TEST_DEFAULT_TERMINAL=0` to skip it.
 
 `PIDFD_GET_INFO` (`COSCA_TEST_PIDFD_GET_INFO`) holds the cgroup tests that read a task's cgroup id through its
 pidfd, which needs Linux 6.13+. The library supports older kernels, which read it through `/proc`. Its

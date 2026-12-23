@@ -51,6 +51,9 @@ pub(crate) mod zombie_leader_root;
 #[cfg(target_os = "linux")]
 pub(crate) mod held_parent;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod fuse_server;
+
 #[cfg(unix)]
 pub(crate) mod foreign;
 
@@ -1054,7 +1057,7 @@ mod bounded;
     not(target_os = "macos"),
     allow(unused_imports, reason = "only the macOS tracer fixtures use it so far")
 )]
-pub(crate) use bounded::{run_fixture_output_within, step, watchdog};
+pub(crate) use bounded::{run_fixture_output_within, step};
 #[cfg(unix)]
 mod scratch;
 #[cfg(unix)]
@@ -1909,12 +1912,22 @@ pub(crate) fn ready_tree<S: Into<std::ffi::OsString>>(
     argv: impl IntoIterator<Item = S>,
     contain: impl FnOnce(&mut crate::Command),
 ) -> (crate::Child, crate::PipeWriter, crate::PipeReader) {
+    ready_tree_spawned_by(argv, contain, crate::Command::spawn)
+}
+
+/// [`ready_tree`], which `spawn` starts: a test that states a kernel's answers spawns over that kernel.
+#[cfg(unix)]
+pub(crate) fn ready_tree_spawned_by<S: Into<std::ffi::OsString>>(
+    argv: impl IntoIterator<Item = S>,
+    contain: impl FnOnce(&mut crate::Command),
+    spawn: impl FnOnce(&mut crate::Command) -> Result<crate::Child, crate::error::Error>,
+) -> (crate::Child, crate::PipeWriter, crate::PipeReader) {
     use std::io::Read as _;
 
     let mut cmd = command(Console::Hidden);
     pipe_ready_tree(&mut cmd, argv);
     contain(&mut cmd);
-    let mut child = cmd.spawn().expect("spawn");
+    let mut child = spawn(&mut cmd).expect("spawn");
     let stdin = child.stdin().expect("piped stdin");
     let mut stdout = child.stdout().expect("piped stdout");
     let mut ready = [0u8; 2];

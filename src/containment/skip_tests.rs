@@ -25,7 +25,7 @@ fn skipping(skip: Skip) -> Tree {
 fn killed(settled: bool) -> Tree {
     let tree = Tree::none();
     if settled {
-        tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+        tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a kill that left nothing");
     }
@@ -98,6 +98,12 @@ fn a_sweep_that_skipped_has_the_handles_error_as_its_source_unless_the_holders_f
     };
     assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM), "{answer:?}");
     assert!(!detail.contains(&os_error), "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "whether it (pid {PID}) was reaped, so its number may name another process: its tree did not"
+        )),
+        "{detail}"
+    );
 
     let own = Error::Containment {
         detail: "the holders' sweep failed".into(),
@@ -316,24 +322,23 @@ fn walking_tree() -> Tree {
 /// Members an earlier kill refused, as a settlement holds them: each is a pid and its identity, if
 /// it was read.
 fn refused(tree: &Tree, members: &[(u32, Option<crate::identity::ProcessId>)]) {
-    use crate::containment::dispatch::Unkilled;
-    tree.settle(
-        TreeKillOutcome::Ran(Err(Unkilled {
-            members: members
-                .iter()
-                .map(|&(pid, _)| crate::error::Error::MemberNotKilled {
+    use crate::containment::dispatch::{MemberLeft, Unkilled};
+    tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
+        members: members
+            .iter()
+            .map(|&(pid, id)| MemberLeft {
+                error: crate::error::Error::MemberNotKilled {
                     pid,
                     source: std::sync::Arc::new(crate::error::Error::Unassessable {
                         detail: "its identity could not be read".into(),
                         source: None,
                     }),
-                })
-                .collect(),
-            root: None,
-            resolved: members.iter().filter_map(|&(_, id)| id).collect(),
-        })),
-        true,
-    )
+                },
+                id,
+            })
+            .collect(),
+        root: None,
+    })))
     .answer
     .expect_err("the members were left");
 }
@@ -598,7 +603,7 @@ fn a_skip_is_not_moot_over_a_tree_moved_off_killed() {
     let whys: [fn() -> Why; 1] = [|| Why::untrusted(&crate::signal::RootState::Unpinned)];
     for why in whys {
         let tree = walking_tree();
-        tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+        tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a kill that left nothing");
         assert!(tree.is_killed());

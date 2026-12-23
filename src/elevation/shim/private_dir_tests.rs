@@ -126,11 +126,19 @@ fn acl_dir(ace: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (root, dir)
 }
 
-/// An allow entry for another user lets them rename entries whatever the mode bits say.
+/// An allow entry for another user that lets them change the directory's entries, or delete or rename it,
+/// is refused, whatever the mode bits say.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn an_acl_allow_entry_that_changes_entries_is_refused() {
-    for perm in ["add_file", "add_subdirectory", "delete_child", "writesecurity", "chown"] {
+    for perm in [
+        "add_file",
+        "add_subdirectory",
+        "delete",
+        "delete_child",
+        "writesecurity",
+        "chown",
+    ] {
         for flags in ["", ",file_inherit,directory_inherit,only_inherit"] {
             let ace = format!("user:nobody allow {perm}{flags}");
             let (_root, dir) = acl_dir(&ace);

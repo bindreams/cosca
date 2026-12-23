@@ -2,7 +2,9 @@
 # Runs inside the virtme-ng guest of the "Shim on Linux" steps in ci.yaml. Checks which kernel booted, then runs the
 # elevation shim's tests and the fork-exec core's (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the vfork
 # release and the spawn's records) on it: first as the unprivileged user that built them, with a setuid-root copy
-# of the test binary for the test that refuses one, then as root for the tests that need root. It
+# of the test binary for the test that refuses one, then as root for the tests that need root. `holders::of`'s
+# tests run as that user too: on the oldest kernel `fdinfo` shows no inode and is not readable by a process that
+# is not dumpable, and `statx` names no mount. Its root caller's test runs in the root run. It
 # writes <result file> only on full success ("ok <tag> <uname -r>"); the host step reads that file,
 # so a guest that failed, or never ran, cannot pass the job.
 # Usage: shim-old-kernel-guest.sh <kernel tag, such as v5.6> <result file> <uid> <gid> <test binary>
@@ -32,6 +34,8 @@ fi
 set -a
 . "$(dirname "${BASH_SOURCE[0]}")/../test-group-defaults.env"
 set +a
+# As in the step that built the tests: cargo builds cosca again under another value.
+export CARGO_INCREMENTAL=0
 groups_unprivileged=(COSCA_TEST_SETUID=1 COSCA_TEST_SETUID_CONSENT=1)
 groups_root=(COSCA_TEST_NAMESPACES=1 COSCA_TEST_NAMESPACES_CONSENT=1
     COSCA_TEST_TRACER=1 COSCA_TEST_TRACER_CONSENT=1 COSCA_TEST_UID_SWITCH=1 COSCA_TEST_UID_SWITCH_CONSENT=1
@@ -73,15 +77,28 @@ for name in foreign_writer_of_a_is_refused owner_exit_before_answer_is_123 owner
     passed "$unpriv_log" "$name"
 done
 
-# The tests that need root: pid namespaces, a tracer, a real uid switch.
+# `holders::of`'s, as the same user. The test that is not dumpable prints whether it could read its own `fdinfo`.
+holders_log="$(mktemp)"
+setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+    cargo nextest run --locked --no-fail-fast --no-tests=fail --lib --test holders --success-output immediate \
+    -E 'test(holders::) | binary(holders)' >"$holders_log" 2>&1 || status=$?
+cat "$holders_log"
+((status == 0)) || exit "$status"
+for name in a_caller_that_is_not_dumpable_names_a_holder a_holder_the_caller_may_not_look_at_is_refused \
+    a_process_that_has_the_file_open_is_named a_caller_that_cannot_read_its_own_fdinfo_still_asks; do
+    passed "$holders_log" "$name"
+done
+
+# The tests that need root: pid namespaces, a tracer, a real uid switch. The second `-E` adds `holders::of`'s;
+# the labels leave only the one whose root caller switches a holder to another uid.
 root_log="$(mktemp)"
-env "${groups_root[@]}" "${nextest[@]}" >"$root_log" 2>&1 || status=$?
+env "${groups_root[@]}" "${nextest[@]}" -E 'test(holders::)' >"$root_log" 2>&1 || status=$?
 cat "$root_log"
 ((status == 0)) || exit "$status"
 for name in owner_reaped_and_reused_after_a_is_123 owner_pid_reused_before_connect_never_starts \
     reaped_childs_pid_reused_leaves_the_stranger_alive \
     traced_zombie_waits_for_the_tracer_and_reports_the_exact_status cosca_with_ruid_ne_euid_starts \
-    missing_proc_is_refused_and_says_proc_must_be_mounted; do
+    missing_proc_is_refused_and_says_proc_must_be_mounted a_root_caller_names_another_users_holder; do
     passed "$root_log" "$name"
 done
 

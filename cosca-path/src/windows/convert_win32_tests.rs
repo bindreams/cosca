@@ -1,9 +1,10 @@
-//! The conversions against Win32's own string functions. Pure calls only: no file is opened.
+//! The conversions against Win32's own string functions. Pure calls, but for the test that opens a
+//! temporary file through each verbatim spelling.
 
 use windows::core::PCWSTR;
 use windows::Wdk::Storage::FileSystem::{RtlDosPathNameToNtPathName_U_WithStatus, RtlIsDosDeviceName_U};
 use windows::Win32::Foundation::UNICODE_STRING;
-use windows::Win32::Storage::FileSystem::GetFullPathNameW;
+use windows::Win32::Storage::FileSystem::{GetFullPathNameW, GetVolumeNameForVolumeMountPointW, QueryDosDeviceW};
 use windows::Win32::System::WindowsProgramming::RtlFreeUnicodeString;
 
 use super::convert_tests::strings_over;
@@ -18,7 +19,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 }
 
 /// `GetFullPathNameW`'s reading of `s`, or `None` where it fails or does not fit.
-fn try_get_full_path_name(s: &str) -> Option<String> {
+pub(in crate::windows) fn try_get_full_path_name(s: &str) -> Option<String> {
     let input = wide_nul(s);
     let mut buf = vec![0u16; 1024];
     // SAFETY: `input` is NUL-terminated and `buf` is writable for its length.
@@ -275,8 +276,27 @@ fn plain_spelling(s: &str) -> String {
     }
 }
 
+/// The verbatim string `s` without the one empty name the parse admits after the prefix, and the one after
+/// a drive's root or in a device path: the volume, not Win32, reads through them
+/// (`one_empty_name_at_a_verbatim_root_opens_the_file`).
+fn without_root_empty_name(s: &str) -> String {
+    let one_empty = |rest: &str| rest.starts_with('\\') && rest.len() > 1 && !rest.starts_with(r"\\");
+    let rest = &s[4..];
+    let rest = if one_empty(rest) { &rest[1..] } else { rest };
+    let mut names: Vec<&str> = rest.split('\\').collect();
+    let is_drive = names.len() > 1 && names[0].chars().count() == 2 && names[0].ends_with(':');
+    let is_unc = names.len() > 1 && names[0].eq_ignore_ascii_case("UNC");
+    let last = names.len() - 1;
+    let admitted = (1..last).find(|&at| names[at].is_empty() && !is_unc && (at == 1 || !is_drive));
+    if let Some(at) = admitted {
+        names.remove(at);
+    }
+    format!(r"\\?\{}", names.join("\\"))
+}
+
 /// Every verbatim spelling over a small alphabet that parses gives, through `to_wide`, a string
-/// Win32 sends to the NT path the input named, a long one included. Each one refused for a `.`,
+/// Win32 sends to the NT path the input named (less the empty name the parse admits), a long one
+/// included. Each one refused for a `.`,
 /// `..` or empty name would name another NT path in its plain spelling.
 ///
 /// Mutants: `to_wide` is the stored text, so `\\?\C:\a.` names `\??\C:\a`; the parse keeps
@@ -297,7 +317,8 @@ fn to_wide_names_the_nt_path_a_verbatim_input_named() {
             Ok(path) => {
                 let units = path.to_wide().unwrap_or_else(|e| panic!("{s:?} as {path:?}: {e}"));
                 let w = String::from_utf16(&units).unwrap();
-                let want = nt_path_folded(&s).unwrap_or_else(|| panic!("Win32 refuses {s:?}"));
+                let want =
+                    nt_path_folded(&without_root_empty_name(&s)).unwrap_or_else(|| panic!("Win32 refuses {s:?}"));
                 assert_eq!(nt_path_folded(&w), Some(want), "{s:?} became {w:?}");
                 converted += 1;
             }
@@ -317,8 +338,87 @@ fn to_wide_names_the_nt_path_a_verbatim_input_named() {
         }
     }
     assert!(converted > 10_000, "only {converted} converted");
-    assert!(refused > 10_000, "only {refused} refused");
+    assert!(refused > 5_000, "only {refused} refused");
     assert!(unspellable > 10, "only {unspellable} unspellable UNC servers refused");
+}
+
+/// The spellings after `\\?\` of the root of the volume that `drive` (`C:`) names.
+fn volume_roots(drive: &str) -> [String; 5] {
+    let text = |buf: &[u16]| {
+        let end = buf.iter().position(|&unit| unit == 0).unwrap();
+        String::from_utf16(&buf[..end]).unwrap()
+    };
+    let mut buf = [0u16; 1024];
+    let root = wide_nul(&format!(r"{drive}\"));
+    // SAFETY: `root` is NUL-terminated and `buf` is writable for its length.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut buf) }.unwrap();
+    let guid = text(&buf)
+        .strip_prefix(r"\\?\")
+        .unwrap()
+        .trim_end_matches('\\')
+        .to_owned();
+    let name = wide_nul(drive);
+    // SAFETY: `name` is NUL-terminated and `buf` is writable for its length.
+    let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buf)) };
+    assert!(len > 0, "{drive}: {}", std::io::Error::last_os_error());
+    let device = text(&buf);
+    assert!(
+        device.starts_with(r"\Device\"),
+        "precondition: {drive} is a volume, not {device:?}"
+    );
+    [
+        guid.clone(),
+        format!(r"GLOBAL\{guid}"),
+        format!(r"GLOBAL\{drive}"),
+        format!(r"GLOBALROOT\GLOBAL??\{drive}"),
+        format!("GLOBALROOT{device}"),
+    ]
+}
+
+/// A local volume reads through one empty name right after `\\?\` or its own root, however the root is
+/// spelled, and through no other, nor through `.`, `..` or `/`. The parse admits a verbatim spelling wherever
+/// it opens the file, and then names that file. It admits one more, which opens nothing: an empty name
+/// elsewhere in a device path, since only Windows knows where the volume's root ends there.
+///
+/// Mutants: the parse refuses every empty name; it admits one only after a drive's root; it admits two.
+#[skuld::test]
+fn one_empty_name_at_a_verbatim_root_opens_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join("f"), "143").unwrap();
+    let dir = std::path::absolute(dir.path()).unwrap();
+    // `rest` starts with its separator.
+    let (drive, rest) = dir.to_str().unwrap().split_at(2);
+    let device_roots = volume_roots(drive);
+    let roots = std::iter::once((drive, false)).chain(device_roots.iter().map(|root| (&**root, true)));
+    let mut wrong = Vec::new();
+    for (root, is_device) in roots {
+        for (spelling, opens, parses) in [
+            (format!(r"\\?\{root}{rest}\f"), true, true),
+            (format!(r"\\?\{root}\{rest}\f"), true, true),
+            (format!(r"\\?\\{root}{rest}\f"), true, true),
+            (format!(r"\\?\\{root}\{rest}\f"), true, true),
+            (format!(r"\\?\{root}\\{rest}\f"), false, false),
+            (format!(r"\\?\\\{root}{rest}\f"), false, false),
+            (format!(r"\\?\{root}{rest}\\f"), false, is_device),
+            (format!(r"\\?\{root}\{rest}\\f"), false, false),
+            (format!(r"\\?\{root}\.{rest}\f"), false, false),
+            (format!(r"\\?\{root}\..{rest}\f"), false, false),
+            (format!(r"\\?\{root}{rest}\.\f"), false, false),
+            (format!(r"\\?\{root}{rest}\d\..\f"), false, false),
+            (format!(r"\\?\{root}{rest}/f"), false, false),
+        ] {
+            let opened = std::fs::read_to_string(&spelling);
+            let parsed = PathBuf::parse(&spelling);
+            if (opened.is_ok(), parsed.is_ok()) != (opens, parses) {
+                wrong.push(format!("{spelling:?}: {opened:?}, {parsed:?}"));
+            } else if let (true, Ok(path)) = (opens, parsed) {
+                let named = std::fs::read_to_string(path.to_std_path().unwrap());
+                assert_eq!(named.unwrap(), "143", "{spelling:?} as {path:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Every spelling Win32 maps to a device on this host is refused by both conversions, and `to_wide`

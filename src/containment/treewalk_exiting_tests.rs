@@ -85,7 +85,8 @@ fn a_kill_refused_by_a_root_that_has_begun_to_exit_does_not_leave_the_root() {
 
     drop(refusing);
     assert!(left.root.is_none(), "{:?}", left.root);
-    assert_eq!(left.resolved, [descendant]);
+    let read: Vec<ProcessId> = left.members.iter().filter_map(|member| member.id).collect();
+    assert_eq!(read, [descendant]);
     release(child);
 }
 
@@ -251,7 +252,7 @@ fn a_kill_of_a_root_that_has_begun_to_exit_with_only_unread_candidates_says_so()
     let said = left
         .members
         .iter()
-        .map(ToString::to_string)
+        .map(|member| member.error.to_string())
         .collect::<Vec<_>>()
         .join("; ");
     assert!(
@@ -288,9 +289,9 @@ fn walker(root: ProcessId) -> crate::containment::mechanism::Mechanism {
 }
 
 /// What `entries` hold of the root's begun exit: the entry that names it.
-fn names_the_exit(entries: &[crate::error::Error]) -> bool {
+fn names_the_exit(entries: &[crate::containment::dispatch::MemberLeft]) -> bool {
     entries.iter().any(|entry| {
-        matches!(entry, crate::error::Error::Unassessable { detail, .. } if detail.contains("had begun to exit"))
+        matches!(&entry.error, crate::error::Error::Unassessable { detail, .. } if detail.contains("had begun to exit"))
     })
 }
 
@@ -305,7 +306,15 @@ fn a_begun_root_whose_own_kill_was_left_is_not_ok_once_a_later_kill_ends_it() {
     force_incomplete_once(LeftBehind::Root);
 
     let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome();
-    let answer = TreeKilled::default().settle(Some(&walker(root)), outcome, true).answer;
+    let answer = TreeKilled::default()
+        .settle_for_kill_tree(
+            Some(&walker(root)),
+            outcome,
+            true,
+            crate::containment::dispatch::Keeping::Nothing,
+            None,
+        )
+        .answer;
 
     assert!(
         matches!(&answer, Err(crate::error::Error::Unassessable { detail, .. }) if detail.contains("had begun to exit")),
@@ -345,14 +354,14 @@ fn an_unreadable_exit_flag_with_everything_killed_is_not_something_left_running(
     let killed = TreeKilled::default();
 
     let outcome = super::hard_kill(&kernel, root, &super::ByIdentity::new(&kernel, root)).outcome();
-    let first = killed.settle(Some(&walker(root)), outcome, true).answer;
+    let first = killed.settle(Some(&walker(root)), outcome).answer;
     assert!(
         matches!(&first, Err(crate::error::Error::Unassessable { detail, .. }) if detail.contains("could not be read")),
         "the read's error is the answer: {first:?}"
     );
 
     let later = killed
-        .settle(Some(&walker(root)), TreeKillOutcome::NoRoot(root.pid(), None), true)
+        .settle(Some(&walker(root)), TreeKillOutcome::NoRoot(root.pid(), None))
         .answer;
     let Err(crate::error::Error::Unassessable { detail, .. }) = &later else {
         panic!("the tree is not vouched for: {later:?}");

@@ -16,7 +16,7 @@
 //! fully qualified path leaves no lookup to make, an `.exe`/`.com` name leaves no extensionless
 //! name for `PATHEXT` to complete, and a `%` is refused rather than trusted to stay literal.
 //! Whether `PATHEXT` applies to a name already ending in `.exe` is unmeasured on every route (see
-//! [`crate::lookup::reject_unloadable_image`]). The rewrites shell32 makes without a class —
+//! [`crate::lookup::windows::reject_unloadable_image`]). The rewrites shell32 makes without a class —
 //! quotes stripped, a `file:` URL decoded, `shell:`, `::{CLSID}`, `www`, `%VAR%` — are refused by
 //! the same rules, since none of those spellings is a fully qualified image path free of `"` and
 //! `%`.
@@ -26,11 +26,11 @@ use std::path::Path;
 use crate::error::Error;
 
 /// Refuse an elevated program unless it is a fully qualified `.exe`/`.com` path with no `"` or `%`:
-/// [`reject_quote`], [`crate::lookup::reject_unloadable_image`], [`reject_percent`] and
+/// [`reject_quote`], [`crate::lookup::windows::reject_unloadable_image`], [`reject_percent`] and
 /// [`reject_not_fully_qualified`], in that order.
 pub(crate) fn reject_elevated_program(program: &Path) -> Result<(), Error> {
     reject_quote(program)?;
-    crate::lookup::reject_unloadable_image(program, true)?;
+    crate::lookup::windows::reject_unloadable_image(program)?;
     reject_percent("program", program, "")?;
     reject_not_fully_qualified(program)
 }
@@ -39,7 +39,6 @@ pub(crate) fn reject_elevated_program(program: &Path) -> Result<(), Error> {
 /// the directory the launch is handed: `written`, the `current_dir()` value, completed. A `%` can
 /// come from the completion as from the value, so the error names both and where the completion took
 /// its directory from.
-#[cfg(windows)]
 pub(crate) fn reject_percent_in_directory(
     written: &Path,
     dir: &crate::lookup::windows::Completed,
@@ -108,7 +107,7 @@ fn unsupported(program: &Path, detail: &str) -> Error {
 fn reject_not_fully_qualified(program: &Path) -> Result<(), Error> {
     // The resolver's classifier, which reads separators before a drive as Win32 does: `\:\x` is
     // rooted, not drive `\`.
-    if crate::lookup::is_absolute_name(program.as_os_str(), true) {
+    if crate::lookup::windows::is_fully_qualified(program) {
         return Ok(());
     }
     Err(unsupported(

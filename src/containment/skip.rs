@@ -63,20 +63,13 @@ impl Skip {
     }
 
     /// The error of a sweep that skipped what the root's number names: the holders' sweep's own
-    /// error when it failed, else `Unassessable`, with the error behind [`why`](Skip::why) as its
-    /// `source`, or a peer of the holders' error's own.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only macOS's late sweep skips a root it cannot show ours")
-    )]
+    /// error when it failed, else `Unassessable`, which says [`why`](Skip::why), with the error behind it
+    /// as its `source`, or a peer of the holders' error's own.
     pub(crate) fn sweep_error(self) -> Error {
         match self.holders {
             Some(Err(e)) => e.with_peers(self.why.cause()),
             _ => Error::Unassessable {
-                detail: format!(
-                    "the root could not be shown to be ours, so its tree did not {}",
-                    self.action
-                ),
+                detail: format!("{}: its tree did not {}", self.why.said(), self.action),
                 source: self.why.cause(),
             },
         }
@@ -111,6 +104,14 @@ impl Why {
                 crate::signal::RootState::Unknown(e) => Some(std::sync::Arc::clone(e)),
                 _ => None,
             },
+        }
+    }
+
+    /// This reason in words, without the error behind it ([`cause`](Self::cause)).
+    fn said(&self) -> String {
+        match self {
+            Why::Untrusted { why, .. } => why.clone(),
+            Why::MayNameAnother(refusal, _) => format!("{refusal}, so its number may name another process"),
         }
     }
 
@@ -402,7 +403,7 @@ pub(crate) use call::{SkipCall, SkippedKill};
 #[cfg(unix)]
 mod call {
     use super::{Skip, Why};
-    use crate::containment::dispatch::{Keeping, SettleOutcome, Settled, TreeKillOutcome};
+    use crate::containment::dispatch::{Keeping, KillReport, SettleOutcome, Settled, TreeKillOutcome};
     use crate::containment::Tree;
     use crate::error::Error;
     use crate::signal::{Sent, Sig};
@@ -495,9 +496,10 @@ mod call {
             &self.skip
         }
 
-        /// The failure of the signal to the root through its handle, if one was sent and failed.
-        pub(crate) fn into_root_failure(self) -> Option<Error> {
-            self.root
+        /// The skip as a teardown's error ([`Skip::sweep_error`]), and the failure of the signal to the
+        /// root through its handle, if one was sent and failed.
+        pub(crate) fn into_errors(self) -> (Error, Option<Error>) {
+            (self.skip.sweep_error(), self.root)
         }
     }
 
@@ -582,7 +584,7 @@ mod call {
         ) -> (Settled<Result<(), Error>>, bool) {
             match signal {
                 Sig::Kill => {
-                    let Settled { answer, killed_again } = tree.settle(TreeKillOutcome::SkippedHolders(holders), false);
+                    let Settled { answer, killed_again } = tree.settle(TreeKillOutcome::SkippedHolders(holders));
                     let over_killed = matches!(answer, Ok(SettleOutcome::Skipped { over_killed: true }));
                     (
                         Settled {
@@ -727,15 +729,18 @@ mod call {
 
         /// The one line that says the call skipped what names the tree by the root's number.
         pub(crate) fn skipped_detail(&self, skip: &Skip, sent: &str) -> String {
-            let Why::MayNameAnother(refusal, _) = &skip.why else {
-                unreachable!("only a skip that may name another process is worded here")
-            };
+            debug_assert!(
+                matches!(skip.why, Why::MayNameAnother(..)),
+                "only a skip that may name another process is worded here"
+            );
             let earlier = self
                 .earlier
                 .map_or_else(String::new, |sent| format!(", though {sent} was sent before it"));
             format!(
-                "{}(): {refusal}, so its number may name another process; it did not {}, and {sent}{earlier}",
-                self.op, skip.action
+                "{}(): {}; it did not {}, and {sent}{earlier}",
+                self.op,
+                skip.why.said(),
+                skip.action
             )
         }
 
@@ -743,7 +748,7 @@ mod call {
         /// `skip` is their signal), after the grace: `kill` is the kill of any holder left, the
         /// mechanism's own with the same root. One `warn` names what was skipped. The kill's error, or
         /// `Unassessable`, with the signal's failure and the refusal's reason below its variant.
-        pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: TreeKillOutcome) -> Settled<Error> {
+        pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: impl Into<KillReport>) -> Settled<Error> {
             let Settled {
                 answer: settled,
                 killed_again,

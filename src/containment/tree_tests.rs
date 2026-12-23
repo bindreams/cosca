@@ -138,41 +138,6 @@ fn a_tree_reaches_only_what_its_mechanism_says_it_reaches() {
     assert!(!tree.reached(&child.proc).expect("stated"));
 }
 
-/// What names a tree in a message about its teardown is the text it always had, for each kind of
-/// tree this platform has. Only a Unix teardown words its tree.
-///
-/// Mutant: a kind words itself as its `Debug` (`Group { pgid: 123, session: false }`); a cgroup leaf
-/// words itself without its path.
-#[cfg(unix)]
-#[skuld::test]
-fn a_teardown_names_its_tree_as_it_always_did() {
-    assert_eq!(Tree::none().teardown_subject(), "None");
-    assert_eq!(Tree::delegated().teardown_subject(), "Delegated");
-    let id = crate::identity::ProcessId::current();
-    let walk = Tree::contained(Mechanism::Walk(Walker::over(id, crate::identity::HostKernel)));
-    assert_eq!(walk.teardown_subject(), format!("TreeWalk({id:?})"));
-    {
-        use crate::containment::unix::Group;
-        let group = Tree::contained(Mechanism::Group(Group::process_group(
-            123,
-            crate::identity::spawn_kernel(crate::identity::HostKernel),
-        )));
-        assert_eq!(group.teardown_subject(), "ProcessGroup(123)");
-        let session = Tree::contained(Mechanism::Group(Group::session(
-            123,
-            crate::identity::spawn_kernel(crate::identity::HostKernel),
-        )));
-        assert_eq!(session.teardown_subject(), "ProcessGroup(123)");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let leaf = crate::containment::cgroup::CgroupLeaf::placeholder_for_test();
-        let path = leaf.path().display().to_string();
-        let leaf = Tree::contained(Mechanism::Cgroup(leaf));
-        assert_eq!(leaf.teardown_subject(), format!("cgroup leaf {path}"));
-    }
-}
-
 /// A tree released keeps what its kills settled: the settle that follows a release (a drop's report,
 /// a failed spawn's cleanup) reads the handle's real state, which the release does not reset.
 ///
@@ -182,7 +147,7 @@ fn a_teardown_names_its_tree_as_it_always_did() {
 fn a_released_tree_keeps_what_its_kills_settled() {
     let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
     let mut tree = Tree::contained(Mechanism::Fake(fake));
-    tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+    tree.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a kill that left nothing");
     assert!(tree.is_killed());
@@ -190,6 +155,45 @@ fn a_released_tree_keeps_what_its_kills_settled() {
     tree.release().wait();
 
     assert!(tree.is_killed(), "the release reset the settlement");
+}
+
+/// A held member that only an earlier kill of the handle reached, and that runs, is this call's to kill: the
+/// settlement drops what this call's own kill handled and nothing else.
+///
+/// Mutant: the settlement drops the members the wait names, which the earlier kills' are among.
+#[skuld::test]
+fn a_held_member_only_an_earlier_kill_reached_is_killed() {
+    use crate::containment::treewalk::Listing;
+    use crate::containment::{Call, KillTree};
+    use crate::test_child::{assert_killed, held_uncontained_blocker, IDENTITY_READ};
+    let (root, root_stdin) = held_uncontained_blocker(false);
+    let (member, member_stdin) = held_uncontained_blocker(false);
+    let id = member.id().expect(IDENTITY_READ);
+    let tree = Tree::contained(Mechanism::Walk(Walker::over(
+        root.id().expect(IDENTITY_READ),
+        crate::identity::HostKernel,
+    )));
+    tree.killed.record_reached([id]);
+    tree.hold_walked(
+        Listing {
+            members: vec![id],
+            complete: true,
+        },
+        None,
+    );
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+
+    let killed = tree.kill(Some(&root.proc.hold(root.pid())), call, KillTree::Waiting);
+
+    killed.answer.expect("the root and the held member are killed");
+    // Released after the kill: a member sent nothing exits on the EOF, which fails the assertion instead of
+    // leaving a wait unbounded.
+    drop((root_stdin, member_stdin));
+    assert_killed("the held member", member.wait().expect("reap the member"));
+    assert_killed("the root", root.wait().expect("reap the root"));
 }
 
 /// A tree released still is what it was: it reports its containment, and a settle after the release
@@ -216,7 +220,7 @@ fn a_released_tree_keeps_its_kind() {
     for (mut tree, kind) in trees {
         tree.release().wait();
         assert_eq!(tree.containment(), kind);
-        tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+        tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a kill that left nothing");
     }
@@ -233,17 +237,15 @@ fn a_released_tree_keeps_its_kind() {
                     detail: "its identity could not be read".into(),
                     source: None,
                 }),
-            }],
+            }
+            .into()],
             root: None,
-            resolved: Vec::new(),
         }))
     };
-    walk.settle(left_running(), true)
-        .answer
-        .expect_err("a member is running");
+    walk.settle(left_running()).answer.expect_err("a member is running");
     walk.release().wait();
     assert_eq!(walk.containment(), Containment::TreeWalk);
-    walk.settle(TreeKillOutcome::Ran(Ok(())), true)
+    walk.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect_err("the walk still holds the member it left running");
 }
@@ -324,6 +326,25 @@ fn killing_or_terminating_a_tree_that_holds_no_mechanism_panics() {
     }
 }
 
+/// A wait on a tree with no containment answers what its tree calls answer, and so advises none of them. A
+/// contained mechanism with no drain edge is advised to use them.
+///
+/// Mutant: a tree with no containment is answered with the advice to call `kill_tree()`/`terminate_tree()`,
+/// which it refuses.
+#[skuld::test]
+fn a_wait_on_a_tree_with_no_containment_advises_no_tree_call() {
+    for tree in [Tree::none(), Tree::delegated()] {
+        let refused = tree.require_contained().expect_err("no containment");
+        let err = tree.wait_drained(None).expect_err("no containment");
+        assert_eq!(err.to_string(), refused.to_string());
+    }
+
+    let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+    let tree = Tree::contained(Mechanism::Fake(fake));
+    let err = tree.wait_drained(None).expect_err("no drain edge");
+    assert!(err.to_string().contains("kill_tree()/terminate_tree()"), "{err}");
+}
+
 /// A cgroup leaf's release consumes it: the tree still reports a cgroup, a settle still answers, and
 /// the awaited steps of the release have nothing left to take.
 ///
@@ -338,7 +359,7 @@ fn a_released_cgroup_leaf_leaves_a_tree_that_still_reports_and_settles() {
     tree.release().wait();
 
     assert_eq!(tree.containment(), Containment::CgroupV2);
-    tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+    tree.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a kill that left nothing");
     #[cfg(feature = "tokio")]

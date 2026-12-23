@@ -4,6 +4,9 @@
 //! role left out of [`ROLES`] is never dispatched, so [`FixtureRole::argv`] asserts that exactly one role
 //! in the table has its flag.
 //!
+//! A role runs before the temp root is applied, so it makes no file in `tempfile`'s default directory: the
+//! test that starts it hands it the directory it needs.
+//!
 //! The product's own helper launches (the elevation shim, the console-event proxy) are dispatched by
 //! `main` itself, ahead of these. They are the product's [`role`](crate::role)s; these are not.
 
@@ -56,6 +59,8 @@ static ROLES: &[&FixtureRole] = &[
     &super::zombie_leader_root::ROLE,
     #[cfg(target_os = "linux")]
     &super::held_parent::ROLE,
+    #[cfg(target_os = "linux")]
+    &super::fuse_server::ROLE,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]

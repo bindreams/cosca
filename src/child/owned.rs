@@ -270,6 +270,11 @@ impl OwnedChild {
         self.os.kill_refusal()
     }
 
+    /// Whether a wait on the child may fail; see [`OsChild::wait_may_fail`].
+    pub(crate) fn wait_may_fail(&self) -> bool {
+        self.os.wait_may_fail()
+    }
+
     /// The OS object that names the child, borrowed from `self`.
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn os_handle(&self) -> crate::os_process::child::OsHandle<'_> {

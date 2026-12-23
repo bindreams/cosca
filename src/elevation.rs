@@ -3,9 +3,7 @@
 //! Windows), never the calling process.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
-
-use zeroize::Zeroize;
+use std::path::{Path, PathBuf};
 
 // Effect-layer submodules are crate-internal, matching the `containment` convention.
 // Pure and cross-tested, so it is compiled everywhere — but its only in-crate
@@ -47,13 +45,7 @@ pub(crate) mod posix;
 )]
 pub(crate) mod runas_failure;
 pub(crate) mod sanitize;
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "shell_file gates the ShellExecuteEx launch path (Windows-only); nothing calls it off-windows"
-    )
-)]
+#[cfg(windows)]
 pub(crate) mod shell_file;
 // No caller until the shim and the acceptor land.
 #[cfg(unix)]
@@ -96,14 +88,14 @@ pub(crate) fn elevation_argv<'a>(
     cmd: &'a crate::command::Command,
     words: &ArgvRefusals,
 ) -> Result<&'a [OsString], crate::error::Error> {
-    use crate::command::{CommandInput, ExecutableSpec};
+    use crate::command::{Arguments, ExecutableSpec};
     let refuse = |what: &str, detail: &str| crate::error::Error::Unsupported {
         op: format!("{} {what}", words.op_prefix),
         platform: words.platform,
         detail: detail.into(),
         source: None,
     };
-    if let Some(spec) = cmd.executable_spec() {
+    if let Some(spec) = cmd.get_executable() {
         let setter = match spec {
             ExecutableSpec::Search(_) => "executable",
             ExecutableSpec::Exact(_) => "raw_executable",
@@ -116,10 +108,10 @@ pub(crate) fn elevation_argv<'a>(
             "set a program via .args([...]) before .elevate()",
         )
     };
-    let argv = match cmd.input() {
-        CommandInput::Argv(argv) => argv,
-        CommandInput::Empty => return Err(no_program()),
-        CommandInput::CommandLine(_) => return Err(refuse("of a commandline() command", words.commandline)),
+    let argv = match cmd.get_arguments() {
+        Arguments::Argv(argv) => argv,
+        Arguments::Empty => return Err(no_program()),
+        Arguments::CommandLine(_) => return Err(refuse("of a commandline() command", words.commandline)),
     };
     if argv.is_empty() {
         return Err(no_program());
@@ -274,7 +266,23 @@ pub enum Auth {
     Interactive,
     NonInteractive,
     Askpass(PathBuf),
-    Stdin(Secret),
+    Stdin(crate::Secret),
+    Gui,
+}
+
+/// The [`Auth`] a command asks for, as
+/// [`Command::get_elevation_auth`](crate::Command::get_elevation_auth) reports it: without the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind<'a> {
+    /// [`Auth::Interactive`].
+    Interactive,
+    /// [`Auth::NonInteractive`].
+    NonInteractive,
+    /// [`Auth::Askpass`], with its program.
+    Askpass(&'a Path),
+    /// [`Auth::Stdin`].
+    Stdin,
+    /// [`Auth::Gui`].
     Gui,
 }
 
@@ -354,10 +362,9 @@ pub enum ElevatedVia {
     ///   spawn-time [`crate::error::ElevationErrorKind::AuthDeclined`].
     /// - Process containment cannot span the boundary, so `.contain()` is rejected
     ///   up front.
-    /// - A `current_dir()` the caller can traverse but root cannot (NFS
-    ///   `root_squash`) fails the `cd` on the far side of the trampoline: the program
-    ///   never runs and the failure surfaces as a bare non-zero exit, because the
-    ///   explaining stderr is not relayed.
+    /// - Root enters the `current_dir()`, after the authentication dialog. If it is
+    ///   missing, or root cannot enter it (NFS `root_squash`), the program never runs:
+    ///   a non-zero exit, not a spawn error.
     ///
     /// The command text is visible to anyone able to inspect the running processes —
     /// a real difference from `sudo` and from UAC. Do not put a secret in the argv of
@@ -479,8 +486,9 @@ fn backend_unusable(backend_path: &std::path::Path) -> bool {
 }
 
 /// Remap a DERIVED-backend spawn error honestly. The derived command's program IS the
-/// elevation backend, but it also carries the caller's `current_dir()` — a bad cwd
-/// yields the same `NotFound`/`PermissionDenied` kinds. So only remap to
+/// elevation backend, but for `sudo`, `doas` and `pkexec` it also carries the caller's
+/// `current_dir()`, and a bad one yields the same `NotFound`/`PermissionDenied` kinds
+/// (osascript's carries none: root enters it, in the script). So only remap to
 /// `BackendUnavailable` when the backend path itself is unusable (missing, or on unix
 /// present-but-not-executable); otherwise the original `Io` survives. The remapped error names the
 /// backend path, and the underlying `io::Error` is its `source`.
@@ -512,33 +520,6 @@ pub(crate) fn remap_derived_spawn_error(
             }
         }
         other => other,
-    }
-}
-
-/// A password supplied for [`Auth::Stdin`]. Zeroized on drop; its `Debug` is
-/// redacted so it never reaches a log line. `expose` is the only readout, used
-/// by the POSIX effect layer to feed `sudo -S`.
-#[derive(Clone)]
-pub struct Secret(Vec<u8>);
-
-impl Secret {
-    pub fn new(bytes: impl Into<Vec<u8>>) -> Secret {
-        Secret(bytes.into())
-    }
-    pub fn expose(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.zeroize();
     }
 }
 

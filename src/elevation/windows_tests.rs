@@ -85,7 +85,7 @@ fn is_unsupported<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Unsupported { .. }))
 }
 
-/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::lookup::reject_unloadable_image`]'s refusal.
+/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::lookup::windows::reject_unloadable_image`]'s refusal.
 fn is_pathext_refusal<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("PATHEXT"))
 }
@@ -294,6 +294,28 @@ fn a_drive_relative_current_dir_is_completed_for_the_launch() {
     );
 }
 
+/// A plain relative `current_dir()` reaches `lpDirectory` completed against the cwd the spawn read.
+///
+/// Mutant: `lpDirectory` is `work` as written, left for the consent launch to complete.
+#[skuld::test]
+fn a_relative_current_dir_is_completed_for_the_launch() {
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.args([r"C:\Windows\System32\whoami.exe"])
+        .current_dir("work")
+        .elevate();
+    let env =
+        crate::child::spawn::windows_raw::spawn_env_with(&c, || Ok(std::path::PathBuf::from(r"C:\stated"))).unwrap();
+    let launch = match super::plan_runas(&c, &env, &win_host(false)) {
+        Ok(super::RunasStep::Launch(launch)) => launch,
+        Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
+        Err(e) => panic!("a relative current_dir() must not be refused: {e:?}"),
+    };
+    assert_eq!(
+        launch.dir_w.map(|w| String::from_utf16(&w).unwrap()),
+        Some("C:\\stated\\work\0".to_owned())
+    );
+}
+
 /// `current_dir("")` with `elevate()` is `InvalidFilename`, whatever the caller's privilege.
 ///
 /// Mutant: the elevated route answers another kind, or plans a launch with an empty `lpDirectory`.
@@ -342,7 +364,7 @@ fn a_percent_in_current_dir_is_refused() {
 /// so its error names none. The process's cwd is read through `spawn_env_with`, so no test changes
 /// it.
 ///
-/// Mutant: the gate judges `cmd.cwd()` as written, or the error names a source the completion did
+/// Mutant: the gate judges `cmd.get_current_dir()` as written, or the error names a source the completion did
 /// not read.
 #[skuld::test]
 fn a_percent_in_the_completed_current_dir_is_refused() {
@@ -483,7 +505,7 @@ fn an_elevated_raw_executable_is_refused() {
     );
 }
 
-/// The consent path applies [`crate::lookup::reject_unloadable_image`] to argv[0]: an absolute
+/// The consent path applies [`crate::lookup::windows::reject_unloadable_image`] to argv[0]: an absolute
 /// extensionless `lpFile` may still be PATHEXT-completed by `ShellExecuteEx` (measured without a
 /// class, unmeasured for the `exefile` consent launch).
 #[skuld::test]
@@ -753,7 +775,7 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// runner.
 ///
 /// One leg per field a caller can poison — `lpFile`, `lpParameters`, `lpDirectory`. A single-argv,
-/// no-cwd probe only reaches `lpFile`: with an empty joined parameter line and `cmd.cwd() == None`,
+/// no-cwd probe only reaches `lpFile`: with an empty joined parameter line and `cmd.get_current_dir() == None`,
 /// dropping either of the other two checks leaves every test green, which is exactly the gap this
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.
@@ -1184,7 +1206,7 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
 /// program.
 ///
 /// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
-/// `exact_in` reads the directory before the program; `refusal` admits a verbatim share-less UNC
+/// `exact_in` reads the directory before the program; `Name::new` admits a verbatim share-less UNC
 /// name; the std route leaves the program to std; `target` reads the directory before the program
 /// with neither setter.
 #[skuld::test]
@@ -1264,7 +1286,7 @@ fn an_elevated_program_reaches_the_launch_completed() {
         (r"\\srv\\shr\tool.exe", r"\\srv\shr\tool.exe"),
         ("//?/UNC//srv/shr/tool.exe", r"\\?\UNC\srv\shr\tool.exe"),
         (r"C:/tools//sub\..\tool.exe", r"C:\tools\tool.exe"),
-        (r"\\?\C:\tools\\tool.exe.\x.exe", r"\\?\C:\tools\\tool.exe.\x.exe"),
+        (r"\\?\C:\tools\tool.exe.\x.exe", r"\\?\C:\tools\tool.exe.\x.exe"),
     ] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([written]).elevate();
@@ -1289,7 +1311,7 @@ fn an_elevated_program_reaches_the_launch_completed() {
 fn an_elevated_program_that_completes_to_no_file_is_refused_first() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
-        c.args([r"\\.\UNC\srv\..\x.exe"])
+        c.args([r"\\.\dev\..\x.exe"])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
         match plan(&c, &win_host(elevated)) {

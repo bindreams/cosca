@@ -768,7 +768,7 @@ pub(crate) use backend::prove::{prove, Opened, Proof};
 pub(crate) use backend::OfOpenedOutcome;
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::refusal::{warn_refused, FailedCall, Refusal};
+pub(crate) use backend::refusal::{FailedCall, Refusal};
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::kernel::{PIDFD_GET_INFO_VER0, PIDFD_THREAD};
@@ -803,10 +803,10 @@ pub(crate) use backend::proc_view::UNREADABLE_STATUS_REASON;
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use backend::proc_read::ProcOpenFailure;
-#[cfg(all(target_os = "linux", test))]
-pub(crate) use backend::proc_read::ReadFailure;
 #[cfg(target_os = "linux")]
-pub(crate) use backend::proc_read::{utf8, OwnUnreadable, ProcDir};
+pub(crate) use backend::proc_read::{read_own, utf8, FileId, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::proc_scan::ProcScan;
 #[cfg(target_os = "linux")]
 pub(crate) use backend::proc_view::{
     pidfd_numbers, proc_view_in, proc_view_with, Numbering, ProcView, ViewUnreadable, DIVERGED_REASON,
@@ -1094,6 +1094,13 @@ impl ProcessId {
     /// `pid` still names the child.
     pub(crate) fn of_held_with(kernel: &dyn Kernel, pid: RawPid, held: std::os::fd::BorrowedFd<'_>) -> NumberRead {
         let (read, cause) = backend::of_held(kernel, pid, held);
+        (read.map(|key| ProcessId { pid, key }), cause)
+    }
+
+    /// [`of_with`](Self::of_with) for the process that has, or had, the number `pid`: `Gone` also once a
+    /// thread that leads no group has it.
+    pub(crate) fn of_process_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
+        let (read, cause) = backend::of_process(kernel, pid);
         (read.map(|key| ProcessId { pid, key }), cause)
     }
 

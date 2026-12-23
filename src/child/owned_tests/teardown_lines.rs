@@ -212,7 +212,10 @@ pub(crate) fn said_of(torn: &TeardownOutcome) -> Option<(log::Level, String)> {
 
 /// The outcome of the real teardown `row` states, for a caller that does `disposition`.
 pub(crate) fn outcome(row: &Row, disposition: Disposition) -> TeardownOutcome {
-    let kill = crate::child::owned::teardown::Kill { disposition };
+    let kill = crate::child::owned::teardown::Kill {
+        disposition,
+        need: crate::elevation::front::KillNeed::ThenRoot,
+    };
     // A kill is refused for want of permission: the only refusal a teardown over its own handle expects.
     let refused = || io::Error::new(io::ErrorKind::PermissionDenied, REFUSED);
     let signal = match row.kill {
@@ -412,12 +415,11 @@ fn callers() -> Vec<(&'static str, Say, bool)> {
     callers.push((
         TeardownCaller::FailedSpawn.label(),
         |torn| {
-            use crate::child::owned::teardown::{Expect, HandleTeardown, Past};
+            use crate::child::owned::teardown::{Expect, HandleTeardown};
             use crate::os_process::child::KillRefusal;
-            // A look on the handle failed, so only the wait check is waived; the refusal is the handle's.
             let expect = Expect {
                 refusal: KillRefusal::Permission,
-                past: Past::WaitMayFail,
+                wait_may_fail: true,
             };
             HandleTeardown::new(torn, expect).say_as_failed_spawn(&mut crate::child::spawn::Diagnosis::default());
         },
@@ -441,5 +443,5 @@ fn say_in_a_report(caller: crate::containment::dispatch::TeardownCaller, torn: T
     };
     let mut report = crate::child::drop_report::DropReport::new(&view);
     report.fold_clause(torn);
-    report.emit(&[]);
+    report.emit();
 }

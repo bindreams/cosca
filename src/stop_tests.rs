@@ -906,6 +906,7 @@ fn a_tree_call_words_what_the_action_sent_before_its_sweep() {
         let mark = crate::log_capture::mark();
         match crate::child::graceful::shutdown::run_ready(crate::child::graceful::shutdown::signal_tree_cooperatively(
             &crate::child::graceful::shutdown::BlockingDriver(&child),
+            std::time::Duration::from_secs(3600),
             None,
         )) {
             SignalTreeCooperativelyOutcome::Sent {

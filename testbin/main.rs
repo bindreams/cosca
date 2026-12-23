@@ -35,6 +35,11 @@ use env_names::{GC_PID_ADDR_ENV, TESTBIN_MODE_ENV};
 #[path = "console_identity.rs"]
 mod console_identity;
 
+/// Read by `console_identity`.
+#[cfg(windows)]
+#[path = "ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
+
 /// The death-watched accept shared with `tests/`: a plain `accept()` on a child's ack socket would
 /// hang forever if that child died before connecting.
 #[cfg(windows)]
@@ -50,6 +55,10 @@ mod accept;
 #[cfg(windows)]
 #[path = "../tests/common/handle_snapshot.rs"]
 mod handle_snapshot;
+
+#[cfg(target_os = "linux")]
+#[path = "hold_file.rs"]
+mod hold_file;
 
 #[cfg(unix)]
 #[path = "shim_hooks.rs"]
@@ -621,6 +630,35 @@ fn main() {
             sock.write_all(tag.as_bytes()).unwrap();
             sock.flush().unwrap();
             hold(&mut sock);
+        }
+        #[cfg(target_os = "linux")]
+        "hold-file" => {
+            // control-block that has `args[4]` (a file or a directory) open for reading before it sends its
+            // tag. A word after it changes how: `read-write`, which opens a FIFO without waiting for another
+            // end; `path-only`, the open is `O_PATH`; and those of `hold_file.rs`.
+            let how = args.get(5).map(String::as_str);
+            let (addr, tag) = (args[2].clone(), args[3].clone());
+            let report_and_hold = move || {
+                let mut sock = crate::ack::connect_control(&addr).unwrap();
+                sock.write_all(tag.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                hold(&mut sock);
+            };
+            if how == Some("own-table") {
+                hold_file::open_in_a_thread_with_its_own_table(&args[4]);
+                return report_and_hold();
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(how == Some("read-write"));
+            if how == Some("path-only") {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_PATH);
+            }
+            let _file = options.open(&args[4]).unwrap();
+            if how == Some("leader-exits") {
+                hold_file::end_the_main_thread(report_and_hold);
+            }
+            report_and_hold();
         }
         #[cfg(target_os = "linux")]
         "report-tid-block-stdin" => {

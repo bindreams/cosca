@@ -140,7 +140,7 @@ fn a_groups_kill_waits_through_the_kernel_its_spawn_started_with() {
     let group = super::Group::process_group(child.id() as i32, spawn_kernel(kernel));
 
     let (sent, mut wait) = group.kill(Some(&StatedRoot::unreaped_leading(child.id()))).split();
-    sent.into_result().expect("the group's kill");
+    sent.outcome.into_result().expect("the group's kill");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
 
@@ -952,13 +952,13 @@ fn what_a_kill_left_of_its_root_is_in_its_answer_until_a_send_reaches_the_root()
         } else {
             Ok(())
         };
-        let (outcome, wait) = killed
+        let (report, wait) = killed
             .tree_kill(TreeKillOutcome::Ran(ran), &crate::identity::HostKernel)
             .split();
 
         assert_eq!(wait.root_reach(), reach, "{row:?}");
-        let TreeKillOutcome::Ran(answer) = outcome else {
-            panic!("{row:?}: {outcome:?}");
+        let TreeKillOutcome::Ran(answer) = report.outcome else {
+            panic!("{row:?}: {report:?}");
         };
         let answer = answer.map_err(Unkilled::into_error);
         assert_eq!(answer.is_ok(), codes.is_empty(), "{row:?}: {answer:?}");

@@ -58,11 +58,128 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
         })
     ));
     let token = crate::containment::treewalk::WalkToken::new();
-    let shutdown = StopTarget::tree(&child, TreeCall::Shutdown(&token));
+    let shutdown = StopTarget::tree(
+        &child,
+        TreeCall::Shutdown {
+            walk: &token,
+            grace: Duration::ZERO,
+        },
+    );
     shutdown.note_not_sent(&refusal(), UnsentKind::NotSent);
     assert!(
         matches!(shutdown.into_tree_record(), Some(TreeRecord::NotSent(report, _)) if report.contains("refused by the test"))
     );
+}
+
+/// What a graceful shutdown goes on from, when its action answers a freeze's shortfall, is decided by every
+/// send of the call and not the last alone. A call with a send that went out, or may have, waits the grace.
+/// The record of the last send keeps its `walk` and `earlier` when that send is the one; after sends that
+/// reached nobody it names neither. A call with no such send sweeps at once.
+///
+/// Mutants: "only the last record is read" (no grace after a later send that reached nobody); "a send that
+/// reached nobody counts" (a grace for a signal nobody got); "a later refusal forgets the earlier send"; "only
+/// `Sent` counts, not `Unknown`"; "a shortfall replaces the record of a send that went out".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_out() {
+    use crate::child::graceful::SignalTreeCooperativelyOutcome as Next;
+    use crate::containment::treewalk::WalkToken;
+    use crate::containment::TerminateOutcome;
+    use crate::error::Error;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Delivered,
+        MayHaveGone,
+        ReachedNobody,
+        RootExited,
+        Refused,
+        ShortFreeze,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Goes {
+        /// The grace, on the record of the send that went out.
+        GraceOnItsRecord,
+        /// The grace, on a record that names no earlier send and no walk.
+        Grace,
+        SweepAtOnce,
+    }
+    use Step::{Delivered, MayHaveGone, ReachedNobody, Refused, RootExited, ShortFreeze};
+
+    let error = || Error::Unassessable {
+        detail: "stated by the test".to_owned(),
+        source: None,
+    };
+    let rows: [(&[Step], Goes); 12] = [
+        (&[ShortFreeze], Goes::SweepAtOnce),
+        (&[Refused, ShortFreeze], Goes::SweepAtOnce),
+        (&[ReachedNobody, ShortFreeze], Goes::SweepAtOnce),
+        (&[RootExited, ShortFreeze], Goes::SweepAtOnce),
+        (&[Delivered, ShortFreeze], Goes::GraceOnItsRecord),
+        (&[MayHaveGone, ShortFreeze], Goes::GraceOnItsRecord),
+        (&[Refused, Delivered, ShortFreeze], Goes::GraceOnItsRecord),
+        (&[Delivered, Refused, ShortFreeze], Goes::Grace),
+        (&[MayHaveGone, Refused, ShortFreeze], Goes::Grace),
+        (&[Delivered, ReachedNobody, ShortFreeze], Goes::Grace),
+        (&[Delivered, ShortFreeze, Refused, ShortFreeze], Goes::Grace),
+        (&[Delivered, ReachedNobody, ShortFreeze, ShortFreeze], Goes::Grace),
+    ];
+
+    let child = child_over(&FakeProcess::new([]));
+    let mut wrong = Vec::new();
+    for (steps, goes) in rows {
+        let call = WalkToken::new();
+        let target = StopTarget::tree(
+            &child,
+            TreeCall::Shutdown {
+                walk: &call,
+                grace: Duration::ZERO,
+            },
+        );
+        let route = |outcome, walk| {
+            let _answer = target.shutdown_answer(outcome, walk, "SIGTEST", crate::signal::Sig::Kill);
+        };
+        let earlier = Some("an earlier stop".to_owned());
+        for step in steps {
+            match step {
+                Delivered => route(
+                    TerminateOutcome::Sent {
+                        result: Ok(()),
+                        earlier: earlier.clone(),
+                    },
+                    Some(call.clone()),
+                ),
+                MayHaveGone => route(
+                    TerminateOutcome::Unknown {
+                        error: error(),
+                        earlier: earlier.clone(),
+                    },
+                    Some(call.clone()),
+                ),
+                ReachedNobody => route(TerminateOutcome::NoneReached { result: Ok(()) }, None),
+                RootExited => route(TerminateOutcome::RootExited(error()), None),
+                Refused => route(TerminateOutcome::NotSent(error(), UnsentKind::NotSent), None),
+                ShortFreeze => target.note_unfrozen(&error(), true),
+            }
+        }
+
+        let next = child.after_tree_stop(target, Err(error()));
+        let right = match (goes, &next) {
+            (
+                Goes::GraceOnItsRecord,
+                Next::Sent {
+                    earlier: named, walk, ..
+                },
+            ) => *named == earlier && *walk == Some(call.clone()),
+            (Goes::Grace, Next::Sent { earlier, walk, .. }) => earlier.is_none() && walk.is_none(),
+            (Goes::SweepAtOnce, Next::Unfrozen(_)) => true,
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{steps:?}: expected {goes:?}, got {next:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A root record reads back how its send went.
@@ -232,7 +349,13 @@ fn a_tree_routes_answer_is_recorded_as_how_the_send_went() {
         );
 
         let token = crate::containment::treewalk::WalkToken::new();
-        let target = StopTarget::tree(&child, TreeCall::Shutdown(&token));
+        let target = StopTarget::tree(
+            &child,
+            TreeCall::Shutdown {
+                walk: &token,
+                grace: Duration::ZERO,
+            },
+        );
         let answer = target.shutdown_answer(
             route(error(what)),
             None,
@@ -530,6 +653,22 @@ fn wait_exit_arms_the_wait_at_the_calls_deadline_not_at_a_duration_read_earlier(
         async fn root_exited_by(&self, by: Deadline) -> Result<bool, Error> {
             advance(self.by);
             self.inner.root_exited_by(by).await
+        }
+        #[cfg(target_os = "linux")]
+        async fn tree_frozen(
+            &self,
+            _: &crate::containment::TreeFreeze<'_>,
+            _: Option<Duration>,
+        ) -> Result<crate::containment::FreezeOutcome, Error> {
+            unreachable!("`wait_exit` freezes no tree")
+        }
+        #[cfg(target_os = "linux")]
+        async fn tree_frozen_by(
+            &self,
+            _: &crate::containment::TreeFreeze<'_>,
+            _: Deadline,
+        ) -> Result<crate::containment::FreezeOutcome, Error> {
+            unreachable!("`wait_exit` freezes no tree")
         }
         #[cfg(windows)]
         type Proxy = ();

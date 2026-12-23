@@ -30,12 +30,12 @@ use crate::stop::{SendOutcome, StopError, StopWaits};
 pub struct StopTarget<'a> {
     child: &'a Child,
     scope: Scope<'a>,
-    /// What the last prepared send of a call on the root did ([`RootRecord`]), and of a call on the
-    /// tree ([`TreeRecord`]); only the cell of the target's scope is ever written. Cells that are
-    /// `Sync`, so a shared borrow of the target is `Send` and an action may be written over it
+    /// What the last prepared send of a call on the root did ([`RootRecord`]), and what the sends of a
+    /// call on the tree left ([`TreeSends`]); only the cell of the target's scope is ever written. Cells
+    /// that are `Sync`, so a shared borrow of the target is `Send` and an action may be written over it
     /// asynchronously.
     root_record: Mutex<Option<RootRecord>>,
-    tree_record: Mutex<Option<TreeRecord>>,
+    tree_sends: Mutex<TreeSends>,
     /// When the waits cosca makes inside the call end (`None`: no bound). Only the target reads it: it knows
     /// the deadline's clock.
     deadline: Option<Deadline>,
@@ -115,6 +115,12 @@ impl Deadline {
         Some(self.at)
     }
 
+    /// Whether this deadline has passed, now on its own clock.
+    #[cfg(any(target_os = "linux", windows))]
+    fn passed(&self) -> bool {
+        self.clock.now() >= self.at
+    }
+
     /// `grace` from now on this deadline's clock, as a deadline on it; `None` for one too large for the clock.
     fn after(&self, grace: Duration) -> Option<Deadline> {
         crate::wait::deadline_at(self.clock.now(), grace).map(|at| Deadline { at, ..*self })
@@ -151,6 +157,31 @@ pub(crate) enum Bound {
     Deadline,
 }
 
+/// Linux: what bounds a tree stop's wait for its tree's freeze ([`StopTarget::freeze_bound`]).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FreezeBound {
+    /// No bound: an untimed `terminate_tree`.
+    Unbounded,
+    /// A shutdown's grace, in a call with no deadline, from the wait's start.
+    Within(Duration),
+    /// The grace cut to the call's deadline, or the deadline alone, and which of the two it is.
+    By(Deadline, Bound),
+}
+
+#[cfg(target_os = "linux")]
+impl FreezeBound {
+    /// The bound, if it has already passed, so that no freeze is written: a zero grace, or a deadline that
+    /// ran out.
+    pub(crate) fn passed(&self) -> Option<Bound> {
+        match self {
+            FreezeBound::Unbounded => None,
+            FreezeBound::Within(grace) => grace.is_zero().then_some(Bound::Grace),
+            FreezeBound::By(by, bound) => by.passed().then_some(*bound),
+        }
+    }
+}
+
 /// What a [`StopTarget`] stands for.
 #[derive(Clone, Copy)]
 pub(crate) enum Scope<'a> {
@@ -163,9 +194,16 @@ pub(crate) enum Scope<'a> {
 pub(crate) enum TreeCall<'a> {
     /// `terminate_tree`: the send is the whole call.
     SignalOnly,
-    /// `graceful_shutdown_tree`: the call goes on to wait and sweep from what the send left. The token
-    /// is this call's own, which its complete walk's listing is held under.
-    Shutdown(&'a WalkToken),
+    /// `graceful_shutdown_tree`: the call goes on to wait and sweep from what the send left. `walk` is
+    /// this call's own token, which its complete walk's listing is held under; `grace` is the call's.
+    Shutdown {
+        walk: &'a WalkToken,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            allow(dead_code, reason = "only a Linux send's freeze waits the grace")
+        )]
+        grace: Duration,
+    },
 }
 
 /// What the last prepared send of a call on the root did, for the call to go on from, and what
@@ -185,14 +223,27 @@ pub(crate) enum RootRecord {
     NotSent(Option<String>, UnsentKind),
 }
 
+/// What the prepared sends of a call on the tree left.
+#[derive(Default)]
+struct TreeSends {
+    /// The last send's record.
+    last: Option<TreeRecord>,
+    /// Whether any send of the call, the last or one before it, went out or may have.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only a Linux freeze that falls short reads it")
+    )]
+    any_went_out: bool,
+}
+
 /// What the last prepared send of a call on the tree did, for the call to go on from.
 pub(crate) enum TreeRecord {
     /// A send to the tree was made, whoever it reached, or found nothing to send: the grace, the sweep and
     /// the reap follow. `earlier` names what the sweep's error says was sent before it; `walk` is the token
     /// of this call's complete walk, which the sweep may stand on. `outcome` is how the send went: `Sent`, or
     /// `Unknown`, or `NotSent` when the call goes on though nothing went out (the send reached no process:
-    /// an empty group or leaf, every member gone or refusing it; the root had exited; or the tree was already
-    /// killed).
+    /// an empty group or leaf, every member gone or refusing it; the root had exited; the tree was already
+    /// killed; or its freeze fell short after an earlier send of the call went out).
     Sent {
         earlier: Option<String>,
         walk: Option<WalkToken>,
@@ -213,6 +264,14 @@ pub(crate) enum TreeRecord {
         allow(dead_code, reason = "only a Unix mechanism skips by the root's number")
     )]
     HoldersOnly(crate::containment::Skip, Sig),
+    /// `graceful_shutdown_tree`, made on Linux: the tree's freeze fell short (its bound passed, it was refused,
+    /// or its wait failed), and no send of the call went out; the report is the shortfall's error. The call
+    /// sweeps at once, with no grace, unless the action went on and answered `Ok`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only a Linux cgroup leaf's freeze falls short")
+    )]
+    Unfrozen(String),
 }
 
 impl RootRecord {
@@ -244,7 +303,13 @@ impl TreeRecord {
             TreeRecord::NotSent(_, kind) => kind.outcome(),
             TreeRecord::RootThroughPidfd(_, sent, _) => signal_outcome(sent),
             TreeRecord::HoldersOnly(skip, _) => skip.outcome(),
+            TreeRecord::Unfrozen(_) => SendOutcome::NotSent,
         }
+    }
+
+    /// Whether the send this record is of went out, or may have.
+    fn may_have_gone_out(&self) -> bool {
+        matches!(self.outcome(), SendOutcome::Sent | SendOutcome::Unknown)
     }
 
     /// The record of a send after which the call goes on from nothing the send found (no earlier stop,
@@ -275,7 +340,7 @@ impl<'a> StopTarget<'a> {
             child,
             scope: Scope::Root,
             root_record: Mutex::new(None),
-            tree_record: Mutex::new(None),
+            tree_sends: Mutex::default(),
             deadline: None,
             deadline_cut: AtomicBool::new(false),
         }
@@ -287,7 +352,7 @@ impl<'a> StopTarget<'a> {
             child,
             scope: Scope::Tree(call),
             root_record: Mutex::new(None),
-            tree_record: Mutex::new(None),
+            tree_sends: Mutex::default(),
             deadline: None,
             deadline_cut: AtomicBool::new(false),
         }
@@ -299,20 +364,88 @@ impl<'a> StopTarget<'a> {
         self
     }
 
-    /// Windows: the call's deadline on the real clock, for the proxy's wait, which the OS measures on it.
-    /// `None`: no bound, or one too large for the clock (a tokio-clock deadline that cannot be re-expressed
-    /// on the real clock).
+    /// Windows: the call's deadline, for the proxy's wait, which reads it on its own clock
+    /// ([`Deadline::at_on`]). `None`: no bound.
     #[cfg(windows)]
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline?.at_on(ClockKind::Real)
+    pub(crate) fn deadline(&self) -> Option<Deadline> {
+        self.deadline
     }
 
     /// Windows: whether the call's deadline has passed, now on its own clock, for the refusal before a proxy
     /// start.
     #[cfg(windows)]
     pub(crate) fn deadline_passed(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| deadline.clock.now() >= deadline.at)
+        self.deadline.is_some_and(|deadline| deadline.passed())
+    }
+
+    /// Linux: what bounds a wait for the tree's freeze, from now: a shutdown's grace cut to the call's deadline
+    /// ([`Deadline::cut`]), and the deadline alone for `terminate_tree`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn freeze_bound(&self) -> FreezeBound {
+        let grace = match self.scope {
+            Scope::Tree(TreeCall::Shutdown { grace, .. }) => grace,
+            Scope::Root | Scope::Tree(TreeCall::SignalOnly) => {
+                return self
+                    .deadline
+                    .map_or(FreezeBound::Unbounded, |by| FreezeBound::By(by, Bound::Deadline));
+            }
+        };
+        match Deadline::cut(self.deadline, grace) {
+            Some((by, bound)) => FreezeBound::By(by, bound),
+            None => FreezeBound::Within(grace),
+        }
+    }
+
+    /// The longest a wait for the tree's freeze may take, from the durations the call was given and never the
+    /// time left: the call's timeout, and in a shutdown its grace, cut to the timeout. `None`: no bound.
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn freeze_within(&self) -> Option<Duration> {
+        let timeout = self.timeout();
+        match self.scope {
+            Scope::Tree(TreeCall::Shutdown { grace, .. }) => Some(timeout.map_or(grace, |timeout| timeout.min(grace))),
+            Scope::Root | Scope::Tree(TreeCall::SignalOnly) => timeout,
+        }
+    }
+
+    /// Linux: the error of a freeze that `bound` ended before every member froze, so that nothing was sent:
+    /// the call's [`Error::TimedOut`] ([`timed_out`](Self::timed_out)) for its deadline, and
+    /// [`Error::Containment`] for a shutdown's grace, which is no timeout of the caller's.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unfrozen_by(&self, bound: Bound) -> Error {
+        let pid = self.pid();
+        match bound {
+            Bound::Deadline => self.timed_out(
+                format!(
+                    "pid {pid}: the call's timeout ran out before every member of the tree froze, so nothing was sent"
+                ),
+                Vec::new(),
+            ),
+            Bound::Grace => Error::Containment {
+                detail: format!(
+                    "pid {pid}: not every member of the tree froze within the grace, so nothing was sent (a member in \
+                     a wait the freezer cannot interrupt, or another program's write of 0 to the leaf's \
+                     cgroup.freeze, can keep the tree from freezing)"
+                ),
+                source: None,
+            },
+        }
+    }
+
+    /// Linux: [`unfrozen_by`](Self::unfrozen_by) for a `bound` that had passed before the freeze was written: no
+    /// member was looked at, and nothing was written or sent.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unfrozen_before(&self, bound: Bound) -> Error {
+        let pid = self.pid();
+        match bound {
+            Bound::Deadline => self.timed_out(
+                format!("pid {pid}: the call's timeout ran out before the tree could be frozen, so nothing was sent"),
+                Vec::new(),
+            ),
+            Bound::Grace => Error::Containment {
+                detail: format!("pid {pid}: the grace was over before the tree could be frozen, so nothing was sent"),
+                source: None,
+            },
+        }
     }
 
     /// The timeout of the call, as the caller passed it. `None`: no bound.
@@ -417,13 +550,54 @@ impl<'a> StopTarget<'a> {
                 kind,
             )),
             Scope::Tree(TreeCall::SignalOnly) => self.note_tree(TreeRecord::bare(kind.outcome())),
-            Scope::Tree(TreeCall::Shutdown(_)) => self.note_tree(TreeRecord::not_sent(refusal, kind)),
+            Scope::Tree(TreeCall::Shutdown { .. }) => self.note_tree(TreeRecord::not_sent(refusal, kind)),
+        }
+    }
+
+    /// Linux: leaves a tree send that sent nothing because the tree's freeze fell short (`shortfall`) as what the
+    /// last send did. For `terminate_tree` it is any send that sent nothing. For `graceful_shutdown_tree` it
+    /// depends on every send of the call:
+    ///
+    /// - the last send went out, or may have: its record stays;
+    /// - only an earlier one did: the record has the call wait the grace that send is owed;
+    /// - none did: [`TreeRecord::Unfrozen`].
+    ///
+    /// A shutdown also logs a shortfall that `attempted` a freeze at `warn`, since the call can go on to the
+    /// sweep and succeed: the stop it makes is then no longer graceful.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_unfrozen(&self, shortfall: &Error, attempted: bool) {
+        match self.scope {
+            Scope::Tree(TreeCall::Shutdown { .. }) => {
+                let report = crate::error::Report(shortfall).to_string();
+                if attempted {
+                    log::warn!("graceful_shutdown_tree({}): sent nothing: {report}", self.pid());
+                }
+                let mut sends = lock(&self.tree_sends);
+                debug_assert!(
+                    !matches!(
+                        sends.last,
+                        Some(TreeRecord::RootThroughPidfd(..) | TreeRecord::HoldersOnly(..))
+                    ),
+                    "only a tree that freezes nothing leaves these records"
+                );
+                if !sends.last.as_ref().is_some_and(TreeRecord::may_have_gone_out) {
+                    sends.last = Some(if sends.any_went_out {
+                        // It names no walk and no earlier stop: the sweep of a cgroup leaf reads neither.
+                        TreeRecord::bare(SendOutcome::NotSent)
+                    } else {
+                        TreeRecord::Unfrozen(report)
+                    });
+                }
+            }
+            Scope::Root | Scope::Tree(TreeCall::SignalOnly) => self.note_not_sent(shortfall, UnsentKind::NotSent),
         }
     }
 
     fn note_tree(&self, record: TreeRecord) {
         debug_assert!(self.covers_tree(), "a root target records its sends as root records");
-        *lock(&self.tree_record) = Some(record);
+        let mut sends = lock(&self.tree_sends);
+        sends.any_went_out |= record.may_have_gone_out();
+        sends.last = Some(record);
     }
 
     /// What the last prepared send of a call on the root did; `None` when the action sent none.
@@ -437,9 +611,10 @@ impl<'a> StopTarget<'a> {
     /// What the last prepared send of a call on the tree did; `None` when the action sent none.
     pub(crate) fn into_tree_record(self) -> Option<TreeRecord> {
         debug_assert!(self.covers_tree(), "a root target holds a root record");
-        self.tree_record
+        self.tree_sends
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last
     }
 
     /// What `terminate` or `terminate_tree` answers once the action has returned `acted`: `Ok` as it is, an
@@ -539,7 +714,7 @@ impl<'a> StopTarget<'a> {
         let root: Option<&dyn Root> = Some(&root_handle);
         let token = match call {
             TreeCall::SignalOnly => None,
-            TreeCall::Shutdown(token) => Some(token),
+            TreeCall::Shutdown { walk, .. } => Some(walk),
         };
         // What the answers read of the stop is taken before the route consumes it.
         let name = how.name();
@@ -552,7 +727,7 @@ impl<'a> StopTarget<'a> {
                 #[cfg(unix)]
                 sig,
             ),
-            TreeCall::Shutdown(_) => self.shutdown_answer(
+            TreeCall::Shutdown { .. } => self.shutdown_answer(
                 outcome,
                 walk,
                 name,
@@ -746,6 +921,31 @@ pub(crate) async fn root_exited_within<D: StopWaits>(
         None => driver.root_exited(grace).await?,
     };
     Ok((exited, cut.map_or(Bound::Grace, |(_, bound)| bound)))
+}
+
+/// Linux: waits within `bound` for every member of the tree `freeze` holds to freeze, or the tree to empty.
+/// `None` when one did; otherwise the bound that ended the wait first.
+#[cfg(target_os = "linux")]
+pub(crate) async fn tree_frozen_within<D: StopWaits>(
+    driver: &D,
+    freeze: &crate::containment::TreeFreeze<'_>,
+    bound: FreezeBound,
+) -> Result<Option<Bound>, Error> {
+    use crate::containment::FreezeOutcome;
+    let short = |outcome, bound| (outcome == FreezeOutcome::DeadlinePassed).then_some(bound);
+    Ok(match bound {
+        FreezeBound::Unbounded => {
+            let outcome = driver.tree_frozen(freeze, None).await?;
+            debug_assert_ne!(
+                outcome,
+                FreezeOutcome::DeadlinePassed,
+                "a wait with no deadline passed it"
+            );
+            None
+        }
+        FreezeBound::Within(grace) => short(driver.tree_frozen(freeze, Some(grace)).await?, Bound::Grace),
+        FreezeBound::By(by, bound) => short(driver.tree_frozen_by(freeze, by).await?, bound),
+    })
 }
 
 #[cfg(test)]

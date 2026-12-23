@@ -11,7 +11,7 @@ use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::tree_kill::Unnamed;
 use crate::containment::treewalk::Listing;
-use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeKill, TreeStop};
+use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
 impl std::fmt::Debug for CgroupLeaf {
@@ -36,7 +36,7 @@ impl CgroupLeaf {
         // The leaf's drop makes this step again and reports what remains. A leaf that is occupied
         // is the expected failure; one already gone is proof of a drain. Any other failure
         // (EACCES, EIO) is the environment's, so it is logged, never asserted.
-        if let Err(e) = self.remove_else_kill() {
+        if let Err(super::RemovalFailure { rmdir: e, .. }) = self.remove_else_kill() {
             let occupied = matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
             if !occupied && !super::removed_after_drain(&e) {
                 log::debug!(
@@ -134,16 +134,17 @@ impl Contains for CgroupLeaf {
         Some(DrainEdge::Cgroup(self))
     }
 
+    /// The leaf itself: its freeze ([`freeze`](CgroupLeaf::freeze)) freezes every cgroup under it too.
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        Some(TreeFreezer::Cgroup(self))
+    }
+
     fn kernel(&self) -> &dyn crate::identity::Kernel {
         &*self.kernel
     }
 
     fn kind(&self) -> Containment {
         Containment::CgroupV2
-    }
-
-    fn subject(&self) -> String {
-        format!("cgroup leaf {}", self.path().display())
     }
 
     /// Stops the leaf's `Drop` firing `cgroup.kill`.

@@ -801,10 +801,11 @@ fn converge_refuses_a_member_whose_resend_was_refused_with_no_exit_begun() {
         "got {state:?}"
     );
     assert!(killed.members.is_empty(), "nothing was delivered: {killed:?}");
-    // The listing's read, the liveness read, the read after the refused resend, and the survivor's recheck.
+    // The listing's read, the liveness read, the read after the refused resend, and the survivor's recheck: its
+    // group read and its liveness read.
     assert_eq!(
         kernel.record_reads(pid),
-        4,
+        5,
         "the refused resend is followed by a read of the exit"
     );
 }

@@ -164,8 +164,8 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
     for pid in pids {
         let read = match pid_file::read(kernel, &proc_dir, pid, "stat") {
             Ok(ReadOutcome::Read(bytes)) => Ok(bytes),
-            Ok(ReadOutcome::Hidden(e)) if e.raw_os_error() != Some(libc::ENOENT) => Err((Error::io_cause(e), true)),
-            Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => {
+            Ok(ReadOutcome::Hidden(e)) => Err((Error::io_cause(e), true)),
+            Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e)) => {
                 log::debug!(
                     "containment::unix::group::members: /proc/{pid}/stat unreadable ({report}); excluding it",
                     report = crate::error::Report(&e)

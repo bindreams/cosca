@@ -16,6 +16,8 @@ use crate::containment::dispatch::TeardownCaller;
 #[cfg(unix)]
 use crate::containment::mechanism::{FrontReach, Release};
 use crate::containment::{Call, KillTree};
+#[cfg(not(unix))]
+use crate::elevation::front::KillNeed;
 #[cfg(unix)]
 use crate::elevation::front::{AloneStep, Gated, KillRootOutcome, RootStep};
 use crate::error::Error;
@@ -189,7 +191,12 @@ impl Child {
                     tree: None,
                     unwalked: None,
                 };
-                let begun = self.proc.begin_tear_down(self.id, Kill { disposition }, warn_after);
+                // No elevation front exists off Unix.
+                let kill = Kill {
+                    disposition,
+                    need: KillNeed::ThenRoot,
+                };
+                let begun = self.proc.begin_tear_down(self.id, kill, warn_after);
                 return self.begun(parts, begun);
             }
             let killed = self
@@ -295,8 +302,9 @@ impl Child {
             unwalked,
             wait: _,
         } = match gated {
-            // The leaf stays armed: its teardown kills what it holds, a front among it if it is
-            // in it. Run now, not at field drop, so the look at the front comes after it.
+            // The leaf stays armed: unless a kill was already made on it, whose failure is final, its
+            // teardown kills what it holds, a front among it if it is in it. Run now, not at field drop, so
+            // the look at the front comes after it.
             Gated::Refused(unkillable) => {
                 return self.begin_leaf_and_front(NotKilled::by(unkillable), untold(view));
             }
@@ -326,13 +334,15 @@ impl Child {
             }
             Gated::Killed(killed) => killed,
         };
-        let action = skipped.as_ref().map(|skipped| {
+        let (skipped, root_failure) = skipped.map_or((None, None), |skipped| {
             view.take_skip(skipped.skip());
-            skipped.skip().action.clone()
+            let action = skipped.skip().action.clone();
+            let (failure, root) = (*skipped).into_errors();
+            (Some(TreeSkipped { action, failure }), root)
         });
+        // A tree this handle already killed is sent no kill (`Tree::kill`), so every skip left one undone.
         let parts = DropParts {
-            // An untrusted number's skip leaves the tree undone unless this handle already killed it.
-            skipped: action.clone().filter(|_| !view.tree_killed),
+            skipped,
             view,
             tree: Some(answer),
             unwalked,
@@ -350,12 +360,12 @@ impl Child {
             return self.begin_reap(parts);
         }
         // Nothing is known to have ended the root: it is never waited for, and the warn names it.
-        let why = match (skipped.and_then(|skipped| (*skipped).into_root_failure()), &parts.tree) {
+        let why = match (root_failure, &parts.tree) {
             (Some(refused), _) => NotKilled::by(refused),
             // The tree's clause of the same warn says how.
             (None, Some(Err(_))) => NotKilled::in_words("the tree's kill failed".to_owned()),
-            (None, _) => NotKilled::in_words(match &action {
-                Some(action) => format!("the kill was skipped, and would {action}"),
+            (None, _) => NotKilled::in_words(match &parts.skipped {
+                Some(skipped) => format!("the kill was skipped, and would {}", skipped.action),
                 None => "the kill completed, and nothing shows the child among what it ended".to_owned(),
             }),
         };
@@ -370,12 +380,13 @@ impl Child {
         disposition: Disposition,
         at: LookedAt,
     ) -> BeginOutcome<Remains, DropWait> {
-        // No containment reaches the root, so the rule never leaves it to one, and the root's kill is
-        // `begin_tear_down`'s.
+        // The root's kill is `begin_tear_down`'s, told what the rule saw of the root.
         let gated = self.proc.kill_root(
             Some(&self.tree),
-            |_| AloneStep::<std::convert::Infallible, ()>::Answered(()),
-            |_| RootStep::<std::convert::Infallible, ()>::Answered(()),
+            |_| -> AloneStep<_> {
+                unreachable!("no containment reaches this root, so the rule never leaves it to one")
+            },
+            RootStep::Answered,
         );
         let view = crate::containment::DropView::read(caller, self.pid(), self.id, &self.proc, &self.tree);
         let parts = DropParts {
@@ -386,11 +397,11 @@ impl Child {
             disposition,
             at,
         };
-        match gated {
+        let need = match gated {
             KillRootOutcome::Refused(unkillable) => return self.begin_leaf_and_front(NotKilled::by(unkillable), parts),
-            KillRootOutcome::Answered(()) => {}
-            KillRootOutcome::Contained { carry, .. } | KillRootOutcome::Root { carry, .. } => match carry {},
-        }
+            KillRootOutcome::Answered(need) => need,
+            KillRootOutcome::Contained(_) | KillRootOutcome::Root(_) => unreachable!("neither step kills"),
+        };
         // As for a contained root: a reaped root, or one this process does not pin, is left alone.
         if parts.view.leaves_root_alone() {
             let torn = TeardownOutcome::collected(crate::error::ChildFate::Gone);
@@ -398,7 +409,7 @@ impl Child {
         }
         let begun = self
             .proc
-            .begin_tear_down(self.id, Kill { disposition }, self.policy.teardown_warn_after);
+            .begin_tear_down(self.id, Kill { disposition, need }, self.policy.teardown_warn_after);
         self.begun(parts, begun)
     }
 
@@ -487,6 +498,15 @@ impl Child {
     }
 }
 
+/// A tree kill that was skipped, so the tree may still run.
+#[cfg(unix)]
+struct TreeSkipped {
+    /// What the skip left undone, as an action ("kill its process group (pgid 7)").
+    action: String,
+    /// The skip as the teardown's failure.
+    failure: Error,
+}
+
 /// What a teardown's report needs once its wait is over: the kill's outcome and the root's view.
 struct DropParts {
     /// The look at the root.
@@ -494,7 +514,7 @@ struct DropParts {
     view: crate::containment::DropView,
     /// What the tree kill skipped, unless this handle had already killed the tree.
     #[cfg(unix)]
-    skipped: Option<String>,
+    skipped: Option<TreeSkipped>,
     /// Who tore the child down: it names itself in the report. On Unix the root view holds it.
     #[cfg(not(unix))]
     caller: TeardownCaller,
@@ -524,13 +544,14 @@ impl DropParts {
             at: _,
         } = self;
         let mut report = crate::child::drop_report::DropReport::new(&view);
-        report.skipped = skipped;
-        let mut remains = report.fold_clause(torn);
-        if let Some(left) = tree.and_then(|answer| child.tree.left_for_drop(answer, unwalked.as_ref())) {
-            report.tree = Some(left.text);
-            remains = remains.after_tree_kill(left.failure);
-        }
-        report.emit(&child.reported);
+        let left = tree.and_then(|answer| child.tree.left_for_drop(answer, unwalked.as_ref()));
+        let (action, skip) = skipped.map(|skipped| (skipped.action, skipped.failure)).unzip();
+        let (text, tree) = left.map(|left| (left.text, left.failure)).unzip();
+        report.skipped = action;
+        report.tree = text;
+        // The skipped kill's failure, the tree's, then the root's.
+        let remains = report.fold_clause(torn).after_tree_kill(skip.into_iter().chain(tree));
+        report.emit();
         remains
     }
 
@@ -542,7 +563,7 @@ impl DropParts {
         let unwalked = self.unwalked.as_ref();
         if let Some(tree_left) = self.tree.and_then(|answer| child.tree.left_for_drop(answer, unwalked)) {
             left.push(tree_left.text);
-            remains = remains.after_tree_kill(tree_left.failure);
+            remains = remains.after_tree_kill(Some(tree_left.failure));
         }
         left.extend(warn);
         if !left.is_empty() {

@@ -175,7 +175,7 @@ async fn async_contained_raw_child_is_killed_by_kill_tree() {
 /// `Command` with no `.executable()` still routes to the async raw backend purely via fd >= 3, so
 /// `image` used to be `None` and `lpApplicationName` NULL. `CreateProcessW`'s own search for a
 /// NULL `lpApplicationName` visits, at step 2 of its documented order, the CALLING process's
-/// current directory — never the child's `lpCurrentDirectory`/`Command::cwd()`.
+/// current directory — never the child's `lpCurrentDirectory`/`Command::get_current_dir()`.
 ///
 /// That calling process cannot be THIS test process: mutating this process's own cwd under
 /// `cosca::spawn_lock()` while also calling `cosca::tokio::Command::spawn()` would
@@ -339,10 +339,5 @@ mod test_harness;
 fn main() {
     #[cfg(all(windows, feature = "tokio"))]
     common::install_log_capture();
-    #[cfg(all(windows, feature = "tokio"))]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

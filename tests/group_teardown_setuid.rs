@@ -526,10 +526,5 @@ skuld::default_labels!(test_harness::SETUID);
 fn main() {
     #[cfg(target_os = "linux")]
     common::install_log_capture();
-    #[cfg(target_os = "linux")]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

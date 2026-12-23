@@ -49,7 +49,7 @@ pub(super) fn status_of_outcome(
 
 /// What became of a child after a wait, or a look at the present moment, answered `answer`
 /// (`killed`: a kill reached the child, delivered by this handle or by a containment kill that
-/// reached it). The one classification of that answer, which every teardown, `finish_elevated` and
+/// reached it). The one classification of that answer, which every teardown and
 /// `Unreaped` asks for the fate, the fate of an elevation front, and what to say. Whether the child
 /// is left uncollected (still this process's: neither reaped by it nor shown reaped elsewhere, so a
 /// caller can hand it back) is the [`Wording`] variant, which is what the clause is built from.

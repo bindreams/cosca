@@ -75,25 +75,29 @@ fn spawn_nobody_front() -> (crate::Child, PipeWriter) {
     (child, stdin)
 }
 
-/// While it lives, this thread has no `CAP_KILL` in its effective set: its signal to another user's
-/// process is refused. Capabilities are per thread, so the test's own thread is the only one
-/// affected; the guard puts the capability back.
+/// While it lives, this thread lacks one capability in its effective set. Capabilities are per thread,
+/// so the test's own thread is the only one affected; the guard puts the capability back.
 #[must_use = "the capability returns as soon as the guard is dropped"]
-pub(crate) struct WithoutKillCap(rustix::thread::CapabilitySets);
+pub(crate) struct WithoutCap(rustix::thread::CapabilitySets);
 
-impl WithoutKillCap {
-    /// Drops `CAP_KILL`, and asserts a signal to `pid`, another user's process, is now refused.
-    pub(crate) fn refusing(pid: u32) -> WithoutKillCap {
-        use rustix::thread::{capabilities, set_capabilities, CapabilitySet};
+impl WithoutCap {
+    /// Drops `cap`, which the thread must hold.
+    pub(crate) fn dropping(cap: rustix::thread::CapabilitySet) -> WithoutCap {
+        use rustix::thread::{capabilities, set_capabilities};
         let saved = capabilities(None).expect("capget");
         assert!(
-            saved.effective.contains(CapabilitySet::KILL),
-            "the cgroup lane runs as root, with CAP_KILL: {saved:?}"
+            saved.effective.contains(cap),
+            "the cgroup lane runs as root, with {cap:?}: {saved:?}"
         );
         let mut without = saved;
-        without.effective.remove(CapabilitySet::KILL);
-        set_capabilities(None, without).expect("capset without CAP_KILL");
-        let guard = WithoutKillCap(saved);
+        without.effective.remove(cap);
+        set_capabilities(None, without).expect("capset without the capability");
+        WithoutCap(saved)
+    }
+
+    /// Drops `CAP_KILL`, and asserts a signal to `pid`, another user's process, is now refused.
+    pub(crate) fn refusing(pid: u32) -> WithoutCap {
+        let guard = WithoutCap::dropping(rustix::thread::CapabilitySet::KILL);
         let target = rustix::process::Pid::from_raw(pid as i32).expect("a positive pid");
         assert_eq!(
             rustix::process::test_kill_process(target),
@@ -104,9 +108,9 @@ impl WithoutKillCap {
     }
 }
 
-impl Drop for WithoutKillCap {
+impl Drop for WithoutCap {
     fn drop(&mut self) {
-        rustix::thread::set_capabilities(None, self.0).expect("capset to restore CAP_KILL");
+        rustix::thread::set_capabilities(None, self.0).expect("capset to restore the capability");
     }
 }
 
@@ -838,7 +842,7 @@ fn cgroup_drop_of_a_front_outside_its_leaf_leaves_it_running_and_kills_the_rest(
 fn cgroup_kill_of_a_front_that_refuses_signals_is_ok(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = spawn_nobody_front();
     {
-        let _refusing = WithoutKillCap::refusing(child.pid());
+        let _refusing = WithoutCap::refusing(child.pid());
         child.kill().expect("the cgroup kill ends the front");
         child.kill_tree().expect("the cgroup kill ends the front");
     }
@@ -857,7 +861,7 @@ fn cgroup_drop_of_a_front_that_refuses_signals_reaps_it(#[fixture(cgroup)] _grou
     release.observe(child.pid());
     let mark = crate::log_capture::mark();
     {
-        let _refusing = WithoutKillCap::refusing(child.pid());
+        let _refusing = WithoutCap::refusing(child.pid());
         drop(child);
     }
     release.assert_killed();
@@ -866,12 +870,12 @@ fn cgroup_drop_of_a_front_that_refuses_signals_reaps_it(#[fixture(cgroup)] _grou
     assert_eq!(warns, [], "nothing was refused");
 }
 
-/// A failed password write's teardown of such a front says it was terminated.
+/// A failed password write's teardown of such a front ends it through its cgroup and reaps it.
 #[skuld::test]
 fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = spawn_nobody_front();
     let pid = child.pid();
-    let _refusing = WithoutKillCap::refusing(pid);
+    let _refusing = WithoutCap::refusing(pid);
     let reaps = crate::child::spawn::fault::record_teardown_reaps();
     // Closed at the teardown's wait: a front nothing killed then exits 0, and the status below fails.
     let stdin = std::rc::Rc::new(std::cell::Cell::new(Some(stdin)));
@@ -889,14 +893,12 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
     )
     .expect_err("a failed write fails the spawn");
     let err = crate::error::Error::from(err);
-    let rendered = crate::test_child::detail_of(&err);
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
     assert_eq!(
         fate,
         crate::error::ChildFate::Reaped,
         "the cgroup kill ended the front and the teardown reaped it"
     );
-    assert!(rendered.contains("the elevated child was terminated"), "{rendered}");
     let (_, status) = reaps
         .recorded()
         .into_iter()
@@ -909,14 +911,15 @@ fn cgroup_a_failed_password_write_terminates_a_front_that_refuses_signals(#[fixt
     );
 }
 
-/// A failed password write whose cgroup kill fails refuses the front's kill as `kill` does,
-/// naming the failure, and sends the front nothing. The front is handed back, ends on its stdin,
+/// A failed password write whose cgroup kill fails has that failure as its cleanup's one entry, as a
+/// drop's does, and sends the front nothing more. The front is handed back, ends on its stdin,
 /// unsignalled, and the leaf the failed kill left behind is removed.
+///
+/// Mutant: the front gets a kill of its own after the tree's (its refusal joins the cleanup).
 #[skuld::test]
-fn cgroup_a_failed_password_write_whose_cgroup_kill_fails_refuses_as_kill_does(#[fixture(cgroup)] _group: &Group) {
+fn cgroup_a_failed_password_write_whose_cgroup_kill_fails_hands_the_front_back(#[fixture(cgroup)] _group: &Group) {
     let (child, stdin) = spawn_as(in_cgroup(cat()), SUDO);
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
-    let pid = id.pid();
     let leaf = leaf_of(&child).path().to_path_buf();
     let stdin = Rc::new(std::cell::Cell::new(Some(stdin)));
     let err = {
@@ -937,51 +940,28 @@ fn cgroup_a_failed_password_write_whose_cgroup_kill_fails_refuses_as_kill_does(#
     let release = stdin.take().expect("the teardown must not release the front");
     let err = crate::error::Error::from(err);
     let cleanup = crate::test_child::cleanup_of(&err);
-    let detail = crate::test_child::detail_of(&err);
-    // Each failure is printed once: the failed cgroup kill is the cleanup's first entry (and, as the
-    // early tree kill fails the same way, its third), and the refusal beside it does not repeat it.
+    // The failed cgroup kill is printed once.
     let report = crate::error::said(&err);
-    let failed_kill = crate::error::said(&**cleanup.first());
-    let kills = cleanup
-        .iter()
-        .filter(|failure| crate::error::said(&***failure) == failed_kill)
-        .count();
-    assert_eq!(report.matches(&failed_kill).count(), kills, "{report}");
+    assert_eq!(
+        report.matches(&crate::error::said(&**cleanup.first())).count(),
+        1,
+        "{report}"
+    );
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(err, release);
     assert_eq!(
         fate,
         crate::error::ChildFate::Running { id: Some(id) },
         "a front its cgroup kill did not end may be running"
     );
-    assert_front_refused_by_its_cgroup_kill(&detail, &cleanup, pid);
+    assert_eq!(cleanup.iter().len(), 1, "the tree's one kill: {cleanup:?}");
+    assert!(
+        matches!(&**cleanup.first(), crate::error::Error::Containment { .. }),
+        "the failed cgroup kill: {cleanup:?}"
+    );
     handed_back.unreaped();
     let status = handed_back.wait();
     assert!(status.success(), "the front was signalled: {status:?}");
     std::fs::remove_dir(&leaf).unwrap_or_else(|e| panic!("remove the leaf {}: {e}", leaf.display()));
-}
-
-/// `text`, the `detail` of a failed password write's error, says its front could not be terminated,
-/// and its `cleanup` holds, in the order they happened, the failed cgroup kill, then the refusal of
-/// `kill` of a front whose cgroup was not killed, naming `pid`.
-#[track_caller]
-pub(crate) fn assert_front_refused_by_its_cgroup_kill(text: &str, cleanup: &crate::error::Failures, pid: u32) {
-    assert!(text.contains("the elevated child could not be terminated"), "{text}");
-    assert!(
-        !text.contains("is what sudo left"),
-        "the refusal is in the detail: {text}"
-    );
-    assert!(
-        matches!(&**cleanup.first(), crate::error::Error::Containment { .. }),
-        "the failed cgroup kill came first: {cleanup:?}"
-    );
-    let refusal = cleanup
-        .iter()
-        .nth(1)
-        .unwrap_or_else(|| panic!("the refusal follows the failed cgroup kill: {cleanup:?}"))
-        .to_string();
-    assert!(refusal.contains(&format!("pid {pid} is what sudo left")), "{refusal}");
-    assert!(refusal.contains("no kill was sent"), "{refusal}");
-    assert!(refusal.contains("(its cgroup was not killed)"), "{refusal}");
 }
 
 /// A front that has left its leaf is out of the cgroup kill's reach: sent nothing, and refused.
@@ -1009,7 +989,7 @@ fn cgroup_kill_of_an_exited_front_that_refuses_signals_is_ok(#[fixture(cgroup)] 
     drop(stdin);
     crate::test_child::wait_until_zombie(pid);
     {
-        let _refusing = WithoutKillCap::refusing(pid);
+        let _refusing = WithoutCap::refusing(pid);
         child.kill().expect("an exited front is killed like any exited child");
         child
             .kill_tree()
@@ -1097,14 +1077,12 @@ fn cgroup_a_failed_password_write_kills_a_front_through_its_cgroup(#[fixture(cgr
     )
     .expect_err("a failed write fails the spawn");
     let err = crate::error::Error::from(err);
-    let detail = crate::test_child::detail_of(&err);
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
     assert_eq!(
         fate,
         crate::error::ChildFate::Reaped,
         "the cgroup kill ended the front and the teardown reaped it"
     );
-    assert!(detail.contains("the elevated child was terminated"), "{detail}");
     release.assert_killed();
 }
 
@@ -1509,20 +1487,14 @@ fn cgroup_a_front_reaped_by_a_concurrent_wait_inside_the_gate_has_exited(#[fixtu
         let sent = crate::send_log::Capture::start();
         let killed = child.proc.kill_root(
             Some(&reach),
-            |_| -> AloneStep<(), ()> { panic!("the rule found the front exited, not in a cgroup") },
+            |_| -> AloneStep<()> { panic!("the rule found the front exited, not in a cgroup") },
             |need| {
                 assert_eq!(need, KillNeed::Exited, "the rule found the front exited");
-                RootStep::<(), ()>::ThenRoot(())
+                RootStep::ThenRoot
             },
         );
         assert!(
-            matches!(
-                killed,
-                KillRootOutcome::Root {
-                    sent: Ok(crate::signal::Sent::Gone),
-                    ..
-                }
-            ),
+            matches!(killed, KillRootOutcome::Root(Ok(crate::signal::Sent::Gone))),
             "a front that exited is not refused"
         );
         assert_eq!(sent.entries(), [], "nothing is signalled to a reaped front");
@@ -1570,24 +1542,22 @@ fn cgroup_a_front_reaped_by_a_concurrent_wait_after_its_kill_was_reached(#[fixtu
         });
         let killed = child.proc.kill_root(
             Some(&reach),
-            |_| AloneStep::<(), ()>::Killed {
-                result: child
-                    .tree
-                    .kill(
-                        None,
-                        crate::containment::Call {
-                            walk: None,
-                            walk_follows: &|| true,
-                        },
-                        crate::containment::KillTree::SendOnly,
-                    )
-                    .answer,
-                carry: (),
+            |_| {
+                let call = crate::containment::Call {
+                    walk: None,
+                    walk_follows: &|| true,
+                };
+                AloneStep::Killed(
+                    child
+                        .tree
+                        .kill(None, call, crate::containment::KillTree::SendOnly)
+                        .answer,
+                )
             },
-            |_| -> RootStep<(), ()> { panic!("the rule left the front to its cgroup") },
+            |_| -> RootStep<()> { panic!("the rule left the front to its cgroup") },
         );
         assert!(
-            matches!(killed, KillRootOutcome::Contained { reached: Ok(()), .. }),
+            matches!(killed, KillRootOutcome::Contained(Ok(()))),
             "a front its kill ended is reached, whoever reaped it"
         );
     });

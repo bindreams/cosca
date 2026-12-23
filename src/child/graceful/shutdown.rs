@@ -62,6 +62,24 @@ impl StopWaits for BlockingDriver<'_> {
         self.0.proc.exited_by(by.at_on(ClockKind::Real))
     }
 
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        within: Option<Duration>,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        freeze.wait(within.and_then(crate::wait::deadline_from))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn tree_frozen_by(
+        &self,
+        freeze: &crate::containment::TreeFreeze<'_>,
+        by: Deadline,
+    ) -> Result<crate::containment::FreezeOutcome, Error> {
+        freeze.wait(by.at_on(ClockKind::Real))
+    }
+
     #[cfg(windows)]
     type Proxy = Child;
 
@@ -207,6 +225,7 @@ pub(crate) async fn stop_root<W: Waits>(w: &W, deadline: Option<Deadline>) -> Re
 /// grace, and never lives in an async caller's state. The action's waits end by `deadline`.
 pub(crate) async fn signal_tree_cooperatively<W: Waits>(
     w: &W,
+    grace: Duration,
     deadline: Option<Deadline>,
 ) -> SignalTreeCooperativelyOutcome {
     #[cfg(test)]
@@ -214,7 +233,7 @@ pub(crate) async fn signal_tree_cooperatively<W: Waits>(
         return forced;
     }
     let call = crate::containment::treewalk::WalkToken::new();
-    let target = StopTarget::tree(w.child(), TreeCall::Shutdown(&call)).with_deadline(deadline);
+    let target = StopTarget::tree(w.child(), TreeCall::Shutdown { walk: &call, grace }).with_deadline(deadline);
     let acted = w.stop(&target).await;
     w.child().after_tree_stop(target, acted)
 }
@@ -266,8 +285,11 @@ pub(crate) async fn shutdown_tree<W: Waits>(
 ) -> Result<ExitStatus, Error> {
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
-    let (term, earlier, walk) = match signal_tree_cooperatively(&*w, deadline).await {
-        SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk),
+    // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
+    // nothing, and the sweep follows at once.
+    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, grace, deadline).await {
+        SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),
+        SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, None, false),
         SignalTreeCooperativelyOutcome::End(e) => return Err(e),
         #[cfg(target_os = "linux")]
         SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) => {
@@ -294,7 +316,9 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // `drained`: the tree's drain edge proved every member exited (`permits_skipping_sweep`), so the
     // sweep is skipped. `AllMarkersClosed` is advisory (a live process can close its marker fd) and
     // does not count.
-    let (drained, watch_err) = if let Some(e) = take_forced_watch_error() {
+    let (drained, watch_err) = if !graced {
+        (false, None)
+    } else if let Some(e) = take_forced_watch_error() {
         (false, Some(e))
     } else if w.child().tree.drain_edge().is_some() {
         match w.tree_drained(grace, deadline).await {

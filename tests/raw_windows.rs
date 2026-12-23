@@ -582,9 +582,9 @@ fn uncontained_raw_child_has_no_containment() {
 /// `executable()`, `image` used to be `None`, handing `CreateProcessW` a NULL `lpApplicationName`
 /// — which makes `CreateProcessW` perform its OWN image search. That search's step 2 (per its
 /// documented order) is the CALLING PROCESS's current directory — never the child's
-/// `lpCurrentDirectory`/`Command::cwd()`. So the decoy must be planted in a process's REAL cwd at
+/// `lpCurrentDirectory`/`Command::get_current_dir()`. So the decoy must be planted in a process's REAL cwd at
 /// the moment of the vulnerable/fixed spawn call — a decoy dropped merely in the CHILD's
-/// `Command::cwd()` sits outside that search path either way and cannot tell the pre-fix and
+/// `Command::get_current_dir()` sits outside that search path either way and cannot tell the pre-fix and
 /// post-fix code apart (both fail `NotFound`, for different reasons).
 ///
 /// That process cannot be THIS test process, though: it cannot mutate its own cwd under
@@ -663,7 +663,7 @@ fn an_unlisted_inheritable_handle_does_not_reach_the_child() {
 #[cfg(windows)]
 /// A `close_fds()` command that would otherwise take the std route (no `executable()`, no fd from 3 up)
 /// lists no unlisted handle. Same probe as above.
-/// Mutant: `routes_to_raw_backend` ignores `closes_fds()`.
+/// Mutant: `routes_to_raw_backend` ignores `get_close_fds()`.
 #[skuld::test]
 fn an_unlisted_inheritable_handle_does_not_reach_a_close_fds_child_without_an_executable() {
     let (mut reader, writer) = common::inheritable_pipe();
@@ -814,10 +814,5 @@ mod test_harness;
 fn main() {
     #[cfg(windows)]
     common::install_log_capture();
-    #[cfg(windows)]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

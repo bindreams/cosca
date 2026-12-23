@@ -5,7 +5,7 @@
 //! The ELEVATION lanes in `ci.yaml` set the machine up: `sudo` (passwords from
 //! `COSCA_TESTCFG_ELEVATION_PASSWORD`), `pkexec` and, on macOS, `osascript`, through
 //! `.github/scripts/unattended-gui-elevation.py`, which approves the graphical tiers
-//! (`gui_elevated_child_runs_as_root`, `pkexec_gui_auth_reaches_root`) without a person; `doas` on Linux; and
+//! (`gui_elevated_child_*`, `pkexec_gui_auth_reaches_root`) without a person; `doas` on Linux; and
 //! on Windows an unelevated administrator, with `COSCA_TESTCFG_ELEVATION_MARKER_DIR` a directory only an
 //! administrator can write. The pure tiers cover all logic unconditionally; only the privilege gain runs here.
 //!
@@ -94,7 +94,7 @@ fn posix_stdin_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
     let mut c = common::command(common::Console::Hidden);
     c.args(["whoami"])
         .elevation_backend(cosca::elevation::Backend::Sudo)
-        .elevation_auth(cosca::elevation::Auth::Stdin(cosca::elevation::Secret::new(pw)));
+        .elevation_auth(cosca::elevation::Auth::Stdin(cosca::Secret::new(pw)));
     let out = c.output().expect("stdin-auth elevated output");
     assert!(out.status.success(), "sudo -S whoami failed: {out:?}");
     assert_eq!(
@@ -747,9 +747,9 @@ async fn async_windows_kill_of_an_elevated_child_reports_what_happened(#[fixture
     payload.release();
 }
 
-// The graphical tier: the only test that raises the authentication dialog. It runs only where
+// The graphical tier: the tests that raise the authentication dialog. They run only where
 // `.github/scripts/unattended-gui-elevation.py` has set the admin right to `allow`; elsewhere osascript
-// hangs on the dialog (measured on a hosted runner). Like the others it fails without consent and lists
+// hangs on the dialog (measured on a hosted runner). Like the others they fail without consent and list
 // as ignored under `COSCA_TEST_ELEVATION=0`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
@@ -773,6 +773,32 @@ fn gui_elevated_child_runs_as_root(#[fixture(elevation)] _group: &Group) {
         "0",
         "the relayed stdout must show the elevated child ran as root"
     );
+}
+
+/// The elevated program runs in a `current_dir` that only root can enter.
+///
+/// Mutant: osascript itself is started in `current_dir`, so the spawn fails with `Error::Io` before the prompt.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn gui_elevated_child_runs_in_a_directory_only_root_can_enter(#[fixture(elevation)] _group: &Group) {
+    require_unelevated();
+    // Root's home, which macOS closes to every other user.
+    let dir = std::path::Path::new("/private/var/root");
+    let entered = std::fs::metadata(dir.join("."));
+    assert!(
+        matches!(&entered, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "this user must not be able to enter {dir:?}: {entered:?}"
+    );
+    let mut c = common::command(common::Console::Hidden);
+    c.args(["/bin/pwd", "-P"])
+        .current_dir(dir)
+        .elevation_auth(cosca::elevation::Auth::Gui);
+    c.stdin(cosca::Stdio::null()).unwrap();
+    c.stdout(cosca::Stdio::pipe()).unwrap();
+    let mut child = c.spawn().expect("gui-elevated spawn");
+    let out = child.communicate(None).expect("communicate");
+    assert!(out.status.success(), "the elevated `pwd -P` failed: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/private/var/root");
 }
 
 // The group rules, as the live tests above see them: a re-exec of this binary on one live test,
@@ -893,9 +919,5 @@ mod test_harness;
 
 fn main() {
     common::install_log_capture();
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

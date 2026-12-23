@@ -1348,7 +1348,7 @@ fn macos_late_session_tree_whose_root_was_reaped_elsewhere_after_its_kill_says_i
     assert_eq!(seen.fate, ChildFate::Killed);
     assert!(
         seen.warn.contains("its tree was not fully killed")
-            && seen.warn.contains("so its tree did not kill its process group")
+            && seen.warn.contains("its tree did not kill its process group")
             && !seen.warn.contains(NOT_SWEPT_AGAIN),
         "{}",
         seen.warn

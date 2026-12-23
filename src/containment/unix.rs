@@ -134,10 +134,6 @@ impl Contains for Group {
         Ok(())
     }
 
-    fn subject(&self) -> String {
-        format!("ProcessGroup({})", self.pgid)
-    }
-
     /// A signal to a group is subject to the kernel's permission check, as the child's own kill is.
     fn would_reach(&self, _pid: u32, _pidfd: Option<std::os::fd::BorrowedFd<'_>>) -> Result<bool, Error> {
         Ok(false)
@@ -214,7 +210,7 @@ impl KillReach {
         let outcome = match outcome {
             TreeKillOutcome::Ran(ran) => {
                 let unkilled = ran.err().into_iter().flat_map(|unkilled| unkilled.members);
-                let mut left: Vec<Error> = unkilled.chain(self.root_left).collect();
+                let mut left: Vec<Error> = unkilled.map(|member| member.error).chain(self.root_left).collect();
                 left.sort_by_key(|error| !matches!(error, Error::Containment { .. }));
                 let mut left = left.into_iter();
                 TreeKillOutcome::Ran(left.next().map_or(Ok(()), |first| {

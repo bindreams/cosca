@@ -178,6 +178,42 @@ fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
     }
 }
 
+/// The key `of_process_with` reads for `PID`, or `None` when it is `Gone`.
+fn process_key(kernel: &FakeKernel<'_>) -> Option<Key> {
+    match ProcessId::of_process_with(kernel, PID).0 {
+        Resolved::Found(id) => Some(id.key()),
+        Resolved::Gone => None,
+        Resolved::Unknown => panic!("the read is answered"),
+    }
+}
+
+/// A process whose number a thread has now is gone, on each kind of host, and also when the thread took the
+/// number while the `stat` was read.
+///
+/// Mutants: a thread that `PIDFD_THREAD` opened is a process; a thread that nothing opens is.
+#[skuld::test]
+fn a_process_whose_number_a_thread_has_is_gone() {
+    let pidfs = || {
+        FakeKernel::new()
+            .on_pidfd_open(PID, Ok(stand_in()))
+            .on_pidfs_ino(PID, Ok(Some(9)))
+    };
+    let ticks = || ticks_host_showing(&stat_fixture("S", 777)).on_pidfs_ino(PID, Ok(None));
+
+    let leader = ticks().on_pidfd_open(PID, Ok(stand_in()));
+    assert_eq!(process_key(&pidfs()), Some(Key::Pidfs(9)));
+    assert_eq!(process_key(&leader), Some(Key::Ticks(777)));
+
+    for refusal in [Errno::INVAL, Errno::NOENT] {
+        let thread = pidfs().on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(refusal));
+        assert_eq!(process_key(&thread), None, "{refusal}");
+    }
+    let thread = refused_twice(ticks(), Errno::INVAL, Errno::INVAL);
+    assert_eq!(process_key(&thread), None);
+    let taken = changing_kind_after_the_stat_read(Task::GroupLeader, Task::Thread);
+    assert_eq!(process_key(&taken), None);
+}
+
 /// A `stat` that was read, and a pid that the open after it finds free, is gone.
 ///
 /// Mutant: "the open after the read is not made".

@@ -14,7 +14,7 @@
 //! - `verbatim <base> <image-child>`: enters `\\?\<d>`, then reports what Win32 and cosca make of
 //!   `tool.exe.`, `sub.` and `sub.\tool.exe` against that cwd, and of a rooted name and a `..` run
 //!   past its root. It then enters `\\.\<d>` and `//./<d>` and reports the rooted name on each.
-//! - `drive-dir` and `verbatim-unc`: see [`completion`].
+//! - `drive-dir`, `digit-drive` and `verbatim-unc`: see [`completion`].
 //! - `report-cwd`: prints `cwd=` and this process's cwd; the long-path-aware child.
 //! - `subst-cwd`, `verbatim-null` and `report-cwd-final`: see [`null_cwd`].
 //! - `long-image`: see [`long_image`]; this binary is its long-path-aware half.
@@ -35,6 +35,7 @@ fn main() {
         Some("long") => probe::long(&args[2], &args[3]),
         Some("verbatim") => probe::verbatim(&args[2], &args[3]),
         Some("drive-dir") => completion::drive_dir(&args[2], &args[3]),
+        Some("digit-drive") => completion::digit_drive(&args[2], &args[3]),
         Some("verbatim-unc") => completion::verbatim_unc(&args[2], &args[3]),
         Some("report-cwd") => outln!("cwd={}", std::env::current_dir().unwrap().display()),
         Some("report-cwd-final") => null_cwd::report_cwd_final(),

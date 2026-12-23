@@ -204,7 +204,8 @@ async fn async_the_root_through_its_pidfd_awaits_the_grace() {
         tree.answering_terminates([TerminateOutcome::RootThroughPidfd(skip)]),
     ));
     let SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, _, acted) =
-        crate::child::graceful::shutdown::signal_tree_cooperatively(&child, None).await
+        crate::child::graceful::shutdown::signal_tree_cooperatively(&child, std::time::Duration::from_secs(3600), None)
+            .await
     else {
         panic!("the default stop did not end on the root's pidfd");
     };
@@ -571,7 +572,7 @@ async fn members_remain_still_reaps_an_already_exited_root(
         crate::identity::Existence::Present,
         "the exited root must still be an unreaped zombie before graceful_shutdown_tree runs"
     );
-    let drainable = child.containment().can_observe_drain();
+    let drainable = child.inner.tree.drain_edge().is_some();
     term_fault::set_force_kill_tree_error(true);
     let err = child
         .graceful_shutdown_tree(Duration::from_secs(2))

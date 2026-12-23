@@ -30,7 +30,7 @@ struct Case {
 
 #[cfg(windows)]
 struct Run {
-    report: String,
+    report: std::io::Result<String>,
     success: bool,
     stderr: String,
 }
@@ -48,7 +48,7 @@ fn run(case: &Case, seam: &str) -> Run {
     let mut helper = common::spawn_locked(&mut cmd).expect("spawn the mode");
     let sock = common::accept_or_die(&listener, &mut helper);
     // The mode reports one line and then waits for the socket to close.
-    let report = common::read_report_line(&sock);
+    let report = common::try_read_report_line(&sock);
     drop(sock);
     let success = helper.wait().expect("reap the mode").success();
     let mut stderr = String::new();
@@ -76,7 +76,11 @@ macro_rules! mode_tests {
             fn death_watch_accept_or_die_fails_when_the_modes_child_dies_before_connecting() {
                 let r = run(&$case, "die");
                 assert!(!r.success, "the mode must fail, stderr: {}", r.stderr);
-                assert!(r.report.is_empty(), "nothing can have been reported: {:?}", r.report);
+                assert!(
+                    matches!(&r.report, Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                    "nothing can have been reported: {:?}",
+                    r.report
+                );
                 assert!(
                     r.stderr.contains("died before it connected"),
                     "expected the death-watched accept's panic, got: {}",
@@ -89,7 +93,7 @@ macro_rules! mode_tests {
             fn death_watch_accept_or_die_child_is_opted_in_by_the_mode_not_inherited() {
                 let r = run(&$case, "strict");
                 assert!(r.success, "the mode failed, stderr: {}", r.stderr);
-                assert!(!r.report.is_empty(), "the mode reported nothing, stderr: {}", r.stderr);
+                assert!(r.report.is_ok(), "the mode reported nothing: {:?}, stderr: {}", r.report, r.stderr);
             }
         }
     )*};
@@ -121,10 +125,5 @@ mod test_harness;
 fn main() {
     #[cfg(windows)]
     common::install_log_capture();
-    #[cfg(windows)]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

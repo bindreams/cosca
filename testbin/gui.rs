@@ -19,6 +19,11 @@ mod ack;
 #[path = "console_identity.rs"]
 mod console_identity;
 
+/// Read by `console_identity`.
+#[cfg(windows)]
+#[path = "ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
+
 use std::io::{Read, Write};
 
 fn main() {

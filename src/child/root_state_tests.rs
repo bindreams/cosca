@@ -147,11 +147,14 @@ mod linux {
     /// Mutants: the report hardcodes "Child::drop"; `DropView::read` hardcodes "Child::drop"; the
     /// cleanup leaves the handle armed, so its drop warns "already reaped" about a `Child` the
     /// caller never received.
+    ///
+    /// Over a kernel without `PIDFD_SIGNAL_PROCESS_GROUP`, so the failed peek skips the group's kill
+    /// and the root is killed alone through its handle; with the flag the recorder stops the only kill.
     #[skuld::test]
     fn the_unknown_warn_names_its_caller() {
         crate::log_capture::install();
         let _recorder = record_kill_group();
-        let (mut child, writer) = session_blocker();
+        let (mut child, writer) = session_blocker_over(None, crate::test_child::without_group_signal());
         // Released once the cleanup's root kill returned, before its reap.
         let blocker = crate::child::spawn::fault::release_between_kill_and_wait(writer);
         let mark = crate::log_capture::mark();
@@ -317,8 +320,11 @@ mod linux {
             crate::signal::RootState::Unknown(std::sync::Arc::new(std::io::Error::other("forced peek failure")))
         });
         let kill = child.tree.kill_unsettled(Some(&unsure)).outcome();
-        assert!(kill.skipped().is_some(), "the number-named kill must be skipped");
-        child.tree.settle(kill, true).answer.expect("a skip is not an error");
+        assert!(
+            matches!(kill, crate::containment::dispatch::TreeKillOutcome::Skipped(_)),
+            "the number-named kill must be skipped"
+        );
+        child.tree.settle(kill).answer.expect("a skip is not an error");
 
         assert!(!child.tree.is_killed(), "a skipped kill must not mark the tree killed");
         assert_eq!(recorder.killed(), Vec::<i32>::new());
@@ -533,13 +539,16 @@ mod macos {
         );
     }
 
-    /// A failed spawn's cleanup leaves an unpinned root alone, and its error says so.
+    /// A failed spawn's cleanup leaves an unpinned root alone, and its error's cleanup has the walk
+    /// that skip left undone.
     ///
-    /// Mutant: `finish_elevated` signals and waits on the root regardless.
+    /// Mutants: `finish_elevated` signals and waits on the root regardless; the skip is not in the
+    /// cleanup.
     #[skuld::test]
     fn finish_elevated_leaves_an_orphaned_root_alone() {
         crate::log_capture::install();
         let (mut child, writer) = walked_blocker();
+        let pid = child.pid();
         let sends = Capture::start();
         let mark = crate::log_capture::mark();
         let fake = child
@@ -550,13 +559,18 @@ mod macos {
             crate::child::spawn::finish_elevated(child, Err(crate::error::Error::Io(std::io::Error::other("w"))))
                 .expect_err("the spawn fails"),
         );
-        let detail = crate::test_child::detail_of(&err);
+        let cleanup = crate::test_child::cleanup_of(&err);
         let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
         drop(writer);
 
         fake.assert_peeks_exhausted();
         assert_eq!(sends.via(Via::Handle), vec![]);
-        assert!(detail.contains("left alone"), "{detail}");
+        assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+        assert!(
+            matches!(&**cleanup.first(), crate::error::Error::Unassessable { detail, .. }
+                if detail.contains("did not walk") && detail.contains(&format!("root pid {pid}"))),
+            "{cleanup:?}"
+        );
         assert_eq!(
             fate,
             crate::error::ChildFate::Gone,

@@ -8,6 +8,7 @@ use rustix::io::Errno;
 
 use super::{cgroup_id, find_descendant, open_cgroup, pieces, traverse, LeafDir, Tree, Visit, Walked, PATH_MAX_BYTES};
 use crate::containment::cgroup::dir_walk_tests::{enter_private_mount_ns, open_path, BindOver, DeepTree, Scratch};
+use crate::test_alloc;
 use crate::test_groups::{cgroup, Group};
 
 fn names_of(lens: &[usize]) -> Vec<String> {
@@ -214,76 +215,6 @@ fn cgroup_names_over_name_max_are_swept_and_walked(#[fixture(cgroup)] _group: &G
 
 // storage =====
 
-/// The most bytes live at once on this thread, while armed: a global allocator that counts, so a
-/// test can bound the memory a call holds. Other threads' allocations are not counted.
-mod peak {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    thread_local! {
-        static ARMED: Cell<bool> = const { Cell::new(false) };
-        static LIVE: Cell<isize> = const { Cell::new(0) };
-        static PEAK: Cell<isize> = const { Cell::new(0) };
-    }
-
-    struct Counting;
-
-    fn grow(bytes: usize) {
-        if ARMED.try_with(Cell::get) == Ok(true) {
-            let live = LIVE.with(Cell::get) + bytes as isize;
-            LIVE.with(|l| l.set(live));
-            PEAK.with(|p| p.set(p.get().max(live)));
-        }
-    }
-
-    fn shrink(bytes: usize) {
-        if ARMED.try_with(Cell::get) == Ok(true) {
-            LIVE.with(|l| l.set(l.get() - bytes as isize));
-        }
-    }
-
-    // SAFETY: every method forwards to `System` with the arguments it was given.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            // SAFETY: as the caller's contract of `GlobalAlloc::alloc`.
-            let p = unsafe { System.alloc(layout) };
-            if !p.is_null() {
-                grow(layout.size());
-            }
-            p
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            shrink(layout.size());
-            // SAFETY: as the caller's contract of `GlobalAlloc::dealloc`.
-            unsafe { System.dealloc(ptr, layout) };
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            // SAFETY: as the caller's contract of `GlobalAlloc::realloc`.
-            let p = unsafe { System.realloc(ptr, layout, new_size) };
-            if !p.is_null() {
-                shrink(layout.size());
-                grow(new_size);
-            }
-            p
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
-
-    /// Run `body`, and say the most bytes it held live at once.
-    pub(super) fn of<T>(body: impl FnOnce() -> T) -> (T, usize) {
-        LIVE.with(|l| l.set(0));
-        PEAK.with(|p| p.set(0));
-        ARMED.with(|a| a.set(true));
-        let result = body();
-        ARMED.with(|a| a.set(false));
-        (result, PEAK.with(Cell::get).max(0) as usize)
-    }
-}
-
 /// The traversal of a chain holds memory linear in the bytes of its names, where the paths of the
 /// chain's cgroups are quadratic in its depth. Mutant: a node stores its whole path from the root.
 #[skuld::test]
@@ -294,7 +225,8 @@ fn cgroup_the_traversal_holds_memory_linear_in_the_names_of_a_tree(#[fixture(cgr
     let root = scratch.fd();
     let _chain = DeepTree::new(&root, &"n".repeat(NAME), DEPTH);
     let mut tree = Tree::new();
-    let (traversed, peak) = peak::of(|| traverse(&mut tree, root.as_fd(), true, |_, _, _| Ok(Visit::Continue)));
+    let (traversed, test_alloc::Usage { peak, .. }) =
+        test_alloc::measured(|| traverse(&mut tree, root.as_fd(), true, |_, _, _| Ok(Visit::Continue)));
     assert!(traversed.is_ok(), "the traversal failed");
     // The names, once; a few times that for what a visit builds and frees (a path, for a message).
     // Full paths stored would be half the depth times as much again.

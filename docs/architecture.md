@@ -8,6 +8,8 @@ new code follows this document, not the old shape.
 
 1. **One mechanism per concern.** A second copy of a mechanism, helper or seam is a defect, even
    when each copy is correct. Before adding one, find the existing one and extend it, or replace it.
+   At run time too, each decision, act and fact has one owner: nothing does the work again because
+   the first try might not have worked.
 2. **Where code branches on "which kind is this", an abstraction is missing.** The fix is a
    boundary that hides the kinds: a black box with operations and properties, which callers use
    without asking what it is. Elevation backends, containment mechanisms and per-OS process
@@ -42,10 +44,20 @@ takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and 
 `terminate` (`TerminateProcess`), `creation_token` (`GetProcessTimes` of a handle the caller holds),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
 `identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
-Job's drain both read). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
+Job's drain both read). Linux's has three for the file-holder query: `descriptors` (the numbers in a thread's `/proc`
+descriptor table), `descriptor_file` (which file a descriptor is of) and `share_descriptors` (whether two threads
+use one table). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code
 that runs between fork and exec never does, and stays raw. What the Linux kernel has, a fact no call changes, is a
 method too (`pidfd_info`, `send_with_group_flag`), and its call is the ask (`pidfd_info` is the cgroup id's read): `HostKernel` keeps no capability, so no call's answer depends on what another thread has seen (an elevated spawn asks `PIDFD_GET_INFO` on its placement probe's pidfd, before it has a child, and where the ask is refused or answered absent reads `/proc` in its place, one compound placement; every later read of a task's place is that compound again, and so is every group send: a send through the pidfd, then by the number where it is answered `EINVAL`; no route is stored); an answer that says the kernel lacks it (`EINVAL`, `ENOTTY`) is that call's answer, and a filter on the calling thread gives the same, so it keeps nothing; a refused call is that call's answer and is not kept; a test
 states it. A path takes the route the answer names, with no fallback when that route fails (the compounds are the exception: a placement read asks the ioctl and, where that is not answered present, `/proc`, and a group send goes through the pidfd and, where that is answered `EINVAL`, by the number).
+
+`holders::of` (which processes use a file; Linux only) is one driver over a per-OS `Question` (`src/holders/`),
+which says which pids to look at and what a look at one found. Linux's looks at every process: text in `/proc`
+rules out the descriptors of other files, and only one that may be of the file is asked about, because that
+question waits for the file's server (`holders/linux.rs`). The driver leaves out the calling process, and the one
+identity rule, `holders::proved`, gives an id only where a read before the question and one after it agree. Linux
+names a process only with its id: a pid under which it found the file, without that, is counted as refused, and
+one whose two reads name two processes is left out.
 
 The OS layer owns the kernel it asks, on every platform. `os_process::open_with(kernel, id)` checks
 `id` through `&kernel` and moves the same kernel into the process it returns (`LinuxProcess<K>`,
@@ -191,27 +203,25 @@ In order:
      containment that needs one fails the attach. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
-     finds the child or cannot say, so no Windows spawn fails on it. A
-     teardown over a handle
-     (`held_teardown::tear_down_expecting`) is told once what its caller knows became of the handle
-     (`Past`, in `child::owned::teardown`); what the handle allows is its constructor's
-     (`OsChild::kill_refusal`: a pidfd is refused for permission alone, a `CreateProcess` handle
-     never, a UAC handle by the access it was granted), and the two make the `Expect` that
-     `warn_teardown`, which logs the teardown's warn, asserts (the Windows spawns' teardown,
-     `held_teardown::tear_down_failed_spawn`, is told the same, and logs through it too; a macOS
-     kill is refused for any reason, `KillRefusal::Any`, since the identity read it is checked
-     by is refused with any errno). No spawn starts a background reaping thread.
+     finds the child or cannot say, so no Windows spawn fails on it. For a
+     teardown over a handle, the handle's constructor decides what a kill may be refused for
+     (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
+     macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
+     handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
+     fail: a `CreateProcess` handle has that right, a UAC handle what it was granted. Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
+     asserts. No spawn starts a background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
      child left uncollected has only a warn, so no clause of one can be built at another level);
-     the teardowns,
-     `finish_elevated` and `Unreaped` all ask it. A teardown that cannot end a child, a
+     the teardowns and
+     `Unreaped` all ask it. A teardown that cannot end a child, a
      refused kill or a running elevation front, hands it back as `Unreaped`, in
-     `Error::MayHaveStarted`: the Linux and macOS spawns do, and so does `finish_elevated`; the
-     `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for
-     the async ones). The Windows `kill_on_drop(false)` disarm refusal
-     (`Child::commit_kill_on_drop`) and `SuspendedChild::resume` run it too, and hand a child back
-     only when the job's kill ended it but the wait for its exit failed.
+     `Error::MayHaveStarted`: the Linux and macOS spawns do; the
+     `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for the
+     async ones), as does a failed password write (`finish_elevated`). The Windows
+     `kill_on_drop(false)` disarm refusal (`Child::commit_kill_on_drop`) and `SuspendedChild::resume`
+     run it too, and hand a child back only when the job's kill ended it but the wait for its exit
+     failed.
    - macOS children with no box are stated limits: one whose id was never read is left; one whose
      kqueue the kernel refused is killed through its unique id, its marker's holders swept, warned
      of and never waited on.
@@ -235,12 +245,14 @@ In order:
    caller drives through the `Contains` trait (send a kill or a terminate, its drain edge, disarm,
    would a kill reach a pid, did it reach the child, release) and never asks which it is: no code
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
-   left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for them
-   (`Contains::kill_left`: a walk kills them again, every other mechanism hands the result back);
+   left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
+   call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
+   mechanism hands the result back);
    the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
    awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
    answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
-   outcome, and the identities of the members it reached, which `kill_tree` re-opens by identity, one
+   outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
+   none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
    edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
@@ -274,9 +286,10 @@ In order:
    caller's async-signal-safe steps, and a status channel of errno, ready and report records read
    without blocking. The elevation shim uses it, and so does the ordinary spawn
    (`child::spawn::fork_spawn`, the vfork kind): its outcome is the core's records alone. Program
-   lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every
-   unix spawn finds its program in the parent with the public `lookup::find` (`Invocation::find`),
-   over that search on the POSIX grammar (the child's `PATH` only, the first file that exists, an
+   lookup is the public `cosca::lookup`: `lookup::posix` and `lookup::windows` each hold their host's
+   rules, read paths through the `cosca-path` crate, the one path grammar, and share one walk over the
+   candidates (`first_file`). Every unix spawn finds its program in the parent with the public
+   `lookup::find`, called by `Invocation::find` (the child's `PATH` only, the first file that exists, an
    entry that cannot be examined handled by the command's `Command::on_lookup_error`), and hands the
    child the file found for a bare name and a located name as written, by the found target's kind. A
    spawn checks its command's environment pairs once, at its entry, and `find` checks the entries of the

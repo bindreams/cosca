@@ -60,6 +60,15 @@ fn logged<T>(taken: std::io::Result<Option<T>>, fd: Fd, what: &str, consequence:
     })
 }
 
+/// The child's process handle, as the sync [`Child`](crate::Child) lends it. A wait on the handle
+/// blocks the thread; [`wait`](Child::wait) awaits the exit.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Child {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.inner.as_handle()
+    }
+}
+
 const BROKEN_PIPE: &str = "the child will see a broken pipe on writes";
 const EOF_ON_READS: &str = "the child will see EOF on reads";
 
@@ -425,7 +434,9 @@ impl Child {
 
     /// Send the graceful termination signal to the contained group — `SIGTERM` via
     /// `killpg`/cgroup, or `CTRL_BREAK` to the job/console group. **Signal-only:** does
-    /// not wait or reap. Requires an actionable containment mechanism (errors
+    /// not wait for the members to exit, and does not reap; on a Linux cgroup tree it awaits the tree's
+    /// freeze, with no bound, before it sends (the sync call says what holds that wait and what the freeze
+    /// cannot do); a call dropped during that wait sends nothing. Requires an actionable containment mechanism (errors
     /// `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
     /// [`Containment::TreeWalk`](crate::Containment::TreeWalk) says what the signal reaches, and what
     /// the call answers for a process the walk cannot read.
@@ -441,8 +452,9 @@ impl Child {
     ///
     /// # Runtime
     ///
-    /// As [`terminate`](Child::terminate): the default action on Unix waits for nothing and needs no driver,
-    /// and on Windows needs a runtime if it goes through the console-event proxy; an
+    /// As [`terminate`](Child::terminate): the default action on Unix needs no driver (on a cgroup tree it
+    /// awaits the tree's freeze, which needs none without a timeout), and on Windows needs a runtime if it goes
+    /// through the console-event proxy; an
     /// action that awaits [`tokio::stop::wait_exit`](crate::tokio::stop::wait_exit) with a non-zero grace
     /// needs, on Unix, a runtime with the IO **and** time drivers enabled. A call that answers `Unsupported`
     /// needs none.
@@ -457,12 +469,15 @@ impl Child {
     /// [`terminate_tree`](Child::terminate_tree), with a bound on the waits cosca makes for the stop action: they
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and that the proxy's start is not covered), of `wait_exit` and of the
-    /// answers holds here.
+    /// answers holds here, and so does what the sync
+    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen.
     ///
     /// # Runtime
     ///
     /// As [`terminate_tree`](Child::terminate_tree), and as [`terminate_timeout`](Child::terminate_timeout) at a
-    /// zero `timeout`.
+    /// zero `timeout`. On a Linux cgroup tree a non-zero `timeout` with the default action needs the time
+    /// driver, for the wait for the tree's freeze, also when it has run out by the send, as
+    /// `tokio::stop::send_signal` says.
     ///
     /// # Panics
     ///

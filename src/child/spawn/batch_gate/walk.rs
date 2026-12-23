@@ -1,6 +1,8 @@
 //! The batch gate's component walker: the final name a path resolves to under Win32's
 //! normalisation, as measured.
 
+use cosca_path::windows;
+
 use super::streams::is_batch_program;
 
 /// The final component of `prog` as Win32 will resolve it, collapsing `.` and `..` and stripping
@@ -175,9 +177,12 @@ fn is_drive_prefix(component: &str) -> bool {
 /// as Win32 reads `Path[1]` (ReactOS `RtlDetermineDosPathNameType_Ustr`, Wine
 /// `RtlDetermineDosPathNameType_U`). `1:`, `é:`, and the U+FFFD a lone surrogate becomes through
 /// `to_string_lossy` are drives; `𝒳:` (two units) is not. The rule is
-/// `crate::lookup::drive_len`'s, so the batch gate and the resolver read one drive the same way.
+/// `cosca_path`'s, so the batch gate and the resolver read one drive the same way.
 pub(crate) fn drive_prefix_len(text: &str) -> Option<usize> {
-    crate::lookup::drive_len(text.as_bytes())
+    let path = windows::PathBuf::parse(text).ok()?;
+    let drive = path.split_drive()?.0.to_str()?;
+    // The parse drops a verbatim prefix, so its drive may not be what the text opens with.
+    text.starts_with(drive).then_some(drive.len())
 }
 
 #[cfg(test)]

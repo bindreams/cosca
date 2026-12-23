@@ -535,8 +535,7 @@ pub enum Error {
         /// message says so. A pkexec child is the program itself, so this is `false` for it.
         wrapper_elevated: bool,
         /// What the failed spawn did with its child, beyond `fate`: which front the child is and why
-        /// it was sent nothing, or that the elevated child was terminated. `None` when `fate` says it
-        /// all. `Display` says it after the fate; the cause is `source`.
+        /// it was sent nothing. `None` when `fate` says it all. `Display` says it after the fate; the cause is `source`.
         detail: Option<String>,
         source: Arc<Error>,
         /// The child itself, when the spawn could not end it and hands it to the caller; see
@@ -547,10 +546,11 @@ pub enum Error {
         /// (`id: None`). Dropped while its thread is panicking, it is given up, not waited for.
         unreaped: Option<Box<crate::Unreaped>>,
         /// The failures of the teardown the failed spawn ran on its child, when something in it
-        /// failed: a refused kill, a failed wait, the members a tree kill left. In the order they
-        /// happened. Not in `source` (the cause alone); they come beside it, as an exception's
-        /// context does beside its cause. `Display` says that the teardown failed too and how many
-        /// failures are here; [`Report`] prints them in full.
+        /// failed: a refused kill, a failed wait, the members a tree kill left. Also a tree kill that was
+        /// skipped, and a tree that no kill vouches for, each as an [`Error::Unassessable`]: members may
+        /// still run. In the order they happened. Not in `source` (the cause alone); they come beside
+        /// it, as an exception's context does beside its cause. `Display` says that the teardown failed
+        /// too and how many failures are here; [`Report`] prints them in full.
         cleanup: Option<Failures>,
     },
 }
@@ -710,15 +710,6 @@ pub enum ChildFate {
     Gone,
     /// cosca cannot say what became of the child.
     Unknown,
-}
-
-impl ChildFate {
-    /// Whether the child is not running: killed, reaped, or already gone. The one meaning of "the
-    /// root is dead" that settles a tree kill's report.
-    #[cfg(unix)]
-    pub(crate) fn not_running(&self) -> bool {
-        matches!(self, ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone)
-    }
 }
 
 impl std::fmt::Display for ChildFate {

@@ -56,6 +56,9 @@ pub(crate) enum SignalTreeCooperativelyOutcome {
     /// The call ends now, with this error: nothing was sent, or what the root's number names was
     /// skipped and nothing else is left to signal.
     End(Error),
+    /// The tree's freeze fell short, nothing was sent, and the action answered this error: the call sweeps
+    /// at once, with no grace, and the error is its cooperative error.
+    Unfrozen(Error),
     /// [`TerminateOutcome::RootThroughPidfd`](crate::containment::TerminateOutcome::RootThroughPidfd):
     /// the stop's signal went to the root through its pidfd (`PidfdShutdown`), and the call waits the
     /// grace and kills through it. The signal is the one the route was given; the last is the error of
@@ -157,10 +160,11 @@ impl Child {
     ///
     /// **What the bound covers.** The waits cosca makes for an answer: the console-event proxy's answer (the
     /// default's route for a child outside this process's console on Windows, and
-    /// `stop::send_console_event_via_proxy`) and [`StopTarget::wait_exit`](crate::StopTarget::wait_exit). It
+    /// `stop::send_console_event_via_proxy`), [`StopTarget::wait_exit`](crate::StopTarget::wait_exit), and on a
+    /// tree target the wait for a Linux cgroup tree's freeze (`stop::send_signal`). It
     /// does not cover the proxy's start, nor what an action of the caller's own does on its own (a read of a
     /// control pipe, a call to a service): the call returns by the timeout only when the action waits through
-    /// the two above alone. A timeout that passes between the check that refuses one already past and the
+    /// the waits above alone. A timeout that passes between the check that refuses one already past and the
     /// proxy's start still starts the proxy: the wait after it is one look, so a proxy that has not answered by
     /// then answers `TimedOut` with outcome `Unknown`.
     ///
@@ -329,14 +333,13 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace-wait watches depends on the mechanism.** On one with a drain edge
+    /// ([`CgroupV2`](crate::Containment::CgroupV2), [`JobObject`](crate::Containment::JobObject),
+    /// [`FdMarker`](crate::Containment::FdMarker)), the wait watches the *entire tree* drain. The hard sweep
+    /// below is skipped only when a `CgroupV2` or `JobObject` tree drains within `grace`: an `FdMarker` drain
+    /// is advisory, so its sweep always runs. On every other mechanism (`ProcessGroup`, `Session`, `TreeWalk`)
+    /// there is no kernel edge to observe descendants draining, so the wait watches the **root only** and the
+    /// sweep always runs afterward regardless of what it saw.
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a
@@ -384,7 +387,10 @@ impl Child {
     /// failed with nothing else signalled) returns at once: there is nothing for a grace wait or sweep to act
     /// on yet.
     ///
-    /// **The grace starts when the stop action returns.** An action that does not return holds the call.
+    /// **The grace starts when the stop action returns.** An action that does not return holds the call. On a
+    /// cgroup leaf the `SIGTERM` waits for the tree's freeze at most the grace, cut to the timeout; a tree that
+    /// has not frozen by then, or whose freeze fails, is sent nothing and swept at once (see
+    /// `stop::send_signal`).
     ///
     /// **An action's error ends the call before its grace unless its last prepared send was made.** When
     /// the last prepared send of the child's stop action was refused, or failed before it was made, or the
@@ -571,6 +577,11 @@ impl Child {
     /// | sent (to some process, to none, or unknown), or root exited, or tree already killed | grace, sweep, reap | grace, sweep, reap; the error is the call's cooperative error |
     /// | refused or failed before the send, or nothing names the tree | grace, sweep, reap; nothing assumed sent | the call ends with that error |
     /// | pidfd-only, holders-only | that outcome's own path | that path; the error joins its |
+    /// | the tree's freeze fell short, and no send of the call went out | grace, sweep, reap; nothing assumed sent | sweep, reap, with no grace; the error is the call's cooperative error |
+    ///
+    /// A freeze that falls short after any send of the call went out leaves a record of the second row
+    /// (`StopTarget::note_unfrozen`), whatever the sends between the two did, so the call waits the grace that
+    /// send is owed.
     ///
     /// An action's error from a row that ends the call goes on instead when it is a `TimedOut` and the call's
     /// deadline has cut one of the action's waits ([`StopTarget::ran_into_deadline`], with the rule of
@@ -589,6 +600,18 @@ impl Child {
             (Some(TreeRecord::Sent { earlier, walk, .. }), result) => {
                 SignalTreeCooperativelyOutcome::Sent { result, earlier, walk }
             }
+            (Some(TreeRecord::Unfrozen(report)), Ok(())) => {
+                log::debug!(
+                    "graceful_shutdown_tree({}): the action went on after the tree's freeze fell short: {report}",
+                    self.pid()
+                );
+                SignalTreeCooperativelyOutcome::Sent {
+                    result: Ok(()),
+                    earlier: None,
+                    walk: None,
+                }
+            }
+            (Some(TreeRecord::Unfrozen(_)), Err(e)) => SignalTreeCooperativelyOutcome::Unfrozen(e),
             (None | Some(TreeRecord::NotSent(..)), Err(e)) if !ran_into_deadline => {
                 SignalTreeCooperativelyOutcome::End(e)
             }
@@ -688,7 +711,7 @@ pub(crate) struct PidfdShutdown {
 impl PidfdShutdown {
     /// The shutdown whose signal to the root went as `term` answered. The send is gated in front of the
     /// route, as every send of the stop action is
-    /// ([`OwnedChild::terminate_by`](crate::child::owned::OwnedChild::terminate_by)).
+    /// ([`OwnedChild::signal_gate`](crate::child::owned::OwnedChild::signal_gate)).
     pub(crate) fn new(term: Result<crate::signal::Sent, Error>) -> PidfdShutdown {
         PidfdShutdown { term }
     }

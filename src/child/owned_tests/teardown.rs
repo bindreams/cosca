@@ -51,6 +51,7 @@ fn tear_down_logged(
         id,
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         warn_after,
     );
@@ -233,7 +234,14 @@ fn left_of_a_refused_kill_of_a_running_child(disposition: Disposition) -> String
         .reaps([ReapAnswer::Running])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
     let child = OwnedChild::new(Box::new(fake), None);
-    let torn = child.tear_down(Some(id()), Kill { disposition }, None);
+    let torn = child.tear_down(
+        Some(id()),
+        Kill {
+            disposition,
+            need: crate::elevation::front::KillNeed::ThenRoot,
+        },
+        None,
+    );
     assert_eq!(torn.fate(), ChildFate::Running { id: Some(id()) }, "{torn:?}");
     warn_of(&torn)
         .expect("a refused kill of a running child is warned of")
@@ -602,6 +610,7 @@ fn the_first_half_of_a_teardown_of_a_reaped_child_is_done() {
         Some(id()),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         Some(due_now()),
     );
@@ -635,6 +644,7 @@ fn a_wait_left_by_a_delivered_kill_warns_past_the_threshold_it_was_begun_with() 
     let child = OwnedChild::new(Box::new(fake), None);
     let kill = Kill {
         disposition: Disposition::Leave,
+        need: crate::elevation::front::KillNeed::ThenRoot,
     };
     let begun = child.begin_tear_down(Some(id()), kill, Some(due_now()));
     let BeginOutcome::Wait(wait) = begun else {

@@ -168,6 +168,29 @@ pub fn deny_fstatfs_on_this_thread(errno: i32) {
     );
 }
 
+/// Make `statx` fail with `errno` on the calling thread and every process it forks, as a seccomp profile
+/// older than the call does.
+pub fn deny_statx_on_this_thread(errno: i32) {
+    deny_syscall_on_this_thread(libc::SYS_statx, errno);
+    // Not through rustix, so that the caller's is the first there.
+    // SAFETY: the filter refuses the call before the kernel reads its arguments.
+    let denied = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            c"/".as_ptr(),
+            0,
+            0 as libc::c_uint,
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    assert_eq!(
+        (denied, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(errno)),
+        "statx must be denied with the requested errno"
+    );
+}
+
 /// Make `ioctl` with the request `request` fail with `errno`, as a seccomp profile or LSM that blocks
 /// one request does. Other requests are allowed.
 pub fn deny_ioctl_on_this_thread(request: u32, errno: i32) {

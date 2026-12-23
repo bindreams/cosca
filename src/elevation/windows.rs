@@ -120,7 +120,7 @@ pub(super) fn detect(elevated: bool) -> Host {
 
 use crate::command::Command;
 use crate::error::Error;
-use crate::stdio::ResolvedStdio;
+use crate::stdio::StdioKind;
 
 /// Enforce the honest capability matrix for Windows elevation. ShellExecuteEx(runas)
 /// passes NO handles and no environment, and a Job Object cannot span the integrity
@@ -135,14 +135,14 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
             source: None,
         })
     };
-    for (&slot, resolved) in cmd.fds() {
+    for (slot, kind) in cmd.get_fds() {
         if slot.raw() >= 3 {
             return unsupported(
                 "fd >= 3 on an elevated Windows child",
                 "runas exposes no descriptor-passing mechanism; fd >= 3 needs the (deferred) broker",
             );
         }
-        if !matches!(resolved, ResolvedStdio::Inherit) {
+        if kind != StdioKind::Inherit {
             return unsupported(
                 "captured/redirected stdio on an elevated Windows child",
                 "runas exposes no stdio-handle mechanism; capture/redirect needs the (deferred) broker. \
@@ -156,7 +156,7 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
             "runas provides no environment mechanism; forwarding needs the (deferred) broker",
         );
     }
-    if cmd.contain_request().mode.is_some() {
+    if cmd.get_contain_mode().is_some() {
         return unsupported(
             ".contain() + elevate on Windows",
             "a Job Object cannot span the integrity boundary of a runas child (deferred)",
@@ -165,22 +165,21 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
     // `ShellExecuteEx` accepts no creation flags at all, so every flag intent except window
     // suppression has no mechanism here and is refused rather than silently dropped. Stated over
     // the RECORDED state, not "a method was called": `creation_flags(0)` requests nothing.
-    let flags = cmd.flags_request();
-    if flags.detached {
+    if cmd.get_detached() {
         return unsupported(
             "detached() + elevate on Windows",
             "the runas launch takes a show-command and no creation flags, so DETACHED_PROCESS \
              cannot be expressed. Elevate without it, or spawn unelevated.",
         );
     }
-    if flags.new_console {
+    if cmd.get_new_console() {
         return unsupported(
             "new_console() + elevate on Windows",
             "the runas launch takes a show-command and no creation flags, so CREATE_NEW_CONSOLE \
              cannot be expressed. Elevate without new_console(), or spawn unelevated.",
         );
     }
-    if flags.breakaway_from_job {
+    if cmd.get_breakaway_from_job() {
         return unsupported(
             "breakaway_from_job() + elevate on Windows",
             "the runas launch takes a show-command and no creation flags, so \
@@ -188,7 +187,7 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
              system service, not by this process's job.",
         );
     }
-    if flags.process_group.is_some() {
+    if cmd.get_new_process_group().is_some() {
         return unsupported(
             "new_process_group() + elevate on Windows",
             "the runas launch takes a show-command and no creation flags, so \
@@ -196,7 +195,7 @@ pub(crate) fn reject_unsupported_config(cmd: &Command) -> Result<(), Error> {
              spawn unelevated.",
         );
     }
-    if flags.raw != 0 {
+    if cmd.get_creation_flags() != 0 {
         return unsupported(
             "creation_flags() + elevate on Windows",
             "the runas launch takes a show-command and no creation flags, so an arbitrary \
@@ -248,7 +247,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Past};
+use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -407,7 +406,7 @@ pub(crate) fn launch_runas(
     launch_runas_with_host(
         cmd,
         env,
-        &Host::detect(&request_facts(cmd), None, cmd.lookup_policy(), is_elevated()),
+        &Host::detect(&request_facts(cmd), None, cmd.get_on_lookup_error(), is_elevated()),
         policy,
         kernel,
     )
@@ -416,10 +415,9 @@ pub(crate) fn launch_runas(
 /// What the planner reads of `cmd`'s request. `reject_unsupported_config` refuses every `.env()`,
 /// so nothing is forwarded.
 fn request_facts(cmd: &Command) -> RequestFacts {
-    let request = cmd.elevation_request();
     RequestFacts {
-        backend: request.backend,
-        auth: request.auth.clone(),
+        backend: cmd.get_elevation_backend(),
+        auth: cmd.elevation_auth_with_secret().clone(),
         forwards_env: false,
     }
 }
@@ -501,7 +499,7 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     let dir_w = dir
         .map(|d| wide_nul("working directory", d.path.as_os_str()))
         .transpose()?;
-    if let (Some(written), Some(dir)) = (cmd.cwd(), dir) {
+    if let (Some(written), Some(dir)) = (cmd.get_current_dir(), dir) {
         shell_file::reject_percent_in_directory(written, dir)?;
     }
 
@@ -537,14 +535,7 @@ pub(crate) fn end_untracked(
     read_failure: windows::core::Error,
     policy: SpawnPolicy,
 ) -> SpawnFailure {
-    let torn = tear_down_failed_spawn(
-        owned,
-        None,
-        Past::Clean,
-        Disposition::HandBack,
-        policy,
-        &mut Diagnosis::default(),
-    );
+    let torn = tear_down_failed_spawn(owned, None, Disposition::HandBack, policy, &mut Diagnosis::default());
     untracked_failure(read_failure, torn)
 }
 
@@ -710,10 +701,11 @@ fn spawn_already_elevated(
     policy: SpawnPolicy,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<crate::child::Child, SpawnFailure> {
-    let (input, env_ops) = (cmd.input().clone(), cmd.env_ops().to_vec());
+    let env_ops = cmd.env_ops().to_vec();
     let mut derived = cmd.derive_for_elevation(
-        input,
+        None,
         env_ops,
+        cmd.get_current_dir().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
     crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, env)

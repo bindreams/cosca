@@ -6,26 +6,20 @@
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "linux"))]
 use std::process::Stdio as StdStdio;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 #[cfg(unix)]
 use crate::child::drop_teardown::Torn;
-#[cfg(unix)]
-use crate::child::lifecycle::{wait_to_exit, Settlement};
-#[cfg(unix)]
-use crate::child::owned::teardown::{Disposition, Remains, TeardownOutcome};
-#[cfg(unix)]
-use crate::child::owned::ChildWaitOutcome;
 use crate::child::owned::OwnedChild;
 #[cfg(unix)]
 pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-use crate::command::{Command, CommandInput, EnvOp};
+use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::elevation::front::TrackedKind;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use crate::error::ChildFate;
 use crate::error::Error;
 #[cfg(unix)]
@@ -88,7 +82,7 @@ fn spawn_over(
     // Once, before the routes split (elevated or not, then the backends): routes whose search reads
     // no pair would otherwise skip the check.
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -100,9 +94,9 @@ fn spawn_over(
     #[cfg(unix)]
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
-    // effect layers see/modify cmd.fds() while it is still populated (the honest Windows
+    // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
-    if cmd.elevation_request().enabled {
+    if cmd.get_elevate() {
         #[cfg(windows)]
         {
             return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
@@ -117,8 +111,8 @@ fn spawn_over(
             // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
             // derived command carries, and by `finish_elevated`, from the report the child carries.
             // The derived program IS the backend; remap an exec failure to
-            // BackendUnavailable ONLY when the backend path is the culprit (a bad cwd
-            // yields the same kind and stays a plain Io). An already-elevated derived
+            // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
+            // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
             // (sanitized original) has no backend path, so it is never remapped.
             let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, inherited);
             let child = match backend_path.as_deref() {
@@ -126,8 +120,8 @@ fn spawn_over(
                 None => r?,
             };
             let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
-            // The child already carries the report, so a failed password write's cleanup kill()
-            // maps EPERM to `Unkillable`.
+            // The child already carries the report, so a failed password write's teardown words a
+            // front's refused kill as `Unkillable`.
             return finish_elevated(child, written);
         }
         #[cfg(not(any(unix, windows)))]
@@ -154,427 +148,20 @@ fn spawn_over(
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
 ///
-/// On a failed write, do NOT orphan the running elevated child: kill its tree through its
-/// containment when it has one, so a descendant forked before the failure dies too, then kill
-/// and reap the root by its own handle, folding both outcomes into the error.
-///
-/// The reap follows the ROOT's kill alone. A tree kill can fail (a setuid member refusing the
-/// signal) while the root dies, and a killed root must be waited for, or it stays a zombie. A
-/// failed root kill (e.g. `Unkillable`) cannot be waited for, so it gets a non-blocking
-/// `try_wait`. A root that look finds running, or cannot look at, is handed back to the caller in
-/// the error (an `Unreaped`), and the note says so. A root already reaped (`Sent::Gone`) is
-/// neither waited on nor `try_wait`ed, and is reported as "could not be terminated (it was already
-/// reaped)".
-///
-/// A reaped root's number may name another process by now, so the tree kill is skipped when it
-/// would name the tree by that number (a process group, a ppid walk), and the note says so. On Linux
-/// 6.9+ the root's pidfd decides a process group instead: it is killed while it has a member. The
-/// decision is one look at the root; each send by the group's number then checks the root again, as
-/// for [`Child::kill_tree`].
-///
-/// A live front outside a cgroup (see [`Child::kill`]) is signalled by neither kill: the root's
-/// kill is the typed `Unkillable`, and the note says so. A front that had already exited is reaped,
-/// and the note says it had exited. A front in a cgroup is ended by the tree's cgroup kill alone,
-/// read after it. The front's gate is decided once, before both kills.
+/// On a failed write the child is torn down ([`Child::tear_down_refused_commit`]), a
+/// `kill_on_drop(false)` child too, since the spawn never committed. The write's failure is the error's
+/// cause.
 ///
 /// The backend has run by now, so the program may have started: a backend that needed no password
 /// runs it without reading one.
-///
-/// A root whose handle could not say whether it is reaped (`RootState::Unknown`) is killed through
-/// its handle like any other, and the tree kills named by its number are skipped, as for a reaped
-/// root. A root this process does not pin (`RootState::Unpinned`, macOS) is left alone: neither
-/// signalled nor waited on, and the error says so; its fate is `Gone`. The event
-/// warns once: the unsettled root, a failed reap and any other leftover share one record, labelled
-/// `finish_elevated`.
-///
-/// A root the cleanup did not show collected ([`TeardownOutcome::uncollected`]) is handed back in
-/// the error (an `Unreaped`) and the handle is disarmed, so its drop, which would make a tree kill
-/// the cleanup's failed one left undone, does not run. After a tree kill that did not settle the
-/// tree (it failed, or was skipped) the cleanup makes that drop's tree kill itself, early, and the
-/// warn and the error say how it went (a skipped kill is not one that worked); principle 3 in
-/// `docs/principles.md` says why that is the one early second write. The handle is also disarmed
-/// once the tree is settled: killed, not for the cleanup to kill, or deliberately left alone (a
-/// reaped or unpinned root). A tree that could not be vouched for (a walk saw the root running, and
-/// its end came after) is no failed kill: no tree kill is made early for it, the cleanup's one
-/// report says so, and the handle is disarmed. An early tree kill that itself ends unvouched is
-/// reported the same way, after the first failure. Only a failed tree kill with a root not handed
-/// back leaves the handle armed; its drop then makes its tree kill and does not warn of the event a
-/// second time.
 #[cfg(unix)]
-pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> Result<Child, SpawnFailure> {
-    use crate::containment::dispatch::{SettleOutcome, TreeKillOutcome};
-    use crate::elevation::front::{AloneStep, KillNeed, KillRootOutcome, RootStep};
-
+pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Result<Child, SpawnFailure> {
     let Err(write_err) = written else {
         return Ok(child);
     };
-    // The rule's refusal answers for a live front outside a cgroup. A front in a cgroup is left to
-    // the tree's kill and read once after it: a killed front can read as neither exited nor in its
-    // cgroup between leaving the member list and becoming a zombie.
-    let read_view = || {
-        crate::containment::DropView::read(
-            crate::containment::dispatch::TeardownCaller::FinishElevated,
-            child.pid(),
-            child.id,
-            &child.proc,
-            &child.tree,
-        )
-    };
-    let kill_tree = |view: &mut crate::containment::DropView, need: KillNeed| {
-        let root_handle = child.proc.hold(child.pid()).gated(need);
-        // The cleanup sends only: its waits are the root's and the leaf's own.
-        let kill = {
-            let seen = crate::containment::Seen::new(&root_handle, view.look());
-            child.tree.send_kill(Some(&seen))
-        };
-        if let Some(skip) = kill.skipped() {
-            view.take_skip(skip);
-        }
-        kill
-    };
-    let kill_tree_once = |need: KillNeed| {
-        // One look, shared by both tree kills.
-        let mut view = read_view();
-        let mut skipped = None;
-        let tree = child.containment().can_teardown().then(|| {
-            let kill = kill_tree(&mut view, need);
-            skipped = kill.skip_note(&view);
-            kill
-        });
-        (view, tree, skipped)
-    };
-    let killed = child.proc.kill_root(
-        Some(&child.tree),
-        |_| {
-            let torn = kill_tree_once(KillNeed::ThenRoot);
-            if torn.1.as_ref().is_some_and(TreeKillOutcome::completed) {
-                AloneStep::Killed {
-                    result: Ok(()),
-                    carry: torn,
-                }
-            } else {
-                AloneStep::NotKilled(torn)
-            }
-        },
-        |need| {
-            let (view, tree, skipped) = kill_tree_once(need);
-            // A root launchd holds is sent nothing.
-            if view.unpinned_root() {
-                RootStep::Answered((view, tree, skipped))
-            } else {
-                RootStep::ThenRoot((view, tree, skipped, need == KillNeed::Exited))
-            }
-        },
-    );
-    // `root`: the root's answer; `None`: the root is one launchd holds, and nothing was sent to it.
-    let (view, tree, skipped, exited_front, root) = match killed {
-        KillRootOutcome::Refused(refusal) => (read_view(), None, None, false, Some(Err(refusal))),
-        // The cgroup kill alone ended the front, or did not.
-        KillRootOutcome::Contained {
-            reached,
-            carry: (view, tree, skipped),
-        } => (
-            view,
-            tree,
-            skipped,
-            false,
-            Some(reached.map(|()| crate::signal::Sent::Delivered)),
-        ),
-        KillRootOutcome::Root {
-            sent,
-            carry: (view, tree, skipped, exited_front),
-        } => (view, tree, skipped, exited_front, Some(sent)),
-        KillRootOutcome::Answered((view, tree, skipped)) => (view, tree, skipped, false, None),
-    };
-    let mut report = crate::child::drop_report::DropReport::new(&view);
-    let tree_failure = tree.as_ref().and_then(TreeKillOutcome::incomplete);
-    let pid = child.pid();
-    // A root launchd holds is left alone, whatever the rule answered.
-    let (root_note, torn) = if let Some(root) = root.filter(|_| !view.unpinned_root()) {
-        match root {
-            Ok(crate::signal::Sent::Gone) if exited_front => (
-                "the elevated child had already exited, and was reaped by someone else".to_string(),
-                Remains::collected(ChildFate::Gone),
-            ),
-            Ok(crate::signal::Sent::Gone) => (
-                "the elevated child could not be terminated (it was already reaped)".to_string(),
-                Remains::collected(ChildFate::Gone),
-            ),
-            Ok(crate::signal::Sent::Delivered | crate::signal::Sent::Exited) => {
-                #[cfg(test)]
-                fault::run_between_kill_and_wait();
-                let settlement = Settlement::new(wait_killed_elevated(&child), true);
-                #[cfg(test)]
-                if let Some(status) = settlement.status() {
-                    fault::record_teardown_reap(pid, status);
-                }
-                let (note, torn) = root_after_a_delivered_kill(pid, child.id(), exited_front, &settlement);
-                (note, report.fold_clause(torn))
-            }
-            Err(e) => {
-                #[cfg(test)]
-                fault::run_between_kill_and_wait();
-                // The refusal is the teardown's failure (`torn.failures`), not the note's words.
-                let note = "the elevated child could not be terminated".to_owned();
-                // The non-blocking look reaps a child that has exited by now.
-                let looked = child.proc.look_after_refused_kill(child.id(), e, Disposition::HandBack);
-                (
-                    root_after_a_refused_kill(note, looked.refused_look()),
-                    report.fold_clause(looked),
-                )
-            }
-        }
-    } else {
-        // Nothing was signalled.
-        let fate = crate::os_process::child::Foreign::Gone.fate(false);
-        (
-            format!(
-                "the elevated child was left alone, neither signalled nor waited on: {}",
-                view.why_number_untrusted()
-            ),
-            Remains::collected(fate),
-        )
-    };
-    // A root not shown collected is the caller's: it is disarmed, and handed back in the error.
-    let hands_back = Disposition::HandBack.hands_back(&torn);
-    let fate = torn.fate;
-    // What failed in the root's teardown: the refused kill, the failed wait.
-    let root_failures = torn.failures;
-    // After the root's kill, which settles a walk that left only the root.
-    let tree = tree.map(|kill| child.tree.settle(kill, fate.not_running()).answer.map_err(Arc::new));
-    // The tree is settled when no kill of it is left to try, or it was deliberately left alone because
-    // the root is reaped or unpinned.
-    let tree_settled = !tree_needs_another_kill(&tree) || (skipped.is_some() && view.leaves_root_alone());
-    let unvouched = matches!(tree, Some(Ok(SettleOutcome::Unvouched { .. })));
-    // An unvouched tree disarms the handle on the strength of the root's end (or of its being the
-    // caller's): nothing is left for the drop to kill.
-    debug_assert!(
-        !unvouched || hands_back || fate.not_running(),
-        "an unvouched tree leaves the handle disarmed only over a root that ended or went to the caller: {fate:?}"
-    );
-    let subject = child.tree.teardown_subject();
-    // What failed in the tree's teardown, as the error's cleanup: the notes say what was done.
-    let mut tree_failures: Vec<Arc<Error>> = tree
-        .iter()
-        .filter_map(|answer| answer.as_ref().err().cloned())
-        .collect();
-    // The failure of the tree kill made early, after the root's teardown.
-    let mut early_failures: Vec<Arc<Error>> = Vec::new();
-    let (mut tree_note, tree_warn) = report_tree_teardown(tree, &subject);
-    report.tree = tree_warn;
-    if let Some(note) = skipped {
-        tree_note.push_str(&format!("; its contained tree was not killed: {note}"));
-    }
-    // A handed-back root takes the drop, which makes the tree kill, with it: that kill is made here,
-    // early. The one warn and the error's note say how it went.
-    if hands_back && !tree_settled {
-        // A copy: the report is worded from the first attempt's view.
-        let need = if exited_front {
-            KillNeed::Exited
-        } else {
-            KillNeed::ThenRoot
-        };
-        let early = kill_tree(&mut view.clone(), need);
-        // What the early tree kill adds to the first attempt's report, and the outcome that report is
-        // built from.
-        let more = match child.tree.settle(early, fate.not_running()).answer.map_err(Arc::new) {
-            // A skip kills nothing: the notes of the first attempt stand.
-            Ok(SettleOutcome::Skipped { .. }) => None,
-            Ok(SettleOutcome::Killed) => {
-                tree_note.clear();
-                // The tree was killed after all: its first failure is not the error's.
-                tree_failures.clear();
-                report.tree = tree_failure.as_ref().map(|first| {
-                    format!(
-                        "tree teardown after a failed password write needed the drop's tree kill, made early \
-                         ({subject}): the cleanup's kill failed: {first}"
-                    )
-                });
-                None
-            }
-            // The early tree kill is the cleanup's last word on the tree: unvouched, it is reported
-            // as such.
-            Ok(outcome @ SettleOutcome::Unvouched { kind }) => {
-                let added = format!("; on the drop's tree kill, made early, {}", kind.unvouched_text());
-                Some((added.clone(), added, Ok(outcome)))
-            }
-            Err(again) => {
-                let added_warned = format!(
-                    "; the drop's tree kill, made early, failed too ({})",
-                    crate::error::Report(&*again)
-                );
-                // Its failure is the cleanup's entry after the first's: the note says nothing of it.
-                early_failures.push(Arc::clone(&again));
-                Some((String::new(), added_warned, Err(again)))
-            }
-        };
-        if let Some((added, added_warned, again)) = more {
-            tree_note.push_str(&added);
-            match report.tree.as_mut() {
-                Some(warn) => warn.push_str(&added_warned),
-                None => report.tree = report_tree_teardown(Some(again), &subject).1,
-            }
-        }
-    }
-    let warned = report.emit(&[]);
-    let root_note = if hands_back {
-        format!("{root_note}{}", Disposition::HandBack.suffix(true))
-    } else {
-        root_note
-    };
-    if hands_back || tree_settled {
-        child.kill_on_drop = false;
-    }
-    // The drop, armed or not, need not warn of what the cleanup warned of again.
-    child.reported = warned;
     let behind_front = child.proc.tracked_kind().front().is_some();
-    let unreaped = hands_back.then(|| child.into_unreaped());
-    // The password write's failure is the cause, with what the cleanup did in the `detail`. What failed
-    // in the cleanup is beside it, in the order it happened: the tree's first kill, the root's refused
-    // kill or failed wait, then the tree's kill made early.
-    let cleanup = Failures::merged(
-        Failures::merged(Failures::collect(tree_failures), root_failures),
-        Failures::collect(early_failures),
-    );
-    Err(failed_after_the_spawn(
-        write_err,
-        Torn {
-            fate,
-            unreaped,
-            cleanup,
-        },
-        behind_front,
-    )
-    .with_detail(Some(format!("{root_note}{tree_note}"))))
-}
-
-/// What [`finish_elevated`] says of a root its delivered kill reached, once the wait for it ended as
-/// `settlement` states: the note for the error, and the outcome, whose `clause` is the cleanup's.
-/// `exited_front`: the root had exited before the kill.
-#[cfg(unix)]
-fn root_after_a_delivered_kill(
-    pid: u32,
-    id: Option<ProcessId>,
-    exited_front: bool,
-    settlement: &Settlement,
-) -> (String, TeardownOutcome) {
-    let subject = if exited_front {
-        format!("the elevated child pid {pid} (it had already exited)")
-    } else {
-        format!("the elevated child pid {pid}")
-    };
-    // The error says it as the warn does, less where the root goes: its note says that. A root whose
-    // status was read has its own phrase.
-    let note = if settlement.status().is_some() {
-        if exited_front {
-            "the elevated child had already exited, and was reaped".to_string()
-        } else {
-            "the elevated child was terminated".to_string()
-        }
-    } else {
-        settlement.wording(&subject, None, None).text().to_owned()
-    };
-    let torn = TeardownOutcome::of_settlement(settlement, id, &subject, None, Disposition::HandBack);
-    (note, torn)
-}
-
-/// What [`finish_elevated`] says of a root whose kill was refused, which `refusal` states, once the
-/// one look at it ended as `looked` says (`None`: it did not end). A root the look found exited is said
-/// as the look showed it; another answer is worded as [`Settlement::wording`] words it,
-/// after the refusal; a root still running is the refusal alone. The note says where the root goes:
-/// the clause does not.
-#[cfg(unix)]
-fn root_after_a_refused_kill(refusal: String, looked: Option<&Settlement>) -> String {
-    match looked {
-        Some(settlement) if matches!(settlement.fate(None), ChildFate::Reaped) => {
-            format!("{refusal}: it has exited, and was reaped")
-        }
-        Some(settlement) => settlement.wording(&refusal, None, None).text().to_owned(),
-        None => refusal,
-    }
-}
-
-/// The wait for the root after its kill, which a test can force to fail. The forced failure still
-/// REAPS first, so the test that asks for it leaks nothing. It warns once past the spawn's
-/// threshold ([`SpawnPolicy::teardown_warn_after`]).
-#[cfg(unix)]
-fn wait_killed_elevated(child: &Child) -> Result<ChildWaitOutcome, Error> {
-    let waited = wait_to_exit(
-        &child.proc,
-        crate::wait::teardown_warn::Due::in_(child.policy.teardown_warn_after),
-    );
-    #[cfg(test)]
-    if let Some(marker) = fault::take_force_reap_failure() {
-        return waited.and(Err(Error::Io(std::io::Error::other(marker))));
-    }
-    waited
-}
-
-/// The head of the `warn` line [`report_tree_teardown`] logs.
-#[cfg(unix)]
-pub(crate) const TREE_TEARDOWN_WARN: &str = "tree teardown after a failed password write failed";
-
-/// The marker of the warning about `leaf_path`'s tree teardown: unique to that leaf, so a twin
-/// test running in parallel (same message text) is never miscounted.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn teardown_warn_marker(leaf_path: &std::path::Path) -> String {
-    format!("{TREE_TEARDOWN_WARN} (cgroup leaf {})", leaf_path.display())
-}
-
-/// Report a failed password write's tree teardown, for both `finish_elevated` variants: the note
-/// for the error's `detail`, and the text the cleanup's one `warn` carries (the tree and the root
-/// are one event). `subject` names the tree, because not every report carries a kill's error (see
-/// `Tree::teardown_subject`).
-///
-/// `None`: no tree kill was tried, as the containment cannot tear one down. `Some(Ok(Killed))`: the
-/// tree was killed. `Some(Ok(Skipped))`: a kill that killed nothing; its skip note says so (the
-/// caller's). None of these is reported here. `Some(Ok(Unvouched { kind }))`: reported as `kind` says.
-#[cfg(unix)]
-pub(crate) fn report_tree_teardown(
-    tree: Option<Result<crate::containment::dispatch::SettleOutcome, Arc<Error>>>,
-    subject: &dyn std::fmt::Display,
-) -> (String, Option<String>) {
-    use crate::containment::dispatch::SettleOutcome;
-
-    match tree {
-        // The failure is the error's `cleanup`, whose entry names the kill that failed: the note adds
-        // nothing, and the warn carries the failure's whole chain.
-        Some(Err(e)) => {
-            let report = crate::error::Report(&*e).to_string();
-            (String::new(), Some(tree_teardown_warn(subject, &report)))
-        }
-        Some(Ok(SettleOutcome::Unvouched { kind })) => {
-            let text = kind.unvouched_text();
-            (
-                format!("; {text} ({subject})"),
-                Some(tree_teardown_warn(subject, &text)),
-            )
-        }
-        None | Some(Ok(SettleOutcome::Killed | SettleOutcome::Skipped { .. })) => (String::new(), None),
-    }
-}
-
-/// Whether a failed spawn's cleanup, after the tree kill it tried (`None`: none was), has another to
-/// try, for both `finish_elevated` variants. Not when the tree was killed, and not when it cannot be
-/// vouched for: that is no failed kill, a kill of it again could not change it, and the cleanup says so
-/// once. A kill that left members, or was skipped and killed nothing, has another to try.
-#[cfg(unix)]
-pub(crate) fn tree_needs_another_kill(
-    tree: &Option<Result<crate::containment::dispatch::SettleOutcome, Arc<Error>>>,
-) -> bool {
-    use crate::containment::dispatch::SettleOutcome;
-
-    !matches!(
-        tree,
-        None | Some(Ok(SettleOutcome::Killed | SettleOutcome::Unvouched { .. }))
-    )
-}
-
-/// The text of the cleanup's `warn` about the tree's teardown: `said`, about `subject`, under
-/// [`TREE_TEARDOWN_WARN`].
-#[cfg(unix)]
-pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std::fmt::Display) -> String {
-    format!("{TREE_TEARDOWN_WARN} ({subject}): {said}")
+    let torn = child.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FinishElevated);
+    Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
 /// The one authority for Windows backend routing: does `cmd` go to the raw `CreateProcessW`
@@ -584,7 +171,7 @@ pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std
 /// A `close_fds()` command routes to raw too: std's `CreateProcessW` passes every inheritable
 /// handle, and only the raw backend hands the child just the handles it lists.
 ///
-/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.fds()`; after the take the
+/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.get_fds()`; after the take the
 /// map is empty and the fd term silently evaluates false.
 ///
 /// Pinned by `spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`,
@@ -592,15 +179,15 @@ pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std
 /// argv legs (an argv-only command reports the same `argv[0]` whichever backend spawned it).
 #[cfg(windows)]
 pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
-    refused_with_elevation(cmd) || cmd.closes_fds()
+    refused_with_elevation(cmd) || cmd.get_close_fds()
 }
 
 /// Whether `cmd` asks for what the Windows elevation refuses, so that no command with an elevation
 /// report does: `executable()` (`elevated_argv`) or a descriptor >= 3 (`reject_unsupported_config`).
-/// It reads `cmd.fds()`, as [`routes_to_raw_backend`] does: call it before the take.
+/// It reads `cmd.get_fds()`, as [`routes_to_raw_backend`] does: call it before the take.
 #[cfg(windows)]
 fn refused_with_elevation(cmd: &Command) -> bool {
-    cmd.executable_path().is_some() || cmd.fds().keys().any(|slot| slot.raw() >= 3)
+    cmd.get_executable().is_some() || cmd.get_fds().any(|(slot, _)| slot.raw() >= 3)
 }
 
 /// The non-elevated spawn core: resolve stdio, wire program/args, spawn, attach,
@@ -649,9 +236,9 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     kernel: K,
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
-    debug_assert!(!cmd.elevation_request().enabled, "a held spawn is never elevated");
+    debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     let elevation = cmd.elevation_report().cloned();
     spawn_reported(
         cmd,
@@ -739,6 +326,7 @@ fn spawn_reported<S: Start>(
     if let Some(report) = elevation.as_ref().filter(|_| refused_with_elevation(cmd)) {
         unreachable!("an elevated command with fd >= 3 or `executable()`, which elevation refuses ({report:?})");
     }
+    // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
 
     // Windows routing. The raw `CreateProcessW` backend owns the cases std cannot
@@ -761,7 +349,7 @@ fn spawn_reported<S: Start>(
         // with nothing to tear down.
         let exec = invocation(cmd)
             .not_started()?
-            .find(&env, cmd.lookup_policy())
+            .find(&env, cmd.get_on_lookup_error())
             .not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
@@ -769,7 +357,7 @@ fn spawn_reported<S: Start>(
         exec
     };
     #[cfg(target_os = "macos")]
-    if cmd.closes_fds() {
+    if cmd.get_close_fds() {
         steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
     }
     #[cfg(target_os = "macos")]
@@ -845,7 +433,7 @@ fn spawn_reported<S: Start>(
     let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
-        if cmd.closes_fds() {
+        if cmd.get_close_fds() {
             // Off the numbers of the fd map, which `steps` holds by now: a hold lists through this
             // `/proc` after the map.
             let listing = in_child::FdListing::open(&*kernel, &steps.mapped_fds());
@@ -895,7 +483,7 @@ fn spawn_reported<S: Start>(
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
         // Before `prepare`, which mutates this process.
-        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.flags_request().new_console).not_started()?;
+        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.get_new_console()).not_started()?;
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
@@ -1036,33 +624,19 @@ fn spawn_reported<S: Start>(
                     Some(failure) => failure.cause,
                     None => spawn_identity_error(other, cause),
                 };
-                drop(prepared);
-                let torn = held_teardown::tear_down_unexecuted(
-                    owned,
-                    None,
-                    held_teardown::unexecuted_past(None),
-                    policy,
-                    &mut why,
-                );
+                owe_failed_kills(prepared.tear_down_leaf().as_ref(), &mut why);
+                let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
             let _ = never_ran;
-            // Linux, where `PIDFD_SIGNAL_PROCESS_GROUP` is not answered as a kernel without it (before 6.9,
-            // or a filter on this thread): the group the root may have left members in, whoever reaped the root.
+            // The containment goes first, whoever reaped the root: the teardown below waits for a contained
+            // front that the leaf's kill reached, and says what became of it.
             #[cfg(target_os = "linux")]
-            let group_kill_failure = if front.is_none() {
-                kill_group_before_teardown(&prepared, handle, &mut why)
-            } else {
-                None
-            };
-            // A front's containment goes first: a cgroup leaf's drop kills it, so the teardown below
-            // waits for a contained front that kill reached, and says what became of it.
+            let failed_kills = prepared.tear_down(handle);
             #[cfg(target_os = "linux")]
-            if front.is_some() {
-                drop(prepared);
-            }
+            owe_failed_kills(failed_kills.as_ref(), &mut why);
             #[cfg(target_os = "macos")]
             if front.is_none() {
                 note_group_left_running(&prepared, pid, &mut why);
@@ -1090,9 +664,9 @@ fn spawn_reported<S: Start>(
                 &mut why,
             );
             let failure = SpawnFailure::started(error, child_fate, unreaped).with_detail(detail);
-            // The group's refused kill came before the teardown's failures.
+            // The containment's kills came before the teardown's.
             #[cfg(target_os = "linux")]
-            let failure = failure.with_cleanup(group_kill_failure);
+            let failure = failure.with_cleanup(failed_kills);
             return Err(failure.with_cleanup(cleanup));
         }
     };
@@ -1120,13 +694,6 @@ fn spawn_reported<S: Start>(
             } else {
                 failure
             };
-            // A failed look at the pidfd may have left the wait on it failing too.
-            #[cfg(target_os = "linux")]
-            let unexecuted = if failure.pidfd_unlooked {
-                crate::child::owned::teardown::Past::WaitMayFail
-            } else {
-                held_teardown::unexecuted_past(id_read)
-            };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -1139,11 +706,6 @@ fn spawn_reported<S: Start>(
                 owned,
                 id_read,
                 failure,
-                #[cfg(target_os = "linux")]
-                unexecuted,
-                // A macOS attach proves nothing of the program: it is never an unexecuted one.
-                #[cfg(target_os = "macos")]
-                crate::child::owned::teardown::Past::WaitMayFail,
                 policy,
                 &mut why,
                 |owned, why| {
@@ -1192,16 +754,23 @@ fn unreleased(
     failure: crate::containment::dispatch::AttachFailure,
     why: &mut Diagnosis,
 ) -> crate::containment::dispatch::AttachFailure {
-    for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
-        why.add(format_args!(
-            "the attach's cleanup failed: {report}",
-            report = crate::error::Report(failed.as_ref())
-        ));
-    }
+    owe_failed_kills(failure.cleanup.as_ref(), why);
     crate::containment::dispatch::AttachFailure {
         not_started: true,
         cleanup: None,
         ..failure
+    }
+}
+
+/// Linux: owes `why`, the failed spawn's one warn, each kill of the spawn's containment that `failed`
+/// ([`Prepared::tear_down`](crate::containment::Prepared::tear_down)).
+#[cfg(target_os = "linux")]
+fn owe_failed_kills(failed: Option<&Failures>, why: &mut Diagnosis) {
+    for failure in failed.into_iter().flat_map(|failures| failures.iter()) {
+        why.add(format_args!(
+            "a kill of the spawn's tree failed, so its members may be left running: {report}",
+            report = crate::error::Report(failure.as_ref())
+        ));
     }
 }
 
@@ -1550,12 +1119,10 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation(cmd)?;
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
-    let invocation = invocation.find(env, cmd.lookup_policy())?;
+    let invocation = invocation.find(env, cmd.get_on_lookup_error())?;
     // As on the raw backend, a program refused on its shape is named before a refused directory.
     #[cfg(windows)]
-    if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
-        return Err(refused);
-    }
+    crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
@@ -1650,15 +1217,15 @@ struct Resolved {
 fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
     let as_given = |exe: Option<&std::path::Path>| Resolved {
         program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
         #[cfg(unix)]
         enter: false,
         #[cfg(unix)]
         searched: true,
     };
     #[cfg(unix)]
-    if let Some(crate::command::ExecutableSpec::Exact(p)) = cmd.executable_spec() {
-        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.cwd())?;
+    if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
+        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.get_current_dir())?;
         return Ok(Resolved {
             program: a.program.into_os_string(),
             cwd: a.cwd,
@@ -1666,7 +1233,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
             searched: false,
         });
     }
-    Ok(as_given(cmd.executable_path()))
+    Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
 }
 
 // Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
@@ -1677,7 +1244,7 @@ fn resolve_program_argv<'a>(
     cmd: &'a Command,
     argv: &'a [std::ffi::OsString],
 ) -> Result<(Resolved, &'a [std::ffi::OsString]), Error> {
-    if argv.is_empty() && cmd.executable_path().is_none() {
+    if argv.is_empty() && cmd.get_executable().is_none() {
         return Err(Error::Io(std::io::Error::other("empty argv")));
     }
     let fallback = if argv.is_empty() {
@@ -1748,9 +1315,9 @@ impl Invocation {
 /// `<string-with-nul>` sentinel, so reading it back would hide the exact token the gate exists to judge
 /// (and would make this verdict differ by platform for reasons unrelated to Windows).
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
-    let invocation = match cmd.input() {
-        CommandInput::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
-        CommandInput::Argv(argv) => {
+    let invocation = match cmd.get_arguments() {
+        Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
+        Arguments::Argv(argv) => {
             let (
                 Resolved {
                     program,
@@ -1765,9 +1332,9 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
             Invocation {
                 program,
                 #[cfg(unix)]
-                arg0: cmd.executable_path().map(|exe| {
+                arg0: cmd.get_executable().map(|exe| {
                     argv.first()
-                        .map_or(exe.as_os_str(), std::ffi::OsString::as_os_str)
+                        .map_or(exe.path().as_os_str(), std::ffi::OsString::as_os_str)
                         .to_owned()
                 }),
                 args: rest.to_vec(),
@@ -1780,14 +1347,14 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 searched,
             }
         }
-        CommandInput::CommandLine(line) => invocation_of_commandline(cmd, line)?,
+        Arguments::CommandLine(line) => invocation_of_commandline(cmd, line)?,
     };
     reject_batch_path(std::path::Path::new(&invocation.program))?;
     Ok(invocation)
 }
 
 #[cfg(unix)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let words = crate::quote::posix::split(line.as_bytes())?;
@@ -1805,7 +1372,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
     } = resolve_program(cmd, argv[0].clone())?;
     // When executable() overrides the loaded file, argv[0] from the command
     // line is the user's intended name.
-    let arg0 = cmd.executable_path().map(|_| argv[0].clone());
+    let arg0 = cmd.get_executable().map(|_| argv[0].clone());
     let args = argv.split_off(1);
     Ok(Invocation {
         program,
@@ -1818,7 +1385,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
 }
 
 #[cfg(windows)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     // Windows is command-line-native. CRITICAL: std::process always PREPENDS a
     // quoted form of the program to lpCommandLine and then appends raw_arg. So
@@ -1837,7 +1404,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
         program: std::ffi::OsString::from_wide(&first),
         args: Vec::new(),
         raw_args: Some(std::ffi::OsString::from_wide(&rest)),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
     })
 }
 
@@ -2526,82 +2093,6 @@ pub(crate) fn settle_before_teardown(
     )
 }
 
-/// Linux: kill the process group of a failed spawn's root before its teardown, as
-/// [`Prepared::kill_group_before_attach`](crate::containment::Prepared::kill_group_before_attach)
-/// decides. A group nothing killed (`PIDFD_SIGNAL_PROCESS_GROUP` answered as a kernel without it, one that could not
-/// be asked, a refused kill) is owed to `why`, the teardown's one warn, which says the group's
-/// members may be left running, and is a failure of the teardown, returned for the error's
-/// `cleanup`. Not for an elevation front, which is sent nothing.
-#[cfg(target_os = "linux")]
-pub(crate) fn kill_group_before_teardown(
-    prepared: &crate::containment::Prepared,
-    child: crate::containment::ChildHandle<'_>,
-    why: &mut Diagnosis,
-) -> Option<Failures> {
-    let unkilled = prepared.kill_group_before_attach(child).err()?;
-    note_refused_group_kill(Some(child.pid), unkilled, false, why);
-    refused_group_kill_failure(child.pid, unkilled)
-}
-
-/// The failure of the process group of the root `pid` that nothing killed, for `unkilled`'s reason.
-#[cfg(target_os = "linux")]
-pub(crate) fn refused_group_kill_failure(
-    pid: u32,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-) -> Option<Failures> {
-    use crate::containment::dispatch::GroupUnkilled;
-    let killing = format!("killing the process group of {}", named(Some(pid)));
-    let failure = match unkilled {
-        GroupUnkilled::NoFlag => std::sync::Arc::new(Error::Unsupported {
-            op: killing,
-            platform: "linux",
-            detail: NO_GROUP_FLAG.to_owned(),
-            source: None,
-        }),
-        GroupUnkilled::Refused(errno) => {
-            Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
-        }
-    };
-    Failures::collect([failure])
-}
-
-/// Why a failed spawn's process group was killed by no one: the group send was answered as a kernel
-/// without the flag.
-#[cfg(target_os = "linux")]
-const NO_GROUP_FLAG: &str = "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
-                             filter on this thread), so nothing was sent to the group, whose number may name \
-                             another group";
-
-/// Owes `why` the process group of `pid`'s root that nothing killed through its pidfd, for
-/// `unkilled`'s reason, which says the group's members may be left running. `reaped`: the root was
-/// already reaped, so it may never have run the program. A std-collected failed exec cannot be told
-/// from a foreign reap (tokio does not report std's failure), so both warn.
-#[cfg(target_os = "linux")]
-pub(crate) fn note_refused_group_kill(
-    pid: Option<u32>,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-    reaped: bool,
-    why: &mut Diagnosis,
-) {
-    use crate::containment::dispatch::GroupUnkilled;
-    let named = named(pid);
-    let reaped = if reaped {
-        "; the child was already reaped, so it may never have run the program"
-    } else {
-        ""
-    };
-    match unkilled {
-        GroupUnkilled::NoFlag => why.add(format!(
-            "members of the process group of {named} may be left running: {NO_GROUP_FLAG}{reaped}"
-        )),
-        GroupUnkilled::Refused(e) => why.add(format!(
-            "spawn teardown could not kill the process group of {named} through its pidfd ({}); its \
-             members may be left running{reaped}",
-            crate::error::Report(&e)
-        )),
-    }
-}
-
 /// macOS: owes `why` that a failed spawn's cleanup sends the process group of the root `pid` nothing,
 /// since macOS has no exact kill of a group, so its members may be left running. Only for a root
 /// whose group is its containment, which is not an elevation front's.
@@ -2647,8 +2138,6 @@ pub(crate) mod fault {
         static FORCE_VANISH: Cell<bool> = const { Cell::new(false) };
         static FORCE_UNKNOWN: Cell<bool> = const { Cell::new(false) };
         static FORCE_ATTACH_FAIL: Cell<bool> = const { Cell::new(false) };
-        #[cfg(unix)]
-        static FORCE_REAP_FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
         static CAPTURED: Cell<Option<crate::identity::Resolved<ProcessId>>> = const { Cell::new(None) };
         static BETWEEN_KILL_AND_WAIT: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static SPAWN_PID: Cell<Option<u32>> = const { Cell::new(None) };
@@ -2687,17 +2176,6 @@ pub(crate) mod fault {
     }
     pub(crate) fn force_attach_failure() -> bool {
         FORCE_ATTACH_FAIL.with(|f| f.get())
-    }
-    /// Make the next teardown reap on this thread fail with `marker` as its error. TAKE semantics:
-    /// the teardown consumes it, and a test that set it asserts it was consumed, so it cannot
-    /// outlive the spawn it was meant for.
-    #[cfg(unix)]
-    pub(crate) fn set_force_reap_failure(marker: &'static str) {
-        FORCE_REAP_FAIL.with(|f| f.set(Some(marker)));
-    }
-    #[cfg(unix)]
-    pub(crate) fn take_force_reap_failure() -> Option<&'static str> {
-        FORCE_REAP_FAIL.with(|f| f.take())
     }
     pub(crate) fn capture(id: crate::identity::Resolved<ProcessId>) {
         CAPTURED.with(|c| c.set(Some(id)));
@@ -3045,7 +2523,7 @@ pub(crate) mod fault {
     }
     impl TeardownBlocker {
         /// The `(pid, status)` of each reap the teardown recorded so far.
-        #[cfg(unix)]
+        #[cfg(all(target_os = "linux", feature = "tokio"))]
         pub(crate) fn recorded(&self) -> Vec<TeardownReap> {
             self.reaps.recorded()
         }
@@ -3186,7 +2664,7 @@ mod parent_std;
 
 #[cfg(test)]
 #[path = "spawn_tests.rs"]
-mod spawn_tests;
+pub(crate) mod spawn_tests;
 
 #[cfg(test)]
 #[path = "spawn/spawn_lock_tests.rs"]
@@ -3219,3 +2697,7 @@ mod held_teardown_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn/identity_group_tests.rs"]
 pub(crate) mod identity_group_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "spawn/unread_placement_tests.rs"]
+mod unread_placement_tests;

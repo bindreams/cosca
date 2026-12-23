@@ -163,11 +163,6 @@ pub struct Child {
     /// What the spawn recorded about the child's console, which the Windows stop functions read.
     #[cfg(windows)]
     pub(crate) console: crate::containment::windows::ConsoleFacts,
-    /// What a failed-spawn cleanup already warned of, so the drop reports a repeat of it at `debug`
-    /// and anything new at `warn`
-    /// ([`DropReport::emit`](crate::child::drop_report::DropReport::emit)).
-    #[cfg(unix)]
-    pub(crate) reported: Vec<crate::child::drop_report::PartKey>,
     /// What the spawn that made this child was told about its teardowns.
     pub(crate) policy: SpawnPolicy,
 }
@@ -216,17 +211,15 @@ impl Child {
             ctrl_proxy,
             #[cfg(windows)]
             console: attachment.console,
-            #[cfg(unix)]
-            reported: Vec::new(),
             policy,
         }
     }
 
-    /// The process handle, borrowed from `self`.
+    /// [`as_handle`](std::os::windows::io::AsHandle::as_handle), raw.
     #[cfg(windows)]
     pub(crate) fn process_handle(&self) -> std::os::windows::io::RawHandle {
-        use std::os::windows::io::AsRawHandle;
-        self.proc.os_handle().as_raw_handle()
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        self.as_handle().as_raw_handle()
     }
 
     /// Commit the spawn: apply `kill_on_drop` to the containment resource (see
@@ -244,7 +237,7 @@ impl Child {
                 Err(refused_commit(
                     refusal,
                     behind_front,
-                    Ok(self.tear_down_refused_commit()),
+                    Ok(self.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)),
                 ))
             }
         }
@@ -257,16 +250,17 @@ impl Child {
         self.tree.honor_kill_on_drop(self.kill_on_drop)
     }
 
-    /// The teardown half of [`commit_kill_on_drop`](Self::commit_kill_on_drop): the still-armed child
-    /// whose disarm was refused is torn down as a failed run's is. This waits for a child the kill
-    /// reached to be reaped.
-    pub(crate) fn tear_down_refused_commit(mut self) -> drop_teardown::Torn {
-        // Armed, whatever the caller asked for: the teardown leaves a `kill_on_drop(false)` child.
+    /// Tears down a child whose spawn did not commit (a refused disarm, see
+    /// [`commit_kill_on_drop`](Self::commit_kill_on_drop), or a failed password write) as a failed run's
+    /// is, whatever `kill_on_drop` says. `caller` leads the warn. Waits for a child the kill reached to be
+    /// reaped.
+    pub(crate) fn tear_down_refused_commit(
+        mut self,
+        caller: crate::containment::dispatch::TeardownCaller,
+    ) -> drop_teardown::Torn {
+        // The teardown leaves a `kill_on_drop(false)` child.
         self.kill_on_drop = true;
-        self.tear_down_or_hand_back(
-            crate::containment::dispatch::TeardownCaller::FailedRun,
-            crate::child::owned::teardown::Disposition::HandBack,
-        )
+        self.tear_down_or_hand_back(caller, crate::child::owned::teardown::Disposition::HandBack)
     }
 
     /// The achieved elevation state, or `None` if elevation was not requested
@@ -276,16 +270,15 @@ impl Child {
     }
 
     /// The tree-teardown mechanism for this child: a nested member reports
-    /// [`Containment::Delegated`], an uncontained child [`Containment::None`]. Use
-    /// [`Containment::can_teardown`] to predict whether `kill_tree`/`terminate_tree`
-    /// act or return `Unsupported`.
+    /// [`Containment::Delegated`], an uncontained child [`Containment::None`]. [`Containment`] says
+    /// which tree calls each variant serves.
     pub fn containment(&self) -> Containment {
         self.tree.containment()
     }
 
     /// The entry check of `kill_tree`, `send_kill_tree`, `terminate_tree(_timeout)` and
-    /// `graceful_shutdown_tree(_timeout)`, sync and async; callees do not re-check. `wait_tree(_timeout)` asks
-    /// whether the tree has a drain edge instead, and does not call this.
+    /// `graceful_shutdown_tree(_timeout)`, sync and async; callees do not re-check. `wait_tree(_timeout)` does
+    /// not call this: its check is [`Tree::require_drain_edge`](crate::containment::Tree::require_drain_edge).
     pub(crate) fn require_contained(&self) -> Result<(), Error> {
         self.tree.require_contained()
     }
@@ -408,18 +401,15 @@ impl Child {
                         walk: None,
                         walk_follows: &|| true,
                     };
-                    AloneStep::<(), std::convert::Infallible>::Killed {
-                        result: self.tree.kill(None, call, KillTree::SendOnly).answer,
-                        carry: (),
-                    }
+                    AloneStep::<std::convert::Infallible>::Killed(self.tree.kill(None, call, KillTree::SendOnly).answer)
                 },
-                |_| RootStep::ThenRoot(()),
+                |_| RootStep::ThenRoot,
             );
             match killed {
                 KillRootOutcome::Refused(refused) => Err(refused),
                 KillRootOutcome::Answered(never) => match never {},
-                KillRootOutcome::Contained { reached, .. } => reached,
-                KillRootOutcome::Root { sent, .. } => sent.map(drop),
+                KillRootOutcome::Contained(reached) => reached,
+                KillRootOutcome::Root(sent) => sent.map(drop),
             }
         }
         // Returns Ok(()) for an already-exited child (std delegates to std::process::Child::kill;
@@ -793,10 +783,19 @@ impl Child {
     /// group to stop. The action is given a [`StopTarget`](crate::StopTarget) that
     /// [covers the tree](crate::StopTarget::covers_tree), and what the call answers is what the action
     /// answers. By default that is `SIGTERM` via `killpg`/cgroup, or `CTRL_BREAK` to the job/console
-    /// group. **Signal-only:** does not wait or reap. Requires an actionable containment mechanism
-    /// (errors `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
-    /// [`Containment::TreeWalk`] says what the signal reaches, and what the call answers for a
-    /// process the walk cannot read.
+    /// group. **Signal-only:** does not wait for the members to exit, and does not reap. Requires an
+    /// actionable containment mechanism (errors `Unsupported` otherwise). Cooperative best-effort: on the
+    /// `TreeWalk` mechanism, [`Containment::TreeWalk`] says what the signal reaches, and what the call
+    /// answers for a process the walk cannot read.
+    ///
+    /// **Linux [`CgroupV2`](Containment::CgroupV2): the call waits for the freeze.** The default freezes the
+    /// tree for its send, and blocks the calling thread, with no bound, until every member is frozen. A
+    /// member in a wait the kernel does not interrupt (such as a FUSE request its own tree serves) holds the
+    /// call until that wait ends; [`terminate_tree_timeout`](Child::terminate_tree_timeout) bounds it. What
+    /// else the freeze cannot do (the calling process in the tree, the calling process ending while it holds
+    /// the freeze, another program writing the leaf's `cgroup.freeze`, credentials that changed after the
+    /// spawn, a thaw the kernel refuses) is listed under "When the freeze cannot do its job" in
+    /// `stop::send_signal`.
     ///
     /// What the rest of this documentation says of "the signal" is what the default action does, and
     /// what `stop::send_signal` does on a tree target with its signal. An
@@ -851,7 +850,8 @@ impl Child {
     /// [`Error::Unassessable`] (it could not be pinned or shown to
     /// be in the leaf: a `hidepid`-hidden member of another user before Linux 6.13 or without a
     /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
-    /// the leaf and pids. [`kill_tree`](Child::kill_tree) still reaches them.
+    /// the leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
+    /// members may have got none. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
     /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: a
     /// process group's member that a Linux host tells nothing of, a root reaped by something else, and a reap between a
@@ -895,7 +895,8 @@ impl Child {
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and what is not covered), of `wait_exit` and of the answers when the
     /// console-event proxy has not answered by then, or the timeout was past before it would be started, holds
-    /// here.
+    /// here. A Linux cgroup tree that has not frozen by then is sent nothing: the default's answer is
+    /// [`Error::TimedOut`], with outcome [`NotSent`](crate::stop::SendOutcome::NotSent).
     ///
     /// # Panics
     ///
@@ -1199,6 +1200,23 @@ impl Drop for Child {
         if self.kill_on_drop {
             _ = self.tear_down(TeardownCaller::Drop, Disposition::Leave);
         }
+    }
+}
+
+/// The child's process handle, to wait on, query or duplicate.
+///
+/// It has every access right, except for a child started through a UAC prompt: that handle has only
+/// the access Windows granted.
+///
+/// The child stays cosca's. A wait on the handle takes nothing from [`wait`](Child::wait), which
+/// still reads the exit status, and the drop still tears the child down as
+/// [`kill_on_drop`](Command::kill_on_drop) says. To put a child in a job of your own
+/// ([`Job::assign`](crate::Job::assign)), take the handle from its [`SuspendedChild`]: a job holds
+/// none of the descendants a running child already has.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Child {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.proc.os_handle()
     }
 }
 

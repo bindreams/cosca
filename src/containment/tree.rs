@@ -3,7 +3,7 @@
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
 use crate::containment::dispatch::{
-    Keeping, KillClaim, Settled, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
+    Keeping, KillClaim, KillReport, Settled, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
 };
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
@@ -129,24 +129,15 @@ impl Tree {
     /// Guard for the `_tree` operations (single-sourced with the async `Child`): they act on the
     /// containment group's teardown mechanism, so a child that holds none has no tree to act on.
     pub(crate) fn require_contained(&self) -> Result<(), Error> {
-        let contained = !self.released && matches!(self.holder, Holder::Contained(_));
-        if !self.released {
-            debug_assert_eq!(
-                self.containment().can_teardown(),
-                contained,
-                "`can_teardown` disagrees with the holder of {:?}",
-                self.containment()
-            );
-        }
-        if contained {
+        if !self.released && matches!(self.holder, Holder::Contained(_)) {
             return Ok(());
         }
         Err(Error::Unsupported {
-            op: "tree teardown (kill_tree / terminate_tree)".into(),
+            op: "a call on the process tree (kill_tree / terminate_tree / wait_tree)".into(),
             platform: std::env::consts::OS,
-            detail: "this child holds no actionable tree-teardown mechanism (uncontained, \
-                     or a nested member of an ancestor's containment group). Use kill() for a \
-                     lone process, or tear down the tree via the outermost .contain()ed handle."
+            detail: "this child holds no tree of its own (uncontained, or a nested member of an \
+                     ancestor's containment group). Use kill() and wait() for the child alone, or \
+                     make the call on the outermost .contain()ed handle."
                 .into(),
             source: None,
         })
@@ -157,23 +148,25 @@ impl Tree {
     /// "has the whole tree exited" without polling. `None` for everything else (an uncontained child,
     /// a nested `Delegated` member, or a teardown-only mechanism like a process group or a walk).
     pub(crate) fn drain_edge(&self) -> Option<DrainEdge<'_>> {
-        let edge = match &self.holder {
+        match &self.holder {
             Holder::Contained(mechanism) if !self.released => mechanism.drain_edge(),
             Holder::Contained(_) | Holder::None | Holder::Delegated => None,
-        };
-        if !self.released {
-            debug_assert_eq!(
-                self.containment().can_observe_drain(),
-                edge.is_some(),
-                "`can_observe_drain` disagrees with the drain edge of {:?}",
-                self.containment()
-            );
         }
-        edge
     }
 
-    /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers.
+    /// Linux: [`Contains::tree_freezer`] of the mechanism; `None` also for a released tree.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tree_freezer(&self) -> Option<crate::containment::TreeFreezer<'_>> {
+        match &self.holder {
+            Holder::Contained(mechanism) if !self.released => mechanism.tree_freezer(),
+            Holder::Contained(_) | Holder::None | Holder::Delegated => None,
+        }
+    }
+
+    /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers:
+    /// [`require_contained`](Self::require_contained)'s for a tree with no containment.
     pub(crate) fn require_drain_edge(&self) -> Result<DrainEdge<'_>, Error> {
+        self.require_contained()?;
         self.drain_edge().ok_or_else(|| Error::Unsupported {
             op: "wait for the contained tree to drain (wait_tree / wait_tree_timeout)".into(),
             platform: std::env::consts::OS,
@@ -244,12 +237,12 @@ impl Tree {
                 };
             }
         };
-        let (outcome, mut killed) = match wait {
+        let (report, mut killed) = match wait {
             KillTree::Waiting => mechanism.kill(root),
             KillTree::SendOnly => mechanism.send_kill(root),
         }
         .split_unrooted();
-        if matches!(outcome, TreeKillOutcome::Ran(_)) {
+        if matches!(report.outcome, TreeKillOutcome::Ran(_)) {
             let unidentified = killed.members().iter().any(|member| member.identity().is_none());
             let record = unidentified.then(UnidentifiedKill::default);
             if let Some(record) = &record {
@@ -258,7 +251,9 @@ impl Tree {
             self.killed.record_unidentified(&claimed, record);
         }
         // A later kill of the tree waits for what this one reached wherever the tree's edge does not prove
-        // it gone: no edge, or an advisory one. One that kills again waits for what the earlier kills reached too.
+        // it gone: no edge, or an advisory one. One that kills again waits for what the earlier kills reached too,
+        // which joins the wait once this kill's own reach is recorded. The settlement reads what this kill handled
+        // from its report, never from the wait.
         if !mechanism.drain_edge().is_some_and(|edge| edge.proves_exit()) {
             let earlier = match wait {
                 KillTree::Waiting => self.killed.reached(),
@@ -268,9 +263,9 @@ impl Tree {
                 .record_reached(killed.members().iter().filter_map(|member| member.identity()));
             killed.reaching(earlier);
         }
-        let outcome = outcome.in_call(call.walk);
+        let report = report.in_call(call.walk);
         // A walk not made keeps what it would reach for a walk from the root, where one can follow.
-        let unwalked = matches!(outcome, TreeKillOutcome::Unwalked(_));
+        let unwalked = matches!(report.outcome, TreeKillOutcome::Unwalked(_));
         let keeping = if unwalked && (call.walk_follows)() {
             Keeping::ForWalkFromRunningRoot
         } else {
@@ -278,7 +273,7 @@ impl Tree {
         };
         let landed = killed.root_reach() == crate::containment::RootReach::Reached;
         let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));
-        let root_kill = match &outcome {
+        let root_kill = match &report.outcome {
             // A skip leaves the root to its handle where the handle reaches it exactly: always when the
             // skip says so, else only where no walk follows and the mechanism did not reach the root.
             #[cfg(unix)]
@@ -289,7 +284,7 @@ impl Tree {
             }
             TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_) if keeping == Keeping::Nothing => {
                 // A walk that found no root saw its exit.
-                send(matches!(outcome, TreeKillOutcome::NoRoot(..)))
+                send(matches!(report.outcome, TreeKillOutcome::NoRoot(..)))
             }
             _ => None,
         };
@@ -300,22 +295,28 @@ impl Tree {
         let root_killed = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Delivered))));
         #[cfg(unix)]
         let mut skipped = None;
-        let settled = match (outcome, root_kill) {
+        let settled = match (report, root_kill) {
             #[cfg(unix)]
-            (TreeKillOutcome::Skipped(skip), root_kill) => {
+            (
+                KillReport {
+                    outcome: TreeKillOutcome::Skipped(skip),
+                    ..
+                },
+                root_kill,
+            ) => {
                 let root_kill = root_kill.map(|(_, sent)| sent);
                 let (settled, skip) = crate::containment::SkippedKill::settle(self, Sig::Kill, skip, root_kill);
                 skipped = Some(Box::new(skip));
                 settled
             }
-            (outcome, root_kill) => {
+            (report, root_kill) => {
                 // The root's own kill failed: it is left, and the settlement takes it as its own fact.
                 let root_left = root_kill.and_then(|(pid, sent)| {
                     let source = std::sync::Arc::new(sent.err()?);
                     Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
-                    .settle_for_kill_tree(self.named_by(), outcome, landed, keeping, root_left)
+                    .settle_for_kill_tree(self.named_by(), report, landed, keeping, root_left)
             }
         };
         let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
@@ -389,10 +390,9 @@ impl Tree {
     }
 
     /// [`kill_unsettled`](Self::kill_unsettled) for a caller that waits for nothing: it names no member
-    /// first, which a cgroup leaf and a Job Object otherwise do ([`Contains::send_kill`]). A tree that
-    /// is none or delegated has nothing to kill and answers `Ok`: a failed spawn's cleanup of a child
-    /// with no tree of its own sends here.
-    #[cfg(unix)]
+    /// first ([`Contains::send_kill`]). A tree that is none or delegated has nothing to kill and answers
+    /// `Ok`: a failed spawn's cleanup of a child with no tree of its own sends here.
+    #[cfg(target_os = "macos")]
     pub(crate) fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
         match &self.holder {
             Holder::None | Holder::Delegated => {
@@ -553,17 +553,6 @@ impl Tree {
         }
     }
 
-    /// What names this mechanism's tree in a message about its teardown (see [`Contains::subject`]).
-    #[cfg(unix)]
-    pub(crate) fn teardown_subject(&self) -> String {
-        match &self.holder {
-            Holder::None => "None".to_owned(),
-            _ if self.released => "None".to_owned(),
-            Holder::Delegated => "Delegated".to_owned(),
-            Holder::Contained(mechanism) => mechanism.subject(),
-        }
-    }
-
     /// Whether this handle already killed the tree completely, as the settlement left it.
     #[cfg(unix)]
     pub(crate) fn is_killed(&self) -> bool {
@@ -582,22 +571,20 @@ impl Tree {
     /// What a tree kill's `outcome` comes to once the root's own handle has had its say
     /// ([`TreeKilled::settle`]).
     #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
-    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>, root_ended: bool) -> Settled {
-        self.killed.settle(self.named_by(), outcome, root_ended)
+    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>) -> Settled {
+        self.killed.settle(self.named_by(), outcome)
     }
 
-    /// [`settle`](Self::settle) for a `kill_tree` call: the error holds every member left. `keeping`:
-    /// what a walk that was not made leaves ([`Keeping`]). For a kill this tree's own
-    /// [`kill`](Self::kill) did not make: a foreign `Process`'s walk, and the kill of a holders-only
-    /// shutdown, which words its own answer.
+    /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
+    /// foreign `Process`'s walk, and the kill of a holders-only shutdown, which words its own answer.
     pub(crate) fn settle_for_kill_tree(
         &self,
-        outcome: impl Into<TreeKillOutcome>,
+        report: impl Into<KillReport>,
         root_ended: bool,
         keeping: Keeping,
     ) -> Settled<Result<(), Error>> {
         self.killed
-            .settle_for_kill_tree(self.named_by(), outcome, root_ended, keeping, None)
+            .settle_for_kill_tree(self.named_by(), report, root_ended, keeping, None)
     }
 }
 

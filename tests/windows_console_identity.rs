@@ -53,7 +53,11 @@ impl Probe {
 }
 
 #[cfg(windows)]
-use common::{escape_report_field as escape_field, read_report_line, report_field as field};
+use common::{
+    escape_report_field as escape_field, read_report_line, report_field as field,
+    test_groups::{default_terminal, Group},
+    try_read_report_line, Target as _,
+};
 
 #[cfg(windows)]
 /// Bind a report listener, spawn `exe` in `report-console-identity` mode with exactly `flags`
@@ -402,8 +406,10 @@ fn a_no_window_contained_child_reports_no_in_process_route() {
 // ===== new_console() =====
 
 #[cfg(windows)]
-/// A desktop made for this test on this process's window station, so that the window of a `new_console()`
-/// child is not on the screen (see `src/test_child/desktop.rs`). Whether the window is visible is not tested.
+/// A desktop made for this test on this process's window station, for the console helper. A window the classic
+/// console host opens here is not on the screen. A `new_console()` child's window may still show there: Windows
+/// hands a new console to the user's default terminal even from here (the `DEFAULT_TERMINAL` group). Whether the
+/// window is visible is not tested.
 struct HiddenDesktop {
     handle: windows::Win32::System::StationsAndDesktops::HDESK,
     path: String,
@@ -515,7 +521,27 @@ fn console_report(how: &str, console: &str, streams: &str) -> String {
         common::RawStdio::Null,
     );
     let sock = common::accept_or_die(&listener, &mut helper);
-    let report = read_report_line(&sock);
+    let report = match try_read_report_line(&sock) {
+        Ok(report) => report,
+        Err(e) => {
+            let peer = sock.peer_addr();
+            let state = if helper.has_exited() {
+                "had ended"
+            } else {
+                "was still running"
+            };
+            // Nothing orders the helper's exit before this failure. A child that still runs waits on one of these
+            // two, so closing them ends it, and the helper after it.
+            drop((sock, listener));
+            // The helper exits with the child's code. 0xC000013A: the child's console was closed, e.g. by a terminal
+            // window. 0x65: the child panicked.
+            let code = helper.wait().expect("reap the helper");
+            panic!(
+                "read report line from {peer:?}: {e}; the helper {state} when the read failed, and its exit code is \
+                 {code:#X}"
+            );
+        }
+    };
     // The child leaves when the socket closes, and the helper with it.
     drop(sock);
     assert_eq!(helper.wait().expect("reap the helper"), 0, "the child ended cleanly");
@@ -574,49 +600,57 @@ fn assert_plain_shares_the_console(how: &str) {
 
 #[cfg(windows)]
 #[skuld::test]
-fn new_console_gives_the_child_its_own_console_via_sync_argv() {
+fn new_console_gives_the_child_its_own_console_via_sync_argv(#[fixture(default_terminal)] _group: &Group) {
     assert_new_console("sync", "inherit");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn new_console_gives_the_child_its_own_console_via_sync_executable() {
+fn new_console_gives_the_child_its_own_console_via_sync_executable(#[fixture(default_terminal)] _group: &Group) {
     assert_new_console("sync-raw", "inherit");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
-fn new_console_gives_the_child_its_own_console_via_async_argv() {
+fn new_console_gives_the_child_its_own_console_via_async_argv(#[fixture(default_terminal)] _group: &Group) {
     assert_new_console("async", "inherit");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
-fn new_console_gives_the_child_its_own_console_via_async_executable() {
+fn new_console_gives_the_child_its_own_console_via_async_executable(#[fixture(default_terminal)] _group: &Group) {
     assert_new_console("async-raw", "inherit");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_argv() {
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_argv(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_new_console("sync", "given");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_executable() {
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_sync_executable(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_new_console("sync-raw", "given");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
-fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_argv() {
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_argv(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_new_console("async", "given");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
-fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_executable() {
+fn new_console_replaces_the_handles_the_spawners_console_gave_it_via_async_executable(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_new_console("async-raw", "given");
 }
 
@@ -647,13 +681,17 @@ fn assert_mixed_streams(how: &str) {
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_argv() {
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_argv(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_mixed_streams("sync");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_executable() {
+fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_executable(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_mixed_streams("sync-raw");
 }
 
@@ -661,7 +699,9 @@ fn a_new_console_childs_other_streams_stay_its_consoles_beside_a_pipe_via_sync_e
 /// A merge copies the end it names after the new console's rule ran, so stderr merged onto an inherited
 /// stdout is the new console's too. Mutant: the rule runs after the merges, so stderr keeps the dead copy.
 #[skuld::test]
-fn a_stream_merged_onto_a_new_consoles_stream_is_its_console_too_via_sync_executable() {
+fn a_stream_merged_onto_a_new_consoles_stream_is_its_console_too_via_sync_executable(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     let report = console_report("sync-raw", "new", "merged");
     assert_eq!(
         field(&report, "stdio"),
@@ -682,26 +722,28 @@ fn assert_group(how: &str, console: &str, expected: &str, why: &str) {
 /// `new_process_group(true)` beside `new_console()` gives the child a group: Windows documents the flag as
 /// ignored there, and measured it is not. Mutant: the group bit is dropped beside a new console.
 #[skuld::test]
-fn a_new_console_child_with_a_process_group_leads_one_via_sync_argv() {
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_argv(#[fixture(default_terminal)] _group: &Group) {
     assert_group("sync", "new-group", "1", "the group was asked for");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_new_console_child_with_a_process_group_leads_one_via_sync_executable() {
+fn a_new_console_child_with_a_process_group_leads_one_via_sync_executable(#[fixture(default_terminal)] _group: &Group) {
     assert_group("sync-raw", "new-group", "1", "the group was asked for");
 }
 
 #[cfg(windows)]
 /// `new_console()` alone gives no group. Mutant: the group bit is always set beside a new console.
 #[skuld::test]
-fn a_new_console_child_without_a_process_group_leads_none_via_sync_argv() {
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_argv(#[fixture(default_terminal)] _group: &Group) {
     assert_group("sync", "new", "0", "no group was asked for");
 }
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_new_console_child_without_a_process_group_leads_none_via_sync_executable() {
+fn a_new_console_child_without_a_process_group_leads_none_via_sync_executable(
+    #[fixture(default_terminal)] _group: &Group,
+) {
     assert_group("sync-raw", "new", "0", "no group was asked for");
 }
 
@@ -737,7 +779,7 @@ fn stdout_line(how: &str, console: &str) -> String {
 
 #[cfg(windows)]
 #[skuld::test]
-fn a_new_console_childs_inherited_stdout_is_its_spawners_via_sync_argv() {
+fn a_new_console_childs_inherited_stdout_is_its_spawners_via_sync_argv(#[fixture(default_terminal)] _group: &Group) {
     assert_eq!(stdout_line("sync", "new").trim_end(), "marker");
 }
 
@@ -747,10 +789,5 @@ mod test_harness;
 fn main() {
     #[cfg(windows)]
     common::install_log_capture();
-    #[cfg(windows)]
-    common::temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

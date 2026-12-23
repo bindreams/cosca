@@ -185,17 +185,17 @@ impl Process {
         kernel: &'a dyn crate::identity::Kernel,
         call: Option<&Settling>,
     ) -> (Result<(), Error>, crate::containment::KillWait<'a>) {
-        let (outcome, mut wait) = crate::containment::treewalk::hard_kill(kernel, self.id, self).split();
+        let (report, mut wait) = crate::containment::treewalk::hard_kill(kernel, self.id, self).split();
         let landed = wait.root_reach() == crate::containment::RootReach::Reached;
         // The root is left as any member is, and the error holds every member.
         let answer = match call {
             Some(Settling { tree, walk, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.
-                let settled = tree.settle_for_kill_tree(outcome.in_call(walk.as_ref()), landed, Keeping::Nothing);
+                let settled = tree.settle_for_kill_tree(report.in_call(walk.as_ref()), landed, Keeping::Nothing);
                 wait.reaching(settled.killed_again);
                 settled.answer
             }
-            None => outcome.into_result().or_else(|left| left.unsettled(false)),
+            None => report.outcome.into_result().or_else(|left| left.unsettled(false)),
         };
         (answer, wait.with_root(&*self.os, self.id.pid(), Some(self.id), landed))
     }

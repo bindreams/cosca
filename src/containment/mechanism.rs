@@ -7,22 +7,24 @@ use std::fmt;
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::treewalk::{Left, Listing};
+#[cfg(target_os = "linux")]
+use crate::containment::TreeFreezer;
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::error::Error;
 use crate::identity::ProcessId;
 
 /// What [`Contains::kill_left`] comes to.
 pub(crate) struct KillLeftOutcome {
-    /// What the kill's result comes to once the members an earlier kill left are answered.
+    /// What the kill's result comes to once the held members are answered.
     pub(crate) result: Result<(), Unkilled>,
     /// The members it leaves now.
     pub(crate) left: Vec<Left>,
-    /// The members it killed again, which the kill's wait goes on to wait for.
+    /// The held members it killed, which the kill's wait goes on to wait for.
     pub(crate) killed: Vec<ProcessId>,
 }
 
 /// [`Contains::kill_left`] of every mechanism but a tree walk: `result` as it is, with nothing held
-/// and nothing killed again. Only a tree walk leaves the root alone (the root's own death then
+/// and no held member killed. Only a tree walk leaves the root alone (the root's own death then
 /// settles it).
 pub(crate) fn nothing_held(result: Result<(), Unkilled>) -> KillLeftOutcome {
     debug_assert!(
@@ -82,14 +84,14 @@ pub(crate) trait Contains: fmt::Debug {
         self.kill(root)
     }
 
-    /// What a kill's `result` comes to once the members an earlier kill left (`left`, which only a
-    /// tree walk holds) are answered, the members it leaves now, and the members it killed again: the
-    /// tree's settlement calls it for every kill, under its one lock
-    /// ([`TreeKilled::settle`](crate::containment::TreeKilled::settle)).
-    /// A tree walk's root death reparents a member out of every later walk, so it kills again the
-    /// members whose identity it read ([`with_earlier`](crate::containment::treewalk::with_earlier)).
+    /// What a kill's `result` comes to once the held members it did not handle (`left`, which only a tree
+    /// walk holds) are answered, the members it leaves now, and the ones of `left` it killed: the tree's
+    /// settlement calls it for every kill, under its one lock
+    /// ([`TreeKilled::settle`](crate::containment::TreeKilled::settle)). A tree walk kills by identity the
+    /// ones it read ([`with_earlier`](crate::containment::treewalk::with_earlier)).
     /// Default: [`nothing_held`].
-    fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
+    fn kill_left(&self, result: Result<(), Unkilled>, left: Vec<Left>) -> KillLeftOutcome {
+        debug_assert!(left.is_empty(), "only a tree walk holds members");
         nothing_held(result)
     }
 
@@ -129,17 +131,20 @@ pub(crate) trait Contains: fmt::Debug {
     /// list, a marker pipe's EOF); `None` for a group, a session and a walk.
     fn drain_edge(&self) -> Option<DrainEdge<'_>>;
 
+    /// Linux: what freezes the tree for one cooperative send, so that no member forks between the listing
+    /// and its signal: a cgroup leaf's `cgroup.freeze`. Lent without acting; `None` for a mechanism that
+    /// cannot freeze its tree.
+    #[cfg(target_os = "linux")]
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        None
+    }
+
     /// The kernel the waits of this mechanism's kills re-open what they reached through
     /// ([`TreeKill`]), for a wait the tree makes with no kill of its own (over a tree already killed).
     fn kernel(&self) -> &dyn crate::identity::Kernel;
 
     /// What [`Child::containment`](crate::Child::containment) reports.
     fn kind(&self) -> Containment;
-
-    /// What names the tree in a message about its teardown, which carries no kill's error to name it
-    /// (an unvouched tree): a cgroup leaf its path, every other mechanism what it is.
-    #[cfg(unix)]
-    fn subject(&self) -> String;
 
     /// Neutralize the resource's own kill on drop (`detach`, `kill_on_drop(false)`): a Job Object's
     /// `KILL_ON_JOB_CLOSE`, a cgroup leaf's `Drop` kill. `Ok` where there is none; only a Job's can
@@ -345,6 +350,17 @@ impl Contains for Mechanism {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn tree_freezer(&self) -> Option<TreeFreezer<'_>> {
+        match self {
+            Mechanism::Cgroup(m) => m.tree_freezer(),
+            Mechanism::Group(m) => m.tree_freezer(),
+            Mechanism::Walk(m) => m.tree_freezer(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.tree_freezer(),
+        }
+    }
+
     fn kernel(&self) -> &dyn crate::identity::Kernel {
         match self {
             #[cfg(target_os = "linux")]
@@ -374,20 +390,6 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.kind(),
             #[cfg(test)]
             Mechanism::Fake(m) => m.kind(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn subject(&self) -> String {
-        match self {
-            #[cfg(target_os = "linux")]
-            Mechanism::Cgroup(m) => m.subject(),
-            Mechanism::Group(m) => m.subject(),
-            #[cfg(target_os = "macos")]
-            Mechanism::Marker(m) => m.subject(),
-            Mechanism::Walk(m) => m.subject(),
-            #[cfg(test)]
-            Mechanism::Fake(m) => m.subject(),
         }
     }
 

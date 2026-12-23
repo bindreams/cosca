@@ -253,6 +253,13 @@ impl FakeContains {
         self
     }
 
+    /// A mechanism whose kill states that it reached the root, whatever it answers, as a tree walk's does for
+    /// a root it saw running and killed.
+    pub(crate) fn reaching_the_root(mut self) -> FakeContains {
+        self.root_reach = Some(crate::containment::RootReach::Reached);
+        self
+    }
+
     /// A mechanism whose kill that leaves nothing running states that it did not reach the root, as a
     /// process group's does for a root that moved to another group.
     pub(crate) fn missing_the_root(mut self) -> FakeContains {
@@ -306,8 +313,9 @@ impl Contains for FakeContains {
 
     /// The next answer [`answering_kills`](FakeContains::answering_kills) stated, which reached no root,
     /// else a kill that leaves nothing running, the root included; either reaches the root as a row
-    /// states it ([`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`). Either
-    /// states the members it reached.
+    /// states it ([`reaching_the_root`](FakeContains::reaching_the_root),
+    /// [`missing_the_root`](FakeContains::missing_the_root), `unsure_of_the_root`). Either states the
+    /// members it reached.
     fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
         self.record("kill");
         if let Some(gate) = &self.gate {
@@ -416,11 +424,6 @@ impl Contains for FakeContains {
     #[cfg(windows)]
     fn close_ends_members(&self) -> bool {
         self.close_ends_members
-    }
-
-    #[cfg(unix)]
-    fn subject(&self) -> String {
-        format!("{:?}", self.kind)
     }
 
     #[cfg(unix)]

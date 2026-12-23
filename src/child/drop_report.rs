@@ -8,22 +8,6 @@ use crate::child::owned::teardown::{Remains, TeardownOutcome};
 use crate::containment::DropView;
 use crate::signal::RootState;
 
-/// What kind of thing a part of a report says, to tell a repeat of what an earlier step of the same
-/// event reported from something new.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PartKey {
-    /// The root's condition and what was therefore skipped, left or forgotten: the same event
-    /// described again, whatever its wording.
-    Described,
-    /// The contained tree's teardown failure.
-    Tree,
-    /// The failure to watch a drain after a tree kill that landed: not a repeat of a later kill's
-    /// failure.
-    Drain,
-    /// A failure of the signals, by its text: a different one is new.
-    Left(String),
-}
-
 /// What one drop or cleanup found, for its single `warn`.
 pub(crate) struct DropReport<'a> {
     /// The look at the root.
@@ -32,8 +16,6 @@ pub(crate) struct DropReport<'a> {
     pub(crate) skipped: Option<String>,
     /// The contained tree's teardown failure, if it failed.
     pub(crate) tree: Option<String>,
-    /// The failure to watch the tree's drain after a kill that landed, if it failed.
-    pub(crate) drain: Option<String>,
     /// What the signals could not do: a refused kill, a failed reap.
     pub(crate) left: Vec<String>,
 }
@@ -44,7 +26,6 @@ impl<'a> DropReport<'a> {
             view,
             skipped: None,
             tree: None,
-            drain: None,
             left: Vec::new(),
         }
     }
@@ -58,35 +39,17 @@ impl<'a> DropReport<'a> {
         remains
     }
 
-    /// Log the report: one `warn`, or nothing when there is nothing to report. `reported`: what an
-    /// earlier step of this same event warned of (a failed spawn's cleanup, before its handle's
-    /// drop). A report that only repeats it is a `debug` record; one with anything new warns.
-    /// Returns the kinds of part it warned of, none when it did not warn.
-    pub(crate) fn emit(self, reported: &[PartKey]) -> Vec<PartKey> {
+    /// Log the report: one `warn`, or nothing when there is nothing to report.
+    pub(crate) fn emit(self) {
         let parts = self.parts();
-        if parts.is_empty() {
-            return Vec::new();
+        if !parts.is_empty() {
+            log::warn!("{}: {}", self.view.caller.label(), parts.join("; "));
         }
-        let text = format!(
-            "{}: {}",
-            self.view.caller.label(),
-            parts
-                .iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        );
-        if parts.iter().all(|(key, _)| reported.contains(key)) {
-            log::debug!("{text}");
-            return Vec::new();
-        }
-        log::warn!("{text}");
-        parts.into_iter().map(|(key, _)| key).collect()
     }
 
-    fn parts(&self) -> Vec<(PartKey, String)> {
+    fn parts(&self) -> Vec<String> {
         let pid = self.view.root_pid;
-        let mut parts: Vec<(PartKey, String)> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
 
         if let Some(mut state) = self.state_text(pid) {
             if self.view.unsettled() {
@@ -99,21 +62,17 @@ impl<'a> DropReport<'a> {
             if matches!(self.view.root, RootState::Unpinned) {
                 state.push_str("; the root itself is neither signalled nor waited on");
             }
-            parts.push((PartKey::Described, state));
+            parts.push(state);
         }
         if let (RootState::Reaped, Some(action)) = (&self.view.root, &self.skipped) {
             let this = self.view.caller.this_event();
-            parts.push((
-                PartKey::Described,
-                format!(
-                    "the root is already reaped, so {this} does not {action}, whose number may now belong to an \
+            parts.push(format!(
+                "the root is already reaped, so {this} does not {action}, whose number may now belong to an \
                  unrelated process. Descendants that outlived the reaped root are not torn down by {this}"
-                ),
             ));
         }
-        parts.extend(self.tree.iter().map(|tree| (PartKey::Tree, tree.clone())));
-        parts.extend(self.drain.iter().map(|drain| (PartKey::Drain, drain.clone())));
-        parts.extend(self.left.iter().map(|left| (PartKey::Left(left.clone()), left.clone())));
+        parts.extend(self.tree.iter().cloned());
+        parts.extend(self.left.iter().cloned());
 
         parts
     }

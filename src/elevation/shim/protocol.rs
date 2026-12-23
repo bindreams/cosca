@@ -43,7 +43,9 @@ pub(crate) struct ShimArgs {
     pub(crate) cosca_pid: u32,
     pub(crate) cosca_identity: Option<ShimIdentity>,
     pub(crate) cosca_euid: u32,
-    /// `None`: search the shim's own `PATH`. `Some`: search this one; empty is a real, empty `PATH`.
+    /// `None`: look the program up on the `PATH` the front gave the shim. `Some`, under `pkexec` only: on
+    /// this one, the caller's, which `pkexec`'s own search uses; empty is a real, empty `PATH`. Either way
+    /// the program keeps the environment the front gave the shim, as when the front runs it directly.
     pub(crate) search_path: Option<OsString>,
     /// What the search does at an entry it cannot examine: the command's
     /// [`on_lookup_error`](crate::Command::on_lookup_error), as [`ErrorPolicy::to_wire`] spells it.

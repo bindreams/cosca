@@ -1,23 +1,23 @@
-use crate::command::{Command, CommandInput, ExecutableSpec};
+use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::containment::Nesting;
-use crate::stdio::{Direction, ResolvedStdio, Stdio};
+use crate::stdio::{Stdio, StdioKind};
 use crate::test_child::Console;
 use crate::{ContainMode, Fd};
 use std::ffi::OsString;
 use std::path::Path;
 
 fn argv(cmd: &Command) -> Vec<String> {
-    match cmd.input() {
-        CommandInput::Argv(v) => v.iter().map(|s| s.to_string_lossy().into_owned()).collect(),
-        other => panic!("expected Argv, got {:?}", other),
-    }
+    let Arguments::Argv(args) = cmd.get_arguments() else {
+        panic!("expected argv, got {:?}", cmd.get_arguments());
+    };
+    args.iter().map(|s| s.to_string_lossy().into_owned()).collect()
 }
 
 #[skuld::test]
 fn new_is_empty() {
     let cmd = crate::test_child::command(Console::Hidden);
-    assert!(matches!(cmd.input(), CommandInput::Empty));
-    assert!(cmd.executable_path().is_none());
+    assert_eq!(cmd.get_arguments(), &Arguments::Empty);
+    assert_eq!(cmd.get_executable(), None);
 }
 
 #[skuld::test]
@@ -38,10 +38,7 @@ fn arg_appends_one() {
 fn commandline_sets_string_source() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.commandline(r#"git "status""#);
-    match cmd.input() {
-        CommandInput::CommandLine(s) => assert_eq!(s, &OsString::from(r#"git "status""#)),
-        other => panic!("expected CommandLine, got {:?}", other),
-    }
+    assert_eq!(cmd.get_arguments(), &Arguments::CommandLine(r#"git "status""#.into()));
 }
 
 #[skuld::test]
@@ -55,14 +52,17 @@ fn commandline_then_args_switches_source_and_discards() {
 fn args_then_commandline_switches_to_string() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["a", "b"]).commandline("c d");
-    assert!(matches!(cmd.input(), CommandInput::CommandLine(_)));
+    assert_eq!(cmd.get_arguments(), &Arguments::CommandLine("c d".into()));
 }
 
 #[skuld::test]
 fn executable_overrides_load_path_independently_of_argv() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.executable("/bin/busybox").args(["sh", "-c", "echo hi"]);
-    assert_eq!(cmd.executable_path(), Some(Path::new("/bin/busybox")));
+    assert_eq!(
+        cmd.get_executable(),
+        Some(&ExecutableSpec::Search("/bin/busybox".into()))
+    );
     assert_eq!(argv(&cmd), ["sh", "-c", "echo hi"]);
 }
 
@@ -71,9 +71,9 @@ fn executable_overrides_load_path_independently_of_argv() {
 fn on_lookup_error_sets_the_policy_its_searches_use() {
     use crate::lookup::ErrorPolicy;
     let mut cmd = crate::test_child::command(Console::Hidden);
-    assert_eq!(cmd.lookup_policy(), &ErrorPolicy::STOP);
+    assert_eq!(cmd.get_on_lookup_error(), &ErrorPolicy::STOP);
     cmd.on_lookup_error(ErrorPolicy::PASS_OVER_ANY);
-    assert_eq!(cmd.lookup_policy(), &ErrorPolicy::PASS_OVER_ANY);
+    assert_eq!(cmd.get_on_lookup_error(), &ErrorPolicy::PASS_OVER_ANY);
 }
 
 #[skuld::test]
@@ -81,21 +81,14 @@ fn stdout_shorthand_records_resolved_pipe_out() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["x"]);
     cmd.stdout(Stdio::pipe()).unwrap();
-    let fds = cmd.fds();
-    assert!(matches!(
-        fds.get(&Fd::STDOUT),
-        Some(ResolvedStdio::Pipe(Direction::Out))
-    ));
+    assert_eq!(cmd.get_stdout(), Some(StdioKind::PipeOut));
 }
 
 #[skuld::test]
 fn stdin_pipe_infers_in() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.stdin(Stdio::pipe()).unwrap();
-    assert!(matches!(
-        cmd.fds().get(&Fd::STDIN),
-        Some(ResolvedStdio::Pipe(Direction::In))
-    ));
+    assert_eq!(cmd.get_stdin(), Some(StdioKind::PipeIn));
 }
 
 #[skuld::test]
@@ -108,10 +101,7 @@ fn bare_pipe_on_fd3_errs_at_attach() {
 fn explicit_pipe_out_on_fd3_attaches() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.fd(3, Stdio::pipe_out()).unwrap();
-    assert!(matches!(
-        cmd.fds().get(&Fd::from(3)),
-        Some(ResolvedStdio::Pipe(Direction::Out))
-    ));
+    assert_eq!(cmd.get_fds().collect::<Vec<_>>(), [(Fd::from(3), StdioKind::PipeOut)]);
 }
 
 /// A negative fd number must be refused explicitly, in both debug and release builds — not
@@ -127,7 +117,7 @@ fn fd_rejects_negative_slot_with_invalid_input() {
         other => panic!("expected Io(InvalidInput), got {other:?}"),
     }
     // The rejection must not have inserted anything into the map.
-    assert!(cmd.fds().is_empty());
+    assert_eq!(cmd.get_fds().next(), None);
 }
 
 /// `i32::MIN` is the sharpest edge for the non-negativity check: `.abs()` or a naive negation
@@ -145,9 +135,9 @@ fn fd_rejects_i32_min_slot_with_invalid_input() {
 #[skuld::test]
 fn kill_on_drop_defaults_true_and_toggles() {
     let mut cmd = crate::test_child::command(Console::Hidden);
-    assert!(cmd.kill_on_drop_flag());
+    assert!(cmd.get_kill_on_drop());
     cmd.kill_on_drop(false);
-    assert!(!cmd.kill_on_drop_flag());
+    assert!(!cmd.get_kill_on_drop());
 }
 
 #[skuld::test]
@@ -155,31 +145,28 @@ fn fd_last_set_wins_for_same_slot() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.stdout(Stdio::pipe()).unwrap();
     cmd.stdout(Stdio::null()).unwrap();
-    assert!(matches!(cmd.fds().get(&Fd::STDOUT), Some(ResolvedStdio::Null)));
+    assert_eq!(cmd.get_stdout(), Some(StdioKind::Null));
 }
 
 #[skuld::test]
 fn inherit_resolves_through_builder() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.stderr(Stdio::inherit()).unwrap();
-    assert!(matches!(cmd.fds().get(&Fd::STDERR), Some(ResolvedStdio::Inherit)));
+    assert_eq!(cmd.get_stderr(), Some(StdioKind::Inherit));
 }
 
 #[skuld::test]
 fn null_resolves_through_builder() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.stdin(Stdio::null()).unwrap();
-    assert!(matches!(cmd.fds().get(&Fd::STDIN), Some(ResolvedStdio::Null)));
+    assert_eq!(cmd.get_stdin(), Some(StdioKind::Null));
 }
 
 #[skuld::test]
 fn merge_resolves_through_builder() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.stderr(Stdio::merge(Fd::STDOUT)).unwrap();
-    assert!(matches!(
-        cmd.fds().get(&Fd::STDERR),
-        Some(ResolvedStdio::Merge(Fd::STDOUT))
-    ));
+    assert_eq!(cmd.get_stderr(), Some(StdioKind::Merge(Fd::STDOUT)));
 }
 
 #[skuld::test]
@@ -210,7 +197,7 @@ fn envs_empty_iterator_records_nothing() {
 fn cwd_recorded() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.current_dir("/tmp");
-    assert_eq!(cmd.cwd(), Some(Path::new("/tmp")));
+    assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
 }
 
 #[skuld::test]
@@ -224,7 +211,7 @@ fn contain_records_strongest_request() {
 
 #[skuld::test]
 fn uncontained_by_default() {
-    assert_eq!(crate::test_child::command(Console::Hidden).contain_request().mode, None);
+    assert_eq!(crate::test_child::command(Console::Hidden).get_contain_mode(), None);
 }
 
 #[skuld::test]
@@ -264,10 +251,9 @@ fn get_contain_mode_answers_the_request() {
 fn elevate_enables_with_defaults() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["id", "-u"]).elevate();
-    let req = c.elevation_request();
-    assert!(req.enabled);
-    assert_eq!(req.backend, crate::elevation::Backend::Auto);
-    assert!(matches!(req.auth, crate::elevation::Auth::Interactive));
+    assert!(c.get_elevate());
+    assert_eq!(c.get_elevation_backend(), crate::elevation::Backend::Auto);
+    assert_eq!(c.get_elevation_auth(), crate::elevation::AuthKind::Interactive);
 }
 
 #[skuld::test]
@@ -276,16 +262,15 @@ fn elevation_overrides_apply_and_enable() {
     c.arg("id")
         .elevation_backend(crate::elevation::Backend::Doas)
         .elevation_auth(crate::elevation::Auth::NonInteractive);
-    let req = c.elevation_request();
-    assert!(req.enabled);
-    assert_eq!(req.backend, crate::elevation::Backend::Doas);
-    assert!(matches!(req.auth, crate::elevation::Auth::NonInteractive));
+    assert!(c.get_elevate());
+    assert_eq!(c.get_elevation_backend(), crate::elevation::Backend::Doas);
+    assert_eq!(c.get_elevation_auth(), crate::elevation::AuthKind::NonInteractive);
 }
 
 #[skuld::test]
 fn command_without_elevate_is_disabled() {
     let c = crate::test_child::command(Console::Hidden);
-    assert!(!c.elevation_request().enabled);
+    assert!(!c.get_elevate());
 }
 
 // output()/status()/read() each force their own stdin default (null or inherit) before
@@ -297,10 +282,10 @@ fn command_without_elevate_is_disabled() {
 fn default_stdin_is_not_forced_when_auth_stdin_reserves_fd0() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["id"])
-        .elevation_auth(crate::elevation::Auth::Stdin(crate::elevation::Secret::new("pw")));
+        .elevation_auth(crate::elevation::Auth::Stdin(crate::Secret::new("pw")));
     c.apply_default_stdin(Stdio::null()).unwrap();
     assert!(
-        c.fds().get(&Fd::STDIN).is_none(),
+        c.get_stdin().is_none(),
         "Auth::Stdin must keep fd0 unconfigured until the elevation rewrite wires its password channel"
     );
 }
@@ -310,7 +295,7 @@ fn default_stdin_is_forced_without_auth_stdin() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["id"]);
     c.apply_default_stdin(Stdio::null()).unwrap();
-    assert!(matches!(c.fds().get(&Fd::STDIN), Some(ResolvedStdio::Null)));
+    assert_eq!(c.get_stdin(), Some(StdioKind::Null));
 }
 
 #[skuld::test]
@@ -328,9 +313,9 @@ fn suppress_fd_marker_sets_the_flag_a_fresh_command_does_not_have() {
 #[skuld::test]
 fn no_window_is_recorded_on_every_platform() {
     let mut cmd = crate::test_child::command(Console::Asked);
-    assert!(!cmd.flags_request().no_window, "the default requests nothing");
+    assert!(!cmd.get_no_window(), "the default requests nothing");
     cmd.no_window();
-    assert!(cmd.flags_request().no_window);
+    assert!(cmd.get_no_window());
 }
 
 #[cfg(windows)]
@@ -355,60 +340,41 @@ fn detached_and_raw_flags_are_recorded() {
 fn repeated_creation_flags_calls_replace_rather_than_accumulate() {
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.creation_flags(0x0000_0040);
-    assert_eq!(cmd.flags_request().raw, 0x0000_0040);
+    assert_eq!(cmd.get_creation_flags(), 0x0000_0040);
     cmd.creation_flags(0x0000_0080);
     assert_eq!(
-        cmd.flags_request().raw,
+        cmd.get_creation_flags(),
         0x0000_0080,
         "the second call replaces the first"
     );
     cmd.creation_flags(0);
-    assert_eq!(cmd.flags_request().raw, 0, "zero clears a word set earlier");
+    assert_eq!(cmd.get_creation_flags(), 0, "zero clears a word set earlier");
 }
 
 // ===== executable vs raw_executable =====
 
-/// The two setters differ only in whether the path is later resolved, so the discriminant IS the
-/// feature: with one field and no variant, nothing downstream can tell "find this for me" from
-/// "load exactly this", and both contracts cannot coexist.
+/// Mutant: `path` answers for one variant only.
 #[skuld::test]
-fn executable_records_search_and_raw_executable_records_exact() {
-    let mut a = crate::test_child::command(Console::Hidden);
-    a.executable("helper");
-    assert!(matches!(a.executable_spec(), Some(ExecutableSpec::Search(p)) if p == Path::new("helper")));
-
-    let mut b = crate::test_child::command(Console::Hidden);
-    b.raw_executable("helper");
-    assert!(matches!(b.executable_spec(), Some(ExecutableSpec::Exact(p)) if p == Path::new("helper")));
+fn executable_spec_path_is_the_path_of_either_variant() {
+    assert_eq!(ExecutableSpec::Search("/bin/a".into()).path(), Path::new("/bin/a"));
+    assert_eq!(ExecutableSpec::Exact("/bin/b".into()).path(), Path::new("/bin/b"));
 }
 
-/// One field, two setters: they are alternatives rather than additive, and the LAST call wins
-/// whichever order they arrive in. A caller switching from one to the other must not end up
-/// carrying both intents.
+/// Mutant: with no input given, the derived command has none, rather than this command's.
 #[skuld::test]
-fn last_executable_setter_wins_in_either_order() {
-    let mut a = crate::test_child::command(Console::Hidden);
-    a.executable("search-me").raw_executable("exact-me");
-    assert!(matches!(a.executable_spec(), Some(ExecutableSpec::Exact(p)) if p == Path::new("exact-me")));
-
-    let mut b = crate::test_child::command(Console::Hidden);
-    b.raw_executable("exact-me").executable("search-me");
-    assert!(matches!(b.executable_spec(), Some(ExecutableSpec::Search(p)) if p == Path::new("search-me")));
-}
-
-/// `executable_path()` stays variant-agnostic on purpose: most callers (the elevation `argv[0]`
-/// guards, backend routing, the argv and command-line builders) want only the path and don't care
-/// which setter produced it. Keeping this getter working means only the sites that actually
-/// resolve need to special-case `Exact`.
-#[skuld::test]
-fn executable_path_is_variant_agnostic() {
-    let mut a = crate::test_child::command(Console::Hidden);
-    a.executable("/bin/busybox");
-    assert_eq!(a.executable_path(), Some(Path::new("/bin/busybox")));
-
-    let mut b = crate::test_child::command(Console::Hidden);
-    b.raw_executable("/bin/busybox");
-    assert_eq!(b.executable_path(), Some(Path::new("/bin/busybox")));
+fn derive_for_elevation_with_no_input_keeps_this_commands() {
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["kept", "-x"]);
+    let derived = cmd.derive_for_elevation(
+        None,
+        Vec::new(),
+        None,
+        crate::elevation::elevation_tests::report(crate::elevation::ElevatedVia::AlreadyElevated),
+    );
+    assert_eq!(
+        derived.get_arguments(),
+        &Arguments::Argv(vec!["kept".into(), "-x".into()])
+    );
 }
 
 // A failure after the spawn reports what became of the child =====
@@ -807,9 +773,9 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// cwd, containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
-/// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source
-/// and environment are the ones passed in, not the caller's.
+/// containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
+/// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source,
+/// environment and cwd are the ones passed in, not the caller's.
 ///
 /// Mutants: the construction drops or defaults any one of those fields, or carries the caller's
 /// elevation request, executable or fd-marker suppression.
@@ -832,36 +798,42 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     cmd.suppress_fd_marker();
 
     let derived = cmd.derive_for_elevation(
-        CommandInput::Argv(vec![OsString::from("derived-program")]),
+        Some(Arguments::Argv(vec![OsString::from("derived-program")])),
         Vec::new(),
+        Some("derived-dir".into()),
         crate::elevation::elevation_tests::report(ElevatedVia::Wrapped(Backend::Pkexec)),
     );
 
     assert_eq!(argv(&derived), ["derived-program"]);
     assert!(derived.env_ops().is_empty(), "the environment is the one passed in");
-    assert!(
-        matches!(
-            derived.fds().get(&Fd::STDOUT),
-            Some(ResolvedStdio::Pipe(Direction::Out))
-        ),
+    assert_eq!(
+        derived.get_stdout(),
+        Some(StdioKind::PipeOut),
         "the stdio moves to the derived command"
     );
-    assert!(cmd.fds().is_empty(), "and leaves the caller's");
-    assert_eq!(derived.cwd(), Some(Path::new("some-dir")));
+    assert_eq!(cmd.get_fds().next(), None, "and leaves the caller's");
+    assert_eq!(
+        derived.get_current_dir(),
+        Some(Path::new("derived-dir")),
+        "the cwd is the one passed in"
+    );
     assert_eq!(derived.contain_request(), cmd.contain_request());
-    assert_eq!(derived.contain_request().mode, Some(ContainMode::Strongest));
-    assert_eq!(derived.contain_request().nesting, Nesting::Opaque);
-    assert!(!derived.kill_on_drop_flag());
-    assert!(derived.closes_fds(), "the program gets the caller's close_fds");
+    assert_eq!(derived.get_contain_mode(), Some(ContainMode::Strongest));
+    assert_eq!(derived.get_nesting(), Nesting::Opaque);
+    assert!(!derived.get_kill_on_drop());
+    assert!(derived.get_close_fds(), "the program gets the caller's close_fds");
     assert_eq!(derived.flags_request(), cmd.flags_request());
-    assert!(derived.flags_request().no_window);
-    assert_eq!(derived.lookup_policy(), &crate::lookup::ErrorPolicy::PASS_OVER_ANY);
+    assert!(derived.get_no_window());
+    assert_eq!(
+        derived.get_on_lookup_error(),
+        &crate::lookup::ErrorPolicy::PASS_OVER_ANY
+    );
     assert!(matches!(
         derived.elevation_report().map(|r| &r.via),
         Some(ElevatedVia::Wrapped(Backend::Pkexec))
     ));
-    assert!(!derived.elevation_request().enabled, "it cannot elevate again");
-    assert!(derived.executable_path().is_none());
+    assert!(!derived.get_elevate(), "it cannot elevate again");
+    assert_eq!(derived.get_executable(), None);
     assert!(!derived.fd_marker_suppressed());
     assert!(
         cmd.elevation_report().is_none(),

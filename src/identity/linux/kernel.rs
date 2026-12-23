@@ -11,8 +11,8 @@ use rustix::fs::{fstat, fstatfs};
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, test_kill_process, waitid, Pid, PidfdFlags, WaitId, WaitIdOptions};
 
-use super::proc_read::{ProcDir, ProcOpenFailure, ReadFailure};
-use crate::identity::Record;
+use super::proc_read::{OpenFile, ProcDir, ProcOpenFailure, ReadFailure};
+use crate::identity::{RawPid, Record};
 
 /// `PIDFD_THREAD`: open a pidfd for a thread that is not a thread-group leader. rustix has no
 /// name for it.
@@ -42,12 +42,13 @@ pub(crate) trait Kernel: Sync {
     /// `ProcDir::open`: `openat2` of `/proc`, proven procfs's root.
     fn open_proc(&self) -> Result<ProcDir, ProcOpenFailure>;
 
-    /// The file at `path` under `dir`: `<pid>/stat`, `<pid>/cgroup`, `self/stat`, `self/status`
-    /// or `thread-self/fdinfo/<fd>`. A failure says whether the `openat2` or `read(2)` failed.
+    /// The file at `path` under `dir`: `<pid>/stat`, `<pid>/cgroup`, `self/stat`, `self/status`,
+    /// `thread-self/fdinfo/<fd>`, or a thread's `stat`, `fdinfo/<fd>` or `mountinfo`. A failure says
+    /// whether the `openat2` or `read(2)` failed.
     fn read(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;
 
-    /// The target of the symlink at `path` under `dir`: `thread-self/ns/pid` or `<pid>/ns/pid`. A
-    /// failure says whether the `openat2` or the `readlinkat` failed.
+    /// The target of the symlink at `path` under `dir`: `thread-self/ns/pid`, `<pid>/ns/pid` or a
+    /// thread's `exe`. A failure says whether the `openat2` or the `readlinkat` failed.
     fn read_link(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;
 
     /// The numeric entries of `dir` (`ProcDir::pids`). A failure says whether the `openat2` of `dir`
@@ -57,6 +58,22 @@ pub(crate) trait Kernel: Sync {
     /// The thread ids of `pid`, the numeric entries of `<pid>/task` under `dir`: each call lists the
     /// directory afresh. A failure says whether the `openat2` of the directory or its listing failed.
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure>;
+
+    /// The descriptor numbers listed in `table`, `<pid>/task/<tid>/fd` under `dir`. A failure says
+    /// whether the `openat2` of the directory or its listing failed.
+    fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure>;
+
+    /// The file behind descriptor `fd` of `table`: `statx` through the link, with
+    /// `AT_STATX_DONT_SYNC`. It can still wait for the server of the file's mount, so it is asked only
+    /// about a descriptor `/proc`'s text does not rule out. A failure says whether the `openat2` of
+    /// `table` or the `statx` failed.
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure>;
+
+    /// Whether two threads share one descriptor table: `kcmp(KCMP_FILES)`. It needs the right to read
+    /// both threads' `fd`. A kernel without it or a seccomp profile (Docker's default one) refuses it,
+    /// and a filter that kills on it ends this process. On Linux 5.6 it waits for an `execve` that
+    /// either process is in.
+    fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno>;
 
     /// `kill(target, 0)`. The caller decides what is a kill target (`probe::signal_target`); the
     /// kernel is asked only about one.
@@ -149,6 +166,20 @@ pub(super) fn pidfd_info_support(answer: Result<Option<u64>, Errno>) -> Support 
     }
 }
 
+/// `KCMP_FILES` of `linux/kcmp.h`; libc does not name it.
+const KCMP_FILES: libc::c_int = 2;
+
+/// `kcmp(a, b, KCMP_FILES)`: 0 is one table, a positive answer orders two.
+fn kcmp_files(a: RawPid, b: RawPid) -> Result<bool, Errno> {
+    // SAFETY: `kcmp` takes plain integers, and `KCMP_FILES` reads neither index.
+    let answer = unsafe { libc::syscall(libc::SYS_kcmp, a, b, KCMP_FILES, 0, 0) };
+    match answer {
+        0 => Ok(true),
+        1.. => Ok(false),
+        _ => Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)),
+    }
+}
+
 /// `pidfd_send_signal(pidfd, signo, NULL, flags)`.
 pub(crate) fn pidfd_send_signal(
     pidfd: BorrowedFd<'_>,
@@ -231,6 +262,18 @@ impl Kernel for HostKernel {
         dir.tids(pid)
     }
 
+    fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure> {
+        dir.descriptors(table)
+    }
+
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
+        dir.descriptor_file(table, fd)
+    }
+
+    fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno> {
+        kcmp_files(a, b)
+    }
+
     fn signal_probe(&self, target: Pid) -> Result<(), Errno> {
         test_kill_process(target)
     }
@@ -306,6 +349,9 @@ forward_kernel! {
     fn read_link(&self, dir: &ProcDir, path: &str) -> Result<Vec<u8>, ReadFailure>;
     fn pids(&self, dir: &ProcDir) -> Result<Vec<u32>, ReadFailure>;
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure>;
+    fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure>;
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure>;
+    fn share_descriptors(&self, a: RawPid, b: RawPid) -> Result<bool, Errno>;
     fn signal_probe(&self, target: Pid) -> Result<(), Errno>;
     fn process_group(&self, target: Pid) -> Result<libc::pid_t, Errno>;
     fn peek(&self, pidfd: BorrowedFd<'_>) -> Result<Option<Record>, Errno>;

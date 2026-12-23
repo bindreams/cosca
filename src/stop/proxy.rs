@@ -4,11 +4,13 @@
 //! Ctrl+C or Ctrl+Break to that whole console, and answers by exit code.
 //!
 //! [`protocol`] is the argv a caller starts it with and the exit codes it answers with; [`run`] is
-//! its own sequence; the rest of this file is the caller's side (Windows): the program a stop starts
-//! ([`CtrlProxy`]), and [`send`], which starts it, waits for its answer and maps the answer to the stop's
-//! result. `send` is written once, over the `StopWaits` that start and wait for the proxy: the sync
+//! its own sequence, over the console calls of [`console`]; the rest of this file is the caller's side
+//! (Windows): the program a stop starts ([`CtrlProxy`]), and [`send`], which starts it, waits for its
+//! answer and maps the answer to the stop's result. `send` is written once, over the `StopWaits` that start and wait for the proxy: the sync
 //! stop blocks, the async stop awaits.
 
+#[cfg(windows)]
+pub(crate) mod console;
 pub(crate) mod protocol;
 #[cfg(windows)]
 pub(crate) mod run;
@@ -252,7 +254,10 @@ async fn ask<D: StopWaits>(
             &mut proxy,
             crate::wait::teardown_warn::LATE,
             |after| warn_still_waiting(Some(proxy_pid), record.pid, event, after),
-            target.deadline(),
+            // The OS measures the proxy's wait on the real clock.
+            target
+                .deadline()
+                .and_then(|deadline| deadline.at_on(super::ClockKind::Real)),
         )
         .await;
     // Dropped before the match so a failed wait, and a deadline that ran out, have ended the proxy before
@@ -491,10 +496,7 @@ async fn result_of<D: StopWaits>(
                 exit_text(exit.code())
             );
             // A read that succeeds was of a child that had not exited, so only a failed read is followed by a look.
-            // Measured, not promised (native x64, build 26100, 10,000 exits per case): reads failed with
-            // `ERROR_PARTIAL_COPY` before the handle was signalled and never succeeded after, for the child's own
-            // exit after start-up, `TerminateProcess` before, during and after start-up, a start-up failed in the loader, and
-            // `TerminateJobObject` during and after start-up. A debugged child and ARM64 were not measured.
+            // Measured, not promised: see `send_console_event_via_proxy`'s "What it reaches".
             let exited = format!("{saw}, and the child had exited when cosca looked");
             let failed = || SendAnswer::NotSent(Error::Io(failed_step(cause, sent)), UnsentKind::NotSent);
             return match read_start(target) {
@@ -529,8 +531,8 @@ async fn result_of<D: StopWaits>(
                 target.pid()
             );
             // The child's own exit is the one thing the proxy's answer cannot say: one look, after a failed read
-            // where the arm reads. A read that succeeds was of a child that had not exited, on the measured order
-            // the error-31 arm above cites (and its limits).
+            // where the arm reads. A read that succeeds was of a child that had not exited: measured, not promised, see
+            // `send_console_event_via_proxy`'s "What it reaches".
             let attach_refused = |looked: &str, cause: &str, remedies: &str| {
                 SendAnswer::NotSent(
                     unsupported(format!("{saw}{looked}, so nothing was sent. {cause} {remedies}"), None),

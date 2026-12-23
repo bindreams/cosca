@@ -74,8 +74,7 @@ pub(crate) fn read_populated(file: &mut File, buf: &mut String) -> Result<bool, 
 }
 
 /// The state letter of `child`, or `None` when it is unknown; the cause is logged at debug (see
-/// [`StateUnknown`]). `Err` is a failed look at the pidfd (logged at debug too): the state is unknown,
-/// and a wait on the pidfd may fail. Only the pidfd says `Z`: the child exited, which separates "the placement
+/// [`StateUnknown`]). Only the pidfd says `Z`: the child exited, which separates "the placement
 /// write failed" from "the child exited before membership was checked".
 ///
 /// The pidfd is checked before and after the `/proc` read: a child unexited at the second check held
@@ -84,29 +83,28 @@ pub(crate) fn read_populated(file: &mut File, buf: &mut String) -> Result<bool, 
 /// A `/proc` state of `Z` or `X` with the pidfd unexited is a thread-group leader that exited while
 /// other threads run: the group has not exited, so that is no state of the child.
 #[cfg(target_os = "linux")]
-fn proc_state(
-    kernel: &dyn crate::identity::Kernel,
-    child: crate::containment::ChildHandle<'_>,
-) -> io::Result<Option<char>> {
+fn proc_state(kernel: &dyn crate::identity::Kernel, child: crate::containment::ChildHandle<'_>) -> Option<char> {
     let crate::containment::ChildHandle { pid, pidfd } = child;
-    let exited = |when: &str| {
-        crate::os_process::poll::is_readable(pidfd).inspect_err(|e| {
+    let exited = |when: &str| match crate::os_process::poll::is_readable(pidfd) {
+        Ok(exited) => Some(exited),
+        Err(e) => {
             log::debug!(
                 "cgroup leaf: whether pid {pid} had exited {when} its state was read is unknown: {report}",
-                report = crate::error::Report(e)
+                report = crate::error::Report(&e)
             );
-        })
+            None
+        }
     };
     if exited("before")? {
-        return Ok(Some('Z'));
+        return Some('Z');
     }
     #[cfg(test)]
     fault::run_before_state_read();
     let state = read_proc_state(kernel, pid);
     if exited("after")? {
-        return Ok(Some('Z'));
+        return Some('Z');
     }
-    Ok(match state {
+    match state {
         Ok('Z' | 'X' | 'x') => {
             log::debug!("cgroup leaf: pid {pid}'s leader exited, group lives");
             None
@@ -119,7 +117,7 @@ fn proc_state(
             );
             None
         }
-    })
+    }
 }
 
 /// Why [`read_proc_state`] has no state letter.
@@ -183,7 +181,7 @@ fn read_proc_state(kernel: &dyn crate::identity::Kernel, pid: u32) -> Result<cha
         .map_err(StateUnknown::View)?;
     match pid_file::read(kernel, &proc_dir, pid, "stat") {
         Ok(ReadOutcome::Read(stat)) => state_from_stat(stat),
-        Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => Err(StateUnknown::Skipped(e)),
+        Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => Err(StateUnknown::Skipped(e)),
         Ok(ReadOutcome::Refused(refusal)) => Err(StateUnknown::Refused(
             refusal.unsupported(format!("reading pid {pid}'s stat")),
         )),
@@ -198,11 +196,12 @@ fn state_from_stat(stat: Vec<u8>) -> Result<char, StateUnknown> {
         .ok_or(StateUnknown::Unparsable(stat))
 }
 
-/// What [`CgroupLeaf::drain_step`] found.
+/// One step of a wait on a leaf's state ([`CgroupLeaf::drain_step`], `LeafFreeze::step_on`), which
+/// [`block_on_steps`] blocks on and the async drivers await.
 #[cfg(target_os = "linux")]
-pub(crate) enum DrainStep {
+pub(crate) enum LeafStep<T> {
     /// The wait's answer.
-    Done(crate::containment::TreeDrain),
+    Done(T),
     /// Block on `listener` until `deadline` (`None`: unbounded), then step again. Carries the
     /// caller's instant, not a duration: a duration would go stale between computing it and
     /// starting the wait.
@@ -210,6 +209,97 @@ pub(crate) enum DrainStep {
         listener: event_listener::EventListener,
         deadline: Option<std::time::Instant>,
     },
+}
+
+/// What [`CgroupLeaf::drain_step`] found.
+#[cfg(target_os = "linux")]
+pub(crate) type DrainStep = LeafStep<crate::containment::TreeDrain>;
+
+/// The answer of a wait on a leaf's state, and what the test probes call its blocks.
+#[cfg(target_os = "linux")]
+pub(crate) trait LeafWaitAnswer {
+    /// A thread's block on the pump's broadcast.
+    #[cfg(test)]
+    const BLOCK: crate::wait::block_probe::WaitObject<'static>;
+    /// A task's await of it.
+    #[cfg(all(test, feature = "tokio"))]
+    const AWAIT: crate::wait::block_probe::WaitObject<'static>;
+    /// The wait, for `RoundCheck`'s report.
+    #[cfg(test)]
+    const NAME: &'static str;
+}
+
+#[cfg(target_os = "linux")]
+impl LeafWaitAnswer for crate::containment::TreeDrain {
+    #[cfg(test)]
+    const BLOCK: crate::wait::block_probe::WaitObject<'static> = crate::wait::block_probe::WaitObject::Drain;
+    #[cfg(all(test, feature = "tokio"))]
+    const AWAIT: crate::wait::block_probe::WaitObject<'static> = crate::wait::block_probe::WaitObject::DrainAwait;
+    #[cfg(test)]
+    const NAME: &'static str = "wait_drained";
+}
+
+/// Block on the steps `step` takes until one answers: on each `Block`, until the pump's next
+/// broadcast or the step's deadline, whichever comes first. A timeout is looked at by the next step.
+#[cfg(target_os = "linux")]
+pub(crate) fn block_on_steps<T: LeafWaitAnswer>(
+    mut step: impl FnMut() -> Result<LeafStep<T>, crate::error::Error>,
+) -> Result<T, crate::error::Error> {
+    use event_listener::Listener as _;
+
+    // Only the bounded arm advances the frozen clock, so only it is checked.
+    #[cfg(test)]
+    let mut check = crate::wait::test_clock::RoundCheck::new(T::NAME);
+    loop {
+        match step()? {
+            LeafStep::Done(answer) => return Ok(answer),
+            LeafStep::Block {
+                listener,
+                deadline: None,
+            } => {
+                #[cfg(test)]
+                crate::wait::block_probe::blocking(None, T::BLOCK);
+                listener.wait();
+                #[cfg(test)]
+                fault::notify_wait_site_park(fault::WaitSitePark {
+                    deadline: None,
+                    woken: true,
+                });
+            }
+            LeafStep::Block {
+                listener,
+                deadline: Some(at),
+            } => {
+                #[cfg(test)]
+                check.round();
+                #[cfg(test)]
+                crate::wait::block_probe::blocking(
+                    Some(at.saturating_duration_since(std::time::Instant::now())),
+                    T::BLOCK,
+                );
+                #[cfg(test)]
+                let call_start = std::time::Instant::now();
+                #[cfg_attr(
+                    not(test),
+                    allow(unused_variables, reason = "`woken` is read only by the test-only recording below")
+                )]
+                let woken = wait_deadline_seamed(listener, at);
+                // Bounds what would otherwise be an unbounded spin under a mock clock a test
+                // forgot to advance: `at` is a real `Instant`, so once real time passes it
+                // this returns immediately every iteration, and only a frozen `remaining()`
+                // that never catches up would keep re-arming the same, already-past
+                // deadline forever. See `test_clock::advance_by_elapsed_if_frozen`'s own doc.
+                // A no-op outside tests and whenever the clock isn't frozen.
+                #[cfg(test)]
+                crate::wait::test_clock::advance_by_elapsed_if_frozen(call_start.elapsed());
+                #[cfg(test)]
+                fault::notify_wait_site_park(fault::WaitSitePark {
+                    deadline: Some(at),
+                    woken,
+                });
+            }
+        }
+    }
 }
 
 /// A member [`CgroupLeaf::list_members`] found in the leaf's subtree: its identity, and the cgroup id
@@ -272,7 +362,7 @@ pub(crate) struct CgroupLeaf {
     /// Nothing is done through it: see [`LeafDir`].
     pub(super) leaf_path: PathBuf,
     /// The leaf's directory and its parent, held from creation.
-    dir: LeafDir,
+    pub(super) dir: LeafDir,
     /// The kernel its spawn started with, which every read by a task's number asks (`/proc`, a pidfd):
     /// a clone of the child box's, since a failed spawn tears the leaf down before any box exists and
     /// `Child` drops its box before its tree.
@@ -280,7 +370,7 @@ pub(crate) struct CgroupLeaf {
     /// The leaf's drain watch, held from creation so that no wait on it ever lacks one. Read by
     /// the pump this watcher owns, which broadcasts each change to every wait.
     /// Boxed: its pump would make every `Mechanism` as large as a leaf.
-    watch: Box<Watcher>,
+    pub(super) watch: Box<Watcher>,
     /// Pre-opened `cgroup.procs` fd for the `pre_exec` write. Close-on-exec: the write happens
     /// between `fork` and `exec`, and no program this process starts may inherit it. Numbered
     /// 3 or above, so it never shares a number with the child's stdio. `None` once the
@@ -293,8 +383,7 @@ pub(crate) struct CgroupLeaf {
     /// Whether the child may be in the leaf (it reported entering it, or the spawn could not read its
     /// report), recorded when the verdict is taken: the leaf is killed through unless it is false.
     pub(super) entered: bool,
-    /// Whether `entered` rests on an unreadable report rather than the child's own: the child may be
-    /// outside the leaf, in its process group, so the leaf is not its whole containment.
+    /// Whether `entered` rests on an unreadable report rather than the child's own.
     pub(super) unproven: bool,
     /// The leaf's unified-hierarchy path, as `/proc/<pid>/cgroup` prints it. `None` for a leaf
     /// created outside the cgroup filesystem.
@@ -323,6 +412,10 @@ pub(crate) struct CgroupLeaf {
     /// or its abandonment) warns once and keeps waiting (principle 2); `None`: it does not. The
     /// spawn's policy sets it when the leaf is created.
     teardown_warn_after: Option<std::time::Duration>,
+    /// The calls holding the leaf frozen ([`freeze`](Self::freeze)). Locked only around the count
+    /// and the `cgroup.freeze` write, never across a wait.
+    /// Boxed to keep `Mechanism` small.
+    pub(super) freeze_holders: Box<std::sync::Mutex<FreezeHolders>>,
 }
 
 /// Why a spawn-side resource of a [`CgroupLeaf`] is missing.
@@ -341,6 +434,18 @@ fn wait_deadline_seamed(listener: event_listener::EventListener, at: std::time::
     #[cfg(test)]
     fault::notify_wait_deadline_arg(at);
     listener.wait_deadline(at).is_some()
+}
+
+/// Why the first step of a leaf's teardown ([`remove_else_kill`](CgroupLeaf::remove_else_kill)) did not
+/// remove the leaf.
+#[cfg(target_os = "linux")]
+pub(crate) struct RemovalFailure {
+    /// The `rmdir`'s failure. One that says the leaf is already gone ([`removed_after_drain`]) is no
+    /// failure of the teardown.
+    pub(crate) rmdir: io::Error,
+    /// The refusal of the leaf's `cgroup.kill`, by this step or by an earlier write. `None` when a
+    /// kill landed, and when this step had none to make.
+    pub(crate) refused_kill: Option<std::sync::Arc<crate::error::Error>>,
 }
 
 /// What `hard_kill` writes to `cgroup.kill`.
@@ -391,8 +496,7 @@ impl CgroupLeaf {
     }
 
     /// Whether the child reported entering this leaf, so that the leaf is its whole containment, once
-    /// the verdict is taken. `false` for a child whose report could not be read: it may be in its
-    /// process group instead.
+    /// the verdict is taken. `false` for a child whose report could not be read, in either mode.
     pub(crate) fn child_proven_in(&self) -> bool {
         debug_assert!(self.verdict.is_none(), "the verdict is not taken yet");
         self.entered && !self.unproven
@@ -456,10 +560,7 @@ impl CgroupLeaf {
             PlacementReport::Unknown(errno) => NotEntered::Unknown(errno),
         };
         let path = self.leaf_path.join("cgroup.procs");
-        let (child_state, pidfd_unlooked) = match proc_state(&*self.kernel, child) {
-            Ok(state) => (state, false),
-            Err(_) => (None, true),
-        };
+        let child_state = proc_state(&*self.kernel, child);
         Err(match self.dir.read("cgroup.procs") {
             Ok(procs) => NotPlaced::Absent {
                 pid: child.pid,
@@ -467,14 +568,12 @@ impl CgroupLeaf {
                 procs,
                 report,
                 child_state,
-                pidfd_unlooked,
             },
             Err(source) => NotPlaced::Unreadable {
                 pid: child.pid,
                 path,
                 source,
                 report,
-                pidfd_unlooked,
             },
         })
     }
@@ -620,28 +719,30 @@ impl CgroupLeaf {
         };
         #[cfg(not(test))]
         let written = self.dir.write("cgroup.kill", KILL_PAYLOAD);
-        let gone = written.as_ref().err().is_some_and(removed_after_drain);
         // Every answer is recorded here, a gone leaf's included: it is the teardown's one write.
-        self.kill.record(match &written {
-            Err(e) if !gone => Err(e),
-            _ => Ok(()),
-        });
         match written {
             Ok(()) => {
+                self.kill.record(Ok(()));
                 #[cfg(test)]
                 fault::record_leaf_step(|| "kill".to_string());
                 #[cfg(test)]
                 fault::run_after_kill_write();
                 Ok(())
             }
-            Err(_) if gone => {
+            Err(e) if removed_after_drain(&e) => {
+                self.kill.record(Ok(()));
                 log::debug!("cgroup.kill: leaf {} is already gone", path.display());
                 Ok(())
             }
-            Err(e) => Err(crate::error::Error::Containment {
-                detail: format!("the kernel refused the write of {}", path.display()),
-                source: Some(crate::error::Error::io_cause(e)),
-            }),
+            Err(e) => {
+                let cause = crate::error::Error::io_cause(e);
+                let refused = || crate::error::Error::Containment {
+                    detail: format!("the kernel refused the write of {}", path.display()),
+                    source: Some(cause.clone()),
+                };
+                self.kill.record(Err(std::sync::Arc::new(refused())));
+                Err(refused())
+            }
         }
     }
 
@@ -657,8 +758,6 @@ impl CgroupLeaf {
     /// teardown of the leaf asks here.
     pub(crate) fn kill_unless_written(&self) -> KillAnswer {
         self.kill.answer().unwrap_or_else(|| {
-            // The write records its answer, as the text of the OS error's whole chain, which every
-            // teardown of the leaf reads: the writer words its failure as a later one does.
             _ = self.hard_kill();
             self.kill.answer().expect("`hard_kill` records its answer")
         })
@@ -668,16 +767,14 @@ impl CgroupLeaf {
     /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write ([`kill_unless_written`](Self::kill_unless_written))
     /// when the child entered the leaf and it is armed. A leaf that is empty is removed and records
     /// no kill. The awaited teardown awaits the drain this kill bounds before it drops the leaf, so
-    /// the drop finds it drained. `Err` is the `rmdir`'s failure; a failed write is the teardown's
-    /// answer, which the drop reports.
-    pub(crate) fn remove_else_kill(&self) -> io::Result<()> {
-        let first = self.rmdir_leaf();
-        if let Err(e) = &first {
-            if !removed_after_drain(e) && self.child_entered() && self.armed.load(Ordering::Relaxed) {
-                _ = self.kill_unless_written();
-            }
-        }
-        first
+    /// the drop finds it drained.
+    pub(crate) fn remove_else_kill(&self) -> Result<(), RemovalFailure> {
+        let Err(rmdir) = self.rmdir_leaf() else {
+            return Ok(());
+        };
+        let kills = !removed_after_drain(&rmdir) && self.child_entered() && self.armed.load(Ordering::Relaxed);
+        let refused_kill = kills.then(|| self.kill_unless_written().err()).flatten();
+        Err(RemovalFailure { rmdir, refused_kill })
     }
 
     /// Block until every process in the leaf has EXITED (not reaped) — `cgroup.events`'s
@@ -692,62 +789,7 @@ impl CgroupLeaf {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<crate::containment::TreeDrain, crate::error::Error> {
-        use event_listener::Listener as _;
-
-        // Only the bounded arm advances the frozen clock, so only it is checked.
-        #[cfg(test)]
-        let mut check = crate::wait::test_clock::RoundCheck::new("wait_drained");
-        loop {
-            match self.drain_step(deadline)? {
-                DrainStep::Done(drain) => return Ok(drain),
-                DrainStep::Block {
-                    listener,
-                    deadline: None,
-                } => {
-                    #[cfg(test)]
-                    crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Drain);
-                    listener.wait();
-                    #[cfg(test)]
-                    fault::notify_wait_site_park(fault::WaitSitePark {
-                        deadline: None,
-                        woken: true,
-                    });
-                }
-                // A timeout is looked at by the next step, which reads the leaf once more.
-                DrainStep::Block {
-                    listener,
-                    deadline: Some(at),
-                } => {
-                    #[cfg(test)]
-                    check.round();
-                    #[cfg(test)]
-                    crate::wait::block_probe::blocking(
-                        Some(at.saturating_duration_since(std::time::Instant::now())),
-                        crate::wait::block_probe::WaitObject::Drain,
-                    );
-                    #[cfg(test)]
-                    let call_start = std::time::Instant::now();
-                    #[cfg_attr(
-                        not(test),
-                        allow(unused_variables, reason = "`woken` is read only by the test-only recording below")
-                    )]
-                    let woken = wait_deadline_seamed(listener, at);
-                    // Bounds what would otherwise be an unbounded spin under a mock clock a test
-                    // forgot to advance: `at` is a real `Instant`, so once real time passes it
-                    // this returns immediately every iteration, and only a frozen `remaining()`
-                    // that never catches up would keep re-arming the same, already-past
-                    // deadline forever. See `test_clock::advance_by_elapsed_if_frozen`'s own doc.
-                    // A no-op outside tests and whenever the clock isn't frozen.
-                    #[cfg(test)]
-                    crate::wait::test_clock::advance_by_elapsed_if_frozen(call_start.elapsed());
-                    #[cfg(test)]
-                    fault::notify_wait_site_park(fault::WaitSitePark {
-                        deadline: Some(at),
-                        woken,
-                    });
-                }
-            }
-        }
+        block_on_steps(|| self.drain_step(deadline))
     }
 
     /// One step of a wait on the leaf's drain, shared by the sync and async waits: read the leaf,
@@ -795,20 +837,22 @@ impl CgroupLeaf {
         if self.watch.saw_removal() || self.drain_now()? == TreeDrain::AllMembersExited {
             return Ok(Some(TreeDrain::AllMembersExited));
         }
-        match self.watch.failure() {
-            Some(failure) => {
-                let context = format!(
-                    "the drain of cgroup leaf {} can no longer be watched: {}",
-                    self.leaf_path.display(),
-                    failure.words
-                );
-                Err(crate::error::Error::Io(crate::error::io_context_or_other(
-                    context,
-                    failure.cause.as_ref().map(crate::error::shared_io),
-                )))
-            }
-            None => Ok(None),
-        }
+        self.watch_failure("drain").map_or(Ok(None), Err)
+    }
+
+    /// Why the pump that reports each change of the leaf's `cgroup.events` has stopped, if it has,
+    /// as the error of a wait for the leaf's `what` (`drain`, `freeze`).
+    pub(super) fn watch_failure(&self, what: &str) -> Option<crate::error::Error> {
+        let failure = self.watch.failure()?;
+        let context = format!(
+            "the {what} of cgroup leaf {} can no longer be watched: {}",
+            self.leaf_path.display(),
+            failure.words
+        );
+        Some(crate::error::Error::Io(crate::error::io_context_or_other(
+            context,
+            failure.cause.as_ref().map(crate::error::shared_io),
+        )))
     }
 
     /// Whether the leaf has drained, read now through the held leaf directory, without the watch.
@@ -1416,6 +1460,7 @@ impl CgroupLeaf {
             placed: super::PlacedAtRemoval::default(),
             removed: AtomicBool::new(false),
             teardown_warn_after,
+            freeze_holders: Default::default(),
         }
     }
 
@@ -1444,14 +1489,30 @@ impl CgroupLeaf {
 impl Drop for CgroupLeaf {
     fn drop(&mut self) {
         let mut warn = self.warn();
-        self.tear_down(&mut warn);
+        // The teardown says a refused kill itself.
+        _ = self.tear_down(&mut warn, false);
     }
 }
 
 #[cfg(target_os = "linux")]
 impl CgroupLeaf {
+    /// Tears the leaf of a failed spawn down as its [`Drop`] does, and answers with a refused
+    /// `cgroup.kill`, which is the caller's to report: the leaf says only that it was left behind. The
+    /// placement verdict is taken first.
+    pub(crate) fn tear_down_failed_spawn(mut self) -> Option<std::sync::Arc<crate::error::Error>> {
+        debug_assert!(!self.holds_verdict_to_take(), "the verdict is not taken yet");
+        let mut warn = self.warn();
+        self.tear_down(&mut warn, true)
+    }
+
     /// What [`Drop`] does, with `warn` for each wait for the drain; `Drop` does nothing after it.
-    fn tear_down(&mut self, warn: &mut dyn TeardownWarn) {
+    /// Answers with the refusal of the armed teardown's `cgroup.kill`; `kill_owed` says the caller
+    /// reports it ([`drain_and_remove`](Self::drain_and_remove)).
+    fn tear_down(
+        &mut self,
+        warn: &mut dyn TeardownWarn,
+        kill_owed: bool,
+    ) -> Option<std::sync::Arc<crate::error::Error>> {
         // The pump the leaf owns stops and is joined before anything else: the teardown below
         // uses the watch itself.
         self.watch.stop_pump();
@@ -1463,7 +1524,7 @@ impl CgroupLeaf {
             self.abandon_without_child(warn);
         }
         if std::mem::replace(&mut self.abandoned, true) {
-            return;
+            return None;
         }
         // Remove the leaf. If still occupied, fire cgroup.kill (unless a write was made, whose
         // answer stands: one write per teardown), wait for the leaf to drain, then retry — but only
@@ -1475,8 +1536,12 @@ impl CgroupLeaf {
         // makes the drain wait for that process to exit, warned past 1 s. A migrant came from a
         // party that already controls the subtree (see `LeafDir::rmdir`), and the fork race is the
         // documented assumption of `Command::kill_on_drop`.
-        let Err(first) = self.remove_else_kill() else {
-            return;
+        let Err(RemovalFailure {
+            rmdir: first,
+            refused_kill,
+        }) = self.remove_else_kill()
+        else {
+            return None;
         };
         // `Drop` kills only when the child entered the leaf and it is still armed:
         //
@@ -1490,7 +1555,7 @@ impl CgroupLeaf {
             if !removed_after_drain(&first) {
                 self.report_left_unkilled(false, &first, None);
             }
-            return;
+            return None;
         }
         // Opted out (see `disarm`): Drop itself never fires `cgroup.kill`. But opting out of
         // Drop's own teardown is not opting out of a kill the caller already did through
@@ -1501,7 +1566,7 @@ impl CgroupLeaf {
         // does. A tree left running (never killed) keeps its leaf by request, with no retry.
         if !self.armed.load(Ordering::Relaxed) {
             if removed_after_drain(&first) {
-                return;
+                return None;
             }
             if self.kill_landed() {
                 self.drain_and_remove(
@@ -1509,7 +1574,7 @@ impl CgroupLeaf {
                     warn,
                     false,
                 );
-                return;
+                return None;
             }
             // Never killed: the caller asked for this tree to be left running, and Drop honors
             // that — it does not kill. But "left running" and "already exited on its own" are
@@ -1526,13 +1591,14 @@ impl CgroupLeaf {
                 Ok(_) => self.report_left_unkilled(true, &first, None),
                 Err(e) => self.report_left_unkilled(true, &first, Some(&e)),
             }
-            return;
+            return None;
         }
         // Armed: kill through the leaf, wait for it to drain, and only then remove it. A leaf
         // that is already gone left nothing behind.
         if !removed_after_drain(&first) {
-            self.drain_and_remove("after its handle's teardown", warn, false);
+            self.drain_and_remove("after its handle's teardown", warn, kill_owed);
         }
+        refused_kill
     }
 }
 
@@ -1572,8 +1638,9 @@ impl CgroupLeaf {
         }
         if let Err(e) = self.kill_unless_written() {
             why.add(format_args!(
-                "cgroup leaf {}: cgroup.kill failed ({e})",
-                self.leaf_path.display()
+                "cgroup leaf {}: cgroup.kill failed ({})",
+                self.leaf_path.display(),
+                crate::error::Report(&*e)
             ));
         }
     }
@@ -1614,13 +1681,13 @@ impl CgroupLeaf {
     /// ([`LEFT_BEHIND_CAUSES`]), which another attempt would only make rarer, never impossible.
     ///
     /// `kill_owed` says the caller reports a failed `cgroup.kill` itself (the abandonment's one
-    /// warn), so the report of the leaf left behind does not repeat why.
+    /// warn, or a failed spawn's error or warn), so the report of the leaf left behind does not repeat why.
     fn drain_and_remove(&mut self, context: &str, warn: &mut dyn TeardownWarn, kill_owed: bool) {
         if let Err(e) = self.kill_unless_written() {
             let failed = if kill_owed {
-                "the kill through it failed, as reported with the abandonment".to_string()
+                "the kill through it failed, as reported with its failed spawn".to_string()
             } else {
-                format!("cgroup.kill failed ({e})")
+                format!("cgroup.kill failed ({})", crate::error::Report(&*e))
             };
             warn_leaf_left_behind(&self.leaf_path, format_args!("rmdir failed {context}; {failed}"));
             return;
@@ -1719,7 +1786,7 @@ impl CgroupLeaf {
         let unread = unread.map_or(String::new(), |e| {
             format!("; its drain could not be read ({})", crate::error::Report(e))
         });
-        if self.kill.failure().is_some() {
+        if let Some(Err(_)) = self.kill.answer() {
             warn_leaf_left_behind(
                 &self.leaf_path,
                 format_args!(
@@ -2015,6 +2082,7 @@ pub(crate) fn create_leaf_under(
         placed: super::PlacedAtRemoval::default(),
         removed: AtomicBool::new(false),
         teardown_warn_after,
+        freeze_holders: Default::default(),
     })
 }
 

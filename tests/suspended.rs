@@ -1393,10 +1393,6 @@ fn main() {
             let (row, action, marker) = parent_role(&rest);
             frozen_parent_main(row, action, marker);
         }
-        common::temp_root::apply();
     }
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

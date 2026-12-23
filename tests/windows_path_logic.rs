@@ -14,13 +14,6 @@ mod verdict_tests;
 #[path = "../src/test_harness.rs"]
 mod test_harness;
 
-#[path = "../cosca-path/src/test_temp_root.rs"]
-mod temp_root;
-
 fn main() {
-    temp_root::apply();
-    let mut runner = skuld::TestRunner::new();
-    runner.libtest_names();
-    runner.require_known_labels();
-    runner.run()
+    test_harness::run_suite()
 }

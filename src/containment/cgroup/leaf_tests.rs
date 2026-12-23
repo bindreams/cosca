@@ -2,6 +2,8 @@
 use std::os::fd::AsFd as _;
 
 use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, pidfd_of};
+#[cfg(target_os = "linux")]
+use crate::containment::cgroup::test_support::{entered_real_leaf, entered_real_leaf_of};
 use crate::containment::cgroup::{DrainStep, LeafError, NotEntered, NotPlaced, PlacementReport};
 #[cfg(target_os = "linux")]
 use crate::test_child::{blocker, blocker_with, StdChild};
@@ -865,7 +867,7 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
 
     let (sent, wait) = leaf.kill(None).split();
 
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(
         wait.members(),
         [id.into()],
@@ -891,7 +893,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
     place(&member, &leaf.leaf_path);
 
     let (sent, mut wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(wait.members(), [id.into()], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
@@ -926,7 +928,7 @@ fn a_cgroup_kill_the_kernel_refused_waits_for_no_member(#[fixture(cgroup)] _grou
     let _refused = fault::fail_next_kill_write();
 
     let (sent, wait) = leaf.kill(None).split();
-    assert!(sent.into_result().is_err(), "the kill was refused");
+    assert!(sent.outcome.into_result().is_err(), "the kill was refused");
     let blocked = Rc::new(Cell::new(false));
     let _blocking = crate::wait::block_probe::on_blocking({
         let blocked = blocked.clone();
@@ -986,7 +988,7 @@ fn a_member_that_left_the_leaf_before_the_kill_is_neither_killed_nor_waited_for(
     });
 
     let (sent, wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     wait.wait(None).expect("the leaf drained");
 
     assert!(!blocked.get(), "the wait blocked on a member that left the leaf");
@@ -1915,6 +1917,8 @@ fn an_armed_drop_after_a_failed_kill_does_not_write_it_again() {
     assert!(fake.leaf.exists(), "the leaf is left behind");
     let warns = crate::log_capture::records_since(mark, "cgroup.kill failed");
     assert_eq!(warns.len(), 1, "the failed kill is warned once: {warns:?}");
+    let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(warns[0].contains(&refusal), "it says the OS error: {warns:?}");
 }
 
 /// An armed `Drop` after a `cgroup.kill` that landed (`kill_tree()`) waits for that kill's drain and
@@ -1949,6 +1953,39 @@ fn an_armed_drop_after_a_landed_kill_waits_for_its_drain_and_does_not_write_it_a
         "the drop waits for the drain of the kill that landed, then removes the leaf"
     );
     assert!(!fake.leaf.exists());
+}
+
+/// A failed `cgroup.kill` write leaves the tree not killed, so a later tree kill writes again.
+///
+/// Mutant: `CgroupLeaf::bare_kill` answers with the recorded failure and writes nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_later_tree_kill_writes_a_failed_cgroup_kill_again() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::{Call, KillTree, Mechanism, Tree};
+
+    let fake = FakeLeaf::new("cosca-failed-kill-written-again", false);
+    let (leaf_dir, events) = (fake.leaf.clone(), fake.events.clone());
+    fault::set_rmdir_hook(move |_| FakeLeaf::rmdir(&leaf_dir, &events));
+    let tree = Tree::contained(Mechanism::Cgroup(entered_leaf_at(fake.leaf.clone())));
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+    {
+        let _first_write_fails = fault::fail_next_kill_write();
+        let first = tree.kill(None, call, KillTree::SendOnly).answer;
+        first.expect_err("the forced failure");
+    }
+
+    let second = tree.kill(None, call, KillTree::SendOnly).answer;
+
+    second.expect("the later kill writes, and the kernel takes it");
+    assert_eq!(fake.kill_written(), b"1");
+    assert!(tree.cgroup_leaf_for_test().expect("a cgroup tree").kill_landed());
+    drop(tree);
+    fault::take_rmdir_hook();
 }
 
 /// #194 follow-up: in `Drop`'s never-killed branch, a first `rmdir` that fails is not always the
@@ -2196,49 +2233,6 @@ fn sweeping_a_leaf_that_is_already_gone_removes_nothing() {
     );
 }
 
-/// A real leaf whose one member, a `cat` blocked on a piped stdin, entered it. For the lane tests.
-///
-/// The member's stdin is its `Child`'s own: its only job is to keep the leaf populated until a
-/// signal under test ends it. `member.wait()` closes a piped stdin before waiting, an EOF that ends
-/// the member without any signal, so every caller either releases it from a seam that fires after
-/// the signal under test ([`drop_under_a_mount`], which takes the stdin out), or asserts the exit
-/// status carries the signal it expects, or asserts none. Declare the member after the leaf, so it
-/// is killed and reaped before the leaf is removed.
-#[cfg(target_os = "linux")]
-fn entered_real_leaf() -> (crate::containment::cgroup::CgroupLeaf, StdChild) {
-    entered_real_leaf_of(None)
-}
-
-/// [`entered_real_leaf`] with `command` as the member (it must have a piped stdin) when given.
-#[cfg(target_os = "linux")]
-fn entered_real_leaf_of(command: Option<std::process::Command>) -> (crate::containment::cgroup::CgroupLeaf, StdChild) {
-    use std::os::unix::process::CommandExt;
-
-    let mut leaf =
-        crate::containment::cgroup::try_create_leaf(&crate::identity::spawn_kernel(crate::identity::HostKernel), None)
-            .expect("create a real leaf");
-    let procs_fd = leaf.procs_fd();
-    let place = move |cmd: &mut std::process::Command| {
-        // SAFETY: as `cgroup_wait_drained_tracks_two_real_members_through_exit`'s member spawn: the
-        // closure runs between fork and exec, and `leaf` outlives the spawn.
-        unsafe {
-            cmd.pre_exec(move || crate::containment::cgroup::test_support::place_in_pre_exec(procs_fd));
-        }
-    };
-    let member = match command {
-        None => blocker_with(place),
-        Some(mut cmd) => {
-            place(&mut cmd);
-            StdChild::spawn(&mut cmd)
-        }
-    };
-    // std's spawn returned after the `exec`: the member placed itself.
-    leaf.record_placement(PlacementReport::Placed);
-    leaf.take_placement(handle_of(member.id(), &pidfd_of(member.id())))
-        .expect("the member entered the leaf");
-    (leaf, member)
-}
-
 /// Give the calling thread alone a mount namespace, private, so that every mount it makes stays in
 /// it and is gone with the thread.
 #[cfg(target_os = "linux")]
@@ -2405,9 +2399,6 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_parent_still_removes_the_leaf(#[f
     let (levels, _) = drop_under_a_mount(leaf, parent, name, stdin);
     let removed = !leaf_path.exists();
     let status = member.wait().expect("reap the member");
-    if !removed {
-        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-    }
 
     assert!(removed, "the real leaf must be killed through and removed");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
@@ -2456,10 +2447,9 @@ fn cgroup_an_armed_drop_whose_openat2_is_refused_kills_the_tree_and_reports_the_
         .join()
         .expect("the dropping thread");
         let status = member.wait().expect("reap the member");
+        assert!(leaf_path.exists(), "{errno_name}: the drop cannot remove the leaf");
         // This thread's `openat2` is not filtered.
-        if leaf_path.exists() {
-            crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-        }
+        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
 
         assert_eq!(
             status.signal(),
@@ -3436,30 +3426,31 @@ fn a_gone_leafs_kill_is_the_teardowns_one_write() {
     assert!(warns.is_empty(), "the removal wrote again: {warns:?}");
 }
 
-/// The teardown that makes the `cgroup.kill` write and the one that finds it made word its failure
-/// the same.
+/// The teardown that makes the `cgroup.kill` write and the one that finds it made answer with one
+/// failure, which keeps the write's errno.
 ///
-/// Mutant: the writing path answers with the failure's whole chain, the recorded one with its text.
+/// Mutant: the record keeps the failure without its cause.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-fn a_failed_leaf_kill_is_worded_the_same_by_the_writer_and_by_a_later_teardown() {
+fn a_failed_leaf_kill_is_answered_the_same_to_the_writer_and_to_a_later_teardown() {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-kill-wording");
     std::fs::create_dir(&leaf_path).expect("create the leaf");
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(leaf_path);
     let _write_fails = crate::containment::cgroup::fault::fail_next_kill_write();
 
-    let written = leaf.kill_unless_written();
-    let found = leaf.kill_unless_written();
+    let written = leaf.kill_unless_written().expect_err("the write is refused");
+    let found = leaf.kill_unless_written().expect_err("the refusal is final");
 
-    assert_eq!(written, Err(std::io::Error::from_raw_os_error(libc::EIO).to_string()));
-    assert_eq!(found, written);
+    assert_eq!(crate::error::first_os_code(&written), Some(libc::EIO), "{written:?}");
+    assert!(std::sync::Arc::ptr_eq(&written, &found), "{written:?} / {found:?}");
 }
 
 /// A failed `cgroup.kill` of an abandoned spawn is warned once when the `rmdir` then succeeds: the
 /// removal reports nothing, so the abandonment's one warn carries it.
 ///
-/// Mutant: the failed kill is logged at `debug` and the successful removal says nothing.
+/// Mutants: the failed kill is logged at `debug` and the successful removal says nothing; the warn leaves the OS
+/// error out.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn an_abandoned_spawns_failed_leaf_kill_is_warned_when_the_removal_succeeds() {
@@ -3478,6 +3469,8 @@ fn an_abandoned_spawns_failed_leaf_kill_is_warned_when_the_removal_succeeds() {
     assert!(!leaf_path.exists(), "the leaf is removed");
     let warns = crate::log_capture::records_since_on_current_thread(mark, "cgroup.kill failed");
     assert_eq!(warns.len(), 1, "the failed kill is warned once: {warns:?}");
+    let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(warns[0].1.contains(&refusal), "it says the OS error: {warns:?}");
 }
 
 /// A spawn abandoned with no report recorded cannot tell whether its child forked, but a child with
