@@ -401,6 +401,9 @@ impl ProcessId {
     /// handle. An open by pid reads through the handle it keeps instead: `of_opened_with` on Linux, and
     /// `of_held_with` from `WindowsProcess::open_pid` on Windows. macOS has no handle to keep, and its
     /// `MacosProcess::open_pid` reads here.
+    ///
+    /// It answers who has the number. A caller that holds a `ProcessId` and asks whether that process still has
+    /// it calls [`exists_with`](Self::exists_with).
     pub(crate) fn of_with(kernel: &dyn Kernel, pid: RawPid) -> NumberRead {
         #[cfg(target_os = "linux")]
         {
