@@ -1,6 +1,6 @@
-//! The POSIX program lookup: [`super::search`] on the POSIX grammar, behind [`crate::lookup::find`]. It
-//! is the one search every unix spawn makes in the parent (the Linux ordinary spawn, the Linux elevation
-//! shim and the macOS spawn, through `Invocation::find`), and elevation's detection of its front.
+//! The POSIX program lookup, behind [`crate::lookup::find`]. It is the one search every unix spawn makes
+//! in the parent (the Linux ordinary spawn, the Linux elevation shim and the macOS spawn, through
+//! `Invocation::find`), and elevation's detection of its front.
 //!
 //! The rules:
 //!
@@ -27,43 +27,75 @@
 //! - A name that names no file, or holds a NUL, is refused before the directory is looked at.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
-use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
+use cosca_path::{posix, PurePath};
+
+use super::{first_file, is_file, posix_name, ErrorPolicy, NameKind, Target};
 use crate::error::Error;
 use crate::lookup::env::Env;
+
+/// [`crate::lookup::classify`] on POSIX.
+pub(super) fn classify(program: &OsStr) -> Result<NameKind, Error> {
+    let name = posix_name(program)?;
+    Ok(if name.is_bare_name() {
+        NameKind::Bare
+    } else if name.is_absolute() {
+        NameKind::Absolute
+    } else {
+        NameKind::Relative
+    })
+}
 
 /// The file `program` resolves to for a spawn with `current_dir(base)` and the environment `env`, by
 /// the module doc's rules, under `policy`. `None`: searched, nothing found.
 ///
-/// `base` is read only for a relative name (a missing or non-directory base is its own error),
-/// and nothing reads this process's directory.
+/// `base` is read only for a relative name (a missing or non-directory base is its own error, the
+/// OS's, bare, as the child's `chdir` gives it), and nothing reads this process's directory.
 pub(super) fn find(
     program: &OsStr,
     base: Option<&Path>,
     env: &Env,
     policy: &ErrorPolicy,
 ) -> Result<Option<Target>, Error> {
-    if let Some(refused) = refusal(program, false) {
-        return Err(refused);
-    }
-    let input = ResolveInput {
-        program: Path::new(program),
-        cwd: base,
-        system_dirs: &|| Ok(Vec::new()),
-        path_var: env.get("PATH"),
-        windows: false,
-        policy,
-        normalise: &|path| Ok(path.to_path_buf()),
-        child_drive_dir: &|_| None,
-        same_drive: &|_, _| false,
+    let kind = classify(program)?;
+    let file = match (kind, base) {
+        (NameKind::Bare, _) => search_path(program, env.get("PATH"), policy)?,
+        (NameKind::Relative, Some(base)) => {
+            // The trailing separator makes the OS refuse a non-directory (`ENOTDIR`).
+            std::fs::metadata(base.join("")).map_err(Error::Io)?;
+            // A relative base is probed as given: the OS reads it against the directory this process
+            // inherited, which is the directory the child reads the name against.
+            located(base.join(program))?
+        }
+        (NameKind::Relative, None) | (NameKind::Absolute, _) => located(PathBuf::from(program))?,
     };
-    check_base(&input)?;
-    Ok(search(input)?.map(|file| Target {
+    Ok(file.map(|file| Target {
         file,
         dir: base.map(Path::to_path_buf),
-        kind: name_kind(program, false),
+        kind,
     }))
+}
+
+/// A name with a `/` is no search: whatever is at `path` is the match, and a failed probe is the OS's own
+/// error, bare, for a spawn's caller to branch on.
+fn located(path: PathBuf) -> Result<Option<PathBuf>, Error> {
+    Ok(is_file(&path, true).map_err(Error::Io)?.then_some(path))
+}
+
+/// The bare name `program` in the entries of `path_var`, split on `:` alone: a `"` is a filename byte. An
+/// entry that is not absolute, an empty one among them, is skipped: it means this process's directory,
+/// or one in it.
+fn search_path(program: &OsStr, path_var: Option<&OsStr>, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
+    let entries = path_var
+        .unwrap_or_default()
+        .as_bytes()
+        .split(|&b| b == b':')
+        .map(posix::Path::from_bytes)
+        .filter(|entry| entry.is_absolute())
+        .map(|entry| (entry.as_std_path(), entry.as_std_path().join(program)));
+    first_file(entries, policy)
 }
 
 /// The errno for a lookup error, for a caller that can only say a number (the elevation shim's

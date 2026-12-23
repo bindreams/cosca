@@ -624,27 +624,19 @@ fn spawn_reported<S: Start>(
                     Some(failure) => failure.cause,
                     None => spawn_identity_error(other, cause),
                 };
-                drop(prepared);
+                owe_failed_kills(prepared.tear_down_leaf().as_ref(), &mut why);
                 let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
             let _ = never_ran;
-            // Linux, where `PIDFD_SIGNAL_PROCESS_GROUP` is not answered as a kernel without it (before 6.9,
-            // or a filter on this thread): the group the root may have left members in, whoever reaped the root.
+            // The containment goes first, whoever reaped the root: the teardown below waits for a contained
+            // front that the leaf's kill reached, and says what became of it.
             #[cfg(target_os = "linux")]
-            let group_kill_failure = if front.is_none() {
-                kill_group_before_teardown(&prepared, handle, &mut why)
-            } else {
-                None
-            };
-            // A front's containment goes first: a cgroup leaf's drop kills it, so the teardown below
-            // waits for a contained front that kill reached, and says what became of it.
+            let failed_kills = prepared.tear_down(handle);
             #[cfg(target_os = "linux")]
-            if front.is_some() {
-                drop(prepared);
-            }
+            owe_failed_kills(failed_kills.as_ref(), &mut why);
             #[cfg(target_os = "macos")]
             if front.is_none() {
                 note_group_left_running(&prepared, pid, &mut why);
@@ -672,9 +664,9 @@ fn spawn_reported<S: Start>(
                 &mut why,
             );
             let failure = SpawnFailure::started(error, child_fate, unreaped).with_detail(detail);
-            // The group's refused kill came before the teardown's failures.
+            // The containment's kills came before the teardown's.
             #[cfg(target_os = "linux")]
-            let failure = failure.with_cleanup(group_kill_failure);
+            let failure = failure.with_cleanup(failed_kills);
             return Err(failure.with_cleanup(cleanup));
         }
     };
@@ -762,16 +754,23 @@ fn unreleased(
     failure: crate::containment::dispatch::AttachFailure,
     why: &mut Diagnosis,
 ) -> crate::containment::dispatch::AttachFailure {
-    for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
-        why.add(format_args!(
-            "the attach's cleanup failed: {report}",
-            report = crate::error::Report(failed.as_ref())
-        ));
-    }
+    owe_failed_kills(failure.cleanup.as_ref(), why);
     crate::containment::dispatch::AttachFailure {
         not_started: true,
         cleanup: None,
         ..failure
+    }
+}
+
+/// Linux: owes `why`, the failed spawn's one warn, each kill of the spawn's containment that `failed`
+/// ([`Prepared::tear_down`](crate::containment::Prepared::tear_down)).
+#[cfg(target_os = "linux")]
+fn owe_failed_kills(failed: Option<&Failures>, why: &mut Diagnosis) {
+    for failure in failed.into_iter().flat_map(|failures| failures.iter()) {
+        why.add(format_args!(
+            "a kill of the spawn's tree failed, so its members may be left running: {report}",
+            report = crate::error::Report(failure.as_ref())
+        ));
     }
 }
 
@@ -1123,9 +1122,7 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation.find(env, cmd.get_on_lookup_error())?;
     // As on the raw backend, a program refused on its shape is named before a refused directory.
     #[cfg(windows)]
-    if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
-        return Err(refused);
-    }
+    crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
@@ -2096,82 +2093,6 @@ pub(crate) fn settle_before_teardown(
     )
 }
 
-/// Linux: kill the process group of a failed spawn's root before its teardown, as
-/// [`Prepared::kill_group_before_attach`](crate::containment::Prepared::kill_group_before_attach)
-/// decides. A group nothing killed (`PIDFD_SIGNAL_PROCESS_GROUP` answered as a kernel without it, one that could not
-/// be asked, a refused kill) is owed to `why`, the teardown's one warn, which says the group's
-/// members may be left running, and is a failure of the teardown, returned for the error's
-/// `cleanup`. Not for an elevation front, which is sent nothing.
-#[cfg(target_os = "linux")]
-pub(crate) fn kill_group_before_teardown(
-    prepared: &crate::containment::Prepared,
-    child: crate::containment::ChildHandle<'_>,
-    why: &mut Diagnosis,
-) -> Option<Failures> {
-    let unkilled = prepared.kill_group_before_attach(child).err()?;
-    note_refused_group_kill(Some(child.pid), unkilled, false, why);
-    refused_group_kill_failure(child.pid, unkilled)
-}
-
-/// The failure of the process group of the root `pid` that nothing killed, for `unkilled`'s reason.
-#[cfg(target_os = "linux")]
-pub(crate) fn refused_group_kill_failure(
-    pid: u32,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-) -> Option<Failures> {
-    use crate::containment::dispatch::GroupUnkilled;
-    let killing = format!("killing the process group of {}", named(Some(pid)));
-    let failure = match unkilled {
-        GroupUnkilled::NoFlag => std::sync::Arc::new(Error::Unsupported {
-            op: killing,
-            platform: "linux",
-            detail: NO_GROUP_FLAG.to_owned(),
-            source: None,
-        }),
-        GroupUnkilled::Refused(errno) => {
-            Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
-        }
-    };
-    Failures::collect([failure])
-}
-
-/// Why a failed spawn's process group was killed by no one: the group send was answered as a kernel
-/// without the flag.
-#[cfg(target_os = "linux")]
-const NO_GROUP_FLAG: &str = "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
-                             filter on this thread), so nothing was sent to the group, whose number may name \
-                             another group";
-
-/// Owes `why` the process group of `pid`'s root that nothing killed through its pidfd, for
-/// `unkilled`'s reason, which says the group's members may be left running. `reaped`: the root was
-/// already reaped, so it may never have run the program. A std-collected failed exec cannot be told
-/// from a foreign reap (tokio does not report std's failure), so both warn.
-#[cfg(target_os = "linux")]
-pub(crate) fn note_refused_group_kill(
-    pid: Option<u32>,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-    reaped: bool,
-    why: &mut Diagnosis,
-) {
-    use crate::containment::dispatch::GroupUnkilled;
-    let named = named(pid);
-    let reaped = if reaped {
-        "; the child was already reaped, so it may never have run the program"
-    } else {
-        ""
-    };
-    match unkilled {
-        GroupUnkilled::NoFlag => why.add(format!(
-            "members of the process group of {named} may be left running: {NO_GROUP_FLAG}{reaped}"
-        )),
-        GroupUnkilled::Refused(e) => why.add(format!(
-            "spawn teardown could not kill the process group of {named} through its pidfd ({}); its \
-             members may be left running{reaped}",
-            crate::error::Report(&e)
-        )),
-    }
-}
-
 /// macOS: owes `why` that a failed spawn's cleanup sends the process group of the root `pid` nothing,
 /// since macOS has no exact kill of a group, so its members may be left running. Only for a root
 /// whose group is its containment, which is not an elevation front's.
@@ -2776,3 +2697,7 @@ mod held_teardown_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn/identity_group_tests.rs"]
 pub(crate) mod identity_group_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "spawn/unread_placement_tests.rs"]
+mod unread_placement_tests;

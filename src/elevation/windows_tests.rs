@@ -85,7 +85,7 @@ fn is_unsupported<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Unsupported { .. }))
 }
 
-/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::lookup::reject_unloadable_image`]'s refusal.
+/// `Io(InvalidInput)` naming `PATHEXT`: [`crate::lookup::windows::reject_unloadable_image`]'s refusal.
 fn is_pathext_refusal<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("PATHEXT"))
 }
@@ -505,7 +505,7 @@ fn an_elevated_raw_executable_is_refused() {
     );
 }
 
-/// The consent path applies [`crate::lookup::reject_unloadable_image`] to argv[0]: an absolute
+/// The consent path applies [`crate::lookup::windows::reject_unloadable_image`] to argv[0]: an absolute
 /// extensionless `lpFile` may still be PATHEXT-completed by `ShellExecuteEx` (measured without a
 /// class, unmeasured for the `exefile` consent launch).
 #[skuld::test]
@@ -1206,7 +1206,7 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
 /// program.
 ///
 /// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
-/// `exact_in` reads the directory before the program; `refusal` admits a verbatim share-less UNC
+/// `exact_in` reads the directory before the program; `Name::new` admits a verbatim share-less UNC
 /// name; the std route leaves the program to std; `target` reads the directory before the program
 /// with neither setter.
 #[skuld::test]
@@ -1286,7 +1286,7 @@ fn an_elevated_program_reaches_the_launch_completed() {
         (r"\\srv\\shr\tool.exe", r"\\srv\shr\tool.exe"),
         ("//?/UNC//srv/shr/tool.exe", r"\\?\UNC\srv\shr\tool.exe"),
         (r"C:/tools//sub\..\tool.exe", r"C:\tools\tool.exe"),
-        (r"\\?\C:\tools\\tool.exe.\x.exe", r"\\?\C:\tools\\tool.exe.\x.exe"),
+        (r"\\?\C:\tools\tool.exe.\x.exe", r"\\?\C:\tools\tool.exe.\x.exe"),
     ] {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args([written]).elevate();
@@ -1311,7 +1311,7 @@ fn an_elevated_program_reaches_the_launch_completed() {
 fn an_elevated_program_that_completes_to_no_file_is_refused_first() {
     for elevated in [false, true] {
         let mut c = crate::test_child::command(Console::Hidden);
-        c.args([r"\\.\UNC\srv\..\x.exe"])
+        c.args([r"\\.\dev\..\x.exe"])
             .current_dir(nul_between(r"C:\work", "junk"))
             .elevate();
         match plan(&c, &win_host(elevated)) {

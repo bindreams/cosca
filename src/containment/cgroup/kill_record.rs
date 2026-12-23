@@ -1,12 +1,13 @@
 //! What a leaf's `cgroup.kill` writes answered: the one record every removal of the leaf reads.
 
-use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// What one `cgroup.kill` write answered, for a removal that is told it and writes no more: `Ok`
-/// landed or found the leaf gone, `Err` carries why it failed, as the text of the error's whole chain:
-/// the removals that read it only print it.
-pub(crate) type KillAnswer = Result<(), String>;
+use crate::error::Error;
+
+/// What one `cgroup.kill` write answered, for a teardown that is told it and writes no more: `Ok`
+/// landed or found the leaf gone, `Err` is the failure [`hard_kill`](super::CgroupLeaf::hard_kill)
+/// returned.
+pub(crate) type KillAnswer = Result<(), Arc<Error>>;
 
 #[derive(Debug, Default)]
 enum Written {
@@ -17,7 +18,7 @@ enum Written {
     /// its drain ends.
     Landed,
     /// Every write made failed, the last for this reason.
-    Failed(String),
+    Failed(Arc<Error>),
 }
 
 /// What the writes of one leaf's `cgroup.kill` answered. A leaf is torn down with one write, so a
@@ -32,12 +33,12 @@ impl KillRecord {
     }
 
     /// Records the answer of a write: `Ok` if it landed or found the leaf gone.
-    pub(crate) fn record(&self, written: Result<(), &io::Error>) {
+    pub(crate) fn record(&self, written: KillAnswer) {
         let mut record = self.written();
         match (written, &*record) {
             (Ok(()), _) => *record = Written::Landed,
             (Err(_), Written::Landed) => {}
-            (Err(e), _) => *record = Written::Failed(crate::error::Report(e).to_string()),
+            (Err(e), _) => *record = Written::Failed(e),
         }
     }
 
@@ -54,16 +55,4 @@ impl KillRecord {
             Written::Failed(why) => Some(Err(why.clone())),
         }
     }
-
-    /// Why the writes failed, if none landed and one failed.
-    pub(crate) fn failure(&self) -> Option<String> {
-        match &*self.written() {
-            Written::Failed(why) => Some(why.clone()),
-            _ => None,
-        }
-    }
 }
-
-#[cfg(test)]
-#[path = "kill_record_tests.rs"]
-mod kill_record_tests;

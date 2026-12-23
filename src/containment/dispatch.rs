@@ -22,6 +22,10 @@ pub(crate) struct Prepared {
     /// elevated spawn is refused (see [`front_refused`](crate::containment::cgroup::front_refused)).
     #[cfg(target_os = "linux")]
     pub unplaceable: Option<crate::error::Error>,
+    /// Whether the child is an elevation front ([`watch_front`](Prepared::watch_front)), whose process
+    /// group a failed spawn's [`tear_down`](Prepared::tear_down) sends nothing.
+    #[cfg(target_os = "linux")]
+    pub front: bool,
     /// The marker pipe for a contained macOS root. `None` for a nested member, an
     /// uncontained or elevation-derived spawn, or a failed install of any mode but `Strongest`
     /// (which degrades to the process group, or the tree walk for `TreeWalk`).
@@ -89,6 +93,28 @@ pub(crate) enum GroupUnkilled {
     Refused(nix::errno::Errno),
 }
 
+#[cfg(target_os = "linux")]
+impl GroupUnkilled {
+    /// The failure of a teardown that left the process group of the root `pid` unkilled for this reason.
+    fn into_failure(self, pid: u32) -> Arc<Error> {
+        let killing = format!("killing the process group of {}", crate::child::spawn::named(Some(pid)));
+        match self {
+            GroupUnkilled::NoFlag => Arc::new(Error::Unsupported {
+                op: killing,
+                platform: "linux",
+                detail: "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
+                         filter on this thread), so nothing was sent to the group, whose number may name \
+                         another group"
+                    .to_owned(),
+                source: None,
+            }),
+            GroupUnkilled::Refused(errno) => {
+                Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
+            }
+        }
+    }
+}
+
 impl Prepared {
     /// macOS: says at `warn`, once, that this spawn's marker could not be installed, if it could not. For
     /// the spawn to call with `spawn_lock` released and no child started.
@@ -151,40 +177,58 @@ impl Prepared {
     }
 
     /// Whether the root's process group is its containment: the root is a Session or process-group
-    /// root, and no cgroup leaf provably took it, as `attach` would decide. A child whose placement
-    /// report could not be read may be in its process group as well as in its leaf. On Linux the leaf's
-    /// verdict is taken first ([`settle_verdict`](Self::settle_verdict)).
+    /// root, and no cgroup leaf holds all it can have started. A leaf does when the child provably entered
+    /// it, and always under `Strongest`, whose child enters the leaf or never runs the program. A
+    /// `BestEffort` child whose placement report could not be read may have run it in the process group.
+    /// On Linux the leaf's verdict is taken first.
     #[cfg(unix)]
     pub(crate) fn group_is_containment(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let taken_by_a_leaf = self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in());
+        let taken_by_a_leaf =
+            self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in()) || self.refuses_failed_placement();
         #[cfg(not(target_os = "linux"))]
         let taken_by_a_leaf = false;
         self.is_root && !taken_by_a_leaf && matches!(self.mode, Some(mode) if !matches!(mode, ContainMode::TreeWalk))
     }
 
-    /// Linux: `SIGKILL`, through `child`'s pidfd, the process group of a spawn that failed before its
-    /// attach, while the group has a member, where the spawn's kernel has
-    /// `PIDFD_SIGNAL_PROCESS_GROUP` ([`kill_group_through_pidfd`]). The pidfd names the group exactly,
-    /// whoever reaped the root. Only a root whose group is its containment is sent it: a Session
-    /// root, or a process-group root with no cgroup leaf or one its leaf did not take, as `attach`
-    /// would decide. The leaf's verdict is settled first ([`settle_verdict`](Self::settle_verdict)); a
-    /// leaf that took the child kills it with the leaf. `Err` is why nothing killed the group, whose
-    /// members may be left running.
+    /// Linux: ends the containment of a spawn that failed after its clone and before its attach made a
+    /// tree, once the leaf's verdict is taken. The spawn tears `child` itself down after it.
+    ///
+    /// The process group goes first, if it is the containment ([`group_is_containment`](Self::group_is_containment))
+    /// and `child` is no elevation front, which is sent nothing: `SIGKILL` through `child`'s pidfd
+    /// ([`kill_group_through_pidfd`]), which names the group exactly, whoever reaped the root. Then the
+    /// leaf ([`tear_down_leaf`](Self::tear_down_leaf)). Answers with each kill that failed, in that order,
+    /// for the caller to report.
     #[cfg(target_os = "linux")]
-    pub(crate) fn kill_group_before_attach(&self, child: ChildHandle<'_>) -> Result<(), GroupUnkilled> {
-        if !self.group_is_containment() {
-            return Ok(());
-        }
-        kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
+    pub(crate) fn tear_down(self, child: ChildHandle<'_>) -> Option<Failures> {
+        let group = if self.group_is_containment() && !self.front {
+            kill_group_through_pidfd(&*self.kernel, child.pidfd, Some(child.pid))
+                .err()
+                .map(|unkilled| unkilled.into_failure(child.pid))
+        } else {
+            None
+        };
+        Failures::merged(Failures::collect(group), self.tear_down_leaf())
     }
 
-    /// Watch the elevation front `pid` this spawn forked: its cgroup leaf, if it has one, records
-    /// the front's place before its removal (see `CgroupLeaf::watch_front`).
+    /// Linux: the part of [`tear_down`](Self::tear_down) for a child that never ran its program, so left
+    /// nothing in its process group: removes the leaf, killed through if it is occupied and the child may
+    /// have entered it. Answers with a refused `cgroup.kill`, for the caller to report.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tear_down_leaf(self) -> Option<Failures> {
+        Failures::collect(self.cgroup_leaf.and_then(|leaf| leaf.tear_down_failed_spawn()))
+    }
+
+    /// The spawn forked the elevation front `pid`: its process group is sent nothing by
+    /// [`tear_down`](Self::tear_down), and its cgroup leaf, if it has one, records its place before the
+    /// leaf's removal (see `CgroupLeaf::watch_front`).
     pub(crate) fn watch_front(&mut self, pid: u32) {
         #[cfg(target_os = "linux")]
-        if let Some(leaf) = self.cgroup_leaf.as_mut() {
-            leaf.watch_front(pid);
+        {
+            self.front = true;
+            if let Some(leaf) = self.cgroup_leaf.as_mut() {
+                leaf.watch_front(pid);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = pid;
@@ -295,8 +339,6 @@ pub(crate) struct DropView {
     /// ([`RootState`](crate::signal::RootState)), or `Reaped` when the root's number shows the reap
     /// the handle could not.
     pub(crate) root: RootState,
-    /// This handle already killed the tree completely.
-    pub(crate) tree_killed: bool,
 }
 
 #[cfg(unix)]
@@ -317,7 +359,6 @@ impl DropView {
         root_pid: u32,
         id: Option<crate::identity::ProcessId>,
         proc: &crate::child::owned::OwnedChild,
-        tree: &Tree,
     ) -> DropView {
         let label = caller.label();
         let (now, unread) = proc.number_holder(root_pid);
@@ -339,12 +380,7 @@ impl DropView {
         } else {
             state
         };
-        let view = DropView {
-            caller,
-            root_pid,
-            root,
-            tree_killed: tree.is_killed(),
-        };
+        let view = DropView { caller, root_pid, root };
         if now.is_unknown() && !handle_reaped {
             let why = unread
                 .into_error(&format!("pid {root_pid}"))
@@ -388,9 +424,7 @@ impl DropView {
         let action = &skip.action;
         let why = self.why_number_untrusted();
         let (label, this) = (self.caller.label(), self.caller.this_event());
-        if self.tree_killed {
-            log::debug!("{label}: {why} and this handle already killed the tree, so {this} does not {action}");
-        } else if !matches!(self.root, RootState::Reaped) {
+        if !matches!(self.root, RootState::Reaped) {
             log::debug!("{label}: {why}, so {this} does not {action}");
         }
     }
@@ -410,8 +444,8 @@ impl DropView {
 /// settlement left. `settle` holds the lock across its kills by identity, which take a `Kernel` and
 /// a `ProcessId` and never reach a `TreeKilled`, so the lock is not re-entered.
 ///
-/// A drop that skips a number-named kill reads it to see whether it has anything to warn about
-/// ([`DropView`]); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
+/// A drop reads it after its kill to see whether it has anything to warn about
+/// ([`left_for_drop`](Self::left_for_drop)); a caller that has just run a kill reads the kill's own [`SettleOutcome`].
 ///
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
@@ -1672,6 +1706,8 @@ pub(crate) fn prepare(
             cgroup_leaf: None,
             #[cfg(target_os = "linux")]
             unplaceable: None,
+            #[cfg(target_os = "linux")]
+            front: false,
             #[cfg(target_os = "macos")]
             marker: None,
             #[cfg(target_os = "macos")]
@@ -1685,7 +1721,7 @@ pub(crate) fn prepare(
     }
     // Linux: session mode or (cgroup v2 + process group).
     // Mechanism selection via `unix_setup_for` (setsid/pgroup mutual exclusivity):
-    // Session → setsid only; Strongest/TreeWalk → process_group(0) + try cgroup.
+    // Session → setsid only; Strongest/BestEffort → process_group(0) + try cgroup; TreeWalk → neither.
     #[cfg(target_os = "linux")]
     {
         if is_root && mode.is_some() {
@@ -1698,6 +1734,7 @@ pub(crate) fn prepare(
                         is_root,
                         cgroup_leaf: None, // cgroup not used for Session
                         unplaceable: None,
+                        front: false,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
@@ -1709,11 +1746,12 @@ pub(crate) fn prepare(
                         is_root,
                         cgroup_leaf: None,
                         unplaceable: None,
+                        front: false,
                         kernel: std::sync::Arc::clone(kernel),
                     });
                 }
                 UnixSetup::ProcessGroup => {
-                    // Strongest: set a new process group + try cgroup.
+                    // Strongest and BestEffort: a new process group, whether or not there is a cgroup leaf.
                     steps.process_group();
                 }
             }
@@ -1756,6 +1794,7 @@ pub(crate) fn prepare(
                 is_root,
                 cgroup_leaf: leaf,
                 unplaceable,
+                front: false,
                 kernel: std::sync::Arc::clone(kernel),
             });
         }
@@ -1764,6 +1803,7 @@ pub(crate) fn prepare(
             is_root,
             cgroup_leaf: None,
             unplaceable: None,
+            front: false,
             kernel: std::sync::Arc::clone(kernel),
         });
     }
@@ -1815,6 +1855,8 @@ pub(crate) fn prepare(
         cgroup_leaf: None,
         #[cfg(target_os = "linux")]
         unplaceable: None,
+        #[cfg(target_os = "linux")]
+        front: false,
         #[cfg(target_os = "macos")]
         marker,
         #[cfg(target_os = "macos")]
@@ -1893,31 +1935,29 @@ pub(crate) fn not_started_failure(
     })
 }
 
-/// The failure of an attach whose child has no proven placement (`reason`, in the leaf at `path`): the
-/// spawn could not read the child's status channel, so the child may be in the leaf, in its process group
-/// (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on it, in
-/// any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is dropped here, which
-/// kills through it (nothing proves it holds nothing of the child's). A child that exec'd outside the leaf
-/// may have forked into its process group, so that is killed through the `child`'s pidfd too where `kernel`
-/// has the flag, and a group nothing killed is the failure's `cleanup`. The read's errno is the error's
-/// source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
+/// The failure of an attach whose child has no proven placement (`reason`, in `prepared`'s leaf):
+/// the spawn could not read the child's status channel, so the child may be in the leaf, in its process
+/// group (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on
+/// it, in any mode: the failure is the spawn's, whose teardown ends the child, and the containment is ended
+/// here ([`Prepared::tear_down`]), each kill that failed in the failure's `cleanup`. The read's errno is the
+/// error's source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
 #[cfg(target_os = "linux")]
 fn unproven_failure(
-    leaf: crate::containment::cgroup::CgroupLeaf,
+    prepared: Prepared,
     reason: crate::containment::cgroup::NotPlaced,
-    path: &str,
     errno: i32,
     child: ChildHandle<'_>,
-    kernel: &dyn crate::identity::Kernel,
 ) -> AttachFailure {
     log::debug!(
         "cgroup v2: the child's placement is unknown: {report}",
         report = crate::error::Report(&reason)
     );
-    drop(leaf);
-    let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
-        .err()
-        .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
+    let leaf = prepared
+        .cgroup_leaf
+        .as_ref()
+        .expect("only a child with a leaf has a placement to prove");
+    let path = leaf.path().display().to_string();
+    let cleanup = prepared.tear_down(child);
     let cause = Error::Containment {
         detail: format!(
             "cgroup v2: the spawn could not read the child's status channel, so it is not known whether the \
@@ -2033,12 +2073,13 @@ fn attach_tree(
                         // process group set pre-spawn is the real container; the leaf is
                         // removed without writing cgroup.kill.
                         Err(reason) => {
-                            let path = leaf.path().display().to_string();
                             // A report the spawn could not read proves nothing: no containment is built
                             // on it, and the leaf, which may hold the child, is killed through.
                             if let crate::containment::cgroup::NotEntered::Unknown(errno) = reason.report() {
-                                return Err(unproven_failure(leaf, reason, &path, errno, child, &*prepared.kernel));
+                                prepared.cgroup_leaf = Some(leaf);
+                                return Err(unproven_failure(prepared, reason, errno, child));
                             }
+                            let path = leaf.path().display().to_string();
                             leaf.remove_unentered();
                             let strict = prepared.mode.is_some_and(ContainMode::is_strict);
                             return match not_started_failure(reason, &path, strict) {

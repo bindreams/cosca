@@ -13,7 +13,12 @@
 //! `\\s\h`, and any other verbatim rest as the device path `\\.\` and that rest. Stored text never
 //! starts with `\\?\`. A verbatim rest whose plain spelling Win32 would navigate is refused
 //! ([`ParseError::DotOrEmptyNameInVerbatim`]): `\\?\.\x` names `\??\.\x`, but `\\.\.\x` is the
-//! device `x`.
+//! device `x`. Two empty names are admitted: one right after the prefix, and one right after the volume's
+//! root. A file on a local volume opens and launches through them (`\\?\\C:\x`, `\\?\C:\\x`,
+//! `\\?\Volume{guid}\\x`, `\\?\GLOBALROOT\Device\X\\x`) as through `C:\x`; through one on a share, one
+//! elsewhere, or a second one, none does (measured on build 26100, NTFS). In a device path only Windows
+//! knows where the volume's root ends, so there the second one is admitted anywhere: `\\?\Volume{guid}\d\\x`
+//! opens nothing, but parses, and as a path names what `\\.\Volume{guid}\d\\x` does.
 //!
 //! So the stored text ([`Path::as_os_str`]) is a lexical spelling, not a string to hand Win32.
 //! Win32 reads `\\?\C:\a.` as written but the stored `C:\a.` as `C:\a`, and `\\?\C:\nul` as a
@@ -33,8 +38,10 @@ use ref_cast::{ref_cast_custom, RefCastCustom};
 
 use crate::{Component, PurePath};
 
+mod complete;
 mod convert;
 mod os_str;
+pub use complete::{append, complete, RootedOnDevice};
 pub use convert::{ConversionError, ConversionReason};
 pub use os_str::{OsStr, OsString};
 
@@ -284,7 +291,8 @@ pub enum ParseError {
     UnspellableUncServer,
     /// A `.`, `..` or empty name after `\\?\` (a trailing separator aside) that Win32 would apply
     /// to the plain spelling: under the prefix it is a name, and no plain spelling keeps it.
-    /// `\\?\C:\a\..\b` names `\??\C:\a\..\b`, but `C:\a\..\b` names `C:\b`.
+    /// `\\?\C:\a\..\b` names `\??\C:\a\..\b`, but `C:\a\..\b` names `C:\b`. The empty names that
+    /// Windows reads through at a volume's root are no refusal (see the [module docs](self)).
     DotOrEmptyNameInVerbatim,
 }
 
@@ -404,21 +412,25 @@ impl Path {
         }
     }
 
-    /// Whether Win32 applies a `.`, `..` or empty name in the text: one it skips before a device
-    /// name or a share, or a component other than the empty one a trailing separator leaves.
+    /// Whether Win32 applies a `.`, `..` or empty name in the text that a verbatim path may not hold: one
+    /// it skips before a device name or a share, or a component other than the empty one a trailing
+    /// separator leaves and one more empty one, right after a drive's root or anywhere in a device path.
     fn has_navigated_name(&self) -> bool {
         let skipped = self
             .parts()
             .loose_root
             .is_some_and(|root| self.loose_name_start() != Some(root));
         let components: Vec<_> = self.components().collect();
+        let dots = components
+            .iter()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
         let last = components.len().saturating_sub(1);
-        skipped
-            || components.iter().enumerate().any(|(i, c)| match c {
-                Component::CurDir | Component::ParentDir => true,
-                Component::Empty => i != last,
-                Component::Normal(_) => false,
-            })
+        let mut empty = (0..last).filter(|&i| components[i] == Component::Empty);
+        let admitted = match (self.anchor(), empty.next()) {
+            (_, None) | (Anchor::Drive { .. }, Some(0)) | (Anchor::Device { .. }, Some(_)) => true,
+            (_, Some(_)) => false,
+        };
+        skipped || dots || !admitted || empty.next().is_some()
     }
 
     /// Whether appending a relative path needs a `\` first.
@@ -722,9 +734,9 @@ impl PathBuf {
         PathBuf(OsString(bytes))
     }
 
-    /// Parses `s`, keeping every component as written. A verbatim `\\?\` prefix is dropped (see
-    /// the [module docs](self)); a verbatim rest that holds `/`, names a UNC server `.` or `?`, or
-    /// holds a `.`, `..` or empty name that Win32 would apply to the plain spelling
+    /// Parses `s`, keeping every component as written. A verbatim `\\?\` prefix is dropped, with one
+    /// empty name after it (see the [module docs](self)); a verbatim rest that holds `/`, names a UNC
+    /// server `.` or `?`, or holds a `.`, `..` or empty name that Win32 would apply to the plain spelling
     /// ([`ParseError::DotOrEmptyNameInVerbatim`]) is refused.
     pub fn parse<S: AsRef<OsStr> + ?Sized>(s: &S) -> Result<PathBuf, ParseError> {
         let bytes = s.as_ref().as_wtf8();
@@ -734,6 +746,10 @@ impl PathBuf {
         if rest.contains(&b'/') {
             return Err(ParseError::SlashInVerbatim);
         }
+        let rest = match rest {
+            [b'\\', tail @ ..] if tail.first().is_some_and(|&b| b != b'\\') => tail,
+            _ => rest,
+        };
         let is_drive = rest.first() != Some(&b'\\') && drive_len(rest).is_some_and(|len| rest.get(len) == Some(&b'\\'));
         let unc = (rest.len() >= 4 && rest[..3].eq_ignore_ascii_case(b"UNC") && rest[3] == b'\\').then(|| &rest[4..]);
         let plain = if is_drive {

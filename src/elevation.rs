@@ -45,13 +45,7 @@ pub(crate) mod posix;
 )]
 pub(crate) mod runas_failure;
 pub(crate) mod sanitize;
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "shell_file gates the ShellExecuteEx launch path (Windows-only); nothing calls it off-windows"
-    )
-)]
+#[cfg(windows)]
 pub(crate) mod shell_file;
 // No caller until the shim and the acceptor land.
 #[cfg(unix)]

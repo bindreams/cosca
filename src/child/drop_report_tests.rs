@@ -735,7 +735,6 @@ fn a_handle_that_could_not_say_is_logged_when_the_number_shows_the_reap() {
         child.pid(),
         child.id,
         &child.proc,
-        &child.tree,
     );
 
     fake.assert_peeks_exhausted();
@@ -770,7 +769,6 @@ fn an_unreadable_number_is_logged_with_why() {
         child.pid(),
         child.id,
         &child.proc,
-        &child.tree,
     );
 
     fake.assert_peeks_exhausted();
@@ -801,7 +799,6 @@ fn the_look_a_kill_decides_on_is_the_one_the_report_is_worded_from() {
         child.pid(),
         child.id,
         &child.proc,
-        &child.tree,
     );
 
     fake.assert_peeks_exhausted();
@@ -825,7 +822,6 @@ fn asking_why_a_trusted_root_is_untrusted_is_a_contract_breach() {
         caller: crate::containment::dispatch::TeardownCaller::Drop,
         root_pid: 1,
         root: crate::signal::RootState::Unreaped,
-        tree_killed: false,
     };
 
     let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.why_number_untrusted()));
