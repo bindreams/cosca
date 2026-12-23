@@ -30,7 +30,10 @@ use protocol::{exit_text, Cause, CtrlEvent, ProxyAnswer, ProxyArgs, ProxyExit, S
 use windows::Win32::Foundation::{ERROR_GEN_FAILURE, HANDLE};
 
 #[cfg(windows)]
-use super::{conclude, refuse, root_exited, unsupported, StopTarget, StopWaits, ELEVATED_REFUSAL, REMEDIES};
+use super::{
+    conclude, refuse, root_exit, root_exited, unsupported, ExitUnknown, RootExit, StopTarget, StopWaits,
+    ELEVATED_REFUSAL, REMEDIES,
+};
 #[cfg(windows)]
 use crate::containment::{SendAnswer, UnsentKind};
 #[cfg(windows)]
@@ -167,29 +170,44 @@ pub(crate) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>, even
     if matches!(plan, Plan::StartHost(_) | Plan::StartExecutable(..)) {
         crate::child::spawn::assert_spawn_lock_not_held();
     }
-    // An exited child is answered before any refusal.
-    match driver.root_exited(Duration::ZERO).await {
-        Ok(false) => {}
-        Ok(true) => {
+    // An exited child is answered before any refusal. A refusal here starts no proxy whose answer `settle_unsent`
+    // would settle, so it asks now whether the exit has begun as well.
+    let exit = match plan {
+        Plan::RefuseElevated | Plan::RefuseNoIdentity => root_exit(driver, target).await,
+        Plan::StartHost(_) | Plan::StartExecutable(..) => driver
+            .root_exited(Duration::ZERO)
+            .await
+            .map(|exited| exited.then_some(RootExit::Exited))
+            .map_err(ExitUnknown::Look),
+    };
+    match exit {
+        Ok(None) => {}
+        Ok(Some(found)) => {
             return conclude(
                 target,
                 event.name(),
                 SendAnswer::RootExited(root_exited(
                     &format!(
-                        "the child (pid {}) had exited when cosca looked, before the console-event proxy was started",
+                        "{found} when cosca looked (pid {}), and no console-event proxy was started",
                         target.pid()
                     ),
                     PROXY_CANNOT_REACH_OUTLIVERS,
                 )),
             )
         }
-        Err(look_failed) => {
+        Err(ExitUnknown::Look(look_failed)) => {
             return conclude(
                 target,
                 event.name(),
                 SendAnswer::NotSent(look_failed, UnsentKind::NotSent),
             )
         }
+        // Only a refusal reads, and it stays the answer: an elevated child's handle may not allow the read.
+        Err(ExitUnknown::Read(unread)) => log::debug!(
+            "console event to pid {}, which is refused: {}",
+            target.pid(),
+            crate::error::Report(&unread)
+        ),
     }
     let (id, exe): (ProcessId, std::borrow::Cow<'_, Path>) = match plan {
         Plan::RefuseElevated => return Err(refuse(target, ELEVATED_REFUSAL)),
@@ -484,9 +502,8 @@ fn exit_can_be_behind(exit: ProxyExit) -> bool {
 }
 
 /// Settles an `exit` that sent nothing ([`exit_can_be_behind`]) by the child's own exit: the answer for a child
-/// that had exited, or whose exit had begun, else `unsent`. It makes one look at the child's handle, which reaps
-/// nothing, and, when the look finds the child running, one read of whether its exit has begun: the handle is
-/// signalled only after that. A look or a read that fails is the answer.
+/// that had exited, or whose exit had begun ([`root_exit`]), else `unsent`. A look or a read that fails is the
+/// answer.
 #[cfg(windows)]
 async fn settle_unsent<D: StopWaits>(
     driver: &D,
@@ -494,23 +511,12 @@ async fn settle_unsent<D: StopWaits>(
     exit: ProxyExit,
     unsent: SendAnswer,
 ) -> SendAnswer {
-    let child = target.child();
-    let found = match driver.root_exited(Duration::ZERO).await {
-        Ok(true) => "the child had exited",
-        Ok(false) => match child.proc.kernel().exit_begun(HANDLE(child.process_handle())) {
-            Ok(true) => "the child's exit had begun",
-            Ok(false) => return unsent,
-            Err(unread) => {
-                return SendAnswer::NotSent(
-                    Error::Io(crate::error::io_context(
-                        "nothing was sent, and whether the child's exit had begun could not be read",
-                        crate::error::win32_io_error(unread),
-                    )),
-                    UnsentKind::NotSent,
-                )
-            }
-        },
-        Err(look_failed) => return SendAnswer::NotSent(look_failed, UnsentKind::NotSent),
+    let found = match root_exit(driver, target).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return unsent,
+        Err(ExitUnknown::Look(failed) | ExitUnknown::Read(failed)) => {
+            return SendAnswer::NotSent(failed, UnsentKind::NotSent)
+        }
     };
     let what = match exit {
         ProxyExit::Answer(answer) => format!("answered {answer:?}"),

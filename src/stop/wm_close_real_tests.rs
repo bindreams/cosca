@@ -27,7 +27,7 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WINSTA_ALL_ACCESS};
 
-use super::wm_close_tests::{detail_of, fake_tree, sent_over, wm_close_call};
+use super::wm_close_tests::{detail_of, fake_root, fake_tree, sent_over, wm_close_call};
 use super::{asked, list_windows, Class};
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::Error;
@@ -364,7 +364,7 @@ fn a_desktop_with_no_window_is_answered_as_no_window_asked(#[fixture(wm_close)] 
 #[skuld::test]
 fn a_root_target_is_answered_by_the_one_look_after_the_listing(#[fixture(wm_close)] _group: &Group) {
     for (look, identity) in [(Answer::Exited, true), (Answer::Exited, false), (Answer::Running, true)] {
-        let root = FakeProcess::new([look]).with_kernel(spawn_kernel(FakeKernel::new()));
+        let root = fake_root([look]);
         let mut child = child_with(&root, fake_tree());
         if !identity {
             child.id = None;

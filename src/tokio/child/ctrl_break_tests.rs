@@ -8,10 +8,10 @@ use crate::child::graceful::fault as term_fault;
 use crate::containment::Containment;
 use crate::error::Error;
 use crate::stop::proxy::protocol::{CtrlEvent, ProxyAnswer};
-use crate::stop::proxy::proxy_tests::Fixture;
+use crate::stop::proxy::proxy_tests::{Fixture, REFUSALS_BEFORE_THE_PROXY};
 use crate::test_child::ctrl_break::{
-    self, assert_acked, assert_in_our_console, assert_proxy_answered, console_less, kill_release_reap_async,
-    Grandchild, Handler, STATUS_CONTROL_C_EXIT,
+    self, assert_acked, assert_in_our_console, assert_no_break_sent, assert_proxy_answered, console_less,
+    kill_release_reap_async, Grandchild, Handler, STATUS_CONTROL_C_EXIT,
 };
 use crate::tokio::test_runtime::never_blocking;
 use crate::StopTarget;
@@ -309,6 +309,46 @@ async fn an_async_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited
     drop(held);
     child.wait().await.expect("reap the root");
     drop(sock);
+}
+
+/// Async twin of the sync `a_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit_as_an_exited_one`; see
+/// there.
+#[skuld::test]
+async fn an_async_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit_as_an_exited_one() {
+    // The debugger that holds the child is this thread.
+    crate::tokio::test_runtime::assert_current_thread();
+    for (what, refuse, _) in REFUSALS_BEFORE_THE_PROXY {
+        let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+        let (mut child, sock) =
+            root_stopping_through(&fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
+        refuse(&mut child.inner);
+        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+        let exited = crate::tokio::stop::wait_exit(&StopTarget::from(&child.inner), Duration::ZERO).await;
+        assert!(
+            !exited.expect("look at the child"),
+            "{what}: the handle of a child held in its exit is not signalled"
+        );
+
+        child
+            .terminate()
+            .await
+            .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
+        let stopped = child.terminate_tree().await.expect_err("nothing was sent to the tree");
+        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{what}");
+        let Error::Unassessable { detail, .. } = stopped.error() else {
+            panic!("{what}: {stopped:?}")
+        };
+        assert!(
+            detail.contains("the child's exit had begun when cosca looked"),
+            "{what}: {detail}"
+        );
+        assert_no_break_sent();
+        assert!(fixture.ran().is_none(), "{what}: the proxy was started");
+
+        drop(held);
+        child.wait().await.expect("reap the root");
+        drop(sock);
+    }
 }
 
 /// Async twin of the sync `a_child_on_our_console_without_a_group_is_refused_by_the_direct_send_without_the_proxy`;

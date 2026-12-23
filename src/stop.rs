@@ -216,6 +216,8 @@ use crate::error::Error;
 /// - Case 3, the child has no identity to name it by: the error names `Child::kill`. Nothing is started.
 /// - Case 3, a child a system elevation service created on a UAC consent: the error names `kill()`. Nothing
 ///   is started.
+/// - In both, a child that has exited, or whose exit has begun, is not refused: see
+///   `send_console_event_via_proxy`, `# A child that has exited`.
 /// - Case 3, the child has no console to attach to (`detached()`, or a GUI-subsystem program given
 ///   `no_window`), and its start-up is over: the proxy finds none and the error names `Child::kill`, and
 ///   `stop::send_wm_close` as the action that fits a GUI child. The outcome is `NotSent`.
@@ -544,6 +546,58 @@ fn root_exited(cause: &str, outliving: &str) -> Error {
     }
 }
 
+/// Windows: why cosca takes a root to be gone ([`root_exit`]).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum RootExit {
+    /// Its handle is signalled.
+    Exited,
+    /// Its exit time is set, and its handle not signalled yet.
+    Begun,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for RootExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RootExit::Exited => "the child had exited",
+            RootExit::Begun => "the child's exit had begun",
+        })
+    }
+}
+
+/// Windows: why [`root_exit`] could not say.
+#[cfg(windows)]
+enum ExitUnknown {
+    /// The look at the handle failed.
+    Look(Error),
+    /// The look found the child running, and the read of whether its exit has begun failed.
+    Read(Error),
+}
+
+/// Windows: whether the root has exited or its exit has begun (`None`: neither). One look at the child's handle,
+/// which reaps nothing, and, when the look finds the child running, one read of whether its exit has begun: the
+/// handle is signalled only after that.
+#[cfg(windows)]
+async fn root_exit<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> Result<Option<RootExit>, ExitUnknown> {
+    if driver
+        .root_exited(std::time::Duration::ZERO)
+        .await
+        .map_err(ExitUnknown::Look)?
+    {
+        return Ok(Some(RootExit::Exited));
+    }
+    let child = target.child();
+    let handle = windows::Win32::Foundation::HANDLE(child.process_handle());
+    match child.proc.kernel().exit_begun(handle) {
+        Ok(begun) => Ok(begun.then_some(RootExit::Begun)),
+        Err(unread) => Err(ExitUnknown::Read(Error::Io(crate::error::io_context(
+            "nothing was sent, and whether the child's exit had begun could not be read",
+            crate::error::win32_io_error(unread),
+        )))),
+    }
+}
+
 /// Windows: a prepared send's refusal before it sent anything: the error, left as what the last send
 /// did, for either kind of target.
 #[cfg(windows)]
@@ -764,6 +818,11 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// child's console is this process's own, or the program started is no proxy of this protocol) are given
 /// without the look.
 ///
+/// Two refusals start no proxy: of a child a system elevation service created, and of a child with no identity.
+/// Before either, the first look counts a child whose exit has begun as exited too. Where it cannot be read
+/// whether the exit has begun (an elevated child's handle may not allow it), the refusal is the answer, and the
+/// failed read is logged at `debug`.
+///
 /// # Panics
 ///
 /// Panics when this call would start this program as the proxy and `init_helpers` was never called; see
@@ -821,18 +880,23 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// - the members of the tree could not be listed: the listing's own error;
 /// - the windows of the desktop could not be listed: [`Error::Io`]. Where the child was the only process to
 ///   ask (a root target, or a tree whose mechanism lists no other member and none it could not name), one
-///   look at the child is made then; a child it finds exited is answered as an exited child (the row below),
-///   and a look that fails leaves this error the answer;
+///   look at the child is made then; a child it finds exited, or whose exit has begun, is answered as an exited
+///   child (the row below), and a look that fails leaves this error the answer;
 /// - a post failed with an error other than a refusal, or a member could not be named or opened:
 ///   [`Error::Io`], with that error as its cause;
 /// - every post was refused (`ERROR_ACCESS_DENIED`: the window belongs to a program of higher integrity, or
 ///   has a message filter, which is set per window): [`Error::Unsupported`], whose
 ///   [`source`](std::error::Error::source) is that error;
-/// - no window was asked, and the one look at the child found it exited: `Ok` on a root target,
-///   and on a tree target the tree call's own answer (see the module doc). A look that fails is the answer,
-///   with its error;
+/// - no window was asked, and the one look at the child found it exited, or its exit begun: `Ok` on a root
+///   target, and on a tree target the tree call's own answer (see the module doc). A look that fails is the
+///   answer, with its error;
 /// - no window was asked: [`Error::Unsupported`], which says the process has no unowned top-level window with
 ///   the `WS_VISIBLE` style on this desktop (on a tree target, that no member of the tree has one), and names [`Child::kill`](crate::Child::kill).
+///
+/// A child whose exit has begun counts as exited in both rows, its handle signalled or not, as
+/// [`send_console_event_via_proxy`] says under `# A child that has exited`. Where it cannot be read whether the
+/// exit has begun (an elevated child's handle may not allow it), the answer is that of a running child, and the
+/// failed read is logged at `debug`.
 ///
 /// # Limits
 ///

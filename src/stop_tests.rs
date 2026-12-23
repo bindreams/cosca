@@ -1105,9 +1105,7 @@ fn the_default_refuses_a_child_cosca_did_not_create() {
     use crate::containment::windows::ConsoleFacts;
 
     for caller_had_console in [true, false] {
-        let mut child = test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([
-            crate::os_process::fake::Answer::Running,
-        ]));
+        let (mut child, _) = crate::stop::proxy::proxy_tests::running_child_reading(Ok(false));
         child.console = ConsoleFacts {
             group: true,
             caller_had_console,

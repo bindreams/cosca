@@ -380,12 +380,11 @@ fn a_stop_that_can_start_no_proxy_needs_no_runtime() {
     }
 
     for (exited, default) in [(false, false), (false, true), (true, false), (true, true)] {
-        let root = if exited {
-            exited_root()
+        let mut elevated = if exited {
+            child_over(&exited_root())
         } else {
-            root_looking([Answer::Running])
+            crate::stop::proxy::proxy_tests::running_child_reading(Ok(false)).0
         };
-        let mut elevated = child_over(&root);
         elevated.console = crate::containment::windows::ConsoleFacts::uac_elevated();
         let target = StopTarget::from(&elevated);
         let polled = if default {

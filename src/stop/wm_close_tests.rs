@@ -2,6 +2,8 @@
 //! posted to here. What the OS says of real windows is in `wm_close_real_tests.rs` (the `WM_CLOSE` group).
 
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
 use windows::core::HRESULT;
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
@@ -15,7 +17,8 @@ use crate::containment::{Containment, SendAnswer};
 use crate::error::{first_os_code, said, Error};
 use crate::identity::{spawn_kernel, FakeKernel};
 use crate::os_process::fake::{Answer, FakeProcess};
-use crate::stop::{StopTarget, TreeCall};
+use crate::stop::{StopTarget, StopWaits, TreeCall};
+use crate::test_child::exiting::HeldExit;
 use crate::test_child::over_fake::child_with;
 use crate::Child;
 
@@ -542,9 +545,15 @@ pub(super) fn sent_over(child: &Child, tree: bool, list: impl Fn(&[u32]) -> io::
     run_ready(super::outcome(&BlockingDriver(child), &target, list))
 }
 
-/// A fake root whose looks answer `looks`, over a kernel that states nothing, as no open is reached here.
-fn fake_root(looks: impl IntoIterator<Item = Answer>) -> FakeProcess {
-    FakeProcess::new(looks).with_kernel(spawn_kernel(FakeKernel::new()))
+/// A fake root whose looks answer `looks`, over a kernel that says of each look that finds it running that its
+/// exit has not begun, and states nothing else, as no open is reached here.
+pub(super) fn fake_root(looks: impl IntoIterator<Item = Answer>) -> FakeProcess {
+    let looks: Vec<Answer> = looks.into_iter().collect();
+    let kernel = looks
+        .iter()
+        .filter(|look| matches!(look, Answer::Running))
+        .fold(FakeKernel::new(), |kernel, _| kernel.on_exit_begun(Ok(false)));
+    FakeProcess::new(looks).with_kernel(spawn_kernel(kernel))
 }
 
 /// A child over a root that has exited or runs, whose tree is `fake`.
@@ -820,14 +829,175 @@ pub(super) fn wm_close_call(
     tree: bool,
     list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>,
 ) -> Result<(), crate::stop::StopError> {
+    run_ready(wm_close_call_with(&BlockingDriver(child), child, tree, list))
+}
+
+/// [`wm_close_call`], with the looks at the root made by `driver`.
+async fn wm_close_call_with<D: StopWaits>(
+    driver: &D,
+    child: &Child,
+    tree: bool,
+    list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>,
+) -> Result<(), crate::stop::StopError> {
     let target = if tree {
         StopTarget::tree(child, TreeCall::SignalOnly)
     } else {
         StopTarget::from(child)
     };
-    let sent = run_ready(super::outcome(&BlockingDriver(child), &target, list));
+    let sent = super::outcome(driver, &target, list).await;
     let acted = crate::stop::conclude(&target, super::NAME, sent);
     target.into_stop_result(acted)
+}
+
+// A child in its exit -----
+
+/// A desktop's listing, as [`sent_over`] takes it.
+type List = fn(&[u32]) -> io::Result<Vec<Listed>>;
+
+/// The desktops over which the root's exit decides the answer: no window to ask, and one that cannot be listed
+/// while the root is the only process to ask.
+const DESKTOPS: [(&str, List); 2] = [("no window", no_window), ("unlistable", unlistable)];
+
+/// A child over a root whose one look finds it running, and whose exit read answers `begun`.
+fn child_reading_its_exit(begun: Result<bool, HRESULT>) -> (Child, FakeProcess, Arc<FakeKernel>) {
+    let kernel = Arc::new(FakeKernel::new().on_exit_begun(begun));
+    let root = FakeProcess::new([Answer::Running]).with_kernel(spawn_kernel(Arc::clone(&kernel)));
+    let child = child_with(&root, fake_tree());
+    (child, root, kernel)
+}
+
+/// A child whose exit has begun, its handle not signalled yet, is answered `RootExited` where no window was asked
+/// and where the desktop cannot be listed for the root alone.
+///
+/// Mutant: only the handle is looked at (the answer is the no-window refusal, or the listing's failure).
+#[skuld::test]
+fn a_child_whose_exit_has_begun_is_answered_as_exited_where_no_window_was_asked() {
+    for tree in [false, true] {
+        for (desktop, list) in DESKTOPS {
+            let row = format!("tree: {tree}, desktop: {desktop}");
+            let (child, root, kernel) = child_reading_its_exit(Ok(true));
+
+            let answer = sent_over(&child, tree, list);
+
+            let SendAnswer::RootExited(error) = &answer else {
+                panic!("{row}: {answer:?}")
+            };
+            assert!(
+                detail_of(error).contains("the child's exit had begun when cosca looked"),
+                "{row}: {error:?}"
+            );
+            assert_eq!(root.looks(), 1, "{row}: one look");
+            assert!(kernel.all_rows_taken(), "{row}: the exit was read");
+        }
+    }
+}
+
+/// A read of whether the exit has begun that fails leaves the route's own answer, and is logged: the no-window
+/// refusal, or the listing's failure.
+///
+/// Mutants: the failed read is the answer; it is taken for an exit that has begun; it is not logged.
+#[skuld::test]
+fn an_exit_read_that_fails_leaves_the_answer_of_a_send_that_asked_no_window() {
+    crate::log_capture::install();
+    for tree in [false, true] {
+        for (desktop, list) in DESKTOPS {
+            let row = format!("tree: {tree}, desktop: {desktop}");
+            let (child, _root, kernel) = child_reading_its_exit(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+            let mark = crate::log_capture::mark();
+
+            let answer = sent_over(&child, tree, list);
+
+            let SendAnswer::NotSent(error, _) = &answer else {
+                panic!("{row}: {answer:?}")
+            };
+            if desktop == "no window" {
+                assert!(
+                    detail_of(error).contains("unowned top-level window"),
+                    "{row}: {error:?}"
+                );
+            } else {
+                assert!(said(error).contains("could not be listed"), "{row}: {error:?}");
+            }
+            assert!(kernel.all_rows_taken(), "{row}: the exit was read");
+            assert_eq!(
+                crate::log_capture::levels_since(mark, "whether the child's exit had begun could not be read"),
+                [log::Level::Debug],
+                "{row}: the failed read is logged"
+            );
+        }
+    }
+}
+
+/// A real child held in its exit, its handle not signalled: `send_wm_close` with no window of it to ask is `Ok` on
+/// the root, and "nothing was sent" on the tree, as for an exited child. The desktop is stated, so nothing is
+/// posted.
+///
+/// Mutant: only the handle is looked at (both calls are refused).
+#[skuld::test]
+fn a_wm_close_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
+    for (desktop, list) in DESKTOPS {
+        let (child, stdin) = crate::test_child::held_contained_blocker(crate::Stdio::null());
+        let held = HeldExit::of(child.pid(), || child.kill().expect("kill the child"));
+        assert!(
+            !StopTarget::from(&child)
+                .wait_exit(Duration::ZERO)
+                .expect("look at the child"),
+            "{desktop}: the handle of a child held in its exit is not signalled"
+        );
+
+        wm_close_call(&child, false, list).unwrap_or_else(|e| panic!("{desktop}: a child in its exit is Ok: {e:?}"));
+        let stopped = wm_close_call(&child, true, list).expect_err("nothing was sent to the tree");
+        assert_exit_begun_and_nothing_sent(&stopped, desktop);
+
+        drop(held);
+        child.wait().expect("reap the child");
+        drop(stdin);
+    }
+}
+
+/// Async twin of `a_wm_close_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one`; see there.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn an_async_wm_close_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
+    // The debugger that holds the child is this thread.
+    crate::tokio::test_runtime::assert_current_thread();
+    for (desktop, list) in DESKTOPS {
+        let (mut child, stdin) = crate::test_child::held_contained_blocker_async(crate::Stdio::null()).await;
+        let held = HeldExit::of(child.pid(), || child.inner.kill().expect("kill the child"));
+        let driver = crate::tokio::stop::AsyncDriver(&child.inner);
+        assert!(
+            !driver.root_exited(Duration::ZERO).await.expect("look at the child"),
+            "{desktop}: the handle of a child held in its exit is not signalled"
+        );
+
+        wm_close_call_with(&driver, &child.inner, false, list)
+            .await
+            .unwrap_or_else(|e| panic!("{desktop}: a child in its exit is Ok: {e:?}"));
+        let stopped = wm_close_call_with(&driver, &child.inner, true, list)
+            .await
+            .expect_err("nothing was sent to the tree");
+        assert_exit_begun_and_nothing_sent(&stopped, desktop);
+
+        drop(held);
+        child.wait().await.expect("reap the child");
+        drop(stdin);
+    }
+}
+
+/// The error a tree call answers for a child whose exit had begun.
+fn assert_exit_begun_and_nothing_sent(stopped: &crate::stop::StopError, row: &str) {
+    assert_eq!(
+        stopped.outcome(),
+        crate::stop::SendOutcome::NotSent,
+        "{row}: {stopped:?}"
+    );
+    let Error::Unassessable { detail, .. } = stopped.error() else {
+        panic!("{row}: {stopped:?}")
+    };
+    assert!(
+        detail.contains("the child's exit had begun when cosca looked"),
+        "{row}: {detail}"
+    );
 }
 
 /// The outcome a failed `terminate_tree` reports of a `send_wm_close` that sent nothing, for a tree that

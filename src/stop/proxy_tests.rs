@@ -293,9 +293,7 @@ fn a_refused_send_under_the_spawn_lock_does_not_panic() {
     use crate::containment::windows::ConsoleFacts;
 
     let refused = |what: &str, configure: &dyn Fn(&mut Child), reason: &str| {
-        let mut child = crate::test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([
-            crate::os_process::fake::Answer::Running,
-        ]));
+        let (mut child, _) = running_child_reading(Ok(false));
         configure(&mut child);
         let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = crate::spawn_lock();
@@ -1282,14 +1280,111 @@ fn answer_over(
 
 // Refusals before anything starts =====
 
+/// Puts a fact on a child.
+pub(crate) type PutOn = fn(&mut Child);
+
+/// The facts that refuse a stop before the proxy is started: what the child is, the fact, and what the refusal
+/// says.
+pub(crate) const REFUSALS_BEFORE_THE_PROXY: [(&str, PutOn, &str); 2] = [
+    (
+        "an elevated child",
+        |child| {
+            child.console = crate::containment::windows::ConsoleFacts {
+                group: true,
+                ..crate::containment::windows::ConsoleFacts::uac_elevated()
+            }
+        },
+        "did not create this child",
+    ),
+    ("a child with no identity", |child| child.id = None, "no identity"),
+];
+
+/// A refusal that starts no proxy answers a real child held in its exit, its handle not signalled, as an exited
+/// one.
+///
+/// Mutant: whether the exit has begun is not read before the refusal (both calls are refused).
+#[skuld::test]
+fn a_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit_as_an_exited_one() {
+    for (what, refuse, _) in REFUSALS_BEFORE_THE_PROXY {
+        let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+        let (mut child, sock) = stopping_member(&fixture, ContainMode::Strongest);
+        refuse(&mut child);
+        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
+        assert!(
+            !StopTarget::from(&child)
+                .wait_exit(std::time::Duration::ZERO)
+                .expect("look at the child"),
+            "{what}: the handle of a child held in its exit is not signalled"
+        );
+
+        child
+            .terminate()
+            .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
+        let stopped = child.terminate_tree().expect_err("nothing was sent to the tree");
+        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{what}");
+        let Error::Unassessable { detail, .. } = stopped.error() else {
+            panic!("{what}: {stopped:?}")
+        };
+        assert!(
+            detail.contains("the child's exit had begun when cosca looked"),
+            "{what}: {detail}"
+        );
+        assert_no_break_sent();
+        assert!(fixture.ran().is_none(), "{what}: the proxy was started");
+
+        drop(held);
+        child.wait().expect("reap the member");
+        drop(sock);
+    }
+}
+
+/// A read of whether the exit has begun that fails leaves the refusal the answer, and is logged: an elevated
+/// child's handle may not allow it.
+///
+/// Mutants: the failed read is the answer; it is taken for an exit that has begun; it is not logged.
+#[skuld::test]
+fn an_exit_read_that_fails_leaves_the_refusal_before_the_proxy() {
+    use windows::core::HRESULT;
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    crate::log_capture::install();
+    for (what, refuse, reason) in REFUSALS_BEFORE_THE_PROXY {
+        let (mut child, kernel) = running_child_reading(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED)));
+        refuse(&mut child);
+        let mark = crate::log_capture::mark();
+
+        let err = send_err(&child, CtrlEvent::CtrlBreak);
+
+        let detail = unsupported_detail(&err);
+        assert!(detail.contains(reason), "{what}: {detail}");
+        assert!(kernel.all_rows_taken(), "{what}: the exit was read");
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "whether the child's exit had begun could not be read"),
+            [log::Level::Debug],
+            "{what}: the failed read is logged"
+        );
+    }
+}
+
+/// A child over a fake root whose one look finds it running, and whose exit read answers `begun`; with its
+/// kernel.
+pub(crate) fn running_child_reading(
+    begun: Result<bool, windows::core::HRESULT>,
+) -> (Child, std::sync::Arc<crate::identity::FakeKernel>) {
+    use crate::identity::{spawn_kernel, FakeKernel};
+    use crate::os_process::fake::{Answer, FakeProcess};
+
+    let kernel = std::sync::Arc::new(FakeKernel::new().on_exit_begun(begun));
+    let root = FakeProcess::new([Answer::Running]).with_kernel(spawn_kernel(std::sync::Arc::clone(&kernel)));
+    (crate::test_child::over_fake::child_over(&root), kernel)
+}
+
 /// A child with no identity cannot be named exactly, so the proxy, which names its target by
 /// identity, is not started. Mutants: the proxy is started with a bare pid.
 #[skuld::test]
 fn a_child_with_no_identity_is_refused_before_the_proxy_starts() {
     let fixture = Fixture::answering(ProxyAnswer::Sent.code());
-    let mut child = crate::test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([
-        crate::os_process::fake::Answer::Running,
-    ]));
+    let (mut child, _) = running_child_reading(Ok(false));
     child.id = None;
     child.ctrl_proxy = std::sync::Arc::new(fixture.setting());
     let err = send_err(&child, CtrlEvent::CtrlBreak);
@@ -1311,9 +1406,7 @@ fn an_elevated_child_is_refused_before_anything_starts() {
     use crate::containment::windows::ConsoleFacts;
 
     let fixture = Fixture::answering(ProxyAnswer::Sent.code());
-    let mut child = crate::test_child::over_fake::child_over(&crate::os_process::fake::FakeProcess::new([
-        crate::os_process::fake::Answer::Running,
-    ]));
+    let (mut child, _) = running_child_reading(Ok(false));
     child.console = ConsoleFacts {
         group: true,
         ..ConsoleFacts::uac_elevated()

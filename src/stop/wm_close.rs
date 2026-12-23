@@ -3,7 +3,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::time::Duration;
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{
@@ -14,7 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, WM_CLOSE, WS_VISIBLE,
 };
 
-use super::{conclude, root_exited, unsupported, Scope, StopTarget, StopWaits, REMEDIES};
+use super::{
+    conclude, root_exit, root_exited, unsupported, ExitUnknown, RootExit, Scope, StopTarget, StopWaits, REMEDIES,
+};
 use crate::containment::mechanism::Members;
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::{io_context, io_context_over, win32_io_error, Error};
@@ -552,11 +553,11 @@ fn attempt(target: &StopTarget<'_>, list: impl Fn(&[u32]) -> io::Result<Vec<List
     }
 }
 
-/// The answer for a root that had exited when it was looked at, and for which no window was asked.
-fn exited(target: &StopTarget<'_>) -> SendAnswer {
+/// The answer for a root that was gone when it was looked at, and for which no window was asked.
+fn exited(target: &StopTarget<'_>, found: RootExit) -> SendAnswer {
     SendAnswer::RootExited(root_exited(
         &format!(
-            "the child (pid {}) had exited when cosca looked, and no window of it was asked",
+            "{found} when cosca looked (pid {}), and no window of it was asked",
             target.pid()
         ),
         "no window of a member of its tree that outlived it was asked",
@@ -564,8 +565,9 @@ fn exited(target: &StopTarget<'_>) -> SendAnswer {
 }
 
 /// How the send went: [`attempt`], and when no window was asked, or the desktop could not be listed for the
-/// root alone, one look at the root. After a failed listing the look says only whether the root had exited:
-/// otherwise, or when the look fails, the listing's failure is the answer.
+/// root alone, whether the root has exited or its exit has begun ([`root_exit`]). After a failed listing that
+/// says only whether the root is gone: otherwise, or when it cannot be told, the listing's failure is the answer.
+/// Where no window was asked, a failed look is the answer, and a failed exit read leaves the refusal.
 async fn outcome<D: StopWaits>(
     driver: &D,
     target: &StopTarget<'_>,
@@ -574,26 +576,37 @@ async fn outcome<D: StopWaits>(
     let not_sent = |error| SendAnswer::NotSent(error, UnsentKind::NotSent);
     match attempt(target, list) {
         AttemptOutcome::Answered(sent) => sent,
-        AttemptOutcome::NothingAsked => match driver.root_exited(Duration::ZERO).await {
-            Ok(true) => exited(target),
-            Ok(false) => not_sent(no_visible_window(target.covers_tree())),
-            Err(look_failed) => not_sent(look_failed),
-        },
-        AttemptOutcome::RootUnlisted(unlisted) => match driver.root_exited(Duration::ZERO).await {
-            Ok(true) => {
+        AttemptOutcome::NothingAsked => {
+            let refused = || not_sent(no_visible_window(target.covers_tree()));
+            match root_exit(driver, target).await {
+                Ok(Some(found)) => exited(target, found),
+                Ok(None) => refused(),
+                Err(ExitUnknown::Look(look_failed)) => not_sent(look_failed),
+                Err(ExitUnknown::Read(unread)) => {
+                    log::debug!(
+                        "WM_CLOSE to pid {}, which shows no window to ask: {}",
+                        target.pid(),
+                        crate::error::Report(&unread)
+                    );
+                    refused()
+                }
+            }
+        }
+        AttemptOutcome::RootUnlisted(unlisted) => match root_exit(driver, target).await {
+            Ok(Some(found)) => {
                 log::debug!(
-                    "WM_CLOSE to pid {}, which had exited: {}",
+                    "WM_CLOSE to pid {}, where {found}: {}",
                     target.pid(),
                     crate::error::Report(&unlisted)
                 );
-                exited(target)
+                exited(target, found)
             }
-            Ok(false) => not_sent(unlisted),
-            Err(look_failed) => {
+            Ok(None) => not_sent(unlisted),
+            Err(ExitUnknown::Look(failed) | ExitUnknown::Read(failed)) => {
                 log::debug!(
                     "WM_CLOSE to pid {}: after the desktop could not be listed, the look at the child failed: {}",
                     target.pid(),
-                    crate::error::Report(&look_failed)
+                    crate::error::Report(&failed)
                 );
                 not_sent(unlisted)
             }
