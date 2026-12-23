@@ -693,9 +693,8 @@ fn the_unreaped_a_failed_spawn_hands_back_for_a_front_does_what_its_policy_says_
     );
 }
 
-/// The remains of a failed spawn's teardown with two failures. (No real pidfd teardown fails on
-/// demand: a kill is refused only for another user's process, and a wait on a pidfd that is no
-/// child's finds it gone, so the remains are stated.)
+/// The remains of a failed spawn's teardown with two failures, stated: a real pidfd's kill and wait
+/// are not both refused on demand.
 fn remains_with_two_failures() -> crate::child::owned::teardown::Remains {
     crate::child::owned::teardown::Remains {
         fate: ChildFate::Killed,
