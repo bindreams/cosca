@@ -103,7 +103,7 @@ fn a_terminate_of_a_root_that_has_begun_to_exit_signals_its_members_and_lists_th
         &super::ByIdentity::new(&kernel, root),
         crate::containment::TreeStop::default(),
     );
-    let (super::SendAnswer::Sent(Ok(())), Some(listing)) = walked else {
+    let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
         panic!("the members were walked");
     };
     assert_eq!(listing.members, [descendant]);
@@ -135,7 +135,7 @@ fn a_root_that_has_begun_to_exit_with_no_member_is_no_root_and_nothing_is_sent()
         crate::containment::TreeStop::default(),
     );
     assert!(
-        matches!(termed, (super::SendAnswer::RootExited(_), None)),
+        matches!(termed, (super::SendAnswer::RootExited(_), super::Sighting::Nothing)),
         "nothing is sent"
     );
     // Never signalled: the member ends by its own clean exit.
@@ -209,7 +209,7 @@ fn a_terminate_whose_exit_flag_cannot_be_read_signals_its_members_and_lists_them
             &super::ByIdentity::new(&kernel, root),
             crate::containment::TreeStop::of(signal),
         );
-        let (super::SendAnswer::Sent(Ok(())), Some(listing)) = walked else {
+        let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
             panic!("the members were walked");
         };
         assert_eq!(listing.members, [descendant]);
@@ -250,7 +250,7 @@ fn a_walk_with_no_member_whose_exit_flag_cannot_be_read_sends_nothing() {
             termed,
             (
                 super::SendAnswer::NotSent(crate::error::Error::Unassessable { .. }, _),
-                None
+                super::Sighting::Nothing
             )
         ),
         "nothing is sent"
@@ -258,11 +258,11 @@ fn a_walk_with_no_member_whose_exit_flag_cannot_be_read_sends_nothing() {
     release(child);
 }
 
-/// The same over a candidate that could not be read: nothing is sent, and the listing says that the walk
+/// The same over a candidate that could not be read: nothing is sent, and the walk tells that it
 /// met a process it could not read, so a later kill through the handle, which can read the flag, does not
 /// vouch for the tree.
 ///
-/// Mutant: a walk that sends nothing hands on no listing.
+/// Mutant: a walk that sends nothing tells of nothing.
 #[skuld::test]
 fn a_terminate_that_sends_nothing_for_an_unread_flag_tells_of_a_process_it_could_not_read() {
     let (child, root, descendant) = live_member_with_descendant();
@@ -275,11 +275,11 @@ fn a_terminate_that_sends_nothing_for_an_unread_flag_tells_of_a_process_it_could
         crate::containment::TreeStop::default(),
     );
 
-    let (super::SendAnswer::NotSent(crate::error::Error::Unassessable { .. }, _), Some(listing)) = walked else {
+    let (super::SendAnswer::NotSent(crate::error::Error::Unassessable { .. }, _), super::Sighting::ProcessUnread) =
+        walked
+    else {
         panic!("nothing is sent, and what the walk met is told: {walked:?}");
     };
-    assert_eq!(listing.members, []);
-    assert!(listing.unread && !listing.root_ran, "{listing:?}");
     release(child);
 }
 

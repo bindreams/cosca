@@ -502,11 +502,11 @@ impl crate::containment::Contains for JobHandle {
         how: crate::containment::TreeStop,
     ) -> (
         crate::containment::TerminateOutcome,
-        Option<crate::containment::treewalk::Listing>,
+        crate::containment::treewalk::Sighting,
     ) {
         let earlier = how.earlier();
         let sent = crate::containment::TerminateOutcome::of(how.into_sent(), Some(earlier));
-        (sent, None)
+        (sent, crate::containment::treewalk::Sighting::Nothing)
     }
 
     fn drain_edge(&self) -> Option<crate::containment::drain_edge::DrainEdge<'_>> {

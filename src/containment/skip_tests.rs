@@ -343,6 +343,7 @@ fn refused(tree: &Tree, members: &[crate::identity::ProcessId]) {
             })
             .collect(),
         root: None,
+        process_unread: false,
     })))
     .answer
     .expect_err("the members were left");

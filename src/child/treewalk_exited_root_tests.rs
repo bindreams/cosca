@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::containment::treewalk::Sighting;
 use crate::error::Error;
 use crate::identity::{FakeKernel, HostKernel, Liveness, ProcessId};
 use crate::test_child::{wait_until_zombie, TERM_SURVIVOR_TREE_ARGV};
@@ -397,9 +398,10 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
         panic!("the root has one child, the subshell");
     };
     let leaf = *survivors.iter().find(|member| **member != subshell).expect("the leaf");
-    child
-        .tree
-        .hold_walked(crate::test_child::over_fake::whole_listing(vec![subshell]), None);
+    child.tree.hold_walked(
+        Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![subshell])),
+        None,
+    );
 
     let unreadable = kernel.state_every_pid_read("stat", Err(libc::EIO));
     let err = child.kill_tree().expect_err("no walk was made");
@@ -460,7 +462,7 @@ fn kill_tree_after_a_sigterm_walk_that_met_a_process_unread_kills_the_tree_and_i
     let (child, stdin, members) = survivor_tree();
     child
         .tree
-        .hold_walked(crate::test_child::over_fake::unread_listing(), None);
+        .hold_walked(Sighting::Listing(crate::test_child::over_fake::unread_listing()), None);
 
     let err = child
         .kill_tree()

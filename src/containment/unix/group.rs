@@ -663,11 +663,11 @@ fn resent(pid: RawPid, sent: Result<crate::signal::Sent, Error>) -> Reached {
         KillOutcome::Terminated | KillOutcome::Exited => Reached::Killed,
         // Exited before the send.
         KillOutcome::AlreadyGone => Reached::Yes,
-        KillOutcome::NotAttempted(refused) if crate::containment::root::is_refusal(&refused) => {
+        KillOutcome::Refused(refused) if crate::containment::root::is_refusal(&refused) => {
             log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");
             Reached::No(refused)
         }
-        KillOutcome::NotAttempted(e) => {
+        KillOutcome::NotOpened(e) | KillOutcome::Refused(e) => {
             log::warn!(
                 "containment::unix::group: SIGKILL to pid {pid} answered {report}, neither EPERM nor ESRCH",
                 report = crate::error::Report(&e)

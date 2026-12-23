@@ -13,7 +13,7 @@ use crate::test_child::over_fake::whole_listing;
 use crate::test_child::{release_unsignalled, stat_of_a_new_owner};
 
 use super::treewalk_view_tests::{live_member_with_descendant, release_with_a_signalled_root};
-use super::{with_earlier, Left, Walker};
+use super::{with_earlier, Left, Sighting, Walker};
 
 /// A kernel in which `root` and `descendant` are told by their `/proc` start time.
 fn kernel_of(root: ProcessId, descendant: ProcessId) -> FakeKernel<'static> {
@@ -33,7 +33,7 @@ fn kill_once(
     let kernel = Arc::new(kernel);
     let tree = Tree::contained(Mechanism::Walk(Walker::over(root, Arc::clone(&kernel))));
     if held {
-        tree.hold_walked(whole_listing(vec![descendant]), None);
+        tree.hold_walked(Sighting::Listing(whole_listing(vec![descendant])), None);
     }
     let call = Call {
         walk: None,
@@ -114,8 +114,8 @@ fn members_left_under_a_reused_pid_are_held_each_by_its_own_identity() {
     assert_eq!(left_by, members.map(Some));
 }
 
-/// A process a walk could not read and a member read later under its pid are two: the member is tried by its
-/// identity, and once it is gone the tree is still not vouched for.
+/// A member read later under the pid of a process a walk could not read does not stand in for it: once the
+/// member is gone the tree is still not vouched for.
 ///
 /// Mutant: the end of the member with the pid of the process never read vouches for the tree.
 #[skuld::test]
@@ -150,7 +150,7 @@ fn a_process_never_read_and_a_member_read_under_its_pid_are_two() {
     assert_eq!(left_under_the_pid(&kill()), 1, "the walk could not read it");
     // The kernel reparents a process's children before a wait sees its exit: no later walk finds the member.
     await_exit_without_reaping(root.pid());
-    tree.hold_walked(whole_listing(vec![descendant]), None);
+    tree.hold_walked(Sighting::Listing(whole_listing(vec![descendant])), None);
     assert_eq!(left_under_the_pid(&kill()), 1, "the member is tried by its identity");
     let after_exit = kill();
 

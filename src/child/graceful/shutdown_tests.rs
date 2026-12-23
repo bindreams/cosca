@@ -837,7 +837,7 @@ fn a_tree_shutdown_over_a_walk_not_made_looks_at_the_root_again_only_if_the_grac
     use std::rc::Rc;
 
     use crate::containment::fake::FakeContains;
-    use crate::containment::treewalk::Listing;
+    use crate::containment::treewalk::{Listing, Sighting};
     use crate::containment::Containment;
     use crate::test_child::over_fake::{child_with, live_member};
 
@@ -860,11 +860,11 @@ fn a_tree_shutdown_over_a_walk_not_made_looks_at_the_root_again_only_if_the_grac
         let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
         let child = child_with(&root, fake.unwalked().killing_again([id]));
         child.tree.hold_walked(
-            Listing {
+            Sighting::Listing(Listing {
                 members: vec![id],
                 unread: false,
                 root_ran: true,
-            },
+            }),
             None,
         );
         let writer = Rc::new(Cell::new(Some(writer)));

@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::Process;
 use crate::containment::dispatch::Keeping;
 use crate::containment::mechanism::Mechanism;
-use crate::containment::treewalk::{Listing, WalkToken, Walker};
+use crate::containment::treewalk::{Sighting, WalkToken, Walker};
 use crate::containment::{SendAnswer, Tree};
 use crate::error::Error;
 use crate::identity::SpawnKernel;
@@ -251,7 +251,7 @@ impl Process {
 
     /// The `SIGTERM` walk of [`terminate_tree`](Self::terminate_tree), with what it found: the members it
     /// listed, which a graceful shutdown stands on ([`sweep`](Self::sweep)).
-    pub(crate) fn terminate_walk(&self, kernel: &dyn crate::identity::Kernel) -> (SendAnswer, Option<Listing>) {
+    pub(crate) fn terminate_walk(&self, kernel: &dyn crate::identity::Kernel) -> (SendAnswer, Sighting) {
         #[cfg(unix)]
         {
             crate::containment::treewalk::terminate(kernel, self.id, self, crate::containment::TreeStop::default())
@@ -272,7 +272,7 @@ impl Process {
                     },
                     crate::containment::UnsentKind::NotSent,
                 ),
-                None,
+                Sighting::Nothing,
             )
         }
         #[cfg(not(any(unix, windows)))]
@@ -280,7 +280,7 @@ impl Process {
             let _ = (kernel, self.id);
             (
                 SendAnswer::Sent(Ok(())),
-                Some(Listing {
+                Sighting::Listing(crate::containment::treewalk::Listing {
                     members: Vec::new(),
                     unread: false,
                     root_ran: true,
@@ -298,17 +298,14 @@ impl Process {
     /// As [`terminate_tree`](Process::terminate_tree) for a walk that could not be made: nothing is
     /// signalled. Windows: `Unsupported`.
     pub(crate) fn begin_graceful(&self, kernel: &crate::identity::SpawnKernel) -> Result<Settling, Error> {
-        let (sent, listing) = self.terminate_walk(&**kernel);
+        let (sent, sighting) = self.terminate_walk(&**kernel);
         let refusal = match sent {
             SendAnswer::NotSent(not_sent, _) => return Err(not_sent),
             SendAnswer::Unknown(failed) => {
                 debug_assert!(false, "a walk's send is never unknown: {failed}");
                 return Err(failed);
             }
-            SendAnswer::Sent(checked) | SendAnswer::NoneReached(checked) => {
-                debug_assert!(listing.is_some(), "a walk that sent returns its listing");
-                checked.err()
-            }
+            SendAnswer::Sent(checked) | SendAnswer::NoneReached(checked) => checked.err(),
             SendAnswer::RootExited(exited) => {
                 log::debug!(
                     "graceful_shutdown_tree({}): sent no SIGTERM: {report}",
@@ -319,7 +316,7 @@ impl Process {
             }
         };
         let tree = Tree::contained(Mechanism::Walk(Walker::new(self.id, Arc::clone(kernel))));
-        let walk = listing.and_then(|listing| tree.hold_walked(listing, Some(&WalkToken::new())));
+        let walk = tree.hold_walked(sighting, Some(&WalkToken::new()));
         Ok(Settling {
             tree,
             walk,

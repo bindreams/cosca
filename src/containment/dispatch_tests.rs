@@ -8,6 +8,7 @@ use crate::test_groups::setuid;
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 
+use crate::containment::treewalk::Sighting;
 use crate::test_child::over_fake::{unread_listing, walker_and_unreachable_member, whole_listing};
 
 /// The listing of a `SIGTERM` walk that found `members` from a root whose exit had begun, and read every
@@ -102,6 +103,7 @@ fn what_a_kill_left_is_one_members_left_of_every_member_with_its_cause() {
     let unkilled = || Unkilled {
         members: vec![left_by(2, a).into(), left_by(3, b).into()],
         root: Some(Box::new(left_by(1, c))),
+        process_unread: false,
     };
 
     let left = unkilled().unsettled(false).expect_err("members were left");
@@ -151,6 +153,7 @@ fn the_error_of_a_walk_not_made_is_unwalked_after_earlier_members() {
             .into(),
         ],
         root: None,
+        process_unread: false,
     };
 
     let left = unkilled.unsettled(false).expect_err("left");
@@ -193,6 +196,7 @@ fn two_errors_that_name_no_member_are_both_kept() {
             unnamed("second").into(),
         ],
         root: None,
+        process_unread: false,
     }
     .unsettled(false)
     .expect_err("left");
@@ -205,6 +209,7 @@ fn two_errors_that_name_no_member_are_both_kept() {
     let alone = Unkilled {
         members: vec![unnamed("first").into(), unnamed("second").into()],
         root: None,
+        process_unread: false,
     }
     .unsettled(false)
     .expect_err("left");
@@ -234,6 +239,7 @@ fn a_kill_that_left_several_members_warns_of_none_of_them_by_itself() {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![left_by(71_001, CODES[0]).into(), left_by(71_002, CODES[1]).into()],
                 root: None,
+                process_unread: false,
             })),
             false,
             super::Keeping::Nothing,
@@ -913,6 +919,7 @@ fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
     let unkilled = |members: &[u32], root: Option<u32>| Unkilled {
         members: members.iter().map(|pid| left(*pid).into()).collect(),
         root: root.map(|pid| Box::new(left(pid))),
+        process_unread: false,
     };
     let skipped = |holders| skipped_kill("walk", holders);
 
@@ -1198,6 +1205,7 @@ fn table_outcomes() -> [(&'static str, super::TreeKillOutcome); 5] {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(stated_id(8))],
                 root: None,
+                process_unread: false,
             })),
         ),
         ("NoRoot", TreeKillOutcome::NoRoot(ROOT_PID, None)),
@@ -1224,6 +1232,7 @@ fn tree_left_with(member: super::MemberLeft) -> super::TreeKilled {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![member],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -1309,7 +1318,20 @@ fn holding_rows(pid: u32) -> [Want; 5] {
 
 /// A tree whose kill's walk met a process it could not read, and killed the rest.
 fn tree_with_a_process_unread() -> super::TreeKilled {
-    tree_left_with(member_left(7).into())
+    use super::{TreeKillOutcome, TreeKilled, Unkilled};
+    let killed = TreeKilled::default();
+    killed
+        .settle(
+            Some(&walker()),
+            TreeKillOutcome::Ran(Err(Unkilled {
+                members: vec![member_left(7).into()],
+                root: None,
+                process_unread: true,
+            })),
+        )
+        .answer
+        .expect_err("the process is named");
+    killed
 }
 
 /// `settle` over a tree no walk has settled, one that is killed, and one whose walk met a process it
@@ -1399,6 +1421,7 @@ fn kill_that_could_not_read_the_pid_of(
     let met = Unkilled {
         members: vec![left_by(id.pid(), CODES[0]).into()],
         root: None,
+        process_unread: true,
     };
     let super::Settled { answer, killed_again } = killed.settle(Some(walker), TreeKillOutcome::Ran(Err(met)));
     let answer = answer.expect_err("a walk that met a process unread vouches for nothing");
@@ -1482,6 +1505,7 @@ fn a_kill_over_a_process_unread_says_that_a_walk_met_one() {
         TreeKillOutcome::Ran(Err(Unkilled {
             members: Vec::new(),
             root: Some(Box::new(member_left(1))),
+            process_unread: false,
         }))
     };
     let rows = [
@@ -1658,6 +1682,7 @@ fn tree_that_saw_the_root_running() -> super::TreeKilled {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: Vec::new(),
                 root: Some(Box::new(member_left(1))),
+                process_unread: false,
             })),
         )
         .answer
@@ -1747,6 +1772,7 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![unnamed_left().into()],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -1788,6 +1814,7 @@ fn a_root_left_over_a_handle_that_is_not_a_walk_asserts() {
     _ = crate::containment::mechanism::nothing_held(Err(super::Unkilled {
         members: Vec::new(),
         root: Some(Box::new(member_left(8))),
+        process_unread: false,
     }));
 }
 
@@ -1841,6 +1868,7 @@ fn a_member_no_kill_reaches_is_left_until_a_kill_shows_it_killed() {
         TreeKillOutcome::Ran(Err(Unkilled {
             members: ids.iter().copied().map(refused_member).collect(),
             root: None,
+            process_unread: false,
         }))
     };
 
@@ -1896,6 +1924,7 @@ fn a_held_member_is_answered_first_whatever_the_next_kill_found() {
                 TreeKillOutcome::Ran(Err(Unkilled {
                     members: vec![refused_member(id)],
                     root: None,
+                    process_unread: false,
                 })),
             )
             .answer
@@ -1930,6 +1959,7 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -1986,7 +2016,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let root = root_looking([looks; 4]);
         let child = child_with(&root, fake.unwalked().killing_again([id]));
-        child.tree.hold_walked(whole_listing(vec![id]), None);
+        child.tree.hold_walked(Sighting::Listing(whole_listing(vec![id])), None);
 
         let swept = child.kill_tree_after("kill_tree", None, None, crate::child::RootSeen::MayRun);
 
@@ -2030,6 +2060,7 @@ fn a_member_whose_kill_was_refused_is_killed_again_by_identity_and_then_settled(
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -2064,6 +2095,7 @@ fn gone_root_answers_over_gone_members_each_time(exits_on_its_own: bool) {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -2232,6 +2264,7 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
                 TreeKillOutcome::Ran(Err(Unkilled {
                     members: vec![refused_member(refused_id)],
                     root: None,
+                    process_unread: false,
                 })),
             )
             .answer
@@ -2275,7 +2308,7 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let root = root_looking([]);
         let child = child_with(&root, fake.unwalked().killing_again([id]));
-        child.tree.hold_walked(whole_listing(vec![id]), None);
+        child.tree.hold_walked(Sighting::Listing(whole_listing(vec![id])), None);
 
         let held = child.proc.hold(child.pid());
         let killed = child.tree.kill(
@@ -2332,6 +2365,7 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(refused_id), refused_member(gone_id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -2387,6 +2421,7 @@ fn a_kept_settlement_asks_the_walkers_kernel_whether_a_refused_member_still_runs
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer
@@ -2563,13 +2598,14 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
         let (second, second_stdin) = crate::test_child::held_uncontained_blocker(false);
         let second_id = second.id().expect(crate::test_child::IDENTITY_READ);
         let killed = TreeKilled::default();
-        let left = |member| {
+        let left = |member, process_unread| {
             killed
                 .settle(
                     Some(&walker()),
                     TreeKillOutcome::Ran(Err(Unkilled {
                         members: vec![member],
                         root: None,
+                        process_unread,
                     })),
                 )
                 .answer
@@ -2578,8 +2614,8 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
         match other {
             "tokenless" => _ = killed.hold(whole_listing(vec![second_id]), None),
             "another call's" => _ = killed.hold(whole_listing(vec![second_id]), Some(&WalkToken::new())),
-            "resolved" => _ = left(refused_member(second_id)),
-            _ => _ = left(member_left(8).into()),
+            "resolved" => _ = left(refused_member(second_id), false),
+            _ => _ = left(member_left(8).into(), true),
         }
         let walk = killed.hold(whole_listing(vec![own_id]), Some(&call));
         assert!(walk.is_some(), "{other}: the call's walk is complete");
@@ -2668,6 +2704,7 @@ fn holding_a_member_again_retags_it_only_with_a_calls_token_and_keeps_a_resolved
                         TreeKillOutcome::Ran(Err(Unkilled {
                             members: vec![refused_member(id)],
                             root: None,
+                            process_unread: false,
                         })),
                     )
                     .answer
@@ -2910,14 +2947,20 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
             .map(|(outcome, root_ended)| tree.settle_for_kill_tree(outcome, root_ended, Keeping::Nothing).answer);
         (tree, answer)
     };
-    let left = |members, root| TreeKillOutcome::Ran(Err(Unkilled { members, root }));
+    let left = |members, root| {
+        TreeKillOutcome::Ran(Err(Unkilled {
+            members,
+            root,
+            process_unread: false,
+        }))
+    };
     let root_left = || left(Vec::new(), Some(Box::new(member_left(1))));
     let warned = |tree: &crate::containment::Tree| left_by_a_drop(tree).expect("an unvouched tree is warned of").text;
 
     // Held members that the settlement found gone.
     let (held_gone, _) = skipping(None);
     let id = crate::identity::ProcessId::from_parts_for_test(8, crate::identity::Key::for_test(1));
-    held_gone.hold_walked(whole_listing(vec![id]), None);
+    held_gone.hold_walked(Sighting::Listing(whole_listing(vec![id])), None);
     let warn = warned(&held_gone);
     assert!(warn.contains("could not be vouched for"), "{warn}");
     assert!(warn.contains("skipped the kill"), "{warn}");
@@ -2936,7 +2979,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
 
     // A `SIGTERM` walk that met a process it could not read: true of the tree whatever the drop did.
     let (process_unread, _) = skipping(None);
-    process_unread.hold_walked(unread_listing(), None);
+    process_unread.hold_walked(Sighting::ProcessUnread, None);
     for _ in 0..2 {
         let warn = warned(&process_unread);
         assert!(warn.contains("could not be vouched for"), "{warn}");
@@ -2992,6 +3035,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
         TreeKillOutcome::Ran(Err(Unkilled {
             members: Vec::new(),
             root: Some(Box::new(member_left(1))),
+            process_unread: false,
         }))
     };
     for start in ["never", "killed", "root seen running", "held members gone", "earlier"] {
@@ -3025,6 +3069,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
                         TreeKillOutcome::Ran(Err(Unkilled {
                             members: vec![unnamed_left().into()],
                             root: None,
+                            process_unread: false,
                         })),
                     )
                     .answer
@@ -3102,6 +3147,7 @@ fn a_member_that_exited_since_it_was_left_stops_failing_the_call() {
             TreeKillOutcome::Ran(Err(Unkilled {
                 members: vec![refused_member(id)],
                 root: None,
+                process_unread: false,
             })),
         )
         .answer

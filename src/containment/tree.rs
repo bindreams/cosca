@@ -8,7 +8,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::root::kill_root;
-use crate::containment::treewalk::{Listing, WalkToken};
+use crate::containment::treewalk::{Sighting, WalkToken};
 use crate::containment::{Containment, KillWait, Root, TerminateOutcome, TreeStop};
 use crate::error::Error;
 #[cfg(unix)]
@@ -410,9 +410,8 @@ impl Tree {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        let (outcome, listing) = mechanism.send_terminate(pid, root, how);
-        let walk = listing.and_then(|listing| self.hold_walked(listing, call));
-        (outcome, walk)
+        let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
+        (outcome, self.hold_walked(sighting, call))
     }
 
     /// Windows: the members of the tree other than the root `root`, as its mechanism names them
@@ -420,7 +419,7 @@ impl Tree {
     /// [`require_contained`](Self::require_contained): a tree with no mechanism panics in every build,
     /// and a released tree is asserted in debug. A listing whose walk met a process it could not read makes
     /// the tree [`ProcessUnread`](crate::containment::UnvouchedKind::ProcessUnread); the members named are not
-    /// held, for the walk of a later kill finds them.
+    /// held.
     #[cfg(windows)]
     pub(crate) fn member_ids(&self, root: u32) -> Result<crate::containment::mechanism::Members, Error> {
         let Holder::Contained(mechanism) = &self.holder else {
@@ -429,20 +428,22 @@ impl Tree {
         debug_assert!(!self.released, "a listing of a released tree");
         let members = mechanism.member_ids(root)?;
         if members.unread {
-            let listing = Listing {
-                members: Vec::new(),
-                unread: true,
-                root_ran: false,
-            };
-            self.hold_walked(listing, None);
+            self.killed.record_process_unread();
         }
         Ok(members)
     }
 
-    /// Holds what a walk that kills nothing found ([`TreeKilled::hold`]) and returns `call`'s token if the
-    /// listing is [`complete`](Listing::complete).
-    pub(crate) fn hold_walked(&self, listing: Listing, call: Option<&WalkToken>) -> Option<WalkToken> {
-        self.killed.hold(listing, call)
+    /// Keeps what a cooperative walk saw. A listing is held ([`TreeKilled::hold`]), and `call`'s token is
+    /// returned if it is [`complete`](crate::containment::treewalk::Listing::complete).
+    pub(crate) fn hold_walked(&self, sighting: Sighting, call: Option<&WalkToken>) -> Option<WalkToken> {
+        match sighting {
+            Sighting::Nothing => None,
+            Sighting::ProcessUnread => {
+                self.killed.record_process_unread();
+                None
+            }
+            Sighting::Listing(listing) => self.killed.hold(listing, call),
+        }
     }
 
     /// Whether a kill sent through the mechanism would reach `pid` whatever its credentials (see

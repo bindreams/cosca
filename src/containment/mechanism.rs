@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
-use crate::containment::treewalk::{Left, Listing};
+use crate::containment::treewalk::{Left, Sighting};
 #[cfg(target_os = "linux")]
 use crate::containment::TreeFreezer;
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
@@ -48,7 +48,7 @@ pub(crate) struct Members {
     pub(crate) unnamed: Vec<Error>,
     /// Whether a tree walk made the listing and met a process it could not read
     /// ([`ProcessUnread`](crate::containment::UnvouchedKind::ProcessUnread)). A member a job could not name
-    /// is still in the job, so it is none.
+    /// does not count: it is still in the job.
     pub(crate) unread: bool,
 }
 
@@ -115,10 +115,10 @@ pub(crate) trait Contains: fmt::Debug {
     /// caller's stop function already made its send (the `CTRL_BREAK` to the root's group `pid`, a
     /// console event through the proxy, `WM_CLOSE` to the members' windows) and `how` carries the
     /// answer of that send, which the mechanism takes with the rest of its bookkeeping. Signal-only.
-    /// Beside the outcome, the listing of the walk that made it, which the settlement holds
-    /// ([`Tree::terminate`](crate::containment::Tree::terminate)); `None` for a mechanism whose terminate
-    /// holds no listing: one with no walk, and the macOS fd marker, which walks but keeps nothing.
-    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>);
+    /// Beside the outcome, what the walk that made it saw, which the tree keeps
+    /// ([`Tree::terminate`](crate::containment::Tree::terminate)): [`Sighting::Nothing`] for a mechanism with
+    /// no walk, and for the macOS fd marker, which walks but keeps nothing.
+    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting);
 
     /// Windows: the members of the tree other than the root `root`, as the mechanism names them, for a
     /// send that must reach each member by itself (`WM_CLOSE` to its windows), and each member it could not
@@ -312,7 +312,7 @@ impl Contains for Mechanism {
         }
     }
 
-    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         match self {
             #[cfg(target_os = "linux")]
             Mechanism::Cgroup(m) => m.send_terminate(pid, root, how),
