@@ -501,12 +501,12 @@ impl Child {
     /// group refused the signal — a setuid binary in the tree is the ordinary cause. The
     /// tree is still running and this process cannot bring it down.
     ///
-    /// **A `hidepid`-restricted Linux host can still return `Ok` with a live refuser left
-    /// running.** `/proc` is this mechanism's only way to confirm the group cleared, and a
-    /// `hidepid` mount option other than 0 makes a foreign-uid member's record there unreadable —
-    /// the ordinary setuid-in-a-container case. That member is then never listed, never
-    /// classified, never signaled, and the group can report cleared regardless. cosca does
-    /// not look for it. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it.
+    /// **On Linux a process group's or session's kill can return `Ok` with a live refuser left running, where the host
+    /// tells this process nothing of that member.** Two hosts do so: one whose `/proc` is mounted with `hidepid=2`, which
+    /// does not list another user's processes, and one whose security policy (SELinux, for example) refuses this process
+    /// both the member's `/proc/<pid>/stat` and its `getpgid`. Such a member is not named, not sent the kill again and not
+    /// waited for. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it. Under `hidepid=1` alone a member is found
+    /// by its number, and is killed, waited for or reported as any other.
     ///
     /// **Kernel requirement.** Under [`CgroupV2`](crate::Containment::CgroupV2) the kill needs
     /// the `cgroup.kill` fork-race fix: see [`Command::kill_on_drop`](crate::Command::kill_on_drop).
@@ -598,7 +598,10 @@ impl Child {
     /// though it was not killed, as the drop's wait is (see
     /// [`kill_on_drop`](crate::Command::kill_on_drop)). On Linux below 6.9 a
     /// member that was killed and reaped, and whose pid was taken again within its own start tick, is
-    /// waited for in its successor's place (a documented limit of the by-identity open there). A
+    /// waited for in its successor's place (a documented limit of the by-identity open there).
+    /// There, a member whose `/proc` record is refused (`hidepid=1`) has no identity and is waited for by its number in the
+    /// group: if another process of the group took the number meanwhile, the call waits for that one, and a member moved
+    /// to another group after the kill is not waited for. A
     /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
@@ -622,8 +625,8 @@ impl Child {
     /// **When the timeout runs out the answer is [`Error::TimedOut`]**: `members` are the members the kill reached,
     /// and the root when the kill reached it and it has an identity, that were running at their final look. A
     /// mechanism that names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's
-    /// drain was not seen, and `detail` says so; a root with no identity is named in `detail` by its pid, so it can
-    /// be empty for that too. `source` holds the kill's other failures.
+    /// drain was not seen, and `detail` says so; a member or root with no identity is named in `detail` by its pid, so
+    /// it can be empty for that too. `source` holds the kill's other failures.
     ///
     /// **What was not seen to exit stays with this handle**, as after
     /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout). A later `kill_tree` or
@@ -843,8 +846,8 @@ impl Child {
     /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
     /// the leaf and pids. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
-    /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the
-    /// process group's `hidepid` gap on Linux, a root reaped by something else, and a reap between a
+    /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: a
+    /// process group's member that a Linux host tells nothing of, a root reaped by something else, and a reap between a
     /// check and its send, which may send the `SIGTERM` to a number another process holds.
     ///
     /// **macOS, a root the handle cannot vouch for.** If the root is `Unpinned` (launchd holds its

@@ -1721,7 +1721,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
 
         let failure = swept.answer.as_ref().expect_err("the walk was not made");
         assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
-        let waited_for: &[crate::identity::ProcessId] = if killed_in_call { &[id] } else { &[] };
+        let waited_for: &[crate::containment::MemberName] = if killed_in_call { &[id.into()] } else { &[] };
         assert_eq!(
             swept.wait.members(),
             waited_for,
@@ -1952,10 +1952,10 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
         );
 
         killed.answer.as_ref().expect_err("the walk was not made");
-        let (root_sends, members): (&[Sig], &[crate::identity::ProcessId]) = if walk_follows {
+        let (root_sends, members): (&[Sig], &[crate::containment::MemberName]) = if walk_follows {
             (&[], &[])
         } else {
-            (&[Sig::Kill], &[id])
+            (&[Sig::Kill], &[id.into()])
         };
         assert_eq!(root.signal_calls(), root_sends, "a walk follows: {walk_follows}");
         assert_eq!(killed.wait.members(), members, "a walk follows: {walk_follows}");

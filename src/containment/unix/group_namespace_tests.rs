@@ -38,11 +38,11 @@ fn fixture_group_inner() {
     assert!(err.to_string().contains("outer pid namespace"), "{err}");
 }
 
-/// A file mounted over a member's `stat` is a mount below `/proc`, which no read crosses: the
-/// listing is an error, never an exclusion. Mutant: "read `stat` with a plain `openat`" — the fake
-/// record (another pgid) is read and the live member is silently excluded.
+/// A file mounted over a member's `stat` is a mount below `/proc`, which no read crosses: the member is found by its
+/// number, never excluded. It has an identity where its pidfd tells it (Linux 6.9 and later). Mutant: "read `stat`
+/// with a plain `openat`" — the fake record (another pgid) is read and the live member is silently excluded.
 #[skuld::test]
-fn namespaces_a_stat_mounted_over_a_member_is_an_error_not_an_exclusion(#[fixture(namespaces)] _group: &Group) {
+fn namespaces_a_member_with_a_stat_mounted_over_it_is_found_by_its_number(#[fixture(namespaces)] _group: &Group) {
     ns::run(fixture_path!(fixture_group_stat_overmount));
 }
 
@@ -51,19 +51,6 @@ fn fixture_group_stat_overmount() {
     if !ns::is_child() {
         return;
     }
-    let (_child, pid, _scratch) = overmounted_member();
-
-    let err = failed(
-        members(&HostKernel, pid as i32),
-        "a stat behind a mount must not be read or skipped",
-    );
-    let text = crate::error::said(&err);
-    assert!(text.contains("mount"), "{text}");
-}
-
-/// A group member, in a private mount namespace, with a file mounted over its `stat`, and the scratch
-/// directory that holds the file.
-fn overmounted_member() -> (StdChild, u32, tempfile::TempDir) {
     ns::enter_private_mount_ns();
     let mut child = StdChild::spawn(&mut member_command(0));
     await_member_ready(&mut child);
@@ -73,27 +60,38 @@ fn overmounted_member() -> (StdChild, u32, tempfile::TempDir) {
     let zeros = ["0"; 16].join(" ");
     std::fs::write(&fake, format!("{pid} (fake) S 1 999 {zeros} 1 0\n")).expect("write the fake stat");
     ns::bind_over(&fake, std::path::Path::new(&format!("/proc/{pid}/stat")));
-    (child, pid, scratch)
+
+    let listed = members(&HostKernel, pid as i32).expect("a listed group");
+
+    let identified = listed.members.iter().map(|member| member.id.pid());
+    let found: Vec<_> = identified.chain(listed.numbered.iter().map(|(pid, _)| *pid)).collect();
+    assert_eq!(found, [pid], "{listed:?}");
+    assert!(listed.unreadable.is_empty(), "{listed:?}");
 }
 
-/// A group whose listing then fails, as it does with a mount over a member's `stat`, was still sent the
+/// A group whose listing then fails, as it does where another file system covers `/proc`, was still sent the
 /// `SIGTERM`: the answer is `Sent`, with the listing's failure as an `Unassessable` that is the check
 /// after the send, so `graceful_shutdown_tree` holds the grace and sweeps for it.
 ///
 /// Mutant: the failed listing is read as a send that did not go out (`NotSent`).
 #[skuld::test]
 fn namespaces_a_listing_that_fails_after_the_terminate_is_sent_with_the_failure(#[fixture(namespaces)] _group: &Group) {
-    ns::run(fixture_path!(fixture_group_terminate_overmount));
+    ns::run(fixture_path!(fixture_group_terminate_unlistable));
 }
 
 #[skuld::test]
-fn fixture_group_terminate_overmount() {
+fn fixture_group_terminate_unlistable() {
     use std::os::unix::process::ExitStatusExt as _;
 
     if !ns::is_child() {
         return;
     }
-    let (mut child, pid, _scratch) = overmounted_member();
+    ns::enter_private_mount_ns();
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let covering = tempfile::tempdir().expect("tempdir");
+    ns::bind_over(covering.path(), std::path::Path::new("/proc"));
 
     let outcome = crate::containment::unix::term_group_tree(
         pid as i32,

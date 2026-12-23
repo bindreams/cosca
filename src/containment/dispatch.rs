@@ -430,12 +430,12 @@ pub(crate) struct TreeKilled {
     kill_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
-    /// Every member a kill of this handle reached by identity, on a tree whose drain edge does not prove
+    /// Every member a kill of this handle reached and could name, on a tree whose drain edge does not prove
     /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
     /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
     /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
     /// an exit already caused.
-    reached: std::sync::Mutex<Vec<crate::identity::ProcessId>>,
+    reached: std::sync::Mutex<Vec<crate::containment::MemberName>>,
 }
 
 /// The record that the root does not run: set and never cleared, shared by the tree
@@ -705,20 +705,17 @@ impl TreeKilled {
     /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
     /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
     /// members gone, before the kill's settlement.
-    pub(crate) fn record_reached(&self, members: &[crate::identity::ProcessId]) {
-        if members.is_empty() {
-            return;
-        }
+    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = impl Into<crate::containment::MemberName>>) {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(members);
+            .extend(members.into_iter().map(Into::into));
     }
 
     /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
     /// that finds the tree `Killed` sends nothing and waits for these, as the kill that reached them
     /// would have.
-    pub(crate) fn reached(&self) -> Vec<crate::identity::ProcessId> {
+    pub(crate) fn reached(&self) -> Vec<crate::containment::MemberName> {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1428,7 +1425,7 @@ impl TreeKilled {
             killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
             "only a mechanism with no drain edge kills again"
         );
-        self.record_reached(&killed_again);
+        self.record_reached(killed_again.iter().copied());
         *state = after;
         Settled { answer, killed_again }
     }

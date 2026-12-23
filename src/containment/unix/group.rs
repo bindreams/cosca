@@ -73,7 +73,12 @@ fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawP
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
     pub(crate) members: Vec<Member>,
-    /// On Linux, only pids whose number was in the group when they were listed, or could not be asked.
+    /// Pids of the group that no identity could be made for, each with the error that says why: `/proc` hides the
+    /// `stat` that holds it before Linux 6.9, or no descriptor was free. [`converge`] reaches each by its number.
+    #[cfg(target_os = "linux")]
+    pub(crate) numbered: Vec<(RawPid, Error)>,
+    /// On Linux, only pids whose group could not be asked, after it was once this one or where the host did not refuse
+    /// their `stat` too.
     pub(crate) unreadable: Vec<(RawPid, Error)>,
 }
 
@@ -131,7 +136,8 @@ fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
 /// A pid whose `stat` cannot be read for any other reason (`hidepid=1` hides it, no descriptor is free), in the
 /// scan or in its own read, is listed by its number ([`list_by_number`]): leaving it out could clear a live group.
 /// One whose scan finds no entry (`ENOENT`/`ESRCH`) exited and is no member. `hidepid=2` leaves a hidden pid out of
-/// the listing, so such a member is not found: a limit `Child::kill_tree` states.
+/// the listing, and a security policy may refuse both a pid's `stat` and its group, so such a member is not found: a
+/// limit `Child::kill_tree` states.
 #[cfg(target_os = "linux")]
 pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
     use crate::identity::pid_file::{self, ReadOutcome};
@@ -158,7 +164,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
     for pid in pids {
         let read = match pid_file::read(kernel, &proc_dir, pid, "stat") {
             Ok(ReadOutcome::Read(bytes)) => Ok(bytes),
-            Ok(ReadOutcome::Hidden(e)) if e.raw_os_error() != Some(libc::ENOENT) => Err(Error::io_cause(e)),
+            Ok(ReadOutcome::Hidden(e)) if e.raw_os_error() != Some(libc::ENOENT) => Err((Error::io_cause(e), true)),
             Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => {
                 log::debug!(
                     "containment::unix::group::members: /proc/{pid}/stat unreadable ({report}); excluding it",
@@ -167,16 +173,16 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
                 continue;
             }
             Ok(ReadOutcome::Refused(refusal)) => return Err(refused_listing(pgid, Some(pid), &refusal)),
-            Err(e) => Err(std::sync::Arc::new(e.into_cause())),
+            Err(e) => Err((std::sync::Arc::new(e.into_cause()), false)),
         };
         let stat = match read {
             Ok(stat) => stat,
-            Err(cause) => {
+            Err((cause, stat_refused)) => {
                 let why = Error::Unassessable {
                     detail: format!("pid {pid} could not be read"),
                     source: Some(cause),
                 };
-                list_by_number(kernel, pgid, pid, why, &mut out)?;
+                list_by_number(kernel, pgid, pid, why, stat_refused, &mut out)?;
                 continue;
             }
         };
@@ -202,7 +208,8 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
             GroupRead::Gone => log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it"),
             GroupRead::Unknown(cause) => match cause.into_refusal() {
                 Ok(refusal) => return Err(refused_listing(pgid, Some(pid), &refusal)),
-                Err(cause) => list_by_number(kernel, pgid, pid, unread(pid, cause), &mut out)?,
+                // The scan's `stat` showed the pid in the group.
+                Err(cause) => list_by_number(kernel, pgid, pid, unread(pid, cause), false, &mut out)?,
             },
         }
     }
@@ -212,8 +219,12 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
 /// Lists in `out` the listed `pid`, whose `stat` could not be read for `why`, if its number is in group `pgid`
 /// ([`Kernel::process_group`](crate::identity::Kernel::process_group), which `/proc` does not decide). Its pidfd
 /// tells its identity on Linux 6.9 and later. Before that the identity is in the `stat`, and the pid is
-/// [`unreadable`](Listing::unreadable), as is one whose group cannot be asked. An identity read that is refused
-/// ends the listing.
+/// [`numbered`](Listing::numbered), as is one whose identity read failed. An identity read that is refused ends the
+/// listing.
+///
+/// A pid whose group cannot be asked is [`unreadable`](Listing::unreadable), unless `stat_refused`: the host refused
+/// its `stat` in the scan too, so it tells nothing of the pid, which is skipped. A security policy answers so for
+/// every process of another domain, member or not.
 ///
 /// The number is asked again once the identity is made: a process that took the pid outside the group, between
 /// the first ask and the identity read, is no member.
@@ -223,6 +234,7 @@ fn list_by_number(
     pgid: i32,
     pid: RawPid,
     why: Error,
+    stat_refused: bool,
     out: &mut Listing,
 ) -> Result<(), ListingFailure> {
     use crate::identity::Resolved;
@@ -240,28 +252,39 @@ fn list_by_number(
             elsewhere();
             return Ok(());
         }
+        None if stat_refused => {
+            log::debug!(
+                "containment::unix::group::members: the host refuses the stat of pid {pid} ({report}) and its group, \
+                 so whether it is in pgid {pgid} cannot be known; skipping it",
+                report = crate::error::Report(&why)
+            );
+            return Ok(());
+        }
         None => {
             out.unreadable.push((pid, why));
             return Ok(());
         }
     }
-    let identity = match ProcessId::of_with(kernel, pid) {
-        (Resolved::Found(id), _) => Ok(id),
+    let id = match ProcessId::of_with(kernel, pid) {
+        (Resolved::Found(id), _) => id,
         (Resolved::Gone, _) => {
             log::debug!("containment::unix::group::members: pid {pid} is gone; excluding it");
             return Ok(());
         }
         (Resolved::Unknown, cause) => match cause.into_refusal() {
             Ok(refusal) => return Err(refused_listing(pgid, Some(pid), &refusal)),
-            Err(cause) => Err(cause.into_error(&format!("pid {pid}"))),
+            Err(cause) => {
+                // The identity read's own failure (no descriptor for the pidfd) says more than the `stat`'s.
+                let why = cause.into_error(&format!("pid {pid}")).unwrap_or(why);
+                out.numbered.push((pid, why));
+                return Ok(());
+            }
         },
     };
-    match (number_in_group(kernel, pgid, pid), identity) {
-        (Some(false), _) => elsewhere(),
-        (Some(true), Ok(id)) => out.members.push(Member { id, system: false }),
-        (None, Ok(_)) => out.unreadable.push((pid, why)),
-        // The identity read's own failure (no descriptor for the pidfd) says more than the `stat`'s.
-        (_, Err(cause)) => out.unreadable.push((pid, cause.unwrap_or(why))),
+    match number_in_group(kernel, pgid, pid) {
+        Some(true) => out.members.push(Member { id, system: false }),
+        Some(false) => elsewhere(),
+        None => out.unreadable.push((pid, why)),
     }
     Ok(())
 }
@@ -539,10 +562,15 @@ fn probe_member(
             source: None,
         });
     };
-    match super::probe_signal(super::Target::Member(pid), super::Sys::Process(target)) {
+    probed(pid, super::Sys::Process(target), pgid, signal, delivery)
+}
+
+/// What signal 0 to the member `pid` by `sys` says of it, for the `signal` that was sent to group `pgid`.
+fn probed(pid: RawPid, sys: super::Sys<'_>, pgid: i32, signal: Signal, delivery: Delivery) -> Reached {
+    match super::probe_signal(super::Target::Member(pid), sys) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Reached::Yes,
         Err(e @ nix::errno::Errno::EPERM) => {
-            if signal == Signal::SIGCONT && took_sigcont(pid, target, pgid, delivery) {
+            if signal == Signal::SIGCONT && took_sigcont(pid, pgid, delivery) {
                 return Reached::Yes;
             }
             // The expected, common case for a genuine refuser — logged at debug (not warn),
@@ -565,9 +593,9 @@ fn probe_member(
     }
 }
 
-/// Whether the group `pgid`'s `SIGCONT` reached `pid` (probed as `target`), whose signal 0 was refused: the send
-/// went to it, and it is in the session the caller kept through the send.
-fn took_sigcont(pid: RawPid, target: libc::pid_t, pgid: i32, delivery: Delivery) -> bool {
+/// Whether the group `pgid`'s `SIGCONT` reached `pid`, whose signal 0 was refused: the send went to it, and it is in
+/// the session the caller kept through the send.
+fn took_sigcont(pid: RawPid, pgid: i32, delivery: Delivery) -> bool {
     if !delivery.went_to(pgid, pid) {
         log::debug!(
             "containment::unix::group: kill({pid}, 0) refused: EPERM, and the group's SIGCONT did not go to it \
@@ -582,7 +610,7 @@ fn took_sigcont(pid: RawPid, target: libc::pid_t, pgid: i32, delivery: Delivery)
     // `own` was this process's session from before the send to after it. No process joins a session, so one in it now
     // was in it at the send; one that entered the group since counts as reached, as signal 0 counts it for every other
     // signal.
-    match super::member_session(target) {
+    match super::member_session(pid as libc::pid_t) {
         Ok(session) if session.as_raw() == 0 => {
             log::debug!(
                 "containment::unix::group: pid {pid}'s session is led from outside this pid namespace, so it cannot \
@@ -671,13 +699,9 @@ fn resend_sigkill(
     id: crate::identity::ProcessId,
     root: Option<&dyn Root>,
 ) -> Reached {
-    use crate::signal::Sig;
     match crate::os_process::open_with(kernel, id).map_err(crate::os_process::OpenFailure::into_open_error) {
         Ok(None) => Reached::Yes, // already gone
-        Ok(Some(os)) => match root_check_before_send(root, id.pid(), Some(Signal::SIGKILL)) {
-            Err(reached) => reached,
-            Ok(()) => resent(id.pid(), os.signal(Sig::Kill)),
-        },
+        Ok(Some(os)) => resend_through(&*os, id.pid(), root),
         Err(e @ Error::NotThreadGroupLeader { .. }) => {
             log::warn!(
                 "containment::unix::group: pid {} is a live thread, not a thread-group leader, so it \
@@ -698,6 +722,84 @@ fn resend_sigkill(
             Reached::Unknown(e)
         }
     }
+}
+
+/// The `SIGKILL` resend to the member `pid` through its handle `os`, right after the root's check.
+fn resend_through(os: &dyn crate::os_process::OsProcess, pid: RawPid, root: Option<&dyn Root>) -> Reached {
+    match root_check_before_send(root, pid, Some(Signal::SIGKILL)) {
+        Err(reached) => reached,
+        Ok(()) => resent(pid, os.signal(crate::signal::Sig::Kill)),
+    }
+}
+
+/// The pass over one [`numbered`](Listing::numbered) member of group `pgid`: opened by its number
+/// ([`open_in_group`](crate::os_process::open_in_group)), then looked at, sent the kill or probed, and looked at again
+/// through that one pidfd. A delivered `SIGKILL` adds it to `killed` by its number in the group.
+///
+/// A member that is gone or in another group by the open is no survivor. One that cannot be opened, or whose group
+/// is refused, was in the group when it was listed: unassessable.
+#[cfg(target_os = "linux")]
+fn reach_by_number(
+    kernel: &dyn crate::identity::Kernel,
+    pid: RawPid,
+    pgid: i32,
+    signal: Signal,
+    delivery: Delivery,
+    root: Option<&dyn Root>,
+    killed: &mut super::KillReach,
+) -> MemberOutcome {
+    use crate::identity::Liveness;
+
+    let opened = crate::os_process::open_in_group(kernel, pid, pgid);
+    let os = match opened.map_err(crate::os_process::OpenFailure::into_open_error) {
+        Ok(Some(os)) => os,
+        Ok(None) => {
+            log::debug!("containment::unix::group: pid {pid} is gone or no longer in pgid {pgid}: not a survivor");
+            return MemberOutcome::NotASurvivor;
+        }
+        Err(e) => {
+            log::warn!(
+                "containment::unix::group: pid {pid} could not be opened by its number in pgid {pgid}: {report}",
+                report = crate::error::Report(&e)
+            );
+            return MemberOutcome::Unassessable(pid, e);
+        }
+    };
+    let liveness = || match os.exited() {
+        Ok(exit) => exit.liveness(),
+        Err(e) => {
+            log::debug!(
+                "containment::unix::group: the pidfd of pid {pid} could not be polled for its exit: {report}",
+                report = crate::error::Report(&e)
+            );
+            Liveness::Unknown
+        }
+    };
+    let mut delivered = false;
+    let outcome = classify_member(pid, liveness(), || {
+        if signal != Signal::SIGKILL {
+            return match root_check_before_send(root, pid, None) {
+                Err(reached) => reached,
+                Ok(()) => probed(pid, super::Sys::Pidfd(os.os_handle(), 0), pgid, signal, delivery),
+            };
+        }
+        if excluded_from_sigkill_resend(pid, false) {
+            return never_resent(pid, pgid);
+        }
+        let reached = resend_through(&*os, pid, root);
+        delivered = matches!(reached, Reached::Killed);
+        reached
+    });
+    if delivered {
+        killed
+            .members
+            .push(crate::containment::MemberName::InGroup { pid, pgid });
+    }
+    reconfirm_survivor(outcome, || match number_in_group(kernel, pgid, pid) {
+        Some(true) => SecondLook::Member(liveness()),
+        Some(false) => SecondLook::Outside,
+        None => SecondLook::Unread(liveness()),
+    })
 }
 
 /// What `sent`, the answer of the `SIGKILL` resend to `pid` through a handle, says of it.
@@ -843,7 +945,8 @@ enum SecondLook {
     Unread(crate::identity::Liveness),
 }
 
-/// The second look at the member listed as `id` in group `pgid`: its group, then whether it runs.
+/// The second look at the member listed as `id` in group `pgid`: its group, then whether it runs. On Linux a member
+/// whose `stat` cannot be read is asked for its group by its number.
 fn second_look(kernel: &dyn crate::identity::Kernel, id: ProcessId, pgid: i32) -> SecondLook {
     use crate::identity::GroupRead;
     let pid = id.pid();
@@ -859,6 +962,10 @@ fn second_look(kernel: &dyn crate::identity::Kernel, id: ProcessId, pgid: i32) -
                     |why| crate::error::Report(why).to_string()
                 )
             );
+            #[cfg(target_os = "linux")]
+            if number_in_group(kernel, pgid, pid) == Some(false) {
+                return SecondLook::Outside;
+            }
             SecondLook::Unread(id.is_alive_with(kernel))
         }
     }
@@ -935,8 +1042,10 @@ fn reconfirm_survivor(outcome: MemberOutcome, recheck: impl FnOnce() -> SecondLo
 /// a survivor. A change between a check and the send is not seen: the window `Child::kill_tree`
 /// documents.
 ///
+/// A [`numbered`](Listing::numbered) member is reached after the others, by its number ([`reach_by_number`]).
+///
 /// A `SIGKILL` resend that was delivered adds its member to `killed`: the kill's wait goes on to wait
-/// for it by identity.
+/// for it, by its identity or, for a numbered one, by its number in the group.
 ///
 /// **The root** of a `SIGKILL` is passed over here, listed or not: [`settle_root`] reads its group and resends
 /// to it through its own handle. The window above covers it too: a root that moves itself to another group
@@ -955,33 +1064,25 @@ pub(crate) fn converge(
     let listing_pgid = pgid;
     let Listing {
         members: mut listed,
+        #[cfg(target_os = "linux")]
+        mut numbered,
         unreadable: mut unassessable,
     } = members(kernel, listing_pgid)?;
     #[cfg(test)]
     fault::run_after_listing();
     if let (Signal::SIGKILL, Some(root)) = (signal, root.map(Root::pid)) {
         listed.retain(|member| member.id.pid() != root);
+        #[cfg(target_os = "linux")]
+        numbered.retain(|(pid, _)| *pid != root);
         unassessable.retain(|(pid, _)| *pid != root);
     }
-    let mut refused = Vec::new();
+    let mut outcomes = Vec::new();
     for m in &listed {
         let id = m.id;
         let mut delivered = false;
         let outcome = classify_member(id.pid(), id.is_alive_with(kernel), || {
             if signal == Signal::SIGKILL && excluded_from_sigkill_resend(id.pid(), m.system) {
-                log::warn!(
-                    "containment::unix::group: pid {pid} in process group {pgid} is excluded \
-                     from the SIGKILL resend (mirrors xnu's own killpg1 exclusion for init/ \
-                     P_SYSTEM) and reported unassessable, not cleared, since it was never \
-                     actually reached",
-                    pid = id.pid()
-                );
-                return Reached::Unknown(Error::Unassessable {
-                    detail: "it is excluded from the SIGKILL resend (init, or a system process), so it was \
-                             never reached"
-                        .to_owned(),
-                    source: None,
-                });
+                return never_resent(id.pid(), pgid);
             }
             if signal == Signal::SIGKILL {
                 let reached = resend_sigkill(kernel, id, root);
@@ -993,9 +1094,30 @@ pub(crate) fn converge(
             }
         });
         if delivered {
-            killed.members.push(id);
+            killed.members.push(id.into());
         }
-        match reconfirm_survivor(outcome, || second_look(kernel, id, listing_pgid)) {
+        outcomes.push(reconfirm_survivor(outcome, || second_look(kernel, id, listing_pgid)));
+    }
+    #[cfg(target_os = "linux")]
+    for (pid, why) in numbered {
+        log::debug!(
+            "containment::unix::group: pid {pid} has no identity ({report}), so it is reached by its number in pgid \
+             {listing_pgid}",
+            report = crate::error::Report(&why)
+        );
+        outcomes.push(reach_by_number(
+            kernel,
+            pid,
+            listing_pgid,
+            signal,
+            delivery,
+            root,
+            killed,
+        ));
+    }
+    let mut refused = Vec::new();
+    for outcome in outcomes {
+        match outcome {
             MemberOutcome::NotASurvivor => {}
             MemberOutcome::Survivor(pid, cause) => refused.push((pid, cause)),
             MemberOutcome::Unassessable(pid, cause) => unassessable.push((pid, cause)),
@@ -1017,6 +1139,21 @@ pub(crate) fn converge(
 /// elsewhere, where no equivalent kernel flag exists to restate.
 fn excluded_from_sigkill_resend(pid: RawPid, system: bool) -> bool {
     pid == 1 || system
+}
+
+/// The answer of a member of group `pgid` that [`excluded_from_sigkill_resend`] leaves out.
+fn never_resent(pid: RawPid, pgid: i32) -> Reached {
+    log::warn!(
+        "containment::unix::group: pid {pid} in process group {pgid} is excluded \
+         from the SIGKILL resend (mirrors xnu's own killpg1 exclusion for init/ \
+         P_SYSTEM) and reported unassessable, not cleared, since it was never \
+         actually reached"
+    );
+    Reached::Unknown(Error::Unassessable {
+        detail: "it is excluded from the SIGKILL resend (init, or a system process), so it was never reached"
+            .to_owned(),
+        source: None,
+    })
 }
 
 /// Turn an accumulated pass into one verdict. Pure — a unit test drives all three shapes

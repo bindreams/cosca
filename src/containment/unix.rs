@@ -185,8 +185,9 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
     /// The listed members, the root left out, whose `SIGKILL` resend was delivered: the kill's wait
-    /// waits for them. Not a member that was already gone.
-    pub(crate) members: Vec<crate::identity::ProcessId>,
+    /// waits for them. Not a member that was already gone. One with no identity (Linux) is named by its number in
+    /// the group.
+    pub(crate) members: Vec<crate::containment::MemberName>,
     /// Whether the kill reached the root, as what it sent shows: [`Reached`](RootReach::Reached) when a
     /// `SIGKILL` to the root alone was delivered, or it had exited; [`Unknown`](RootReach::Unknown) when its
     /// state or its group could not be read, or its resend failed with an error that is no refusal. The root's

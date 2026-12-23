@@ -1,10 +1,11 @@
 //! What a tree kill reached, and the wait for those members to exit ([`TreeKill`], [`KillWait`]).
 //!
-//! A kill names its members, and nothing is held for them past the send: [`KillWait`] holds their
-//! identities, and re-opens each one by identity, one at a time, when it waits. A member whose open
-//! finds nothing has exited.
+//! A kill names its members, and nothing is held for them past the send: [`KillWait`] holds a
+//! [`MemberName`] for each, its identity where it has one, and re-opens them by it, one at a time, when
+//! it waits. A member whose open finds nothing has exited, or has left the group it was named in.
 //!
-//! The Linux `Ticks` limit of the by-identity open applies (see [`Child::kill_tree`](crate::Child::kill_tree)).
+//! The Linux limits of an open by a `Ticks` identity and by a number in a group apply (see
+//! [`Child::kill_tree`](crate::Child::kill_tree)).
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -26,15 +27,53 @@ pub(crate) struct TreeKill<'a> {
     wait: KillWait<'a>,
 }
 
+/// What a kill's wait finds a member it reached by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MemberName {
+    Identity(ProcessId),
+    /// A member whose identity the host does not tell: the process that holds the number `pid` while that is in
+    /// process group `pgid`. Not a checked pid: each use asks for the group again
+    /// ([`open_in_group`](crate::os_process::open_in_group)).
+    #[cfg(target_os = "linux")]
+    InGroup {
+        pid: crate::identity::RawPid,
+        pgid: i32,
+    },
+}
+
+impl From<ProcessId> for MemberName {
+    fn from(id: ProcessId) -> MemberName {
+        MemberName::Identity(id)
+    }
+}
+
+impl MemberName {
+    pub(crate) fn pid(self) -> crate::identity::RawPid {
+        match self {
+            MemberName::Identity(id) => id.pid(),
+            #[cfg(target_os = "linux")]
+            MemberName::InGroup { pid, .. } => pid,
+        }
+    }
+
+    fn identity(self) -> Option<ProcessId> {
+        match self {
+            MemberName::Identity(id) => Some(id),
+            #[cfg(target_os = "linux")]
+            MemberName::InGroup { .. } => None,
+        }
+    }
+}
+
 /// The members a kill reached, and what else to wait on, as a value: the part of a [`TreeKill`] that a
-/// caller settles the kill's outcome without. Every identity is a member the kill reached (the root
+/// caller settles the kill's outcome without. Every name is a member the kill reached (the root
 /// is not one: its owner waits for it, [`with_root`](Self::with_root)), so it exits whether or not
 /// the call answered `Ok`.
 pub(crate) struct KillWait<'a> {
     /// Every member a send or a re-kill reached, in the order they were reached. One reached twice
     /// is waited for once.
-    members: Vec<ProcessId>,
-    /// Members a send reached but could not name by identity, so their exit cannot be observed.
+    members: Vec<MemberName>,
+    /// Members a send reached but could not name, so their exit cannot be observed.
     unobserved: Vec<Unnamed>,
     /// The tree's own edge for "no member runs", chosen by the mechanism: only a kernel tree whose
     /// kill landed has one.
@@ -164,8 +203,8 @@ impl<'a> TreeKill<'a> {
     }
 
     /// The kill reached `members`.
-    pub(crate) fn reaching(mut self, members: impl IntoIterator<Item = ProcessId>) -> TreeKill<'a> {
-        self.wait.members.extend(members);
+    pub(crate) fn reaching(mut self, members: impl IntoIterator<Item = impl Into<MemberName>>) -> TreeKill<'a> {
+        self.wait.reaching(members);
         self
     }
 
@@ -238,7 +277,7 @@ impl<'a> KillWait<'a> {
     /// tree with none. The root is its owner's ([`with_root`](Self::with_root)).
     pub(crate) fn after_earlier_kill(
         edge: Option<DrainEdge<'a>>,
-        members: Vec<ProcessId>,
+        members: Vec<MemberName>,
         kernel: &'a dyn Kernel,
     ) -> KillWait<'a> {
         KillWait {
@@ -250,12 +289,12 @@ impl<'a> KillWait<'a> {
 
     /// Members a later kill of the tree reached (a walk's held members, killed again by the
     /// settlement).
-    pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = ProcessId>) {
-        self.members.extend(members);
+    pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = impl Into<MemberName>>) {
+        self.members.extend(members.into_iter().map(Into::into));
     }
 
     /// The members a send or a re-kill reached, in the order they were reached.
-    pub(crate) fn members(&self) -> &[ProcessId] {
+    pub(crate) fn members(&self) -> &[MemberName] {
         &self.members
     }
 
@@ -319,21 +358,22 @@ impl<'a> KillWait<'a> {
             kernel,
         } = self;
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Real));
-        let mut members: Vec<ProcessId> = once_each(members).collect();
+        let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
         let mut unseen = Unseen::new(unnamed, deadline.is_some());
-        for &id in &members {
-            if unseen.after_member(id, wait_for_member(kernel, id, by)) {
-                reported.push(id.pid());
+        for name in once_each(members) {
+            settled.extend(name.identity());
+            if unseen.after_member(name, wait_for_member(kernel, name, by)) {
+                reported.push(name.pid());
             }
         }
         if let RootEnd::Waited { os: root, pid, id } = root {
             let unsettled = unseen.after_root(pid, id, crate::os_process::drive::exited_until(root, by));
-            settle_root(kernel, root, pid, unsettled, &mut members, &mut reported);
+            settle_root(kernel, root, pid, unsettled, &mut settled, &mut reported);
         }
         if let Some(edge) = edge {
             // Every member reached is settled: it exited or was reported above, once.
-            let settled = Settled::new(members, reported);
+            let settled = Settled::new(settled, reported);
             unseen.after_edge(edge.wait_past(by, &settled));
         }
         unseen.answer()
@@ -354,20 +394,21 @@ impl<'a> KillWait<'a> {
         // A process is waited for on the clock its wait runs on, the tree's edge on tokio's.
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::ASYNC_PROCESS_WAIT));
         let edge_by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
-        let mut members: Vec<ProcessId> = once_each(members).collect();
+        let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
         let mut unseen = Unseen::new(unnamed, deadline.is_some());
-        for &id in &members {
-            if unseen.after_member(id, wait_for_member_async(kernel, id, by).await) {
-                reported.push(id.pid());
+        for name in once_each(members) {
+            settled.extend(name.identity());
+            if unseen.after_member(name, wait_for_member_async(kernel, name, by).await) {
+                reported.push(name.pid());
             }
         }
         if let RootEnd::Waited { os: root, pid, id } = root {
             let unsettled = unseen.after_root(pid, id, crate::tokio::drive::exited_until(root, by).await);
-            settle_root(kernel, root, pid, unsettled, &mut members, &mut reported);
+            settle_root(kernel, root, pid, unsettled, &mut settled, &mut reported);
         }
         if let Some(edge) = edge {
-            let settled = Settled::new(members, reported);
+            let settled = Settled::new(settled, reported);
             unseen.after_edge(edge.wait_async_past(edge_by, &settled).await);
         }
         unseen.answer()
@@ -383,8 +424,9 @@ struct Unseen {
     bounded: bool,
     /// The members and the root that were running when the deadline ran out, in the order waited for.
     running: Vec<ProcessId>,
-    /// The pid of the root, which was running when the deadline ran out and whose owner knows no identity for it.
-    root_unnamed: Option<u32>,
+    /// What the answer calls each member that was running then and has no identity, and the root if its owner
+    /// knows none for it: by its pid.
+    running_unidentified: Vec<String>,
     /// The tree's drain edge had not fired when the deadline ran out.
     drain_unseen: bool,
 }
@@ -395,24 +437,27 @@ impl Unseen {
             unobserved: unnamed.into_iter().map(|unnamed| unnamed.why).collect(),
             bounded,
             running: Vec::new(),
-            root_unnamed: None,
+            running_unidentified: Vec::new(),
             drain_unseen: false,
         }
     }
 
-    /// The wait for the member `id` ended as `waited`. Whether the member is `reported`, which the tree's edge
+    /// The wait for the member `name` ended as `waited`. Whether the member is `reported`, which the tree's edge
     /// then neither waits for nor names again ([`Settled`]): its exit was not seen, or not observed.
-    fn after_member(&mut self, id: ProcessId, waited: Result<bool, Error>) -> bool {
+    fn after_member(&mut self, name: MemberName, waited: Result<bool, Error>) -> bool {
         match waited {
             Ok(exited) => {
                 self.exited_or_running(exited);
                 if !exited {
-                    self.running.push(id);
+                    match name.identity() {
+                        Some(id) => self.running.push(id),
+                        None => self.running_unidentified.push(format!("pid {}", name.pid())),
+                    }
                 }
                 !exited
             }
             Err(why) => {
-                self.unobserved.push(exit_unobserved(id.pid(), why));
+                self.unobserved.push(exit_unobserved(name.pid(), why));
                 true
             }
         }
@@ -427,7 +472,7 @@ impl Unseen {
                 if !exited {
                     match id {
                         Some(id) => self.running.push(id),
-                        None => self.root_unnamed = Some(pid),
+                        None => self.running_unidentified.push(format!("the root, pid {pid},")),
                     }
                 }
                 !exited
@@ -460,7 +505,7 @@ impl Unseen {
     /// The answer: `Ok` when every exit was seen, [`Error::TimedOut`] when one was not, else the failures of
     /// the exits that could not be observed.
     fn answer(self) -> Result<(), Error> {
-        let named = !self.running.is_empty() || self.root_unnamed.is_some();
+        let named = !self.running.is_empty() || !self.running_unidentified.is_empty();
         if !named && !self.drain_unseen {
             return answer_of(self.unobserved);
         }
@@ -472,10 +517,9 @@ impl Unseen {
             (true, false) => "the call was waiting for the processes its kill reached to exit",
             (false, _) => "the call was waiting for the killed tree to drain: the tree's drain was not seen",
         };
-        let detail = match self.root_unnamed {
-            Some(pid) => format!("{detail}; the root, pid {pid}, was not seen to exit"),
-            None => detail.to_owned(),
-        };
+        let detail = self.running_unidentified.iter().fold(detail.to_owned(), |detail, who| {
+            format!("{detail}; {who} was not seen to exit")
+        });
         Err(Error::TimedOut {
             detail,
             members: self.running,
@@ -534,9 +578,9 @@ fn settle_root(
 }
 
 /// `members`, each one once, in the order they were reached.
-fn once_each(members: Vec<ProcessId>) -> impl Iterator<Item = ProcessId> {
+fn once_each(members: Vec<MemberName>) -> impl Iterator<Item = MemberName> {
     let mut seen = HashSet::new();
-    members.into_iter().filter(move |id| seen.insert(*id))
+    members.into_iter().filter(move |name| seen.insert(*name))
 }
 
 /// The error of a wait that could not observe every exit: the first, with each other's whole error
@@ -573,25 +617,40 @@ fn drained(verdict: TreeDrain) -> Result<(), Error> {
     }
 }
 
-/// Wait for the member `id` to exit until `deadline` (`None`: for ever): re-open it by its identity,
+/// Wait for the member `name` to exit until `deadline` (`None`: for ever): re-open it by its name,
 /// wait on it, close it. `Ok(true)` is an exit, and so is a member that cannot be opened because it is
-/// gone; `Ok(false)` is a member still running at the deadline's final look. One that cannot be opened
-/// for another reason has not exited as far as anyone can tell: the error is that cause.
-pub(crate) fn wait_for_member(kernel: &dyn Kernel, id: ProcessId, deadline: Option<Instant>) -> Result<bool, Error> {
-    match crate::os_process::open_with(kernel, id).map_err(|failure| failure.into_open_error())? {
+/// gone, or is no longer in the group it is named in; `Ok(false)` is a member still running at the
+/// deadline's final look. One that cannot be opened for another reason has not exited as far as anyone
+/// can tell: the error is that cause.
+pub(crate) fn wait_for_member(
+    kernel: &dyn Kernel,
+    name: impl Into<MemberName>,
+    deadline: Option<Instant>,
+) -> Result<bool, Error> {
+    match open_member(kernel, name.into())? {
         Some(os) => crate::os_process::drive::exited_until(&*os, deadline),
         None => Ok(true),
     }
+}
+
+/// The member `name` names now, opened through `kernel`; `None` when it names none.
+fn open_member(kernel: &dyn Kernel, name: MemberName) -> Result<Option<Box<dyn OsProcess + '_>>, Error> {
+    match name {
+        MemberName::Identity(id) => crate::os_process::open_with(kernel, id),
+        #[cfg(target_os = "linux")]
+        MemberName::InGroup { pid, pgid } => crate::os_process::open_in_group(kernel, pid, pgid),
+    }
+    .map_err(crate::os_process::OpenFailure::into_open_error)
 }
 
 /// [`wait_for_member`], awaited. A Windows `deadline` is on the real clock.
 #[cfg(feature = "tokio")]
 pub(crate) async fn wait_for_member_async(
     kernel: &dyn Kernel,
-    id: ProcessId,
+    name: impl Into<MemberName>,
     deadline: Option<Instant>,
 ) -> Result<bool, Error> {
-    match crate::os_process::open_with(kernel, id).map_err(|failure| failure.into_open_error())? {
+    match open_member(kernel, name.into())? {
         Some(os) => crate::tokio::drive::exited_until(&*os, deadline).await,
         None => Ok(true),
     }

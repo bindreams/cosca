@@ -195,6 +195,18 @@ pub(crate) fn open_with<'k, K: crate::identity::Kernel + Send + 'k>(
     }
 }
 
+/// [`open_with`] of a process whose identity the host does not tell, by its number and its group
+/// ([`linux::open::open_in_group`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn open_in_group<'k, K: crate::identity::Kernel + Send + 'k>(
+    kernel: K,
+    pid: crate::identity::RawPid,
+    pgid: i32,
+) -> Result<Option<Box<dyn OsProcess + 'k>>, OpenFailure> {
+    Ok(linux::open::open_in_group(&kernel, pid, pgid)?
+        .map(|pidfd| Box::new(linux::LinuxProcess::new(kernel, Some(pid), pidfd)) as Box<dyn OsProcess + 'k>))
+}
+
 /// A process's id and the process opened from it.
 pub(crate) type IdAndProcess<'k> = (ProcessId, Box<dyn OsProcess + 'k>);
 

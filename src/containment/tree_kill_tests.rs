@@ -807,6 +807,110 @@ fn a_root_still_running_at_the_deadline_is_named_by_its_identity_and_the_failure
     }
 }
 
+/// `member`, which runs, by its number in the group it is in.
+#[cfg(target_os = "linux")]
+fn in_its_group(member: &crate::Child) -> crate::containment::MemberName {
+    let pid = member.pid();
+    let group = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))).expect("the member's group");
+    crate::containment::MemberName::InGroup {
+        pid,
+        pgid: group.as_raw(),
+    }
+}
+
+/// The detail of a wait that timed out with no member named by an identity.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn timed_out_naming_no_identity(error: &Error) -> &str {
+    let Error::TimedOut { detail, members, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(members, &[]);
+    detail
+}
+
+/// A member named by its number in the group is waited for as any other: at a passed deadline the answer names the
+/// one still running by its pid, and one that has exited is no failure.
+///
+/// Mutant: a member with no identity counts as exited.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits() {
+    use crate::stop::Deadline;
+
+    let (member, writer, _) = live_member();
+    let name = in_its_group(&member);
+    let wait_for = |deadline| {
+        TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
+            .reaching([name])
+            .split()
+            .1
+            .wait(deadline)
+    };
+
+    let error = wait_for(Deadline::real(std::time::Duration::ZERO)).expect_err("the member runs");
+
+    let detail = timed_out_naming_no_identity(&error);
+    assert!(
+        detail.contains(&format!("pid {} was not seen to exit", member.pid())),
+        "{detail}"
+    );
+    drop(writer);
+    wait_for(None).expect("the member exited");
+    _ = member.wait();
+}
+
+/// A number that is free, or in another group, names no member: the wait does not look at the process that holds it.
+///
+/// Mutant: the wait waits for whoever holds the number.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_wait_for_a_number_no_longer_in_the_group_is_over() {
+    use crate::identity::FakeKernel;
+    use crate::stop::Deadline;
+
+    let (member, writer, _) = live_member();
+    let name = in_its_group(&member);
+    for group in [Ok(1), Err(rustix::io::Errno::SRCH)] {
+        let kernel = FakeKernel::over(&HostKernel).on_process_group(member.pid(), group);
+        let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &kernel)
+            .reaching([name])
+            .split();
+
+        wait.wait(Deadline::real(std::time::Duration::ZERO))
+            .unwrap_or_else(|e| panic!("{group:?}: {e:?}"));
+    }
+    drop(writer);
+    _ = member.wait();
+}
+
+/// A member with no identity that a send-only kill reached is one a later `kill_tree` waits for.
+///
+/// Mutant: only identities are recorded.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_kill_tree_after_a_send_waits_for_a_member_with_no_identity() {
+    let (member, writer, _) = live_member();
+    let root = root_looking([Answer::Exited]);
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = crate::test_child::over_fake::child_with(&root, fake.reaching([in_its_group(&member)]));
+
+    child.send_kill_tree().expect("the kill was sent");
+    let error = child
+        .kill_tree_timeout(std::time::Duration::ZERO)
+        .expect_err("the member runs");
+
+    let detail = timed_out_naming_no_identity(&error);
+    assert!(detail.contains(&format!("pid {}", member.pid())), "{detail}");
+    assert_eq!(
+        *sends.lock().expect("the sends"),
+        ["kill"],
+        "the later kill sent nothing"
+    );
+    drop(writer);
+    _ = member.wait();
+}
+
 /// A deadline far off is waited for, not treated as passed: the member the kill reached is waited for (the hook
 /// ends it at the block) and the wait answers `Ok`, its block armed for no longer than the time left.
 ///
@@ -1275,6 +1379,36 @@ mod awaited {
             panic!("{error:?}");
         };
         assert_eq!(members, &[id, root_id]);
+        _ = member.wait();
+    }
+
+    /// [`a_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits`](super::a_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits),
+    /// awaited.
+    ///
+    /// Mutant: a member with no identity counts as exited.
+    #[cfg(target_os = "linux")]
+    #[skuld::test]
+    async fn an_awaited_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits() {
+        use crate::stop::Deadline;
+
+        let (member, writer, _) = live_member();
+        let name = super::in_its_group(&member);
+        let kill = || TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel).reaching([name]);
+
+        let (_, wait) = kill().split();
+        let error = wait
+            .wait_async(Deadline::tokio(std::time::Duration::ZERO))
+            .await
+            .expect_err("the member runs");
+
+        let detail = super::timed_out_naming_no_identity(&error);
+        assert!(
+            detail.contains(&format!("pid {} was not seen to exit", member.pid())),
+            "{detail}"
+        );
+        drop(writer);
+        let (_, wait) = kill().split();
+        wait.wait_async(None).await.expect("the member exited");
         _ = member.wait();
     }
 

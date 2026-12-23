@@ -277,8 +277,9 @@ root whose spawn fails at its identity read warns the same.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
 member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
 other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member
-whose `stat` `/proc` refuses (`hidepid=1`) is signalled through its pidfd on 6.9+; below, where the
-`stat` holds its identity, it is reported unassessable. Below 6.9 and on
+whose `stat` `/proc` refuses (`hidepid=1`) is signalled through its pidfd too. Below 6.9, where the
+`stat` holds its identity, the pidfd is opened by its number and the group is asked after the open;
+the kill's wait keeps the number and the group, and asks both again. Below 6.9 and on
 macOS a reaper elsewhere in the process can reap the root between the check and a send by its
 number, which then reaches whoever holds it: a standing property of process-group and fd-marker
 containment. A program with such a reaper should use cgroup containment.

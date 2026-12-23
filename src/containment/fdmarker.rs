@@ -752,7 +752,7 @@ impl<'k> SweepState<'k> {
                 self.delivered |= matches!(outcome, KillOutcome::Terminated);
                 match (signal == Sig::Kill, root) {
                     (true, true) => self.killed.found_root(RootReach::Reached, None),
-                    (true, false) => self.killed.members.push(id),
+                    (true, false) => self.killed.members.push(id.into()),
                     (false, _) => {}
                 }
             }

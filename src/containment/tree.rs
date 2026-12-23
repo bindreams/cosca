@@ -254,7 +254,7 @@ impl Tree {
                 KillTree::Waiting => self.killed.reached(),
                 KillTree::SendOnly => Vec::new(),
             };
-            self.killed.record_reached(killed.members());
+            self.killed.record_reached(killed.members().iter().copied());
             killed.reaching(earlier);
         }
         let outcome = outcome.in_call(call.walk);
