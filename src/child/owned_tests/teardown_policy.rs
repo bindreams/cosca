@@ -36,7 +36,7 @@ fn a_dropped_childs_wait_warns_past_its_spawns_threshold() {
 mod failed_spawn {
     use super::slow_to_be_reaped;
     use crate::child::owned::owned_tests::teardown::{held_owned_blocker, slow_warns_during};
-    use crate::child::owned::teardown::{Disposition, Past, RootKill};
+    use crate::child::owned::teardown::{Disposition, RootKill};
     use crate::child::spawn::held_teardown::tear_down_failed_spawn;
     use crate::child::spawn::policy::SpawnPolicy;
     use crate::child::spawn::Diagnosis;
@@ -57,7 +57,6 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn(
                 owned,
                 None,
-                Past::Unknown,
                 Disposition::Leave,
                 SpawnPolicy::WARNS_AT_ONCE,
                 &mut Diagnosis::default(),
@@ -86,7 +85,6 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn_between(
                 owned,
                 None,
-                Past::Unknown,
                 Disposition::HandBack,
                 SpawnPolicy::WARNS_AT_ONCE,
                 &mut Diagnosis::default(),
@@ -119,7 +117,6 @@ mod failed_spawn {
         let _torn = tear_down_failed_spawn_between(
             owned,
             None,
-            Past::Unknown,
             Disposition::HandBack,
             SpawnPolicy::SYNC,
             &mut Diagnosis::default(),
@@ -154,7 +151,6 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn_between(
                 owned,
                 None,
-                Past::Unknown,
                 Disposition::HandBack,
                 SpawnPolicy::SYNC,
                 &mut Diagnosis::default(),
@@ -220,7 +216,6 @@ mod failed_spawn {
         let torn = tear_down_failed_spawn(
             owned,
             None,
-            Past::Unknown,
             Disposition::HandBack,
             SpawnPolicy::LET_GO,
             &mut Diagnosis::default(),

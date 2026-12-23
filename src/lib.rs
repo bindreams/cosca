@@ -158,9 +158,12 @@
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
 //!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
-//!   apart. What is sent, and what a refusal returns (`Io` is [`Error::Io`](error::Error::Io) with
-//!   the errno, a [`Child`]'s `terminate` returning it inside a [`StopError`](stop::StopError);
-//!   `Unkillable` is [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
+//!   apart. A suspended spawn that fails under such a filter returns its error and warns with the
+//!   child's pid: the child never ran the program, ends by itself at the latest when this process
+//!   does, and is a zombie until then. What is sent, and what a refusal returns (`Io` is
+//!   [`Error::Io`](error::Error::Io) with the errno, a [`Child`]'s `terminate` returning it inside a
+//!   [`StopError`](stop::StopError); `Unkillable` is
+//!   [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
 //!
 //!   | Call and child | Sent | A refusal returns |
 //!   |---|---|---|
