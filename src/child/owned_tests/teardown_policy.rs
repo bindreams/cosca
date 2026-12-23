@@ -57,7 +57,7 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn(
                 owned,
                 None,
-                Past::Clean,
+                Past::Unknown,
                 Disposition::Leave,
                 SpawnPolicy::WARNS_AT_ONCE,
                 &mut Diagnosis::default(),
@@ -86,7 +86,7 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn_between(
                 owned,
                 None,
-                Past::WaitMayFail,
+                Past::Unknown,
                 Disposition::HandBack,
                 SpawnPolicy::WARNS_AT_ONCE,
                 &mut Diagnosis::default(),
@@ -119,7 +119,7 @@ mod failed_spawn {
         let _torn = tear_down_failed_spawn_between(
             owned,
             None,
-            Past::WaitMayFail,
+            Past::Unknown,
             Disposition::HandBack,
             SpawnPolicy::SYNC,
             &mut Diagnosis::default(),
@@ -154,7 +154,7 @@ mod failed_spawn {
             let torn = tear_down_failed_spawn_between(
                 owned,
                 None,
-                Past::WaitMayFail,
+                Past::Unknown,
                 Disposition::HandBack,
                 SpawnPolicy::SYNC,
                 &mut Diagnosis::default(),
@@ -209,6 +209,7 @@ mod failed_spawn {
             fake = Some(f.clone());
             f.signals([Ok(Sent::Delivered)])
                 .reaps([ReapAnswer::Err(std::io::ErrorKind::Other)])
+                .with_wait_may_fail(true)
         });
         let fake = fake.expect("the script ran");
         let id = crate::identity::ProcessId::of(owned.pid().expect("the held root has a pid"))
@@ -219,7 +220,7 @@ mod failed_spawn {
         let torn = tear_down_failed_spawn(
             owned,
             None,
-            Past::WaitMayFail,
+            Past::Unknown,
             Disposition::HandBack,
             SpawnPolicy::LET_GO,
             &mut Diagnosis::default(),

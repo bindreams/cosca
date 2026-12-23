@@ -56,14 +56,12 @@ pub(crate) fn tear_down_held(child: OwnedChild, how: HeldTeardown<'_>, why: &mut
     } = how;
     let pid = child.pid();
     let front = child.tracked_kind().front();
-    // Nothing here states what became of the held child's handle, so a wait on it may fail: only the
-    // uncollected-after-wait check is waived, not what a kill may be refused for.
     if front.is_none() {
-        let torn = tear_down_failed_spawn(child, id, Past::WaitMayFail, disposition, policy, why);
+        let torn = tear_down_failed_spawn(child, id, Past::Unknown, disposition, policy, why);
         return (None, torn);
     }
     let (front_fate, torn) = look_at_failed_spawn_front(&child, id, Ok(reach), disposition, policy.teardown_warn_after);
-    let torn = HandleTeardown::new(torn, Expect::of(&child, Past::WaitMayFail));
+    let torn = HandleTeardown::new(torn, Expect::of(&child, Past::Unknown));
     let torn = say_failed_spawn(child, id, torn, disposition, policy.unreaped_drop, why);
     let detail = if torn.unreaped.is_some() {
         front_fate.detail_handed_back(front, pid)
@@ -82,10 +80,9 @@ pub(crate) fn tear_down_held(child: OwnedChild, how: HeldTeardown<'_>, why: &mut
 /// answered as an exit. Its failures are said in the failed spawn's one warn, led by `why`; a
 /// not-started error has no place for them, and the child is never handed back.
 ///
-/// `id`: the identity the spawn read, `None` when that read failed. `past`: what the caller knows
-/// became of the handle ([`Past::Unexecuted`], or [`Past::WaitMayFail`] when a look at it failed,
-/// so a child the teardown cannot collect is left, as `abandon_unreported` leaves one, and the warn
-/// says so).
+/// `id`: the identity the spawn read, `None` when that read failed. `past`: [`Past::Unexecuted`], or
+/// [`Past::Unknown`] when the handle's number may name another file by now. A child whose wait fails is
+/// left, as `abandon_unreported` leaves one, and the warn says so.
 pub(crate) fn tear_down_unexecuted(
     child: OwnedChild,
     id: Option<ProcessId>,
@@ -118,20 +115,8 @@ pub(crate) fn tear_down_leaving(
     say_teardown_of_failed_spawn(tear_down_expecting(child, id, kill, past, warn_after), why)
 }
 
-/// What a Linux spawn knows of its pidfd when it ends a child that never ran: with the identity read,
-/// nothing happened to it ([`Past::Unexecuted`]); without it, a look on the pidfd failed, and may have
-/// left the wait on it failing too ([`Past::WaitMayFail`]).
-#[cfg(target_os = "linux")]
-pub(crate) fn unexecuted_past(id: Option<ProcessId>) -> Past {
-    if id.is_some() {
-        Past::Unexecuted
-    } else {
-        Past::WaitMayFail
-    }
-}
-
 /// The failure of a spawn whose attach failed as `failure` says, after `child` was torn down: as
-/// [`tear_down_unexecuted`] ends it (with `unexecuted`) when the attach proved the program never ran
+/// [`tear_down_unexecuted`] ends it when the attach proved the program never ran
 /// ([`failed_attach`](crate::child::spawn::failure::failed_attach) then answers not started), and as `otherwise` ends it for any other failure.
 /// `otherwise` returns what the teardown did beyond its fate (the `detail` of
 /// [`Error::MayHaveStarted`](crate::error::Error::MayHaveStarted)) and the child's [`Torn`]; it is each
@@ -140,7 +125,6 @@ pub(crate) fn tear_down_after_failed_attach(
     child: OwnedChild,
     id: Option<ProcessId>,
     failure: crate::containment::dispatch::AttachFailure,
-    unexecuted: Past,
     policy: SpawnPolicy,
     why: &mut Diagnosis,
     otherwise: impl FnOnce(OwnedChild, &mut Diagnosis) -> (Option<String>, Torn),
@@ -149,15 +133,12 @@ pub(crate) fn tear_down_after_failed_attach(
         cause,
         cleanup,
         not_started,
-        // The caller's `unexecuted` says it.
-        #[cfg(target_os = "linux")]
-            pidfd_unlooked: _,
         // Held across the teardown: the root stays suspended until it is ended.
         #[cfg(windows)]
             proven: _proven,
     } = failure;
     let (detail, torn) = if not_started {
-        (None, tear_down_unexecuted(child, id, unexecuted, policy, why))
+        (None, tear_down_unexecuted(child, id, Past::Unexecuted, policy, why))
     } else {
         otherwise(child, why)
     };
@@ -165,7 +146,7 @@ pub(crate) fn tear_down_after_failed_attach(
 }
 
 /// [`tear_down_after_failed_attach`] for a Windows spawn (std or raw): a suspended root that never ran
-/// is ended with a handle nothing happened to ([`Past::Unexecuted`]); any other child is killed over
+/// is ended as one ([`Past::Unexecuted`]); any other child is killed over
 /// its handle and handed back if it cannot be ([`tear_down_failed_spawn`]).
 #[cfg(windows)]
 pub(crate) fn tear_down_after_failed_windows_attach(
@@ -175,8 +156,8 @@ pub(crate) fn tear_down_after_failed_windows_attach(
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> super::SpawnFailure {
-    tear_down_after_failed_attach(child, id, failure, Past::Unexecuted, policy, why, |child, why| {
-        let torn = tear_down_failed_spawn(child, id, Past::Clean, Disposition::HandBack, policy, why);
+    tear_down_after_failed_attach(child, id, failure, policy, why, |child, why| {
+        let torn = tear_down_failed_spawn(child, id, Past::Unknown, Disposition::HandBack, policy, why);
         (None, torn)
     })
 }
@@ -210,7 +191,7 @@ pub(super) fn warn_of_teardown_failures(remains: &Remains, held: bool) {
 /// Kills `child`, which a failed spawn holds, and reaps it, and says how that went as the failed
 /// spawn's one warn, `why` leading it. The child itself comes back if `disposition` hands back one
 /// the teardown could not collect, to do what `policy` says when dropped; the wait for the killed
-/// child warns once past its threshold. `past`: what the caller knows became of the child's handle,
+/// child warns once past its threshold. `past`: what the caller knows of the child,
 /// see [`Past`]; what the handle allows is its own.
 pub(crate) fn tear_down_failed_spawn(
     child: OwnedChild,

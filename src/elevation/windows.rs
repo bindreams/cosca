@@ -540,7 +540,7 @@ pub(crate) fn end_untracked(
     let torn = tear_down_failed_spawn(
         owned,
         None,
-        Past::Clean,
+        Past::Unknown,
         Disposition::HandBack,
         policy,
         &mut Diagnosis::default(),

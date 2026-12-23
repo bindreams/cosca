@@ -1121,12 +1121,10 @@ fn the_childs_sigpipe_is_the_default() {
 /// The verdict on a spawn's child is what its wait for the hold and its channel show, over every wait
 /// outcome, channel state and refused placement: an ordinary child, or one held or settled before its
 /// hold, by its records, as an ordinary spawn's has always been judged; any other held child did not
-/// start, whatever its channel says. One whose pidfd could not be looked at is torn down as one whose
-/// wait may fail.
+/// start, whatever its channel says, and is torn down as one that never ran.
 ///
 /// Mutants: a child that exited unheld with a channel still pending is started; a held child's
-/// unreadable gate or channel is taken to have started; every not-started child is torn down as
-/// `Past::Unexecuted`.
+/// unreadable gate or channel is taken to have started.
 #[skuld::test]
 fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
@@ -1187,7 +1185,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     #[derive(Debug)]
     enum Expected {
         Started,
-        /// Not started, saying this, with this errno if any, torn down with this past of its pidfd.
+        /// Not started, saying this, with this errno if any, torn down with this said of it.
         NotStarted(&'static str, Option<i32>, Past),
     }
     let unexecuted = |said, errno| Expected::NotStarted(said, errno, Past::Unexecuted);
@@ -1195,8 +1193,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Truncated => unexecuted(TRUNCATED, None),
         Wait::Unmovable => unexecuted(UNMOVABLE, Some(libc::EMFILE)),
         Wait::Unknown => unexecuted(UNREADABLE, Some(libc::EBADF)),
-        // The failed look may have left a wait on the pidfd failing too.
-        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM), Past::WaitMayFail),
+        Wait::Unlooked => unexecuted(UNLOOKED, Some(libc::ENOMEM)),
         Wait::ExitedUnheld => match channel {
             Channel::Failed => unexecuted("", Some(libc::ENOENT)),
             _ => unexecuted(DIED_BEFORE_EXEC, None),
@@ -1597,7 +1594,7 @@ unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
 /// teardown, whose wait on the pidfd fails too, leaves what it cannot collect: the child, never
 /// released, ends unrun.
 ///
-/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+/// Mutant: the teardown asserts that the wait on a pidfd does not fail.
 #[skuld::test]
 fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_the_program() {
     // Its own process: the filter stays on the spawning thread.

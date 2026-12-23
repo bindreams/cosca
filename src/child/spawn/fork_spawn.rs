@@ -422,8 +422,7 @@ pub(super) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
 pub(super) enum Verdict {
     /// The program started, or may have: the spawn goes on.
     Started,
-    /// The program did not start, for this reason: the child is torn down as one that never ran, with
-    /// what is known of its pidfd.
+    /// The program did not start, for this reason: the child is torn down with what is known of it.
     NotStarted(Error, Past),
 }
 
@@ -449,8 +448,8 @@ pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
 /// reported that its refusing placement failed, which the attach reads. `unlistable` is [`failed`]'s.
 ///
 /// A child that was held, or settled before its hold, is judged by its channel as any child is. Any
-/// other held child never ran: it `execve`s only after the release, which only `resume` sends, once
-/// the spawn has returned it.
+/// other held child never ran, one whose pidfd could not be looked at included: it `execve`s only after
+/// the release, which only `resume` sends, once the spawn has returned it.
 pub(super) fn verdict(
     pid: u32,
     held: Option<HeldOutcome>,
@@ -488,7 +487,7 @@ pub(super) fn verdict(
         Some(HeldOutcome::Truncated) => not_started(Error::Io(io::Error::other(TRUNCATED))),
         Some(HeldOutcome::Unmovable(e)) => not_started(Error::Io(io_context(UNMOVABLE, e))),
         Some(HeldOutcome::Unknown(e)) => not_started(Error::Io(io_context(UNREADABLE, e))),
-        Some(HeldOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e)), Past::WaitMayFail),
+        Some(HeldOutcome::Unlooked(e)) => not_started(Error::Io(io_context(UNLOOKED, e))),
     }
 }
 
@@ -542,8 +541,8 @@ fn conclude(
             _ = read_records(status, on_failure.placement.as_deref_mut());
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             return Err(match gate {
-                // Another thread may have `dup2`'d over the slot: a wait on it may fail.
-                Some(_) => not_started(pid, pidfd, cause, Past::WaitMayFail, kernel, on_failure),
+                // Another thread may have `dup2`'d over the slot: the number may name another file.
+                Some(_) => not_started(pid, pidfd, cause, Past::Unknown, kernel, on_failure),
                 None => may_have_started(pid, pidfd, cause, kernel, on_failure),
             });
         }
@@ -563,7 +562,7 @@ fn conclude(
 }
 
 /// The failed spawn of the child `pid` for `cause`, whose program did not start: it is torn down through
-/// the box over `pidfd` as one that never ran, `past` saying what is known of the pidfd.
+/// the box over `pidfd`, `past` saying what is known of it.
 fn not_started(
     pid: u32,
     pidfd: OwnedFd,

@@ -246,6 +246,10 @@ impl<K: Kernel + Send> OsChild for WindowsProcess<K> {
         }
     }
 
+    fn wait_may_fail(&self) -> bool {
+        !self.has_synchronize()
+    }
+
     fn peek(&self) -> Result<PeekOutcome, Error> {
         debug_assert!(self.has_synchronize(), "a child's handle can be waited on");
         exit_only::peek(&Target::Handle(self.handle.as_handle())).map_err(Error::Io)

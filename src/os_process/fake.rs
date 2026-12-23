@@ -85,6 +85,8 @@ struct Script {
     /// What [`OsChild::kill_refusal`] answers. `None`: the real child's, if there is one; a fake
     /// with none states it or panics.
     kill_refusal: Option<KillRefusal>,
+    /// What [`OsChild::wait_may_fail`] answers; `None` as for `kill_refusal`.
+    wait_may_fail: Option<bool>,
     exits: VecDeque<Answer>,
     peeks: VecDeque<PeekAnswer>,
     reaps: VecDeque<ReapAnswer>,
@@ -141,6 +143,7 @@ impl FakeProcess {
             script: Mutex::new(Script {
                 pid: None,
                 kill_refusal: None,
+                wait_may_fail: None,
                 exits: exits.into_iter().collect(),
                 peeks: VecDeque::new(),
                 reaps: VecDeque::new(),
@@ -223,6 +226,13 @@ impl FakeProcess {
     /// that child's, and any other panics.
     pub(crate) fn with_kill_refusal(self, refusal: KillRefusal) -> Self {
         self.script().kill_refusal = Some(refusal);
+        self
+    }
+
+    /// Answer `may_fail` to [`OsChild::wait_may_fail`]. Without it, a fake over a real child answers
+    /// that child's, and any other panics.
+    pub(crate) fn with_wait_may_fail(self, may_fail: bool) -> Self {
+        self.script().wait_may_fail = Some(may_fail);
         self
     }
 
@@ -483,6 +493,15 @@ impl OsChild for FakeProcess {
             (Some(refusal), _) => refusal,
             (None, Some(real)) => real.kill_refusal(),
             (None, None) => panic!("FakeProcess: a kill refusal was asked past the stated facts"),
+        }
+    }
+
+    fn wait_may_fail(&self) -> bool {
+        let stated = self.script().wait_may_fail;
+        match (stated, &self.0.real) {
+            (Some(may_fail), _) => may_fail,
+            (None, Some(real)) => real.wait_may_fail(),
+            (None, None) => panic!("FakeProcess: whether a wait may fail was asked past the stated facts"),
         }
     }
 
