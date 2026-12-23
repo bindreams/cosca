@@ -73,9 +73,9 @@ impl Drop for Completion {
 
 /// Call first in a test that changes process-global state.
 ///
-/// In the parent this re-executes the test binary to run only this test, waits for it, and
-/// panics with its output unless it passed; it returns `None`. In the child it returns the
-/// [`Completion`] to hold for the whole body, which runs alone in its process.
+/// In the parent this re-executes the test binary to run only this test, waits for it, and panics
+/// unless it passed; it returns `None`. In the child it returns the [`Completion`] to hold for the
+/// whole body, which runs alone in its process.
 #[must_use = "`let Some(done) = own_process(..) else { return };`: without the witness the test is not isolated"]
 pub(crate) fn own_process(path: &str, spawn: Spawn) -> Option<Completion> {
     if let Some(done) = child_completion(path) {
@@ -186,18 +186,14 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
         high
     };
     let token_fd = token_write.as_raw_fd();
-    // Files, not pipes: a failed body can leave a live process that inherited its output, and a pipe that
-    // process holds never reaches EOF, so the failure would be a hang.
-    let [stdout, stderr] = [(); 2].map(|()| tempfile::NamedTempFile::new().expect("create an output file"));
-    let written_to = |file: &tempfile::NamedTempFile| Stdio::from(file.reopen().expect("open an output file"));
     let mut command = super::test_reexec::command(std::env::current_exe().expect("current_exe"));
     command
         .args(child_args(test))
         .env(ENV, env_value(&token_fd.to_string(), test))
         .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(written_to(&stdout))
-        .stderr(written_to(&stderr));
+        // The body writes to this test's own output, not to pipes read here: a process it leaves behind holds
+        // that output, which nextest reports as a leak and a read to EOF would wait for.
+        .stdin(Stdio::null());
     // SAFETY: only `fcntl` runs between fork and exec, which is async-signal-safe. The pipe
     // is close-on-exec, so this clears the flag in the child alone.
     unsafe {
@@ -212,10 +208,6 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
     drop(token_write);
     let status = child.wait().expect("wait for the isolated run");
     let token = drain(&mut token_read).expect("read the completion pipe");
-    let [stdout, stderr] = [stdout, stderr].map(|file| {
-        let written = std::fs::read(file.path()).expect("read an output file");
-        String::from_utf8_lossy(&written).into_owned()
-    });
     let (kind, why) = if !status.success() {
         (FailureKind::Exited(status), format!("it exited with {status:?}"))
     } else if !token.starts_with(STARTED) {
@@ -230,8 +222,6 @@ pub(crate) fn run(test: &str, env: &[(&str, &str)], spawn: Spawn) -> Result<(), 
     };
     Err(Failure {
         kind,
-        report: format!(
-            "test {test} did not pass in its own process: {why}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        ),
+        report: format!("test {test} did not pass in its own process: {why}"),
     })
 }
