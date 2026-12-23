@@ -373,8 +373,8 @@ pub(crate) enum GroupState {
         allow(dead_code, reason = "only Linux asks an unlisted group")
     )]
     HiddenRefuser { errno: nix::errno::Errno },
-    /// Linux: the group's send was not taken and the listing shows nobody, and the group could not be asked whether that
-    /// is so ([`unlisted_refuser`]), for the reason `why` and its `cause`.
+    /// Linux: the group's send was not taken and the listing shows nobody, and signal 0 did not tell whether that is so
+    /// ([`unlisted_refuser`]), for the reason `why` and its `cause`.
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only Linux asks an unlisted group")
@@ -815,9 +815,12 @@ fn probe_root(
 }
 
 /// The state of group `pgid`, whose listing showed nobody, where `/proc` may hide a member (`hidepid=2` or `4`):
-/// `root` is not in the group, and signal 0 to it is refused, or cannot be sent. `None` where the listing's answer
-/// stands: signal 0 is taken or finds the group empty. A root that is in the group, or whose group cannot be asked,
-/// could be the one that refuses, so the group is not asked.
+/// `root` is not in the group, and signal 0 to it is refused, or says nothing of a member. `None` where the listing's
+/// answer stands: signal 0 is taken or finds the group empty. A root that is in the group, or whose group cannot be
+/// asked, could be the one that refuses, so the group is not asked.
+///
+/// Where the root's check fails, signal 0 goes to the number all the same. Nobody there (`ESRCH`) is an answer: a
+/// group with a member keeps its number. Any other may be a stranger's, so the state is the check's failure.
 ///
 /// Asked only where the group's send was not taken. A process that took it takes signal 0 too until it is reaped, so
 /// the answer would depend on the moment.
@@ -835,10 +838,14 @@ fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn 
             why: "signal 0 to it failed".to_owned(),
             cause: Some(Error::io_cause(e.into())),
         }),
-        Err(why) => Some(GroupState::Unasked {
-            why: why.to_string(),
-            cause: why.cause(),
-        }),
+        // Exempt from the check before a send by number: signal 0 delivers nothing, so it cannot harm a stranger.
+        Err(why) => match super::probe_signal(super::Target::Group, super::Sys::Group(pgid)) {
+            Err(Errno::ESRCH) => None,
+            Ok(()) | Err(_) => Some(GroupState::Unasked {
+                why: why.to_string(),
+                cause: why.cause(),
+            }),
+        },
     }
 }
 

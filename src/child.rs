@@ -509,7 +509,7 @@ impl Child {
     /// Such a member is not named, not sent the kill again and not waited for. A
     /// [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it. The root is never such a member: its own handle judges
     /// it. Such a member is reported, as an [`Error::Unassessable`], only where the listing shows nobody, the root is not
-    /// in the group, and the group refused the kill and still refuses a signal or cannot be asked.
+    /// in the group, and the group refused the kill and still refuses a signal, or whether it does cannot be told.
     /// Under `hidepid=1` alone a member is found by its number, and is killed, waited for or reported as any other.
     ///
     /// **Kernel requirement.** Under [`CgroupV2`](crate::Containment::CgroupV2) the kill needs

@@ -324,8 +324,8 @@ pub(crate) mod fault {
         Refused(())
     }
 
-    /// While the guard lives, the signal-0 send through a root's pidfd that asks whether its group
-    /// has a member fails with `errno` on THIS thread, and is not made.
+    /// While the guard lives, the signal-0 send to a whole group (through its root's pidfd, or by its
+    /// number) that asks whether it has a member fails with `errno` on THIS thread, and is not made.
     #[cfg(target_os = "linux")]
     pub(crate) fn answer_group_probes_with(errno: i32) -> Refused {
         GROUP_PROBE_ERRNO.with(|e| e.set(Some(errno)));
@@ -732,7 +732,7 @@ fn send(target: Target, sys: Sys<'_>, signal: Option<Signal>) -> nix::Result<()>
     let signo = signal.map_or(0, |signal| signal as libc::c_int);
     #[cfg(test)]
     let seam = match (target, sys) {
-        (Target::Group, Sys::Pidfd(..)) if signo == 0 => fault::group_probe_errno().map(Errno::from_raw),
+        (Target::Group, _) if signo == 0 => fault::group_probe_errno().map(Errno::from_raw),
         (Target::Group, _) if signo != 0 && fault::group_sends_refused() => Some(Errno::EPERM),
         (Target::Member(_), _) if signo == 0 && fault::probes_refused() => Some(Errno::EPERM),
         _ => None,
@@ -745,7 +745,7 @@ fn send(target: Target, sys: Sys<'_>, signal: Option<Signal>) -> nix::Result<()>
         (None, Sys::Pidfd(pidfd, flags)) => crate::identity::pidfd_send_signal(pidfd, signo, flags),
         #[cfg(not(target_os = "linux"))]
         (None, Sys::Pidfd(..)) => unreachable!("only Linux sends through a pidfd"),
-        // SAFETY: plain syscalls on numbers; each caller checked the number right before.
+        // SAFETY: plain syscalls on numbers. Each caller that sends a real signal checked the number right before.
         (None, Sys::Group(pgid)) => Errno::result(unsafe { libc::killpg(pgid, signo) }).map(drop),
         // SAFETY: as above.
         (None, Sys::Process(pid)) => Errno::result(unsafe { libc::kill(pid, signo) }).map(drop),

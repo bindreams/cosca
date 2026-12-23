@@ -291,7 +291,8 @@ containment.
 Where a check of a PID cannot be made atomic with its use, keep the window as small as it can be:
 check and use are two back-to-back actions. Every send by number has its own check right before it,
 never one check for several sends (a `killpg`, its resends, a walk), and no field or variable holds
-a checked PID for later use.
+a checked PID for later use. Signal 0 alone may go to a number whose check failed: it delivers
+nothing, and only its `ESRCH` is then an answer.
 
 The async `Child` reaps through the same handle as the sync one: its wait looks through the root's
 handle, and a look that finds nothing to collect, as for a zombie a foreign tracer holds, waits for

@@ -154,9 +154,9 @@ impl Root for Seen<'_> {
     }
 }
 
-/// Whether the root's pid still names its process group, read now. Called right before each send by
-/// that number, and its answer serves that send alone: where a pid check cannot be made atomic with
-/// its send, the two are back to back.
+/// Whether the root's pid still names its process group, read now. Called right before each signal
+/// sent by that number, and its answer serves that send alone: where a pid check cannot be made atomic
+/// with its send, the two are back to back.
 ///
 /// The root's pidfd decides where it can ([`through_the_pidfd`]); a group it shows empty is
 /// [`NotItsGroup::Empty`]. Elsewhere the root's [`state`](Root::state) answers ([`number_holds`]), as

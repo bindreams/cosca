@@ -212,6 +212,11 @@ fn unlisted_group(leader: u32) -> FakeKernel<'static> {
         .on_process_group(leader, Err(Errno::SRCH))
 }
 
+/// The state of a root whose handle cannot say whether it was reaped.
+fn unsure() -> RootState {
+    RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)))
+}
+
 /// A send that reached nobody.
 const TO_NOBODY: Delivery = Delivery {
     reach: Reach::Nobody,
@@ -255,9 +260,10 @@ fn an_empty_listing_of_a_group_that_refuses_a_signal_is_not_a_cleared_group() {
     }
 }
 
-/// A group whose listing shows nobody is cleared where the group's signal 0 finds no member (`ESRCH`) or is taken.
+/// A group whose listing shows nobody is cleared where the group's signal 0 finds no member (`ESRCH`), also once the
+/// root's check cannot show the number is still the group's, or is taken.
 ///
-/// Mutant: any failure is a refusal.
+/// Mutants: any failure is a refusal; a root check that failed is the answer, and the group is not asked.
 #[skuld::test]
 fn an_empty_listing_of_a_group_that_refuses_nothing_is_a_cleared_group() {
     let mut child = StdChild::spawn(&mut member_command(0));
@@ -275,17 +281,22 @@ fn an_empty_listing_of_a_group_that_refuses_nothing_is_a_cleared_group() {
     {
         let _answered = fault::answer_group_probes_with(libc::ESRCH);
         assert_cleared(&root, "no member");
+        let reaped = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &by_number);
+        assert_cleared(&reaped, "no member, the root reaped elsewhere");
+        let unsure = StatedRoot::with_state(pid, unsure).with_pidfd(pidfd.as_fd(), &by_number);
+        assert_cleared(&unsure, "no member, the root's handle cannot say");
     }
     // The live group takes signal 0 for real.
     let root = StatedRoot::with_state(pid, || RootState::Unreaped).with_pidfd(pidfd.as_fd(), &by_number);
     assert_cleared(&root, "taken");
 }
 
-/// A group whose listing shows nobody and that could not be asked for a hidden member is not cleared: its signal 0
-/// failed with an error that says nothing of a member, or the root's check kept it from being sent. The answer
-/// carries the cause.
+/// A group whose listing shows nobody and whose signal 0 says nothing of a hidden member is not cleared: signal 0
+/// failed with an error that names no member, or it was taken or refused after a root check that failed, so a stranger
+/// may have answered. The answer carries the cause, the check's own where the check failed.
 ///
-/// Mutants: a signal 0 that failed clears the group; a check that failed clears it.
+/// Mutants: a signal 0 that failed clears the group; a check that failed clears it; a refusal after a check that failed
+/// is the group's own (`HiddenRefuser`).
 #[skuld::test]
 fn an_empty_listing_of_a_group_that_cannot_be_asked_is_not_a_cleared_group() {
     let mut child = StdChild::spawn(&mut member_command(0));
@@ -294,7 +305,6 @@ fn an_empty_listing_of_a_group_that_cannot_be_asked_is_not_a_cleared_group() {
     let pidfd = pidfd_of(pid);
     let flagged = FakeKernel::over(&HostKernel).on_pidfd_group_signal(true);
     let by_number = without_group_signal();
-    let unsure = || RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)));
     let assert_unasked = |root: &StatedRoot<'_>, words: &str, errno: Option<i32>| {
         for signal in [Signal::SIGKILL, Signal::SIGTERM] {
             let state = pass(&unlisted_group(pid), pid, signal, TO_NOBODY, root);
@@ -315,10 +325,14 @@ fn an_empty_listing_of_a_group_that_cannot_be_asked_is_not_a_cleared_group() {
         let root = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &flagged);
         assert_unasked(&root, "signal 0 to it failed", Some(libc::EIO));
     }
-    let root = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &by_number);
-    assert_unasked(&root, "was reaped elsewhere", None);
-    let root = StatedRoot::with_state(pid, unsure).with_pidfd(pidfd.as_fd(), &by_number);
-    assert_unasked(&root, "could not say whether it", Some(libc::EACCES));
+    let reaped = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &by_number);
+    let unsure = StatedRoot::with_state(pid, unsure).with_pidfd(pidfd.as_fd(), &by_number);
+    // `None`: the live group takes signal 0 for real.
+    for answer in [None, Some(libc::EPERM), Some(libc::EIO)] {
+        let _answered = answer.map(fault::answer_group_probes_with);
+        assert_unasked(&reaped, "was reaped elsewhere", None);
+        assert_unasked(&unsure, "could not say whether it", Some(libc::EACCES));
+    }
 }
 
 /// A root whose group cannot be asked may be the one that refuses, so the listing's answer stands.
