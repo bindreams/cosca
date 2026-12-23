@@ -155,6 +155,81 @@ fn graceful_shutdown_tree_kills_the_members_its_sigterm_walk_found_after_the_roo
     drop(stdin);
 }
 
+/// A kill of the tree while a graceful shutdown runs, after the root exited, ends every member the
+/// shutdown's own `SIGTERM` walk listed. The kill cannot say what they forked and is `Unassessable`; the
+/// shutdown, whose walk was made while the root ran, answers the root's status once they are gone, and
+/// the drop has nothing to warn of.
+///
+/// Mutants: the kill's settlement forgets that the shutdown's walk listed the members; the shutdown's sweep
+/// refuses any unvouched tree.
+#[skuld::test]
+fn graceful_shutdown_tree_answers_the_roots_status_after_another_kill_ended_the_tree() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type KillTree = fn(&crate::Child) -> Result<(), Error>;
+    let kills: [(&str, KillTree); 2] = [
+        ("kill_tree", crate::Child::kill_tree),
+        ("send_kill_tree", crate::Child::send_kill_tree),
+    ];
+    for (name, kill) in kills {
+        let (child, stdin, survivors) = survivor_tree();
+        let child = Rc::new(child);
+        let killed = Rc::new(RefCell::new(None));
+        let hook = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, {
+            let (child, killed) = (Rc::clone(&child), Rc::clone(&killed));
+            move || {
+                wait_until_zombie(child.pid());
+                *killed.borrow_mut() = Some(kill(&child));
+            }
+        });
+
+        let status = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+        drop(hook);
+        let killed = killed.take().expect("the hook ran");
+        assert!(matches!(killed, Err(Error::Unassessable { .. })), "{name}: {killed:?}");
+        assert_sigtermed(status.unwrap_or_else(|left| panic!("{name}: the shutdown listed the tree: {left:?}")));
+        for survivor in &survivors {
+            assert_eq!(survivor.is_alive(), Liveness::Dead, "{name}: {survivor:?} is killed");
+        }
+        let child = Rc::into_inner(child).expect("the hook let go of the child");
+        assert_eq!(drop_warns(child), Vec::<String>::new(), "{name}");
+        drop(stdin);
+    }
+}
+
+/// A stop action that sends `SIGTERM` twice, the second time to a root that has exited: the first send's
+/// walk listed the tree while the root ran, so the call kills the members and answers the root's status.
+///
+/// Mutant: the last send decides whether the call's list stands.
+#[skuld::test]
+fn graceful_shutdown_tree_whose_action_sends_again_after_the_root_exited_answers_its_status() {
+    let (child, stdin, survivors) = tree_spawned_by(TERM_SURVIVOR_TREE_ARGV, |cmd| {
+        cmd.graceful_stop(|target| {
+            crate::stop::send_signal(target, crate::Signal::Term)?;
+            wait_until_zombie(target.pid());
+            crate::stop::send_signal(target, crate::Signal::Term)
+        });
+        cmd.spawn()
+    });
+
+    let status = child
+        .graceful_shutdown_tree(Duration::from_secs(30))
+        .expect("the first send's walk listed every member");
+
+    assert_sigtermed(status);
+    for survivor in &survivors {
+        assert_eq!(
+            survivor.is_alive(),
+            Liveness::Dead,
+            "{survivor:?} is killed by identity"
+        );
+    }
+    assert_eq!(drop_warns(child), Vec::<String>::new());
+    drop(stdin);
+}
+
 /// A root that ignores the `SIGTERM` outlives the grace, and the `SIGTERM` ends its child, which
 /// reparents the member below it out of the sweep's walk from the root: the member the call's own walk
 /// reached is killed by identity, and the root by the sweep. The call waits for the child to end
