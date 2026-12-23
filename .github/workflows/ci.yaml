@@ -211,6 +211,18 @@ jobs:
       - name: Build
         run: cargo build --locked --target ${{ matrix.target }}
 
+      # The `X64_EMULATION` group's child. Static CRT, so it needs no x64 runtime DLL on the runner.
+      - name: Build the x64 test child (Windows ARM64)
+        if: matrix.os == 'windows' && matrix.arch == 'arm64'
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --target x86_64-pc-windows-msvc --bin cosca_testbin_held_start
+          child="$PWD/target/x86_64-pc-windows-msvc/debug/cosca_testbin_held_start.exe"
+          echo "COSCA_TESTCFG_X64_HELD_START=$(cygpath -w "$child")" >> "$GITHUB_ENV"
+
       # Each nextest step is a build step (unbounded: compile time varies with the cache) and a run
       # step bounded above the suite's per-test bound in `.config/nextest.toml` (5 x 60s + 1s grace)
       # plus the suite's runtime, so one hang costs one step (several can outlast it; nextest's SLOW

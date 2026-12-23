@@ -647,7 +647,10 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// signalled and never succeeded after. The cases were the child's own exit after start-up;
 /// `TerminateProcess` of a child that had not run, one just resumed, one held inside its start-up and one
 /// that had finished it; a start-up that failed in the loader; and `TerminateJobObject` during and after
-/// start-up. A child under a debugger and an ARM64 host were not measured. The call answers:
+/// start-up. The same held for a 32-bit child (`SysWOW64\cmd.exe`) on that build, over 2,500 exits per case: its
+/// own exit; `TerminateProcess` of one that had not run, one just resumed and one that had finished its start-up;
+/// and `TerminateJobObject` of one just resumed. A child under a debugger and an ARM64 host were not measured. The
+/// call answers:
 ///
 /// - a child that finished starting without a console (`detached`, a GUI-subsystem program given
 ///   `no_window`, a program that freed its console): [`NotSent`](SendOutcome::NotSent). For an attach that
@@ -673,13 +676,12 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 ///
 /// # A limit: a child whose layout was not measured
 ///
-/// The read is of a child native to the host, by a build of cosca for the host's architecture (x64 or
-/// ARM64): the only layouts measured. For any other child (a 32-bit program, or an x64 program emulated on
-/// ARM64), and when the read fails (on an ARM64 build it needs Windows 11, so on Windows 10 it always
-/// fails; no version is checked and nothing falls back), cosca cannot tell whether the child had
-/// finished starting, and guesses neither way. When the child has not exited, the answer for an attach that
-/// found no console is [`Error::Unsupported`], outcome [`NotSent`](SendOutcome::NotSent), whose text says so
-/// and whose `source()` is the failed read. The caller asks again, or ends the child with
+/// The layouts measured are those of a native, a 32-bit x86 and, on ARM64, an x64 or ARM64EC child, read by a
+/// build of cosca for the host's architecture. They were measured on Windows builds 20348 and 26100 (x64) and
+/// 26200 (ARM64); cosca reads any other Windows version by the same layouts. For any other child or build of
+/// cosca, and when the read fails, cosca cannot tell whether the child had finished starting, and guesses neither
+/// way. When the child has not exited, the answer for an attach that found no console is [`Error::Unsupported`],
+/// outcome [`NotSent`](SendOutcome::NotSent), whose text says so and whose `source()` is the failed read. The caller asks again, or ends the child with
 /// [`Child::kill`](crate::Child::kill). When the look at the child's exit that follows a failed
 /// read itself fails, the answer is that look's error, not this one, as it is for a failed first look.
 ///

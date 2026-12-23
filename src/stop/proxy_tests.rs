@@ -560,6 +560,25 @@ fn a_target_that_finished_starting_without_a_console_is_unsupported_and_names_th
     kill_release_reap(&child, sock, false);
 }
 
+/// A stop of a detached 32-bit child says that it finished starting without a console, as of a native child.
+///
+/// Mutant: a 32-bit child is refused the read (the text says cosca could not tell).
+#[skuld::test]
+fn a_32_bit_child_that_finished_starting_without_a_console_is_said_to_have() {
+    use crate::stop::SendOutcome;
+    use crate::test_child::x86;
+
+    let fixture = Fixture::answering(ProxyAnswer::TargetHasNoConsole.code());
+
+    let (child, stdin) = x86::started(x86::command().ctrl_proxy(fixture.setting()).detached());
+    let stopped = child.terminate().expect_err("the child has no console to send to");
+    assert_eq!(stopped.outcome(), SendOutcome::NotSent, "{stopped:?}");
+    let detail = unsupported_detail(stopped.error());
+    assert!(detail.contains("had finished starting without a console"), "{detail}");
+    assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::TargetHasNoConsole);
+    x86::end(child, stdin);
+}
+
 /// The child's console is the caller's. A child created with the group flag is named the direct send;
 /// one without is named the setter that gives it a group. Mutants: the two texts are one; the setter is
 /// named for a child that has the flag.
@@ -865,7 +884,12 @@ fn the_state_the_read_returns_decides_not_yet_from_finished_without_a_console() 
         ),
         (
             "a child of another layout",
-            || Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a 32-bit child")),
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "a layout not measured",
+                ))
+            },
             Want::Unread,
         ),
     ];

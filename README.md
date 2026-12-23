@@ -168,6 +168,10 @@ pidfd, which needs Linux 6.13+. The library supports older kernels, which read i
 precondition asks the kernel, so on an older one the tests fail naming the switch; set
 `COSCA_TEST_PIDFD_GET_INFO=0` there to report them as ignored.
 
+`X64_EMULATION` (`COSCA_TEST_X64_EMULATION`, ARM64 Windows) holds the tests that run an x64 child. They need an x64
+build of `cosca_testbin_held_start`, named by `COSCA_TESTCFG_X64_HELD_START`, and fail without it; CI's Windows ARM64
+job builds one. Set `COSCA_TEST_X64_EMULATION=0` to skip them.
+
 ### Tests that need root
 
 Two test groups run only as root (principles 9 and 10 in `docs/principles.md`):
