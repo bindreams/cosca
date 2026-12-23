@@ -1903,11 +1903,11 @@ fn a_root_the_group_step_could_not_kill_and_the_identity_kill_reached_is_no_erro
     let root = child.proc.hold(child.pid());
     let refusing = crate::containment::unix::fault::refuse_group_sends();
 
-    let (outcome, wait) = child.tree.kill_unsettled(Some(&root)).split();
+    let (report, wait) = child.tree.kill_unsettled(Some(&root)).split();
 
     drop(refusing);
     assert_eq!(fake.signal_calls().len(), 1, "the group's step resent to the root once");
-    assert!(matches!(outcome, TreeKillOutcome::Ran(Ok(()))), "{outcome:?}");
+    assert!(matches!(report.outcome, TreeKillOutcome::Ran(Ok(()))), "{report:?}");
     assert_eq!(wait.root_reach(), crate::containment::RootReach::Reached);
     drop(stdin);
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));

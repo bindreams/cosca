@@ -236,12 +236,14 @@ In order:
    caller drives through the `Contains` trait (send a kill or a terminate, its drain edge, disarm,
    would a kill reach a pid, did it reach the child, release) and never asks which it is: no code
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
-   left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for them
-   (`Contains::kill_left`: a walk kills them again, every other mechanism hands the result back);
+   left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
+   call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
+   mechanism hands the result back);
    the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
    awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
    answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
-   outcome, and the identities of the members it reached, which `kill_tree` re-opens by identity, one
+   outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
+   none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
    edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls

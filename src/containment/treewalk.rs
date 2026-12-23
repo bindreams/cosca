@@ -120,7 +120,7 @@
 //!
 //! [`process_parents`]: crate::containment::enumerate::process_parents
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{MemberLeft, TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::enumerate::Table;
 #[cfg(windows)]
@@ -183,8 +183,7 @@ impl Contains for Walker {
         kill_tree(&*self.kernel, self.root, root)
     }
 
-    /// Kills again the members an earlier kill left ([`with_earlier`]), and holds the ones this one
-    /// leaves.
+    /// Kills the held members it is given ([`with_earlier`]), and holds the ones this kill leaves.
     fn kill_left(&self, result: Result<(), Unkilled>, left: Vec<Left>) -> KillLeftOutcome {
         let (merged, killed) = with_earlier(&*self.kernel, left, result);
         let left_now = match &merged {
@@ -854,7 +853,9 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
 /// The root's kill goes through `held` ([`kill_root`](crate::containment::root::kill_root)), which must name `root`
 /// ([`ByIdentity`] where the caller holds no handle on it). Each descendant is killed through a
 /// handle opened by its identity. The [`TreeKill`] names every descendant whose kill was sent
-/// (each re-opened by identity, through `kernel`, when a caller waits), and whether the root's landed.
+/// (each re-opened by identity, through `kernel`, when a caller waits), whether the root's landed, and
+/// every descendant tried, whatever its kill came to
+/// ([`KillReport`](crate::containment::dispatch::KillReport)).
 ///
 /// A root whose exit has begun, or whose exit flag cannot be read, answers as the module doc says
 /// ([`TreeKillOutcome::NoRoot`], [`RootExiting`](TreeKillOutcome::RootExiting),
@@ -877,7 +878,10 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     #[cfg(test)]
     fault::note_walk(root.pid());
     // A candidate that could not be read is not killed, and nor is anything under it: left behind.
-    let mut left: Vec<Error> = unassessed.into_iter().map(|(pid, why)| not_killed(pid, why)).collect();
+    let mut left: Vec<MemberLeft> = unassessed
+        .into_iter()
+        .map(|(pid, why)| not_killed(pid, why).into())
+        .collect();
     let mut root_left: Option<Error> = None;
     // Forced-incomplete seam: fabricates a refused member.
     #[cfg(all(test, unix))]
@@ -895,7 +899,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
             root_left = Some(forced_error(root.pid()));
         }
         if forced.leaves_descendant() {
-            left.push(forced_error(root.pid().wrapping_add(1)));
+            left.push(forced_error(root.pid().wrapping_add(1)).into());
         }
     }
     // After the walk and before the root is killed (its own kill would set the flag): a root whose exit
@@ -916,8 +920,8 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
             false
         }
     };
-    let mut resolved = Vec::new();
     let mut killed = Vec::new();
+    let mut handled = Vec::new();
     #[cfg(not(any(unix, windows)))]
     let root_reach = RootReach::NotReached;
     #[cfg(any(unix, windows))]
@@ -927,20 +931,18 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
             KillOutcome::NotAttempted(_) => RootReach::NotReached,
             KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => RootReach::Reached,
         };
-        root_left = left_behind(root, outcome).or(root_left);
+        root_left = left_behind(root, outcome).map(|root| root.error).or(root_left);
         reach
     };
     #[cfg(any(unix, windows))]
     {
         for id in descendants {
             let outcome = kill_one(kernel, id);
+            handled.push(id);
             if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
                 killed.push(id);
             }
-            if let Some(error) = left_behind(id, outcome) {
-                left.push(error);
-                resolved.push(id);
-            }
+            left.extend(left_behind(id, outcome));
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -956,21 +958,23 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
         }
     } else {
         if let Some((at, unreadable)) = unread {
-            left.insert(at, unreadable);
+            left.insert(at, unreadable.into());
         }
         // Something is left of a tree whose root's exit had begun: the answer says the tree cannot be
         // vouched for beside it, so a later kill that ends the root does not settle it `Ok`.
         #[cfg(unix)]
         if begun && walked {
-            left.push(TreeKillOutcome::exiting_root_error(root.pid()));
+            left.push(TreeKillOutcome::exiting_root_error(root.pid()).into());
         }
         TreeKillOutcome::Ran(Err(Unkilled {
             members: left,
             root: root_left.map(Box::new),
-            resolved,
         }))
     };
-    TreeKill::of(outcome, kernel).reaching(killed).root_reach(root_reach)
+    TreeKill::of(outcome, kernel)
+        .reaching(killed)
+        .handling(handled)
+        .root_reach(root_reach)
 }
 
 /// `id`'s SIGKILL by identity (`TerminateProcess` on Windows).
@@ -1028,18 +1032,17 @@ impl Left {
     /// was not made, or found no root, or whose root's exit had begun, names no process, so none is
     /// held. A member never read shares its `source` with its `Left`.
     pub(crate) fn of(left: &Unkilled) -> Vec<Left> {
-        let resolved = &left.resolved;
         let mut held = Vec::new();
         for member in &left.members {
-            let Error::MemberNotKilled { pid, source } = member else {
+            let Error::MemberNotKilled { pid, source } = &member.error else {
                 debug_assert!(
-                    matches!(member, Error::Unassessable { .. } | Error::Unsupported { .. }),
+                    matches!(member.error, Error::Unassessable { .. } | Error::Unsupported { .. }),
                     "an error that is no member is the walk's not made, or its root's exit begun: {member:?}"
                 );
                 continue;
             };
-            held.push(match resolved.iter().find(|id| id.pid() == *pid) {
-                Some(id) => Left::Resolved(*id),
+            held.push(match member.id {
+                Some(id) => Left::Resolved(id),
                 None => Left::Unread {
                     pid: *pid,
                     source: Arc::clone(source),
@@ -1047,6 +1050,14 @@ impl Left {
             });
         }
         held
+    }
+
+    /// Whether this member is the process `id`, by its identity: never for one that was not read.
+    pub(crate) fn names(&self, id: ProcessId) -> bool {
+        match self {
+            Left::Resolved(held) | Left::Termed { id: held, .. } => *held == id,
+            Left::Unread { .. } => false,
+        }
     }
 
     pub(crate) fn pid(&self) -> RawPid {
@@ -1057,12 +1068,13 @@ impl Left {
     }
 }
 
-/// `walked`, the answer of a kill that walked a tree, with `earlier`, the members the kills before it
-/// left. The root's death reparents a descendant out of any later walk, so such a walk cannot find
-/// them: each one read is killed again by its identity, so one that is gone stops failing the call
-/// and one that still refuses is `MemberNotKilled` again; one never read is `MemberNotKilled` again
-/// as it was. A member the walk names itself is not repeated. The earlier members come first, as the
-/// first failure stands. Also the members killed again, which the kill's wait goes on to wait for.
+/// `walked`, the answer of a kill that walked a tree, with `earlier`, the held members this kill did not
+/// handle. The death of its parent or of the root reparents a descendant out of any later walk, so such a
+/// walk cannot find them: each one read is killed by its identity, so one that is gone stops failing the
+/// call and one that refuses is `MemberNotKilled`; one never read is `MemberNotKilled` again as it was. A
+/// held member and one the walk left with the same pid are taken for one where either was not read: the
+/// walk's own entry stands. The earlier members come first, as the first failure stands. Also the members
+/// killed here, which the kill's wait goes on to wait for.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,
@@ -1072,21 +1084,18 @@ pub(crate) fn with_earlier(
         Ok(()) => Unkilled {
             members: Vec::new(),
             root: None,
-            resolved: Vec::new(),
         },
         Err(left) => left,
     };
-    let named: Vec<RawPid> = walked
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            Error::MemberNotKilled { pid, .. } => Some(*pid),
-            _ => None,
-        })
-        .collect();
+    let walk_left = Left::of(&walked);
+    let unread = |left: &Left| matches!(left, Left::Unread { .. });
+    let stands_for = |now: &Left, left: &Left| now.pid() == left.pid() && (unread(now) || unread(left));
     let mut members = Vec::new();
     let mut killed = Vec::new();
-    for left in earlier.into_iter().filter(|left| !named.contains(&left.pid())) {
+    for left in earlier {
+        if walk_left.iter().any(|now| stands_for(now, &left)) {
+            continue;
+        }
         match left {
             // A member a `SIGTERM` walk reached that this kill refuses becomes a refused one: the
             // next kill finds it `Resolved`.
@@ -1097,15 +1106,12 @@ pub(crate) fn with_earlier(
                     if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
                         killed.push(id);
                     }
-                    if let Some(error) = left_behind(id, outcome) {
-                        members.push(error);
-                        walked.resolved.push(id);
-                    }
+                    members.extend(left_behind(id, outcome));
                 }
                 #[cfg(not(any(unix, windows)))]
                 let _ = (kernel, id);
             }
-            Left::Unread { pid, source } => members.push(Error::MemberNotKilled { pid, source }),
+            Left::Unread { pid, source } => members.push(Error::MemberNotKilled { pid, source }.into()),
         }
     }
     if members.is_empty() && walked.members.is_empty() && walked.root.is_none() {
@@ -1151,12 +1157,15 @@ fn not_killed(pid: RawPid, source: Error) -> Error {
     }
 }
 
-/// `id`'s kill's `outcome` as the error of a member left behind, when it sent nothing to a process
-/// that may be running.
+/// `id` as a member left behind, when its kill's `outcome` is that nothing was sent to a process that may
+/// be running.
 #[cfg(any(unix, windows))]
-fn left_behind(id: ProcessId, outcome: KillOutcome) -> Option<Error> {
+fn left_behind(id: ProcessId, outcome: KillOutcome) -> Option<MemberLeft> {
     match outcome {
-        KillOutcome::NotAttempted(source) => Some(not_killed(id.pid(), source)),
+        KillOutcome::NotAttempted(source) => Some(MemberLeft {
+            error: not_killed(id.pid(), source),
+            id: Some(id),
+        }),
         KillOutcome::Terminated | KillOutcome::Exited | KillOutcome::AlreadyGone => None,
     }
 }
@@ -1547,6 +1556,10 @@ mod treewalk_view_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "treewalk_exiting_tests.rs"]
 mod treewalk_exiting_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "treewalk_held_tests.rs"]
+mod treewalk_held_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "treewalk_pidfs_tests.rs"]

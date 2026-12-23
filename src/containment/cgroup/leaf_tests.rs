@@ -867,7 +867,7 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
 
     let (sent, wait) = leaf.kill(None).split();
 
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(wait.members(), [id], "the member was named before the kill ended it");
 }
 
@@ -889,7 +889,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
     place(&member, &leaf.leaf_path);
 
     let (sent, mut wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(wait.members(), [id], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
@@ -924,7 +924,7 @@ fn a_cgroup_kill_the_kernel_refused_waits_for_no_member(#[fixture(cgroup)] _grou
     let _refused = fault::fail_next_kill_write();
 
     let (sent, wait) = leaf.kill(None).split();
-    assert!(sent.into_result().is_err(), "the kill was refused");
+    assert!(sent.outcome.into_result().is_err(), "the kill was refused");
     let blocked = Rc::new(Cell::new(false));
     let _blocking = crate::wait::block_probe::on_blocking({
         let blocked = blocked.clone();
@@ -984,7 +984,7 @@ fn a_member_that_left_the_leaf_before_the_kill_is_neither_killed_nor_waited_for(
     });
 
     let (sent, wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     wait.wait(None).expect("the leaf drained");
 
     assert!(!blocked.get(), "the wait blocked on a member that left the leaf");

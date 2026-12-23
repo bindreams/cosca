@@ -85,7 +85,7 @@ impl Job {
     /// cosca never makes one.
     pub fn kill_tree(&self) -> Result<(), Error> {
         let (sent, wait) = self.kill().split();
-        Self::answer(sent)?;
+        Self::answer(sent.outcome)?;
         wait.wait(None)
     }
 
@@ -111,7 +111,7 @@ impl Job {
     /// What a kill left: its error, which is the one `TerminateJobObject` failure.
     fn answer(sent: crate::containment::dispatch::TreeKillOutcome) -> Result<(), Error> {
         sent.into_result()
-            .map_err(|left| left.members.into_iter().next().expect("a failed kill left an error"))
+            .map_err(crate::containment::dispatch::Unkilled::into_error)
     }
 
     /// Clear `KILL_ON_JOB_CLOSE`, so that dropping (or having already dropped) this `Job` leaves

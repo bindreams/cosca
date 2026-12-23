@@ -2,7 +2,7 @@
 //! mechanism, with where that tree stands after the kills that settled it. Everything the child does to
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
-use crate::containment::dispatch::{Keeping, KillClaim, Settled, TreeKillOutcome, TreeKilled, TreeStatus};
+use crate::containment::dispatch::{Keeping, KillClaim, KillReport, Settled, TreeKillOutcome, TreeKilled, TreeStatus};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
@@ -250,14 +250,15 @@ impl Tree {
                 };
             }
         };
-        let (outcome, mut killed) = match wait {
+        let (report, mut killed) = match wait {
             KillTree::Waiting => mechanism.kill(root),
             KillTree::SendOnly => mechanism.send_kill(root),
         }
         .split();
         // A later kill of the tree waits for what this one reached wherever the tree's edge does not prove
         // it gone: no edge, or an advisory one. One that kills again (the tree is not `Killed`) waits for
-        // what the earlier kills reached too.
+        // what the earlier kills reached too, which joins the wait once this kill's own reach is recorded.
+        // The settlement reads what this kill handled from its report, never from the wait.
         if !mechanism.drain_edge().is_some_and(|edge| edge.proves_exit()) {
             let earlier = match wait {
                 KillTree::Waiting => self.killed.reached(),
@@ -266,9 +267,9 @@ impl Tree {
             self.killed.record_reached(killed.members());
             killed.reaching(earlier);
         }
-        let outcome = outcome.in_call(call.walk);
+        let report = report.in_call(call.walk);
         // A walk not made keeps what it would reach for a walk from the root, where one can follow.
-        let unwalked = matches!(outcome, TreeKillOutcome::Unwalked(_));
+        let unwalked = matches!(report.outcome, TreeKillOutcome::Unwalked(_));
         let keeping = if unwalked && (call.walk_follows)() {
             Keeping::ForWalkFromRunningRoot
         } else {
@@ -276,7 +277,7 @@ impl Tree {
         };
         let landed = killed.root_reach() == crate::containment::RootReach::Reached;
         let send = |exit_seen| root.map(|root| (root.pid(), kill_root(root, exit_seen)));
-        let root_kill = match &outcome {
+        let root_kill = match &report.outcome {
             // A skip leaves the root to its handle where the handle reaches it exactly: always when the
             // skip says so, else only where no walk follows and the mechanism did not reach the root.
             #[cfg(unix)]
@@ -287,7 +288,7 @@ impl Tree {
             }
             TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_) if keeping == Keeping::Nothing => {
                 // A walk that found no root saw its exit.
-                send(matches!(outcome, TreeKillOutcome::NoRoot(..)))
+                send(matches!(report.outcome, TreeKillOutcome::NoRoot(..)))
             }
             _ => None,
         };
@@ -298,22 +299,28 @@ impl Tree {
         let root_killed = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Delivered))));
         #[cfg(unix)]
         let mut skipped = None;
-        let settled = match (outcome, root_kill) {
+        let settled = match (report, root_kill) {
             #[cfg(unix)]
-            (TreeKillOutcome::Skipped(skip), root_kill) => {
+            (
+                KillReport {
+                    outcome: TreeKillOutcome::Skipped(skip),
+                    ..
+                },
+                root_kill,
+            ) => {
                 let root_kill = root_kill.map(|(_, sent)| sent);
                 let (settled, skip) = crate::containment::SkippedKill::settle(self, Sig::Kill, skip, root_kill);
                 skipped = Some(Box::new(skip));
                 settled
             }
-            (outcome, root_kill) => {
+            (report, root_kill) => {
                 // The root's own kill failed: it is left, and the settlement takes it as its own fact.
                 let root_left = root_kill.and_then(|(pid, sent)| {
                     let source = std::sync::Arc::new(sent.err()?);
                     Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
-                    .settle_for_kill_tree(self.named_by(), outcome, landed, keeping, root_left)
+                    .settle_for_kill_tree(self.named_by(), report, landed, keeping, root_left)
             }
         };
         let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
@@ -572,18 +579,16 @@ impl Tree {
         self.killed.settle(self.named_by(), outcome)
     }
 
-    /// [`settle`](Self::settle) for a `kill_tree` call: the error holds every member left. `keeping`:
-    /// what a walk that was not made leaves ([`Keeping`]). For a kill this tree's own
-    /// [`kill`](Self::kill) did not make: a foreign `Process`'s walk, and the kill of a holders-only
-    /// shutdown, which words its own answer.
+    /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
+    /// foreign `Process`'s walk, and the kill of a holders-only shutdown, which words its own answer.
     pub(crate) fn settle_for_kill_tree(
         &self,
-        outcome: impl Into<TreeKillOutcome>,
+        report: impl Into<KillReport>,
         root_ended: bool,
         keeping: Keeping,
     ) -> Settled<Result<(), Error>> {
         self.killed
-            .settle_for_kill_tree(self.named_by(), outcome, root_ended, keeping, None)
+            .settle_for_kill_tree(self.named_by(), report, root_ended, keeping, None)
     }
 }
 

@@ -322,20 +322,22 @@ fn walking_tree() -> Tree {
 /// Members an earlier kill refused, as a settlement holds them: each is a pid and its identity, if
 /// it was read.
 fn refused(tree: &Tree, members: &[(u32, Option<crate::identity::ProcessId>)]) {
-    use crate::containment::dispatch::Unkilled;
+    use crate::containment::dispatch::{MemberLeft, Unkilled};
     tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
         members: members
             .iter()
-            .map(|&(pid, _)| crate::error::Error::MemberNotKilled {
-                pid,
-                source: std::sync::Arc::new(crate::error::Error::Unassessable {
-                    detail: "its identity could not be read".into(),
-                    source: None,
-                }),
+            .map(|&(pid, id)| MemberLeft {
+                error: crate::error::Error::MemberNotKilled {
+                    pid,
+                    source: std::sync::Arc::new(crate::error::Error::Unassessable {
+                        detail: "its identity could not be read".into(),
+                        source: None,
+                    }),
+                },
+                id,
             })
             .collect(),
         root: None,
-        resolved: members.iter().filter_map(|&(_, id)| id).collect(),
     })))
     .answer
     .expect_err("the members were left");

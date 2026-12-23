@@ -35,9 +35,9 @@ fn member_left() -> Result<(), Unkilled> {
                 detail: "refused".into(),
                 source: None,
             }),
-        }],
+        }
+        .into()],
         root: None,
-        resolved: Vec::new(),
     })
 }
 
@@ -73,7 +73,6 @@ fn the_note_names_a_root_the_walk_left_unless_the_root_kill_ended_it() {
                     source: None,
                 }),
             })),
-            resolved: Vec::new(),
         })])
     };
 

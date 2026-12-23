@@ -312,6 +312,93 @@ fn foreign_graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outli
     );
 }
 
+// A member that the call's `SIGTERM` walk and its sweep both reach is sent one `SIGKILL`, the sweep's
+// walk's, and is in the call's wait once. This process adopts the orphans and does not reap them, so a
+// second kill would find each one and be recorded.
+//
+// Mutant: the settlement kills every held member, the ones the sweep's walk killed included.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_sweep_kills_a_member_its_sigterm_walk_held_once() {
+    let Some(_done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(a_foreign_graceful_sweep_kills_a_member_its_sigterm_walk_held_once),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    // SAFETY: `prctl` of this process, which runs this test alone.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let tree = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(crate::identity::HostKernel))
+        .expect("the SIGTERM walk");
+    let sends = Capture::start();
+
+    let (answer, wait) = tree.process.sweep(settling.kernel(), Some(&settling));
+
+    answer.expect("the walk killed the whole tree");
+    let sorted = |mut pids: Vec<u32>| {
+        pids.sort_unstable();
+        pids
+    };
+    let members: Vec<u32> = tree.members.iter().map(|member| member.pid()).collect();
+    let waited = wait.members().iter().map(|member| member.pid()).collect();
+    assert_eq!(
+        sorted(sends.killed_pids()),
+        sorted(members.iter().copied().chain([tree.child.id()]).collect()),
+        "the root and each member are sent one SIGKILL"
+    );
+    assert_eq!(sorted(waited), sorted(members), "each member is waited for once");
+    wait.wait(None).expect("every member exits");
+}
+
+// A member the `SIGTERM` walk held and the sweep's walk cannot find, for its parent's exit reparented it,
+// is sent one `SIGKILL`, by its identity, and is in the call's wait.
+//
+// Mutants: the settlement does not kill the held member; its kill is not added to the wait.
+#[skuld::test]
+fn a_foreign_graceful_sweep_kills_a_held_member_its_walk_cannot_find_once_and_waits_for_it() {
+    let tree = tree_of(crate::test_child::ROOT_OUTLIVING_THE_GRACE_ARGV);
+    let middle = tree
+        .process
+        .id()
+        .children(crate::Recursive::No)
+        .expect("the root's children")
+        .pop()
+        .expect("the root's child");
+    let reparented = *tree
+        .members
+        .iter()
+        .find(|member| **member != middle)
+        .expect("the member below the root's child");
+    let middle = crate::Process::open(middle)
+        .expect("open the root's child")
+        .expect("the root's child runs");
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(crate::identity::HostKernel))
+        .expect("the SIGTERM walk");
+    middle.wait().expect("the root's child exits on the SIGTERM");
+    let sends = Capture::start();
+
+    let (answer, wait) = tree.process.sweep(settling.kernel(), Some(&settling));
+
+    answer.expect("every member the call reached is killed");
+    let killed = sends.killed_pids();
+    assert_eq!(
+        killed.iter().filter(|pid| **pid == reparented.pid()).count(),
+        1,
+        "the reparented member is sent one SIGKILL: {killed:?}"
+    );
+    assert!(
+        wait.members().contains(&reparented),
+        "the reparented member is waited for: {:?}",
+        wait.members()
+    );
+    wait.wait(None).expect("every member exits");
+}
+
 // The `SIGTERM` walk of `begin_graceful` reads the process table through the kernel it is given, and a
 // row stated before the call refuses it: the walk is not made, and nothing is signalled.
 //
