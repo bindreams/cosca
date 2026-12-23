@@ -1399,5 +1399,9 @@ mod group_sigcont_tests;
 mod group_refuser_tests;
 
 #[cfg(all(test, target_os = "linux"))]
+#[path = "group_hidepid_tests.rs"]
+mod group_hidepid_tests;
+
+#[cfg(all(test, target_os = "linux"))]
 #[path = "group_namespace_tests.rs"]
 mod group_namespace_tests;

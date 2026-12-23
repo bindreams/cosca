@@ -550,7 +550,7 @@ fn fixture_coinciding_tid_outer_init() {
         return;
     }
     ns::enter_private_mount_ns();
-    ns::mount_proc(std::path::Path::new("/proc"));
+    ns::mount_proc(std::path::Path::new("/proc"), c"");
     ns::enter_new_pid_ns_for_children();
     ns::run(fixture_path!(fixture_coinciding_tid_inner));
 }
@@ -605,7 +605,7 @@ fn fixture_own_procfs_init() {
         return;
     }
     ns::enter_private_mount_ns();
-    ns::mount_proc(std::path::Path::new("/proc"));
+    ns::mount_proc(std::path::Path::new("/proc"), c"");
     let view = proc_view_with(&FakeKernel::over(&HostKernel).on_read("self/status", Ok(NO_NSPID.as_bytes())));
     assert!(matches!(view, ProcView::Same(_)), "got {view:?}");
     ns::run_dropping_to_nobody(fixture_path!(fixture_own_procfs_unprivileged));
