@@ -294,6 +294,28 @@ fn a_drive_relative_current_dir_is_completed_for_the_launch() {
     );
 }
 
+/// A plain relative `current_dir()` reaches `lpDirectory` completed against the cwd the spawn read.
+///
+/// Mutant: `lpDirectory` is `work` as written, left for the consent launch to complete.
+#[skuld::test]
+fn a_relative_current_dir_is_completed_for_the_launch() {
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.args([r"C:\Windows\System32\whoami.exe"])
+        .current_dir("work")
+        .elevate();
+    let env =
+        crate::child::spawn::windows_raw::spawn_env_with(&c, || Ok(std::path::PathBuf::from(r"C:\stated"))).unwrap();
+    let launch = match super::plan_runas(&c, &env, &win_host(false)) {
+        Ok(super::RunasStep::Launch(launch)) => launch,
+        Ok(super::RunasStep::AlreadyElevated) => panic!("an unelevated host must not short-circuit"),
+        Err(e) => panic!("a relative current_dir() must not be refused: {e:?}"),
+    };
+    assert_eq!(
+        launch.dir_w.map(|w| String::from_utf16(&w).unwrap()),
+        Some("C:\\stated\\work\0".to_owned())
+    );
+}
+
 /// `current_dir("")` with `elevate()` is `InvalidFilename`, whatever the caller's privilege.
 ///
 /// Mutant: the elevated route answers another kind, or plans a launch with an empty `lpDirectory`.

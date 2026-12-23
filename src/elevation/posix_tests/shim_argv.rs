@@ -280,4 +280,13 @@ mod asserts {
     fn a_relative_shim_exe_is_a_contract_violation() {
         let _result = wrapped_exe(Backend::Sudo, &Auth::NonInteractive, "app", &shim_args(b"id", &[]));
     }
+
+    /// Mutant: no assert.
+    #[skuld::test]
+    #[should_panic(expected = "a search path is sent only under pkexec")]
+    fn a_search_path_outside_pkexec_is_a_contract_violation() {
+        let mut shim = shim_args(b"id", &[]);
+        shim.search_path = Some(OsString::from("/usr/bin"));
+        let _result = wrapped_exe(Backend::Sudo, &Auth::NonInteractive, EXE, &shim);
+    }
 }

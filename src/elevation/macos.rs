@@ -183,6 +183,7 @@ pub(crate) fn build_shim_script(
         matches!(is_posix_absolute(shim_exe), Ok(true)),
         "shim_exe must be POSIX-absolute"
     );
+    debug_assert!(shim.search_path.is_none(), "only pkexec's shim is sent a search path");
     let line = super::posix::env_launch(&shim.to_argv(shim_exe, true))?;
     let shell_command = build_shell_command(&line[0], &line[1..], cwd)?;
     wrap_do_shell_script(&shell_command, arg_max)

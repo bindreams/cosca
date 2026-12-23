@@ -275,6 +275,22 @@ fn the_program_sees_the_shims_environment_without_the_helper_variable() {
     );
 }
 
+/// The sent search path serves the lookup alone: the program keeps the `PATH` the front gave the shim.
+///
+/// Mutant: the sent path replaces `PATH` in the program's environment.
+#[skuld::test]
+fn the_sent_search_path_does_not_become_the_programs_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("path");
+    let tool = tmp.path().join("tool");
+    std::fs::write(&tool, format!("#!/bin/sh\necho \"$PATH\" > '{}'\n", out.display())).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (outcome, _) = outcome_of(Spec::new("tool", &[]).search_path(tmp.path()));
+    assert_eq!(outcome, LinkOutcome::Exited(0));
+    // `PATH` is what the rig gave the shim.
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "/usr/local/bin:/usr/bin:/bin\n");
+}
+
 // The file found changes between the search and the exec -----
 
 /// Two directories, searched in this order, and the `PATH` that names them.

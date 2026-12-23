@@ -193,6 +193,10 @@ pub(crate) fn build_shim_argv(
     env: &[(OsString, OsString)],
 ) -> Result<Vec<OsString>, Error> {
     debug_assert!(Path::new(shim_exe).is_absolute(), "shim_exe must be absolute");
+    debug_assert!(
+        shim.search_path.is_none() || backend == Backend::Pkexec,
+        "a search path is sent only under pkexec, not {backend:?}"
+    );
     if env.iter().any(|(k, _)| k == crate::role::HELPER_ENV) {
         return Err(Error::Unsupported {
             op: "forwarding an env var across the elevation shim".into(),
