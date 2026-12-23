@@ -1117,12 +1117,7 @@ fn kill_and_reap(
 /// ends the child even if a process forked meanwhile holds a copy of `channel`. `MSG_NOSIGNAL`: a
 /// child already gone answers `EPIPE`, not `SIGPIPE`.
 fn release_probe(pid: libc::pid_t, channel: &std::os::unix::net::UnixStream) {
-    let sent = loop {
-        match rustix::net::send(channel, &[0], rustix::net::SendFlags::NOSIGNAL) {
-            Err(rustix::io::Errno::INTR) => continue,
-            other => break other,
-        }
-    };
+    let sent = rustix::io::retry_on_intr(|| rustix::net::send(channel, &[0], rustix::net::SendFlags::NOSIGNAL));
     match sent {
         Ok(_) | Err(rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET) => {}
         Err(e) => log::warn!(

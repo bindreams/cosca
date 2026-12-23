@@ -325,18 +325,11 @@ fn waitid_record(fd: BorrowedFd<'_>, options: WaitIdOptions) -> Result<Option<Re
         options.contains(WaitIdOptions::NOHANG),
         "a blocking waitid on a zombie a tracer holds sleeps until the tracer lets go"
     );
-    loop {
-        match waitid(WaitId::PidFd(fd), options) {
-            Ok(status) => {
-                return Ok(status.map(|st| Record {
-                    si_code: st.raw_code(),
-                    si_status: st.exit_status().or_else(|| st.terminating_signal()).unwrap_or(0),
-                }))
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    let status = rustix::io::retry_on_intr(|| waitid(WaitId::PidFd(fd), options))?;
+    Ok(status.map(|st| Record {
+        si_code: st.raw_code(),
+        si_status: st.exit_status().or_else(|| st.terminating_signal()).unwrap_or(0),
+    }))
 }
 
 forward_kernel! {

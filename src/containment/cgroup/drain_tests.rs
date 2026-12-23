@@ -36,6 +36,20 @@ fn an_events_write_and_the_leafs_removal_are_changes() {
     assert!(watch.saw_removal());
 }
 
+/// A watch the kernel dropped reports nothing more, so it counts as a change. Removing the watch queues
+/// `IN_IGNORED` and nothing else: the leaf and its parent are untouched.
+///
+/// Mutant: `consume` does not count `IN_IGNORED`.
+#[skuld::test]
+fn a_dropped_events_watch_is_a_change() {
+    let fake = FakeLeaf::new("cosca-watched", true);
+    let mut watch = armed(&fake);
+    rustix::fs::inotify::remove_watch(&watch.fd, watch.events_watch).expect("drop the events watch");
+
+    assert!(watch.consume().expect("consume"), "the events watch was dropped");
+    assert!(!watch.saw_removal());
+}
+
 /// An overflowed queue may have lost a change, so it counts as one.
 ///
 /// `max_queued_events` is a host sysctl the test doesn't control, and on some hosts (observed:

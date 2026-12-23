@@ -1708,6 +1708,26 @@ fn a_probe_child_reaped_by_another_waiter_ends_as_elsewhere() {
     assert_eq!(fault::take_probe_ends(), [ProbeEnd::Elsewhere]);
 }
 
+/// A probe's child that is stopped, and so can read neither a release byte nor its socket's close, is
+/// ended by the kill. Mutant: "the kill is not made".
+#[skuld::test]
+fn a_stopped_probe_child_is_ended_by_the_kill() {
+    use rustix::process::{kill_process, waitid, Pid, Signal, WaitId, WaitIdOptions};
+
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
+    let probe = super::fork_probe(Some(&proc_dir()), parent, false, spawn_kernel(HostKernel)).expect("fork the probe");
+    let pid = Pid::from_raw(probe.pid).expect("a positive pid");
+    kill_process(pid, Signal::STOP).expect("stop the probe's child");
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED))
+        .expect("wait for the stop")
+        .expect("a blocking waitid answers with a status");
+    // So that a kill that is not made fails the assertion, and the reap does not wait for ever.
+    let _continue = crate::wait::block_probe::on_blocking(move || {
+        kill_process(pid, Signal::CONT).expect("continue the probe's child");
+    });
+    assert_eq!(probe.end().expect("end the probe"), ProbeEnd::Signal(libc::SIGKILL));
+}
+
 /// The soft `RLIMIT_NOFILE` lowered to leave exactly `spare` (at least 1) descriptor numbers free
 /// below it, counting the holes among the descriptors open now; the limit it replaced is put back
 /// when the guard drops.

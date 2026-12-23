@@ -23,8 +23,8 @@
 //! direct exec the tracked process is the root program itself, which refuses a signal it may not be
 //! sent (`EPERM`).
 //!
-//! pkexec, a UAC child and an already-elevated child track the program itself and are signalled
-//! like any child.
+//! pkexec (measured on polkit 122 and 126), a UAC child and an already-elevated child track the
+//! program itself and are signalled like any child.
 
 use std::io;
 

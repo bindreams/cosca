@@ -43,6 +43,16 @@ language = "system"
 files = '\.rs$|(^|/)Cargo\.(toml|lock)$'
 pass_filenames = false
 
+# Needs the toolchain `rust-version` names, with Cargo.toml's docs.rs targets, so it runs only in ci.yaml's `msrv` job
+# and on request (`--hook-stage manual`).
+[[repos.hooks]]
+id = "msrv-check"
+name = "minimum Rust version"
+entry = "python3 .github/scripts/msrv.py check"
+language = "system"
+stages = ["manual"]
+pass_filenames = false
+
 # Platform-independent hooks: the Lint job runs them. =====================================================================
 
 [[repos.hooks]]
