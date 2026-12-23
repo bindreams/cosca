@@ -1,5 +1,7 @@
 //! The Windows frozen spawn: the ordinary spawn with a suspended request, and the token it leaves.
 
+use std::os::windows::io::{AsHandle, BorrowedHandle};
+
 use super::{ResumeFailure, SuspendMode, Suspension};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::{spawn_uncommitted, SpawnFailure};
@@ -7,6 +9,18 @@ use crate::child::{Child, SuspendedChild};
 use crate::command::Command;
 use crate::containment::windows::{resume_initial_threads, SuspendCount};
 use crate::error::Error;
+
+/// The frozen child's process handle, as its [`Child`] lends it, and the same one after
+/// [`resume`](SuspendedChild::resume).
+///
+/// Before `resume` the child has no descendants, so a job of your own
+/// ([`Job::assign`](crate::Job::assign)) assigned now holds its whole tree. The resume and the drop
+/// stay cosca's.
+impl AsHandle for SuspendedChild {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.child.as_handle()
+    }
+}
 
 /// Test-only accessors, `pub` so integration tests can call them.
 impl SuspendedChild {

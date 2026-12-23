@@ -302,8 +302,9 @@ impl Child {
             unwalked,
             wait: _,
         } = match gated {
-            // The leaf stays armed: its teardown kills what it holds, a front among it if it is
-            // in it. Run now, not at field drop, so the look at the front comes after it.
+            // The leaf stays armed: unless a kill was already made on it, whose failure is final, its
+            // teardown kills what it holds, a front among it if it is in it. Run now, not at field drop, so
+            // the look at the front comes after it.
             Gated::Refused(unkillable) => {
                 return self.begin_leaf_and_front(NotKilled::by(unkillable), untold(view));
             }

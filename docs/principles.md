@@ -176,9 +176,11 @@ finite trees stop early. The processes forked during the last pass may then be l
 error says so. A wait on an external event (an exit, a drain, a human) is not bounded work and stays
 forbidden where principle 2 forbids it.
 
-A teardown writes `cgroup.kill` once, and a failed write is final for it. A second write is a
-different teardown's (a `kill_tree()` or `send_kill_tree()`, then the drop). A root a drop gives up
-is still the handle's unreaped child: a zombie once it exits, since cosca starts no reaper
+A teardown writes `cgroup.kill` once, and a failed write is final for it. A second write follows
+only a failed one, which leaves the tree not killed: a later tree kill writes again. The one
+exception is an armed drop whose tree kill is refused for an elevation front: it leaves the leaf to
+its own teardown, which keeps the earlier failed answer and writes nothing. A root a drop gives up is
+still the handle's unreaped child: a zombie once it exits, since cosca starts no reaper
 (principle 1).
 
 A disarmed drop (`detach()`, `kill_on_drop(false)`, a `Command::status`, `output` or `read` of such a
@@ -472,6 +474,9 @@ which sends Ctrl+C or Ctrl+Break to every process on a console), selected by `SK
 job has a step of its own for it. So does `COSCA_TEST_WM_CLOSE` (the tests of `stop::send_wm_close`, which post
 `WM_CLOSE` to top-level windows of the desktop, open windows and a console, create desktops and a window station, and
 start a process on one of them), selected by `SKULD_LABELS=wm_close`, in a step of its own beside the proxy's. The `Test (windows/...)` jobs of `ci.yaml` select them by label, as does `windows-probes.yaml` (weekly, on dispatch).
+So does `COSCA_TEST_DEFAULT_TERMINAL` (the Windows tests whose `new_console()` child's console Windows may hand to the
+default terminal, which shows it in a window). The Windows test job opts in in each step that runs one: the four suite
+steps, and the `CTRL_PROXY` and `WM_CLOSE` steps for the tests that are in two groups.
 CI's test jobs turn each off through `.github/test-group-defaults.env` (the `test-group-defaults` action appends it to
 `$GITHUB_ENV`) and opt in only in the step that runs it, or, in a job that runs no other tests, in one step right after
 the defaults; `devvm/lane-env.sh` applies the same file in a Linux guest.

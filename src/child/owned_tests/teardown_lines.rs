@@ -415,12 +415,11 @@ fn callers() -> Vec<(&'static str, Say, bool)> {
     callers.push((
         TeardownCaller::FailedSpawn.label(),
         |torn| {
-            use crate::child::owned::teardown::{Expect, HandleTeardown, Past};
+            use crate::child::owned::teardown::{Expect, HandleTeardown};
             use crate::os_process::child::KillRefusal;
-            // A look on the handle failed, so only the wait check is waived; the refusal is the handle's.
             let expect = Expect {
                 refusal: KillRefusal::Permission,
-                past: Past::WaitMayFail,
+                wait_may_fail: true,
             };
             HandleTeardown::new(torn, expect).say_as_failed_spawn(&mut crate::child::spawn::Diagnosis::default());
         },

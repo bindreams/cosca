@@ -488,7 +488,8 @@ struct TreeState {
     vouching: Vouching,
     /// What a kill left, or a `SIGTERM` walk reached: empty when nothing is held, in every state. Every
     /// later kill and drop answers them first: the root's death reparents them out of a later walk, so
-    /// the handle kills the ones whose identity was read again and reports the others again. The two
+    /// the handle kills by identity those it read that the call's kill did not handle, and reports the
+    /// others again. The two
     /// kinds are told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` and
     /// `Unread` are leftovers of a kill that did not kill them, `Termed` members of a `SIGTERM` walk,
     /// which nothing has refused.
@@ -746,10 +747,7 @@ impl TreeKilled {
         let state = &mut locked.state;
         let mut held = state.held.clone();
         for id in members {
-            match held.iter_mut().find(|member| match member {
-                Left::Resolved(held_id) | Left::Termed { id: held_id, .. } => *held_id == id,
-                Left::Unread { .. } => false,
-            }) {
+            match held.iter_mut().find(|member| member.names(id)) {
                 Some(Left::Termed { walk: tagged, .. }) => {
                     if walk.is_some() {
                         tagged.clone_from(&walk);
@@ -773,23 +771,37 @@ impl TreeKilled {
 pub(crate) struct Unkilled {
     /// Every member left but the root. For a walk, in the order it found them; for a mechanism that
     /// is not a walk, its one error.
-    pub(crate) members: Vec<Error>,
+    pub(crate) members: Vec<MemberLeft>,
     /// The root, when a walk left it. Only a `TreeWalk` walk can: the root's own death then settles it.
     /// Boxed so that a `Result` of an `Unkilled` stays small.
     pub(crate) root: Option<Box<Error>>,
-    /// The members of `members` whose identity a `TreeWalk` walk read, and whose kill was refused: a
-    /// later kill can kill them again by it. The others were never read.
-    pub(crate) resolved: Vec<crate::identity::ProcessId>,
+}
+
+/// One of the [`Unkilled::members`].
+#[derive(Debug)]
+pub(crate) struct MemberLeft {
+    pub(crate) error: Error,
+    /// The member's identity, when a `TreeWalk` walk read it and its kill was refused: a later kill can
+    /// kill it again by it. `None` for one never read, and for an error that names no member.
+    pub(crate) id: Option<crate::identity::ProcessId>,
+}
+
+/// With no identity.
+impl From<Error> for MemberLeft {
+    fn from(error: Error) -> MemberLeft {
+        MemberLeft { error, id: None }
+    }
 }
 
 impl Unkilled {
-    /// The first member left (a member before the root), owned, for the tests that read what a walk
-    /// returned. A kill that completed is not an `Unkilled`, so there is one.
-    #[cfg(test)]
+    /// The first member left (a member before the root), owned. A kill that completed is not an
+    /// `Unkilled`, so there is one.
+    #[cfg(any(test, windows))]
     pub(crate) fn into_error(self) -> Error {
         self.members
             .into_iter()
             .next()
+            .map(|member| member.error)
             .or(self.root.map(|root| *root))
             .expect("an incomplete kill left a member")
     }
@@ -803,7 +815,7 @@ impl Unkilled {
     /// `root_ended`: the root is not running, so a root the walk left is not left.
     pub(crate) fn unsettled(self, root_ended: bool) -> Result<(), Error> {
         let root = self.root.filter(|_| !root_ended).map(|root| *root);
-        let left = self.members.into_iter().chain(root);
+        let left = self.members.into_iter().map(|member| member.error).chain(root);
         let (mut members, mut unnamed) = (Vec::new(), Vec::new());
         for error in left {
             if matches!(error, Error::MemberNotKilled { .. }) {
@@ -832,9 +844,8 @@ impl Unkilled {
 impl From<Error> for Unkilled {
     fn from(error: Error) -> Unkilled {
         Unkilled {
-            members: vec![error],
+            members: vec![error.into()],
             root: None,
-            resolved: Vec::new(),
         }
     }
 }
@@ -1035,6 +1046,44 @@ pub(crate) enum Keeping {
     Nothing,
 }
 
+/// What a tree kill did, for its settlement. Only
+/// [`TreeKill::handling`](crate::containment::TreeKill::handling) states what a kill handled, so a report made
+/// of an outcome alone is of a kill that made no walk.
+#[derive(Debug)]
+pub(crate) struct KillReport {
+    pub(crate) outcome: TreeKillOutcome,
+    /// The members the kill's own walk tried to kill, by identity: each was killed, had exited, was gone or
+    /// refused. The settlement tries none of them again.
+    handled: Vec<crate::identity::ProcessId>,
+}
+
+impl From<TreeKillOutcome> for KillReport {
+    fn from(outcome: TreeKillOutcome) -> KillReport {
+        KillReport {
+            outcome,
+            handled: Vec::new(),
+        }
+    }
+}
+
+impl KillReport {
+    /// This report, of a kill whose walk tried `members`.
+    pub(super) fn handling(self, members: Vec<crate::identity::ProcessId>) -> KillReport {
+        KillReport {
+            handled: members,
+            ..self
+        }
+    }
+
+    /// This report for the sweep of the call `call` ([`TreeKillOutcome::in_call`]).
+    pub(crate) fn in_call(self, call: Option<&crate::containment::treewalk::WalkToken>) -> KillReport {
+        KillReport {
+            outcome: self.outcome.in_call(call),
+            ..self
+        }
+    }
+}
+
 /// A kill that ran: what [`Tree::kill`] and the paths that send by hand return.
 impl From<Result<(), Unkilled>> for TreeKillOutcome {
     fn from(result: Result<(), Unkilled>) -> TreeKillOutcome {
@@ -1110,7 +1159,7 @@ impl TreeKillOutcome {
     }
 }
 
-/// A settlement's answer and the members it killed again, which the kill's wait adds to its wait
+/// A settlement's answer and the held members it killed, which the kill's wait adds to its wait
 /// ([`KillWait::reaching`](crate::containment::KillWait::reaching)).
 pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
     pub(crate) answer: A,
@@ -1118,7 +1167,7 @@ pub(crate) struct Settled<A = Result<SettleOutcome, Error>> {
 }
 
 impl<A> Settled<A> {
-    /// An answer that killed nothing again.
+    /// An answer that killed no held member.
     pub(crate) fn of(answer: A) -> Settled<A> {
         Settled {
             answer,
@@ -1219,9 +1268,9 @@ impl TreeKilled {
     ///
     /// A walk not made ([`Unwalked`](TreeKillOutcome::Unwalked)) that a walk can follow kills nothing:
     /// ending the root would reparent its descendants out of a retry's walk, so the root stays. The held
-    /// members are killed by identity, whichever the caller and whether the walk was made: a walk
-    /// reaches only what is still under the root, and a member the handle holds may not be (a kill's
-    /// refusal left it, or its parent or the root exited). The one exception is made before `settle`,
+    /// members the call's kill did not handle are killed by identity, whichever the caller and whether the
+    /// walk was made: a walk reaches only what is still under the root, and a member the handle holds may not be (a
+    /// kill's refusal left it, or its parent or the root exited). The one exception is made before `settle`,
     /// by [`settle_for_kill_tree`](Self::settle_for_kill_tree): a `Child` that sees its root running
     /// keeps them over a walk not made, for the retry's walk from that root.
     ///
@@ -1233,15 +1282,22 @@ impl TreeKilled {
     /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that holds
     /// anything else (a refused kill's leftovers, members of a separate `terminate_tree` or of an
     /// incomplete walk, an unvouched state) is not vouched: the answer is the held members' own.
+    ///
+    /// For a skip, which is made before any walk: its kill handled no held member.
     #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
     pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, outcome: impl Into<TreeKillOutcome>) -> Settled {
-        self.settle_with_root(mechanism, outcome.into(), false, None)
+        self.settle_with_root(mechanism, KillReport::from(outcome.into()), false, None)
     }
 
-    /// [`settle`](Self::settle), with `root_ended`: the root is not running (killed, or already dead), so a
+    /// [`settle`](Self::settle) of a kill that may have walked. A held member the kill handled, by its
+    /// identity ([`KillReport`]), is settled by that kill: the settlement does not try it again.
+    ///
+    /// `root_ended`: the root is not running (killed, or already dead), so a
     /// root the walk left is not left. A `Child`'s `kill_tree` reads it from the tree's own kill
     /// ([`Tree::kill`](crate::containment::Tree::kill)), whose mechanism reached the root, and a foreign
-    /// `Process`'s sweep from its walk. `root_left`: the root's own kill through its handle, which a walk that
+    /// `Process`'s sweep from its walk.
+    ///
+    /// `root_left`: the root's own kill through its handle, which a walk that
     /// found no root ([`TreeKillOutcome::NoRoot`]) or was not made ([`TreeKillOutcome::Unwalked`]) made,
     /// failed with this error, so the root may run. It is something left running: the tree is not vouched
     /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
@@ -1249,10 +1305,11 @@ impl TreeKilled {
     fn settle_with_root(
         &self,
         mechanism: Option<&Mechanism>,
-        outcome: TreeKillOutcome,
+        report: KillReport,
         root_ended: bool,
         root_left: Option<Error>,
     ) -> Settled {
+        let KillReport { outcome, handled } = report;
         debug_assert!(
             root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_)),
             "only a walk with no root, or one not made, kills the root through its handle"
@@ -1261,7 +1318,12 @@ impl TreeKilled {
         let state = &mut locked.state;
         let was_killed = state.vouching == Vouching::Killed;
         // Copied, not taken: the state is written once, at the end, so an unwind between leaves it as it was.
-        let held = state.held.clone();
+        let held = state
+            .held
+            .iter()
+            .filter(|member| !handled.iter().any(|id| member.names(*id)))
+            .cloned()
+            .collect();
         let (gone_root_pid, call) = match &outcome {
             TreeKillOutcome::NoRoot(pid, call) | TreeKillOutcome::RootExiting(pid, call) => (Some(*pid), call.as_ref()),
             _ => (None, None),
@@ -1362,18 +1424,28 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
+    /// it. Every other outcome is settled whatever `keeping` says. `root_ended` and `root_left`: as for
     /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
         mechanism: Option<&Mechanism>,
-        outcome: impl Into<TreeKillOutcome>,
+        report: impl Into<KillReport>,
         root_ended: bool,
         keeping: Keeping,
         root_left: Option<Error>,
     ) -> Settled<Result<(), Error>> {
-        match (outcome.into(), keeping) {
-            (TreeKillOutcome::Unwalked(error), Keeping::ForWalkFromRunningRoot) => {
+        match (report.into(), keeping) {
+            (
+                KillReport {
+                    outcome: TreeKillOutcome::Unwalked(error),
+                    handled,
+                },
+                Keeping::ForWalkFromRunningRoot,
+            ) => {
+                debug_assert!(
+                    handled.is_empty() && root_left.is_none(),
+                    "a walk not made handles no member, and a root kept for the retry's walk is sent no kill"
+                );
                 let mut members = {
                     let locked = self.lock();
                     let state = &locked.state;
@@ -1391,15 +1463,14 @@ impl TreeKilled {
                 members.push(error);
                 Settled::of(
                     Unkilled {
-                        members,
+                        members: members.into_iter().map(MemberLeft::from).collect(),
                         root: None,
-                        resolved: Vec::new(),
                     }
                     .unsettled(false),
                 )
             }
-            (outcome, _) => self
-                .settle_with_root(mechanism, outcome, root_ended, root_left)
+            (report, _) => self
+                .settle_with_root(mechanism, report, root_ended, root_left)
                 .map(|answer| answer.map(drop)),
         }
     }
@@ -1773,9 +1844,6 @@ pub(crate) struct AttachFailure {
         allow(dead_code, reason = "read only by the Linux and Windows arms of the spawn")
     )]
     pub(crate) not_started: bool,
-    /// Linux: a look at the child's pidfd failed in the attach, so a wait on it may fail too.
-    #[cfg(target_os = "linux")]
-    pub(crate) pidfd_unlooked: bool,
     /// Windows: the root's initial thread, held suspended by the proof that the program never ran,
     /// until the caller has ended the process (see [`ProvenRoot`](crate::containment::windows::ProvenRoot)).
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
@@ -1815,13 +1883,11 @@ pub(crate) fn not_started_failure(
         "cgroup v2: the program did not run: {report}",
         report = crate::error::Report(&reason)
     );
-    let pidfd_unlooked = reason.pidfd_unlooked();
     let cause = Error::Containment { detail, source }.with_peers(reason.into_read_failure().map(Error::io_cause));
     Ok(AttachFailure {
         cause,
         cleanup: None,
         not_started: true,
-        pidfd_unlooked,
         #[cfg(windows)]
         proven: None,
     })
@@ -1849,7 +1915,6 @@ fn unproven_failure(
         report = crate::error::Report(&reason)
     );
     drop(leaf);
-    let pidfd_unlooked = reason.pidfd_unlooked();
     let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
         .err()
         .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
@@ -1863,7 +1928,6 @@ fn unproven_failure(
     .with_peers(reason.into_read_failure().map(Error::io_cause));
     AttachFailure {
         cleanup,
-        pidfd_unlooked,
         ..AttachFailure::from(cause)
     }
 }
@@ -1874,8 +1938,6 @@ impl From<Error> for AttachFailure {
             cause,
             cleanup: None,
             not_started: false,
-            #[cfg(target_os = "linux")]
-            pidfd_unlooked: false,
             #[cfg(windows)]
             proven: None,
         }

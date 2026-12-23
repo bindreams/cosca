@@ -14,10 +14,7 @@ use std::path::PathBuf;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION};
 
-use crate::harness::{
-    plant_batch, probe_dir, read_self_report, read_self_report_image, shell_execute, shell_execute_bounded,
-    shell_execute_with, LaunchOutcome,
-};
+use crate::harness::{plant_batch, probe_dir, read_self_report, read_self_report_image, shell_execute, LaunchOutcome};
 use crate::windows_probe::{mark_test_passed, same_file, PROBE_MARKERS_ENV};
 
 /// Half one: does a trailing dot SUPPRESS the PATHEXT extension that `pathext.rs`'s
@@ -34,7 +31,7 @@ fn does_a_trailing_dot_suppress_pathext_on_an_absolute_lpfile(#[fixture(shell_pr
     plant_batch(&bat, &marker);
     let undotted = dir.path().join("tool"); // the baseline: absolute, extensionless, no dot
 
-    let undotted_outcome = shell_execute(&undotted, None, None).expect("probe must be measurable");
+    let undotted_outcome = shell_execute(&undotted, None, None, None).expect("probe must be measurable");
     let undotted_ran_bat = match undotted_outcome {
         LaunchOutcome::Waited => {
             let report = read_self_report(&marker);
@@ -81,7 +78,7 @@ fn does_a_trailing_dot_suppress_pathext_on_an_absolute_lpfile(#[fixture(shell_pr
 
     let lp_file = dir.path().join("tool."); // the "complete name" spelling
 
-    let outcome = shell_execute(&lp_file, None, None).expect("probe must be measurable");
+    let outcome = shell_execute(&lp_file, None, None, None).expect("probe must be measurable");
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
             // A genuine negative: the shell found nothing at all for `tool.`, meaning it did not
@@ -126,7 +123,7 @@ fn does_a_trailing_dot_suppress_pathext_on_an_absolute_lpfile(#[fixture(shell_pr
 /// Half two: does a trailing dot still OPEN the extensionless file it names? Uses a copy of
 /// `cosca_testbin_image`, renamed to the extensionless `tool`, invoked with `--report-to` — a
 /// report means the real image was loaded through the dotted spelling; the image self-reports which
-/// file it is, since a post-exit OS query cannot (see `shell_execute_with`'s doc). An extensionless
+/// file it is, since a post-exit OS query cannot (see [`LaunchOutcome::Waited`]). An extensionless
 /// target may also get no process handle at all (`LaunchOutcome::LaunchedNoHandle`) or fail
 /// synchronously with `ERROR_NO_ASSOCIATION` — both are the expected, measured negative for this
 /// half (see those arms below), not a harness failure; see the module doc for why both can happen
@@ -141,13 +138,6 @@ fn does_a_trailing_dot_suppress_pathext_on_an_absolute_lpfile(#[fixture(shell_pr
 /// fact — no process handle came back through this call — and says explicitly that what happens
 /// after handoff is unmeasured, rather than drawing a negative conclusion, or passing, on the
 /// strength of a racy snapshot.
-///
-/// `ShellExecuteExW` itself can fail to return at all rather than ever completing — see the module
-/// doc for what is and is not established about that hang. `CHILD_EXIT_BOUND_MS` cannot cover this —
-/// it only bounds the wait AFTER a handle is obtained — so this call is wrapped in
-/// `shell_execute_bounded` instead, bounded by `SHELL_EXECUTE_BOUND`. Hitting that bound is a hard
-/// failure here, never a conclusion about whether the dotted spelling opens the file: see
-/// `SHELL_EXECUTE_BOUND`'s doc.
 #[skuld::test(labels = [ISOLATED_TRAILING_DOT])]
 fn does_a_trailing_dot_still_open_the_extensionless_file(#[fixture(shell_probes)] _group: &Group) {
     let (dir, marker) = probe_dir("dot-opens");
@@ -157,10 +147,9 @@ fn does_a_trailing_dot_still_open_the_extensionless_file(#[fixture(shell_probes)
 
     let dotted = dir.path().join("tool.");
     let params = format!("--report-to \"{}\"", marker.display());
-    let outcome = shell_execute_bounded(move |state| shell_execute_with(&dotted, None, Some(&params), None, state))
-        .unwrap_or_else(|e| {
-            panic!("PROBE trailing-dot-opens-extensionless: {e}");
-        });
+    let outcome = shell_execute(&dotted, None, Some(&params), None).unwrap_or_else(|e| {
+        panic!("PROBE trailing-dot-opens-extensionless: {e}");
+    });
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
             println!("PROBE trailing-dot-opens-extensionless: launched=false ({e})");

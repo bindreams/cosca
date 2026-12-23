@@ -1,7 +1,10 @@
 //! The public Job Object primitive, for a caller that must construct the child process itself
 //! and cannot go through [`crate::Command`] — e.g. a ConPTY host, which needs
 //! `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` on its own `CreateProcessW` call. See
-//! [cosca#131](https://github.com/bindreams/cosca/issues/131).
+//! [cosca#131](https://github.com/bindreams/cosca/issues/131). It also takes a child cosca spawned
+//! as a [`SuspendedChild`](crate::SuspendedChild), for a caller that wants a job of its own around
+//! it: assign its [`as_handle`](std::os::windows::io::AsHandle::as_handle), then
+//! [`resume`](crate::SuspendedChild::resume) it.
 //!
 //! [`Job`] is a thin wrapper over the exact same [`crate::containment::windows::JobHandle`] that
 //! backs [`Command::contain()`](crate::Command::contain) — there is exactly one Job Object
@@ -25,9 +28,12 @@ use crate::error::Error;
 /// fast-forking grandchild can spawn and escape before assignment completes. There is exactly
 /// one way to close that race, and it is on the caller:
 ///
-/// 1. Create the process **suspended** (`CREATE_SUSPENDED` on `CreateProcessW`).
-/// 2. Call [`Job::assign`] with its process handle.
-/// 3. Only now resume the process's main thread (e.g. `ResumeThread`).
+/// 1. Create the process **suspended** (`CREATE_SUSPENDED` on `CreateProcessW`), or spawn it through
+///    cosca as a [`SuspendedChild`](crate::SuspendedChild).
+/// 2. Call [`Job::assign`] with its process handle (a `SuspendedChild`'s
+///    [`as_handle`](std::os::windows::io::AsHandle::as_handle)).
+/// 3. Only now resume the process's main thread (e.g. `ResumeThread`, or
+///    [`SuspendedChild::resume`](crate::SuspendedChild::resume)).
 ///
 /// Resuming before step 2 completes is a race: any instruction the process executes before it
 /// is a job member — including forking a child of its own — can escape containment permanently.
@@ -79,7 +85,7 @@ impl Job {
     /// cosca never makes one.
     pub fn kill_tree(&self) -> Result<(), Error> {
         let (sent, wait) = self.kill().split();
-        Self::answer(sent)?;
+        Self::answer(sent.outcome)?;
         wait.wait(None)
     }
 
@@ -105,7 +111,7 @@ impl Job {
     /// What a kill left: its error, which is the one `TerminateJobObject` failure.
     fn answer(sent: crate::containment::dispatch::TreeKillOutcome) -> Result<(), Error> {
         sent.into_result()
-            .map_err(|left| left.members.into_iter().next().expect("a failed kill left an error"))
+            .map_err(crate::containment::dispatch::Unkilled::into_error)
     }
 
     /// Clear `KILL_ON_JOB_CLOSE`, so that dropping (or having already dropped) this `Job` leaves

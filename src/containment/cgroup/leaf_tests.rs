@@ -867,7 +867,7 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
 
     let (sent, wait) = leaf.kill(None).split();
 
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(wait.members(), [id], "the member was named before the kill ended it");
 }
 
@@ -889,7 +889,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
     place(&member, &leaf.leaf_path);
 
     let (sent, mut wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     assert_eq!(wait.members(), [id], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
@@ -924,7 +924,7 @@ fn a_cgroup_kill_the_kernel_refused_waits_for_no_member(#[fixture(cgroup)] _grou
     let _refused = fault::fail_next_kill_write();
 
     let (sent, wait) = leaf.kill(None).split();
-    assert!(sent.into_result().is_err(), "the kill was refused");
+    assert!(sent.outcome.into_result().is_err(), "the kill was refused");
     let blocked = Rc::new(Cell::new(false));
     let _blocking = crate::wait::block_probe::on_blocking({
         let blocked = blocked.clone();
@@ -984,7 +984,7 @@ fn a_member_that_left_the_leaf_before_the_kill_is_neither_killed_nor_waited_for(
     });
 
     let (sent, wait) = leaf.kill(None).split();
-    sent.into_result().expect("the leaf's kill");
+    sent.outcome.into_result().expect("the leaf's kill");
     wait.wait(None).expect("the leaf drained");
 
     assert!(!blocked.get(), "the wait blocked on a member that left the leaf");
@@ -1947,6 +1947,39 @@ fn an_armed_drop_after_a_landed_kill_waits_for_its_drain_and_does_not_write_it_a
         "the drop waits for the drain of the kill that landed, then removes the leaf"
     );
     assert!(!fake.leaf.exists());
+}
+
+/// A failed `cgroup.kill` write leaves the tree not killed, so a later tree kill writes again.
+///
+/// Mutant: `CgroupLeaf::bare_kill` answers with the recorded failure and writes nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_later_tree_kill_writes_a_failed_cgroup_kill_again() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::{Call, KillTree, Mechanism, Tree};
+
+    let fake = FakeLeaf::new("cosca-failed-kill-written-again", false);
+    let (leaf_dir, events) = (fake.leaf.clone(), fake.events.clone());
+    fault::set_rmdir_hook(move |_| FakeLeaf::rmdir(&leaf_dir, &events));
+    let tree = Tree::contained(Mechanism::Cgroup(entered_leaf_at(fake.leaf.clone())));
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+    {
+        let _first_write_fails = fault::fail_next_kill_write();
+        let first = tree.kill(None, call, KillTree::SendOnly).answer;
+        first.expect_err("the forced failure");
+    }
+
+    let second = tree.kill(None, call, KillTree::SendOnly).answer;
+
+    second.expect("the later kill writes, and the kernel takes it");
+    assert_eq!(fake.kill_written(), b"1");
+    assert!(tree.cgroup_leaf_for_test().expect("a cgroup tree").kill_landed());
+    drop(tree);
+    fault::take_rmdir_hook();
 }
 
 /// #194 follow-up: in `Drop`'s never-killed branch, a first `rmdir` that fails is not always the

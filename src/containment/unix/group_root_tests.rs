@@ -65,9 +65,9 @@ fn pass(kernel: &FakeKernel<'_>, pgid: i32, root: &dyn Root) -> (RootReach, Resu
     );
     assert!(killed.members.is_empty(), "the root is no member: {killed:?}");
     let ran = answer_of(state, pgid, Signal::SIGKILL, Reach::Group).map_err(Unkilled::from);
-    let (outcome, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
-    let TreeKillOutcome::Ran(answer) = outcome else {
-        panic!("the kill ran: {outcome:?}");
+    let (report, wait) = killed.tree_kill(TreeKillOutcome::Ran(ran), kernel).split();
+    let TreeKillOutcome::Ran(answer) = report.outcome else {
+        panic!("the kill ran: {report:?}");
     };
     (wait.root_reach(), answer.map_err(Unkilled::into_error))
 }

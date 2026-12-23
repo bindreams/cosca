@@ -115,7 +115,7 @@ fn a_job_kill_the_os_refuses_waits_for_no_member() {
 
     let (sent, wait) = refused.kill(None).split();
     assert!(
-        sent.into_result().is_err(),
+        sent.outcome.into_result().is_err(),
         "a handle without JOB_OBJECT_TERMINATE is refused the kill"
     );
     let job = Rc::new(job);
@@ -163,7 +163,7 @@ fn a_job_lists_its_members_before_it_terminates_them() {
 
     let (sent, wait) = job.kill(None).split();
 
-    sent.into_result().expect("the job's kill");
+    sent.outcome.into_result().expect("the job's kill");
     assert!(
         wait.members().contains(&id),
         "the member was named before the kill ended it: {:?}",
@@ -222,7 +222,7 @@ fn a_jobs_kill_waits_through_the_kernel_the_job_holds() {
     job.kernel = kernel.clone();
 
     let (sent, mut wait) = job.kill(None).split();
-    sent.into_result().expect("the job's kill");
+    sent.outcome.into_result().expect("the job's kill");
     wait.reaching([ProcessId::from_parts_for_test(member.id(), Key::from_raw(1))]);
     let err = wait
         .wait(None)
@@ -3137,7 +3137,7 @@ fn a_failed_job_kill_is_a_containment_over_the_win32_error() {
         .outcome()
         .into_result()
         .expect_err("an event is not a job");
-    let [error] = &left.members[..] else {
+    let [crate::containment::dispatch::MemberLeft { error, id: None }] = &left.members[..] else {
         panic!("{left:?}");
     };
     assert!(matches!(error, crate::error::Error::Containment { .. }), "{error:?}");

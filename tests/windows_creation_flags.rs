@@ -13,6 +13,8 @@
 
 #[cfg(windows)]
 use std::net::{TcpListener, TcpStream};
+#[cfg(windows)]
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
 #[cfg(windows)]
 #[path = "common/mod.rs"]
@@ -73,15 +75,30 @@ enum Intent {
     Detached,
     /// `new_process_group(true)` on an uncontained spawn.
     Group,
+    /// `contain()` alone, which leads a group by default.
+    Contained,
     /// `contain()` with `new_process_group(false)`.
     ContainedWithoutGroup,
 }
 
 #[cfg(windows)]
+impl Intent {
+    /// What the child's `ctrl_c_ignored` field must read: `CREATE_NEW_PROCESS_GROUP` makes a child
+    /// ignore Ctrl+C, except together with `CREATE_NEW_CONSOLE` (measured on build 26100), which no
+    /// intent here asks for.
+    fn ctrl_c_ignored(self) -> &'static str {
+        match self {
+            Intent::Group | Intent::Contained => "1",
+            Intent::None | Intent::NoWindow | Intent::Detached | Intent::ContainedWithoutGroup => "0",
+        }
+    }
+}
+
+#[cfg(windows)]
 /// What a probe saw: the child's own report, and what `terminate()` answered once the report was in, the
 /// child stopping by the direct send. The answer is what the child's RECORDED console facts decide: `Ok` when they say it leads a group
-/// (the break was sent to it), `Unsupported` when they say it leads none. It is not evidence of the
-/// flag the OS got.
+/// (the break was sent to it), `Unsupported` when they say it leads none. The report's `ctrl_c_ignored`
+/// is what the OS got.
 struct Probed {
     report: String,
     terminate: Result<(), cosca::stop::StopError>,
@@ -90,7 +107,23 @@ struct Probed {
 #[cfg(windows)]
 /// Spawn a `report-console-identity` child through `backend`, read its report, `terminate()` it, tear
 /// it down, and return what was seen.
+///
+/// [`Intent::ctrl_c_ignored`] is checked before `terminate()`: on a console the child shares, a break
+/// sent to a pid that leads no group reaches the caller.
 fn probe(backend: Backend, intent: Intent) -> Probed {
+    // A child inherits an ignored Ctrl+C, so without this the bit of a child that leads no group would
+    // depend on who started the test run.
+    // SAFETY: a null routine clears this process's ignore; no preconditions.
+    unsafe { SetConsoleCtrlHandler(None, false) }.expect("stop ignoring Ctrl+C");
+
+    let check_report = |report: &str| {
+        assert_eq!(
+            report_field(report, "ctrl_c_ignored"),
+            intent.ctrl_c_ignored(),
+            "{backend:?}: the OS did not get the group flag as {intent:?} has it: {report}"
+        );
+    };
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind report listener");
     let addr = listener.local_addr().unwrap().to_string();
     let me = std::process::id().to_string();
@@ -118,6 +151,9 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
                 Intent::Group => {
                     cmd.new_process_group(true);
                 }
+                Intent::Contained => {
+                    cmd.contain();
+                }
                 Intent::ContainedWithoutGroup => {
                     cmd.contain().new_process_group(false);
                 }
@@ -129,6 +165,7 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
             let mut child = cmd.spawn().expect("spawn creation-flag probe child");
             let sock = common::accept_or_die(&listener, &mut child);
             let report = read_report_line(&sock);
+            check_report(&report);
             let terminate = child.terminate();
             drop(sock);
             let _ = child.kill();
@@ -162,6 +199,9 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
                     Intent::Group => {
                         cmd.new_process_group(true);
                     }
+                    Intent::Contained => {
+                        cmd.contain();
+                    }
                     Intent::ContainedWithoutGroup => {
                         cmd.contain().new_process_group(false);
                     }
@@ -171,6 +211,7 @@ fn probe(backend: Backend, intent: Intent) -> Probed {
                 let mut child = cmd.spawn().await.expect("spawn async creation-flag probe child");
                 let sock = common::accept_or_die_async(&listener, &mut child).await;
                 let report = read_report_line(&sock);
+                check_report(&report);
                 let terminate = child.terminate().await;
                 drop(sock);
                 let _ = child.kill();
@@ -225,44 +266,53 @@ fn assert_detached(backend: Backend) {
 }
 
 #[cfg(windows)]
-/// `new_process_group(true)` reaches the child's recorded console facts through `backend`: they say it
-/// leads a group, so `terminate()` sends the break to it. Without the request an uncontained child's
-/// facts say none and the same call is refused.
-fn assert_group(backend: Backend) {
-    let probed = probe(backend, Intent::Group);
-    probed.terminate.unwrap_or_else(|e| {
-        panic!("{backend:?} recorded no process group for a child given new_process_group(true): {e:?}")
-    });
+/// A group, asked for or given by containment, reaches both the OS and the child's recorded console facts
+/// through `backend`: the child ignores Ctrl+C, and the facts say it leads a group, so `terminate()` sends
+/// the break to it.
+fn assert_group(backend: Backend, intent: Intent) {
+    let probed = probe(backend, intent);
+    probed
+        .terminate
+        .unwrap_or_else(|e| panic!("{backend:?} recorded no process group for {intent:?}: {e:?}"));
     assert_backend(backend, &probed.report);
 }
 
 #[cfg(windows)]
-/// `new_process_group(false)` reaches the child's recorded console facts through `backend` on a
-/// contained spawn, which leads a group by default: they say none, so `terminate()` is refused with
-/// the setter named.
-fn assert_no_group(backend: Backend) {
-    let probed = probe(backend, Intent::ContainedWithoutGroup);
-    let err = probed
-        .terminate
-        .expect_err("a contained child told to lead no group must be refused the group break");
+/// `terminate` is the refusal for a child whose recorded facts say it leads no group: nothing sent, the
+/// setter named.
+fn assert_refused(backend: Backend, terminate: Result<(), cosca::stop::StopError>) {
+    let err = terminate.expect_err("a child that leads no group must be refused the group break");
     common::assert_refused_for_no_group(err.error());
     assert_eq!(
         err.outcome(),
         cosca::stop::SendOutcome::NotSent,
         "{backend:?}: the refusal sent nothing"
     );
+}
+
+#[cfg(windows)]
+/// `new_process_group(false)` reaches both the OS and the child's recorded console facts through
+/// `backend` on a contained spawn, which leads a group by default: the child does not ignore Ctrl+C, and
+/// the facts say none.
+fn assert_no_group(backend: Backend) {
+    let probed = probe(backend, Intent::ContainedWithoutGroup);
+    assert_refused(backend, probed.terminate);
     assert_backend(backend, &probed.report);
 }
 
 #[cfg(windows)]
+/// An uncontained child not asked to lead a group shares the caller's console and leads no group, by the
+/// OS's account and by the recorded facts.
 fn assert_plain_control(backend: Backend) {
-    let report = probe(backend, Intent::None).report;
+    let probed = probe(backend, Intent::None);
     assert_eq!(
-        report_field(&report, "sees_caller"),
+        report_field(&probed.report, "sees_caller"),
         "1",
-        "{backend:?} control: a plain child shares OUR console: {report}"
+        "{backend:?} control: a plain child shares OUR console: {}",
+        probed.report
     );
-    assert_backend(backend, &report);
+    assert_refused(backend, probed.terminate);
+    assert_backend(backend, &probed.report);
 }
 
 #[cfg(windows)]
@@ -320,27 +370,53 @@ fn detached_reaches_the_child_via_async_executable() {
 #[cfg(windows)]
 #[skuld::test]
 fn a_child_given_a_process_group_is_sent_the_break_via_sync_argv() {
-    assert_group(Backend::SyncArgv);
+    assert_group(Backend::SyncArgv, Intent::Group);
 }
 
 #[cfg(windows)]
 #[skuld::test]
 fn a_child_given_a_process_group_is_sent_the_break_via_sync_executable() {
-    assert_group(Backend::SyncExecutable);
+    assert_group(Backend::SyncExecutable, Intent::Group);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
 fn a_child_given_a_process_group_is_sent_the_break_via_async_argv() {
-    assert_group(Backend::AsyncArgv);
+    assert_group(Backend::AsyncArgv, Intent::Group);
 }
 
 #[cfg(windows)]
 #[cfg(feature = "tokio")]
 #[skuld::test]
 fn a_child_given_a_process_group_is_sent_the_break_via_async_executable() {
-    assert_group(Backend::AsyncExecutable);
+    assert_group(Backend::AsyncExecutable, Intent::Group);
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_by_default_via_sync_argv() {
+    assert_group(Backend::SyncArgv, Intent::Contained);
+}
+
+#[cfg(windows)]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_by_default_via_sync_executable() {
+    assert_group(Backend::SyncExecutable, Intent::Contained);
+}
+
+#[cfg(windows)]
+#[cfg(feature = "tokio")]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_by_default_via_async_argv() {
+    assert_group(Backend::AsyncArgv, Intent::Contained);
+}
+
+#[cfg(windows)]
+#[cfg(feature = "tokio")]
+#[skuld::test]
+fn a_contained_child_leads_a_process_group_by_default_via_async_executable() {
+    assert_group(Backend::AsyncExecutable, Intent::Contained);
 }
 
 #[cfg(windows)]

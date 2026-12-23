@@ -82,7 +82,7 @@ fn a_root_the_kills_listing_could_not_pin_is_not_reached_and_not_unobserved() {
     let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
 
     assert!(
-        matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+        matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
         "the kill landed: {sent:?}"
     );
     assert_eq!(
@@ -115,7 +115,7 @@ fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf(
         let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
 
         assert!(
-            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
             "the kill landed: {sent:?}"
         );
         assert_eq!(
@@ -156,7 +156,7 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
         let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
 
         assert!(
-            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
             "the kill landed: {sent:?}"
         );
         assert_eq!(wait.root_reach(), reach, "errno {errno}");
@@ -165,7 +165,7 @@ fn the_leafs_kill_reached_a_hidden_root_and_names_a_root_it_cannot_place() {
 
         let (sent, wait) = Contains::send_kill(&leaf, Some(&root)).split();
         assert!(
-            matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+            matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
             "the send landed: {sent:?}"
         );
         assert_eq!(wait.root_reach(), reach, "send only, errno {errno}");
@@ -194,7 +194,7 @@ fn the_leafs_kill_reached_a_root_reaped_by_another() {
     let (sent, wait) = Contains::kill(&leaf, Some(&root)).split();
 
     assert!(
-        matches!(sent, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
+        matches!(sent.outcome, crate::containment::dispatch::TreeKillOutcome::Ran(Ok(()))),
         "the kill landed: {sent:?}"
     );
     assert_eq!(

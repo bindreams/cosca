@@ -113,7 +113,7 @@ pub(crate) fn proc_names(
     let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
         Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
-        Ok(ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
+        Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
         Ok(ReadOutcome::Refused(refusal)) => return Err(refusal.unsupported(format!("reading pid {pid}'s cgroup"))),
         Err(unreadable) => return Err(Error::Io(unreadable.into_io())),
     };
@@ -817,8 +817,8 @@ struct Probe {
     child: OwnedChild,
     /// The parent's end of the one socket between them. The child reports on it whether it is
     /// dumpable and its parent-death signal, a byte each; its end closes when it exits. The child
-    /// exits by itself once it reads a byte from it, or once it closes, so a failed kill still ends
-    /// it ([`release_probe`]). `None` once the probe is ended.
+    /// exits by itself once it reads a byte from it ([`release_probe`]), or once it closes. `None`
+    /// once the probe is ended.
     channel: Option<std::os::unix::net::UnixStream>,
 }
 
@@ -828,7 +828,7 @@ impl Probe {
         self.channel.as_ref().expect("a probe is not ended while it is read")
     }
 
-    /// Kills the child, releases it and reaps it (see [`kill_and_reap`]).
+    /// Ends the child and reaps it (see [`kill_and_reap`]).
     fn end(mut self) -> io::Result<ProbeEnd> {
         let channel = self.channel.take().expect("a probe is ended once");
         kill_and_reap(self.pid, &self.child, channel)
@@ -1085,11 +1085,12 @@ pub(crate) enum ProbeEnd {
     Elsewhere,
 }
 
-/// Kills the probe's `child` (`pid`), releases it ([`release_probe`]) and reaps it; no probe process
-/// is left unless the reap itself fails. A kill that finds the child already dead or reaped is
-/// logged, and is not a failure, nor is a reap that finds it collected elsewhere; any other failure
-/// of the kill is a `warn`, and the release ends the child. The reap waits for ever: the child is
-/// ours, killed or released, so it exits.
+/// Kills the probe's `child` (`pid`), closes `channel` and reaps the child; no probe process is left
+/// unless the reap itself fails. A kill that finds the child already dead or reaped is logged, and is
+/// not a failure, nor is a reap that finds it collected elsewhere. Any other failure of the kill (a
+/// policy that filters the signal call) is a `warn`, and only then is the child released
+/// ([`release_probe`]): the kill ends even a stopped child, which cannot read, and the byte ends one
+/// that cannot be killed. The reap waits for ever: the child is ours, killed or released, so it exits.
 fn kill_and_reap(
     pid: libc::pid_t,
     child: &OwnedChild,
@@ -1100,21 +1101,24 @@ fn kill_and_reap(
         Ok(Sent::Gone) => log::debug!(
             "containment::cgroup: the placement probe's child {pid} had already exited, or was reaped by another reaper in this process, when it was to be killed"
         ),
-        Err(e) => log::warn!(
-            "containment::cgroup: the kill of the placement probe's child {pid} failed ({report}); it is released to exit by itself",
-            report = crate::error::Report(&e)
-        ),
+        Err(e) => {
+            log::warn!(
+                "containment::cgroup: the kill of the placement probe's child {pid} failed ({report}); it is released to exit by itself",
+                report = crate::error::Report(&e)
+            );
+            release_probe(pid, &channel);
+        }
     }
-    release_probe(pid, channel);
+    drop(channel);
     reap_through(pid, child)
 }
 
-/// Sends the probe's child `pid` its release byte and closes `channel`. Unlike the close, the byte
+/// Sends the probe's child `pid` its release byte on `channel`. Unlike the channel's close, the byte
 /// ends the child even if a process forked meanwhile holds a copy of `channel`. `MSG_NOSIGNAL`: a
 /// child already gone answers `EPIPE`, not `SIGPIPE`.
-fn release_probe(pid: libc::pid_t, channel: std::os::unix::net::UnixStream) {
+fn release_probe(pid: libc::pid_t, channel: &std::os::unix::net::UnixStream) {
     let sent = loop {
-        match rustix::net::send(&channel, &[0], rustix::net::SendFlags::NOSIGNAL) {
+        match rustix::net::send(channel, &[0], rustix::net::SendFlags::NOSIGNAL) {
             Err(rustix::io::Errno::INTR) => continue,
             other => break other,
         }
@@ -1366,7 +1370,7 @@ fn read_cgroup(
 
     match crate::identity::pid_file::read(&**kernel, proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes).map(drop).map_err(Unreadable::Probe),
-        Ok(ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
+        Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => Err(Unreadable::Hidden(e)),
         Ok(ReadOutcome::Exited(e)) => Err(Unreadable::Probe(e)),
         Ok(ReadOutcome::Refused(refusal)) => Err(Unreadable::Refused(refusal)),
         Err(unreadable) => Err(Unreadable::Read(unreadable)),

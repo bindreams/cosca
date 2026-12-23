@@ -14,6 +14,8 @@ pub(crate) mod kernel;
 pub(crate) mod pid_file;
 #[path = "linux/proc_read.rs"]
 pub(crate) mod proc_read;
+#[path = "linux/proc_scan.rs"]
+pub(crate) mod proc_scan;
 #[path = "linux/proc_view.rs"]
 pub(crate) mod proc_view;
 #[path = "linux/prove.rs"]
@@ -116,7 +118,7 @@ fn resolve_read(
 
     let (resolved, cause) = match read {
         Ok(ReadOutcome::Read(bytes)) => return (Resolved::Found(bytes), UnknownCause::default()),
-        Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => (
+        Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => (
             resolve_unreadable(kernel, pid, crate::error::Report(&e)),
             UnknownCause::default(),
         ),
@@ -338,6 +340,26 @@ fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
 /// The identity of `pid`: its pidfd's inode on pidfs, else its `starttime` ticks, of the task
 /// [`labelled_stat`] shows the `stat` is of; and what made it `Unknown`, when the read knows.
 pub(super) fn of(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
+    of_looked(kernel, pid, look)
+}
+
+/// [`of`] for the process that has, or had, the number `pid`: `Gone` also once a thread that leads no
+/// group has it. Which it is comes from the open the key is of, so it needs no read of its own.
+pub(super) fn of_process(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<Key>, UnknownCause) {
+    of_looked(kernel, pid, |kernel, pid| match open(kernel, pid) {
+        // The first open found no group leader, so no process had the number then, whatever the retry opened.
+        Ok(prove::Opened { thread: Some(_), .. }) | Err(NoPidfd::Thread) => Look::Gone,
+        Ok(opened) => look_at(kernel, opened.fd.as_fd()),
+        Err(refused) => refused.into(),
+    })
+}
+
+/// [`of`], from what `look` says of `pid`, asked again when the pid changed hands.
+fn of_looked(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    look: impl Fn(&dyn Kernel, RawPid) -> Look,
+) -> (Resolved<Key>, UnknownCause) {
     loop {
         match look(kernel, pid) {
             Look::Ticks(task) => {

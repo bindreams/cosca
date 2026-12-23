@@ -12,11 +12,12 @@ use zeroize::Zeroize;
 use super::pkexec::{Pkexec, PkexecVersion};
 use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
-use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege, Secret};
+use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
 use crate::command::{Command, CommandInput, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
 use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio};
+use crate::Secret;
 
 /// A valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`, ASCII only. A name
 /// with a comma / `=` / non-ASCII byte has no lossless place in `--preserve-env`'s
@@ -193,6 +194,10 @@ pub(crate) fn build_shim_argv(
     env: &[(OsString, OsString)],
 ) -> Result<Vec<OsString>, Error> {
     debug_assert!(Path::new(shim_exe).is_absolute(), "shim_exe must be absolute");
+    debug_assert!(
+        shim.search_path.is_none() || backend == Backend::Pkexec,
+        "a search path is sent only under pkexec, not {backend:?}"
+    );
     if env.iter().any(|(k, _)| k == crate::role::HELPER_ENV) {
         return Err(Error::Unsupported {
             op: "forwarding an env var across the elevation shim".into(),
@@ -806,6 +811,7 @@ pub(crate) fn rewrite_with(
             let derived = cmd.derive_for_elevation(
                 input,
                 env_ops,
+                cmd.cwd().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::AlreadyElevated,
                     stripped_env: stripped,
@@ -869,6 +875,7 @@ pub(crate) fn rewrite_with(
             let mut derived = cmd.derive_for_elevation(
                 CommandInput::Argv(argv),
                 new_ops,
+                cmd.cwd().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::Wrapped(backend),
                     stripped_env: stripped,

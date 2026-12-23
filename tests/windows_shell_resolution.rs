@@ -12,7 +12,7 @@
 //! a helper could not be written, or a launch this probe waited on left no self-report behind. An
 //! inconclusive run is now a hard failure everywhere it is genuinely inconclusive. That handoff
 //! (`LaunchOutcome::LaunchedNoHandle`) is NOT inconclusive at all: `SEE_MASK_NOASYNC` is always set
-//! on every call (see `harness::shell_execute_in_apartment`'s doc), so `ShellExecuteExW` does not
+//! on every call (see `harness::launch_and_wait`'s doc), so `ShellExecuteExW` does not
 //! return until the shell has finished invoking whatever it handed `lpFile` off to — a synchronous,
 //! measured fact, not a race. For an EXTENSIONLESS `lpFile` it is itself the measured answer —
 //! `ShellExecuteEx` never runs an extensionless file as a program, existing or not, so getting no
@@ -42,7 +42,7 @@
 //! depend on `SEE_MASK_NOASYNC` (the hang was first observed with that flag always set, before this
 //! file ever dropped it for any call, so setting it unconditionally again is not expected by itself
 //! to fix the hang), and — contrary to an earlier hypothesis — NOT explained by a missing COM
-//! apartment: initializing one before every `ShellExecuteExW` call (`harness::shell_execute_with`)
+//! apartment: initializing one before every `ShellExecuteExW` call (`harness::shell_execute`)
 //! did not stop a later run from hanging on both architectures at once. One candidate was that a
 //! leftover `OpenWith.exe` instance from one of the three probes below that hand `ShellExecuteExW`
 //! an EXISTING extensionless target blocks a LATER `ShellExecuteExW` call — possibly one belonging
@@ -57,9 +57,8 @@
 //! was present exactly when the theory says it should have blocked the next call, and it did not.
 //! Running each probe as its own OS process isolates the TEST PROCESS, not OS-level shell/handler
 //! state, so this was never going to rule the theory in or out on its own; this run is evidence
-//! against it. Every such call site still bounds the whole call, via `harness::shell_execute_bounded`
-//! and `harness::SHELL_EXECUTE_BOUND` — see their docs — as a failure surface, not a synchronisation
-//! device: hitting that bound is always a FAILURE to measure, never a passing answer. Whether to
+//! against it. `harness::SHELL_EXECUTE_BOUND` bounds every call as a failure surface, not a
+//! synchronisation device: hitting that bound is always a FAILURE to measure, never a passing answer. Whether to
 //! keep these three probes at all, if the hang persists under this change too, is the repo owner's
 //! call.
 //!

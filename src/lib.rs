@@ -158,9 +158,13 @@
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
 //!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
-//!   apart. What is sent, and what a refusal returns (`Io` is [`Error::Io`](error::Error::Io) with
-//!   the errno, a [`Child`]'s `terminate` returning it inside a [`StopError`](stop::StopError);
-//!   `Unkillable` is [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
+//!   apart. A spawn that fails before its program runs, and whose kill of its child is refused with
+//!   any errno, returns its error and warns with the child's pid. The child never runs the program:
+//!   a suspended spawn's ends at the latest when this process does, any other is ending already.
+//!   Once ended it can stay a zombie until this process exits. What is sent, and what a
+//!   refusal returns (`Io` is [`Error::Io`](error::Error::Io) with the errno, a [`Child`]'s
+//!   `terminate` returning it inside a [`StopError`](stop::StopError); `Unkillable` is
+//!   [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
 //!
 //!   | Call and child | Sent | A refusal returns |
 //!   |---|---|---|
@@ -299,6 +303,8 @@ pub mod containment;
 pub mod elevation;
 pub mod error;
 mod graceful;
+#[cfg(target_os = "linux")]
+pub mod holders;
 pub mod identity;
 pub mod quote;
 pub mod stdio;
@@ -309,7 +315,7 @@ pub use containment::{ContainMode, Containment};
 #[doc(hidden)]
 #[cfg(unix)]
 pub use elevation::shim::{Gate, Inject, ShimTestHooks};
-pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege, Secret};
+pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
 #[cfg(unix)]
 pub use signal::Signal;
 pub use stdio::{Fd, Stdio};
@@ -335,6 +341,9 @@ pub use child::{Child, SuspendMode, SuspendedChild, Suspension, Unreaped};
 mod pipe;
 pub use pipe::{PipeReader, PipeWriter};
 
+mod secret;
+pub use secret::Secret;
+
 // Lets files of `tests/common` that name `cosca::` (`locked.rs`, `raw_spawn.rs`) compile into the lib's tests.
 #[cfg(test)]
 extern crate self as cosca;
@@ -358,6 +367,9 @@ mod signal;
 
 #[cfg(test)]
 mod log_capture;
+
+#[cfg(test)]
+mod test_alloc;
 
 #[cfg(test)]
 mod graceful_hooks;
@@ -491,6 +503,11 @@ mod shim_env_hooks;
 #[cfg(all(test, windows))]
 #[path = "../testbin/proxy_fixture.rs"]
 mod proxy_fixture;
+
+/// Shared with the testbins; the proxy's tests use it.
+#[cfg(all(test, windows))]
+#[path = "../testbin/ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
 
 #[cfg(test)]
 fn main() {

@@ -333,14 +333,13 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace-wait watches depends on the mechanism.** On one with a drain edge
+    /// ([`CgroupV2`](crate::Containment::CgroupV2), [`JobObject`](crate::Containment::JobObject),
+    /// [`FdMarker`](crate::Containment::FdMarker)), the wait watches the *entire tree* drain. The hard sweep
+    /// below is skipped only when a `CgroupV2` or `JobObject` tree drains within `grace`: an `FdMarker` drain
+    /// is advisory, so its sweep always runs. On every other mechanism (`ProcessGroup`, `Session`, `TreeWalk`)
+    /// there is no kernel edge to observe descendants draining, so the wait watches the **root only** and the
+    /// sweep always runs afterward regardless of what it saw.
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a

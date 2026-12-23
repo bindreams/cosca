@@ -1,6 +1,6 @@
 //! The private directory that holds the shim's socket: a directory made `0700` (whatever the
-//! umask says) with a random name in a temp directory no other user can tamper with, removed
-//! through file descriptors.
+//! umask says) with a random name in a temp directory that is checked for other users' rights over it,
+//! removed through file descriptors. On macOS the check can miss an ACL: see [`DirFacts::read_fd`].
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -27,7 +27,7 @@ pub(crate) enum PrivateDirError {
     #[error("the temp directory {} could not be resolved or read", path.display())]
     Tmpdir { path: PathBuf, source: io::Error },
     #[error(
-        "the temp directory {} is not safe: {} lets another user rename entries on the way to it",
+        "the temp directory {} is not safe: {} lets another user change its entries, or delete or rename it",
         tmpdir.display(), offender.display()
     )]
     Unsafe { tmpdir: PathBuf, offender: PathBuf },
@@ -202,7 +202,8 @@ impl PrivateDir {
             Mode::empty(),
         )
         .map_err(|e| tmp_err(io_err(e)))?;
-        // By descriptor, so a rename cannot swap what was checked (the ACL is still read by path).
+        // By descriptor, so a rename cannot swap what was checked, except the ACL: it is read by path, so it
+        // may be another directory's if one was swapped in.
         // A local temp directory under a network root is fine: no ancestor's filesystem is checked.
         let st = fstat(&parent).map_err(|e| tmp_err(io_err(e)))?;
         let facts = DirFacts::read_fd(parent.as_fd(), &real, &st, euid, over).map_err(tmp_err)?;

@@ -1,11 +1,12 @@
 # Sourced by a lane command (`devvm/README.md`) before it runs tests, so the lane sees what a CI lane sees.
 #
 # The groups that are off by default are off here as in CI: `.github/test-group-defaults.env`, which the CI jobs apply
-# to their environment; a lane turns on its own. Then the groups whose kernel feature this guest's kernel lacks are
-# turned off too, and the script says which. The floors are those of `src/test_groups.rs`; at or above one the
-# variable stays unset and the group runs. `COSCA_LANE_FLOOR_VARS` lists, comma-separated, the kernel-floor
-# variables this script turned off or may turn off, for `sudo --preserve-env`. A root lane's `sudo` drops the
-# default-off groups as CI's does; the lane script sets the groups it runs.
+# to their environment; a lane turns on its own. Then the groups whose kernel feature is newer than this guest's kernel
+# are turned off too, and the script says which. This script goes by the kernel's release number, as the switch is set
+# before the suite runs; the suite itself asks the kernel and fails a group that is on without its feature. The floors
+# are those of `src/test_groups.rs`; at or above one the variable stays unset and the group runs. `COSCA_LANE_FLOOR_VARS` lists, comma-separated, the kernel-floor variables this script turned off or
+# may turn off, for `sudo --preserve-env`. A root lane's `sudo` drops the default-off groups as CI's does; the lane
+# script sets the groups it runs.
 # The caller's shell keeps its allexport setting and gains no variables besides the exports.
 cosca_lane_env() {
     local allexport=off kernel release pair floor group vars=
@@ -26,8 +27,9 @@ cosca_lane_env() {
         group="${pair#* }"
         vars+="${vars:+,}$group"
         if [ "$(printf '%s\n%s\n' "$floor" "$release" | sort -V | head -n1)" != "$floor" ]; then
+            # Overwrites a value the caller set before sourcing.
             export "$group=0"
-            echo "$group=0: the kernel is older than $floor"
+            echo "$group=0: the kernel is older than $floor; export $group=1 after this to run it anyway"
         fi
     done
     export COSCA_LANE_FLOOR_VARS="$vars"

@@ -97,27 +97,23 @@ mod macos {
     use crate::identity::{FakeKernel, HostKernel, Kernel as _, UniqRead};
     use crate::os_process::child::ExitRecord;
     use crate::signal::Sig;
-    use crate::test_child::{run_fixture_output_within, step, watchdog};
+    use crate::test_child::{run_fixture_output_within, step};
     use crate::test_groups::{tracer_group, Group};
     use crate::test_support::tracer::{attach_settled, debugger_signed_copy, settled_stop, AttachError};
 
     const MARKER: &str = "COSCA_TESTCFG_SHARED_TRACER";
 
-    /// The failure bound of the driver's wait for its fixture, which aborts from its own
-    /// [`BOUND`] watchdog well before.
-    const DRIVER_BOUND: Duration = Duration::from_secs(12);
-
-    /// The fixture's own failure bound.
-    const BOUND: Duration = Duration::from_secs(8);
+    /// The failure bound of the driver's wait for its fixture.
+    const BOUND: Duration = Duration::from_secs(12);
 
     /// Run `fixture` in a re-exec of a debugger-entitled copy of this binary.
     pub(super) fn run_signed(fixture: &str) {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = debugger_signed_copy(dir.path());
-        match run_fixture_output_within(fixture, MARKER, &exe, DRIVER_BOUND) {
+        match run_fixture_output_within(fixture, MARKER, &exe, BOUND) {
             Ok(output) => crate::test_child::assert_fixture_passed(fixture, &output),
             Err(output) => panic!(
-                "fixture {fixture} was still running after {DRIVER_BOUND:?}, so it was killed:\n{}\n{}",
+                "fixture {fixture} was still running after {BOUND:?}, so it was killed:\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             ),
@@ -153,6 +149,7 @@ mod macos {
     /// until `PT_KILL`.
     fn kill_stopped(blocker: &Blocker) {
         let pid = blocker.pid;
+        step("kill");
         blocker.owned.signal(Sig::Kill).expect("kill");
         let stopped = settled_stop(pid);
         assert!(
@@ -186,7 +183,6 @@ mod macos {
                 Group
             ));
         }
-        let _dog = watchdog("try_wait on a stopped tracee", BOUND);
         step("spawn");
         let b = Blocker::spawn();
         attach_and_confirm_stop(&b);
@@ -197,7 +193,9 @@ mod macos {
         );
         assert!(matches!(b.owned.lock().state, State::N));
         kill_stopped(&b);
+        step("wait");
         assert_killed(wait_status(&b.owned));
+        step("drop");
     }
 
     /// A child this process traces is reaped fully by the end of its handle: XNU needs two reaps,
@@ -214,7 +212,6 @@ mod macos {
                 Group
             ));
         }
-        let _dog = watchdog("reaped fully", BOUND);
         step("spawn");
         let b = Blocker::spawn();
         attach_and_confirm_stop(&b);
@@ -251,13 +248,13 @@ mod macos {
             ));
         }
         crate::log_capture::install();
-        let _dog = watchdog("failed start read", BOUND);
         step("spawn");
         let (b, kernel) = Blocker::spawn_over(|_, _| FakeKernel::over(&HostKernel));
         attach_and_confirm_stop(&b);
         let marker = format!("second reap of pid {}", b.pid);
         let mark = crate::log_capture::mark();
         kill_stopped(&b);
+        step("wait");
         assert_killed(wait_status(&b.owned));
         assert!(
             matches!(b.owned.lock().state, State::Exited(ExitRecord::Status(_))),
@@ -272,6 +269,7 @@ mod macos {
         // the second reap's, which is refused.
         kernel.state_unique_info(b.pid, HostKernel.unique_info(b.pid));
         kernel.state_unique_info(b.pid, UniqRead::Refused(libc::EPERM));
+        step("drop");
         drop(b);
         assert_eq!(crate::log_capture::levels_since(mark, &marker), vec![log::Level::Warn]);
     }

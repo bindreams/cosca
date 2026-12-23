@@ -404,7 +404,7 @@ pub(crate) use call::{SkipCall, SkippedKill};
 #[cfg(unix)]
 mod call {
     use super::{Skip, Why};
-    use crate::containment::dispatch::{Keeping, SettleOutcome, Settled, TreeKillOutcome};
+    use crate::containment::dispatch::{Keeping, KillReport, SettleOutcome, Settled, TreeKillOutcome};
     use crate::containment::Tree;
     use crate::error::Error;
     use crate::signal::{Sent, Sig};
@@ -749,7 +749,7 @@ mod call {
         /// `skip` is their signal), after the grace: `kill` is the kill of any holder left, the
         /// mechanism's own with the same root. One `warn` names what was skipped. The kill's error, or
         /// `Unassessable`, with the signal's failure and the refusal's reason below its variant.
-        pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: TreeKillOutcome) -> Settled<Error> {
+        pub(crate) fn holders_settled(&self, tree: &Tree, skip: Skip, kill: impl Into<KillReport>) -> Settled<Error> {
             let Settled {
                 answer: settled,
                 killed_again,

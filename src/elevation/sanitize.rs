@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 
-/// Loader/injection footguns that would otherwise be re-injected past `ld.so`'s
-/// setuid scrub (defense-in-depth for sudo's `--preserve-env`). Prefix families are matched in [`is_denied`].
+/// Loader and interpreter variables that a caller's forward list would carry past the backend's own
+/// scrub (sudo's `--preserve-env` skips its `env_reset`). Prefix families are matched in [`is_denied`].
 pub(crate) const DEFAULT_DENYLIST: &[&str] = &[
     "IFS",
     "BASH_ENV",

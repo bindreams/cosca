@@ -224,3 +224,13 @@ fn an_elevated_argv0_program_is_passed_as_written() {
     );
     assert_eq!(rw.derived.cwd(), Some(Path::new("/work")));
 }
+
+/// An already-root caller's program runs in `current_dir`, as an unelevated one does.
+///
+/// Mutant: the `RunAsIs` arm derives its command without the caller's directory.
+#[skuld::test]
+fn an_already_elevated_program_runs_in_the_current_dir() {
+    let mut c = argv0_tool(Some("/work"));
+    let rw = rewrite_on(&mut c, &elevated_sudo_host()).expect("rewrite");
+    assert_eq!(rw.derived.cwd(), Some(Path::new("/work")));
+}

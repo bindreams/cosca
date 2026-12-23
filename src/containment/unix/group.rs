@@ -166,7 +166,9 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
             // foreign-uid member of `pgid` itself, hidden by `hidepid`) is documented on
             // `Child::kill_tree`.
             Ok(
-                crate::identity::pid_file::ReadOutcome::Exited(e) | crate::identity::pid_file::ReadOutcome::Hidden(e),
+                crate::identity::pid_file::ReadOutcome::Exited(e)
+                | crate::identity::pid_file::ReadOutcome::Missing(e)
+                | crate::identity::pid_file::ReadOutcome::Hidden(e),
             ) => {
                 log::debug!(
                     "containment::unix::group::members: /proc/{pid}/stat unreadable ({report}); excluding it",

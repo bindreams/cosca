@@ -328,8 +328,8 @@ fn gui_root_command(cmd: &mut crate::Command, addr: &str) {
     cmd.contain();
 }
 
-/// The grandchild a root member started: its control socket, which keeps it running while held,
-/// its identity and a handle on its process.
+/// The grandchild a root member started: its control socket, which keeps it running while held, its
+/// identity and a handle on its process.
 pub(crate) struct Grandchild {
     pub(crate) sock: TcpStream,
     pub(crate) exit: ExitWatch,
@@ -500,7 +500,7 @@ pub(crate) fn drive_reporter(test: &str, addr_env: &str, configure: impl FnOnce(
 }
 
 /// [`drive_reporter`] for a reporter started on the desktop `desktop` of this process's window station
-/// ([`Desktop`](super::desktop::Desktop)), so a window it or its members open is not on the screen.
+/// ([`Desktop`](super::desktop::Desktop), which says what stays off the screen).
 /// [`Command`](crate::Command) has no desktop setter and production code does not grow one for a test, so
 /// the reporter is started with `CreateProcessW`.
 pub(crate) fn drive_reporter_on_desktop(test: &str, addr_env: &str, desktop: &str) {
@@ -547,24 +547,15 @@ pub(crate) fn in_our_console(pid: u32) -> Option<bool> {
     crate::stop::proxy::console::console_holds(pid).ok()
 }
 
-/// A handle on a process that can wait for its exit and read its exit code. Dropping it terminates
-/// the process if it still runs: the open handle pins the pid, so that reaches no other process.
+/// A handle on a process that can wait for its exit and read its exit code.
 pub(crate) struct ExitWatch(windows::Win32::Foundation::HANDLE);
 
 impl ExitWatch {
     fn open(pid: u32) -> ExitWatch {
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        };
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
         // SAFETY: plain Win32 call; `Drop` closes the handle.
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                false,
-                pid,
-            )
-        }
-        .unwrap_or_else(|e| panic!("OpenProcess({pid}): {e}"));
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .unwrap_or_else(|e| panic!("OpenProcess({pid}): {e}"));
         ExitWatch(handle)
     }
 
@@ -585,10 +576,6 @@ impl ExitWatch {
 impl Drop for ExitWatch {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::TerminateProcess;
-        // SAFETY: `self.0` is a live handle this struct owns; an exited process makes this fail
-        // harmlessly.
-        _ = unsafe { TerminateProcess(self.0, 1) };
         // SAFETY: closes the handle `open` returned.
         let closed = unsafe { CloseHandle(self.0) };
         debug_assert!(closed.is_ok(), "CloseHandle: {closed:?}");
