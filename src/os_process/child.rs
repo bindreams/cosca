@@ -27,13 +27,13 @@ pub(crate) trait OsChild: OsProcess {
     fn pid(&self) -> Option<u32>;
 
     /// What a kill through this handle may be refused for, as whatever built the handle knows it.
-    /// A teardown's contract with its caller reads it.
+    /// A teardown's contract reads it.
     fn kill_refusal(&self) -> KillRefusal;
 
     /// Whether a wait or a look on this handle may fail, as whatever built the handle knows it. `true`
     /// on Linux and macOS, where the kernel can refuse the call on a good descriptor (`poll` answers
     /// `EINVAL` at an `RLIMIT_NOFILE` of 0); `false` for a Windows handle holding `SYNCHRONIZE`. A
-    /// teardown's contract with its caller reads it.
+    /// teardown's contract reads it.
     fn wait_may_fail(&self) -> bool;
 
     /// The kernel this child was built with, which every read of it asks: the one place a read by the
@@ -83,18 +83,15 @@ pub(crate) enum KillRefusal {
     /// (`Termination::Exited`).
     Never,
     /// For want of permission alone ([`PermissionDenied`](std::io::ErrorKind::PermissionDenied)): a
-    /// Linux pidfd (`EPERM`), a Windows handle that lacks `PROCESS_TERMINATE`.
+    /// Windows handle that lacks `PROCESS_TERMINATE`.
     #[cfg_attr(
-        target_os = "macos",
-        allow(dead_code, reason = "a macOS kill is refused for any reason: `Any`")
+        not(windows),
+        allow(dead_code, reason = "a Unix kill is refused for any reason: `Any`")
     )]
     Permission,
-    /// For any reason: macOS checks a kill by reading the process's unique id first, and the kernel
-    /// can refuse that read with any errno, besides the `EPERM` of the signal itself.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        allow(dead_code, reason = "only a macOS kill is checked by an identity read")
-    )]
+    /// For any reason. On Linux the kernel refuses a signal with `EPERM`, and a seccomp filter or a
+    /// security module picks its own errno. macOS checks a kill by reading the process's unique id first,
+    /// and the kernel can refuse that read with any errno, besides the `EPERM` of the signal itself.
     Any,
 }
 

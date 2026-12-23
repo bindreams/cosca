@@ -24,7 +24,7 @@ use std::time::Duration;
 use super::held_teardown::{self, HeldTeardown};
 use super::{attach_or_fault, resolve_identity, Diagnosis, SpawnFailure};
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Past, RootKill};
+use crate::child::owned::teardown::{Disposition, RootKill};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
@@ -136,7 +136,6 @@ fn sweep_and_tear_down(
     let torn = held_teardown::tear_down_failed_spawn_between(
         owned,
         id,
-        Past::Unknown,
         Disposition::HandBack,
         policy,
         &mut why,

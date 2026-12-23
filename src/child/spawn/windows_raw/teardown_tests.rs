@@ -21,7 +21,7 @@ use super::proc::{create_process, without_error_box};
 use crate::child::drop_teardown::Torn;
 use crate::child::lifecycle::Wording;
 use crate::child::owned::owned_tests::teardown_lines::{HANDED_BACK, LEFT};
-use crate::child::owned::teardown::{Disposition, Kill, Past};
+use crate::child::owned::teardown::{Disposition, Kill};
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -166,20 +166,18 @@ fn handle_over(
 /// Both ways a caller disposes of a child its failed spawn's teardown could not collect.
 const DISPOSITIONS: [Disposition; 2] = [Disposition::Leave, Disposition::HandBack];
 
-/// A failed spawn's teardown of `child`, as a caller that knows `past` of its handle and disposes of
-/// an uncollected child as `disposition` says, with the wait for a killed child warning past
-/// `warn_after`; its fate, and the child if it was handed back.
+/// A failed spawn's teardown of `child`, as a caller that disposes of an uncollected child as
+/// `disposition` says, with the wait for a killed child warning past `warn_after`; its
+/// fate, and the child if it was handed back.
 fn after_a_failed_spawn(
     child: OwnedChild,
     id: Option<ProcessId>,
-    past: Past,
     disposition: Disposition,
     warn_after: Option<Duration>,
 ) -> (ChildFate, Option<crate::Unreaped>) {
     let torn = tear_down_failed_spawn(
         child,
         id,
-        past,
         disposition,
         SpawnPolicy {
             teardown_warn_after: warn_after,
@@ -206,13 +204,7 @@ fn a_failed_spawn_teardown_of_an_exited_child_with_warnings_on_does_not_warn() {
 
         crate::log_capture::install();
         let mark = crate::log_capture::mark();
-        let (fate, unreaped) = after_a_failed_spawn(
-            child,
-            Some(id),
-            Past::Unknown,
-            disposition,
-            Some(Duration::from_secs(1)),
-        );
+        let (fate, unreaped) = after_a_failed_spawn(child, Some(id), disposition, Some(Duration::from_secs(1)));
 
         assert_eq!(fate, ChildFate::Reaped, "{disposition:?}");
         assert!(
@@ -240,7 +232,7 @@ fn a_failed_spawn_teardown_of_a_running_child_with_warnings_on_warns_once_naming
         let mark = crate::log_capture::mark();
         // Ends the process once the wait blocks, which is after the look.
         let _end = crate::wait::block_probe::on_blocking(owner.end_with_code_zero());
-        let (fate, unreaped) = after_a_failed_spawn(child, None, Past::Unknown, disposition, Some(Duration::ZERO));
+        let (fate, unreaped) = after_a_failed_spawn(child, None, disposition, Some(Duration::ZERO));
 
         assert!(
             kernel.all_rows_taken(),
@@ -281,7 +273,7 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_is_running_and_does_not_wait(
     // hanging.
     crate::wait::block_probe::take();
     let _end = crate::wait::block_probe::on_blocking(owner.end_with_code_zero());
-    let (fate, unreaped) = after_a_failed_spawn(child, Some(id), Past::Unknown, Disposition::Leave, None);
+    let (fate, unreaped) = after_a_failed_spawn(child, Some(id), Disposition::Leave, None);
     assert!(unreaped.is_none(), "a teardown that leaves its child hands none back");
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     assert_eq!(fake.looks(), 1, "one look, and no wait");
@@ -321,7 +313,7 @@ fn a_failed_spawn_teardown_with_a_failed_terminate_of_an_exited_child_is_reaped_
             ))])
             .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
         let (child, fake) = owned(fake);
-        let (fate, unreaped) = after_a_failed_spawn(child, Some(id), Past::Unknown, disposition, None);
+        let (fate, unreaped) = after_a_failed_spawn(child, Some(id), disposition, None);
         assert_eq!(fate, ChildFate::Reaped, "{disposition:?}");
         assert!(
             unreaped.is_none(),
@@ -356,7 +348,7 @@ fn a_failed_spawn_teardown_with_a_delivered_terminate_and_a_failed_wait_is_kille
         );
         crate::log_capture::install();
         let mark = crate::log_capture::mark();
-        let (fate, unreaped) = after_a_failed_spawn(child, None, Past::Unknown, disposition, None);
+        let (fate, unreaped) = after_a_failed_spawn(child, None, disposition, None);
         assert_eq!(fate, ChildFate::Killed, "{disposition:?}");
         assert_eq!(
             unreaped.is_some(),
@@ -403,7 +395,7 @@ fn a_failed_wait_on_a_createprocess_handle_breaks_the_contract() {
     let owner = Suspended::spawn();
     let (child, _fake) = owned(real(owner.duplicate(), owner.pid).reaps([ReapAnswer::Err(KIND)]));
     crate::log_capture::install();
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
+    after_a_failed_spawn(child, None, Disposition::Leave, None);
 }
 
 // A UAC child that could not be tracked =====
@@ -581,7 +573,7 @@ fn a_kill_of_a_createprocess_handle_refused_for_permission_breaks_the_contract()
     let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let (child, _fake) = owned(real(owner.duplicate(), owner.pid).signals([Err(denied)]));
     crate::log_capture::install();
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
+    after_a_failed_spawn(child, None, Disposition::Leave, None);
 }
 
 /// The same for a UAC elevation's handle that was granted `PROCESS_TERMINATE`.
@@ -595,13 +587,13 @@ fn a_kill_of_a_uac_handle_granted_terminate_refused_for_permission_breaks_the_co
     let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let (child, _fake) = owned(uac(owner.duplicate(), owner.pid).signals([Err(denied)]));
     crate::log_capture::install();
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
+    after_a_failed_spawn(child, None, Disposition::Leave, None);
 }
 
 /// A kill of a handle that may be refused for permission (a UAC handle) is refused only for that: any
 /// other refusal breaks the contract. A fake answers the refusal.
 ///
-/// Mutants: `warn_teardown` does not read the refusal's kind; `Past::Unknown` waives the check of it.
+/// Mutant: `warn_teardown` does not read the refusal's kind.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "refused for a reason other than permission")]
@@ -615,27 +607,7 @@ fn a_kill_refused_for_another_reason_than_permission_breaks_the_contract() {
         ))])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::Other))]);
     let (child, _fake) = owned(fake);
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
-}
-
-/// What a handle may be refused for is its constructor's, not its caller's: one that can state nothing of
-/// the child excuses no refusal against the handle's allowance.
-///
-/// Mutant: `Past::Unknown` waives the check of a refusal against what the handle allows.
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "never refused")]
-fn a_failed_look_does_not_excuse_a_refusal_of_a_handle_that_is_never_refused() {
-    crate::log_capture::install();
-    let fake = FakeProcess::new([])
-        .with_kill_refusal(KillRefusal::Never)
-        .with_wait_may_fail(false)
-        .reaps([ReapAnswer::Exited(ExitRecord::Status(
-            std::process::ExitStatus::default(),
-        ))])
-        .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let (child, _fake) = owned(fake);
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
+    after_a_failed_spawn(child, None, Disposition::Leave, None);
 }
 
 /// A failed spawn that hands its child back, whose `TerminateProcess` is denied on a live child (a UAC
@@ -654,7 +626,7 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_hands_the_child_back() {
         Some(report(ElevatedVia::WindowsUac)),
     );
 
-    let (fate, unreaped) = after_a_failed_spawn(child, Some(id), Past::Unknown, Disposition::HandBack, None);
+    let (fate, unreaped) = after_a_failed_spawn(child, Some(id), Disposition::HandBack, None);
 
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     let unreaped = unreaped.expect("a refused kill under HandBack hands the child back");
@@ -669,11 +641,10 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_hands_the_child_back() {
 
 /// What failed in a failed spawn's teardown of `child` (a refused kill, a failed wait), as the
 /// `cleanup` of the error the spawn returns, with the child's fate and the child it handed back.
-fn failed_spawn_cleanup(child: OwnedChild, id: Option<ProcessId>, past: Past) -> crate::child::drop_teardown::Torn {
+fn failed_spawn_cleanup(child: OwnedChild, id: Option<ProcessId>) -> crate::child::drop_teardown::Torn {
     tear_down_failed_spawn(
         child,
         id,
-        past,
         Disposition::HandBack,
         SpawnPolicy::SYNC,
         &mut Diagnosis::default(),
@@ -697,7 +668,7 @@ fn a_failed_spawn_teardown_with_a_denied_terminate_reports_the_refusal_as_its_cl
         fate,
         unreaped,
         cleanup,
-    } = failed_spawn_cleanup(child, Some(id), Past::Unknown);
+    } = failed_spawn_cleanup(child, Some(id));
 
     assert_eq!(fate, ChildFate::Running { id: Some(id) });
     let cleanup = cleanup.expect("the refused kill is the teardown's failure");
@@ -734,7 +705,7 @@ fn a_failed_spawn_teardown_with_a_failed_wait_reports_the_wait_as_its_cleanup() 
         fate,
         unreaped,
         cleanup,
-    } = failed_spawn_cleanup(child, None, Past::Unknown);
+    } = failed_spawn_cleanup(child, None);
 
     assert_eq!(fate, ChildFate::Killed);
     let cleanup = cleanup.expect("the failed wait is the teardown's failure");
@@ -759,7 +730,7 @@ fn a_failed_spawn_teardown_that_failed_in_nothing_has_no_cleanup() {
         fate,
         unreaped,
         cleanup,
-    } = failed_spawn_cleanup(child, None, Past::Unknown);
+    } = failed_spawn_cleanup(child, None);
 
     assert_eq!(fate, ChildFate::Reaped);
     assert!(unreaped.is_none());

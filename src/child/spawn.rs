@@ -624,13 +624,7 @@ fn spawn_reported<S: Start>(
                     None => spawn_identity_error(other, cause),
                 };
                 drop(prepared);
-                let torn = held_teardown::tear_down_unexecuted(
-                    owned,
-                    None,
-                    crate::child::owned::teardown::Past::Unexecuted,
-                    policy,
-                    &mut why,
-                );
+                let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
