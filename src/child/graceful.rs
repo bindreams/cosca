@@ -333,14 +333,20 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace waits for depends on the mechanism** ([`containment`](Child::containment)). It ends
+    /// early once all of it has exited, and a member that ignores the signal uses the grace up.
+    ///
+    /// | Mechanism | The grace waits for | The sweep runs |
+    /// |---|---|---|
+    /// | cgroup v2, Windows Job Object | every member, as the kernel counts them | unless the tree drained in the grace |
+    /// | macOS fd marker, which is also what `TreeWalk` is there | every process that holds the marker: one that closed it is not waited for | always |
+    /// | `TreeWalk` on Linux | the root, then each member the call listed before its stop action ran | always |
+    /// | `TreeWalk` on Windows, `ProcessGroup`, `Session` | the root alone | always |
+    /// | a foreign [`Process`](crate::Process) (Unix) | the root, then each member the call's `SIGTERM` walk listed | always |
+    ///
+    /// Listed members are waited for one at a time, all within the one grace. A member forked after the
+    /// listing is not waited for; the sweep looks for it. A member that could not be listed or watched does
+    /// not stop the wait for the others, and is a watch failure (below).
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a

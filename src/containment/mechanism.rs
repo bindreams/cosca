@@ -38,13 +38,14 @@ pub(crate) fn nothing_held(result: Result<(), Unkilled>) -> KillLeftOutcome {
     }
 }
 
-/// Windows: what [`Contains::member_ids`] names of a tree.
-#[cfg(windows)]
+/// What a mechanism names of a tree, the root apart: for a send that asks each member
+/// (Windows, `Contains::member_ids`), or for a grace that waits for each ([`Contains::grace_members`]).
 #[derive(Debug, Default)]
 pub(crate) struct Members {
     /// The members the mechanism named, by identity.
     pub(crate) named: Vec<ProcessId>,
-    /// Each member, or pid that may be a member, it could not name, as the mechanism words it for a send.
+    /// Each member, or pid that may be a member, it could not name, as the mechanism words it for the
+    /// caller.
     pub(crate) unnamed: Vec<Error>,
 }
 
@@ -126,6 +127,15 @@ pub(crate) trait Contains: fmt::Debug {
     /// the walk.
     #[cfg(windows)]
     fn member_ids(&self, root: u32) -> Result<Members, Error>;
+
+    /// The members a graceful shutdown's grace waits for after the root, one by one, on a mechanism with no
+    /// [`drain_edge`](Self::drain_edge), and each it could not name, which the call reports as a failure of
+    /// that wait. `graceful_shutdown_tree` asks once, before its stop action runs. It sends nothing and logs
+    /// nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge,
+    /// or the root alone.
+    fn grace_members(&self) -> Result<Members, Error> {
+        Ok(Members::default())
+    }
 
     /// The tree's own kernel edge for "no member runs" (a cgroup's `populated`, a job's process
     /// list, a marker pipe's EOF); `None` for a group, a session and a walk.
@@ -336,6 +346,22 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.member_ids(root),
             #[cfg(test)]
             Mechanism::Fake(m) => m.member_ids(root),
+        }
+    }
+
+    fn grace_members(&self) -> Result<Members, Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.grace_members(),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.grace_members(),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.grace_members(),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.grace_members(),
+            Mechanism::Walk(m) => m.grace_members(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.grace_members(),
         }
     }
 

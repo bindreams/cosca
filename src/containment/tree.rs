@@ -153,7 +153,8 @@ impl Tree {
     /// The tree's own drain edge, for `wait_tree`/`wait_tree_timeout` and a graceful shutdown's grace
     /// (single-sourced with the async `Child`): only a mechanism with a real kernel edge can answer
     /// "has the whole tree exited" without polling. `None` for everything else (an uncontained child,
-    /// a nested `Delegated` member, or a teardown-only mechanism like a process group or a walk).
+    /// a nested `Delegated` member, or a teardown-only mechanism like a process group or a walk): there the
+    /// grace waits for the root and then for [`grace_members`](Self::grace_members).
     pub(crate) fn drain_edge(&self) -> Option<DrainEdge<'_>> {
         let edge = match &self.holder {
             Holder::Contained(mechanism) if !self.released => mechanism.drain_edge(),
@@ -436,6 +437,25 @@ impl Tree {
         };
         debug_assert!(!self.released, "a listing of a released tree");
         mechanism.member_ids(root)
+    }
+
+    /// The members the grace of a graceful shutdown waits for ([`Contains::grace_members`]). As for
+    /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained).
+    pub(crate) fn grace_members(&self) -> Result<crate::containment::mechanism::Members, Error> {
+        self.for_the_grace().grace_members()
+    }
+
+    /// The kernel the grace re-opens those members through.
+    pub(crate) fn kernel(&self) -> &dyn crate::identity::Kernel {
+        self.for_the_grace().kernel()
+    }
+
+    fn for_the_grace(&self) -> &Mechanism {
+        let Holder::Contained(mechanism) = &self.holder else {
+            unreachable!("a grace over a tree that is not contained: the tree calls check require_contained at their public entry");
+        };
+        debug_assert!(!self.released, "a grace over a released tree");
+        mechanism
     }
 
     /// Holds the members a `SIGTERM` walk reached ([`TreeKilled::hold`]) and returns `call`'s token if

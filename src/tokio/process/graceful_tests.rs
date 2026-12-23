@@ -161,10 +161,16 @@ async fn async_foreign_graceful_shutdown_tree_kills_a_member_that_ignores_the_si
     let p = crate::tokio::Process::open_pid(tree.child.id())
         .expect("open")
         .expect("running");
+    // With the root exited, a zero grace sweeps at once instead of waiting it out for the members.
+    let root = tree.child.id();
+    let root_exits = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        crate::test_child::wait_until_zombie(root)
+    });
 
-    p.graceful_shutdown_tree(Duration::from_secs(30))
+    p.graceful_shutdown_tree(Duration::ZERO)
         .await
         .expect("every member the walk found is killed");
+    root_exits.assert_fired();
 
     for member in &tree.members {
         assert_eq!(
@@ -175,6 +181,28 @@ async fn async_foreign_graceful_shutdown_tree_kills_a_member_that_ignores_the_si
     }
     let status = tree.child.wait().expect("reap the root");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "got {status:?}");
+}
+
+/// Async twin of `foreign_graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root`.
+///
+/// Mutant: the grace waits for the root alone (the leaf is killed, and reports no end of its input).
+#[skuld::test]
+async fn async_foreign_graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root() {
+    crate::tokio::test_runtime::assert_current_thread();
+    let mut tree = foreign::leaf_outliving_tree();
+    let stdin = tree.child.stdin.take().expect("piped stdin");
+    let root = tree.child.id();
+    let p = crate::tokio::Process::open_pid(root).expect("open").expect("running");
+
+    crate::test_child::ending_stdin_at_the_first_wait_past_the_root(
+        root,
+        stdin,
+        p.graceful_shutdown_tree(Duration::from_secs(30)),
+    )
+    .await
+    .expect("every member exited in the grace");
+
+    tree.assert_the_leaf_ended_by_itself();
 }
 
 /// Async twin of `foreign_graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outlives_the_grace`:

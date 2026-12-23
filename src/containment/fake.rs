@@ -7,11 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
-#[cfg(windows)]
-use crate::containment::mechanism::Members;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
-use crate::containment::mechanism::{Contains, KillLeftOutcome};
+use crate::containment::mechanism::{Contains, KillLeftOutcome, Members};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
 use crate::containment::treewalk::{Left, Listing};
@@ -40,9 +38,8 @@ pub(crate) struct FakeContains {
     /// What its kill states of the root, where a row states it; else a stated answer reached no root, and a
     /// kill that leaves nothing running reached it.
     root_reach: Option<crate::containment::RootReach>,
-    /// Windows: the members it states it names, and what it states it could not name or list
-    /// ([`Contains::member_ids`]).
-    #[cfg(windows)]
+    /// The members it states it names, and what it states it could not name or list: for a send on Windows
+    /// (`Contains::member_ids`), for a grace on Unix ([`Contains::grace_members`]).
     members: StatedMembers,
     /// Windows: whether closing it ends its members ([`Contains::close_ends_members`]).
     #[cfg(windows)]
@@ -122,7 +119,6 @@ impl std::fmt::Debug for FakeContains {
 
 /// The members a [`FakeContains`] states it names, the ones it states it cannot name, and a listing it
 /// states it cannot make.
-#[cfg(windows)]
 #[derive(Debug, Default)]
 struct StatedMembers {
     named: Vec<ProcessId>,
@@ -146,7 +142,6 @@ impl FakeContains {
             unobserved: Vec::new(),
             unwalked: false,
             root_reach: None,
-            #[cfg(windows)]
             members: StatedMembers::default(),
             #[cfg(windows)]
             close_ends_members: false,
@@ -268,26 +263,39 @@ impl FakeContains {
         self
     }
 
-    /// Windows: a mechanism that states it names `members`.
-    #[cfg(windows)]
+    /// A mechanism that states it names `members`.
     pub(crate) fn naming(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
         self.members.named = members.into_iter().collect();
         self
     }
 
-    /// Windows: a mechanism that states it could not name a member, for `detail`: one more of the members
+    /// A mechanism that states it could not name a member, for `detail`: one more of the members
     /// it lists.
-    #[cfg(windows)]
     pub(crate) fn unable_to_name(mut self, detail: &str) -> FakeContains {
         self.members.unnamed.push(detail.to_owned());
         self
     }
 
-    /// Windows: a mechanism that states its listing cannot be made, for `detail`.
-    #[cfg(windows)]
+    /// A mechanism that states its listing cannot be made, for `detail`.
     pub(crate) fn unable_to_list(mut self, detail: &str) -> FakeContains {
         self.members.unlistable = Some(detail.to_owned());
         self
+    }
+
+    /// What it states it names ([`naming`](Self::naming), [`unable_to_name`](Self::unable_to_name),
+    /// [`unable_to_list`](Self::unable_to_list)).
+    fn stated_members(&self) -> Result<Members, crate::error::Error> {
+        let unassessable = |detail: &String| crate::error::Error::Unassessable {
+            detail: detail.clone(),
+            source: None,
+        };
+        match &self.members.unlistable {
+            Some(detail) => Err(unassessable(detail)),
+            None => Ok(Members {
+                named: self.members.named.clone(),
+                unnamed: self.members.unnamed.iter().map(unassessable).collect(),
+            }),
+        }
     }
 
     fn record(&self, send: &'static str) {
@@ -375,21 +383,14 @@ impl Contains for FakeContains {
         (sent, None)
     }
 
-    /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),
-    /// [`unable_to_list`](FakeContains::unable_to_list)), whatever the root.
     #[cfg(windows)]
     fn member_ids(&self, _root: u32) -> Result<Members, crate::error::Error> {
-        let unassessable = |detail: &String| crate::error::Error::Unassessable {
-            detail: detail.clone(),
-            source: None,
-        };
-        match &self.members.unlistable {
-            Some(detail) => Err(unassessable(detail)),
-            None => Ok(Members {
-                named: self.members.named.clone(),
-                unnamed: self.members.unnamed.iter().map(unassessable).collect(),
-            }),
-        }
+        self.stated_members()
+    }
+
+    #[cfg(unix)]
+    fn grace_members(&self) -> Result<Members, crate::error::Error> {
+        self.stated_members()
     }
 
     /// None, unless [`with_marker_edge`](FakeContains::with_marker_edge) lent one (macOS).

@@ -105,6 +105,14 @@ fn assert_sigtermed(status: std::process::ExitStatus) {
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
 }
 
+/// Holds a graceful tree shutdown after its `SIGTERM` until `root` has exited, for a call whose members ignore
+/// it: with a grace of zero the call then sweeps at once, instead of waiting a grace out for them.
+fn root_exits_before_the_grace(root: u32) -> crate::oneshot_hook::Armed {
+    crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        wait_until_zombie(root)
+    })
+}
+
 /// The warns of dropping `child`: none when the call that came before vouched for the tree.
 fn drop_warns(child: crate::Child) -> Vec<String> {
     crate::log_capture::install();
@@ -123,10 +131,12 @@ fn drop_warns(child: crate::Child) -> Vec<String> {
 #[skuld::test]
 fn graceful_shutdown_tree_kills_the_members_its_sigterm_walk_found_after_the_root_exits() {
     let (child, stdin, survivors) = survivor_tree();
+    let root_exits = root_exits_before_the_grace(child.pid());
 
     let status = child
-        .graceful_shutdown_tree(Duration::from_secs(30))
+        .graceful_shutdown_tree(Duration::ZERO)
         .expect("every member its walk found is killed");
+    root_exits.assert_fired();
 
     assert_sigtermed(status);
     for survivor in &survivors {
@@ -180,10 +190,12 @@ fn graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outlives_the_
 #[skuld::test]
 fn a_timed_graceful_shutdown_tree_answers_the_roots_status_once_the_members_its_sigterm_walk_found_are_gone() {
     let (child, stdin, survivors) = survivor_tree();
+    let root_exits = root_exits_before_the_grace(child.pid());
 
     let status = child
-        .graceful_shutdown_tree_timeout(Duration::from_secs(30), Duration::from_secs(3600))
+        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::from_secs(3600))
         .expect("every member its walk found is killed");
+    root_exits.assert_fired();
 
     assert_sigtermed(status);
     for survivor in &survivors {
@@ -205,12 +217,14 @@ fn a_timed_graceful_shutdown_tree_answers_the_roots_status_once_the_members_its_
 #[skuld::test]
 async fn an_awaited_timed_graceful_shutdown_tree_answers_the_roots_status_once_the_walks_members_are_gone() {
     let (child, stdin, survivors) = survivor_tree();
+    let root_exits = root_exits_before_the_grace(child.pid());
     let mut child = crate::tokio::Child { inner: child };
 
     let status = child
-        .graceful_shutdown_tree_timeout(Duration::from_secs(30), Duration::from_secs(3600))
+        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::from_secs(3600))
         .await
         .expect("every member its walk found is killed");
+    root_exits.assert_fired();
 
     assert_sigtermed(status);
     for survivor in &survivors {
@@ -222,6 +236,73 @@ async fn an_awaited_timed_graceful_shutdown_tree_answers_the_roots_status_once_t
     }
     assert_eq!(drop_warns(child.inner), Vec::<String>::new());
     drop(stdin);
+}
+
+/// The grace is every listed member's: the root exits on the `SIGTERM` at once, the leaf goes on until the
+/// call waits for it, and the sweep then finds nobody to kill. The leaf's own report of the end of its input
+/// shows that nothing killed it.
+///
+/// Mutant: the grace waits for the root alone (the sweep kills the leaf, which reports no end).
+#[skuld::test]
+fn graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root() {
+    let (child, stdin, stdout) = crate::test_child::ready_tree(crate::test_child::leaf_outliving_tree_argv(), |cmd| {
+        cmd.contain_with(ContainMode::TreeWalk);
+    });
+    let (after_term, _blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), stdin);
+
+    let status = child
+        .graceful_shutdown_tree(Duration::from_secs(30))
+        .expect("every member exited in the grace");
+
+    after_term.assert_fired();
+    assert_eq!(
+        crate::test_child::signal_reports_to_end(stdout),
+        crate::test_child::LEAF_OUTLIVING_REPORTS
+    );
+    assert_eq!(status.code(), Some(0), "the root's own exit: {status:?}");
+    assert_eq!(drop_warns(child), Vec::<String>::new());
+}
+
+/// The members are listed before the stop action runs: an action that ends the root by a signal of its own,
+/// with no prepared send, leaves the leaf reparented, and the call still waits the grace for it. The leaf ends
+/// at that wait. No send of the call listed the tree, so its sweep cannot vouch for it and the answer is an
+/// error.
+///
+/// Mutant: the listing is taken after the action (nobody is waited for, and the leaf runs on).
+#[skuld::test]
+fn graceful_shutdown_tree_lists_the_members_before_an_action_that_ends_the_root() {
+    let (child, stdin, stdout) = crate::test_child::ready_tree(crate::test_child::leaf_outliving_tree_argv(), |cmd| {
+        cmd.contain_with(ContainMode::TreeWalk).graceful_stop(|target| {
+            let root = nix::unistd::Pid::from_raw(i32::try_from(target.pid()).expect("a pid fits"));
+            nix::sys::signal::kill(root, nix::sys::signal::Signal::SIGTERM).expect("signal the root");
+            wait_until_zombie(target.pid());
+            Ok(())
+        });
+    });
+    let [leaf] = child
+        .id()
+        .expect("the root's identity")
+        .children(Recursive::Yes)
+        .expect("the root's descendants")[..]
+    else {
+        panic!("the root has one descendant, the leaf");
+    };
+    let (after_term, blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), stdin);
+
+    let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+    after_term.assert_fired();
+    assert_eq!(
+        leaf.is_alive(),
+        Liveness::Dead,
+        "the call waited for the leaf: {answer:?}"
+    );
+    assert!(matches!(answer, Err(Error::Unassessable { .. })), "{answer:?}");
+    drop(blocks);
+    assert_eq!(
+        crate::test_child::signal_reports_to_end(stdout),
+        ["leaf eof", "root SIGTERM"]
+    );
 }
 
 /// A tree every member of which ends on the `SIGTERM` is the common case: the call answers the root's
@@ -310,6 +391,7 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
         Listing {
             members: vec![subshell],
             complete: true,
+            unread: Vec::new(),
         },
         None,
     );

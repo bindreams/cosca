@@ -123,11 +123,9 @@
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::enumerate::Table;
-#[cfg(windows)]
-use crate::containment::mechanism::Members;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
-use crate::containment::mechanism::{Contains, KillLeftOutcome};
+use crate::containment::mechanism::{Contains, KillLeftOutcome, Members};
 #[cfg(target_os = "macos")]
 use crate::containment::Why;
 use crate::containment::{Containment, Root, RootReach, Skip, TerminateOutcome, TreeKill, TreeStop};
@@ -222,6 +220,15 @@ impl Contains for Walker {
             return Ok(Members::default());
         };
         Ok(listed_members(walk))
+    }
+
+    /// The descendants a walk from the root's identity finds, as [`terminate`]'s walk finds them: none for a
+    /// root that is gone, or that has exited and left its children to be reparented.
+    #[cfg(unix)]
+    fn grace_members(&self) -> Result<Members, Error> {
+        let table = crate::containment::enumerate::process_table(&*self.kernel)?;
+        let walk = walk_from(&*self.kernel, self.root, &table.parents, Recursive::Yes)?;
+        Ok(walk.map(waited_members).unwrap_or_default())
     }
 
     /// No kernel object says "every member has exited".
@@ -376,6 +383,30 @@ fn not_asked(pid: RawPid, why: Error) -> Error {
         detail: format!("pid {pid} is a candidate member of the tree that could not be read, so it is not asked"),
         source: Some(Arc::new(why)),
     }
+}
+
+/// The members a grace waits for of a walk: the walk's members, and each candidate it could not assess as
+/// unnamed, worded for the wait ([`not_waited`]).
+#[cfg(unix)]
+fn waited_members(walk: Walk) -> Members {
+    Members {
+        named: walk.members,
+        unnamed: not_waited(walk.unassessed),
+    }
+}
+
+/// What a grace says of each candidate a walk could not read: it is not waited for.
+#[cfg(unix)]
+fn not_waited(unassessed: Vec<(RawPid, Error)>) -> Vec<Error> {
+    unassessed
+        .into_iter()
+        .map(|(pid, why)| Error::Unassessable {
+            detail: format!(
+                "pid {pid} is a candidate member of the tree that could not be read, so the grace did not wait for it"
+            ),
+            source: Some(Arc::new(why)),
+        })
+        .collect()
 }
 
 /// Warn of each candidate in `unassessed` the walk could not read, for a caller with no error to
@@ -1413,6 +1444,7 @@ pub(crate) fn terminate(
                 // reparented out of the walk.
                 complete: walk.unassessed.is_empty() && !begun,
                 members: walk.members,
+                unread: not_waited(walk.unassessed),
             }),
         )
     };
@@ -1424,6 +1456,7 @@ pub(crate) fn terminate(
             Some(Listing {
                 members: Vec::new(),
                 complete: true,
+                unread: Vec::new(),
             }),
         )
     };
@@ -1442,6 +1475,19 @@ pub(crate) struct Listing {
     /// The walk assessed every candidate, so `members` list the tree whole as the walk saw it; one it
     /// could not read is warned of, and a listing without it cannot vouch for the tree.
     pub(crate) complete: bool,
+    /// Each candidate the walk could not read, worded for a grace that waits for the listed members.
+    pub(crate) unread: Vec<Error>,
+}
+
+impl Listing {
+    /// The members a grace waits for, for a call whose own walk this listing is. Takes what the listing
+    /// says of the candidates it could not read; `members` stay, for the settlement.
+    pub(crate) fn take_grace_members(&mut self) -> Members {
+        Members {
+            named: self.members.clone(),
+            unnamed: std::mem::take(&mut self.unread),
+        }
+    }
 }
 
 /// The error of a cooperative signal that sent nothing because the root `pid` has exited.
@@ -1522,6 +1568,7 @@ pub(crate) fn terminate_tree(
                 .then(|| Listing {
                     members: Vec::new(),
                     complete: true,
+                    unread: Vec::new(),
                 });
                 (outcome, listing)
             }

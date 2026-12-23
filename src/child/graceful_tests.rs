@@ -1484,3 +1484,79 @@ fn a_timed_lone_shutdown_of_a_child_that_ends_on_the_sigterm_answers_its_status(
 
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
 }
+
+/// The grace of a tree with no drain edge is one instant: what the root's wait took is not given to a member
+/// again. The clock is frozen and moves on at a block: by 4 s of the 10 at the root's, after which the root
+/// is seen to have exited, and the member's, armed for no more than the 6 left, ends the member.
+///
+/// Mutants: a member's wait starts a grace of its own (armed for 10 s); the member is not waited for (one block).
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_waits_for_the_root_and_the_members_within_one_grace() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::os_process::fake::Answer;
+    use crate::test_child::over_fake::{child_with, killed_root, live_member};
+    use crate::wait::block_probe;
+    use crate::wait::test_clock::{advance, FrozenClockGuard};
+
+    let grace = Duration::from_secs(10);
+    let (member, writer, id) = live_member();
+    let root = killed_root([Answer::Running, Answer::Exited, Answer::Exited]);
+    let (fake, _) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&root, fake.naming([id]));
+    let (_clock, _) = FrozenClockGuard::install();
+    let mut writer = Some(writer);
+    let mut first = true;
+    let _blocks = block_probe::on_each_block(move |_| {
+        if std::mem::take(&mut first) {
+            advance(Duration::from_secs(4));
+        } else {
+            drop(writer.take());
+        }
+    });
+    block_probe::take();
+
+    let answer = child.graceful_shutdown_tree(grace);
+
+    let armed = block_probe::take();
+    // At most what is left: the time a block really took is added to the frozen clock too.
+    assert!(
+        matches!(armed[..], [Some(root), Some(member), ..] if root == grace && member <= Duration::from_secs(6)),
+        "the root's wait and then the member's: {armed:?}, {answer:?}"
+    );
+    answer.expect("the root and the member exited in the grace");
+    _ = member.wait();
+}
+
+/// A member the listing could not name, and a listing that could not be made, are the grace's watch failure:
+/// the sweep still runs, and the failure is the call's answer after it.
+///
+/// Mutants: the failure is dropped (`Ok`); it ends the call before the sweep (no kill).
+#[cfg(unix)]
+#[skuld::test]
+fn graceful_shutdown_tree_reports_what_its_grace_could_not_list_after_the_sweep() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::error::Error;
+    use crate::os_process::fake::Answer;
+    use crate::test_child::over_fake::{child_with, killed_root};
+
+    let failures: [fn(FakeContains) -> FakeContains; 2] = [
+        |fake| fake.unable_to_name("the stated failure"),
+        |fake| fake.unable_to_list("the stated failure"),
+    ];
+    for failing in failures {
+        let root = killed_root([Answer::Exited; 2]);
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let child = child_with(&root, failing(fake));
+
+        let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+        assert!(
+            matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail == "the stated failure"),
+            "{answer:?}"
+        );
+        assert_eq!(sends.lock().unwrap().as_slice(), ["terminate", "kill"]);
+    }
+}

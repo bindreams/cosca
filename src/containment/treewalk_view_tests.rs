@@ -713,6 +713,40 @@ fn a_descendant_that_cannot_be_read_is_reported_once() {
     release_with_a_signalled_root("terminate", child, libc::SIGTERM);
 }
 
+/// A member the walk could not read is named to the grace, which cannot wait for it: by the listing a `Child`
+/// makes before its stop, and by the listing a foreign `Process`'s `SIGTERM` walk returns.
+///
+/// Mutant: either listing drops it (the grace then says nothing of a member it did not wait for).
+#[skuld::test]
+fn a_descendant_that_cannot_be_read_is_named_to_the_grace() {
+    use crate::containment::mechanism::Members;
+    let assert_unnamed = |listed: Members, descendant: ProcessId| {
+        assert!(listed.named.is_empty(), "{listed:?}");
+        let [unnamed] = &listed.unnamed[..] else {
+            panic!("one member could not be named: {listed:?}");
+        };
+        let said = crate::error::said(unnamed);
+        assert!(said.contains(&format!("pid {}", descendant.pid())), "{said}");
+        assert!(said.contains("the grace did not wait for it"), "{said}");
+    };
+
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
+    let walker = super::Walker::new(root, crate::identity::spawn_kernel(kernel));
+    assert_unnamed(walker.grace_members().expect("the walk is made"), descendant);
+    release(child);
+
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
+    let (_, listing) = super::terminate(
+        &kernel,
+        root,
+        &super::ByIdentity::new(&kernel, root),
+        crate::containment::TreeStop::default(),
+    );
+    let mut listing = listing.expect("a walk that sent returns its listing");
+    assert_unnamed(listing.take_grace_members(), descendant);
+    release_with_a_signalled_root("terminate", child, libc::SIGTERM);
+}
+
 /// Every member left behind is in what `hard_kill` returns, the one that could not be read first, and
 /// `hard_kill` warns of none: its caller reports, once. The made-up second member is `fault`'s, as no
 /// real second descendant refuses a kill without setuid. Mutants: "`hard_kill` drops every member after

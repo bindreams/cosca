@@ -232,7 +232,8 @@ In order:
    doas or osascript.
 3. **Containment mechanisms:** a `Child` holds a `Tree`: none, delegated, or contained by one
    `Mechanism` (a cgroup leaf, a Job Object, a process group, an fd marker, a tree walk), which a
-   caller drives through the `Contains` trait (send a kill or a terminate, its drain edge, disarm,
+   caller drives through the `Contains` trait (send a kill or a terminate, its drain edge,
+   the members a grace waits for where it has none, disarm,
    would a kill reach a pid, did it reach the child, release) and never asks which it is: no code
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
    left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for them

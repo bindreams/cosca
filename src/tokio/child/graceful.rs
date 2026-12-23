@@ -196,14 +196,8 @@ impl Child {
     /// otherwise — use [`graceful_shutdown`](Child::graceful_shutdown) for a lone child).
     /// Works on all platforms.
     ///
-    /// **What the grace-wait watches depends on the mechanism.** On one with a real kernel
-    /// drain edge ([`Containment::can_observe_drain`](crate::containment::Containment::can_observe_drain)
-    /// — cgroup v2, a Windows job object, the macOS fd marker), the whole `grace` is spent
-    /// watching the *entire tree* drain, and the hard sweep below runs only if `grace` elapses
-    /// before the tree does — never on a tree that already cleared on its own. On every other
-    /// mechanism (`ProcessGroup`, `Session`, `TreeWalk`) there is no kernel edge to observe
-    /// descendants draining, so the wait watches the **root only** and the sweep always runs
-    /// afterward regardless of what it saw.
+    /// **What the grace waits for depends on the mechanism**, as the table of the sync
+    /// [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) says.
     ///
     /// **Windows.** What the default signals, what it refuses, what the grace costs and what success
     /// proves are those of the sync [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
@@ -363,6 +357,8 @@ impl StopWaits for Child {
 /// The async `Child`'s waits for `graceful_shutdown` and `graceful_shutdown_tree`: each is awaited, on
 /// tokio's clock.
 impl Waits for Child {
+    const PROCESS_WAIT_CLOCK: ClockKind = ClockKind::ASYNC_PROCESS_WAIT;
+
     fn child(&self) -> &crate::Child {
         &self.inner
     }
@@ -377,6 +373,11 @@ impl Waits for Child {
             .require_drain_edge()?
             .wait_async(Deadline::grace_end(deadline, grace, ClockKind::Tokio))
             .await
+    }
+
+    async fn member_exited(&self, id: crate::identity::ProcessId, by: Option<Deadline>) -> Result<bool, Error> {
+        let by = by.and_then(|by| by.at_on(Self::PROCESS_WAIT_CLOCK));
+        crate::containment::tree_kill::wait_for_member_async(self.inner.tree.kernel(), id, by).await
     }
 
     async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error> {

@@ -2,7 +2,9 @@
 //! wait, the sweep and the reap, written once for every call (the stop itself is
 //! [`stop`](crate::stop)'s).
 
+use crate::containment::mechanism::Members;
 use crate::error::Error;
+use crate::identity::ProcessId;
 
 /// The answer of a graceful shutdown that failed more than one way: `first`, the failure that is the
 /// call's answer (a kill's, a sweep's or a reap's), with the others of the same call (`peers`: the
@@ -35,15 +37,76 @@ pub(crate) fn after_grace(
     }
 }
 
-/// The tree twin of [`after_grace`]: `sweep` always runs, because a root that exited in grace
-/// does not mean its descendants drained. A sweep error is the answer, with a watch error below it
-/// as its peer; a watch error alone surfaces after the sweep succeeded.
+/// What the grace of a tree with no drain edge saw ([`watch_tree`]).
+#[derive(Debug)]
+pub(crate) struct TreeWatch {
+    /// Whether the root exited in the grace, whatever became of the members; the error is a root that
+    /// could not be watched.
+    pub(crate) root: Result<bool, Error>,
+    /// Why the grace did not wait for a member, or for any: it could not be named or watched, or the
+    /// listing could not be made.
+    members: Vec<Error>,
+}
+
+impl TreeWatch {
+    /// The call's watch failure, if there was any: the root's first, then the members', with the later ones
+    /// below the first.
+    pub(crate) fn into_failure(self) -> Option<Error> {
+        let mut failures = self.root.err().into_iter().chain(self.members);
+        let first = failures.next()?;
+        let mut others = failures.map(std::sync::Arc::new).peekable();
+        if others.peek().is_none() {
+            return Some(first);
+        }
+        Some(first.with_peers_or_unassessable(
+            || "the grace could not watch every process of the tree".to_owned(),
+            None,
+            others,
+        ))
+    }
+}
+
+/// The grace of a tree with no drain edge, once its wait for the root answered `root`: waits for each
+/// member of `listed` in turn, one at a time, through `member_exited`, which answers `Ok(false)` for one
+/// still running when the grace ends. The grace is one instant, `member_exited`'s and the root wait's alike,
+/// so a root or a member still running at it ends the wait. One that cannot be watched does not: its failure
+/// is kept, and the others are waited for.
+pub(crate) async fn watch_tree<F: std::future::Future<Output = Result<bool, Error>>>(
+    root: Result<bool, Error>,
+    listed: Result<Members, Error>,
+    mut member_exited: impl FnMut(ProcessId) -> F,
+) -> TreeWatch {
+    let (named, mut members) = match listed {
+        Ok(Members { named, unnamed }) => (named, unnamed),
+        Err(unlisted) => (Vec::new(), vec![unlisted]),
+    };
+    if !matches!(root, Ok(false)) {
+        for id in named {
+            match member_exited(id).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(unwatched) => members.push(Error::Unassessable {
+                    detail: format!(
+                        "pid {} is a member of the tree whose exit could not be watched, so the grace did not wait for it",
+                        id.pid()
+                    ),
+                    source: Some(std::sync::Arc::new(unwatched)),
+                }),
+            }
+        }
+    }
+    TreeWatch { root, members }
+}
+
+/// The tree twin of [`after_grace`]: `sweep` always runs, because a grace that every listed member
+/// exited in says nothing of one forked after the listing. A sweep error is the answer, with the watch
+/// failure (`watch`) below it as its peer; a watch failure alone surfaces after the sweep succeeded.
 ///
 /// The async twin runs the two halves itself, with its sweep awaited between them, and calls
 /// [`after_sweep`] with its answer.
 pub(crate) fn after_tree_grace(
     call: &str,
-    watch: Result<bool, Error>,
+    watch: Option<Error>,
     sweep: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     after_sweep(call, sweep(), watch)
@@ -51,10 +114,10 @@ pub(crate) fn after_tree_grace(
 
 /// What [`after_tree_grace`] does with the sweep's answer: a failed sweep is the answer, with a
 /// failed watch below it; with the sweep done, the watch failure is.
-pub(crate) fn after_sweep(call: &str, sweep: Result<(), Error>, watch: Result<bool, Error>) -> Result<(), Error> {
+pub(crate) fn after_sweep(call: &str, sweep: Result<(), Error>, watch: Option<Error>) -> Result<(), Error> {
     match sweep {
-        Ok(()) => watch.map(|_| ()),
-        Err(e) => Err(joined(call, e, watch.err())),
+        Ok(()) => watch.map_or(Ok(()), Err),
+        Err(e) => Err(joined(call, e, watch)),
     }
 }
 

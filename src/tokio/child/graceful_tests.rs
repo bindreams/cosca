@@ -331,11 +331,17 @@ async fn async_treewalk_graceful_shutdown_tree_kills_the_members_its_sigterm_wal
     crate::tokio::test_runtime::assert_current_thread();
     let (mut child, members) = treewalk_tree(crate::test_child::TERM_SURVIVOR_TREE_ARGV).await;
     let _stdin = child.stdin().expect("piped stdin");
+    // With the root exited, a zero grace sweeps at once instead of waiting it out for the members.
+    let root = child.pid();
+    let root_exits = term_fault::at(term_fault::HookPoint::AfterTerminate, move || {
+        crate::test_child::wait_until_zombie(root)
+    });
 
     let status = child
-        .graceful_shutdown_tree(Duration::from_secs(30))
+        .graceful_shutdown_tree(Duration::ZERO)
         .await
         .expect("every member its walk found is killed");
+    root_exits.assert_fired();
 
     assert_eq!(
         status.signal(),
@@ -349,6 +355,39 @@ async fn async_treewalk_graceful_shutdown_tree_kills_the_members_its_sigterm_wal
             "{member:?} ignored the SIGTERM and must be killed by identity"
         );
     }
+}
+
+/// Async twin of `graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root` in
+/// `child/treewalk_exited_root_tests.rs`: the call's first wait is for the leaf, which then ends by itself.
+///
+/// Mutant: the grace waits for the root alone (the leaf is killed, and reports no end of its input).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+async fn async_treewalk_graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root() {
+    use ::tokio::io::AsyncReadExt as _;
+    let _warns = crate::log_capture::warn_watch();
+    crate::tokio::test_runtime::assert_current_thread();
+    let (mut child, stdin, mut stdout) =
+        crate::test_child::ready_tree_async(crate::test_child::leaf_outliving_tree_argv(), |cmd| {
+            cmd.contain_with(crate::ContainMode::TreeWalk);
+        })
+        .await;
+    let root = child.pid();
+
+    let status = crate::test_child::ending_stdin_at_the_first_wait_past_the_root(
+        root,
+        stdin,
+        child.graceful_shutdown_tree(Duration::from_secs(30)),
+    )
+    .await
+    .expect("every member exited in the grace");
+
+    let mut said = String::new();
+    stdout.read_to_string(&mut said).await.expect("the reports");
+    let mut reports: Vec<_> = said.lines().collect();
+    reports.sort_unstable();
+    assert_eq!(reports, crate::test_child::LEAF_OUTLIVING_REPORTS);
+    assert_eq!(status.code(), Some(0), "the root's own exit: {status:?}");
 }
 
 /// Async twin of `graceful_shutdown_tree_kills_a_member_reparented_while_the_root_outlives_the_grace`: the

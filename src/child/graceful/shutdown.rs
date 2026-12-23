@@ -26,6 +26,9 @@ use crate::stop::{root_exited_within, ClockKind, Deadline, SendOutcome, StopErro
 /// wait's start, cut to the call's deadline ([`Deadline::cut`]), which each driver turns into an instant on
 /// its own clock.
 pub(crate) trait Waits: StopWaits {
+    /// The clock this driver's waits on a process are measured on.
+    const PROCESS_WAIT_CLOCK: ClockKind;
+
     /// The child the call acts on: its gates, signals, tree and pid.
     fn child(&self) -> &Child;
 
@@ -35,6 +38,9 @@ pub(crate) trait Waits: StopWaits {
     /// Until every member of the tree has exited (not reaped), or `grace`, cut to `deadline`, is over: the
     /// public `wait_tree_timeout`, through the tree's drain edge, or `Unsupported` where the mechanism has none.
     async fn tree_drained(&self, grace: Duration, deadline: Option<Deadline>) -> Result<TreeDrain, Error>;
+
+    /// Whether the tree's member `id` has exited by `by` (`None`: no bound).
+    async fn member_exited(&self, id: ProcessId, by: Option<Deadline>) -> Result<bool, Error>;
 
     /// The sweep's answer once every member its kill reached has exited, or `deadline` has passed.
     async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error>;
@@ -108,6 +114,8 @@ impl StopWaits for BlockingDriver<'_> {
 }
 
 impl Waits for BlockingDriver<'_> {
+    const PROCESS_WAIT_CLOCK: ClockKind = ClockKind::Real;
+
     fn child(&self) -> &Child {
         self.0
     }
@@ -120,6 +128,11 @@ impl Waits for BlockingDriver<'_> {
         self.0
             .tree
             .wait_drained(Deadline::grace_end(deadline, grace, ClockKind::Real))
+    }
+
+    async fn member_exited(&self, id: ProcessId, by: Option<Deadline>) -> Result<bool, Error> {
+        let by = by.and_then(|by| by.at_on(Self::PROCESS_WAIT_CLOCK));
+        crate::containment::tree_kill::wait_for_member(self.0.tree.kernel(), id, by)
     }
 
     async fn sweep(&self, swept: Swept<'_>, deadline: Option<Deadline>) -> Result<(), Error> {
@@ -283,6 +296,9 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
+    // Before the stop action runs: the root can exit while it does, which reparents its children out of a
+    // walk, and an action of the caller's own may send nothing that would list them.
+    let listed = w.child().tree.grace_members();
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
@@ -326,7 +342,12 @@ pub(crate) async fn shutdown_tree<W: Waits>(
             Err(e) => (false, Some(e)),
         }
     } else {
-        (false, root_exited_within(&*w, deadline, grace).await.err())
+        // One instant for the root and every member, so the waits together take no more than the grace.
+        let by = Deadline::grace_by(deadline, grace, W::PROCESS_WAIT_CLOCK);
+        let driver = &*w;
+        let root = root_exited_within(driver, by, grace).await.map(|(exited, _)| exited);
+        let watch = crate::graceful::watch_tree(root, listed, |id| driver.member_exited(id, by)).await;
+        (false, watch.into_failure())
     };
     if drained {
         // The handle keeps the root, as after a failed sweep.

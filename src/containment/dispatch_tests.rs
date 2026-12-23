@@ -1713,6 +1713,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
             Listing {
                 members: vec![id],
                 complete: true,
+                unread: Vec::new(),
             },
             None,
         );
@@ -1937,6 +1938,7 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
             Listing {
                 members: vec![id],
                 complete: true,
+                unread: Vec::new(),
             },
             None,
         );
@@ -2599,6 +2601,7 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
         crate::containment::treewalk::Listing {
             members: vec![id],
             complete: true,
+            unread: Vec::new(),
         },
         None,
     );

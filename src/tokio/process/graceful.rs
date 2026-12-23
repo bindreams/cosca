@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use super::Process;
+use crate::containment::tree_kill::wait_for_member_async;
 use crate::error::Error;
 use crate::stop::{ClockKind, Deadline};
 use crate::tokio::drive::exited_held;
@@ -36,9 +37,9 @@ impl Process {
     }
 
     /// Cooperative-then-forced shutdown of the foreign process's tree: `SIGTERM`-walk, wait
-    /// up to `grace` for the **root** to exit, then a hard identity-walk sweep. Best-effort
-    /// (the `TreeWalk` contract); no `ExitStatus`. Unix only (Windows `terminate_tree` is
-    /// `Unsupported`).
+    /// up to `grace` for the root and every member the walk listed to exit, then a hard identity-walk
+    /// sweep. Best-effort (the `TreeWalk` contract); no `ExitStatus`. Unix only (Windows `terminate_tree`
+    /// is `Unsupported`).
     ///
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
@@ -71,11 +72,16 @@ impl Process {
     /// Both graceful tree shutdowns: every wait ends by `deadline` (`None`: no bound).
     async fn shutdown_tree(&self, grace: Duration, deadline: Option<Deadline>) -> Result<(), Error> {
         let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
-        let settling = self.inner.begin_graceful(&kernel)?;
+        let mut settling = self.inner.begin_graceful(&kernel)?;
         #[cfg(test)]
         crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterTerminate);
         let grace_end = Deadline::grace_end(deadline, grace, ClockKind::ASYNC_PROCESS_WAIT);
-        let watch = crate::tokio::drive::exited_until(self.inner.os(), grace_end).await;
+        let root = crate::tokio::drive::exited_until(self.inner.os(), grace_end).await;
+        let watch = crate::graceful::watch_tree(root, Ok(settling.take_listed()), |id| {
+            wait_for_member_async(&*kernel, id, grace_end)
+        })
+        .await
+        .into_failure();
         let swept = self
             .inner
             .kill_tree_settling_async("graceful_shutdown_tree", &settling, deadline)

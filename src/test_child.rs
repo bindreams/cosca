@@ -1895,6 +1895,66 @@ pub(crate) fn signal_then_term_tree_argv() -> Vec<std::ffi::OsString> {
     signal_tree_argv(signal_tree::Mode::ThenTerm)
 }
 
+/// The argv of a [`signal_tree`] whose root reports the `SIGTERM` and exits, and whose leaf reports it and
+/// goes on until its stdin ends, which it reports as `leaf eof`: a member that is still shutting down for as
+/// long as the test holds the stdin.
+#[cfg(target_os = "linux")]
+pub(crate) fn leaf_outliving_tree_argv() -> Vec<std::ffi::OsString> {
+    signal_tree_argv(signal_tree::Mode::LeafOutlives)
+}
+
+/// What a [`leaf_outliving_tree_argv`] tree reports, sorted, when nothing but the end of its stdin ended
+/// the leaf.
+#[cfg(unix)]
+pub(crate) const LEAF_OUTLIVING_REPORTS: [&str; 3] = ["leaf SIGTERM", "leaf eof", "root SIGTERM"];
+
+/// Ends `stdin` at the first blocking wait of a graceful tree shutdown that comes once `root`, a child of
+/// this process, has exited: the call is held after the `SIGTERM` until the root is a zombie, so that wait
+/// is not for the root. A call that waits for a member that lives on `stdin` ends it there; one that sweeps
+/// first has killed the member by then. Keep the guards for the call, and assert that the first one fired.
+#[cfg(unix)]
+pub(crate) fn end_stdin_at_the_first_wait_past_the_root(
+    root: u32,
+    stdin: impl Sized + 'static,
+) -> (crate::oneshot_hook::Armed, impl Sized) {
+    let exited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&exited);
+    let mut stdin = Some(stdin);
+    let blocks = crate::wait::block_probe::on_each_block(move |_| {
+        if seen.get() {
+            drop(stdin.take());
+        }
+    });
+    let after_term = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        wait_until_zombie(root);
+        exited.set(true);
+    });
+    (after_term, blocks)
+}
+
+/// The awaited [`end_stdin_at_the_first_wait_past_the_root`]: polls `call` until it first waits, ends
+/// `stdin`, then awaits the call.
+#[cfg(all(unix, feature = "tokio"))]
+pub(crate) async fn ending_stdin_at_the_first_wait_past_the_root<T>(
+    root: u32,
+    stdin: impl Sized,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    use std::task::Poll;
+
+    let after_term = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, move || {
+        wait_until_zombie(root)
+    });
+    let mut call = std::pin::pin!(call);
+    let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    after_term.assert_fired();
+    drop(stdin);
+    match first {
+        Poll::Ready(answer) => answer,
+        Poll::Pending => call.await,
+    }
+}
+
 /// Sets `cmd` up to run `argv` with its stdin and stdout piped: the setup of [`ready_tree`] and
 /// [`ready_tree_async`].
 #[cfg(unix)]
