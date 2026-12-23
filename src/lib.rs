@@ -158,9 +158,13 @@
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
 //!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
-//!   apart. What is sent, and what a refusal returns (`Io` is [`Error::Io`](error::Error::Io) with
-//!   the errno, a [`Child`]'s `terminate` returning it inside a [`StopError`](stop::StopError);
-//!   `Unkillable` is [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
+//!   apart. A spawn that fails before its program runs, and whose kill of its child is refused with
+//!   any errno, returns its error and warns with the child's pid. The child never runs the program:
+//!   a suspended spawn's ends at the latest when this process does, any other is ending already.
+//!   Once ended it can stay a zombie until this process exits. What is sent, and what a
+//!   refusal returns (`Io` is [`Error::Io`](error::Error::Io) with the errno, a [`Child`]'s
+//!   `terminate` returning it inside a [`StopError`](stop::StopError); `Unkillable` is
+//!   [`ElevationErrorKind::Unkillable`](error::ElevationErrorKind::Unkillable)):
 //!
 //!   | Call and child | Sent | A refusal returns |
 //!   |---|---|---|
@@ -311,10 +315,10 @@ pub use containment::{ContainMode, Containment};
 #[doc(hidden)]
 #[cfg(unix)]
 pub use elevation::shim::{Gate, Inject, ShimTestHooks};
-pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
+pub use elevation::{Auth, AuthKind, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
 #[cfg(unix)]
 pub use signal::Signal;
-pub use stdio::{Fd, Stdio};
+pub use stdio::{Fd, Stdio, StdioKind};
 #[cfg(windows)]
 pub use stop::proxy::protocol::CtrlEvent;
 #[cfg(windows)]
@@ -347,7 +351,7 @@ extern crate self as cosca;
 mod command;
 // Not cfg-gated: keeping the policy platform-independent is what makes it testable from any host.
 pub mod lookup;
-pub use command::Command;
+pub use command::{Arguments, Command, ExecutableSpec};
 pub use lookup::env::Env;
 
 mod wait;

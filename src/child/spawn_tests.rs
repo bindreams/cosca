@@ -580,7 +580,7 @@ fn spawn_unelevated_runs_a_plain_child() {
     c.args(["true"]);
     #[cfg(windows)]
     c.args(["cmd", "/C", "exit 0"]);
-    let kill_on_drop = c.kill_on_drop_flag();
+    let kill_on_drop = c.get_kill_on_drop();
     #[cfg(windows)]
     let env = super::windows_raw::spawn_env(&c).unwrap();
     let child = super::spawn_unelevated(
@@ -598,7 +598,7 @@ fn spawn_unelevated_runs_a_plain_child() {
 }
 
 // A NON-elevated command must reach spawn_unelevated unchanged: the elevation branch
-// is gated on `elevation_request().enabled`, so a plain command never routes through it.
+// is gated on `get_elevate()`, so a plain command never routes through it.
 #[skuld::test]
 fn non_elevated_spawn_skips_the_elevation_branch() {
     let mut c = crate::test_child::command(Console::Hidden);
@@ -681,8 +681,8 @@ fn routes_to_raw_backend_answers_for_executables_and_high_descriptors() {
     exe_only.executable("cmd").args(["cmd", "/C", "exit 0"]);
     assert!(super::routes_to_raw_backend(&exe_only), "an executable() routes to raw");
 
-    // BOTH setters must route here. The rule reads `executable_path()`, which is deliberately
-    // variant-agnostic, so this holds today — the case exists to stop it being "tightened" to
+    // BOTH setters must route here. The rule asks only whether `get_executable()` is set, whatever
+    // the variant, so this holds today — the case exists to stop it being "tightened" to
     // `Search` only. That would send `raw_executable()` down the std path, where std resolves a
     // bare name itself, breaking the no-resolution contract at the one backend that honours it.
     let mut raw_exe_only = crate::test_child::command(Console::Hidden);

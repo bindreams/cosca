@@ -454,6 +454,7 @@ fn root_killed(kill: RootKilled, pid: u32) -> FakeProcess {
         FakeProcess::new(exits)
             .with_pid(pid)
             .with_kill_refusal(KillRefusal::Any)
+            .with_wait_may_fail(true)
     };
     match kill {
         RootKilled::Landed(Waited::Zombie) => root(vec![Answer::Exited])
@@ -575,6 +576,7 @@ fn delivered_kill(pid: u32, exits: impl IntoIterator<Item = Answer>) -> FakeProc
     FakeProcess::new(exits)
         .with_pid(pid)
         .with_kill_refusal(KillRefusal::Any)
+        .with_wait_may_fail(true)
         .signals([Ok(Sent::Delivered)])
 }
 

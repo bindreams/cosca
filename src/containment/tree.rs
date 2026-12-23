@@ -127,24 +127,15 @@ impl Tree {
     /// Guard for the `_tree` operations (single-sourced with the async `Child`): they act on the
     /// containment group's teardown mechanism, so a child that holds none has no tree to act on.
     pub(crate) fn require_contained(&self) -> Result<(), Error> {
-        let contained = !self.released && matches!(self.holder, Holder::Contained(_));
-        if !self.released {
-            debug_assert_eq!(
-                self.containment().can_teardown(),
-                contained,
-                "`can_teardown` disagrees with the holder of {:?}",
-                self.containment()
-            );
-        }
-        if contained {
+        if !self.released && matches!(self.holder, Holder::Contained(_)) {
             return Ok(());
         }
         Err(Error::Unsupported {
-            op: "tree teardown (kill_tree / terminate_tree)".into(),
+            op: "a call on the process tree (kill_tree / terminate_tree / wait_tree)".into(),
             platform: std::env::consts::OS,
-            detail: "this child holds no actionable tree-teardown mechanism (uncontained, \
-                     or a nested member of an ancestor's containment group). Use kill() for a \
-                     lone process, or tear down the tree via the outermost .contain()ed handle."
+            detail: "this child holds no tree of its own (uncontained, or a nested member of an \
+                     ancestor's containment group). Use kill() and wait() for the child alone, or \
+                     make the call on the outermost .contain()ed handle."
                 .into(),
             source: None,
         })
@@ -155,19 +146,10 @@ impl Tree {
     /// "has the whole tree exited" without polling. `None` for everything else (an uncontained child,
     /// a nested `Delegated` member, or a teardown-only mechanism like a process group or a walk).
     pub(crate) fn drain_edge(&self) -> Option<DrainEdge<'_>> {
-        let edge = match &self.holder {
+        match &self.holder {
             Holder::Contained(mechanism) if !self.released => mechanism.drain_edge(),
             Holder::Contained(_) | Holder::None | Holder::Delegated => None,
-        };
-        if !self.released {
-            debug_assert_eq!(
-                self.containment().can_observe_drain(),
-                edge.is_some(),
-                "`can_observe_drain` disagrees with the drain edge of {:?}",
-                self.containment()
-            );
         }
-        edge
     }
 
     /// Linux: [`Contains::tree_freezer`] of the mechanism; `None` also for a released tree.
@@ -179,8 +161,10 @@ impl Tree {
         }
     }
 
-    /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers.
+    /// [`drain_edge`](Self::drain_edge), or the `Unsupported` a call that needs one answers:
+    /// [`require_contained`](Self::require_contained)'s for a tree with no containment.
     pub(crate) fn require_drain_edge(&self) -> Result<DrainEdge<'_>, Error> {
+        self.require_contained()?;
         self.drain_edge().ok_or_else(|| Error::Unsupported {
             op: "wait for the contained tree to drain (wait_tree / wait_tree_timeout)".into(),
             platform: std::env::consts::OS,

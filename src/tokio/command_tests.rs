@@ -37,9 +37,9 @@ fn get_contain_mode_mirrors_the_sync_command() {
 fn on_lookup_error_mirrors_the_sync_command() {
     use crate::lookup::ErrorPolicy;
     let mut cmd = crate::test_child::tokio_command(Console::Hidden);
-    assert_eq!(cmd.inner.lookup_policy(), &ErrorPolicy::STOP);
+    assert_eq!(cmd.inner.get_on_lookup_error(), &ErrorPolicy::STOP);
     cmd.on_lookup_error(ErrorPolicy::PASS_OVER_DENIED);
-    assert_eq!(cmd.inner.lookup_policy(), &ErrorPolicy::PASS_OVER_DENIED);
+    assert_eq!(cmd.inner.get_on_lookup_error(), &ErrorPolicy::PASS_OVER_DENIED);
 }
 
 /// The run-to-completion helpers' futures are `Send`, so a caller can `tokio::spawn` them: the
@@ -146,9 +146,8 @@ fn tokio_elevate_forwards_to_inner_request() {
     let mut c = crate::test_child::tokio_command(Console::Hidden);
     c.args(["id", "-u"]).elevation_backend(crate::elevation::Backend::Sudo);
     // command_tests is a child module of tokio::command, so it can read the private inner.
-    let req = c.inner.elevation_request();
-    assert!(req.enabled);
-    assert_eq!(req.backend, crate::elevation::Backend::Sudo);
+    assert!(c.inner.get_elevate());
+    assert_eq!(c.inner.get_elevation_backend(), crate::elevation::Backend::Sudo);
 }
 
 #[cfg(unix)]
@@ -169,21 +168,16 @@ async fn tokio_child_elevation_is_none_without_elevate() {
 #[skuld::test]
 fn tokio_raw_executable_records_an_exact_spec() {
     use crate::command::ExecutableSpec;
-    use std::path::Path;
 
     let mut c = crate::test_child::tokio_command(Console::Hidden);
     c.raw_executable("helper");
-    assert!(
-        matches!(c.inner.executable_spec(), Some(ExecutableSpec::Exact(p)) if p == Path::new("helper")),
-        "raw_executable must record Exact, got {:?}",
-        c.inner.executable_spec()
-    );
+    assert_eq!(c.inner.get_executable(), Some(&ExecutableSpec::Exact("helper".into())));
 
     // And the sibling setter still records Search through the same wrapper, so the two are not
     // accidentally wired to the same inner method.
     let mut s = crate::test_child::tokio_command(Console::Hidden);
     s.executable("helper");
-    assert!(matches!(s.inner.executable_spec(), Some(ExecutableSpec::Search(_))));
+    assert_eq!(s.inner.get_executable(), Some(&ExecutableSpec::Search("helper".into())));
 }
 
 // A failure after the spawn reports what became of the child =====

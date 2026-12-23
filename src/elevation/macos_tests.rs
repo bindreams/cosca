@@ -4,7 +4,7 @@ use crate::test_child::Console;
 use std::path::Path;
 
 use super::{build_rewrite, build_shell_command, gui_structural_launch, wrap_do_shell_script};
-use crate::command::{Command, CommandInput};
+use crate::command::{Arguments, Command};
 use crate::elevation::{ElevatedStdio, ElevatedVia};
 use crate::error::{ElevationErrorKind, Error, QuoteErrorKind};
 
@@ -210,7 +210,7 @@ fn an_unknown_arg_max_disables_the_guard_rather_than_guessing() {
 fn a_plain_argv_command_is_accepted() {
     // `gui_cmd()` is default-constructed, so kill_on_drop is already `true`. This
     // pins that the default does NOT make the whole path unreachable.
-    assert!(gui_cmd().kill_on_drop_flag(), "the builder default is assumed here");
+    assert!(gui_cmd().get_kill_on_drop(), "the builder default is assumed here");
     assert!(gui_structural_launch(&gui_cmd()).is_ok());
 }
 
@@ -311,8 +311,8 @@ fn a_commandline_command_is_rejected() {
 #[skuld::test]
 fn an_empty_command_is_rejected() {
     // BOTH internal spellings of "no program", which are separately reachable: a
-    // fresh Command is `CommandInput::Empty`, while `.args([])` takes the `_ =>`
-    // arm of `Command::args` and yields `CommandInput::Argv(vec![])`.
+    // fresh Command is `Arguments::Empty`, while `.args([])` takes the `_ =>`
+    // arm of `Command::args` and yields `Arguments::Argv(vec![])`.
     let mut fresh = crate::test_child::command(Console::Hidden);
     fresh.elevation_auth(crate::elevation::Auth::Gui);
     assert_rejected(&fresh, "program");
@@ -322,7 +322,7 @@ fn an_empty_command_is_rejected() {
         .args::<[&str; 0], &str>([])
         .elevation_auth(crate::elevation::Auth::Gui);
     assert!(
-        matches!(empty_argv.input(), CommandInput::Argv(v) if v.is_empty()),
+        empty_argv.get_arguments() == &Arguments::Argv(Vec::new()),
         "this test only means something if .args([]) really yields Argv(vec![])"
     );
     assert_rejected(&empty_argv, "program");
@@ -361,7 +361,7 @@ fn argv0_yields_that_program_and_the_remaining_args() {
 fn the_derived_command_is_osascript_dash_e_with_one_script_argument() {
     let mut c = gui_cmd();
     let derived = build(&mut c, None).unwrap();
-    let CommandInput::Argv(argv) = derived.input() else {
+    let Arguments::Argv(argv) = derived.get_arguments() else {
         panic!("derived command must be an argv");
     };
     assert_eq!(argv.len(), 3, "exactly osascript, -e, and ONE script argument");
@@ -387,7 +387,7 @@ fn the_derived_command_carries_no_elevation_request() {
     // Otherwise spawning the derived command would re-enter the elevation branch.
     let mut c = gui_cmd();
     let derived = build(&mut c, None).unwrap();
-    assert!(!derived.elevation_request().enabled);
+    assert!(!derived.get_elevate());
 }
 
 #[skuld::test]
@@ -398,7 +398,7 @@ fn kill_on_drop_reaches_the_derived_command() {
         let mut c = gui_cmd();
         c.kill_on_drop(requested);
         let derived = build(&mut c, None).unwrap();
-        assert_eq!(derived.kill_on_drop_flag(), requested);
+        assert_eq!(derived.get_kill_on_drop(), requested);
     }
 }
 
@@ -444,8 +444,8 @@ fn only_the_script_enters_the_current_dir() {
     let mut c = gui_cmd();
     c.current_dir("/tmp");
     let derived = build(&mut c, None).unwrap();
-    assert_eq!(derived.cwd(), None);
-    let CommandInput::Argv(argv) = derived.input() else {
+    assert_eq!(derived.get_current_dir(), None);
+    let Arguments::Argv(argv) = derived.get_arguments() else {
         unreachable!()
     };
     assert!(
@@ -473,18 +473,18 @@ fn the_length_guard_is_enforced_through_the_rewrite() {
 
 #[skuld::test]
 fn the_rewrite_preserves_the_callers_argv_and_moves_its_fds() {
-    // Non-destructive on `input`/`env_ops`, matching the POSIX rewrite's contract —
+    // Non-destructive on `arguments`/`env_ops`, matching the POSIX rewrite's contract —
     // but the fd table is deliberately MOVED, because `ResolvedStdio::File` is not
     // `Clone`. Both halves are asserted so neither can regress unnoticed.
     let mut c = gui_cmd();
     c.stdout(crate::Stdio::pipe()).unwrap();
-    let before = format!("{:?}", c.input());
+    let before = c.get_arguments().clone();
     let derived = build(&mut c, None).unwrap();
-    assert_eq!(format!("{:?}", c.input()), before, "argv must survive the rewrite");
+    assert_eq!(c.get_arguments(), &before, "argv must survive the rewrite");
     assert!(c.env_ops().is_empty());
-    assert!(c.fds().is_empty(), "the caller's fds are moved, not copied");
+    assert_eq!(c.get_fds().next(), None, "the caller's fds are moved, not copied");
     assert!(
-        derived.fds().contains_key(&crate::Fd::STDOUT),
+        derived.get_stdout().is_some(),
         "the moved fds must land on the derived command"
     );
 }

@@ -38,10 +38,10 @@ fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic with a non-text payload".to_owned())
 }
 
-/// Removes `leaf` when dropped, so a test that fails before its own [`drain_and_remove_leaf`] leaves no leaf behind.
-/// Members still in the leaf are killed first (`cgroup.kill`), because the handles that would release them drop after
-/// this guard, and the child cgroups under it go with it ([`remove_tree`]). A leaf already gone is accepted. Any other
-/// failure fails the test, or is printed if the test is already panicking.
+/// On drop, removes a leaf another process made; `StrayLeaves` does not see those. Members still in the leaf are
+/// killed first (`cgroup.kill`), because the handles that would release them drop after this guard, and the child
+/// cgroups under it go with it ([`remove_tree`]). A leaf already gone is accepted. Any other failure fails the test, or
+/// is printed if the test is already panicking.
 ///
 /// A panic inside the removal is caught and reported with its payload: a second panic during unwinding aborts the
 /// test binary.

@@ -2,22 +2,8 @@ use super::*;
 use std::ffi::OsString;
 use std::path::Path;
 
-/// The host's own platform.
-///
-/// The rule this encodes is DIRECTIONAL, not symmetric. Simulating POSIX on Windows is never safe
-/// for a filesystem test: `C:\\Users\\...` is split on its own drive colon, so every candidate is
-/// shredded and the test either fails or — worse — passes vacuously. Any filesystem test that
-/// could run POSIX-simulated must therefore use this flag.
-///
-/// Simulating WINDOWS on a POSIX host is the carve-out, and several filesystem tests below take
-/// it deliberately (`go_win`/`go_win_path`, plus the system-directory block). It works because a
-/// POSIX tempdir path contains no `;` and no drive prefix, so `;`-splitting is a no-op and
-/// `is_absolute()` agrees with the host — the Windows rules then apply to paths they cannot
-/// mangle. That is a property of the paths these tests construct, not a general licence: a
-/// `windows: true` filesystem test that used a path containing `;` would be back in the shredding
-/// case. The carve-out exists because the alternative is worse — the located candidate order, the
-/// `PATH` quoting rule and the system-directory precedence would otherwise be gated only on the
-/// Windows runner.
+/// The host's own platform. A search that finds a file on disk takes this grammar: the paths on disk
+/// are written in it.
 const HOST_WINDOWS: bool = cfg!(windows);
 
 /// A `PATH` value in the HOST's syntax, for filesystem tests.
@@ -36,17 +22,9 @@ fn touch(dir: &Path, name: &str) -> std::path::PathBuf {
     p
 }
 
-/// A filename resolution is guaranteed to look for on the HOST platform, for a logical
-/// extensionless name `base` searched via `go()` (which uses `HOST_WINDOWS`, per this file's own
-/// doc above) — `.exe` appended on Windows, `base` unchanged on POSIX. Planting this keeps a
-/// `go()`-driven filesystem test working on whichever host actually runs it, including a real
-/// Windows CI runner, rather than re-deriving the rule at each call site.
-///
-/// `.exe` is the candidate a BARE name resolves through, and it is also the second candidate a
-/// LOCATED name falls back to, so planting it is correct for either shape (see the "filename
-/// candidate rule" tests below). Tests that care about the located axis specifically — that the
-/// exact name is tried, and tried FIRST — force `windows: true` via `go_win`/`go_win_path` and
-/// plant real filenames, so they gate in ordinary CI rather than only on the Windows runner.
+/// The file name [`go`] finds for the bare name `base` on this host: `.exe` appended on Windows, `base`
+/// unchanged on POSIX. It is also one of the candidates of a located name, so planting it serves either
+/// shape.
 fn exe_name(base: &str) -> String {
     if HOST_WINDOWS {
         format!("{base}.exe")
@@ -67,39 +45,6 @@ fn go(program: &str, cwd: &Path, path: Option<&OsStr>) -> Result<Option<std::pat
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
     })
-}
-
-/// Join directories into a `PATH` string using the GIVEN platform's separator, independent of the
-/// host — unlike [`path_var`], which uses [`std::env::join_paths`] and therefore only agrees with
-/// a `windows` flag that matches the real host (see this file's `HOST_WINDOWS` doc). The
-/// system-directory tests below deliberately force `windows: true`/`false` regardless of host —
-/// that IS the point (system directories are a Windows-only policy, exercised from any host per
-/// this module's own design) — so they need a `PATH` string built for the SIMULATED platform, not
-/// the host's.
-///
-/// On the Windows grammar each entry is quoted, which `split_path_var_windows` copies through
-/// literally, so a `;` in an ambient `TMPDIR` cannot split an entry. Panics on a `"` in any path:
-/// the grammar has no escape for one, and NTFS forbids it in a name.
-pub(crate) fn path_var_for(dirs: &[&Path], windows: bool) -> OsString {
-    let mut path = OsString::new();
-    for (at, dir) in dirs.iter().enumerate() {
-        if at > 0 {
-            path.push(if windows { ";" } else { ":" });
-        }
-        if windows {
-            assert!(
-                !dir.as_os_str().as_encoded_bytes().contains(&b'"'),
-                "precondition: {dir:?} must not contain a `\"` — NTFS forbids it, and the Windows \
-                 PATH grammar cannot express one"
-            );
-            path.push("\"");
-            path.push(dir);
-            path.push("\"");
-        } else {
-            path.push(dir);
-        }
-    }
-    path
 }
 
 // ── pure logic: safe to simulate either platform, since nothing touches the filesystem ──
@@ -131,16 +76,12 @@ fn windows_path_var_quoting_protects_an_embedded_separator() {
 
 #[skuld::test]
 fn windows_path_var_quoting_strips_the_wrapping_quotes() {
-    // A quoted-but-unstripped element (`"C:\bin"`, quote characters retained) fails the
-    // `joined.is_absolute()` check inside `search()`'s loop — a leading `"` is not a
-    // recognised drive prefix — and is therefore SILENTLY DROPPED rather than erroring. So
+    // A quoted-but-unstripped element (`"C:\bin"`, quote characters retained) is not fully
+    // qualified, since a leading `"` is no drive prefix, so `search` would SILENTLY DROP it. So
     // `split_path_var_windows`, which parses quotes itself rather than deferring to
-    // `std::env::split_paths`, must strip them.
-    //
-    // `is_absolute()` is host-specific (see this file's HOST_WINDOWS note), so that half of the
-    // claim is proven separately, end to end, by
-    // `a_quoted_path_entry_with_an_embedded_semicolon_is_not_silently_dropped` on a real Windows
-    // host; this test pins only the quote-stripping itself, which is pure byte logic.
+    // `std::env::split_paths`, must strip them. This pins the stripping;
+    // `windows_disk::a_quoted_path_entry_with_an_embedded_semicolon_is_not_silently_dropped`
+    // searches through a quoted entry.
     let got = split_path_var(Some(OsStr::new(r#""C:\bin""#)), true);
     assert_eq!(got, vec![PathBuf::from(r"C:\bin")], "{got:?}");
 }
@@ -395,82 +336,6 @@ fn a_name_with_a_separator_resolves_against_cwd() {
     assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
 }
 
-/// Drive `search` with the WINDOWS rules regardless of host, so rules that only ship on Windows
-/// are still gated in ordinary CI rather than only on the Windows runner.
-///
-/// Nothing here touches a Windows API: the existence test is `is_file()` on either grammar, and
-/// the `PATH` splitting that the bare-name callers exercise is pure byte logic over
-/// tempdir paths that contain no `;`. See `HOST_WINDOWS` for why simulating Windows on POSIX is
-/// safe here while the reverse never is.
-fn go_win_path(program: &str, cwd: &Path, path: Option<&OsStr>) -> Result<Option<std::path::PathBuf>, Error> {
-    search(ResolveInput {
-        program: Path::new(program),
-        cwd: Some(cwd),
-        system_dirs: &no_system_dirs,
-        path_var: path,
-        windows: true,
-        policy: &ErrorPolicy::STOP,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
-}
-
-fn go_win(program: &str, cwd: &Path) -> Result<Option<std::path::PathBuf>, Error> {
-    go_win_path(program, cwd, None)
-}
-
-#[skuld::test]
-fn a_located_extensionless_image_resolves_on_windows() {
-    // THE REGRESSION GATE. `main` returned an existing absolute/pathed file verbatim; extending
-    // the bare-name rule to the located axis briefly made `executable(r"C:\tools\myapp")` a hard
-    // `NotFound` for any image not named `.exe`/`.com`. Neither `CreateProcessW` mode does that —
-    // the command-line mode
-    // documents "if the file name contains a path, .exe is not appended", and `lpApplicationName`
-    // (what this resolver actually feeds) documents "no default extension is assumed".
-    let cwd = tempfile::tempdir().unwrap();
-    let want = touch(cwd.path(), "myapp");
-    let got = go_win("./myapp", cwd.path())
-        .unwrap()
-        .expect("an extensionless pathed image must resolve");
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
-#[skuld::test]
-fn a_located_image_with_an_unrelated_extension_resolves_on_windows() {
-    // Same gate, for the `.bin`/`.dat`/staged-payload shape: the PE/COFF format makes no
-    // extension normative, so cosca must not invent one for a file the caller named by path.
-    let cwd = tempfile::tempdir().unwrap();
-    let want = touch(cwd.path(), "thing.bin");
-    let got = go_win("./thing.bin", cwd.path())
-        .unwrap()
-        .expect("a .bin image must resolve");
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
-#[skuld::test]
-fn a_located_name_prefers_the_exact_file_over_the_exe_one() {
-    // Candidate ORDER, pinned: with both `myapp` and `myapp.exe` present, the exact name the
-    // caller wrote wins. This is `main`'s ordering, kept deliberately — "you named this file"
-    // is the whole point of the located axis. Flipping the two candidates fails here.
-    let cwd = tempfile::tempdir().unwrap();
-    let want = touch(cwd.path(), "myapp");
-    touch(cwd.path(), "myapp.exe");
-    let got = go_win("./myapp", cwd.path()).unwrap().unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
-#[skuld::test]
-fn a_located_name_still_falls_back_to_exe_when_only_that_exists() {
-    // The cross-platform ergonomic the `.exe` rule exists for: `executable("bin/my-program")`
-    // written once must find `my-program.exe` on Windows without the caller appending it. Losing
-    // the second candidate fails here, so neither candidate can be dropped without a red test.
-    let cwd = tempfile::tempdir().unwrap();
-    let want = touch(cwd.path(), "my-program.exe");
-    let got = go_win("./my-program", cwd.path()).unwrap().unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
 #[skuld::test]
 fn empty_path_elements_are_skipped() {
     let cwd = tempfile::tempdir().unwrap();
@@ -485,11 +350,11 @@ fn empty_path_elements_are_skipped() {
     ));
     // An empty element means "the current directory" — resolving through it would reopen the
     // binary-planting hole the module doc on the current directory exists to close. This is
-    // guarded by `search()`'s single `joined.is_absolute()` check: an empty `PATH` element joins
+    // guarded by `search()`'s single `is_absolute_name` check: an empty `PATH` element joins
     // to a RELATIVE path (`Shape::BareName` never puts `cwd` itself in `dirs`), which `is_file`
     // would then stat against the PROCESS's real OS cwd, not the `cwd` parameter `go()` was handed.
     // For that hazard to be live, the process's real cwd must actually BE `cwd.path()` (holding the
-    // planted file) for the duration — otherwise deleting `joined.is_absolute() &&` still finds
+    // planted file) for the duration — otherwise deleting that check still finds
     // nothing there and this passes for the wrong reason, on any host. That process must not be
     // THIS one (every other test in this binary shares its cwd), so the check runs in a re-exec'd
     // child spawned with `cwd.path()` as its OS-level cwd instead — see
@@ -531,7 +396,7 @@ fn relative_path_elements_are_skipped() {
         "positive control"
     );
     // `.` resolves against the process cwd just as surely as an empty element does — and is
-    // rejected by the same `joined.is_absolute()` check `empty_path_elements_are_skipped`
+    // rejected by the same `is_absolute_name` check `empty_path_elements_are_skipped`
     // exercises above, not a distinct code path. Same reasoning as there: the process's real OS cwd
     // must actually be `cwd.path()` for this to be a live check, and that process must not be THIS
     // one — see `fixture_empty_path_elements_are_skipped`'s doc.
@@ -556,60 +421,6 @@ fn fixture_relative_path_elements_are_skipped() {
         "the parent must have planted `tool` in this directory: {cwd:?}"
     );
     assert_missed("tool", go("tool", &cwd, Some(OsStr::new("."))));
-}
-
-// ── the Windows .exe rule ────────────────────────────────────────────────────────────
-
-#[skuld::test]
-fn the_exe_file_wins_over_an_extensionless_namesake_beside_it() {
-    // Named for what it can actually observe. Re-adding an extensionless SECOND candidate for a
-    // bare name would NOT fail this test — `tool.exe` is tried first and wins either way — so it
-    // cannot gate the one-candidate property despite the directory being set up for it. That
-    // property is gated by `bare_extensionless_name_gets_only_the_exe_candidate`, which compares
-    // the candidate list directly; this one pins the end-to-end outcome on a real filesystem.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    touch(bin.path(), "tool"); // must be ignored entirely, not merely lose a preference
-    let want = touch(bin.path(), "tool.exe");
-    let p = path_var_for(&[bin.path()], true);
-    assert_eq!(go_win_path("tool", cwd.path(), Some(&p)).unwrap(), Some(want));
-}
-
-#[skuld::test]
-fn an_extensionless_file_no_longer_resolves_even_with_no_exe_on_path() {
-    // There is no extensionless fallback candidate, so a bare `tool` with only an extensionless
-    // `tool` file on PATH — no `tool.exe` anywhere — must fail to resolve, matching
-    // `CreateProcessW`/`cmd.exe`/`pwsh`/`powershell.exe`, all of which refuse to run it (measured
-    // on real Windows CI). Catches a two-candidate rule being reintroduced.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    touch(bin.path(), "tool");
-    let p = path_var_for(&[bin.path()], true);
-    assert_missed("tool", go_win_path("tool", cwd.path(), Some(&p)));
-
-    // Positive control: the SAME directory and PATH resolve once `tool.exe` is present, so the
-    // miss above is the candidate rule and not a broken `path_var_for` silently dropping the
-    // entry — which would leave this test green for the wrong reason.
-    let want = touch(bin.path(), "tool.exe");
-    assert_eq!(go_win_path("tool", cwd.path(), Some(&p)).unwrap(), Some(want));
-}
-
-#[skuld::test]
-fn a_quoted_path_entry_with_an_embedded_semicolon_is_not_silently_dropped() {
-    // N1, end to end: before quote handling, an unquoted split shredded `sub;dir` at the `;`,
-    // and even a quoted-but-unstripped entry failed `is_absolute()` and vanished with no error —
-    // a PATH entry that disappears rather than erroring. A real executable, reachable only
-    // through a quoted entry naming a directory that itself contains a literal `;`, must resolve.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    let semi_dir = bin.path().join("sub;dir");
-    std::fs::create_dir(&semi_dir).unwrap();
-    // `tool.exe`, not extensionless `tool`: the bare-name rule (see the "filename
-    // candidate rule" tests above) means a bare `tool` only ever looks for `tool.exe` on
-    // Windows now, so this quoting test must plant the file it can actually find.
-    let want = touch(&semi_dir, "tool.exe");
-    let quoted = OsString::from(format!("\"{}\"", semi_dir.display()));
-    assert_eq!(go_win_path("tool", cwd.path(), Some(&quoted)).unwrap(), Some(want));
 }
 
 // ── the contract every backend depends on ────────────────────────────────────────────
@@ -693,152 +504,14 @@ fn fixture_relative_cwd_is_applied_once() {
     }
 }
 
-// ── Windows system directories precede PATH for a bare name ─────────────────────────────
-//
-// These four tests exercise `ResolveInput::system_dirs` directly: `System32`/the Windows
-// directory precede `PATH` for a bare name, on Windows only. They force `windows` explicitly
-// true/false — never `HOST_WINDOWS` — because the policy under test is Windows-only by definition
-// and this module is deliberately built to be exercised from any host; forcing the flag (rather
-// than relying on the host actually being Windows) is what makes these tests run in ordinary CI,
-// not just the Windows runner. `system_dirs` here always calls back into a fabricated closure the
-// test controls, so these tests do not depend on real system directories existing.
-
-#[skuld::test]
-fn bare_name_in_a_system_dir_and_on_path_resolves_from_the_system_dir() {
-    // THE regression gate. If system-directory precedence over PATH is ever silently dropped
-    // again (e.g. by a future edit that forgets to prepend `system_dirs` before `split_path_var`,
-    // or that gates it on the wrong condition), this test starts finding the PATH decoy instead of
-    // the system-dir file, and fails. That is the entire point of this test's existence: pin the
-    // ordering, not just that resolution succeeds.
-    let cwd = tempfile::tempdir().unwrap();
-    let sysdir = tempfile::tempdir().unwrap();
-    let pathdir = tempfile::tempdir().unwrap();
-    // `tool.exe`, not extensionless `tool`: forced `windows: true` below means resolution only
-    // ever looks for `tool.exe` (the bare-name rule — see the "filename candidate
-    // filename rule" tests above), so an extensionless file here would never be found by either
-    // side and `search(...)` would miss instead of exercising the
-    // ordering this test exists to pin.
-    let want = touch(sysdir.path(), "tool.exe");
-    touch(pathdir.path(), "tool.exe"); // PATH decoy: same name, must lose to the system dir.
-    let system_dirs = [sysdir.path().to_path_buf()];
-    let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system_dirs.to_vec()) };
-    let path = path_var_for(&[pathdir.path()], true);
-    let got = search(ResolveInput {
-        program: Path::new("tool"),
-        cwd: Some(cwd.path()),
-        system_dirs: &system_dirs_fn,
-        path_var: Some(&path),
-        windows: true,
-        policy: &ErrorPolicy::STOP,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
-#[skuld::test]
-fn bare_name_only_on_path_still_resolves_from_path() {
-    // Adding a search step ahead of PATH must not turn into REPLACING PATH: a name that exists
-    // only on PATH, with real (non-matching) system dirs present, must still resolve — otherwise
-    // this "fix" would trade the widening it closes for a new, opposite regression: real commands
-    // installed only via PATH (which is most of them) breaking outright.
-    let cwd = tempfile::tempdir().unwrap();
-    let sysdir = tempfile::tempdir().unwrap(); // present, but has nothing named "tool.exe"
-    let pathdir = tempfile::tempdir().unwrap();
-    let want = touch(pathdir.path(), "tool.exe"); // forced windows: true below -> only "tool.exe" is tried
-    let system_dirs = [sysdir.path().to_path_buf()];
-    let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system_dirs.to_vec()) };
-    let path = path_var_for(&[pathdir.path()], true);
-    let got = search(ResolveInput {
-        program: Path::new("tool"),
-        cwd: Some(cwd.path()),
-        system_dirs: &system_dirs_fn,
-        path_var: Some(&path),
-        windows: true,
-        policy: &ErrorPolicy::STOP,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-}
-
-#[skuld::test]
-fn empty_system_dirs_reproduces_the_pre_fix_path_only_search() {
-    // Every test in this file predating this fix calls `go()`, which passes
-    // `system_dirs: &no_system_dirs` (see `go`'s definition above). That is only a safe default if
-    // returning no directories is truly a no-op — otherwise those tests would have silently
-    // stopped meaning what their own doc comments say the day this field was added, without a
-    // single one of them failing to notice. This test pins the no-op directly: positive control
-    // resolves via PATH exactly as `bare_name_resolves_from_path` above expects, and the negative
-    // control (nothing anywhere) still fails closed exactly as
-    // `bare_name_is_not_resolved_from_the_current_directory` expects.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    let want = touch(bin.path(), "tool.exe"); // forced windows: true below -> only "tool.exe" is tried
-    let path = path_var_for(&[bin.path()], true);
-    let got = search(ResolveInput {
-        program: Path::new("tool"),
-        cwd: Some(cwd.path()),
-        system_dirs: &no_system_dirs,
-        path_var: Some(&path),
-        windows: true,
-        policy: &ErrorPolicy::STOP,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
-
-    // Negative control: nothing on PATH and an empty system_dirs must still fail closed, not
-    // silently succeed by, say, treating "no system directories" as "search the cwd instead".
-    let miss = search(ResolveInput {
-        program: Path::new("tool"),
-        cwd: Some(cwd.path()),
-        system_dirs: &no_system_dirs,
-        path_var: None,
-        windows: true,
-        policy: &ErrorPolicy::STOP,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    });
-    assert_missed("tool", miss);
-}
-
 #[skuld::test]
 fn posix_ignores_system_dirs_entirely() {
-    // `system_dirs` exists to reproduce a WINDOWS-only search order (`CreateProcessW`'s
-    // NULL-`lpApplicationName` rule) — POSIX's own `execvp`/`posix_spawn` PATH search has no
-    // system-directory step at all, so consulting `system_dirs` off Windows would fabricate a
-    // search step POSIX resolution never had, which is a widening with no upstream justification
-    // (and directly contradicts this module's own POSIX-coverage doc). Gating on `input.windows`
-    // itself — rather than trusting every POSIX caller to always return no directories — is what
-    // makes that impossible even if a future POSIX caller's `system_dirs` closure would return a
-    // non-empty answer. The system dir here genuinely contains a matching, executable file: if the
-    // guard were ever weakened to call the closure regardless of `windows`, this test starts
-    // panicking from inside the closure instead of passing, and that flip is exactly what it
-    // exists to catch.
-    let cwd = tempfile::tempdir().unwrap();
-    let sysdir = tempfile::tempdir().unwrap();
-    touch(sysdir.path(), "tool");
-    let system_dirs = [sysdir.path().to_path_buf()];
-    // Panics, rather than merely returning the (non-empty, matching) directory, if the `windows`
-    // guard is ever weakened to call this off Windows: a call that returned the real answer would
-    // pass silently and defeat the point of this test.
-    let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> {
-        panic!("system_dirs must not be queried when windows is false: {system_dirs:?}")
-    };
+    // `system_dirs` reproduces `CreateProcessW`'s search order, which POSIX has no counterpart to.
+    let system_dirs_fn =
+        || -> Result<Vec<PathBuf>, Error> { panic!("system_dirs must not be queried when windows is false") };
     let got = search(ResolveInput {
         program: Path::new("tool"),
-        cwd: Some(cwd.path()),
+        cwd: None,
         system_dirs: &system_dirs_fn,
         path_var: None,
         windows: false,
@@ -851,21 +524,13 @@ fn posix_ignores_system_dirs_entirely() {
 }
 
 #[skuld::test]
-fn a_located_name_still_resolves_when_the_system_dirs_query_fails() {
-    // `system_dirs` is called only from the `BareName` arm (see `ResolveInput::system_dirs`'s own
-    // doc), after every shape refusal above it has already passed — a `Located` name (one
-    // containing a separator) never reaches that arm at all. So a query that CAN fail (the
-    // production caller reaches the OS; see `lookup::windows::windows_system_dirs`) must not
-    // be able to break resolving one. Panics, rather than returning `Err`, if `system_dirs` is ever
-    // called here: a call that happened to return `Err` and got silently absorbed would pass this
-    // test and defeat the point of it.
-    let cwd = tempfile::tempdir().unwrap();
-    let want = touch(cwd.path(), "myapp");
+fn a_located_name_never_queries_the_system_dirs() {
+    // Only a bare name reaches the query, so one that fails cannot break a located name.
     let system_dirs_fn =
         || -> Result<Vec<PathBuf>, Error> { panic!("system_dirs must not be queried for a Located name") };
     let got = search(ResolveInput {
-        program: Path::new("./myapp"),
-        cwd: Some(cwd.path()),
+        program: Path::new(r".\myapp"),
+        cwd: Some(Path::new(r"C:\no-such-dir-41d9")),
         system_dirs: &system_dirs_fn,
         path_var: None,
         windows: true,
@@ -873,10 +538,8 @@ fn a_located_name_still_resolves_when_the_system_dirs_query_fails() {
         normalise: &as_written,
         child_drive_dir: &no_drive_dir,
         same_drive: &ascii_same_drive,
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    });
+    assert_missed(r".\myapp", got);
 }
 
 #[skuld::test]
@@ -888,15 +551,14 @@ fn a_bare_name_fails_closed_when_the_system_dirs_query_fails() {
     // returns no directories on purpose) and not a generic `NotFound` that discards which query
     // failed and why. A matching file sits on `PATH` so a pass here could only come from swallowing
     // the error and searching `PATH` anyway, not from an honest miss.
-    let cwd = tempfile::tempdir().unwrap();
     let pathdir = tempfile::tempdir().unwrap();
     touch(pathdir.path(), "tool.exe");
-    let path = path_var_for(&[pathdir.path()], true);
+    let path = path_var(&[pathdir.path()]);
     let system_dirs_fn =
         || -> Result<Vec<PathBuf>, Error> { Err(Error::Io(std::io::Error::other("system_dirs query failed"))) };
     let got = search(ResolveInput {
         program: Path::new("tool"),
-        cwd: Some(cwd.path()),
+        cwd: None,
         system_dirs: &system_dirs_fn,
         path_var: Some(&path),
         windows: true,
@@ -911,34 +573,6 @@ fn a_bare_name_fails_closed_when_the_system_dirs_query_fails() {
         }
         other => panic!("expected the system_dirs error to propagate verbatim, got {other:?}"),
     }
-}
-
-// ── the located axis does not search, and a miss is None ─────────────────────────────
-
-#[skuld::test]
-fn a_located_name_never_falls_back_to_a_search() {
-    // A name containing a separator resolves against the base with no `system_dirs` or `PATH`
-    // search. Nothing gated that: making `Shape::Located` also visit
-    // `system_dirs`/`PATH` passed the whole suite. The consequence is concrete —
-    // `executable("./helper")` with no `./helper` present would silently load a `helper.exe` from
-    // `PATH`, a file the caller explicitly did not name.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    // A decoy the search WOULD find, under both located candidate spellings.
-    touch(bin.path(), "helper");
-    touch(bin.path(), "helper.exe");
-    let pv = path_var_for(&[bin.path()], true);
-    // A miss, not a refusal: `./helper` is a perfectly good name, it just is not there.
-    assert_missed("./helper", go_win_path("./helper", cwd.path(), Some(&pv)));
-}
-
-#[skuld::test]
-fn a_miss_is_none() {
-    // A miss is no error: the name was accepted and searched, and nothing matched. (A name that
-    // names no file is a REFUSAL, not a miss — see the module doc's kind rule.)
-    let cwd = tempfile::tempdir().unwrap();
-    let name = "no-such-program-41d9";
-    assert_missed(name, go_win_path(name, cwd.path(), None));
 }
 
 #[skuld::test]
@@ -1016,26 +650,29 @@ fn assert_missed<T: std::fmt::Debug>(name: &str, got: Result<Option<T>, Error>) 
     }
 }
 
+/// Names the Windows grammar accepts, which no disk here holds.
+const ABSENT_NAMES: &[&str] = &[
+    "tool",
+    // `std` recognises a verbatim drive whichever separator follows it, so this is
+    // `\\?\C:` plus a path, not a bare prefix. Pins the parser against `std`'s own rule.
+    r"\\?\C:/x",
+    "./missing",
+    r"C:\abs\missing.exe",
+    // A dot-run INTERIOR component is an ordinary directory name: searched, not refused.
+    r"C:\dir\...\tool.exe",
+    r"sub\missing",
+    "sub/missing",
+];
+
 #[skuld::test]
 fn an_accepted_name_that_is_simply_absent_is_a_miss() {
     // The negative control for every refusal in this block, and the other half of the kind rule:
-    // each of these IS accepted, IS searched, and merely misses — a different disk (or `PATH`)
-    // resolves any of them, so none may be reported as refused.
-    let cwd = tempfile::tempdir().unwrap();
-    for n in [
-        "tool",
-        // `std` recognises a verbatim drive whichever separator follows it, so this is
-        // `\\?\C:` plus a path, not a bare prefix. Pins the parser against `std`'s own rule.
-        r"\\?\C:/x",
-        "./missing",
-        r"C:\abs\missing.exe",
-        // A dot-run INTERIOR component is an ordinary directory name: searched, not refused.
-        r"C:\dir\...\tool.exe",
-        r"sub\missing",
-        "sub/missing",
-    ] {
-        assert_missed(n, go_win_path(n, cwd.path(), None));
+    // each of these IS accepted and merely misses — a different disk (or `PATH`) resolves any of
+    // them, so none may be reported as refused.
+    for n in ABSENT_NAMES {
+        assert!(refusal(OsStr::new(n), true).is_none(), "{n:?} is not refused");
     }
+    let cwd = tempfile::tempdir().unwrap();
     assert_missed("tool", go(&exe_name("tool"), cwd.path(), None));
 }
 
@@ -1093,48 +730,32 @@ fn a_stemless_program_is_refused_on_posix_too() {
     }
 }
 
+const TRAILING_DOT_OR_SPACE_NAMES: &[&str] = &[
+    "...",
+    "....",
+    ". ",
+    " .",
+    ".. ",
+    "   ",
+    "tool.",
+    "tool ",
+    r"C:\t\...",
+    r"C:\t\. ",
+    r"C:\t\dir\.. ",
+];
+
 #[skuld::test]
 fn a_trailing_dot_or_space_is_an_ordinary_name_on_both_platforms() {
     // A trailing dot or space is an ordinary filename character on either platform, so each of
     // these names a file and gets searched for. Win32's trimming is not modelled: it describes a
     // path STRING entering an API, and Microsoft's own rule concedes such a file CAN be created.
-    let cwd = tempfile::tempdir().unwrap();
-    for n in [
-        "...",
-        "....",
-        ". ",
-        " .",
-        ".. ",
-        "   ",
-        "tool.",
-        "tool ",
-        r"C:\t\...",
-        r"C:\t\. ",
-        r"C:\t\dir\.. ",
-    ] {
-        assert!(!names_no_file(OsStr::new(n), true), "{n:?} names a file on Windows");
-        assert_missed(n, go_win_path(n, cwd.path(), None));
+    for n in TRAILING_DOT_OR_SPACE_NAMES {
+        assert!(refusal(OsStr::new(n), true).is_none(), "{n:?} is not refused");
     }
     for n in ["tool.", "tool ", "...", ". ", " .", "....", "a.", "bin/tool."] {
         assert!(!names_no_file(OsStr::new(n), false), "{n:?} names a file on POSIX");
         assert_eq!(candidate(n, false), vec![n.to_string()], "POSIX never rewrites a name");
     }
-}
-
-#[skuld::test]
-fn a_dot_run_name_is_searched_for_like_any_other_bare_name() {
-    // The live half, on the filesystem: `...` is a NAME, so the bare rule appends `.exe` to it and
-    // the search finds `....exe` exactly as it finds `tool.exe` for `tool`. Not a plantable
-    // invention — the candidate is the caller's own bytes plus the documented suffix, and a writer
-    // who can drop `....exe` into a searched directory can drop `tool.exe` there just as easily.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    let planted = touch(bin.path(), "....exe");
-    let pv = path_var_for(&[bin.path()], true);
-    let got = go_win_path("...", cwd.path(), Some(&pv))
-        .unwrap()
-        .expect("`...` names a file and must resolve");
-    assert_eq!(got, planted, "{got:?}");
 }
 
 #[skuld::test]
@@ -1292,9 +913,7 @@ fn a_name_under_a_windows_prefix_is_still_a_filename() {
     }
 }
 
-/// `#[cfg(unix)]`, not a `windows: false` simulation: this touches the filesystem, and
-/// POSIX-simulating on a Windows host shreds every candidate on its drive colon (see
-/// `HOST_WINDOWS`). On a POSIX host `go` already applies the POSIX rules.
+/// Unix only: it plants names holding `\`, a separator on Windows.
 #[cfg(unix)]
 #[skuld::test]
 fn a_posix_name_with_a_stem_still_resolves() {
@@ -1304,30 +923,13 @@ fn a_posix_name_with_a_stem_still_resolves() {
     // Windows separator set would see `bin/` and `a/.` and refuse both.
     let cwd = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
-    let pv = path_var_for(&[bin.path()], false);
+    let pv = path_var(&[bin.path()]);
     for n in [r"bin\", r"a\.", ".helper", "..helper"] {
         touch(bin.path(), n);
         let got = go(n, cwd.path(), Some(&pv));
         assert!(
             matches!(got, Ok(Some(_))),
             "{n:?} has a stem on POSIX and must resolve, got {got:?}"
-        );
-    }
-}
-
-#[skuld::test]
-fn a_name_with_a_stem_still_resolves() {
-    // Negative control for the three tests above: the refusal must key on a MISSING stem, not on
-    // a leading dot. `.helper` and `..helper` are ordinary filenames and must survive.
-    let cwd = tempfile::tempdir().unwrap();
-    let bin = cwd.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    for n in [".helper", "..helper", "tool.exe"] {
-        touch(&bin, n);
-        let got = go_win_path(&format!("{}/{}", bin.display(), n), cwd.path(), None);
-        assert!(
-            matches!(got, Ok(Some(_))),
-            "{n:?} has a stem and must resolve, got {got:?}"
         );
     }
 }
@@ -1411,4 +1013,313 @@ fn the_stop_names_the_candidate_then_the_entry() {
         unexamined_context(Path::new("/bin/d/tool"), Some(Path::new("/bin/d"))),
         r#"could not tell whether "/bin/d/tool" exists in "/bin/d", so the search stops"#
     );
+}
+
+// ===== the Windows grammar over real files =====
+
+/// Searches that read files on the Windows grammar, which only a Windows host's paths are written in.
+#[cfg(windows)]
+mod windows_disk {
+    use super::*;
+
+    // ── located names, and misses ───────────────────────────────────────────────────────────
+
+    #[skuld::test]
+    fn a_located_extensionless_image_resolves_on_windows() {
+        // A located name needs no extension. Neither `CreateProcessW` mode requires one: the
+        // command-line mode documents "if the file name contains a path, .exe is not appended", and
+        // `lpApplicationName` (what this resolver feeds) documents "no default extension is assumed".
+        let cwd = tempfile::tempdir().unwrap();
+        let want = touch(cwd.path(), "myapp");
+        let got = go("./myapp", cwd.path(), None)
+            .unwrap()
+            .expect("an extensionless pathed image must resolve");
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn a_located_image_with_an_unrelated_extension_resolves_on_windows() {
+        // Same gate, for the `.bin`/`.dat`/staged-payload shape: the PE/COFF format makes no
+        // extension normative, so cosca must not invent one for a file the caller named by path.
+        let cwd = tempfile::tempdir().unwrap();
+        let want = touch(cwd.path(), "thing.bin");
+        let got = go("./thing.bin", cwd.path(), None)
+            .unwrap()
+            .expect("a .bin image must resolve");
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn a_located_name_prefers_the_exact_file_over_the_exe_one() {
+        // Candidate ORDER, pinned: with both `myapp` and `myapp.exe` present, the exact name the
+        // caller wrote wins. This is `main`'s ordering, kept deliberately — "you named this file"
+        // is the whole point of the located axis. Flipping the two candidates fails here.
+        let cwd = tempfile::tempdir().unwrap();
+        let want = touch(cwd.path(), "myapp");
+        touch(cwd.path(), "myapp.exe");
+        let got = go("./myapp", cwd.path(), None).unwrap().unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn a_located_name_still_falls_back_to_exe_when_only_that_exists() {
+        // The cross-platform ergonomic the `.exe` rule exists for: `executable("bin/my-program")`
+        // written once must find `my-program.exe` on Windows without the caller appending it. Losing
+        // the second candidate fails here, so neither candidate can be dropped without a red test.
+        let cwd = tempfile::tempdir().unwrap();
+        let want = touch(cwd.path(), "my-program.exe");
+        let got = go("./my-program", cwd.path(), None).unwrap().unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn a_name_with_a_stem_still_resolves() {
+        // Negative control for the stem refusals: a refusal must key on a MISSING stem, not on
+        // a leading dot. `.helper` and `..helper` are ordinary filenames and must survive.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = cwd.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for n in [".helper", "..helper", "tool.exe"] {
+            touch(&bin, n);
+            let got = go(&format!("{}/{}", bin.display(), n), cwd.path(), None);
+            assert!(
+                matches!(got, Ok(Some(_))),
+                "{n:?} has a stem and must resolve, got {got:?}"
+            );
+        }
+    }
+
+    #[skuld::test]
+    fn a_located_name_never_falls_back_to_a_search() {
+        // A name containing a separator resolves against the base with no `system_dirs` or `PATH`
+        // search. With one, `executable("./helper")` with no `./helper` present would silently load a
+        // `helper.exe` from `PATH`, a file the caller explicitly did not name.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        // A decoy the search WOULD find, under both located candidate spellings.
+        touch(bin.path(), "helper");
+        touch(bin.path(), "helper.exe");
+        let pv = path_var(&[bin.path()]);
+        // A miss, not a refusal: `./helper` is a perfectly good name, it just is not there.
+        assert_missed("./helper", go("./helper", cwd.path(), Some(&pv)));
+    }
+
+    #[skuld::test]
+    fn a_miss_is_none() {
+        // A miss is no error: the name was accepted and searched, and nothing matched. (A name that
+        // names no file is a REFUSAL, not a miss — see the module doc's kind rule.)
+        let cwd = tempfile::tempdir().unwrap();
+        let name = "no-such-program-41d9";
+        assert_missed(name, go(name, cwd.path(), None));
+    }
+
+    #[skuld::test]
+    fn an_absent_name_is_searched_for_and_missed() {
+        let cwd = tempfile::tempdir().unwrap();
+        for n in ABSENT_NAMES {
+            assert_missed(n, go(n, cwd.path(), None));
+        }
+    }
+
+    #[skuld::test]
+    fn a_name_with_a_trailing_dot_or_space_is_searched_for() {
+        let cwd = tempfile::tempdir().unwrap();
+        for n in TRAILING_DOT_OR_SPACE_NAMES {
+            assert_missed(n, go(n, cwd.path(), None));
+        }
+    }
+
+    // ── a name searched for ─────────────────────────────────────────────────────────────────
+
+    #[skuld::test]
+    fn the_exe_file_wins_over_an_extensionless_namesake_beside_it() {
+        // Named for what it can actually observe. Re-adding an extensionless SECOND candidate for a
+        // bare name would NOT fail this test — `tool.exe` is tried first and wins either way — so it
+        // cannot gate the one-candidate property despite the directory being set up for it. That
+        // property is gated by `bare_extensionless_name_gets_only_the_exe_candidate`, which compares
+        // the candidate list directly; this one pins the end-to-end outcome on a real filesystem.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        touch(bin.path(), "tool"); // must be ignored entirely, not merely lose a preference
+        let want = touch(bin.path(), "tool.exe");
+        let p = path_var(&[bin.path()]);
+        assert_eq!(go("tool", cwd.path(), Some(&p)).unwrap(), Some(want));
+    }
+
+    #[skuld::test]
+    fn an_extensionless_file_no_longer_resolves_even_with_no_exe_on_path() {
+        // There is no extensionless fallback candidate, so a bare `tool` with only an extensionless
+        // `tool` file on PATH — no `tool.exe` anywhere — must fail to resolve, matching
+        // `CreateProcessW`/`cmd.exe`/`pwsh`/`powershell.exe`, all of which refuse to run it (measured
+        // on real Windows CI). Catches a two-candidate rule being reintroduced.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        touch(bin.path(), "tool");
+        let p = path_var(&[bin.path()]);
+        assert_missed("tool", go("tool", cwd.path(), Some(&p)));
+
+        // Positive control: the SAME directory and PATH resolve once `tool.exe` is present, so the
+        // miss above is the candidate rule and not a broken `PATH` value silently dropping the
+        // entry — which would leave this test green for the wrong reason.
+        let want = touch(bin.path(), "tool.exe");
+        assert_eq!(go("tool", cwd.path(), Some(&p)).unwrap(), Some(want));
+    }
+
+    #[skuld::test]
+    fn a_quoted_path_entry_with_an_embedded_semicolon_is_not_silently_dropped() {
+        // An unquoted split shreds `sub;dir` at the `;`, and a quoted but unstripped entry is not
+        // fully qualified: either way a PATH entry would disappear rather than error. A real
+        // executable, reachable only through a quoted entry naming a directory that itself contains a
+        // literal `;`, must resolve.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let semi_dir = bin.path().join("sub;dir");
+        std::fs::create_dir(&semi_dir).unwrap();
+        let want = touch(&semi_dir, "tool.exe");
+        let quoted = OsString::from(format!("\"{}\"", semi_dir.display()));
+        assert_eq!(go("tool", cwd.path(), Some(&quoted)).unwrap(), Some(want));
+    }
+
+    #[skuld::test]
+    fn a_dot_run_name_is_searched_for_like_any_other_bare_name() {
+        // `...` is a NAME, so the bare rule appends `.exe` to it and the search finds `....exe` exactly
+        // as it finds `tool.exe` for `tool`. Not a plantable invention — the candidate is the caller's
+        // own bytes plus the documented suffix, and a writer who can drop `....exe` into a searched
+        // directory can drop `tool.exe` there just as easily.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let planted = touch(bin.path(), "....exe");
+        let pv = path_var(&[bin.path()]);
+        let got = go("...", cwd.path(), Some(&pv))
+            .unwrap()
+            .expect("`...` names a file and must resolve");
+        assert_eq!(got, planted, "{got:?}");
+    }
+
+    // `system_dirs` answers what the test states, so no real system directory is involved.
+
+    #[skuld::test]
+    fn bare_name_in_a_system_dir_and_on_path_resolves_from_the_system_dir() {
+        // Pins the order, `system_dirs` before `PATH`: the `PATH` copy is a decoy.
+        let cwd = tempfile::tempdir().unwrap();
+        let sysdir = tempfile::tempdir().unwrap();
+        let pathdir = tempfile::tempdir().unwrap();
+        // `tool.exe`, not extensionless `tool`: a bare name is searched as `tool.exe` alone (the
+        // "filename candidate rule" tests), so an extensionless file here would be found on neither
+        // side and `search(...)` would miss instead of exercising the ordering this test exists to
+        // pin.
+        let want = touch(sysdir.path(), "tool.exe");
+        touch(pathdir.path(), "tool.exe"); // PATH decoy: same name, must lose to the system dir.
+        let system_dirs = [sysdir.path().to_path_buf()];
+        let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system_dirs.to_vec()) };
+        let path = path_var(&[pathdir.path()]);
+        let got = search(ResolveInput {
+            program: Path::new("tool"),
+            cwd: Some(cwd.path()),
+            system_dirs: &system_dirs_fn,
+            path_var: Some(&path),
+            windows: true,
+            policy: &ErrorPolicy::STOP,
+            normalise: &as_written,
+            child_drive_dir: &no_drive_dir,
+            same_drive: &ascii_same_drive,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn bare_name_only_on_path_still_resolves_from_path() {
+        // The system directories precede `PATH` and do not replace it.
+        let cwd = tempfile::tempdir().unwrap();
+        let sysdir = tempfile::tempdir().unwrap(); // present, but has nothing named "tool.exe"
+        let pathdir = tempfile::tempdir().unwrap();
+        let want = touch(pathdir.path(), "tool.exe"); // only "tool.exe" is tried
+        let system_dirs = [sysdir.path().to_path_buf()];
+        let system_dirs_fn = || -> Result<Vec<PathBuf>, Error> { Ok(system_dirs.to_vec()) };
+        let path = path_var(&[pathdir.path()]);
+        let got = search(ResolveInput {
+            program: Path::new("tool"),
+            cwd: Some(cwd.path()),
+            system_dirs: &system_dirs_fn,
+            path_var: Some(&path),
+            windows: true,
+            policy: &ErrorPolicy::STOP,
+            normalise: &as_written,
+            child_drive_dir: &no_drive_dir,
+            same_drive: &ascii_same_drive,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[skuld::test]
+    fn empty_system_dirs_reproduces_the_pre_fix_path_only_search() {
+        // `go()` passes `no_system_dirs`, so returning no directories must be a no-op: a name on
+        // `PATH` resolves, and a name nowhere is missed.
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let want = touch(bin.path(), "tool.exe"); // only "tool.exe" is tried
+        let path = path_var(&[bin.path()]);
+        let got = search(ResolveInput {
+            program: Path::new("tool"),
+            cwd: Some(cwd.path()),
+            system_dirs: &no_system_dirs,
+            path_var: Some(&path),
+            windows: true,
+            policy: &ErrorPolicy::STOP,
+            normalise: &as_written,
+            child_drive_dir: &no_drive_dir,
+            same_drive: &ascii_same_drive,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+
+        // Negative control: nothing on PATH and an empty system_dirs must still fail closed, not
+        // silently succeed by, say, treating "no system directories" as "search the cwd instead".
+        let miss = search(ResolveInput {
+            program: Path::new("tool"),
+            cwd: Some(cwd.path()),
+            system_dirs: &no_system_dirs,
+            path_var: None,
+            windows: true,
+            policy: &ErrorPolicy::STOP,
+            normalise: &as_written,
+            child_drive_dir: &no_drive_dir,
+            same_drive: &ascii_same_drive,
+        });
+        assert_missed("tool", miss);
+    }
+
+    #[skuld::test]
+    fn a_located_name_still_resolves_when_the_system_dirs_query_fails() {
+        // `system_dirs` is called only from the `BareName` arm (see `ResolveInput::system_dirs`'s own
+        // doc), after every shape refusal above it has already passed — a `Located` name (one
+        // containing a separator) never reaches that arm at all. So a query that CAN fail (the
+        // production caller reaches the OS; see `lookup::windows::windows_system_dirs`) must not
+        // be able to break resolving one. Panics, rather than returning `Err`, if `system_dirs` is ever
+        // called here: a call that happened to return `Err` and got silently absorbed would pass this
+        // test and defeat the point of it.
+        let cwd = tempfile::tempdir().unwrap();
+        let want = touch(cwd.path(), "myapp");
+        let system_dirs_fn =
+            || -> Result<Vec<PathBuf>, Error> { panic!("system_dirs must not be queried for a Located name") };
+        let got = search(ResolveInput {
+            program: Path::new("./myapp"),
+            cwd: Some(cwd.path()),
+            system_dirs: &system_dirs_fn,
+            path_var: None,
+            windows: true,
+            policy: &ErrorPolicy::STOP,
+            normalise: &as_written,
+            child_drive_dir: &no_drive_dir,
+            same_drive: &ascii_same_drive,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
 }

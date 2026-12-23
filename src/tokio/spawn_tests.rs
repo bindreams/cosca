@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::child::spawn::fault::{self, SpawnPoint};
-use crate::command::CommandInput;
+use crate::command::Arguments;
 use crate::graceful_hooks::{self, HookPoint};
 use crate::identity::{Liveness, Resolved};
 use crate::test_child::{held_writer_stdin, tokio_command, Console, BLOCKER_ARGV};
@@ -60,12 +60,12 @@ async fn a_completed_spawn_leaves_the_command_as_the_sync_spawn_does() {
     child.wait().await.expect("wait");
 
     let sync = cmd.sync();
-    match sync.input() {
-        CommandInput::Argv(argv) => assert_eq!(argv.len(), BLOCKER_ARGV.len(), "the args are kept"),
-        other => panic!("the args are kept, got {other:?}"),
-    }
+    assert!(
+        matches!(sync.get_arguments(), Arguments::Argv(argv) if argv.len() == BLOCKER_ARGV.len()),
+        "the args are kept"
+    );
     assert_eq!(sync.env_ops().len(), 1, "the env is kept");
-    assert!(sync.fds().is_empty(), "the spawn takes the fds");
+    assert_eq!(sync.get_fds().next(), None, "the spawn takes the fds");
 }
 
 /// A failed spawn leaves the command as a completed one does.
@@ -76,7 +76,7 @@ async fn a_failed_spawn_leaves_the_command_as_the_sync_spawn_does() {
     let mut cmd = tokio_command(Console::Hidden);
     cmd.executable("cosca-no-such-program-176").arg("kept");
     cmd.spawn().await.expect_err("there is no such program");
-    assert!(matches!(cmd.sync().input(), CommandInput::Argv(argv) if argv.len() == 1));
+    assert!(matches!(cmd.get_arguments(), Arguments::Argv(argv) if argv.len() == 1));
 }
 
 /// A spawn future dropped after its first poll leaves the command as `Command::new()` makes it, and
@@ -113,10 +113,7 @@ fn a_spawn_dropped_after_its_first_poll_runs_to_its_end_on_the_pool() {
     drop(rt);
 
     let sync = cmd.sync();
-    assert!(
-        matches!(sync.input(), CommandInput::Empty),
-        "the args went with the spawn"
-    );
+    assert_eq!(sync.get_arguments(), &Arguments::Empty, "the args went with the spawn");
     assert!(sync.env_ops().is_empty(), "the env went with the spawn");
     let child = rx
         .try_iter()

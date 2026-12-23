@@ -1949,6 +1949,39 @@ fn an_armed_drop_after_a_landed_kill_waits_for_its_drain_and_does_not_write_it_a
     assert!(!fake.leaf.exists());
 }
 
+/// A failed `cgroup.kill` write leaves the tree not killed, so a later tree kill writes again.
+///
+/// Mutant: `CgroupLeaf::bare_kill` answers with the recorded failure and writes nothing.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_later_tree_kill_writes_a_failed_cgroup_kill_again() {
+    use crate::containment::cgroup::fault;
+    use crate::containment::cgroup::test_support::FakeLeaf;
+    use crate::containment::{Call, KillTree, Mechanism, Tree};
+
+    let fake = FakeLeaf::new("cosca-failed-kill-written-again", false);
+    let (leaf_dir, events) = (fake.leaf.clone(), fake.events.clone());
+    fault::set_rmdir_hook(move |_| FakeLeaf::rmdir(&leaf_dir, &events));
+    let tree = Tree::contained(Mechanism::Cgroup(entered_leaf_at(fake.leaf.clone())));
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+    {
+        let _first_write_fails = fault::fail_next_kill_write();
+        let first = tree.kill(None, call, KillTree::SendOnly).answer;
+        first.expect_err("the forced failure");
+    }
+
+    let second = tree.kill(None, call, KillTree::SendOnly).answer;
+
+    second.expect("the later kill writes, and the kernel takes it");
+    assert_eq!(fake.kill_written(), b"1");
+    assert!(tree.cgroup_leaf_for_test().expect("a cgroup tree").kill_landed());
+    drop(tree);
+    fault::take_rmdir_hook();
+}
+
 /// #194 follow-up: in `Drop`'s never-killed branch, a first `rmdir` that fails is not always the
 /// caller's tree left running by request — a leaf can drain on its own (no kill needed) yet still
 /// hold an empty child cgroup a grandchild left behind. `cgroup.events` already reading
@@ -2360,9 +2393,6 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_parent_still_removes_the_leaf(#[f
     let (levels, _) = drop_under_a_mount(leaf, parent, name, stdin);
     let removed = !leaf_path.exists();
     let status = member.wait().expect("reap the member");
-    if !removed {
-        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-    }
 
     assert!(removed, "the real leaf must be killed through and removed");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
@@ -2411,10 +2441,9 @@ fn cgroup_an_armed_drop_whose_openat2_is_refused_kills_the_tree_and_reports_the_
         .join()
         .expect("the dropping thread");
         let status = member.wait().expect("reap the member");
+        assert!(leaf_path.exists(), "{errno_name}: the drop cannot remove the leaf");
         // This thread's `openat2` is not filtered.
-        if leaf_path.exists() {
-            crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-        }
+        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
 
         assert_eq!(
             status.signal(),

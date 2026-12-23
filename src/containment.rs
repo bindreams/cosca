@@ -24,6 +24,13 @@ use std::fmt;
 /// and without cgroup v2 / inside and outside an existing job. A request that asks for
 /// [`ContainMode::Strongest`] gets the strongest mechanism its host offers or an error; one that
 /// asks for [`ContainMode::BestEffort`] may get a weaker one.
+///
+/// Every variant but [`None`](Containment::None) and [`Delegated`](Containment::Delegated) has a tree
+/// that [`kill_tree`](crate::Child::kill_tree) and [`terminate_tree`](crate::Child::terminate_tree) act
+/// on. Of those, [`CgroupV2`](Containment::CgroupV2), [`JobObject`](Containment::JobObject) and
+/// [`FdMarker`](Containment::FdMarker) also have a drain edge, which
+/// [`wait_tree`](crate::Child::wait_tree) waits on. A tree call or wait that the variant cannot serve
+/// returns [`Error::Unsupported`](crate::error::Error::Unsupported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Containment {
@@ -130,8 +137,7 @@ pub enum Containment {
     /// report (see [`Child::id`](crate::Child::id)) fails with that error rather than returning one.
     TreeWalk,
     /// A nested member of an ancestor's containment, spawned below a root that marks its descendants
-    /// ([`Nesting::Mark`]; see [`ContainMode`] for the exception). It owns no tree, drives no teardown
-    /// itself (`can_teardown()` is `false`) and its `_tree` ops return `Unsupported`.
+    /// ([`Nesting::Mark`]; see [`ContainMode`] for the exception). It owns no tree.
     ///
     /// It is still independently signallable through its own handle, by its child's stop action
     /// ([`Child::terminate`](crate::Child::terminate)) — owning no tree is not the same as having no
@@ -139,37 +145,6 @@ pub enum Containment {
     Delegated,
     /// No containment — `kill`/drop act on the lone process.
     None,
-}
-
-impl Containment {
-    /// Whether this handle can drive tree teardown (`kill_tree`/`terminate_tree` act
-    /// rather than returning `Unsupported`).
-    pub fn can_teardown(&self) -> bool {
-        match self {
-            Containment::CgroupV2
-            | Containment::JobObject
-            | Containment::ProcessGroup
-            | Containment::Session
-            | Containment::FdMarker
-            | Containment::TreeWalk => true,
-            Containment::None | Containment::Delegated => false,
-        }
-    }
-
-    /// Whether this handle can observe the whole tree's exit via a real kernel edge
-    /// (`wait_tree`/`wait_tree_timeout` act rather than returning `Unsupported`).
-    ///
-    /// A strict subset of [`can_teardown`](Self::can_teardown): `ProcessGroup`/`Session`
-    /// (`killpg`-based) and `TreeWalk` (identity re-enumeration) can tear a tree down but
-    /// expose no single kernel object whose state says "every member has exited" — only
-    /// `CgroupV2` (`cgroup.events`'s `populated` key), `JobObject` (the job's completion-port
-    /// process-count edge) and `FdMarker` (the marker pipe's EOF) do.
-    pub fn can_observe_drain(&self) -> bool {
-        matches!(
-            self,
-            Containment::CgroupV2 | Containment::JobObject | Containment::FdMarker
-        )
-    }
 }
 
 /// Whether every member of the contained tree has exited (not reaped — a descriptor/kernel-state

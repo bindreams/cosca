@@ -535,8 +535,8 @@ impl FakeLeaf {
     }
 }
 
-/// Remove a real leaf once it drains, for a test's cleanup after a failure. Blocks on the leaf's
-/// own drain watch.
+/// Remove a real leaf once it drains: one the test's subject keeps, or whose removal the test stages. Blocks on the
+/// leaf's own drain watch.
 #[cfg(target_os = "linux")]
 pub(crate) fn remove_drained_leaf(leaf_path: &std::path::Path) {
     let leaf = crate::containment::cgroup::CgroupLeaf::for_test_at(leaf_path.to_path_buf());

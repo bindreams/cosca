@@ -1392,7 +1392,7 @@ fn probes_forked_with_a_proc_walk_after_a_close_range_that_closed_only_the_first
 
 /// The probe's child is killed through its box and reaped through it: one identity-checked send of
 /// `SIGKILL`, and an end by that signal. Mutants: "the kill is not made" (the child then exits by
-/// itself, unkilled, once released), "the kill is sent twice".
+/// itself, unkilled, once its socket closes), "the kill is sent twice".
 #[skuld::test]
 fn the_probe_child_is_killed_through_its_pidfd() {
     let hiding = hidepid_without_pidfd_info();
@@ -1405,6 +1405,32 @@ fn the_probe_child_is_killed_through_its_pidfd() {
         matches!(sent[..], [(pid, crate::signal::Sig::Kill, _)] if pid > 0),
         "one kill of the probe's child, through its box: {sent:?}"
     );
+}
+
+/// A probe's child whose kill was delivered is ended by that kill alone: nothing is sent on its socket,
+/// which is closed. Mutants: "the release byte is sent whatever the kill answered", "the kill is not
+/// made" (the child then exits by itself, once its socket closes).
+#[skuld::test]
+fn a_probe_child_whose_kill_is_delivered_is_sent_no_release_byte() {
+    use std::io::Read as _;
+
+    let parent = rustix::process::getpid().as_raw_nonzero().get();
+    let mut probe =
+        super::fork_probe(Some(&proc_dir()), parent, false, spawn_kernel(HostKernel)).expect("fork the probe");
+    let (stand_in, mut other_end) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+    let real_parent_end = probe.channel.replace(stand_in).expect("a probe not yet ended");
+    // The probe's real parent end stays open and silent until the probe's end has closed the
+    // stand-in, after its kill: until then only the kill can end the child.
+    let reader = std::thread::spawn(move || {
+        let mut sent = Vec::new();
+        other_end.read_to_end(&mut sent).expect("read what the probe was sent");
+        drop(real_parent_end);
+        sent
+    });
+    let end = probe.end().expect("end the probe");
+    let sent = reader.join().expect("the reader");
+    assert_eq!(end, ProbeEnd::Signal(libc::SIGKILL));
+    assert_eq!(sent, [0u8; 0], "the probe's child was sent a byte after its kill");
 }
 
 /// Whether no child of this process holds `pid`: a probe's child that was reaped, by anyone.
@@ -2263,7 +2289,7 @@ fn a_release_that_cannot_be_sent_is_a_warn_naming_the_child() {
     let not_a_socket =
         std::os::unix::net::UnixStream::from(OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null")));
     let mark = crate::log_capture::mark();
-    super::release_probe(4242, not_a_socket);
+    super::release_probe(4242, &not_a_socket);
     let warns = warns_since(mark, "");
     assert!(
         warns.iter().any(|w| w.contains("child 4242")),
