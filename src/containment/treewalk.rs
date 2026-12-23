@@ -51,12 +51,14 @@
 //! unseen, which is the race of any parent below the root (see the parent read below). Windows never
 //! reparents; nothing changes there.
 //!
-//! A kill or `terminate` whose root's exit had begun when its walk ended, or whose flag could not be
-//! read, never answers `Ok`:
+//! When the root's exit had begun when the walk ended, or its flag could not be read, a kill never answers
+//! `Ok`, and nor does a `terminate` that found no member. A `terminate` that found members may be `Ok`, with a
+//! [`Listing`] that is not complete:
 //!
 //! - **No member found:** [`TreeKillOutcome::NoRoot`] and `SendAnswer::RootExited`, nothing sent. With
 //!   the flag unreadable, [`TreeKillOutcome::Unwalked`] (a `terminate`'s `SendAnswer::NotSent`):
-//!   nothing is sent, and a retry can read it.
+//!   nothing is sent, and a retry can read it. A `terminate` whose walk met a process it could not read names
+//!   it below its error, which is `SendAnswer::NoneReached` for an exit that had begun.
 //! - **Members found:** they are killed or signalled all the same. A [`hard_kill`] that left nothing is
 //!   [`TreeKillOutcome::RootExiting`], settled as a gone root is (a graceful call's own complete
 //!   `SIGTERM` listing may vouch for the tree, as it does a moment later, when the root is a zombie); one
@@ -1339,12 +1341,14 @@ pub(crate) mod fault {
 /// The members it found, the root apart, are the [`Listing`] of its [`Sighting`]: once the root exits
 /// they are reparented out of every later walk, so a later kill can reach them only by these
 /// identities. A root whose exit has begun, reaped or not, and whose walk finds no member sends
-/// nothing ([`SendAnswer::RootExited`], see the module doc); one whose walk finds members signals
-/// them, and its [`Listing`] is not complete. So is the listing of a walk whose members were signalled
-/// though the flag could not be read; with no member found, that error is the walk's.
+/// nothing (see the module doc): [`SendAnswer::RootExited`] when the walk read every process it met, else
+/// [`NoneReached`](SendAnswer::NoneReached) with an error that names each it could not. One whose walk finds
+/// members signals them, and its [`Listing`] is not complete. So is the listing of a walk whose members were
+/// signalled though the flag could not be read; with no member found, that error is the walk's, with each
+/// process it could not assess below it.
 ///
-/// How the send went is a [`SendAnswer`]: [`Sent`](SendAnswer::Sent) when the signal reached a process,
-/// [`NoneReached`](SendAnswer::NoneReached) when every process was gone, refused it or could not be
+/// How a send that was made went is a [`SendAnswer`]: [`Sent`](SendAnswer::Sent) when the signal reached a
+/// process, [`NoneReached`](SendAnswer::NoneReached) when every process was gone, refused it or could not be
 /// assessed. The [`Listing`] is beside it then, whether or not the answer holds an error.
 #[cfg(not(windows))]
 pub(crate) fn terminate(
@@ -1371,22 +1375,29 @@ pub(crate) fn terminate(
         fault::note_walk(root.pid());
         // Taken before the sends, which add the members they could not open.
         let unread = !walk.unassessed.is_empty();
-        // What a walk that finds no member and sends nothing saw.
-        let no_member = if unread {
-            Sighting::ProcessUnread
-        } else {
-            Sighting::Nothing
-        };
         // A root whose exit has begun, and whose walk finds no member, sends nothing, whether or not the
         // walk could read every candidate: a signal to its zombie reaches no one, and the exit may have
         // reparented every child. Read before the root's own signal, which would begin its exit.
         // `None`: the flag could not be read.
         let begun = match exit_begun(kernel, &table, root, held) {
             Ok(true) if walk.members.is_empty() => {
-                return (SendAnswer::RootExited(exited_root_error(root.pid())), no_member);
+                return match unread_below(walk.unassessed) {
+                    None => (SendAnswer::RootExited(exited_root_error(root.pid())), Sighting::Nothing),
+                    Some(failures) => (
+                        SendAnswer::NoneReached(Err(exited_root_over_unread_error(root.pid(), failures))),
+                        Sighting::ProcessUnread,
+                    ),
+                };
             }
             Ok(begun) => Some(begun),
-            Err(unreadable) if walk.members.is_empty() => return not_sent(unreadable, no_member),
+            Err(unreadable) if walk.members.is_empty() => {
+                return match unread_below(walk.unassessed) {
+                    None => not_sent(unreadable, Sighting::Nothing),
+                    Some(failures) => {
+                        not_sent(unreadable.with_peers(failures.iter().cloned()), Sighting::ProcessUnread)
+                    }
+                };
+            }
             // The members are signalled as before the flag was read; the listing cannot vouch for the tree.
             Err(unreadable) => {
                 log::warn!(
@@ -1448,6 +1459,17 @@ pub(crate) fn terminate(
     }
 }
 
+/// The processes a cooperative walk could not assess, each as one failure with its cause, for below the walk's
+/// error; `None` when there are none.
+#[cfg(unix)]
+fn unread_below(unassessed: Vec<(RawPid, Error)>) -> Option<Failures> {
+    Failures::collect(
+        unassessed
+            .into_iter()
+            .map(|(pid, why)| Arc::new(Error::of_member(pid, "could not be assessed", why, true))),
+    )
+}
+
 /// What a cooperative walk of the tree rooted at `root` answers for the processes that refused `sig`
 /// (`refused`) and those that could not be assessed (`unassessed`): `Ok` when there are none, else each as
 /// one failure below the error, the refusals first. A refusal decides the variant: an
@@ -1462,13 +1484,8 @@ fn unsignalled(
     let (refusals, unread) = (refused.len(), unassessed.len());
     let each = refused
         .into_iter()
-        .map(|(pid, why)| Error::of_member(pid, "refused the signal", why, false))
-        .chain(
-            unassessed
-                .into_iter()
-                .map(|(pid, why)| Error::of_member(pid, "could not be assessed", why, true)),
-        );
-    let Some(failures) = Failures::collect(each.map(Arc::new)) else {
+        .map(|(pid, why)| Arc::new(Error::of_member(pid, "refused the signal", why, false)));
+    let Some(failures) = Failures::merged(Failures::collect(each), unread_below(unassessed)) else {
         return Ok(());
     };
     let source = Some(failures.into_cause());
@@ -1526,6 +1543,20 @@ fn exited_root_error(pid: u32) -> Error {
              none: nothing was sent"
         ),
         source: None,
+    }
+}
+
+/// [`exited_root_error`] of a walk that found no member, and met the processes of `unread`, which it could not
+/// assess.
+#[cfg(unix)]
+fn exited_root_over_unread_error(pid: u32, unread: Failures) -> Error {
+    Error::Unassessable {
+        detail: format!(
+            "the root (pid {pid}) has exited, so its descendants were reparented, and {count} process(es) that a \
+             walk from its pid met could not be assessed: nothing was sent",
+            count = unread.iter().len()
+        ),
+        source: Some(unread.into_cause()),
     }
 }
 
@@ -1623,7 +1654,7 @@ mod treewalk_view_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "treewalk_exiting_tests.rs"]
-mod treewalk_exiting_tests;
+pub(crate) mod treewalk_exiting_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "treewalk_held_tests.rs"]

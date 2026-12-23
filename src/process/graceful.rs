@@ -211,7 +211,8 @@ impl Process {
     /// [`Error::Unassessable`] when the process table cannot be read, or the root exists but cannot
     /// be queried: nothing is signalled. Also when the root's exit has begun (a zombie, a root reaped,
     /// or one still exiting), or whether it has cannot be read, and its walk finds no member: its
-    /// children were reparented at its exit, so a walk from its pid says nothing of the tree.
+    /// children were reparented at its exit, so a walk from its pid says nothing of the tree. Nothing is
+    /// signalled, and each process the walk could not read is named below the error.
     ///
     /// [`Error::Unsupported`] on Linux when the kernel refuses `openat2`, which the walk needs: nothing is
     /// signalled.

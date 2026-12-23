@@ -536,6 +536,42 @@ fn a_foreign_graceful_sweep_over_an_exited_root_is_unassessable_for_a_process_it
     tree.child.wait().expect("reap the root");
 }
 
+// A root whose exit has begun, over a process the `SIGTERM` walk could not read, is sent nothing, and the call
+// goes on. Its sweep reads the process and kills the tree, so only the `SIGTERM` walk's error can name it. Its
+// pidfd is refused until the sweep's snapshot reads its `stat`, the second read of it.
+//
+// Mutants: the walk's error drops what it could not read; that error is taken for one of a root that merely
+// exited, which is no refusal.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_foreign_graceful_call_that_sent_nothing_over_a_process_unread_names_it_below_its_error() {
+    use crate::identity::{FakeKernel, HostKernel, Liveness};
+    let mut tree = tree_of(crate::test_child::TERM_IGNORING_TREE_ARGV);
+    let (middle, lowest) = middle_and_lowest(&tree);
+    let pid = middle.id().pid();
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfd_open(pid, Err(rustix::io::Errno::MFILE))
+        .on_pidfd_open_after_reads(
+            pid,
+            &format!("{pid}/stat"),
+            2,
+            Ok(crate::child::front_cgroup_tests::pidfd_of(pid)),
+        );
+    let kernel = crate::containment::treewalk::treewalk_exiting_tests::with_exiting_root(kernel, tree.process.id());
+    let settling = tree
+        .process
+        .begin_graceful(&crate::identity::spawn_kernel(kernel))
+        .expect("the SIGTERM walk");
+
+    let answer = after_the_grace(&tree.process, settling);
+
+    assert_unassessable_over(answer, middle.id());
+    for member in [middle.id(), lowest] {
+        assert_eq!(member.is_alive(), Liveness::Dead, "the sweep killed {member:?}");
+    }
+    tree.child.wait().expect("reap the root");
+}
+
 // A process the `SIGTERM` walk could not read, and the sweep's walk reads and kills, still leaves the answer
 // `Unassessable`: what it started before may have been reparented since. Its pidfd is refused until the
 // sweep's snapshot reads its `stat`, the second read of it.

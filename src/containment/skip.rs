@@ -168,9 +168,10 @@ pub(crate) enum TerminateOutcome {
         allow(dead_code, reason = "only the Windows console-event proxy's answer is unknown")
     )]
     Unknown { error: Error, earlier: Option<String> },
-    /// The send went to no process (the group or the leaf had no member, or every send to a member failed or
-    /// had no member to reach): `result` is what the check after it found, and a call that goes on to wait
-    /// and sweep does, as for [`Sent`](Self::Sent), with no earlier send to name.
+    /// The send went to no process (the group or the leaf had no member, every send to a member failed or
+    /// had no member to reach, or a walk met only processes it could not read): `result` is what the check
+    /// after it found, and a call that goes on to wait and sweep does, as for [`Sent`](Self::Sent), with no
+    /// earlier send to name.
     #[cfg_attr(
         not(unix),
         allow(dead_code, reason = "only a Unix mechanism's send can reach no process")
@@ -257,8 +258,8 @@ pub(crate) enum SendAnswer {
     /// exited root: `terminate_tree` answers the error, and `graceful_shutdown_tree` goes on to its
     /// grace, sweep and reap with nothing sent.
     ///
-    /// Unix: the walk found no member, so the children were reparented at the root's exit. Windows: the
-    /// proxy names a console by a process of the root, so nothing is addressed to a member that
+    /// Unix: the walk found no member and read every process it met: the children were reparented at the
+    /// root's exit. Windows: the proxy names a console by a process of the root, so nothing is addressed to a member that
     /// outlived it; `WM_CLOSE` asked no window and the root had exited when cosca looked, the members
     /// the mechanism listed having been asked first. A root target answers `Ok`, as the direct send
     /// answers an exited child.
@@ -276,7 +277,8 @@ pub(crate) enum SendAnswer {
     )]
     Unknown(Error),
     /// The send was made and went to no process: the group or the leaf it names had no member, every send to
-    /// a member failed or found its member gone, or the kernel answered that nothing was there. The `Err` is
+    /// a member failed or found its member gone, or the kernel answered that nothing was there. Or a walk from
+    /// a root whose exit had begun met only processes it could not read, and sent nothing. The `Err` is
     /// what the check after it found, and a tree call goes on to its grace and sweep as after
     /// [`Sent`](Self::Sent). Unix: what `verify` or the leaf's sends found.
     #[cfg_attr(

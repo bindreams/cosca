@@ -234,25 +234,46 @@ fn every_id_walk_from_a_root_whose_state_cannot_be_read_is_unassessable_and_sign
     }
 }
 
+/// The error of `answer`, which sent nothing: `Unassessable`, and below it an entry for `unread`, with the
+/// `EMFILE` that kept the walk from reading it.
+#[track_caller]
+pub(super) fn assert_sent_nothing_and_names_the_unread(answer: super::SendAnswer, unread: ProcessId) -> Error {
+    assert_eq!(answer.outcome(), crate::stop::SendOutcome::NotSent, "{answer:?}");
+    let err = answer
+        .into_tree_result()
+        .expect_err("the walk could not read a process");
+    assert!(matches!(err, Error::Unassessable { .. }), "{err:?}");
+    let entry = format!("pid {}: could not be assessed", unread.pid());
+    let mut below = err.failures_below();
+    below.retain(|failure| failure.to_string().contains(&entry));
+    let [named] = below[..] else {
+        panic!("one entry names the process: {err:?}");
+    };
+    assert_eq!(crate::error::first_os_code(named), Some(libc::EMFILE), "{named:?}");
+    err
+}
+
 /// A root whose exit has begun sends nothing, whether or not the walk could read every candidate: a
 /// signal to its zombie reaches no one, and `Ok` would say it reached the tree. The walk tells all the
-/// same that it met a process it could not read. Mutants: a root that has begun to exit, with an unread
-/// candidate, is walked and signalled; the walk tells of nothing.
+/// same that it met a process it could not read, and the answer names that process. Mutants: a root that has
+/// begun to exit, with an unread candidate, is walked and signalled; the walk tells of nothing; the answer
+/// drops what the walk could not read, or says that the walk found no process.
 #[skuld::test]
 fn terminate_over_an_exited_root_with_an_unreadable_candidate_sends_nothing() {
-    let (child, root, _, kernel) = root_with_an_unreadable_descendant();
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let kernel = super::treewalk_exiting_tests::with_exiting_root(kernel, root);
 
-    let walked = super::terminate(
+    let (answer, sighting) = super::terminate(
         &kernel,
         root,
         &super::ByIdentity::new(&kernel, root),
         crate::containment::TreeStop::default(),
     );
 
-    let (super::SendAnswer::RootExited(_), super::Sighting::ProcessUnread) = walked else {
-        panic!("nothing is sent, and what the walk met is told: {walked:?}");
-    };
+    assert!(matches!(sighting, super::Sighting::ProcessUnread), "{sighting:?}");
+    let err = assert_sent_nothing_and_names_the_unread(answer, descendant);
+    assert!(err.to_string().contains("has exited"), "{err}");
+    assert!(!err.to_string().contains("finds none"), "the walk met one: {err}");
     release(child);
 }
 
