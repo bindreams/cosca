@@ -109,6 +109,7 @@ fn the_leafs_kill_reached_the_root_it_did_not_list_when_the_root_is_in_the_leaf(
     for (place, reached) in [(&b"0::/leaf\n"[..], true), (&b"0::/elsewhere\n"[..], false)] {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("cgroup.procs"), "").expect("state no member listed");
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").expect("state the leaf live");
         let kernel = FakeKernel::over(&HostKernel)
             .same_view()
             .on_read(&format!("{STATED}/cgroup"), Ok(place));
@@ -356,19 +357,29 @@ fn a_subtree_places_a_child_through_the_kernel_its_box_owns() {
 /// The cgroup id [`look_after_removal`] states for its leaf.
 const LEAF_ID: u64 = 7;
 
-/// The fate a look finds for a front whose pidfd states the cgroup id `placed_in`, once the empty leaf that
-/// was given it is gone: `remove` runs first, then the leaf's own teardown. `reaps` states what each look at the
-/// front's exit answers, so a front whose exit does not show yet is `Running` first. `/proc` names a cgroup
-/// outside the leaf.
+/// [`look_at_path_after_removal`] for a front whose `/proc` path is outside the leaf.
 fn look_after_removal(placed_in: u64, reaps: Vec<ReapAnswer>, remove: impl FnOnce(&std::path::Path)) -> ChildFate {
+    look_at_path_after_removal(placed_in, b"0::/elsewhere\n", reaps, remove)
+}
+
+/// The fate a look finds for a front whose pidfd states the cgroup id `placed_in` and whose `/proc/<pid>/cgroup`
+/// is `cgroup`, once the empty leaf that was given it, at `/leaf`, is gone: `remove` runs first, then the leaf's
+/// own teardown. `reaps` states what each look at the front's exit answers, so a front whose exit does not show yet
+/// is `Running` first.
+fn look_at_path_after_removal(
+    placed_in: u64,
+    cgroup: &[u8],
+    reaps: Vec<ReapAnswer>,
+    remove: impl FnOnce(&std::path::Path),
+) -> ChildFate {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-removed-under-a-front");
     std::fs::create_dir(&leaf_path).expect("create the leaf");
     let mut leaf = entered_leaf_at(leaf_path.clone());
     leaf.set_cgroup_path_for_test("/leaf".to_owned());
     let subtree = leaf.subtree_with(Some(LEAF_ID));
-    let elsewhere = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Ok(b"0::/elsewhere\n"));
-    let (front, stdin) = held_owned_blocker(|f| f.reaps(reaps).with_kernel(spawn_kernel(elsewhere)));
+    let kernel = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Ok(cgroup));
+    let (front, stdin) = held_owned_blocker(|f| f.reaps(reaps).with_kernel(spawn_kernel(kernel)));
     let pid = front.pid().expect("the held child has a pid");
 
     remove(&leaf_path);
@@ -420,4 +431,21 @@ fn a_front_placed_in_a_leaf_another_party_removed_is_waited_for_and_reaped() {
 fn a_front_that_left_its_leaf_before_the_removal_is_left_running() {
     let fate = look_after_removal(LEAF_ID + 1, exiting(), |_| {});
     assert_eq!(fate, ChildFate::Running { id: None });
+}
+
+/// A live cgroup made at the removed leaf's path, or under it, is not the leaf: a front in it runs on, so it is
+/// looked at once and never waited for.
+///
+/// Mutant: a path at or under the leaf's is in the leaf, though the leaf is gone.
+#[skuld::test]
+fn a_front_in_a_live_cgroup_at_its_removed_leafs_path_is_left_running() {
+    for cgroup in [&b"0::/leaf\n"[..], b"0::/leaf/sub\n"] {
+        let fate = look_at_path_after_removal(LEAF_ID + 1, cgroup, exiting(), |_| {});
+        assert_eq!(
+            fate,
+            ChildFate::Running { id: None },
+            "a front at {:?}",
+            String::from_utf8_lossy(cgroup)
+        );
+    }
 }
