@@ -83,10 +83,8 @@ impl ProcPlace {
     }
 }
 
-/// Whether `/proc/<pid>/cgroup` (its `0::` line) names `leaf_path` (a unified-hierarchy path) or a cgroup
-/// under it (see [`names_leaf`]). `dir` is the leaf's directory, which says whether the leaf is gone;
-/// without one, the leaf is taken to be there. `other_id` says the task's pidfd gave a cgroup id other than
-/// the leaf's, and `recorded` answers for the leaf's own path with ` (deleted)` after it.
+/// Where `/proc/<pid>/cgroup` (its `0::` line) places `pid`, for the leaf at `leaf_path` (a unified-hierarchy path)
+/// whose directory is `dir`: [`names_leaf`]'s answer, which says what `other_id` and `recorded` are.
 ///
 /// Reads `pid`'s cgroup through `kernel`. A pid `/proc` does not show is [`ProcPlace::Hidden`]. A
 /// refusal is an [`Error::Unsupported`](crate::error::Error::Unsupported); a pid that exited fails with
@@ -125,35 +123,35 @@ pub(crate) fn proc_names(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 `0::` line"))?;
         Ok(Ok(path.to_owned()))
     };
-    // A leaf still there after its path was read was there at the read.
-    let mut shown = read()?;
-    let plain = |path: &String| is_at_or_under(path, leaf_path) && !path.ends_with(DELETED);
-    let gone = shown.as_ref().is_ok_and(plain) && removed(dir);
-    if gone {
-        // Not a retry: a removed leaf stays removed, which decides what a path read from now on means.
-        shown = read()?;
-    }
-    match shown {
-        Ok(path) => names_leaf(&path, leaf_path, gone, other_id, recorded)
-            .map(ProcPlace::Names)
-            .map_err(Error::Io),
-        Err(hidden) => Ok(ProcPlace::Hidden(hidden)),
-    }
+    names_leaf(read, leaf_path, dir, other_id, recorded)
 }
 
-/// Whether the leaf whose directory is `dir` is removed: its `cgroup.events`, which every live cgroup but the
-/// root has, is not there (`ENOENT`) through it. An open that fails otherwise (`EMFILE`) does not say so, nor
-/// does a leaf with no directory held.
-fn removed(dir: Option<BorrowedFd<'_>>) -> bool {
-    dir.is_some_and(|dir| {
-        let opened = rustix::fs::openat(
-            dir,
-            "cgroup.events",
-            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        );
-        matches!(opened, Err(rustix::io::Errno::NOENT))
-    })
+/// What a look through a leaf's directory says of the leaf.
+enum LeafPresence {
+    Live,
+    /// For good: a cgroup made at its path is another one.
+    Removed,
+    /// The look failed, or no directory is held.
+    Unknown,
+}
+
+/// Looks for the `cgroup.events` of the leaf whose directory is `dir`: every live cgroup but the root has one, and
+/// only `ENOENT` says it is not there.
+fn leaf_presence(dir: Option<BorrowedFd<'_>>) -> LeafPresence {
+    let Some(dir) = dir else {
+        return LeafPresence::Unknown;
+    };
+    let opened = rustix::fs::openat(
+        dir,
+        "cgroup.events",
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    );
+    match opened {
+        Ok(_) => LeafPresence::Live,
+        Err(rustix::io::Errno::NOENT) => LeafPresence::Removed,
+        Err(_) => LeafPresence::Unknown,
+    }
 }
 
 /// The error of reading `pid`'s cgroup through a `/proc` view that could not be established, `why`:
@@ -174,39 +172,68 @@ fn view_unreadable(pid: u32, why: crate::identity::ViewUnreadable) -> Error {
 /// What `/proc/<pid>/cgroup` prints after the path of a removed cgroup.
 const DELETED: &str = " (deleted)";
 
-/// Whether the cgroup `path` (from `/proc/<pid>/cgroup`) is the leaf at `leaf_path` or under it.
+/// Whether a task is in the leaf at `leaf_path` or under it, by the path `read` gives (`/proc/<pid>/cgroup`'s, or the
+/// error of a `/proc` that hides the task) and a look at the leaf through `dir`. L is `leaf_path`; a plain path has no
+/// [`DELETED`] after it, which the kernel prints after a removed cgroup's.
 ///
-/// `gone` says the leaf was removed before `path` was read. A removed cgroup's path is printed with
-/// [`DELETED`] after it, so a path at or under a gone leaf's without the suffix is a live cgroup made in
-/// its place, and outside. The leaf's own path without the suffix is never the leaf when `other_id` says
-/// the task's pidfd gave a cgroup id other than the leaf's.
+/// | first path           | the leaf | second path                      | the task                                       |
+/// | -------------------- | -------- | -------------------------------- | ---------------------------------------------- |
+/// | not L's nor under it | -        | -                                | outside                                        |
+/// | `L/x (deleted)`      | -        | -                                | inside                                         |
+/// | `L (deleted)`        | -        | -                                | outside if `other_id`, else as `recorded`      |
+/// | plain, L or under it | live     | -                                | inside                                         |
+/// | plain, L or under it | unknown  | -                                | inside, but outside if L itself and `other_id` |
+/// | plain, L or under it | removed  | plain, L or under it             | outside                                        |
+/// | plain, L or under it | removed  | `L (deleted)` or `L/x (deleted)` | inside                                         |
+/// | plain, L or under it | removed  | any other                        | outside                                        |
 ///
-/// A live cgroup may also have the suffix in its name. A path under the leaf with it is taken to be under
-/// the leaf either way. The leaf's own path with the suffix is the removed leaf or a live cgroup of that
-/// name beside it, which no read of `/proc` can tell apart: it is answered by `recorded`, the task's place
-/// recorded just before the leaf's removal, while the leaf's own path still read without the suffix (see
-/// [`PlacedAtRemoval`]). With no record it is undecidable. It is never the leaf when `other_id` is set.
-pub(crate) fn names_leaf(
-    path: &str,
+/// A read that fails or is hidden, the first or the second, is the answer.
+///
+/// - **Live:** the leaf was there when the path was read. `other_id`, that the task's pidfd gave a cgroup id other
+///   than the leaf's, was read before the path, and the task may have moved up into the leaf since.
+/// - **Removed:** whether the first path was the leaf's or that of a cgroup made in its place is not known. The second
+///   is read after the removal, so a plain one is a cgroup made in the leaf's place. The kernel removes no cgroup that
+///   holds a live task, so a task in a removed one has exited.
+/// - **`L (deleted)` at first:** the removed leaf, or a live cgroup of that name beside it, which `/proc` prints alike.
+///   `recorded` is the task's place just before the leaf's removal ([`PlacedAtRemoval`]); without one it is an error.
+///
+/// A live cgroup under the leaf may have the suffix in its own name too, and is under the leaf either way. A live
+/// cgroup so named that the second path gives is taken for a removed one.
+fn names_leaf(
+    read: impl Fn() -> Result<Result<String, io::Error>, Error>,
     leaf_path: &str,
-    gone: bool,
+    dir: Option<BorrowedFd<'_>>,
     other_id: bool,
     recorded: impl FnOnce() -> Option<bool>,
-) -> io::Result<bool> {
-    if is_at_or_under(path, leaf_path) {
-        let in_its_place = gone && !path.ends_with(DELETED);
-        let not_itself = other_id && path == leaf_path;
-        return Ok(!in_its_place && !not_itself);
-    }
-    if path.strip_suffix(DELETED) != Some(leaf_path) || other_id {
-        return Ok(false);
-    }
-    recorded().ok_or_else(|| {
-        io::Error::other(format!(
-            "{path} is either the removed leaf or a live cgroup of that name, and the task's place was not \
-             recorded before the leaf's removal"
-        ))
-    })
+) -> Result<ProcPlace, Error> {
+    let of_leaf = |path: &str| is_at_or_under(path.strip_suffix(DELETED).unwrap_or(path), leaf_path);
+    let path = match read()? {
+        Ok(path) => path,
+        Err(hidden) => return Ok(ProcPlace::Hidden(hidden)),
+    };
+    let inside = if !of_leaf(&path) {
+        false
+    } else if path.strip_suffix(DELETED) == Some(leaf_path) {
+        !other_id
+            && recorded().ok_or_else(|| {
+                Error::Io(io::Error::other(format!(
+                    "{path} is either the removed leaf or a live cgroup of that name, and the task's place was not \
+                     recorded before the leaf's removal"
+                )))
+            })?
+    } else if path.ends_with(DELETED) {
+        true
+    } else {
+        match leaf_presence(dir) {
+            LeafPresence::Live => true,
+            LeafPresence::Unknown => !(other_id && path == leaf_path),
+            LeafPresence::Removed => match read()? {
+                Ok(path) => of_leaf(&path) && path.ends_with(DELETED),
+                Err(hidden) => return Ok(ProcPlace::Hidden(hidden)),
+            },
+        }
+    };
+    Ok(ProcPlace::Names(inside))
 }
 
 /// Where a leaf's watched elevation front was just before the leaf's last `rmdir`, by pid (see
@@ -273,7 +300,7 @@ impl Subtree {
     /// leaf's, or one known to be under it, or one a walk of the leaf's descendants finds;
     /// outside if the walk finds it nowhere (see [`walk_places`](Self::walk_places)). Otherwise,
     /// before 6.13 or when the walk cannot tell, by `/proc/<pid>/cgroup`'s path and whether the leaf
-    /// was gone before that path was read ([`proc_names`]). Every read is the compound, decided by its
+    /// is still there after it was read ([`names_leaf`]). Every read is the compound, decided by its
     /// own answers (the ioctl, then `/proc` where it did not place): nothing an earlier read answered is
     /// kept. A subtree with no unified-hierarchy path (a test leaf) holds
     /// nothing that read would place.

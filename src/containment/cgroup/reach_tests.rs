@@ -897,100 +897,149 @@ fn a_placement_by_the_leafs_own_id_names_it() {
     assert_eq!(by, Some(HIGH), "the leaf's own id placed it");
 }
 
-/// `/proc`'s ` (deleted)` after the leaf's own path is the removed leaf or a live namesake beside
-/// it: it is answered by the place recorded before the leaf's removal alone, undecidable without
-/// one, and never the leaf when the task's pidfd gave another cgroup id. A path under the leaf is
-/// under it either way.
-#[skuld::test]
-fn a_removed_leaf_is_answered_by_the_place_recorded_before_its_removal() {
-    use super::names_leaf;
-    let unasked = || -> Option<bool> { panic!("not asked") };
-    let (leaf, deleted) = ("/a/leaf", "/a/leaf (deleted)");
-    assert!(names_leaf(leaf, leaf, false, false, unasked).expect("decided"));
-    assert!(names_leaf("/a/leaf/sub (deleted)", leaf, false, true, unasked).expect("decided"));
-    assert!(
-        names_leaf(deleted, leaf, false, false, || Some(true)).expect("decided"),
-        "recorded in the leaf"
-    );
-    assert!(
-        !names_leaf(deleted, leaf, false, false, || Some(false)).expect("decided"),
-        "recorded outside"
-    );
-    names_leaf(deleted, leaf, false, false, || None).expect_err("no record: the leaf or its namesake");
-    assert!(
-        !names_leaf(deleted, leaf, false, true, unasked).expect("decided"),
-        "another cgroup id"
-    );
-    assert!(!names_leaf("/a/leafx (deleted)", leaf, false, false, unasked).expect("decided"));
+/// What the leaf's directory says at a look.
+#[derive(Debug, Clone, Copy)]
+enum StatedLeaf {
+    Live,
+    Removed,
+    /// Its file cannot be opened: `ELOOP`, from a link to itself.
+    Unreadable,
+    NotHeld,
 }
 
-/// Whether a kill reached this process through `leaf`, read as a task whose `/proc/<pid>/cgroup` is `path` and
-/// whose pidfd's cgroup id is `id` (`None`: a kernel without `PIDFD_GET_INFO`).
-fn reached_at(leaf: &Subtree, path: &str, id: Option<u64>) -> bool {
-    let info = id.map_or(Support::Absent, |id| Support::Present(Ok(id)));
-    let kernel = FakeKernel::over(&HostKernel)
-        .on_pidfd_info(info)
-        .on_every_pid_read("cgroup", Ok(format!("0::{path}\n").as_bytes()));
-    leaf.reached_by(&kernel, std::process::id(), Some(own_pidfd().as_fd()), None)
-        .and_then(ProcPlace::shown_inside)
-        .expect("the stated path places the task")
+/// A placement's answer; an error by its first OS code.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Inside,
+    Outside,
+    Hidden(Option<i32>),
+    Fails(Option<i32>),
 }
 
-/// `/proc` prints a removed cgroup's path with ` (deleted)`, so once the leaf is gone, its path without the
-/// suffix, or one under it, is a live cgroup made in its place, whether or not the kernel gives the task's cgroup id.
-/// A removed cgroup under the leaf went with it: a task in one is still the leaf's. While the leaf is there, each
-/// path is in it.
+/// Each row of [`names_leaf`](super::names_leaf)'s table: the task's first path, the leaf, whether the pidfd gave
+/// another cgroup id than the leaf's, the place recorded before the leaf's removal, the task's second path, and the
+/// answer. The path is read a second time only in the rows that state one.
 ///
-/// Mutant: the leaf's removal is not looked at, so each path is in the removed leaf.
+/// Mutants: another id puts the leaf's own path outside a live leaf; the second path is answered by the record; no
+/// second read; always a second read; an unreadable leaf is a removed one.
 #[skuld::test]
-fn a_live_cgroup_at_a_removed_leafs_path_is_outside() {
+fn a_task_is_placed_by_its_path_and_the_leaf_as_the_table_says() {
+    use Answer::{Fails, Hidden, Inside, Outside};
+    use StatedLeaf::{Live, NotHeld, Removed, Unreadable};
+    let (own, sub) = ("/stand-in-leaf", "/stand-in-leaf/sub");
+    let (own_deleted, sub_deleted) = ("/stand-in-leaf (deleted)", "/stand-in-leaf/sub (deleted)");
+    let beside_deleted = "/stand-in-leafx (deleted)";
     let rows = [
-        ("/stand-in-leaf", None, false),
-        ("/stand-in-leaf/sub", None, false),
-        ("/stand-in-leaf/sub", Some(HIGH + 1), false),
-        ("/stand-in-leaf/sub (deleted)", None, true),
+        // Neither the leaf's nor under it.
+        (Ok("/elsewhere"), Live, false, None, None, Outside),
+        (Ok("/elsewhere"), Removed, false, Some(true), None, Outside),
+        (Ok(beside_deleted), Removed, false, Some(true), None, Outside),
+        // Under the leaf, removed.
+        (Ok(sub_deleted), Live, true, None, None, Inside),
+        (Ok(sub_deleted), Removed, false, None, None, Inside),
+        // The leaf's own, removed.
+        (Ok(own_deleted), Removed, true, Some(true), None, Outside),
+        (Ok(own_deleted), Removed, false, Some(true), None, Inside),
+        (Ok(own_deleted), Removed, false, Some(false), None, Outside),
+        (Ok(own_deleted), Removed, false, None, None, Fails(None)),
+        // Plain, the leaf live.
+        (Ok(own), Live, false, None, None, Inside),
+        (Ok(own), Live, true, None, None, Inside),
+        (Ok(sub), Live, false, None, None, Inside),
+        (Ok(sub), Live, true, None, None, Inside),
+        // Plain, the leaf not known to be live or removed.
+        (Ok(own), Unreadable, false, None, None, Inside),
+        (Ok(own), Unreadable, true, None, None, Outside),
+        (Ok(sub), Unreadable, true, None, None, Inside),
+        (Ok(own), NotHeld, false, None, None, Inside),
+        (Ok(own), NotHeld, true, None, None, Outside),
+        (Ok(sub), NotHeld, true, None, None, Inside),
+        // Plain, the leaf removed, and plain again.
+        (Ok(own), Removed, false, Some(true), Some(Ok(own)), Outside),
+        (Ok(sub), Removed, false, None, Some(Ok(sub)), Outside),
+        (Ok(sub), Removed, true, None, Some(Ok(own)), Outside),
+        // Plain, the leaf removed, then the path of a removed cgroup.
+        (Ok(own), Removed, false, None, Some(Ok(own_deleted)), Inside),
+        (Ok(own), Removed, true, None, Some(Ok(own_deleted)), Inside),
+        (Ok(sub), Removed, false, Some(false), Some(Ok(own_deleted)), Inside),
+        (Ok(sub), Removed, true, None, Some(Ok(sub_deleted)), Inside),
+        // Plain, the leaf removed, then elsewhere.
+        (Ok(own), Removed, false, Some(true), Some(Ok("/elsewhere")), Outside),
+        (Ok(sub), Removed, false, None, Some(Ok(beside_deleted)), Outside),
+        // A read that fails or is hidden, the first or the second.
+        (Err(libc::EIO), Live, false, None, None, Fails(Some(libc::EIO))),
+        (Err(libc::ENOENT), Live, false, None, None, Hidden(Some(libc::ENOENT))),
+        (
+            Ok(own),
+            Removed,
+            false,
+            None,
+            Some(Err(libc::EIO)),
+            Fails(Some(libc::EIO)),
+        ),
+        (
+            Ok(own),
+            Removed,
+            false,
+            None,
+            Some(Err(libc::ENOENT)),
+            Hidden(Some(libc::ENOENT)),
+        ),
     ];
-    let (leaf, dir) = stand_in_subtree(None);
-    for (path, id, _) in rows {
-        assert!(reached_at(&leaf, path, id), "{path} {id:?}, the leaf there");
-    }
-    FakeLeaf::remove(dir.path());
-    for (path, id, inside) in rows {
-        assert_eq!(reached_at(&leaf, path, id), inside, "{path} {id:?}, the leaf removed");
-    }
-}
-
-/// A leaf found gone after the task's path read plainly: the path is read once more, and ` (deleted)` in it says the
-/// task was in the leaf, or in a cgroup under it, and went with it. For the leaf's own path the place recorded before
-/// the leaf's removal says so.
-///
-/// Mutant: the second read is dropped, so the first path is taken for a live cgroup's.
-#[skuld::test]
-fn a_leaf_removed_after_the_tasks_path_was_read_still_holds_the_task() {
-    let (leaf, dir) = stand_in_subtree(None);
     let pid = std::process::id();
-    leaf.placed.record(pid, true);
-    FakeLeaf::remove(dir.path());
     let file = format!("{pid}/cgroup");
-    for path in ["/stand-in-leaf", "/stand-in-leaf/sub"] {
-        let kernel = FakeKernel::over(&HostKernel)
-            .on_pidfd_info(Support::Absent)
-            .on_read(&file, Ok(format!("0::{path}\n").as_bytes()))
-            .on_read_after(&file, 1, Ok(format!("0::{path} (deleted)\n").as_bytes()));
+    let mut wrong = Vec::new();
+    for row in rows {
+        let (first, stated_leaf, other_id, recorded, second, answer) = &row;
+        let (mut leaf, dir) = stand_in_subtree(None);
+        let events = dir.path().join("cgroup.events");
+        match stated_leaf {
+            Live => {}
+            Removed => FakeLeaf::remove(dir.path()),
+            Unreadable => {
+                std::fs::remove_file(&events).expect("remove the stand-in cgroup.events");
+                std::os::unix::fs::symlink("cgroup.events", &events).expect("link cgroup.events to itself");
+            }
+            NotHeld => leaf.dir = None,
+        }
+        if let Some(inside) = recorded {
+            leaf.placed.record(pid, *inside);
+        }
+        let info = if *other_id {
+            Support::Present(Ok(HIGH + 1))
+        } else {
+            Support::Absent
+        };
+        let text = |path: &str| format!("0::{path}\n").into_bytes();
+        let first = first.map(text);
+        let mut kernel = FakeKernel::over(&HostKernel)
+            .on_pidfd_info(info)
+            .on_read(&file, first.as_deref().map_err(|errno| *errno));
+        if let Some(second) = second {
+            let second = second.map(text);
+            kernel = kernel.on_read_after(&file, 1, second.as_deref().map_err(|errno| *errno));
+        }
 
-        let place = leaf.reached_by(&kernel, pid, Some(own_pidfd().as_fd()), None);
+        let found = match leaf.holds(&kernel, pid, Some(own_pidfd().as_fd())) {
+            Ok(ProcPlace::Names(true)) => Inside,
+            Ok(ProcPlace::Names(false)) => Outside,
+            Ok(ProcPlace::Hidden(e)) => Hidden(crate::error::first_os_code(&e)),
+            Err(e) => Fails(crate::error::first_os_code(&e)),
+        };
 
-        assert!(matches!(place, Ok(ProcPlace::Names(true))), "{path}: {place:?}");
-        assert_eq!(kernel.reads_of(&file), 2, "{path}");
+        let (reads, stated_reads) = (kernel.reads_of(&file), 1 + usize::from(second.is_some()));
+        if found != *answer || reads != stated_reads {
+            wrong.push(format!("{row:?}: {found:?} after {reads} reads, not {stated_reads}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A leaf removed, and a cgroup made at its path, before the leaf is looked at: the task's path reads plainly both
 /// times, so the task is in that cgroup. The leaf's path is this process's own, whose cgroup stays, and the first
 /// read of it removes the stand-in.
 ///
-/// Mutants: whether the leaf is gone is looked at before the task's path is read; the second path is judged as a live
-/// leaf's.
+/// Mutant: the leaf is looked at before the task's path is read.
 #[skuld::test]
 fn a_cgroup_made_at_the_leafs_path_before_the_leaf_is_looked_at_is_outside() {
     let (stand_in, dir) = stand_in_subtree(None);
@@ -1017,57 +1066,6 @@ fn a_cgroup_made_at_the_leafs_path_before_the_leaf_is_looked_at_is_outside() {
 
     assert!(!dir.path().exists(), "the first read removed the leaf");
     assert!(matches!(place, Ok(ProcPlace::Names(false))), "{place:?}");
-}
-
-/// The task's path is read once while the leaf is there, and once for a path that is not the leaf's, whether or not
-/// the leaf is.
-///
-/// Mutant: the path is always read twice.
-#[skuld::test]
-fn a_tasks_path_is_read_once_unless_it_is_a_removed_leafs() {
-    let (leaf, dir) = stand_in_subtree(None);
-    let pid = std::process::id();
-    let file = format!("{pid}/cgroup");
-    let read_at = |path: &str| {
-        let kernel = FakeKernel::over(&HostKernel)
-            .on_pidfd_info(Support::Absent)
-            .on_read(&file, Ok(format!("0::{path}\n").as_bytes()));
-        let inside = leaf
-            .reached_by(&kernel, pid, Some(own_pidfd().as_fd()), None)
-            .and_then(ProcPlace::shown_inside)
-            .expect("the stated path places the task");
-        (inside, kernel.reads_of(&file))
-    };
-
-    assert_eq!(read_at("/stand-in-leaf"), (true, 1), "the leaf there");
-    assert_eq!(read_at("/elsewhere"), (false, 1), "the leaf there");
-    FakeLeaf::remove(dir.path());
-    assert_eq!(read_at("/elsewhere"), (false, 1), "the leaf removed");
-}
-
-/// Only `ENOENT` says the leaf is gone: where its file cannot be opened for another reason (`ELOOP`, from a file
-/// that is a link to itself), a task at its path is in it.
-///
-/// Mutant: any failed open says the leaf is gone.
-#[skuld::test]
-fn a_leaf_whose_file_cannot_be_opened_is_not_gone() {
-    let (leaf, dir) = stand_in_subtree(None);
-    let events = dir.path().join("cgroup.events");
-    std::fs::remove_file(&events).expect("remove the stand-in cgroup.events");
-    std::os::unix::fs::symlink("cgroup.events", &events).expect("link cgroup.events to itself");
-
-    assert!(reached_at(&leaf, "/stand-in-leaf", None));
-}
-
-/// A task whose pidfd gives another cgroup id than the leaf's is not in the leaf itself, whatever its path says,
-/// though the walk cannot tell (the stand-in has no `cgroup.stat`). It may be in a cgroup under the leaf.
-///
-/// Mutant: the leaf's own path is in the leaf whatever the pidfd's id.
-#[skuld::test]
-fn a_task_with_another_cgroup_id_is_not_in_the_leaf_itself() {
-    let (leaf, _dir) = stand_in_subtree(None);
-    assert!(!reached_at(&leaf, "/stand-in-leaf", Some(HIGH + 1)));
-    assert!(reached_at(&leaf, "/stand-in-leaf/sub", Some(HIGH + 1)));
 }
 
 /// A record answers only for the task it was made for.
