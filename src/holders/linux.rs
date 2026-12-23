@@ -34,7 +34,6 @@ use crate::identity::{read_own, FailedCall, FileId, Kernel, OpenFile, OwnUnreada
 use crate::identity::{NumberRead, RawPid, ReadFailure, Resolved};
 
 const SCAN: ProcScan = ProcScan {
-    caller: "holders::of",
     op: "asking which processes use a file",
     failed: "the processes that use the file could not be looked for",
 };

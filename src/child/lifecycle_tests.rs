@@ -443,11 +443,6 @@ fn child_of_an_orphaned_zombie(waits: usize) -> crate::Child {
     )
 }
 
-/// The `warn`s this thread logged since `mark` that say a zombie is not ours to reap.
-fn orphan_warns_since(mark: usize) -> usize {
-    crate::log_capture::warns_since(mark, "not ours to reap").len()
-}
-
 /// The error every wait on a child someone else reaped answers.
 fn assert_reaped_elsewhere(result: Result<impl std::fmt::Debug, crate::error::Error>) {
     match result {
@@ -461,37 +456,30 @@ fn assert_reaped_elsewhere(result: Result<impl std::fmt::Debug, crate::error::Er
     }
 }
 
-/// `wait`, `wait_deadline` and `wait_timeout` each warn once of a zombie launchd holds.
+/// Every wait answers a zombie launchd holds with the bare `ECHILD`, its only report above `debug`; who
+/// holds the zombie, which the errno cannot say, is one `debug` line naming the child.
 ///
-/// Mutant: `Child` writes the warn for some of them only, or for none.
+/// Mutants: the returned failure is warned of; the holder is not said.
 #[skuld::test]
-fn a_loud_wait_warns_of_an_orphaned_zombie() {
+fn a_wait_on_an_orphaned_zombie_answers_echild_and_says_who_holds_it_at_debug() {
     crate::log_capture::install();
     let hour = Duration::from_secs(3600);
-    for name in ["wait", "wait_deadline", "wait_timeout"] {
+    for name in ["wait", "wait_deadline", "wait_timeout", "try_wait"] {
         let child = child_of_an_orphaned_zombie(1);
         let mark = crate::log_capture::mark();
         match name {
             "wait" => assert_reaped_elsewhere(child.wait()),
             "wait_deadline" => assert_reaped_elsewhere(child.wait_deadline(crate::wait::now() + hour)),
-            _ => assert_reaped_elsewhere(child.wait_timeout(hour)),
+            "wait_timeout" => assert_reaped_elsewhere(child.wait_timeout(hour)),
+            _ => assert_reaped_elsewhere(child.try_wait()),
         }
-        assert_eq!(orphan_warns_since(mark), 1, "{name}");
+        let records = crate::log_capture::records_since_on_current_thread(mark, "");
+        assert!(
+            matches!(records.as_slice(), [(log::Level::Debug, text)]
+                if text.contains(&format!("pid {}", child.pid())) && text.contains("launchd holds its zombie")),
+            "{name}: {records:?}"
+        );
     }
-}
-
-/// `try_wait` leaves the zombie launchd holds unreported: its callers report it with the refusal
-/// they go on to make.
-///
-/// Mutant: `Child` warns whatever the caller asked.
-#[cfg(unix)]
-#[skuld::test]
-fn try_wait_does_not_warn_of_an_orphaned_zombie() {
-    crate::log_capture::install();
-    let child = child_of_an_orphaned_zombie(2);
-    let mark = crate::log_capture::mark();
-    assert_reaped_elsewhere(child.try_wait());
-    assert_eq!(orphan_warns_since(mark), 0);
 }
 
 // `Settlement`: one row per answer of the table in its doc =====
@@ -837,12 +825,12 @@ mod settlement {
 #[skuld::test]
 #[should_panic(expected = "which is no exit record")]
 fn an_unreadable_record_from_a_wait_asserts_in_debug() {
-    use super::{status_of_outcome, Orphaned};
+    use super::status_of_outcome;
     use crate::child::owned::ChildWaitOutcome;
     use crate::os_process::child::ExitRecord;
 
     let outcome = ChildWaitOutcome::Exited(ExitRecord::Unreadable { si_code: 7 });
-    drop(status_of_outcome(Some(1), outcome, Orphaned::Quiet));
+    drop(status_of_outcome(Some(1), outcome));
 }
 
 /// The same record in a release build is an `InvalidData` error that names the code, not a panic
@@ -852,13 +840,13 @@ fn an_unreadable_record_from_a_wait_asserts_in_debug() {
 #[cfg(not(debug_assertions))]
 #[skuld::test]
 fn an_unreadable_record_from_a_wait_is_invalid_data_in_release() {
-    use super::{status_of_outcome, Orphaned};
+    use super::status_of_outcome;
     use crate::child::owned::ChildWaitOutcome;
     use crate::error::Error;
     use crate::os_process::child::ExitRecord;
 
     let outcome = ChildWaitOutcome::Exited(ExitRecord::Unreadable { si_code: 7 });
-    let Err(Error::Io(e)) = status_of_outcome(Some(1), outcome, Orphaned::Quiet) else {
+    let Err(Error::Io(e)) = status_of_outcome(Some(1), outcome) else {
         panic!("an unreadable record is an I/O error");
     };
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);

@@ -2,7 +2,7 @@
 
 use crate::identity::{FakeKernel, HostKernel, Resolved};
 
-use super::super::{join_edges, ppid_of, process_parents, push_denied_sample, snapshot, DENIED_SAMPLE_CAP};
+use super::super::{join_edges, ppid_of, process_parents, snapshot, Denied, Joined, DENIED_SAMPLE_CAP};
 
 /// The `pid <= 0` filter, pinned deterministically with a synthetic pid list rather than a
 /// live one: depending on a live run to happen to contain pid 0 (a kernel-internal fact
@@ -16,11 +16,13 @@ fn join_edges_filters_non_positive_pids() {
     // Read before and after, same reasoning as `parents_contains_this_process_edge`:
     // nothing holds this process's real parent fixed across the call.
     let parent_before = std::os::unix::process::parent_id();
-    let (out, denied, sample) = join_edges(&HostKernel, &[0, -1, me]);
+    let mut joined = Joined::default();
+    join_edges(&HostKernel, &[0, -1, me], &mut joined);
     let parent_after = std::os::unix::process::parent_id();
-    assert_eq!(denied, 0, "0 and -1 must not be counted as denied ppid lookups");
+    let Joined { edges: out, denied } = joined;
+    assert_eq!(denied.count, 0, "0 and -1 must not be counted as denied ppid lookups");
     assert!(
-        sample.is_empty(),
+        denied.sample.is_empty(),
         "nothing was attempted-and-denied, so nothing should be sampled"
     );
     assert_eq!(out.len(), 1, "only the real pid should produce an edge");
@@ -38,23 +40,29 @@ fn join_edges_filters_non_positive_pids() {
 #[skuld::test]
 fn join_edges_does_not_count_gone_pids_as_denied() {
     let unresolvable = vec![libc::c_int::MAX; 8];
-    let (out, denied, sample) = join_edges(&HostKernel, &unresolvable);
+    let mut joined = Joined::default();
+    join_edges(&HostKernel, &unresolvable, &mut joined);
+    let Joined { edges: out, denied } = joined;
     assert!(out.is_empty(), "none of these pids can resolve to an edge");
-    assert_eq!(denied, 0, "a pid that is simply gone must not be counted as denied");
+    assert_eq!(
+        denied.count, 0,
+        "a pid that is simply gone must not be counted as denied"
+    );
     assert!(
-        sample.is_empty(),
+        denied.sample.is_empty(),
         "a Gone pid must not be sampled either — only Unknown is"
     );
 }
 
-/// The denied-sample cap, pinned against [`push_denied_sample`]: `DENIED_SAMPLE_CAP + 2` pushes keep
+/// The denied-sample cap, pinned against [`Denied::push`]: `DENIED_SAMPLE_CAP + 2` pushes keep
 /// exactly the first `DENIED_SAMPLE_CAP`, not a later window.
 #[skuld::test]
 fn push_denied_sample_caps_at_the_limit() {
-    let mut sample = Vec::new();
+    let mut denied = Denied::default();
     for pid in 0..(DENIED_SAMPLE_CAP as libc::c_int + 2) {
-        push_denied_sample(&mut sample, pid);
+        denied.push(pid, Default::default());
     }
+    let sample = denied.sample;
     assert_eq!(
         sample.len(),
         DENIED_SAMPLE_CAP,
@@ -108,7 +116,7 @@ fn ppid_of_reads_a_different_users_process() {
         "this test reads another user's process only without root - re-run as a non-root user"
     );
     assert_eq!(
-        ppid_of(&HostKernel, 1),
+        ppid_of(&HostKernel, 1).0,
         Resolved::Found(0),
         "pid 1 (launchd)'s parent is the kernel (ppid 0)"
     );
@@ -120,22 +128,31 @@ fn ppid_of_reads_a_different_users_process() {
 #[skuld::test]
 fn ppid_of_reports_gone_for_an_unallocatable_pid() {
     assert_eq!(
-        ppid_of(&HostKernel, libc::c_int::MAX),
+        ppid_of(&HostKernel, libc::c_int::MAX).0,
         Resolved::Gone,
         "a pid beyond PID_MAX can never resolve to a ppid, and is not a denial"
     );
 }
 
 /// A failed `proc_listallpids` is `Unassessable` naming the call, not an empty snapshot a tree
-/// walk would read as "no descendants". Mutants: "a failure becomes an empty list";
-/// "`process_parents` lists through the host's kernel" (the row is left, and the listing succeeds).
+/// walk would read as "no descendants", and the error is its only report. Mutants: "a failure becomes
+/// an empty list"; "`process_parents` lists through the host's kernel" (the row is left, and the listing
+/// succeeds); "`process_parents` warns of the failure it returns".
 #[skuld::test]
 fn a_failed_pid_listing_is_unassessable_not_an_empty_snapshot() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let kernel = FakeKernel::over(&HostKernel).on_pids(Err(libc::EIO));
-    match process_parents(&kernel) {
+    let got = process_parents(&kernel);
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    match got {
         Err(crate::error::Error::Unassessable { detail, source }) => {
             assert!(detail.contains("proc_listallpids"), "{detail}");
-            assert!(source.is_some());
+            assert_eq!(
+                source.and_then(|e| crate::error::first_os_code(&*e)),
+                Some(libc::EIO),
+                "the errno is the cause"
+            );
         }
         other => panic!("expected Unassessable, got {other:?}"),
     }
@@ -143,19 +160,48 @@ fn a_failed_pid_listing_is_unassessable_not_an_empty_snapshot() {
 }
 
 /// A pid denied its ppid read leaves its subtree out of the edges, and a walk over them would skip
-/// it: `process_parents` is `Unassessable` naming the denied count and a sample. Mutants: "`denied >
-/// 0` still returns `Ok`"; "a persistent refusal is retried" (a second read reaches the host's,
-/// which resolves it).
+/// it: `process_parents` is `Unassessable` naming the denied count and a sample, with the pid and what
+/// failed (the errno, or a partial record's sizes) as its source, and the error is its only report.
+/// [`snapshot`], which drops the same failure, says it in its one `debug` line.
+/// Mutants: "`denied > 0` still returns `Ok`"; "a persistent refusal is retried" (a second read reaches the
+/// host's, which resolves it); "the source is left out"; "`process_parents` warns of the denial it returns".
 #[skuld::test]
-fn a_denied_ppid_read_is_unassessable_naming_the_count_and_a_sample() {
+fn a_denied_ppid_read_is_unassessable_naming_the_count_a_sample_and_the_failed_read() {
+    use crate::identity::ReadErr;
+
+    crate::log_capture::install();
     let me = std::process::id() as libc::c_int;
-    match process_parents(&FakeKernel::over(&HostKernel).on_record_refused(me as u32)) {
-        Err(crate::error::Error::Unassessable { detail, source }) => {
-            assert!(detail.contains("1 of "), "{detail}");
-            assert!(detail.contains(&format!("sample: [{me}]")), "{detail}");
-            assert!(source.is_none());
+    let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+    for (failure, said) in [
+        (ReadErr::Refused(libc::EPERM), refusal.as_str()),
+        (
+            ReadErr::Partial {
+                wrote: 24,
+                expected: 64,
+            },
+            "24 of 64 bytes",
+        ),
+    ] {
+        let mark = crate::log_capture::mark();
+        let got = process_parents(&FakeKernel::over(&HostKernel).on_short_bsd(me as u32, Err(failure)));
+        assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+        match got {
+            Err(crate::error::Error::Unassessable { detail, source }) => {
+                assert!(detail.contains("1 of "), "{detail}");
+                assert!(detail.contains(&format!("sample: [{me}]")), "{detail}");
+                let source = crate::error::said(&*source.expect("the failed read is the source"));
+                assert!(
+                    source.contains(&format!("pid {me}")) && source.contains(said),
+                    "{source}"
+                );
+            }
+            other => panic!("expected Unassessable, got {other:?}"),
         }
-        other => panic!("expected Unassessable, got {other:?}"),
+
+        let mark = crate::log_capture::mark();
+        snapshot(&FakeKernel::over(&HostKernel).on_short_bsd(me as u32, Err(failure)));
+        let logged = crate::log_capture::records_since_on_current_thread(mark, said);
+        assert!(matches!(logged.as_slice(), [(log::Level::Debug, _)]), "{logged:?}");
     }
 }
 
@@ -288,7 +334,11 @@ fn an_absent_parent_denied_its_read_is_counted() {
         Err(crate::error::Error::Unassessable { detail, source }) => {
             assert!(detail.contains("1 of 3 pids"), "{detail}");
             assert!(detail.contains("sample: [100]"), "{detail}");
-            assert!(source.is_none());
+            assert_eq!(
+                source.and_then(|e| crate::error::first_os_code(&*e)),
+                Some(libc::EPERM),
+                "the errno is the cause"
+            );
         }
         other => panic!("expected Unassessable, got {other:?}"),
     }

@@ -10,7 +10,6 @@ use crate::identity::ProcScan;
 use crate::identity::RawPid;
 
 const SCAN: ProcScan = ProcScan {
-    caller: "enumerate::process_parents",
     op: "listing the process table",
     failed: "the process snapshot could not be taken",
 };

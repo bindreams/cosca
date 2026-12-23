@@ -161,8 +161,8 @@ fn resolve_unreadable(kernel: &dyn Kernel, pid: RawPid, why: impl std::fmt::Disp
     match classify_unreadable(signal_probe(kernel, pid)) {
         Resolved::Gone => Resolved::Gone,
         _ => {
-            // `debug`, not `warn`: this is a per-pid probe the tree-walk calls once per
-            // process per sweep. The decision made from it warns.
+            // `debug`, not `warn`: the tree-walk calls this once per pid per sweep. A caller that
+            // returns the failed read carries it in its error, and one that drops it reports it.
             log::debug!("/proc/{pid}/stat not read ({why}) but the pid is not provably gone");
             Resolved::Unknown
         }

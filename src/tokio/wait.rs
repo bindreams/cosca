@@ -181,6 +181,35 @@ pub(crate) enum Unjoined {
     Unknown(Error),
 }
 
+/// The value of a [`Hop`], as a future dropped before it read the value leaves it.
+pub(crate) trait HopValue: Send + 'static {
+    /// The failure to warn of when nothing reads this value (`None` if there is none), and the rest of the
+    /// value. Neither is dropped here: the drop of a child in either can wait.
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static);
+}
+
+impl<T: Send + 'static> HopValue for Result<T, Error> {
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+        match self {
+            Ok(value) => (None, Some(value)),
+            Err(failure) => (Some(failure), None),
+        }
+    }
+}
+
+/// Warns of the failure that `value`, made by the work called `what`, is, for a value that nothing will read.
+/// Gives back all of it, the failure too, for the caller to drop.
+fn warn_unread<T: HopValue>(what: &str, value: T) -> impl Send + 'static {
+    let (failure, rest) = value.into_failure();
+    if let Some(failure) = &failure {
+        log::warn!(
+            "{what} failed after its future was dropped, so no call returns the error: {report}",
+            report = crate::error::Report(failure)
+        );
+    }
+    (rest, failure)
+}
+
 /// The place a runtime is looked for, and the one hop onto the blocking pool made from it. A caller
 /// that must do something before the hop, but only once a runtime is there (the spawn takes its
 /// command), [`enter`](Self::enter)s first and [`run`](Self::run)s after; the others call
@@ -213,22 +242,25 @@ impl Hop {
     /// The value reaches this future over a channel, not as the join handle's output, because its
     /// destructor may wait (a child's teardown) and a runtime thread should not run it. Which thread
     /// drops it, once the task ran, is stated once, for every caller of this hop, in
-    /// [`Command::spawn`](crate::tokio::Command::spawn)'s "Dropping the future".
+    /// [`Command::spawn`](crate::tokio::Command::spawn)'s "Dropping the future". A failure this future was
+    /// dropped before reading ([`HopValue::into_failure`]) is warned of, once.
     ///
     /// `work` is bounded: the pool is not for a wait on a process or a tree, which are registered with
     /// the OS or the reactor instead.
-    pub(crate) async fn run<T: Send + 'static>(self, work: impl FnOnce() -> T + Send + 'static) -> Result<T, Unjoined> {
+    pub(crate) async fn run<T: HopValue>(self, work: impl FnOnce() -> T + Send + 'static) -> Result<T, Unjoined> {
         let what = self.what;
         // Test probes are thread-local: carry them onto the pool thread.
         #[cfg(test)]
         let relay = crate::relayed_probe::capture();
         let (tx, rx) = ::tokio::sync::oneshot::channel();
-        let mut landing = Landing { rx };
+        let mut landing = Landing { what, rx };
         let joined = ::tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             let _relay = relay.reinstall();
             // A closed receiver hands the value back, and this thread drops it.
-            _ = tx.send(work());
+            if let Err(value) = tx.send(work()) {
+                drop(warn_unread(what, value));
+            }
         })
         .await;
         match joined {
@@ -258,7 +290,7 @@ impl Hop {
 
 /// [`Hop::enter`] and [`Hop::run`] in one: with no runtime, `work` is dropped unrun on the calling
 /// thread, like a task the runtime's shutdown cancels.
-pub(crate) async fn on_blocking_pool<T: Send + 'static>(
+pub(crate) async fn on_blocking_pool<T: HopValue>(
     what: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Unjoined> {
@@ -269,16 +301,19 @@ pub(crate) async fn on_blocking_pool<T: Send + 'static>(
 /// channel, so the task's send fails and the task drops the value, and it hands a value already sent
 /// to the pool. [`Command::spawn`](crate::tokio::Command::spawn)'s "Dropping the future" says which
 /// thread drops the value.
-struct Landing<T: Send + 'static> {
+struct Landing<T: HopValue> {
+    /// What the work is called.
+    what: &'static str,
     rx: ::tokio::sync::oneshot::Receiver<T>,
 }
 
-impl<T: Send + 'static> Drop for Landing<T> {
+impl<T: HopValue> Drop for Landing<T> {
     fn drop(&mut self) {
         // After `close`, a send that has not happened fails, and one that has is read here. A value
         // already taken leaves nothing to read.
         self.rx.close();
         let Ok(value) = self.rx.try_recv() else { return };
+        let value = warn_unread(self.what, value);
         match ::tokio::runtime::Handle::try_current() {
             // A runtime whose shutdown began cancels the hop at once, and the value drops with its
             // closure on this thread.

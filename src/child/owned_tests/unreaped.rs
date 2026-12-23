@@ -74,12 +74,12 @@ fn a_wait_on_a_child_reaped_elsewhere_is_an_error_and_does_not_hang() {
     assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
 }
 
-/// A zombie launchd holds is an error from `wait`, which has nobody else to say so: one `warn` with
-/// the launchd text.
+/// A zombie launchd holds is an error from `wait`, its only report above `debug`; who holds the zombie is
+/// one `debug` line.
 ///
-/// Mutants: `wait` is quiet about it; it warns twice.
+/// Mutants: `wait` warns of the failure it returns; the holder is not said.
 #[skuld::test]
-fn a_wait_on_a_zombie_launchd_holds_is_an_error_and_warns_once() {
+fn a_wait_on_a_zombie_launchd_holds_is_an_error_and_says_who_holds_it_at_debug() {
     crate::log_capture::install();
     let fake = fake().reaps([ReapAnswer::Foreign(Foreign::Orphaned)]);
     let child = unreaped(&fake, Some(id()));
@@ -90,7 +90,7 @@ fn a_wait_on_a_zombie_launchd_holds_is_an_error_and_warns_once() {
     assert!(
         matches!(
             records.as_slice(),
-            [(log::Level::Warn, text)] if text.contains(&PID.to_string()) && text.contains("launchd")
+            [(log::Level::Debug, text)] if text.contains(&PID.to_string()) && text.contains("launchd")
         ),
         "{records:?}"
     );
@@ -357,7 +357,7 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use crate::child::lifecycle::{wait_for_status, Orphaned};
+    use crate::child::lifecycle::wait_for_status;
     use crate::child::owned::OwnedChild;
     use crate::os_process::child::adopted_blocker;
     use crate::tokio::drive::drive_tests::poll_once;
@@ -391,8 +391,8 @@ async fn a_cancelled_wait_async_lets_a_real_child_go_without_killing_it() {
     assert!(said.contains(&blocker_id.pid().to_string()), "{said}");
     // The test's clone of the fake still holds the real child, which the drop gave up running.
     drop(stdin.borrow_mut().take());
-    let status = wait_for_status(&OwnedChild::new(Box::new(fake), None), Orphaned::Warn)
-        .expect("the child exits once its stdin closes");
+    let status =
+        wait_for_status(&OwnedChild::new(Box::new(fake), None)).expect("the child exits once its stdin closes");
     assert!(status.success(), "the child exited by itself, not by a kill: {status}");
 }
 
