@@ -193,7 +193,6 @@ fn an_unvouched_tree_is_in_the_cleanup() {
                     source: None,
                 }),
             })),
-            resolved: Vec::new(),
         };
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let fake = fake

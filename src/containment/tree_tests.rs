@@ -157,6 +157,45 @@ fn a_released_tree_keeps_what_its_kills_settled() {
     assert!(tree.is_killed(), "the release reset the settlement");
 }
 
+/// A held member that only an earlier kill of the handle reached, and that runs, is this call's to kill: the
+/// settlement drops what this call's own kill handled and nothing else.
+///
+/// Mutant: the settlement drops the members the wait names, which the earlier kills' are among.
+#[skuld::test]
+fn a_held_member_only_an_earlier_kill_reached_is_killed() {
+    use crate::containment::treewalk::Listing;
+    use crate::containment::{Call, KillTree};
+    use crate::test_child::{assert_killed, held_uncontained_blocker, IDENTITY_READ};
+    let (root, root_stdin) = held_uncontained_blocker(false);
+    let (member, member_stdin) = held_uncontained_blocker(false);
+    let id = member.id().expect(IDENTITY_READ);
+    let tree = Tree::contained(Mechanism::Walk(Walker::over(
+        root.id().expect(IDENTITY_READ),
+        crate::identity::HostKernel,
+    )));
+    tree.killed.record_reached(&[id]);
+    tree.hold_walked(
+        Listing {
+            members: vec![id],
+            complete: true,
+        },
+        None,
+    );
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+
+    let killed = tree.kill(Some(&root.proc.hold(root.pid())), call, KillTree::Waiting);
+
+    killed.answer.expect("the root and the held member are killed");
+    // Released after the kill: a member sent nothing exits on the EOF, which fails the assertion instead of
+    // leaving a wait unbounded.
+    drop((root_stdin, member_stdin));
+    assert_killed("the held member", member.wait().expect("reap the member"));
+    assert_killed("the root", root.wait().expect("reap the root"));
+}
+
 /// A tree released still is what it was: it reports its containment, and a settle after the release
 /// is the real settle of the tree: a walk's still re-kills the members it holds.
 ///
@@ -198,9 +237,9 @@ fn a_released_tree_keeps_its_kind() {
                     detail: "its identity could not be read".into(),
                     source: None,
                 }),
-            }],
+            }
+            .into()],
             root: None,
-            resolved: Vec::new(),
         }))
     };
     walk.settle(left_running()).answer.expect_err("a member is running");

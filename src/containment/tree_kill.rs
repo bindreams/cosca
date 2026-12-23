@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use crate::containment::dispatch::TreeKillOutcome;
+use crate::containment::dispatch::{KillReport, TreeKillOutcome};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::TreeDrain;
 use crate::error::Error;
@@ -19,10 +19,10 @@ use crate::stop::{ClockKind, Deadline};
 
 /// What a tree kill did ([`Contains::kill`](crate::containment::Contains::kill)) and what
 /// it left to wait on. Its [`outcome`](Self::outcome) is what the kill left running; a caller that
-/// returns once the members have exited [`split`](Self::split)s off the wait as well.
+/// settles the kill, or returns once the members have exited, [`split`](Self::split)s it.
 #[must_use = "a kill is complete only once its wait settles"]
 pub(crate) struct TreeKill<'a> {
-    outcome: TreeKillOutcome,
+    report: KillReport,
     wait: KillWait<'a>,
 }
 
@@ -158,7 +158,7 @@ impl<'a> TreeKill<'a> {
     /// `kernel`, the kernel of whatever made the kill.
     pub(crate) fn of(outcome: impl Into<TreeKillOutcome>, kernel: &'a dyn Kernel) -> TreeKill<'a> {
         TreeKill {
-            outcome: outcome.into(),
+            report: KillReport::from(outcome.into()),
             wait: KillWait::none(kernel),
         }
     }
@@ -166,6 +166,12 @@ impl<'a> TreeKill<'a> {
     /// The kill reached `members`.
     pub(crate) fn reaching(mut self, members: impl IntoIterator<Item = ProcessId>) -> TreeKill<'a> {
         self.wait.members.extend(members);
+        self
+    }
+
+    /// The kill's walk tried to kill each of `members`, by its identity, whatever that came to ([`KillReport`]).
+    pub(crate) fn handling(mut self, members: Vec<ProcessId>) -> TreeKill<'a> {
+        self.report = self.report.handling(members);
         self
     }
 
@@ -213,12 +219,12 @@ impl<'a> TreeKill<'a> {
     /// What the kill did, for a caller that sends and does not wait.
     #[cfg(any(not(target_os = "linux"), test))]
     pub(crate) fn outcome(self) -> TreeKillOutcome {
-        self.outcome
+        self.report.outcome
     }
 
-    /// What the kill did, and the wait for what it reached.
-    pub(crate) fn split(self) -> (TreeKillOutcome, KillWait<'a>) {
-        (self.outcome, self.wait)
+    /// What the kill did, for its settlement, and the wait for what it reached.
+    pub(crate) fn split(self) -> (KillReport, KillWait<'a>) {
+        (self.report, self.wait)
     }
 }
 
@@ -249,8 +255,8 @@ impl<'a> KillWait<'a> {
         }
     }
 
-    /// Members a later kill of the tree reached (a walk's held members, killed again by the
-    /// settlement).
+    /// Adds `members` to the wait: those the kill's settlement killed, and those earlier kills reached,
+    /// which may repeat ones already named.
     pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = ProcessId>) {
         self.members.extend(members);
     }

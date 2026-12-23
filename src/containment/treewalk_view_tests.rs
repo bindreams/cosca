@@ -526,7 +526,7 @@ pub(super) fn live_member_with_descendant() -> (StdChild, ProcessId, ProcessId) 
 
 /// The root was signalled with `signo` and the descendant was not: released by EOF, it still
 /// prints. A signalled descendant has nothing to print, and the read ends at EOF without it.
-fn release_with_a_signalled_root(who: &str, mut child: StdChild, signo: i32) {
+pub(super) fn release_with_a_signalled_root(who: &str, mut child: StdChild, signo: i32) {
     use std::io::Read as _;
     use std::os::unix::process::ExitStatusExt as _;
     drop(child.stdin.take());
@@ -733,7 +733,7 @@ fn every_member_left_behind_is_returned_and_none_is_warned_of() {
     let pids: Vec<u32> = left
         .members
         .iter()
-        .map(|error| match error {
+        .map(|member| match &member.error {
             Error::MemberNotKilled { pid, .. } => *pid,
             other => panic!("expected MemberNotKilled, got {other:?}"),
         })
@@ -799,7 +799,7 @@ fn a_member_never_read_is_reported_again_with_its_os_code() {
         .outcome()
         .into_result()
         .expect_err("the descendant was left");
-    let code = crate::error::first_os_code(&first.members[0]);
+    let code = crate::error::first_os_code(&first.members[0].error);
     assert!(code.is_some(), "the first report carries the OS code: {first:?}");
     let held = Left::of(&first);
     assert!(matches!(held[0], Left::Unread { .. }), "{held:?}");
@@ -827,7 +827,7 @@ fn a_member_whose_pidfd_was_refused_is_reported_again_as_a_refusal_with_its_errn
         .outcome()
         .into_result()
         .expect_err("the descendant was left");
-    let Error::MemberNotKilled { source, .. } = &first.members[0] else {
+    let Error::MemberNotKilled { source, .. } = &first.members[0].error else {
         panic!("{first:?}");
     };
     let Error::Unsupported { op, detail, .. } = &**source else {
@@ -840,7 +840,7 @@ fn a_member_whose_pidfd_was_refused_is_reported_again_as_a_refusal_with_its_errn
         .0
         .expect_err("never read, so never shown killed");
 
-    let Error::MemberNotKilled { source, .. } = &again.members[0] else {
+    let Error::MemberNotKilled { source, .. } = &again.members[0].error else {
         panic!("{again:?}");
     };
     let Error::Unsupported {
@@ -853,7 +853,7 @@ fn a_member_whose_pidfd_was_refused_is_reported_again_as_a_refusal_with_its_errn
     };
     assert_eq!((again_op, again_detail), (&op, &detail));
     assert_eq!(
-        crate::error::first_os_code(&again.members[0]),
+        crate::error::first_os_code(&again.members[0].error),
         Some(libc::EPERM),
         "{again:?}"
     );

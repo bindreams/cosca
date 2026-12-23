@@ -181,7 +181,7 @@ fn read_proc_state(kernel: &dyn crate::identity::Kernel, pid: u32) -> Result<cha
         .map_err(StateUnknown::View)?;
     match pid_file::read(kernel, &proc_dir, pid, "stat") {
         Ok(ReadOutcome::Read(stat)) => state_from_stat(stat),
-        Ok(ReadOutcome::Exited(e) | ReadOutcome::Hidden(e)) => Err(StateUnknown::Skipped(e)),
+        Ok(ReadOutcome::Exited(e) | ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => Err(StateUnknown::Skipped(e)),
         Ok(ReadOutcome::Refused(refusal)) => Err(StateUnknown::Refused(
             refusal.unsupported(format!("reading pid {pid}'s stat")),
         )),

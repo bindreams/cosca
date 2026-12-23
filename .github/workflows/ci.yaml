@@ -130,7 +130,9 @@ jobs:
             arch: amd64
             # Native Intel. The image retires 2027-11-29; macos-26-intel follows it.
             runner: macos-15-intel
-            timeout: 37
+            # 1.5x about 45 min: a run with a cold sccache was cut at 37 (runs 51227087501 and 51180833328); a warm one
+            # takes about 30.
+            timeout: 67
             target: x86_64-apple-darwin
             nextest: exec python3 .github/scripts/run-nextest.py
           - os: windows
@@ -192,8 +194,13 @@ jobs:
       - name: Build tests
         run: cargo nextest run --locked --no-run --target ${{ matrix.target }} --profile ci
 
+      # The `DEFAULT_TERMINAL` group's `new_console()` tests may open terminal windows. A CI runner is the sandbox, so
+      # every step that runs them consents. Only Windows has such tests.
       - name: Run tests
         timeout-minutes: 10
+        env: &default_terminal
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
         run: ${{ matrix.nextest }} tests cargo nextest run --locked --target ${{ matrix.target }}
 
       # The Windows tests that map a drive letter (`DefineDosDeviceW`, visible to the whole logon
@@ -218,6 +225,9 @@ jobs:
         env:
           COSCA_TEST_CTRL_PROXY: "1"
           COSCA_TEST_CTRL_PROXY_CONSENT: "1"
+          # One of these tests is in the `DEFAULT_TERMINAL` group too.
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
           SKULD_LABELS: ctrl_proxy
         run: >-
           ${{ matrix.nextest }} ctrl-proxy
@@ -233,6 +243,9 @@ jobs:
         env:
           COSCA_TEST_WM_CLOSE: "1"
           COSCA_TEST_WM_CLOSE_CONSENT: "1"
+          # One of these tests is in the `DEFAULT_TERMINAL` group too.
+          COSCA_TEST_DEFAULT_TERMINAL: "1"
+          COSCA_TEST_DEFAULT_TERMINAL_CONSENT: "1"
           SKULD_LABELS: wm_close
         run: >-
           ${{ matrix.nextest }} wm-close
@@ -245,6 +258,7 @@ jobs:
 
       - name: Run tests (pty feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} pty cargo nextest run --locked --features pty --target ${{ matrix.target }}
 
 
@@ -253,6 +267,7 @@ jobs:
 
       - name: Run tests (tokio feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} tokio cargo nextest run --locked --features tokio --target ${{ matrix.target }}
 
       # The `TRACER` group attaches a tracer to the tests' own children, as a debugger would; a CI
@@ -275,6 +290,7 @@ jobs:
 
       - name: Run tests (serde feature)
         timeout-minutes: 10
+        env: *default_terminal
         run: ${{ matrix.nextest }} serde cargo nextest run --locked --features serde --target ${{ matrix.target }}
 
       # The steps above run the root package only.
@@ -748,8 +764,9 @@ jobs:
       # virtme-ng on the runner's KVM and run the tests of `elevation::shim::` there, and those of the fork-exec core
       # (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the ordinary spawn's vfork release), as the unprivileged user that
       # built them (with a setuid-root copy of the test binary for the test that refuses one) and as root for the tests
-      # that need root. The guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result
-      # file only on full success. That file is the verdict, not vng's exit status: each kernel's check step fails without
+      # that need root. The tests of `holders::of` run there too: the kernel shows it less below 5.8, 5.14 and 6.9. The
+      # guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result file only on full
+      # success. That file is the verdict, not vng's exit status: each kernel's check step fails without
       # the exact result, so a guest that failed or never ran cannot pass the job.
       - name: "Shim on Linux: install virtme-ng and allow KVM"
         id: shim_vng
@@ -785,7 +802,7 @@ jobs:
             ~/.cache/virtme-ng/v6.1/amd64
           key: virtme-ng-mainline-v5.6-v6.1-amd64
 
-      # The guest runs `cargo nextest run --lib` on this checkout, so the library's tests are built here first. The
+      # The guest runs `cargo nextest run --lib`, and `--test holders`, on this checkout, so they are built here first. The
       # test that refuses a setuid copy of the shim runs a setuid-root copy of the test binary, which the guest makes;
       # the binary is built here, as the user who owns the checkout.
       - name: "Shim on Linux: build the tests and the test binary"
@@ -794,7 +811,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo nextest run --locked --lib --no-run
+          cargo nextest run --locked --lib --test holders --no-run
           testbin="$(cargo build --locked --bin cosca_testbin --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "cosca_testbin") | .executable' \
             | grep -v '^null$' | grep . | head -n1)"

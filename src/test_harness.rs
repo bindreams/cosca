@@ -111,3 +111,8 @@ pub const WM_CLOSE: skuld::Label;
 /// privilege (for one, `RLIMIT_NPROC` does not bind root).
 #[skuld::label]
 pub const UNPRIVILEGED: skuld::Label;
+
+/// Selects the `DEFAULT_TERMINAL` group's tests: those whose new console Windows may hand to the user's default
+/// terminal, which may show it on their desktop.
+#[skuld::label]
+pub const DEFAULT_TERMINAL: skuld::Label;

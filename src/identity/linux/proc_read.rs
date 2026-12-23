@@ -9,16 +9,16 @@
 use std::io::{self, Read};
 use std::os::fd::{OwnedFd, RawFd};
 
-use rustix::fs::{openat2, FsWord, Mode, OFlags, ResolveFlags, CWD, PROC_SUPER_MAGIC};
+use rustix::fs::{openat2, statx, AtFlags, FsWord, Mode, OFlags, ResolveFlags, StatxFlags, CWD, PROC_SUPER_MAGIC};
 use rustix::io::Errno;
 
 use super::kernel::Kernel;
 use super::refusal::{FailedCall, Refusal};
 
-/// A failed [`ProcDir::read`], [`ProcDir::read_link`] or [`ProcDir::pids`] (and so a
-/// [`Kernel`] call that answers one), by the call that failed: only an `openat2`'s errno can be a
-/// refusal ([`FailedCall::openat2`]), and only a file, link or directory that opened can fail
-/// reading it (`read(2)`, `readlinkat`, or the directory's setup and `getdents64`).
+/// A failed read of a [`ProcDir`] (and so a [`Kernel`] call that answers one), by the call that
+/// failed: only an `openat2`'s errno can be a refusal ([`FailedCall::openat2`]), and only a file,
+/// link or directory that opened can fail reading it (`read(2)`, `readlinkat`, `statx` of an entry,
+/// or the directory's setup and `getdents64`).
 #[derive(Debug)]
 pub(crate) enum ReadFailure {
     Open(io::Error),
@@ -197,13 +197,42 @@ impl ProcDir {
     /// The pids listed under this `/proc`: its decimal-named entries. The `openat2` of `.` is
     /// [`ReadFailure::Open`]; the directory's setup and listing are [`ReadFailure::Read`].
     pub(super) fn pids(&self) -> Result<Vec<u32>, ReadFailure> {
-        self.numeric_entries(".")
+        self.numeric_entries(".").inspect(|pids| debug_assert_pids(pids))
     }
 
     /// The thread ids listed under `pid`'s `task` directory, as [`pids`](Self::pids) lists pids:
     /// opened fresh, so a thread created since an earlier listing is in it.
     pub(super) fn tids(&self, pid: u32) -> Result<Vec<u32>, ReadFailure> {
         self.numeric_entries(&format!("{pid}/task"))
+            .inspect(|tids| debug_assert_pids(tids))
+    }
+
+    /// The descriptor numbers listed in `table` (`<pid>/task/<tid>/fd`), as [`pids`](Self::pids) lists
+    /// pids.
+    pub(super) fn descriptors(&self, table: &str) -> Result<Vec<u32>, ReadFailure> {
+        self.numeric_entries(table)
+    }
+
+    /// The file behind descriptor `fd` of `table`. The `statx` follows the magic link, so it is relative
+    /// to `table`, opened as every path here is, and opens nothing itself.
+    pub(super) fn descriptor_file(&self, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
+        let table = self
+            .open_beneath(table, OFlags::PATH | OFlags::DIRECTORY)
+            .map_err(ReadFailure::Open)?;
+        let mask = StatxFlags::INO | StatxFlags::MNT_ID;
+        let found =
+            statx(&table, fd.to_string(), AtFlags::STATX_DONT_SYNC, mask).map_err(|e| ReadFailure::Read(e.into()))?;
+        let mount = StatxFlags::from_bits_retain(found.stx_mask)
+            .contains(StatxFlags::MNT_ID)
+            .then(|| i32::try_from(found.stx_mnt_id).ok())
+            .flatten();
+        Ok(OpenFile {
+            id: FileId {
+                dev: (found.stx_dev_major, found.stx_dev_minor),
+                ino: found.stx_ino,
+            },
+            mount,
+        })
     }
 
     /// The decimal-named entries of the directory `path`. The `openat2` of `path` is
@@ -213,8 +242,24 @@ impl ProcDir {
             .open_beneath(path, OFlags::RDONLY | OFlags::DIRECTORY)
             .map_err(ReadFailure::Open)?;
         let dir = rustix::fs::Dir::new(fd).map_err(|e| ReadFailure::Read(e.into()))?;
-        collect_pids(dir.map(|entry| Ok(entry?.file_name().to_bytes().to_vec()))).map_err(ReadFailure::Read)
+        collect_numbers(dir.map(|entry| Ok(entry?.file_name().to_bytes().to_vec()))).map_err(ReadFailure::Read)
     }
+}
+
+/// Which file a descriptor has open, as `statx` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId {
+    /// Major and minor.
+    pub(crate) dev: (u32, u32),
+    pub(crate) ino: u64,
+}
+
+/// What `statx` says of the file a descriptor has open: which file, and, from Linux 5.8, the id of the mount
+/// it was opened through. [`FileId`] alone tells files apart: one file seen through two mounts is one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenFile {
+    pub(crate) id: FileId,
+    pub(crate) mount: Option<i32>,
 }
 
 /// The inode of procfs's root directory (`PROC_ROOT_INO`).
@@ -236,13 +281,20 @@ pub(crate) fn utf8(bytes: Vec<u8>) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// The pids among directory entry `names`: the all-digit ones. `self`, `thread-self`, `net`, ...
-/// are not pids. An all-digit name that is no `u32` is a corrupt listing, so an error: a live
-/// process dropped from the list would read as one that is not there.
-fn collect_pids(names: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> io::Result<Vec<u32>> {
-    /// The kernel's `PID_MAX_LIMIT` on 64-bit.
+/// No pid or thread id is beyond the kernel's `PID_MAX_LIMIT` on 64-bit.
+fn debug_assert_pids(pids: &[u32]) {
     const PID_MAX_LIMIT: u32 = 1 << 22;
-    let mut pids = Vec::new();
+    debug_assert!(
+        pids.iter().all(|pid| *pid <= PID_MAX_LIMIT),
+        "/proc lists a pid beyond the kernel's PID_MAX_LIMIT: {pids:?}"
+    );
+}
+
+/// The numbers among directory entry `names`: the all-digit ones. `self`, `thread-self`, `net`, ...
+/// are none. An all-digit name that is no `u32` is a corrupt listing, so an error: a live process
+/// dropped from the list would read as one that is not there.
+fn collect_numbers(names: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> io::Result<Vec<u32>> {
+    let mut numbers = Vec::new();
     for name in names {
         let name = name?;
         if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
@@ -250,19 +302,15 @@ fn collect_pids(names: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> io::Res
         }
         // All ASCII digits, so UTF-8; the only way to fail is overflow.
         let text = String::from_utf8_lossy(&name);
-        let pid = text.parse::<u32>().map_err(|e| {
+        let number = text.parse::<u32>().map_err(|e| {
             crate::error::io_context(
-                format!("the /proc entry {text:?} is all digits but not a pid"),
+                format!("the /proc entry {text:?} is all digits but too large"),
                 io::Error::new(io::ErrorKind::InvalidData, e),
             )
         })?;
-        debug_assert!(
-            pid <= PID_MAX_LIMIT,
-            "/proc lists pid {pid} beyond the kernel's PID_MAX_LIMIT"
-        );
-        pids.push(pid);
+        numbers.push(number);
     }
-    Ok(pids)
+    Ok(numbers)
 }
 
 #[cfg(test)]

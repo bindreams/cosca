@@ -51,9 +51,8 @@ pub fn assert_exited(id: cosca::identity::ProcessId, who: &str) {
 
 /// A tree member's pid and control socket, plus on Windows a handle on its process. Build it while
 /// the member is alive and blocked on `sock`, before the kill: a live member cannot exit, so its pid
-/// cannot be reissued before the handle is open. The open handle then pins the pid, so on Windows
-/// dropping a `Member` terminates the process it was built on and no other, which a bare pid could
-/// not promise once the member exits.
+/// cannot be reissued before the handle is open. Dropping a `Member` closes `sock`, and a member that
+/// nothing killed leaves on that.
 pub struct Member {
     pub pid: u32,
     pub sock: TcpStream,
@@ -185,24 +184,18 @@ fn release_and_wait(members: Vec<(Member, &str)>) -> Vec<(u32, &str)> {
 mod windows_exit {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
     };
 
-    /// A process handle that can wait for the exit, read the exit code and terminate the process.
+    /// A process handle that can wait for the exit and read the exit code.
     pub struct ExitHandle(HANDLE);
 
     impl ExitHandle {
         pub fn open(pid: u32) -> ExitHandle {
             // SAFETY: plain Win32 call; the handle is owned and closed by `Drop`.
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                    false,
-                    pid,
-                )
-            }
-            .unwrap_or_else(|e| panic!("OpenProcess({pid}) for the exit watch: {e}"));
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .unwrap_or_else(|e| panic!("OpenProcess({pid}) for the exit watch: {e}"));
             ExitHandle(handle)
         }
 
@@ -220,10 +213,6 @@ mod windows_exit {
 
     impl Drop for ExitHandle {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is a live handle this struct owns. The open handle pins the pid, so
-            // this can only reach the member it was opened on; a process that already exited makes
-            // it fail harmlessly.
-            let _ = unsafe { TerminateProcess(self.0, 1) };
             // SAFETY: closes the handle `open` returned.
             let closed = unsafe { CloseHandle(self.0) };
             debug_assert!(closed.is_ok(), "CloseHandle on the exit watch failed: {closed:?}");

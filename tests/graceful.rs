@@ -94,10 +94,10 @@ fn process_lone_graceful_unsupported_on_windows() {
 /// An UNcontained 2-level tree (root R + grandchild G), taken foreign and stopped by `stop`, which must leave both
 /// dead: the identity-walk (snapshot-then-kill) reaches both. All OSes.
 fn foreign_tree_stopped_by(stop: impl FnOnce(&cosca::Process)) {
-    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+    let (child, [root, grand]) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
     });
-    let [root, grand]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
+    // Nothing contains the tree: a grandchild that `stop` did not end leaves when its `Member`'s socket closes.
     let (root, grand) = (
         common::Member::new(root, child.pid()),
         common::Member::new(grand, common::last_reported_grandchild().expect("the grandchild's pid")),

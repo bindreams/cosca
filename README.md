@@ -126,6 +126,7 @@ with a consent column of "yes" fails without `<GROUP>_CONSENT=1`.
 | `ELEVATION_ROUTES`   | Windows token and logon probes: derived tokens, scratch accounts, a scheduled task        | yes     | off        |
 | `CTRL_PROXY`         | Windows tests that run the console-event proxy, which sends Ctrl+C or Ctrl+Break          | yes     | off        |
 | `WM_CLOSE`           | Windows tests that open windows, desktops and a window station and post `WM_CLOSE`        | yes     | off        |
+| `DEFAULT_TERMINAL`   | Windows tests whose new consoles your default terminal may show on your screen            | yes     | off        |
 | `PIDFD_GROUP_SIGNAL` | tests that need Linux 6.9+ (`pidfd_send_signal` on a process group)                       | no      | on         |
 | `PIDFD_GET_INFO`     | tests that need Linux 6.13+ (`PIDFD_GET_INFO` answers a cgroup id)                        | no      | on         |
 | `UNPRIVILEGED`       | tests that mean something only without privilege (`RLIMIT_NPROC` does not bind root)      | no      | on         |
@@ -156,6 +157,11 @@ create desktops and a window station, start a process on one of them, and post `
 desktop. It needs `COSCA_TEST_WM_CLOSE_CONSENT=1`, which CI's Windows job sets, and fails without it; on your own
 machine set `COSCA_TEST_WM_CLOSE=0` to skip it. Its window station test also needs an elevated Administrator, because
 Windows lets only members of Administrators name a window station.
+
+`DEFAULT_TERMINAL` (`COSCA_TEST_DEFAULT_TERMINAL`, Windows) holds the tests that start a `new_console()` child, whose
+console Windows may hand to your default terminal, which shows it in a window. It needs
+`COSCA_TEST_DEFAULT_TERMINAL_CONSENT=1`, which CI's Windows job sets, and fails without it; on your own machine set
+`COSCA_TEST_DEFAULT_TERMINAL=0` to skip it.
 
 `PIDFD_GET_INFO` (`COSCA_TEST_PIDFD_GET_INFO`) holds the cgroup tests that read a task's cgroup id through its
 pidfd, which needs Linux 6.13+. The library supports older kernels, which read it through `/proc`. Its

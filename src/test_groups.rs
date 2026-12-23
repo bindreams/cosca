@@ -207,6 +207,7 @@ test_group!(PIDFD_GROUP_SIGNAL => pidfd_group_signal, env = "COSCA_TEST_PIDFD_GR
 test_group!(PIDFD_GET_INFO => pidfd_get_info, env = "COSCA_TEST_PIDFD_GET_INFO", precondition = kernel_answers_pidfd_get_info);
 test_group!(STRAY_SIGNAL => stray_signal, env = "COSCA_TEST_STRAY_SIGNAL", consent = "may signal an unrelated process (a number no live process of the test pins, or a walk from a reaped root's pid)");
 test_group!(UNPRIVILEGED => unprivileged, env = "COSCA_TEST_UNPRIVILEGED");
+test_group!(DEFAULT_TERMINAL => default_terminal, env = "COSCA_TEST_DEFAULT_TERMINAL", consent = "may open terminal windows on your screen");
 test_group!(CTRL_PROXY => ctrl_proxy, env = "COSCA_TEST_CTRL_PROXY", consent = "sends a console control event to a whole console");
 test_group!(WM_CLOSE => wm_close, env = "COSCA_TEST_WM_CLOSE", consent = "posts WM_CLOSE to top-level windows of the desktop, opens windows and a console, creates desktops and a window station, and starts a process on one of them");
 

@@ -822,11 +822,14 @@ fn a_group_kill_settles_its_root_by_its_place_after_the_send() {
         let refusing = (send == GroupSend::Refused).then(super::fault::refuse_group_sends);
         let capture = crate::send_log::Capture::start();
 
-        let (outcome, wait) = super::kill_group_tree(&crate::identity::HostKernel, pgid, Some(&root)).split();
+        let (report, wait) = super::kill_group_tree(&crate::identity::HostKernel, pgid, Some(&root)).split();
 
         let steps = capture.group_steps_with_probes();
         drop((capture, refusing));
-        assert!(matches!(outcome, TreeKillOutcome::Ran(Ok(()))), "{row:?}: {outcome:?}");
+        assert!(
+            matches!(report.outcome, TreeKillOutcome::Ran(Ok(()))),
+            "{row:?}: {report:?}"
+        );
         let (reach, resends): (_, &[Sig]) = if inside {
             (RootReach::Reached, &[Sig::Kill])
         } else {

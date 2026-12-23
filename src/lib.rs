@@ -303,6 +303,8 @@ pub mod containment;
 pub mod elevation;
 pub mod error;
 mod graceful;
+#[cfg(target_os = "linux")]
+pub mod holders;
 pub mod identity;
 pub mod quote;
 pub mod stdio;
@@ -501,6 +503,11 @@ mod shim_env_hooks;
 #[cfg(all(test, windows))]
 #[path = "../testbin/proxy_fixture.rs"]
 mod proxy_fixture;
+
+/// Shared with the testbins; the proxy's tests use it.
+#[cfg(all(test, windows))]
+#[path = "../testbin/ctrl_c_ignored.rs"]
+mod ctrl_c_ignored;
 
 #[cfg(test)]
 fn main() {

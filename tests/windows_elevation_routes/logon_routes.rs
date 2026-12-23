@@ -14,9 +14,9 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::harness::{
-    contain, env_block, report_cmdline, require_gate, splice_child_report, wait_for, wide, ScratchAccount,
-    CHILD_EXIT_BOUND_MS, PROBE_ALLOW_ACCOUNTS_ENV, PROBE_ANCESTOR_CONTAINED_ENV, PROBE_ENV_CANARY_ENV,
-    PROBE_REPORT_TO_ENV, WAIT_INCOMPLETE_TOKEN,
+    contain, env_block, report_cmdline, require_gate, splice_child_report, unconfirmed_exit, wait_for, wide,
+    ScratchAccount, PROBE_ALLOW_ACCOUNTS_ENV, PROBE_ANCESTOR_CONTAINED_ENV, PROBE_ENV_CANARY_ENV, PROBE_REPORT_TO_ENV,
+    WAIT_INCOMPLETE_TOKEN,
 };
 use crate::windows_probe::{mark_test_passed, PROBE_MARKERS_ENV};
 
@@ -75,10 +75,10 @@ fn does_create_process_with_logon_elevate(#[fixture(elevation_routes)] _group: &
 /// membership — the caller cosca's question is actually about. If a freshly logged-on
 /// administrator could reach its own elevated token and spawn with it, it would show up here.
 ///
-/// Returns whether the child actually produced a token report — the account being created and
-/// `CreateProcessWithLogonW` returning `Ok` are both necessary but not sufficient: the child can
-/// still start and exit without ever writing its report. The caller must count only this, not
-/// account creation, as "measured".
+/// Returns whether the child actually produced a whole token report: it exited 0 and its report has
+/// one. The account being created and `CreateProcessWithLogonW` returning `Ok` are both necessary but not
+/// sufficient: the child can still start and die, leaving no report or part of one. The caller must count
+/// only this, not account creation, as "measured".
 pub(crate) fn logon_one_account(account: &ScratchAccount) -> bool {
     let role = if account.admin {
         "local ADMINISTRATOR"
@@ -193,27 +193,26 @@ pub(crate) fn logon_one_account(account: &ScratchAccount) -> bool {
         let _ = CloseHandle(inheritable);
     }
 
-    let mut spliced = String::new();
     match res {
-        Err(e) => println!("PROBE createprocesswithlogon[{role}]: FAILED {e:?} — nothing to measure"),
+        Err(e) => {
+            println!("PROBE createprocesswithlogon[{role}]: FAILED {e:?} — nothing to measure");
+            false
+        }
         Ok(()) => {
             let job = contain(&pi, &format!("PROBE createprocesswithlogon[{role}]"));
             // Any `Err` here means this probe's measurement is incomplete; treat the `Result`
             // itself as the check, rather than converting to a string first and pattern-matching
             // English text.
-            let exit = match wait_for(&pi, &job, CHILD_EXIT_BOUND_MS) {
-                Ok(code) => format!("exit=0x{code:08x}"),
+            let code = match wait_for(&pi, job) {
+                Ok(code) => code,
                 Err(e) => panic!(
                     "PROBE createprocesswithlogon[{role}]: the logged-on child's exit could not be \
-                     confirmed, so this probe's measurement is incomplete and must not be trusted: \
-                     {e}. If that error says it confirms only the immediate child, only the \
-                     immediate child's death is confirmed — never the rest of the tree — and \
-                     unwinding from this panic drops both this probe's temp directory and the caller's scratch \
-                     account (its `net user /delete` runs on drop), racing any grandchild that could \
-                     still be alive and using either."
+                     confirmed, so this probe's measurement is incomplete and must not be trusted: {}",
+                    unconfirmed_exit(&e, &report)
                 ),
             };
-            println!("PROBE createprocesswithlogon[{role}]: STARTED, {exit}. The child reports:");
+            println!("PROBE createprocesswithlogon[{role}]: STARTED, exit=0x{code:08x}. The child reports:");
+            let mut spliced = String::new();
             splice_child_report(&mut spliced, &report);
             print!("{spliced}");
             // The logged-on child runs the FULL chain (see this function's doc), including its own
@@ -238,8 +237,7 @@ pub(crate) fn logon_one_account(account: &ScratchAccount) -> bool {
                     captured.lines().next()
                 );
             }
+            code == 0 && spliced.contains("token report")
         }
     }
-    // `dir` is a `tempfile::TempDir`; it removes itself on drop.
-    spliced.contains("token report")
 }

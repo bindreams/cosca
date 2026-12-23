@@ -8,7 +8,9 @@ use super::{dying_in, front_placement, proc_names, CheckFailure, ProcPlace, Subt
 use super::{ProbeEnd, SetupStep};
 use crate::containment::cgroup::fault;
 use crate::containment::cgroup::test_support::{alone, kill_record};
-use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Kernel, ProcDir, ProcOpenFailure, ReadFailure, Support};
+use crate::identity::{
+    spawn_kernel, FakeKernel, HostKernel, Kernel, OpenFile, ProcDir, ProcOpenFailure, ReadFailure, Support,
+};
 use crate::log_capture::warns_since;
 use crate::test_groups::{cgroup, pidfd_get_info, Group};
 use crate::test_support::descriptors_of;
@@ -1583,6 +1585,18 @@ impl<F: Fn(libc::pid_t) + Sync> Kernel for AfterCgroupRead<F> {
 
     fn tids(&self, dir: &ProcDir, pid: u32) -> Result<Vec<u32>, ReadFailure> {
         HostKernel.tids(dir, pid)
+    }
+
+    fn descriptors(&self, dir: &ProcDir, table: &str) -> Result<Vec<u32>, ReadFailure> {
+        HostKernel.descriptors(dir, table)
+    }
+
+    fn descriptor_file(&self, dir: &ProcDir, table: &str, fd: u32) -> Result<OpenFile, ReadFailure> {
+        HostKernel.descriptor_file(dir, table, fd)
+    }
+
+    fn share_descriptors(&self, a: u32, b: u32) -> Result<bool, rustix::io::Errno> {
+        HostKernel.share_descriptors(a, b)
     }
 
     fn signal_probe(&self, target: rustix::process::Pid) -> Result<(), rustix::io::Errno> {

@@ -196,10 +196,8 @@ fn disarm_leaves_every_descendant_running() {
     root_member.assert_alive("the root, after disarm + drop(Job)");
     grand_member.assert_alive("the grandchild, after disarm + drop(Job)");
 
-    // Cleanup: dropping `Suspended` only reaches the root; the grandchild survives it, because a
-    // disarmed job is by design no longer this test's tool for reaching it. Dropping a
-    // `common::Member` terminates it through its own pinned handle.
-    root_member.sock.shutdown(std::net::Shutdown::Both).ok();
+    // Cleanup: no job holds the tree any more. The root's `RawChild` terminates the root as it drops, and the
+    // grandchild leaves on its socket's shutdown.
     grand_member.sock.shutdown(std::net::Shutdown::Both).ok();
     drop(root);
 }

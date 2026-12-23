@@ -173,6 +173,16 @@ impl Capture {
         entries
     }
 
+    /// The pid of each `SIGKILL` to one process, in the order this thread sent them.
+    #[cfg(unix)]
+    pub(crate) fn killed_pids(&self) -> Vec<u32> {
+        self.entries()
+            .into_iter()
+            .filter(|&(_, sig, _)| sig == Sig::Kill)
+            .map(|(pid, ..)| pid)
+            .collect()
+    }
+
     /// Whether `sig` was sent to `pid`, by whatever route: the send was made, which a root reaped
     /// before its status could be read still shows.
     #[cfg(any(feature = "tokio", target_os = "macos"))]
