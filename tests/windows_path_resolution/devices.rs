@@ -69,8 +69,7 @@ fn m14_device_name_mapping(#[fixture(path_probes)] _group: &Group) {
 }
 
 /// M20: `Path::is_absolute` and the first component of a UNC path with a doubled separator before
-/// the share. `main`'s `accepted` reads `is_absolute` first, so this decided whether `main` kept
-/// such a `PATH` entry.
+/// the share.
 #[skuld::test]
 fn m20_a_doubled_separator_unc_path_as_std_parses_it(#[fixture(path_probes)] _group: &Group) {
     survey_platform();

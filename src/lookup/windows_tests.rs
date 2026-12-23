@@ -517,8 +517,7 @@ fn find_in(
 ///
 /// This cannot gate the located `.exe`-appending rule: `current_exe()` ends in `.exe` on Windows,
 /// so it takes the already-has-a-loadable-extension branch. The extensionless and
-/// unrelated-extension cases are gated in `crate::lookup`'s own tests, which force
-/// `windows: true` and so run on every host.
+/// unrelated-extension cases are gated in `crate::lookup::lookup_tests::windows_disk`.
 #[skuld::test]
 fn resolve_an_absolute_path_to_an_existing_image_yields_that_path() {
     let me = std::env::current_exe().unwrap();
@@ -714,12 +713,11 @@ fn path_wins_over_base_cwd_when_both_have_exe() {
 }
 // ── real Windows system directories, end to end ─────────────────────────────────────
 //
-// The core ordering policy is pinned host-independently in `crate::lookup::lookup_tests` (it takes
-// `system_dirs` as fabricated `PathBuf`s, by design, so it can run without Windows at all). These
-// tests instead exercise the REAL `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` wiring in
-// `windows_system_dirs` — the one part of this policy a cross-compile cannot validate, because
-// `cargo xwin check`/`clippy` only prove the code TYPE-CHECKS for Windows, never that it runs
-// correctly there. What a real runner catches here is a wrong Win32 return-value convention and
+// The core ordering policy is pinned over fabricated system directories in
+// `crate::lookup::lookup_tests::windows_disk`. These tests instead exercise the REAL
+// `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` wiring in `windows_system_dirs` — the one part
+// of this policy a cross-compile cannot validate, because `cargo xwin check`/`clippy` only prove the
+// code TYPE-CHECKS for Windows, never that it runs correctly there. What a real runner catches here is a wrong Win32 return-value convention and
 // `System32` not being where this crate assumes it is — plus, below, that the app directory
 // really is excluded end to end, not merely absent from a doc comment.
 //
@@ -883,7 +881,7 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
 /// separator) or an absolute path, proven by a closure that PANICS if called at all, rather than one
 /// that merely returns an error a search could recover from by falling through to the next step.
 /// This is the windows_raw mirror of `a_located_name_still_resolves_when_the_system_dirs_query_fails`
-/// in `crate::lookup::lookup_tests`, exercising the real Windows-specific plumbing
+/// in `crate::lookup::lookup_tests::windows_disk`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///
 /// This does NOT prove that [`find`] and the raw backend pass `&windows_system_dirs` LAZILY, rather
