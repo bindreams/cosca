@@ -1410,7 +1410,8 @@ fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_with_a_proces
 }
 
 /// The answer of a kill over a tree that holds `id`, whose walk could not read `id`'s pid for the OS error
-/// `CODES[0]`, with the members its settlement killed and the state it leaves.
+/// `CODES[1]`, with the members its settlement killed and the state it leaves. No kill of a held member in
+/// these tests fails for that code.
 fn kill_that_could_not_read_the_pid_of(
     id: crate::identity::ProcessId,
     walker: &crate::containment::mechanism::Mechanism,
@@ -1419,7 +1420,7 @@ fn kill_that_could_not_read_the_pid_of(
     let killed = TreeKilled::default();
     killed.hold(whole_listing(vec![id]), None);
     let met = Unkilled {
-        members: vec![left_by(id.pid(), CODES[0]).into()],
+        members: vec![left_by(id.pid(), CODES[1]).into()],
         root: None,
         process_unread: true,
     };
@@ -1448,29 +1449,70 @@ fn a_held_member_killed_after_the_walk_could_not_read_it_is_not_named_as_left() 
     );
     assert_eq!(
         crate::error::first_os_code(&answer),
-        Some(CODES[0]),
+        Some(CODES[1]),
         "the walk's cause: {answer:?}"
     );
     assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
 }
 
 /// A held member that neither the walk nor its own kill could read is one member of the answer, and is held
-/// for the next kill.
+/// for the next kill. What the walk could not read is beside it, with the walk's own cause: what the process
+/// started was not looked for.
 ///
-/// Mutant: the member and the walk's process are not matched.
+/// Mutants: the member and the walk's process are not matched; the walk's entry is dropped once an earlier
+/// member is left.
 #[skuld::test]
 fn a_held_member_that_neither_the_walk_nor_its_kill_could_read_is_named_once() {
     let (unreaching, id) = walker_and_unreachable_member(1);
 
     let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &unreaching);
 
-    let named: Vec<u32> = members_of(&answer).into_iter().map(|(pid, _)| pid).collect();
-    assert_eq!(named, [id.pid()], "{answer:?}");
+    let [(named, code)] = members_of(&answer)[..] else {
+        panic!("one member is left: {answer:?}");
+    };
+    assert_eq!(named, id.pid(), "{answer:?}");
+    assert_ne!(code, Some(CODES[1]), "the member's own cause: {answer:?}");
+    let beside = unwalked_of(&answer).expect("the walk's entry");
+    assert!(
+        matches!(beside, crate::error::Error::Unassessable { detail, .. } if detail.contains(&format!("pid {}", id.pid()))),
+        "{beside:?}"
+    );
+    assert_eq!(crate::error::first_os_code(beside), Some(CODES[1]), "{beside:?}");
     assert_eq!(killed_again, []);
     assert_eq!(
         left,
         Standing::HeldOnUnvouched(vec![id.pid()], super::UnvouchedKind::ProcessUnread)
     );
+}
+
+/// A held member that has exited and still holds its pid (a zombie; on Windows a handle to it is open) is what
+/// the walk could not read, so nobody is named as left. That is for a kill that found the member there. Where
+/// the kill's answer is that the member is gone, which leaves its pid to another process, the walk's process
+/// is named.
+///
+/// Mutant: the member and the walk's process are not matched when the kill found the member exited.
+#[skuld::test]
+fn a_held_member_that_exited_and_still_holds_its_pid_is_not_named_as_left() {
+    let (member, stdin, id) = crate::test_child::over_fake::live_member();
+    drop(stdin);
+    #[cfg(unix)]
+    crate::test_child::wait_until_zombie(id.pid());
+    #[cfg(windows)]
+    member.wait().expect("the member exits, and its handle stays open");
+
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
+
+    if killed_again == [id] {
+        assert!(
+            matches!(answer, crate::error::Error::Unassessable { .. }),
+            "no member is left: {answer:?}"
+        );
+        assert_eq!(crate::error::first_os_code(&answer), Some(CODES[1]), "{answer:?}");
+    } else {
+        assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[1]))]);
+    }
+    assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
+    member.wait().expect("reap the member");
 }
 
 /// A held member that is gone says nothing of the process that has its pid now: the one the walk could not
@@ -1487,7 +1529,7 @@ fn a_process_the_walk_could_not_read_under_the_pid_of_a_member_that_is_gone_is_n
 
     let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
 
-    assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[0]))]);
+    assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[1]))]);
     assert_eq!(killed_again, []);
     assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
 }

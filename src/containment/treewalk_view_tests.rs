@@ -857,9 +857,11 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
 }
 
 /// A member a `SIGTERM` walk read, whose pidfd the kill's walk is refused, against a settlement that can
-/// open it again and one that cannot: killed, it is not named as not killed; not killed, it is named once.
+/// open it again and one that cannot: killed, it is not named as not killed; not killed, it is named once, for
+/// its kill's own cause, with what the walk could not read, and why, beside it.
 ///
-/// Mutant: the held member and the process the walk met are not matched.
+/// Mutants: the held member and the process the walk met are not matched; the walk's entry is dropped once an
+/// earlier member is left.
 #[skuld::test]
 fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
     use crate::containment::{Mechanism, Tree};
@@ -870,7 +872,7 @@ fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
         let settling = if opens_again {
             FakeKernel::over(&HostKernel)
         } else {
-            FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE))
+            FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::NFILE))
         };
         let tree = Tree::contained(Mechanism::Walk(super::Walker::over(root, settling)));
         tree.hold_walked(
@@ -881,20 +883,23 @@ fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
         let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome());
 
         let answer = settled.answer.expect_err("what the walk met was never looked below");
-        assert_eq!(
-            crate::error::first_os_code(&answer),
-            Some(libc::EMFILE),
-            "opens again: {opens_again}: {answer:?}"
-        );
         if opens_again {
             assert_eq!(settled.killed_again, [descendant]);
             assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
+            assert_eq!(crate::error::first_os_code(&answer), Some(libc::EMFILE), "{answer:?}");
         } else {
             assert_eq!(settled.killed_again, []);
-            let Error::MembersLeft { members, .. } = &answer else {
+            let Error::MembersLeft { members, others } = &answer else {
                 panic!("the member was not killed: {answer:?}");
             };
             assert_eq!(members.iter().count(), 1, "{members:?}");
+            assert_eq!(crate::error::first_os_code(&answer), Some(libc::ENFILE), "{answer:?}");
+            let beside = others.as_deref().expect("the walk's entry");
+            assert!(
+                matches!(beside, Error::Unassessable { detail, .. } if detail.contains(&format!("pid {}", descendant.pid()))),
+                "{beside:?}"
+            );
+            assert_eq!(crate::error::first_os_code(beside), Some(libc::EMFILE), "{beside:?}");
             assert_not_killed(Err(answer), descendant.pid(), &["identity could not be read"]);
         }
         release(child);

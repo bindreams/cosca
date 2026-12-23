@@ -875,6 +875,7 @@ fn a_member_a_send_cannot_name_is_not_asked_and_the_error_says_so() {
     // The member is not the root: this process is.
     let listed = job.member_ids(std::process::id()).expect("the listing is made");
     assert!(listed.named.is_empty(), "{listed:?}");
+    assert!(!listed.unread, "a member a job could not name is still in the job");
     let [error] = &listed.unnamed[..] else {
         panic!("the one member that could not be named: {listed:?}")
     };
