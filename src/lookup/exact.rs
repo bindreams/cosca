@@ -4,7 +4,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use cosca_path::PurePath;
+
 use crate::error::Error;
+use crate::lookup::posix_name;
 
 /// The unelevated spawn's form of an `Exact` program: one no `exec` will search, resolved by the
 /// child against the working directory it inherits at `fork` — **without reading this process's
@@ -21,7 +24,7 @@ use crate::error::Error;
 /// as it does for `./tool` under std.
 ///
 /// Refused with `InvalidInput` before anything else: an interior NUL, which no exec argument can
-/// carry, and a name that [names no file](super::names_no_file) — empty, `/`-terminated, or a
+/// carry, and a name that names no file — empty, `/`-terminated, or a
 /// final `.`/`..`. POSIX grammar, byte-level, on every host.
 // Off unix the std spawn never has an `Exact` program: it routes to the raw backend.
 #[cfg_attr(
@@ -32,16 +35,16 @@ use crate::error::Error;
     )
 )]
 pub(crate) fn anchor_posix(program: &OsStr, child_cwd: Option<&Path>) -> Result<Anchored, Error> {
-    refuse_unnameable(program)?;
+    let name = posix_name(program)?;
     let cwd = child_cwd.map(Path::to_path_buf);
-    if is_absolute(program) {
+    if name.is_absolute() {
         return Ok(Anchored {
             program: PathBuf::from(program),
             cwd,
             enter: false,
         });
     }
-    let program = if program.as_encoded_bytes().contains(&b'/') {
+    let program = if !name.is_bare_name() {
         PathBuf::from(program)
     } else {
         // Bytes, not `Path::join`: off unix that would insert the host's separator.
@@ -71,31 +74,6 @@ pub(crate) struct Anchored {
     pub(crate) cwd: Option<PathBuf>,
     /// Whether the child must `chdir` to `cwd` itself, right before the exec, instead of std.
     pub(crate) enter: bool,
-}
-
-/// [`anchor_posix`]'s refusals: an interior NUL, which no exec argument can carry, and a name that
-/// [names no file](super::names_no_file).
-pub(crate) fn refuse_unnameable(program: &OsStr) -> Result<(), Error> {
-    if program.as_encoded_bytes().contains(&0) {
-        // A literal: interpolating the token would put a raw U+0000 into logs and terminals.
-        return Err(invalid_input(
-            "raw_executable() was given a path containing an embedded NUL, so it names no file".into(),
-        ));
-    }
-    if super::names_no_file(program, false) {
-        return Err(invalid_input(format!(
-            "raw_executable() was given a path that names no file: {program:?}"
-        )));
-    }
-    Ok(())
-}
-
-fn is_absolute(p: &OsStr) -> bool {
-    p.as_encoded_bytes().first() == Some(&b'/')
-}
-
-fn invalid_input(msg: String) -> Error {
-    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
 }
 
 #[cfg(test)]
