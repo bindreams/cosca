@@ -5,6 +5,7 @@
 
 use crate::test_groups::{elevation_routes, Group};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
@@ -29,8 +30,8 @@ use windows::Win32::System::Threading::{
 use crate::common::{console_flags::Console, spawn_locked_raw_with, RawOptions, RawStdio};
 use crate::harness::{
     contain, describe, elevation_type_name, env_block, linked_token, measure, open_own_token, require_gate,
-    self_report_cmdline, splice_child_report, token_elevation_type, token_is_elevated, wait_for, wide, ScratchAccount,
-    Token, CHILD_EXIT_BOUND_MS, PROBE_ALLOW_ACCOUNTS_ENV, PROBE_ANCESTOR_CONTAINED_ENV, PROBE_CHILD_ENV,
+    self_report_cmdline, splice_child_report, token_elevation_type, token_is_elevated, unconfirmed_exit, wait_for,
+    wide, ScratchAccount, Token, PROBE_ALLOW_ACCOUNTS_ENV, PROBE_ANCESTOR_CONTAINED_ENV, PROBE_CHILD_ENV,
     PROBE_ENV_CANARY_ENV, PROBE_INSPECT_PID_ENV, PROBE_REPORT_TO_ENV, WAIT_INCOMPLETE_TOKEN,
 };
 use crate::windows_probe::{mark_test_passed, PROBE_MARKERS_ENV};
@@ -49,10 +50,14 @@ use crate::windows_probe::{mark_test_passed, PROBE_MARKERS_ENV};
 /// Panics without `COSCA_PROBE_REPORT_TO`: the helper serves only a spawned child, and has nothing
 /// to answer through otherwise.
 pub(crate) fn measure_this_token() {
-    let dest = std::env::var_os(PROBE_REPORT_TO_ENV).unwrap_or_else(|| {
+    let path = PathBuf::from(std::env::var_os(PROBE_REPORT_TO_ENV).unwrap_or_else(|| {
         panic!("measure-token runs only as a spawned child: {PROBE_REPORT_TO_ENV} names its report file")
-    });
-    let mut out = String::new();
+    }));
+    // The spawning probe's own marker call covers this child, which may not even reach the marker
+    // directory (see `env_block`'s doc).
+    let file =
+        std::fs::File::create(&path).unwrap_or_else(|e| panic!("could not create the report {}: {e}", path.display()));
+    let mut out = Report { file, path };
     // `ShellExecuteEx` cannot carry an environment at all, so whether an explicitly built block
     // survives a token-based spawn is one of the capabilities being measured. The canary is only
     // set by a probe that passed one.
@@ -73,11 +78,23 @@ pub(crate) fn measure_this_token() {
             }
         }
     }
-    print!("{out}");
-    // The spawning probe's own marker call covers this child, which may not even reach the marker
-    // directory (see `env_block`'s doc).
-    std::fs::write(&dest, &out)
-        .unwrap_or_else(|e| panic!("could not write the report to {}: {e}", PathBuf::from(&dest).display()));
+}
+
+/// A child's report, written to its file and to stdout as it is made, so a child that is ended partway
+/// leaves what it got to.
+struct Report {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl std::fmt::Write for Report {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        print!("{text}");
+        self.file
+            .write_all(text.as_bytes())
+            .unwrap_or_else(|e| panic!("could not write the report to {}: {e}", self.path.display()));
+        Ok(())
+    }
 }
 
 /// Read ANOTHER process's token, named by PID in `COSCA_PROBE_INSPECT_PID`.
@@ -414,26 +431,27 @@ fn unelevated_caller_view(#[fixture(elevation_routes)] _group: &Group) {
                 )
             }
         };
-        match started {
-            Err(e) => println!("PROBE unelevated-view: {route} with the medium token FAILED {e:?}"),
+        // Whether the child gave a whole token report: it exited 0 and its report has one. The report is
+        // written as it goes, so a child that died partway leaves part of one.
+        let whole = match started {
+            Err(e) => {
+                println!("PROBE unelevated-view: {route} with the medium token FAILED {e:?}");
+                false
+            }
             Ok(()) => {
                 let job = contain(&pi, &format!("PROBE unelevated-view[{route}]"));
                 // Any `Err` here — not just one whose message happens to say "did not exit within"
                 // — means this route's measurement is incomplete; treat the `Result` itself as the
                 // check, rather than converting to a string first and pattern-matching English text.
-                let exit = match wait_for(&pi, &job, CHILD_EXIT_BOUND_MS) {
-                    Ok(code) => format!("exit=0x{code:08x}"),
+                let code = match wait_for(&pi, job) {
+                    Ok(code) => code,
                     Err(e) => panic!(
                         "PROBE unelevated-view: {route}'s medium child's exit could not be \
-                         confirmed, so this route's measurement is incomplete and must not be \
-                         trusted: {e}. If that error says it confirms only the immediate child, \
-                         only the immediate child's death is confirmed — never the rest of the \
-                         tree — and unwinding from this panic drops this probe's own temp \
-                         directory, racing any grandchild that could still be alive and writing \
-                         into it."
+                         confirmed, so this route's measurement is incomplete and must not be trusted: {}",
+                        unconfirmed_exit(&e, &child_report)
                     ),
                 };
-                println!("PROBE unelevated-view: {route} started a medium child, {exit}. It reports:");
+                println!("PROBE unelevated-view: {route} started a medium child, exit=0x{code:08x}. It reports:");
                 splice_child_report(&mut spliced, &child_report);
                 print!("{spliced}");
                 // The medium child runs the FULL chain (`measure`, the same as
@@ -448,9 +466,10 @@ fn unelevated_caller_view(#[fixture(elevation_routes)] _group: &Group) {
                      wait that could not be confirmed, so this route's measurement is incomplete \
                      and must not be trusted:\n{spliced}"
                 );
+                code == 0 && spliced.contains("token report")
             }
-        }
-        if spliced.contains("token report") {
+        };
+        if whole {
             break;
         }
         spliced.clear();
@@ -599,8 +618,7 @@ fn does_createprocessw_lpapplicationname_apply_pathext(#[fixture(elevation_route
         // `contain` and `wait_for` close the handles themselves.
         let pi = child.into_process_information();
         let job = contain(&pi, "PROBE createprocessw-pathext");
-        wait_for(&pi, &job, CHILD_EXIT_BOUND_MS)
-            .unwrap_or_else(|e| panic!("PROBE createprocessw-pathext: child did not exit cleanly: {e}"));
+        wait_for(&pi, job).unwrap_or_else(|e| panic!("PROBE createprocessw-pathext: child did not exit cleanly: {e}"));
     });
     let started = res.is_ok();
     let bat_ran = marker.exists();

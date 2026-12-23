@@ -531,16 +531,12 @@ async fn linux_cgroup_v2_async_kill_on_drop_false_leaves_the_tree_running(#[fixt
 
 #[cfg(feature = "tokio")]
 /// Async twin of `linux_cgroup_v2_kill_on_drop_false_send_kill_tree_still_waits_for_the_leaf_to_drain`
-/// in `spawn_io.rs`, with the wait made explicit: the async `Drop` of an opted-out handle that
-/// killed its tree waits for the drain on the dropping thread, so this pins the path that never
-/// blocks, where the caller awaited the drain first and the drop has nothing left to wait for.
-///
-/// `kill_tree().await` (which awaits the drain itself), `wait()` for the root, and
-/// `wait_tree().await` once more. After it the leaf reads `populated 0`, so the drop's one `rmdir`
-/// removes it, and nothing is warned.
+/// in `spawn_io.rs`, on the path where the drop never blocks: `kill_tree().await` has awaited the drain,
+/// which the drop of an opted-out handle would otherwise wait for on the dropping thread, a runtime's
+/// here. The drop's one `rmdir` removes the leaf, and nothing is warned.
 #[cfg(target_os = "linux")]
 #[skuld::test]
-async fn linux_cgroup_v2_async_kill_tree_then_wait_tree_then_drop_leaves_no_leaf(#[fixture(cgroup)] _group: &Group) {
+async fn linux_cgroup_v2_async_kill_tree_then_drop_leaves_no_leaf(#[fixture(cgroup)] _group: &Group) {
     common::install_log_capture();
     let common::AsyncEchoTree {
         mut child,
@@ -562,12 +558,11 @@ async fn linux_cgroup_v2_async_kill_tree_then_wait_tree_then_drop_leaves_no_leaf
     common::assert_dead(&mut root, "the root after kill_tree");
     common::assert_dead(&mut grand, "the grandchild after kill_tree");
     child.wait().await.expect("reap the root");
-    child.wait_tree().await.expect("wait_tree");
     drop(child);
 
     assert!(
         !leaf.exists(),
-        "a drop after wait_tree must find the leaf drained and remove it: {}",
+        "a drop after kill_tree must find the leaf drained and remove it: {}",
         leaf.display()
     );
     assert_eq!(
@@ -1245,9 +1240,6 @@ async fn death_watch_accept_or_die_async_also_reports_a_gone_descendant_as_dead(
 #[skuld::test]
 async fn death_watch_spawn_tree_async_panics_when_the_grandchild_dies_before_connecting_while_the_root_lives() {
     let message = panic_message_of(common::spawn_tree_async("spawn-grandchild-dies", |_| {})).await;
-    // The async `Child` was dropped by the unwind before `panic_message_of` returned; the drop only
-    // sends the kill.
-    common::wait_for_last_async_root();
     let grandchild = common::last_reported_grandchild().expect("the root reported its grandchild");
     assert_died_before_connecting(&message, grandchild);
 }
@@ -1257,7 +1249,6 @@ async fn death_watch_spawn_tree_async_panics_when_the_grandchild_dies_before_con
 #[skuld::test]
 async fn death_watch_spawn_echo_tree_async_panics_when_the_grandchild_dies_before_connecting_while_the_root_lives() {
     let message = panic_message_of(common::spawn_echo_tree_async_mode("spawn-grandchild-echo-dies", true)).await;
-    common::wait_for_last_async_root();
     let grandchild = common::last_reported_grandchild().expect("the root reported its grandchild");
     assert_died_before_connecting(&message, grandchild);
 }
@@ -1280,20 +1271,17 @@ async fn death_watch_spawn_tree_async_panics_when_the_root_dies_after_reporting_
 }
 
 #[cfg(feature = "tokio")]
-/// Returns the helper's panic message. The tree is contained; the helper ends it before unwinding
-/// where it can (a cgroup or a process group), and the unwind's drop kills it otherwise. The unwind drops the `Child`
-/// before `panic_message_of` returns, but the drop only sends the kill, so wait for the exit by
-/// identity.
+/// Returns the helper's panic message. The tree is contained, so the unwind's drop of the `Child`
+/// kills it.
 async fn async_root_dies_after_reporting() -> String {
     common::install_log_capture();
     let mark = common::log_mark();
-    let message = panic_message_of(common::spawn_tree_async_ending_a_failure(
-        "spawn-grandchild-report-then-exit",
-    ))
+    let message = panic_message_of(common::spawn_tree_async("spawn-grandchild-report-then-exit", |cmd| {
+        cmd.contain();
+    }))
     .await;
     assert!(message.contains("died before it connected"), "got: {message:?}");
     common::wait_for_the_dropped_trees_grandchild(mark, &message);
-    common::wait_for_last_async_root();
     let grandchild = common::last_reported_grandchild().expect("the root reported before it exited");
     assert!(
         !message.contains(&format!("(pid {grandchild})")),
@@ -1307,19 +1295,6 @@ async fn async_root_dies_after_reporting() -> String {
 #[skuld::test]
 async fn death_watch_spawn_tree_async_panics_when_the_root_dies_before_reporting_the_grandchild_pid() {
     let message = panic_message_of(common::spawn_tree_async("spawn-grandchild-report-eof", |_| {})).await;
-    common::wait_for_last_async_root();
-    assert!(
-        message.contains("died before it reported the grandchild pid"),
-        "got: {message:?}"
-    );
-}
-
-#[cfg(feature = "tokio")]
-/// The async twin of the sync test of the same name in `process.rs`.
-#[skuld::test]
-async fn death_watch_spawn_tree_ending_a_failure_ends_a_tree_whose_root_reported_no_grandchild() {
-    let message = panic_message_of(common::spawn_tree_async_ending_a_failure("spawn-grandchild-report-eof")).await;
-    common::wait_for_last_async_root();
     assert!(
         message.contains("died before it reported the grandchild pid"),
         "got: {message:?}"

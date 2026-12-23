@@ -4,7 +4,6 @@
 //! these probes measure and why.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
 use std::time::Duration;
@@ -12,7 +11,7 @@ use std::time::Duration;
 use cosca::containment::TreeDrain;
 use cosca::Job;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN};
 use windows::Win32::Security::{
     DuplicateTokenEx, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupPrivilegeNameW,
@@ -27,40 +26,14 @@ use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-/// A child is an external process that might never exit, so this is the honest failure bound
-/// surfaced to whoever reads the log — not a synchronisation device. [`wait_for`] gives this to
-/// `Job::wait_tree_timeout`, which drains the WHOLE job tree assigned via THIS SAME `contain` call
-/// through a real kernel primitive, not just the immediate child. If it trips, `wait_for` kills the
-/// whole tree, then waits (unboundedly) for that kill to land (`kill_and_reap`), and only then reports that the tree did not finish; it never silently continues. On that kill/timeout
-/// fallback path the whole tree is confirmed too, unless `kill_tree` or `wait_tree` fails: then
-/// only the immediate child is (see `kill_and_reap`). On success the whole tree is confirmed
-/// exited, so callers may touch files or accounts any member held open.
+/// How long [`wait_for`] gives a job's tree to exit. A child is an external process that might never
+/// exit, so this is when a person is told, not a synchronisation device.
 ///
-/// A grandchild `[spawn_attempts_with]` spawns is a member of THIS job only if ordinary Windows job
-/// inheritance already carried it into whatever job its own creator belongs to, before
-/// `spawn_attempts_with`'s own `contain` call explicitly assigns it to a second, independent job of
-/// its own — nesting the two only if that inheritance already happened. Whether it does is NOT
-/// assumed here: `spawn_attempts_with` measures it with `IsProcessInJob`, once per spawn route that
-/// actually creates a process, before its own `contain` call runs (see that function). Only
-/// `CreateProcessAsUserW` has ever reached that measurement — `CreateProcessWithTokenW` has always
-/// failed before creating a process at all (see `spawn_attempts_with`'s own `FAILED` log line for
-/// that route), so this route has never been measured directly, and nothing here claims otherwise.
-/// Whether a `CreateProcessWithTokenW` child
-/// WOULD nest into the same job is, at best, unverified reasoning, not a measurement: it is created
-/// through the Secondary Logon service, a process outside this job tree entirely, which is the kind
-/// of case ordinary parent-job inheritance would plausibly not reach — but that is as far as the
-/// reasoning goes, since the route has never actually produced a process here to check.
-///
-/// This is the bound for a process this test binary spawns and waits on directly. Some of those
-/// children — `logon_routes::logon_one_account`'s and `token_filtering::unelevated_caller_view`'s,
-/// both spawned without `COSCA_PROBE_CHILD` set — themselves run the full chain, so they spawn and
-/// wait on a grandchild through [`spawn_attempts_with`]. That inner wait is given
-/// [`GRANDCHILD_EXIT_BOUND_MS`], a strictly smaller bound, on purpose: if the grandchild hangs, the
-/// child's own `wait_for` call trips, kills, and recovers well within this constant's 120s, so this
-/// outer wait still finishes on schedule. Which phase actually consumed the time if this outer wait
-/// trips anyway is NOT something a trip on its own establishes — see [`GRANDCHILD_EXIT_BOUND_MS`]'s
-/// doc for why no phase attribution is claimed here.
-pub(crate) const CHILD_EXIT_BOUND_MS: u32 = 120_000;
+/// It is the one bound, also where a child waits for a grandchild of its own ([`spawn_attempts_with`]).
+/// Which of two equal waits ends first is not assumed: a child writes its report as it goes, and a probe
+/// whose child was not seen to exit fails with the report as far as it got. A grandchild outside the
+/// child's job is not seen to exit.
+const CHILD_EXIT_BOUND: Duration = Duration::from_secs(120);
 
 // The `COSCA_PROBE_*` variables this suite uses to talk to its children and to gate itself -----
 
@@ -80,20 +53,6 @@ pub(crate) const PROBE_INSPECT_PID_ENV: &str = "COSCA_PROBE_INSPECT_PID";
 pub(crate) const PROBE_ALLOW_STATE_ENV: &str = "COSCA_PROBE_ALLOW_STATE";
 /// `1` marks the host disposable for the probes that create local accounts.
 pub(crate) const PROBE_ALLOW_ACCOUNTS_ENV: &str = "COSCA_PROBE_ALLOW_ACCOUNTS";
-
-/// The bound for [`spawn_attempts_with`]'s own wait on the children it spawns. Kept well under
-/// [`CHILD_EXIT_BOUND_MS`] (a tenth of it) so that whenever `spawn_attempts_with` runs inside a
-/// process that is itself someone else's child — which happens whenever `COSCA_PROBE_CHILD` is
-/// left unset — there is enough headroom left in the outer bound for this inner one to trip, kill,
-/// and recover before the outer wait could plausibly trip too. See `CHILD_EXIT_BOUND_MS`'s doc.
-///
-/// No finite worst-case multiple of this constant is claimed to bound the outer wait: `wait_for`
-/// does not distinguish, by measurement, which of several nested `wait_tree_timeout`/kill-and-reap
-/// phases a slow run spent its time in, so attributing blame to a specific phase count (e.g. "four
-/// grandchild waits") would not be something this harness actually observes — only something a
-/// reader would have to trust blind. Kept at a tenth of `CHILD_EXIT_BOUND_MS` as a practical
-/// margin instead.
-const GRANDCHILD_EXIT_BOUND_MS: u32 = CHILD_EXIT_BOUND_MS / 10;
 
 // ── token inspection ═════════════════════════════════════════════════════════════════
 
@@ -254,7 +213,7 @@ pub(crate) fn open_own_token(access: TOKEN_ACCESS_MASK) -> Result<Token, String>
 }
 
 /// A one-line summary plus the privilege list, for any token.
-pub(crate) fn describe(out: &mut String, label: &str, token: HANDLE) {
+pub(crate) fn describe(out: &mut impl std::fmt::Write, label: &str, token: HANDLE) {
     let elevated = token_is_elevated(token).map_or_else(|e| e, |v| v.to_string());
     let etype = token_elevation_type(token).map_or_else(|e| e, |v| format!("{v} {}", elevation_type_name(v)));
     let rid = token_integrity_rid(token).map_or_else(|e| e, |v| format!("0x{v:04x} {}", integrity_name(v)));
@@ -434,8 +393,8 @@ pub(crate) fn self_report_cmdline() -> String {
 /// `PROCESS_INFORMATION` uses `CREATE_SUSPENDED` and routes through this function, so `wait_for` can
 /// terminate every process that actually joined this job on a timeout — not just the immediate
 /// child. That covers only whatever became a member of the job; whether a given grandchild always
-/// does is a separate, only-partly-measured question — see [`CHILD_EXIT_BOUND_MS`]'s doc for what
-/// `spawn_attempts_with`'s own `IsProcessInJob` measurement does and doesn't establish.
+/// does is a separate, only-partly-measured question — see [`spawn_attempts_with`]'s doc for what
+/// its `IsProcessInJob` measurement does and doesn't establish.
 ///
 /// Panics rather than returning an error: an uncontained child defeats the reason every spawn in
 /// this folder goes through a job at all, and `Job::assign`'s own contract forbids resuming a
@@ -507,135 +466,83 @@ impl std::fmt::Display for WaitFailure {
     }
 }
 
-/// Wait for the WHOLE tree held in `job` to exit — i.e. every process that is a MEMBER of `job`, not
-/// necessarily every process the child goes on to spawn — and return the immediate child's exit
-/// code, or a [`WaitFailure`] describing why the measurement is incomplete. `bound_ms` is given to
-/// `Job::wait_tree_timeout`, which drains the job's actual membership (the child, and any grandchild
-/// that in fact joined this same job) through a real kernel primitive (Job Object membership
-/// accounting), not just the immediate child's own process handle. Whether a given grandchild joins
-/// this job at all is not something this function guarantees — see [`CHILD_EXIT_BOUND_MS`]'s doc for
-/// what has and hasn't actually been measured about that.
+/// Wait for `job` to drain and return the immediate child's exit code, or a [`WaitFailure`] describing
+/// why the measurement is incomplete. Closes both handles of `pi`.
 ///
-/// On [`TreeDrain::AllMembersExited`], every member of `job` is confirmed gone, so reading the
-/// immediate child's exit code and touching any file or account any member of `job` might otherwise
-/// still hold open is safe — that safety covers only whatever actually joined `job`, per above.
-/// `TreeDrain::AllMarkersClosed` is the macOS fd-marker channel; `wait_tree_timeout` on a Windows
-/// `Job` only ever drives the Job Object channel, so that variant is asserted unreachable rather than
-/// silently matched away — see [`TreeDrain`]'s own doc.
+/// On `Ok` the immediate child has exited. The other members of `job` are covered within the limit stated
+/// at [`Child::wait_tree`](cosca::Child::wait_tree), so a file or account one held open can be touched.
+/// That covers only what joined `job`: see [`spawn_attempts_with`]'s doc for what is measured about a
+/// grandchild.
 ///
-/// On [`TreeDrain::MembersRemain`] or an `Err` from `wait_tree_timeout` itself (the wait syscalls
-/// failed), this falls back to killing the whole tree and then waiting (unboundedly) with
-/// `job.wait_tree()` for that kill to land. That wait has no bound of its own because it is
-/// waiting on a real kernel outcome (the kill taking effect), not racing a clock.
-///
-/// Callers pass [`CHILD_EXIT_BOUND_MS`] for a process they spawned and wait on directly, or
-/// [`GRANDCHILD_EXIT_BOUND_MS`] inside [`spawn_attempts_with`] — see that constant's doc for why
-/// the two must stay different.
-pub(crate) fn wait_for(pi: &PROCESS_INFORMATION, job: &Job, bound_ms: u32) -> Result<u32, WaitFailure> {
-    match job.wait_tree_timeout(Duration::from_millis(u64::from(bound_ms))) {
-        Ok(TreeDrain::AllMembersExited) => {
-            // SAFETY: every member of the job — including `pi.hProcess` — is confirmed exited;
-            // both handles are closed exactly once.
-            unsafe {
-                let mut code = 0u32;
-                let got = GetExitCodeProcess(pi.hProcess, &mut code);
-                let _ = CloseHandle(pi.hThread);
-                let _ = CloseHandle(pi.hProcess);
-                got.map_err(|e| WaitFailure(format!("GetExitCodeProcess failed: {e}")))?;
-                Ok(code)
-            }
-        }
+/// A tree that did not exit within [`CHILD_EXIT_BOUND`] is ended by
+/// `Job::kill_tree`, which waits for the members it reached. Where that answers an error, a member may
+/// still be running or exiting: `job` is closed, which ends every member, and the immediate child is
+/// waited for before this returns, so a caller does not remove its `TempDir` or scratch account under it.
+/// The child's descendants are ended by the same close, but nothing sees them exit.
+pub(crate) fn wait_for(pi: &PROCESS_INFORMATION, job: Job) -> Result<u32, WaitFailure> {
+    let drained = match job.wait_tree_timeout(CHILD_EXIT_BOUND) {
+        Ok(TreeDrain::AllMembersExited) => Ok(()),
         Ok(TreeDrain::AllMarkersClosed) => unreachable!(
             "wait_tree_timeout on a Windows Job drives only the Job Object completion channel; it \
              never reports the macOS fd-marker variant"
         ),
-        Ok(TreeDrain::MembersRemain) => {
-            kill_and_reap(pi, job, format!("the job tree did not fully drain within {bound_ms}ms"))
-        }
-        Err(e) => kill_and_reap(
-            pi,
-            job,
-            format!("wait_tree_timeout on the job failed ({e}), so this could not confirm the tree had exited"),
-        ),
-    }
-}
-
-/// The kill-then-reap fallback [`wait_for`] uses once a tree-wide `wait_tree_timeout` could not
-/// itself confirm the tree had drained. `reason` names what `wait_tree_timeout` reported before
-/// this ran. Kills the whole job, then waits (unboundedly, on a real kernel outcome — not a clock
-/// race) with `wait_tree`, which `kill_tree` leaves usable, so the whole tree is confirmed gone.
-/// If `kill_tree` itself fails, it terminates the immediate child directly and waits on the
-/// CHILD'S OWN process handle instead; only the immediate child is then confirmed gone. If
-/// `wait_tree` fails after a successful `kill_tree`, it waits on the child's handle too, with the
-/// same result. The returned message says what happened at every step, including a
-/// `TerminateProcess` failure, rather than only ever blaming the original wait.
-///
-/// Every `Err` this returns whose message says "only the immediate child" leaves the REST of the
-/// tree — any grandchild — in an unconfirmed state. A caller that turns this `Err` into a `panic!` and unwinds through a
-/// `TempDir` or a scratch account it owns is racing whatever of the tree could not be confirmed
-/// gone against that resource's removal; each such panic site says so itself.
-fn kill_and_reap(pi: &PROCESS_INFORMATION, job: &Job, reason: String) -> Result<u32, WaitFailure> {
-    let killed = job.kill_tree();
-    let confirmed = if let Err(kill_err) = &killed {
-        // `kill_tree` itself failed, so nothing has confirmed the job's members were ever
-        // actually asked to terminate. Fall back to terminating the immediate child directly,
-        // and check THAT result too, rather than waiting INFINITE below on a process nothing
-        // here has managed to ask to exit.
-        // SAFETY: `pi.hProcess` is still a valid, open handle to the child.
-        let terminated = unsafe { TerminateProcess(pi.hProcess, 1) };
-        if let Err(term_err) = terminated {
-            unsafe {
-                let _ = CloseHandle(pi.hThread);
-                let _ = CloseHandle(pi.hProcess);
-            }
-            return Err(WaitFailure(format!(
-                "{reason}; kill_tree failed ({kill_err}) and the direct child could not be \
-                 terminated either ({term_err}) — it has been abandoned rather than waited on \
-                 unboundedly for an exit nothing here could obtain. Only the immediate child was \
-                 ever in scope here; nothing about the rest of the tree is confirmed either way, so \
-                 a caller that unwinds through a TempDir or scratch account it owns after this Err \
-                 races that removal against whatever of the tree is still alive"
-            )));
-        }
-        // SAFETY: `pi.hProcess` is still a valid, open handle to the child; waiting on it does
-        // not invalidate it. The fallback `TerminateProcess` above succeeded, so the child has
-        // genuinely been asked to exit: this observes a real kernel outcome, not a clock race.
-        let waited = unsafe { WaitForSingleObject(pi.hProcess, INFINITE) };
-        format!(
-            "wait_after_kill={waited:?}. This confirms only the immediate child is gone, never the rest of the tree"
-        )
-    } else {
-        // The whole tree can be waited on.
-        match job.wait_tree() {
-            Ok(drain) => format!("wait_tree={drain:?}"),
-            Err(wait_err) => {
-                // The tree could not be confirmed, so fall back to the immediate child, which the
-                // kill was delivered to.
-                // SAFETY: `pi.hProcess` is still a valid, open handle to the child; `kill_tree`
-                // succeeded, so waiting observes a real kernel outcome, not a clock race.
-                let waited = unsafe { WaitForSingleObject(pi.hProcess, INFINITE) };
-                format!(
-                    "wait_tree failed ({wait_err}); wait_after_kill={waited:?}. This confirms only the immediate \
-                     child is gone, never the rest of the tree"
-                )
-            }
+        Ok(TreeDrain::MembersRemain) => Err(format!("the job tree did not exit within {CHILD_EXIT_BOUND:?}")),
+        Err(e) => Err(format!("the wait for the job tree failed ({e})")),
+    };
+    // For a child that is exiting or has been terminated, which bounds the wait.
+    let wait_for_child = || {
+        // SAFETY: `pi.hProcess` is a live handle until the closes below.
+        match unsafe { WaitForSingleObject(pi.hProcess, INFINITE) } {
+            WAIT_OBJECT_0 => Ok(()),
+            _ => Err(format!(
+                "the wait for the child failed ({})",
+                std::io::Error::last_os_error()
+            )),
         }
     };
-    // SAFETY: both handles are closed exactly once, after the wait above; `confirmed` says what
-    // that wait confirmed.
+    let code = match drained {
+        // The drain can answer before the child's process object is signalled, and the exit code would
+        // then read `STILL_ACTIVE`.
+        Ok(()) => wait_for_child().and_then(|()| {
+            let mut code = 0u32;
+            // SAFETY: `pi.hProcess` is a live handle until the closes below; `code` is a valid out-pointer.
+            unsafe { GetExitCodeProcess(pi.hProcess, &mut code) }
+                .map(|()| code)
+                .map_err(|e| format!("GetExitCodeProcess failed: {e}"))
+        }),
+        Err(reason) => Err(match job.kill_tree() {
+            Ok(()) => format!("{reason}; the job's kill ended it"),
+            Err(e) => {
+                drop(job);
+                // The close of the job, by its only handle, terminated the child.
+                let child = wait_for_child().map_or_else(|failure| failure, |()| "the child has exited".to_string());
+                format!(
+                    "{reason}; the job's kill did not see every member exit ({e}), so the job was closed, \
+                     which ends them all, and {child}"
+                )
+            }
+        }),
+    };
+    // SAFETY: both handles are the caller's, closed exactly once, here.
     unsafe {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
-    Err(WaitFailure(format!(
-        "{reason}; kill_tree={killed:?} {confirmed}. A caller that unwinds through a TempDir or \
-         scratch account it owns after this Err races that removal against whatever grandchild \
-         could not be confirmed gone"
-    )))
+    code.map_err(WaitFailure)
+}
+
+/// What a probe panics with when its child, which reports to `report`, was not seen to exit.
+pub(crate) fn unconfirmed_exit(failure: &WaitFailure, report: &Path) -> String {
+    let mut text = format!(
+        "{failure}\nA grandchild outside the child's job is not seen to exit. The child's report, as far \
+         as it got:\n"
+    );
+    splice_child_report(&mut text, report);
+    text
 }
 
 /// Read back a report a child wrote, indented so nesting is visible in the log.
-pub(crate) fn splice_child_report(out: &mut String, path: &Path) {
+pub(crate) fn splice_child_report(out: &mut impl std::fmt::Write, path: &Path) {
     match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             for line in text.lines() {
@@ -652,7 +559,7 @@ pub(crate) fn splice_child_report(out: &mut String, path: &Path) {
 }
 
 /// Everything this process can find out about its own token, and about what its token lets it do.
-/// Written into a string so a child can hand it back through a file.
+/// Each step that may not come back is named in `out` before it starts.
 ///
 /// `ancestor_contained` says whether THIS process is itself already a member of a job an ancestor
 /// created via [`contain`] — i.e. whether it was reached through the spawned-child path
@@ -661,7 +568,7 @@ pub(crate) fn splice_child_report(out: &mut String, path: &Path) {
 /// ([`crate::token_filtering::linked_token_chain_here`]). It is passed straight through to
 /// [`spawn_attempts_with`], which needs it to label its own `IsProcessInJob` readings — see that
 /// function's doc for why an uncontained caller's reading does not bear on question C at all.
-pub(crate) fn measure(out: &mut String, ancestor_contained: bool) {
+pub(crate) fn measure(out: &mut impl std::fmt::Write, ancestor_contained: bool) {
     let _ = writeln!(out, "=== token report (pid {}) ===", std::process::id());
     match open_own_token(TOKEN_QUERY | TOKEN_DUPLICATE) {
         Ok(t) => describe(out, "current process token", t.0),
@@ -673,6 +580,10 @@ pub(crate) fn measure(out: &mut String, ancestor_contained: bool) {
     // The linked token: does a filtered caller get to see its elevated counterpart, and can it
     // turn that into something spawnable?
     let _ = writeln!(out, "=== TokenLinkedToken chain ===");
+    let _ = writeln!(
+        out,
+        "  starting step 1: OpenProcessToken, then GetTokenInformation(TokenLinkedToken)"
+    );
     match open_own_token(TOKEN_QUERY | TOKEN_DUPLICATE) {
         Err(e) => {
             let _ = writeln!(out, "  step 1 OpenProcessToken: FAILED <{e}>");
@@ -685,6 +596,7 @@ pub(crate) fn measure(out: &mut String, ancestor_contained: bool) {
                 let _ = writeln!(out, "  step 1 GetTokenInformation(TokenLinkedToken): OK");
                 describe(out, "linked token", linked.0);
                 let mut primary = HANDLE::default();
+                let _ = writeln!(out, "  starting step 2: DuplicateTokenEx(->primary)");
                 // SAFETY: `linked` is a live token handle; the duplicate is wrapped below.
                 let dup = unsafe {
                     DuplicateTokenEx(
@@ -899,7 +811,14 @@ pub(crate) fn schtasks_registration_report() -> (Vec<String>, bool) {
 /// reflects at most some ambient job this process happens to be in for unrelated reasons (e.g. a CI
 /// runner's own wrapping job) — not inheritance from anything this suite created — so it is labelled
 /// as such in the log rather than left to be read alongside the informative ones.
-fn spawn_attempts_with(out: &mut String, which: &str, token: HANDLE, ancestor_contained: bool) {
+///
+/// Whether the grandchild is also a member of the job of the process that creates it is not assumed: this
+/// function measures it with `IsProcessInJob`, once per route that creates a process, before its own
+/// [`contain`] assigns the grandchild to a second job. Only `CreateProcessAsUserW` has ever reached that
+/// measurement; `CreateProcessWithTokenW` has always failed before creating a process (see its `FAILED`
+/// log line). It creates the process through the Secondary Logon service, outside this job tree, so
+/// ordinary job inheritance would plausibly not reach it, but that is unmeasured.
+fn spawn_attempts_with(out: &mut impl std::fmt::Write, which: &str, token: HANDLE, ancestor_contained: bool) {
     let dir = tempfile::tempdir().expect("probe needs a temp dir");
 
     for (step, use_seclogon) in [("CreateProcessAsUserW", false), ("CreateProcessWithTokenW", true)] {
@@ -917,6 +836,10 @@ fn spawn_attempts_with(out: &mut String, which: &str, token: HANDLE, ancestor_co
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        let _ = writeln!(
+            out,
+            "  starting {step} [{which} token], and the wait for what it starts"
+        );
         // SAFETY: `cmd` is a NUL-terminated writable UTF-16 buffer and `block` a NUL-NUL-terminated
         // environment block; both outlive the call. `CREATE_SUSPENDED`: the child must not run
         // before `contain` has assigned it to a kill-on-close job.
@@ -970,8 +893,7 @@ fn spawn_attempts_with(out: &mut String, which: &str, token: HANDLE, ancestor_co
                     Err(e) => format!("<IsProcessInJob failed: {e}>"),
                 };
                 let job = contain(&pi, &format!("PROBE spawn-attempts[{which}/{step}]"));
-                let exit = wait_for(&pi, &job, GRANDCHILD_EXIT_BOUND_MS)
-                    .map_or_else(|e| e.to_string(), |c| format!("exit=0x{c:08x}"));
+                let exit = wait_for(&pi, job).map_or_else(|e| e.to_string(), |c| format!("exit=0x{c:08x}"));
                 // `ancestor_contained=false`: this reading does not bear on question C — see this
                 // function's own doc for why — and is labelled as such rather than left to be
                 // confused with the informative readings below it.

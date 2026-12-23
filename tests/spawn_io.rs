@@ -947,11 +947,10 @@ fn spawn_contained_tree(contain: impl FnOnce(&mut cosca::Command)) -> (cosca::Ch
     stderr_log::install();
     // Both connections being accepted is proof the grandchild is alive. The root's socket is
     // dropped on return, which ends the root.
-    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+    let (child, [_root, grand]) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
         contain(cmd);
     });
-    let [_root, grand]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
     (child, grand)
 }
 
@@ -1233,11 +1232,10 @@ fn unix_session_child_is_own_session_leader() {
 fn treewalk_kill_tree_reaps_the_grandchild() {
     // Hold `root_stream` until the kill: it keeps the root alive so TreeWalk
     // enumerates the grandchild as a live descendant (not a reparented orphan).
-    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+    let (child, [root_stream, gc_stream]) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
         cmd.contain_with(cosca::ContainMode::TreeWalk);
     });
-    let [root_stream, gc_stream]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
     let grand = common::Member::new(
         gc_stream,
         common::last_reported_grandchild().expect("the grandchild's pid"),
@@ -1266,11 +1264,10 @@ fn treewalk_kill_tree_reaps_the_grandchild() {
 fn treewalk_terminate_tree_reaps_the_grandchild() {
     // Hold `root_stream` until the signal: it keeps the root alive so TreeWalk enumerates a live
     // root's descendants.
-    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+    let (child, [root_stream, gc_stream]) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
         cmd.contain_with(cosca::ContainMode::TreeWalk);
     });
-    let [root_stream, gc_stream]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
     let mut grand = common::Member::new(
         gc_stream,
         common::last_reported_grandchild().expect("the grandchild's pid"),
@@ -1418,8 +1415,8 @@ fn linux_cgroup_v2_kill_on_drop_false_leaves_the_tree_running(#[fixture(cgroup)]
     assert_opted_out_tree_survives(|| spawn_contained_echo_tree(|cmd| _ = cmd.contain(), false), drop);
 }
 
-/// An opted-out handle still removes the leaf of a tree that has fully exited, as
-/// `Command::kill_on_drop` says: `kill_tree` then `wait_tree` before the drop leaves nothing.
+/// An opted-out handle still removes the leaf of a tree that has fully exited: `kill_tree` waited
+/// for the leaf to drain, so the drop finds it empty.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn linux_cgroup_v2_kill_on_drop_false_removes_the_leaf_of_a_drained_tree(#[fixture(cgroup)] _group: &Group) {
@@ -1438,7 +1435,6 @@ fn linux_cgroup_v2_kill_on_drop_false_removes_the_leaf_of_a_drained_tree(#[fixtu
     common::assert_dead(&mut root, "the root after kill_tree");
     common::assert_dead(&mut grand, "the grandchild after kill_tree");
     let _ = child.wait();
-    child.wait_tree().expect("wait_tree");
     drop(child);
 
     assert!(
