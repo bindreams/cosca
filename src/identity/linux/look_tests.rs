@@ -240,6 +240,17 @@ fn a_held_pidfds_process_whose_pid_was_taken_is_gone() {
     assert_eq!(kernel.reads_of(STAT), 1);
 }
 
+/// A `Ticks` key is known only from the `stat`, and a read that names one answers about no other: a `stat` that shows
+/// another start time is `Gone`.
+///
+/// Mutant: `of_stat` does not compare the key it read with the one named.
+#[skuld::test]
+fn a_stat_that_shows_another_start_time_than_the_named_processs_is_gone() {
+    let kernel = ticks_host(PID).same_view().on_read(STAT, Ok(&stat_fixture("S", 778)));
+    let (read, _) = ProcessId::of_stat_with(&kernel, PID, Some(Key::Ticks(777)));
+    assert!(matches!(read, Resolved::Gone), "got {read:?}");
+}
+
 /// The key `of_process_with` reads for `PID`, or `None` when it is `Gone`.
 fn process_key(kernel: &FakeKernel<'_>) -> Option<Key> {
     match ProcessId::of_process_with(kernel, PID).0 {

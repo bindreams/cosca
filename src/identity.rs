@@ -269,7 +269,7 @@ impl OrderedRead {
 
     /// The read, as the answer about the process `expected` names (`None`: any): a key that is
     /// another's is `Gone`, with the parent number it found left for [`judged`](Self::judged).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     fn against(self, expected: Option<Key>) -> OrderedRead {
         match (&self.read, expected) {
             (Resolved::Found((key, _)), Some(expected)) if *key != expected => OrderedRead {

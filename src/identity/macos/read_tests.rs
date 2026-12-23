@@ -5,8 +5,8 @@
 use std::time::{Duration, SystemTime};
 
 use crate::identity::{
-    short_info, Existence, FakeKernel, HostKernel, Liveness, ProcessId, ReadErr, Resolved, UniqInfo, UniqRead,
-    PROC_FLAG_INEXIT,
+    short_info, Existence, FakeKernel, GroupRead, HostKernel, Liveness, ProcessId, ReadErr, Resolved, UniqInfo,
+    UniqRead, PROC_FLAG_INEXIT,
 };
 
 /// The pid the rows are stated for. No process is asked.
@@ -109,6 +109,18 @@ fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
     let vanished = reused(FakeKernel::new(), 100, 200).on_unique_info(PID, UniqRead::Gone);
     assert_eq!(ProcessId::of_with(&vanished, PID).0, Resolved::Gone);
     assert!(vanished.all_rows_taken());
+}
+
+/// A group's member read that names its process ends at the first unique id when that is another's: `Gone`, with
+/// nothing else read of the process that holds the pid now.
+///
+/// Mutant: `group_member` passes `read_identity` no key.
+#[skuld::test]
+fn a_named_member_whose_pid_another_process_holds_is_gone_at_the_first_unique_id() {
+    let kernel = FakeKernel::new().on_unique_info(PID, unique(200));
+    let read = super::group_member(&kernel, PID, 9, Some(ProcessId::from_parts(PID, 100)));
+    assert!(matches!(read, GroupRead::Gone), "got {read:?}");
+    assert!(kernel.all_rows_taken());
 }
 
 /// The exit read is the flavor-13 record's: not begun while running, begun once `PROC_FLAG_INEXIT`

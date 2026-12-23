@@ -642,7 +642,8 @@ fn key_of(kernel: &dyn Kernel, pid: RawPid, look: Look) -> (Resolved<Key>, Unkno
 /// for ticks the very record the ticks were read from. `expected`: see
 /// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with). A pidfd that shows another
 /// kind of key or another inode is `Gone` before the `stat` is read. The ticks are of the task
-/// [`labelled_stat`] shows the `stat` is of.
+/// [`labelled_stat`] shows the `stat` is of, and a `Ticks` key other than `expected`, known only from
+/// that `stat`, is `Gone`.
 ///
 /// A read that saw the pid change holder is made again, whatever the kind of key, unless `expected` names
 /// the process: that one held the pid before the read, so it is `Gone`.
@@ -667,10 +668,12 @@ pub(super) fn of_stat(
                     Resolved::Found(bytes) => bytes.clone(),
                     _ => Vec::new(),
                 };
-                (
-                    ticks_from(pid, stat).map(|ticks| (Key::of_task(task, ticks), bytes)),
-                    cause,
-                )
+                match ticks_from(pid, stat).map(|ticks| (Key::of_task(task, ticks), bytes)) {
+                    Resolved::Found((key, _)) if expected.is_some_and(|expected| expected != key) => {
+                        (Resolved::Gone, UnknownCause::default())
+                    }
+                    read => (read, cause),
+                }
             }),
         };
         match read {
@@ -697,8 +700,6 @@ pub(crate) fn group_member(
         "{expected:?} is not the process asked about, at pid {pid}"
     );
     match super::ProcessId::of_stat_with(kernel, pid, expected.map(|id| id.key)) {
-        // A `Ticks` id of another start time is told apart by the `stat` that was read.
-        (Resolved::Found((id, _)), _) if expected.is_some_and(|expected| expected != id) => GroupRead::Gone,
         (Resolved::Found((id, stat)), _) => match parse_pgrp(&stat) {
             Some(group) if group == pgid => GroupRead::Member { id, system: false },
             Some(_) => GroupRead::Elsewhere,
@@ -731,13 +732,12 @@ pub(super) fn ordered_read(kernel: &dyn Kernel, pid: RawPid, expected: Option<Ke
         ParentRead::Unreadable
     };
     // No order key: nothing on Linux orders by the start time, so a `stat` without one still gives
-    // its ppid. A `ticks` key is known only from the record just read.
+    // its ppid.
     OrderedRead {
         read: Resolved::Found((key, None)),
         parent,
         cause,
     }
-    .against(expected)
 }
 
 /// Whether the process `key` names still holds `pid`.
