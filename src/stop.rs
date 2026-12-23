@@ -815,7 +815,7 @@ pub fn send_console_event_via_proxy(target: &StopTarget<'_>, event: CtrlEvent) -
 /// other member of the contained tree, as its mechanism lists them, so a descendant's window may be asked to
 /// close though its parent would also have sent it a close. Where the mechanism is a tree walk and it met a
 /// process whose identity could not be read, every later [`Child::kill_tree`](crate::Child::kill_tree), and
-/// the sweep of a `graceful_shutdown_tree` this is the stop of, is an error, as after a kill's own walk that met one.
+/// the sweep of a `graceful_shutdown_tree` this is the stop of, is an error.
 ///
 /// This is not what [`default`] does for a child with no console: pick it with
 /// `Command::graceful_stop(|target| stop::send_wm_close(target))`.

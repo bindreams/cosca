@@ -129,11 +129,11 @@ pub enum Containment {
     /// [`Error::MemberNotKilled`](crate::error::Error::MemberNotKilled), except one the handle holds from an
     /// earlier walk and this call killed by its identity; on Unix a `terminate_tree` signals
     /// the others and is an [`Error::Unassessable`](crate::error::Error::Unassessable) naming it, or an
-    /// [`Error::Containment`](crate::error::Error::Containment) when another process refused the signal. A
-    /// graceful tree shutdown whose `SIGTERM` walk met one is `Unassessable` whatever its sweep found, and so
-    /// is every later `kill_tree` of that handle that leaves nothing else. On macOS a process anywhere on the host that refuses the listing's
-    /// read of its parent fails the listing itself: no walk is made, and both calls fail. On Windows a
-    /// walk does not count one that the process list's order shows was created before its parent. There
+    /// [`Error::Containment`](crate::error::Error::Containment) when another process refused the signal. After a
+    /// walk of a `Child`'s tree met one, no graceful tree shutdown or later `kill_tree` of that child is `Ok`:
+    /// one that leaves nothing else is `Unassessable`. On macOS a process anywhere on the host that refuses
+    /// the listing's read of its parent fails the listing itself: no walk is made, and both calls fail. On
+    /// Windows a walk does not count one that the process list's order shows was created before its parent. There
     /// `terminate_tree` walks only if its stop action does. The default action does not;
     /// `stop::send_wm_close` does, and warns of such a process if it posted to a window, or else fails.
     ///

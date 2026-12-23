@@ -227,8 +227,8 @@ impl Process {
     /// none.
     ///
     /// A walk that finds members signals them whether or not the root's exit has begun, and that alone is no
-    /// error (a signal settles nothing), but the members it found are not taken for the whole tree, and a
-    /// graceful shutdown's sweep does not stand on them.
+    /// error, but the members it found are not taken for the whole tree, and a graceful shutdown's sweep does
+    /// not stand on them.
     ///
     /// **What `Ok` says.** Every process the walk found was signalled or is gone, so `Ok` does not say any
     /// signal reached a process: every one may have been gone. Nor does `Ok` say anything of a
@@ -341,14 +341,14 @@ impl Process {
     /// A process that refused the `SIGTERM`, or could not be read for it, does not end the call: the grace
     /// and the sweep follow. A sweep that cleared the tree supersedes a refusal (logged at debug), and to one
     /// that failed the error [`terminate_tree`](Process::terminate_tree) gives for it is a peer, before the
-    /// watch failure. After a `SIGTERM` walk that met a process it could not read no sweep clears the tree:
-    /// the call is [`Error::Unassessable`] with that error below it, whatever the sweep found, for what the
-    /// process started may still run. The sweep kills what it finds all the same.
+    /// watch failure. After a `SIGTERM` walk that met a process it could not read the call is never `Ok`, for
+    /// what the process started may still run: it is the sweep's own error, or [`Error::Unassessable`] when
+    /// the sweep left nothing else, with that error below it. The sweep kills what it finds all the same.
     ///
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
-    /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that walk is not seen, and may still run
-    /// after an `Ok`. A root that had exited before the call is
+    /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that
+    /// walk is not seen, and may still run after an `Ok`. A root that had exited before the call is
     /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
     /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk
     /// cannot be made (the process table cannot be read), they are killed and waited for, the root's
