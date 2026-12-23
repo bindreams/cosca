@@ -126,7 +126,8 @@ pub enum Containment {
     ///   its pid.
     ///
     /// A `kill_tree` reports each process of the last kind as an
-    /// [`Error::MemberNotKilled`](crate::error::Error::MemberNotKilled); on Unix a `terminate_tree` signals
+    /// [`Error::MemberNotKilled`](crate::error::Error::MemberNotKilled), except one the handle holds from an
+    /// earlier walk and this call killed by its identity; on Unix a `terminate_tree` signals
     /// the others and is an [`Error::Unassessable`](crate::error::Error::Unassessable) naming it, or an
     /// [`Error::Containment`](crate::error::Error::Containment) when another process refused the signal. A
     /// graceful tree shutdown whose `SIGTERM` walk met one is `Unassessable` whatever its sweep found, and so

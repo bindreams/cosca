@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::run_ready;
 use crate::child::owned::ChildWaitOutcome;
+use crate::child::RootSeen::MayRun;
 use crate::error::Error;
 use crate::os_process::child::ExitRecord;
 use crate::os_process::fake::{Answer, ReapAnswer};
@@ -40,7 +41,7 @@ fn a_root_reaped_elsewhere_answers_unassessable_with_its_echild_as_the_source() 
 
     for foreign in [Foreign::Gone, Foreign::Other] {
         for op in ["graceful_shutdown", "graceful_shutdown_tree"] {
-            let answer = super::graceful_status_of_reap(4242, None, op, Ok(ChildWaitOutcome::Foreign(foreign)))
+            let answer = super::graceful_status_of_reap(4242, None, op, MayRun, Ok(ChildWaitOutcome::Foreign(foreign)))
                 .expect_err("no exit status was collected");
 
             let Error::Unassessable { detail, .. } = &answer else {
@@ -69,8 +70,8 @@ fn a_failed_reap_stays_the_answer_whatever_it_holds() {
     let failed = Error::Io(std::io::Error::from_raw_os_error(libc::ECHILD));
     let words = failed.to_string();
 
-    let answer =
-        super::graceful_status_of_reap(4242, None, "graceful_shutdown", Err(failed)).expect_err("the reap failed");
+    let answer = super::graceful_status_of_reap(4242, None, "graceful_shutdown", MayRun, Err(failed))
+        .expect_err("the reap failed");
 
     assert!(matches!(answer, Error::Io(_)), "{answer:?}");
     assert_eq!(answer.to_string(), words);
@@ -88,6 +89,7 @@ fn an_exit_record_is_the_status() {
         4242,
         None,
         "graceful_shutdown",
+        MayRun,
         Ok(ChildWaitOutcome::Exited(ExitRecord::Status(status))),
     );
     assert_eq!(answered.expect("an exit"), status);
@@ -106,8 +108,9 @@ fn a_zombie_launchd_holds_answers_the_unpinned_refusal_quietly() {
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     for op in ["graceful_shutdown", "graceful_shutdown_tree"] {
-        let answer = super::graceful_status_of_reap(4242, None, op, Ok(ChildWaitOutcome::Foreign(Foreign::Orphaned)))
-            .expect_err("no exit status");
+        let answer =
+            super::graceful_status_of_reap(4242, None, op, MayRun, Ok(ChildWaitOutcome::Foreign(Foreign::Orphaned)))
+                .expect_err("no exit status");
 
         let Error::Unassessable { detail, source: None } = &answer else {
             panic!("{answer:?}");
@@ -133,7 +136,7 @@ fn a_reap_that_ran_into_the_deadline_is_a_timeout_naming_the_root() {
     let id = ProcessId::from_parts_for_test(4242, Key::for_test(1));
     for op in ["graceful_shutdown", "graceful_shutdown_tree"] {
         for (named, members) in [(Some(id), vec![id]), (None, vec![])] {
-            let answer = super::graceful_status_of_reap(4242, named, op, Ok(ChildWaitOutcome::DeadlinePassed))
+            let answer = super::graceful_status_of_reap(4242, named, op, MayRun, Ok(ChildWaitOutcome::DeadlinePassed))
                 .expect_err("the root had not exited");
 
             let Error::TimedOut {
@@ -152,6 +155,51 @@ fn a_reap_that_ran_into_the_deadline_is_a_timeout_naming_the_root() {
 
 fn exited() -> ReapAnswer {
     ReapAnswer::Exited(ExitRecord::Status(std::process::ExitStatus::default()))
+}
+
+/// A timed shutdown whose grace saw the root exit and whose status cannot be collected by the deadline (a zombie its
+/// tracer holds) does not say the root had not exited, and names no member. Both calls.
+///
+/// Mutant: what the grace saw is not passed to the reap's answer.
+#[skuld::test]
+fn a_timed_shutdown_that_saw_the_root_exit_and_cannot_collect_it_does_not_name_it() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::child_with;
+
+    type Call = fn(&crate::Child) -> Result<std::process::ExitStatus, Error>;
+    let calls: [(&str, Call); 2] = [
+        ("graceful_shutdown", |child| {
+            child.graceful_shutdown_timeout(Duration::ZERO, Duration::ZERO)
+        }),
+        ("graceful_shutdown_tree", |child| {
+            child.graceful_shutdown_tree_timeout(Duration::ZERO, Duration::ZERO)
+        }),
+    ];
+    for (op, call) in calls {
+        let root = root_looking([Answer::Exited]).reaps([ReapAnswer::Running]);
+        let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+        let child = child_with(&root, fake);
+
+        let error = call(&child).expect_err("the status was not collected");
+
+        let Error::TimedOut {
+            detail,
+            members,
+            source: None,
+        } = &error
+        else {
+            panic!("{op}: {error:?}");
+        };
+        assert_eq!(
+            detail,
+            &format!(
+                "pid {}: {op}: the root exited, and its exit status could not be collected in time",
+                child.pid()
+            )
+        );
+        assert_eq!(members, &[], "{op}");
+    }
 }
 
 /// A lone shutdown whose timeout has passed when its grace would start still sends the kill: the grace is cut
@@ -769,4 +817,266 @@ fn a_kill_tree_after_a_timed_out_tree_shutdown_waits_for_the_members_its_kill_re
         drop(_blocking);
         _ = member.wait();
     }
+}
+
+/// A tree walk that cannot be made keeps the members the tree holds only where a walk from the root can follow.
+/// A root the grace saw exit is followed by none: the call kills it through its handle and, whatever that kill
+/// answers, does not look for its exit again (that look would fail here); it kills the held member and waits for it.
+/// A grace that ended with the root running, or could not say, leaves the look to the sweep, and one that fails keeps
+/// the member. The fake kills nothing and states that its settlement killed the member; the member ends when a wait
+/// for it blocks.
+///
+/// The sweep's look, when it fails, is logged at `debug`.
+///
+/// Mutants: the exit the grace saw is not passed on; a root the grace did not see exit counts as exited; a grace that
+/// failed counts as one that saw the exit; a root whose exit was seen joins the wait after the kill; the failed look is
+/// dropped unlogged.
+#[skuld::test]
+fn a_tree_shutdown_over_a_walk_not_made_looks_at_the_root_again_only_if_the_grace_did_not_see_it_exit() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::containment::fake::FakeContains;
+    use crate::containment::treewalk::Listing;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::{child_with, live_member};
+
+    let unread = || Answer::Err(std::io::ErrorKind::PermissionDenied);
+    let refused = || Err(std::io::ErrorKind::PermissionDenied.into());
+    // The grace's look, whether it settles that no walk follows, and what the root's own kill would answer.
+    for (grace, seen, kill) in [
+        (Answer::Exited, true, Ok(Sent::Gone)),
+        (Answer::Exited, true, Ok(Sent::Delivered)),
+        (Answer::Exited, true, refused()),
+        (Answer::Running, false, Ok(Sent::Delivered)),
+        (unread(), false, Ok(Sent::Delivered)),
+    ] {
+        let row = format!("{grace:?}, {kill:?}");
+        crate::log_capture::install();
+        let mark = crate::log_capture::mark();
+        let (member, writer, id) = live_member();
+        let after = if seen { exited() } else { ReapAnswer::Running };
+        let root = root_looking([grace, unread()]).signals([kill]).reaps([after]);
+        let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
+        let child = child_with(&root, fake.unwalked().killing_again([id]));
+        child.tree.hold_walked(
+            Listing {
+                members: vec![id],
+                unread: false,
+            },
+            None,
+        );
+        let writer = Rc::new(Cell::new(Some(writer)));
+        let waited = Rc::new(Cell::new(false));
+        let blocking = block_probe::on_blocking({
+            let (writer, waited) = (writer.clone(), waited.clone());
+            move || {
+                waited.set(true);
+                drop(writer.take());
+            }
+        });
+
+        let error = child
+            .graceful_shutdown_tree(Duration::ZERO)
+            .expect_err("the walk was not made");
+
+        drop(blocking);
+        assert!(matches!(error, Error::Unassessable { .. }), "{row}: {error:?}");
+        assert_eq!(*sends.lock().unwrap(), ["terminate", "kill"], "{row}");
+        assert_eq!(waited.get(), seen, "{row}: the held member is killed and waited for");
+        // The last look is the call's own, after its failed sweep.
+        let looks = if seen { 2 } else { 3 };
+        assert_eq!(root.looks(), looks, "{row}: the looks at the root");
+        let root_kills: &[Sig] = if seen { &[Sig::Kill] } else { &[] };
+        assert_eq!(root.signal_calls(), root_kills, "{row}");
+        let logged: &[log::Level] = if seen { &[] } else { &[log::Level::Debug] };
+        assert_eq!(
+            crate::log_capture::levels_since(mark, "could not be looked at before its tree's kill"),
+            logged,
+            "{row}: the failed look before the kill"
+        );
+        drop(writer.take());
+        _ = member.wait();
+    }
+}
+
+/// An elevation front that nothing but its own handle reaches: the front rule needs to know that it exited before its
+/// tree may be killed. For a front the grace saw exit, the tree's kill is sent though every later look fails. One the
+/// grace saw running, or could not read, is looked at again; those looks fail, so the kill is refused.
+///
+/// Mutants: the rule is not told what the grace saw; a front the grace did not see exit counts as exited; a front whose
+/// exit was seen joins the wait after the kill.
+#[skuld::test]
+fn a_tree_shutdown_of_a_front_kills_its_tree_without_another_look_only_if_the_grace_saw_it_exit() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::front_with;
+
+    let unread = std::io::ErrorKind::InvalidData;
+    for (grace, seen) in [
+        (Answer::Exited, true),
+        (Answer::Running, false),
+        (Answer::Err(unread), false),
+    ] {
+        let after = if seen { exited() } else { ReapAnswer::Running };
+        let root = root_looking([grace, Answer::Err(unread)])
+            .peeks([Err(unread.into()), Err(unread.into())])
+            // The second answer ends the reap of a call that wrongly counts the front as exited.
+            .reaps([after, exited()]);
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let child = front_with(&root, fake);
+
+        let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+        let sent: &[&str] = if seen { &["terminate", "kill"] } else { &["terminate"] };
+        assert_eq!(*sends.lock().unwrap(), sent, "{grace:?}: {answer:?}");
+        if seen {
+            assert!(answer.is_ok(), "{grace:?}: {answer:?}");
+        } else {
+            let refused = matches!(
+                &answer,
+                Err(Error::Elevation {
+                    kind: crate::error::ElevationErrorKind::Unkillable,
+                    ..
+                })
+            );
+            assert!(refused, "{grace:?}: {answer:?}");
+        }
+    }
+}
+
+/// A root that the tree's kill reached is waited for before the call reaps it, unless the grace saw it exit: its exit
+/// is known, and a look at it, which would fail here, is not made. Both answer the root's status.
+///
+/// Mutants: the root joins the wait whatever the grace saw; it never joins.
+#[skuld::test]
+fn a_tree_shutdown_waits_for_the_root_its_kill_reached_only_if_the_grace_did_not_see_it_exit() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::child_with;
+
+    let unread = Answer::Err(std::io::ErrorKind::InvalidData);
+    // The looks at the root: the grace's, the wait's, and the one that collects the status.
+    for (exits, looks) in [
+        (vec![Answer::Exited, unread], 1 + 1),
+        (vec![Answer::Running, Answer::Running, Answer::Exited], 1 + 2 + 1),
+    ] {
+        let root = root_looking(exits.clone()).reaps([exited()]);
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let child = child_with(&root, fake);
+
+        let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+        assert_eq!(*sends.lock().unwrap(), ["terminate", "kill"], "{exits:?}");
+        assert_eq!(answer.ok(), Some(std::process::ExitStatus::default()), "{exits:?}");
+        assert_eq!(root.looks(), looks, "{exits:?}: the looks at the root");
+    }
+}
+
+/// Unix: a root that is no front, whose kill in the sweep is refused (a zombie keeps its credentials) and whose look
+/// after that fails. One the grace saw exit has exited: the call answers its status, and the tree is vouched for. One
+/// the grace saw running, or could not read, is reported as left, and the tree is not vouched for.
+///
+/// Mutants: what the grace saw is not passed to the root's kill; it is passed for a front alone; a root the grace did
+/// not see exit counts as exited; a root whose exit was seen joins the wait after the kill.
+#[cfg(unix)]
+#[skuld::test]
+fn a_tree_shutdown_whose_root_refuses_its_kill_reports_the_root_unless_the_grace_saw_it_exit() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::child::front_kill_tests::cat;
+    use crate::containment::dispatch::TreeStatus;
+    use crate::os_process::fake::failed_signal;
+
+    let unread = Answer::Err(std::io::ErrorKind::InvalidData);
+    for (grace, seen) in [(Answer::Exited, true), (Answer::Running, false), (unread, false)] {
+        let mut cmd = cat();
+        cmd.stdin(crate::Stdio::pipe_in()).expect("stdin pipe");
+        cmd.contain_with(crate::ContainMode::TreeWalk);
+        // The marker would kill the root by its identity, not through the handle the script is over.
+        #[cfg(target_os = "macos")]
+        cmd.suppress_fd_marker();
+        let mut child = cmd.spawn().expect("spawn");
+        // A wrong wait for the root would block: the hook then closes its stdin, ending it, and the asserts below fail.
+        let stdin = Rc::new(Cell::new(Some(child.stdin().expect("stdin pipe"))));
+        let blocking = block_probe::on_blocking({
+            let stdin = stdin.clone();
+            move || drop(stdin.take())
+        });
+        let after = if seen { exited() } else { ReapAnswer::Running };
+        // The stop is stated delivered and not sent, so the walk still finds the root.
+        let root = child.proc.script_over(|f| {
+            f.exits([grace, unread])
+                .signals([Ok(Sent::Delivered), failed_signal(libc::EPERM)])
+                .reaps([after])
+        });
+
+        let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+        drop(blocking);
+        assert_eq!(root.signal_calls().last(), Some(&Sig::Kill), "{grace:?}");
+        assert_eq!(root.signal_calls().len(), 2, "{grace:?}: the stop and one kill");
+        assert_eq!(child.tree.state() == TreeStatus::Killed, seen, "{grace:?}: {answer:?}");
+        let left: Vec<u32> = answer.as_ref().err().map_or_else(Vec::new, |error| {
+            let pid = |member: &Error| match member {
+                Error::MemberNotKilled { pid, .. } => Some(*pid),
+                // The grace's own failed look is beside the member it left.
+                _ => None,
+            };
+            error.left_members().into_iter().filter_map(pid).collect()
+        });
+        let expected = if seen { vec![] } else { vec![child.pid()] };
+        assert_eq!(left, expected, "{grace:?}: {answer:?}");
+        assert_eq!(answer.is_ok(), seen, "{grace:?}: {answer:?}");
+        drop(stdin.take());
+    }
+}
+
+/// A root the grace saw exit, which the sweep's kill did not find in the tree: the call reaps it and answers its status,
+/// though a look at that moment does not show the exit yet (a zombie its tracer holds).
+///
+/// Mutant: the reap asks the tree's record alone, so the call looks at the root and answers that it runs.
+#[skuld::test]
+fn a_tree_shutdown_that_saw_the_root_exit_reaps_it_though_its_kill_did_not_find_it() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::child_with;
+
+    let root = root_looking([Answer::Exited]).reaps([ReapAnswer::Running, exited()]);
+    let (fake, sends) = FakeContains::new(Containment::ProcessGroup, false);
+    let child = child_with(&root, fake.missing_the_root());
+
+    let answer = child.graceful_shutdown_tree(Duration::ZERO);
+
+    assert_eq!(*sends.lock().unwrap(), ["terminate", "kill"]);
+    assert_eq!(answer.ok(), Some(std::process::ExitStatus::default()));
+}
+
+/// A sweep that ran out of time waiting for a member, over a root the grace saw exit and whose status cannot be collected
+/// yet (a zombie its tracer holds): the answer names the member alone, and does not say the root was running.
+///
+/// Mutant: the look after a failed sweep names the root whatever the grace saw.
+#[skuld::test]
+fn a_timed_tree_shutdown_whose_sweep_ran_out_does_not_name_a_root_the_grace_saw_exit() {
+    use crate::containment::fake::FakeContains;
+    use crate::containment::Containment;
+    use crate::test_child::over_fake::{child_with, live_member};
+
+    let (member, writer, id) = live_member();
+    let root = root_looking([Answer::Exited]).reaps([ReapAnswer::Running]);
+    let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
+    let child = child_with(&root, fake.missing_the_root().reaching([id]));
+
+    let error = child
+        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::ZERO)
+        .expect_err("the member was not seen to exit");
+
+    let Error::TimedOut { detail, members, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(members, &[id]);
+    assert!(!detail.contains("the root"), "{detail}");
+    drop(writer);
+    _ = member.wait();
 }

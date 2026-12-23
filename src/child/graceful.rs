@@ -305,10 +305,12 @@ impl Child {
     ///
     /// **When the timeout runs out the answer is [`Error::TimedOut`](crate::error::Error::TimedOut)**, with the
     /// root in its `members` when the call was waiting for it to exit and it had not: it was killed, or is on its
-    /// way, but this call did not see it exit. The call's other failures are below it. What was not seen to exit
-    /// stays with this handle: a later [`wait`](Child::wait) or [`kill`](Child::kill) goes on from there, and the
-    /// handle's drop waits for the root (see [`Command::kill_on_drop`](crate::Command::kill_on_drop)), which blocks
-    /// the dropping thread until it has exited.
+    /// way, but this call did not see it exit. A root the grace saw exit, whose status cannot be collected by then
+    /// (a tracer holds its zombie), is not in `members`, and `detail` says the status could not be collected. The
+    /// call's other failures are below it. A root not collected stays with this handle: a later
+    /// [`wait`](Child::wait) or [`kill`](Child::kill) goes on from there, and the handle's drop waits for it (see
+    /// [`Command::kill_on_drop`](crate::Command::kill_on_drop)), which blocks the dropping thread until it can be
+    /// collected.
     ///
     /// Everything else is as for [`graceful_shutdown`](Child::graceful_shutdown): the stop action, the radii on
     /// Windows, the errors of the kill and of a root reaped elsewhere.
@@ -458,8 +460,9 @@ impl Child {
     /// **A root the kill did not find in the tree** is not waited for: no kill bounds its exit.
     /// That is a process group's root that moved itself to another group (see
     /// [`Containment::ProcessGroup`](crate::Containment::ProcessGroup)), or a cgroup root moved out of its
-    /// leaf, whether before the sweep or before a drain that skipped it. The call looks at it once. A root
-    /// that has exited is collected and its status is the answer; otherwise the answer is
+    /// leaf, whether before the sweep or before a drain that skipped it. One whose exit the call saw in its
+    /// grace is collected as any exited root is. At any other the call looks once: a root that has exited is
+    /// collected and its status is the answer; otherwise the answer is
     /// [`Error::Containment`](crate::error::Error::Containment) naming its pid and saying the kill did
     /// not find it, and the root stays with this handle.
     ///
@@ -534,7 +537,13 @@ impl Child {
     /// names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's drain was
     /// not seen, and `detail` says so. The call's other failures (the sweep's, that look's, the refused
     /// cooperative signal's, the grace wait's) are below it, as for the untimed call. A root the kill
-    /// did not find in the tree is answered by one look, as for the untimed call, whatever time is left.
+    /// did not find in the tree, and whose exit the grace did not see, is answered by one look, as for the
+    /// untimed call, whatever time is left.
+    ///
+    /// **Without a drain edge, the grace watches the root, and a root it saw exit is never in `members`.** Where only
+    /// its status was not collected by the timeout (a tracer holds its zombie), `members` is empty, `detail` says so,
+    /// and the root stays with this handle. With a drain edge the grace watches the tree instead, and such a root is
+    /// named.
     ///
     /// **What was not seen to exit stays with this handle.** The named members were sent the kill and had not
     /// finished exiting; a root whose kill was refused was not, and may run on. A later [`wait`](Child::wait) or

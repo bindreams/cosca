@@ -1988,7 +1988,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
         let child = child_with(&root, fake.unwalked().killing_again([id]));
         child.tree.hold_walked(whole_listing(vec![id]), None);
 
-        let swept = child.kill_tree_after("kill_tree", None, None);
+        let swept = child.kill_tree_after("kill_tree", None, None, crate::child::RootSeen::MayRun);
 
         let failure = swept.answer.as_ref().expect_err("the walk was not made");
         assert!(matches!(failure, Error::Unassessable { .. }), "{failure:?}");
