@@ -224,10 +224,11 @@ pub(crate) enum MoveOutcome {
 /// `gate`'s to give, whatever the outcome but an error of the gate.
 ///
 /// Each round reads, in this order: whether the child has exited, then the channel, then the gate, each
-/// without blocking. The child writes its records before its message, and sends that before its move
-/// closes the old channel, so a child seen exited has said all it will, and a message is never missed
-/// for the channel's end. Neither the exit's descriptor nor the gate may sit in a stdio slot: another
-/// thread may `dup2` over it.
+/// without blocking, and only then decides. The child writes its records before its message, and sends that
+/// before its move closes the old channel, so a child seen exited has said all it will, and a message is
+/// never missed for the channel's end. A failure record decides first, then the whole message: once the
+/// child has moved, it does not matter that a look at its exit failed. Neither the exit's descriptor nor the
+/// gate may sit in a stdio slot: another thread may `dup2` over it.
 pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: &mut dyn ExitEdge) -> MoveOutcome {
     debug_assert!(
         gate.as_fd().as_raw_fd() >= FIRST_ABOVE_STDIO,
@@ -235,46 +236,48 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
     );
     let mut gate_open = true;
     let mut control = Control::new();
+    // A block that failed: the next round's look.
+    let mut failed_block = None;
     loop {
         control.before_look(None);
-        let exit = match child.look() {
-            Ok(exit) => exit,
-            Err(e) => return MoveOutcome::Unlooked(e),
+        let exit = match failed_block.take() {
+            Some(e) => Err(e),
+            None => child.look(),
         };
-        let progress = match status.progress() {
+        let progress = status.progress();
+        let arrived = gate.arrived;
+        let received = if gate_open { gate.read() } else { Ok(Received::End) };
+
+        // The child sent what it did before it failed, so the one read above has it all.
+        if let Ok(Progress::Failed(_)) = progress {
+            return MoveOutcome::Settled;
+        }
+        match received {
+            Ok(Received::Channel(read)) => {
+                return match above_stdio_keeping(read) {
+                    Ok(read) => match status.move_to(read) {
+                        Ok(()) => MoveOutcome::Moved,
+                        Err(e) => MoveOutcome::Unknown(e),
+                    },
+                    Err((e, _)) => MoveOutcome::Unmovable(e),
+                };
+            }
+            Ok(Received::Truncated) => return MoveOutcome::Truncated,
+            // The rest may be there too, and nothing else read above may settle the wait before it is read.
+            Ok(Received::Nothing) if gate.arrived > arrived => continue,
+            Ok(Received::Nothing) => {}
+            // Every copy of the child's end is closed: its end stays readable, so it is not polled again.
+            Ok(Received::End) => gate_open = false,
+            Err(e) => return MoveOutcome::Unknown(e),
+        }
+        let progress = match progress {
             Ok(progress) => progress,
             Err(e) => return MoveOutcome::Unknown(e),
         };
-        if let Progress::Failed(_) = progress {
-            // The child sent what it did before it failed, so one read has it all. The failure is the answer
-            // whatever that read says.
-            if gate_open {
-                _ = gate.read();
-            }
-            return MoveOutcome::Settled;
-        }
-        if gate_open {
-            let arrived = gate.arrived;
-            match gate.read() {
-                Ok(Received::Channel(read)) => {
-                    return match above_stdio_keeping(read) {
-                        Ok(read) => match status.move_to(read) {
-                            Ok(()) => MoveOutcome::Moved,
-                            Err(e) => MoveOutcome::Unknown(e),
-                        },
-                        Err((e, _)) => MoveOutcome::Unmovable(e),
-                    };
-                }
-                Ok(Received::Truncated) => return MoveOutcome::Truncated,
-                // A part came: the rest may be there too, and an end seen above must not settle the wait
-                // before it is read.
-                Ok(Received::Nothing) if gate.arrived > arrived => continue,
-                Ok(Received::Nothing) => {}
-                // Every copy of the child's end is closed: its end stays readable, so it is not polled again.
-                Ok(Received::End) => gate_open = false,
-                Err(e) => return MoveOutcome::Unknown(e),
-            }
-        }
+        let exit = match exit {
+            Ok(exit) => exit,
+            Err(e) => return MoveOutcome::Unlooked(e),
+        };
         if let Progress::Ended { .. } = progress {
             return MoveOutcome::Settled;
         }
@@ -294,7 +297,7 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
         };
         let gate = gate_open.then(|| gate.as_fd());
         if let Err(e) = crate::wait::poll_within(&mut wake_set(exit, status.as_fd(), gate), pause) {
-            return MoveOutcome::Unlooked(e.into());
+            failed_block = Some(e.into());
         }
         if pause.is_none() {
             control.waited(Ended::NotReleased);

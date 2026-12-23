@@ -16,6 +16,10 @@ const DATA: [u8; ID + 1] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 const STDIO_CLOSED_MARKER: &str = "COSCA_TESTCFG_GATE_STDIO_CLOSED";
 const STDIO_CLOSED_CASE: &str = "COSCA_TESTCFG_GATE_STDIO_CLOSED_CASE";
+#[cfg(target_os = "linux")]
+const POLL_REFUSED_MARKER: &str = "COSCA_TESTCFG_GATE_POLL_REFUSED";
+#[cfg(target_os = "linux")]
+const POLL_REFUSED_CASE: &str = "COSCA_TESTCFG_GATE_POLL_REFUSED_CASE";
 
 /// A gate, made as a spawn makes it. The lock is free again afterwards: a read of the gate takes it on
 /// macOS.
@@ -72,6 +76,15 @@ impl ExitEdge for Edge {
         } else {
             Exit::Running(WaitFor::Readable(self.0.as_fd()))
         })
+    }
+}
+
+/// A child whose exit cannot be looked at.
+struct FailingEdge;
+
+impl ExitEdge for FailingEdge {
+    fn look(&mut self) -> io::Result<Exit<'_>> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
     }
 }
 
@@ -156,6 +169,83 @@ fn a_failure_there_before_the_wait_settles_with_the_id() {
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
     let outcome = await_move(&mut reader, &mut status, &mut Edge(edge));
     assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
+    assert_eq!(reader.data(), &DATA[..ID]);
+}
+
+/// A failed look at the child's exit does not cost the id it has sent.
+///
+/// Mutant: the look's error answers before the gate is read.
+#[skuld::test]
+fn a_failed_look_keeps_the_id_already_sent() {
+    let (gate, peer) = gate();
+    let (mut status, _old_write) = status_channel();
+    send_alone(&peer, &DATA[..ID]);
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &mut FailingEdge);
+    assert!(
+        matches!(&outcome, MoveOutcome::Unlooked(e) if e.raw_os_error() == Some(libc::EIO)),
+        "{outcome:?}"
+    );
+    assert_eq!(reader.data(), &DATA[..ID]);
+}
+
+/// A child whose whole message is there has moved, though its exit cannot be looked at.
+///
+/// Mutant: the look's error goes before the whole message.
+#[skuld::test]
+fn a_whole_message_is_a_move_though_the_look_failed() {
+    let (gate, peer) = gate();
+    let (moved, _moved_write) = io::pipe().expect("a pipe");
+    let (mut status, _old_write) = status_channel();
+    send_with(&peer, &moved, &DATA);
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &mut FailingEdge);
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
+    assert_eq!(reader.data(), DATA);
+}
+
+/// A block that fails does not cost an id sent just before it. Linux refuses a `poll` of more descriptors
+/// than `RLIMIT_NOFILE` with `EINVAL`. Runs re-exec'd: it lowers this process's descriptor limit.
+///
+/// Mutant: a failed block ends the wait before the gate is read.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_failed_block_keeps_the_id_sent_before_it() {
+    if !crate::test_child::is_marked_fixture_reexec(POLL_REFUSED_MARKER) {
+        return crate::test_child::run_fixture_case(
+            crate::test_child::fixture_path!(a_failed_block_keeps_the_id_sent_before_it),
+            POLL_REFUSED_MARKER,
+            POLL_REFUSED_CASE,
+            "",
+        );
+    }
+    let limit = |to: Option<libc::rlim_t>| {
+        // SAFETY: all-zero is a valid `rlimit`, which both calls take for their own duration.
+        unsafe {
+            let mut limits = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits), 0);
+            limits.rlim_cur = to.unwrap_or(limits.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limits), 0);
+        }
+    };
+    let (gate, peer) = gate();
+    let (mut status, _old_write) = status_channel();
+    let (edge, _edge_write) = io::pipe().expect("a pipe");
+    let _hook = crate::wait::block_probe::on_each_block(move |_| {
+        send_alone(&peer, &DATA[..ID]);
+        limit(Some(0));
+    });
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &mut Edge(edge));
+    // A panic may open files.
+    limit(None);
+    assert!(
+        matches!(&outcome, MoveOutcome::Unlooked(e) if e.raw_os_error() == Some(libc::EINVAL)),
+        "{outcome:?}"
+    );
     assert_eq!(reader.data(), &DATA[..ID]);
 }
 
