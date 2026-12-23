@@ -7,8 +7,9 @@ use std::os::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::process::Pid;
 
+use super::HolderChange;
 use crate::identity::stat_parse::stat_fixture;
-use crate::identity::{ticks_host, FakeKernel, HostKernel, Key, ProcessId, Resolved};
+use crate::identity::{ticks_host, FakeKernel, GroupRead, HostKernel, Key, ProcessId, Resolved};
 
 const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
@@ -79,22 +80,134 @@ fn a_stat_that_cannot_be_read_is_gone_only_when_kill_says_esrch() {
     }
 }
 
-/// A `stat` read that saw another process take the pid is the id's `Gone`, as a lost proof is.
-///
-/// Mutant: a replaced holder is `Unknown` to a reader that knows the process.
-#[skuld::test]
-fn a_pidfs_ids_stat_read_that_saw_the_pid_taken_is_gone() {
-    let (fd, _writer) = pidfd();
+/// The two ways a read of `PID` shows that inode 101 took the pid from inode 100 while its `stat` was
+/// first read.
+const WAYS: [HolderChange; 2] = [HolderChange::StatReplaced, HolderChange::InodeReplaced];
+
+/// The `stat` of a child of `ppid` in group `pgid`.
+fn stat_of(ppid: u32, pgid: u32) -> Vec<u8> {
+    format!("{PID} (x) S {ppid} {pgid} {pgid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0").into_bytes()
+}
+
+/// A kernel on which inode 101 takes `PID` from inode 100 while its `stat` is first read, which shows
+/// as `way`: the read fails with `ESRCH` while `kill(pid, 0)` finds a task, or it gives the old
+/// holder's `stat` (a child of 1 in group 1) and the pid opens as inode 101 after it. Each later read
+/// gives `stat`, the new holder's.
+fn taken_during_the_stat_read(way: HolderChange, stat: &[u8]) -> (FakeKernel<'static>, std::io::PipeWriter) {
+    let old = stat_of(1, 1);
+    let first: Result<&[u8], i32> = match way {
+        HolderChange::StatReplaced => Err(libc::ESRCH),
+        HolderChange::InodeReplaced => Ok(&old),
+        other => unreachable!("a pidfs read does not see {other:?}"),
+    };
+    let (fd, writer) = pidfd();
     let kernel = FakeKernel::over(&HostKernel)
         .same_view()
-        .on_read(STAT, Err(libc::ESRCH))
+        .on_read(STAT, first)
+        .on_read_after(STAT, 1, Ok(stat))
         .on_pidfd_open(PID, Ok(fd))
         .on_pidfs_ino(PID, Ok(Some(100)))
         .on_pidfs_ino_after_read(PID, STAT, Ok(Some(101)))
         .on_signal_probe(Pid::from_raw(PID as i32).unwrap(), Ok(()));
+    (kernel, writer)
+}
+
+/// A lookup by pid names no process, so a pid taken during its `stat` read is read again: the answer is
+/// the new holder with its own `stat`, and the reread logs what it saw.
+///
+/// Mutants: either way the change shows answers `Gone`.
+#[skuld::test]
+fn a_pid_taken_during_a_pidfs_stat_read_is_read_again() {
+    crate::log_capture::install();
+    let new = stat_of(7, 9);
+    for way in WAYS {
+        let (kernel, _writer) = taken_during_the_stat_read(way, &new);
+        let mark = crate::log_capture::mark();
+        let (read, _) = ProcessId::of_stat_with(&kernel, PID);
+        assert_eq!(read, Resolved::Found((id(101), new.clone())), "{way:?}");
+        assert_eq!(kernel.reads_of(STAT), 2, "{way:?}");
+        let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
+        assert!(
+            matches!(&records[..], [(log::Level::Debug, line)] if line.contains(&way.to_string())),
+            "{way:?}: {records:?}"
+        );
+    }
+}
+
+/// A new child of the accepted parent that takes a listed pid during the read is found, so a tree walk
+/// keeps it and its subtree.
+///
+/// Mutants: either way the change shows answers `Gone`.
+#[skuld::test]
+fn a_child_that_takes_the_pid_during_the_read_is_found_under_its_parent() {
+    let parent = ProcessId::from_parts_for_test(7, Key::Pidfs(9));
+    for way in WAYS {
+        let (kernel, _writer) = taken_during_the_stat_read(way, &stat_of(7, 9));
+        let (parent_fd, _parent_writer) = pidfd();
+        let kernel = kernel.on_pidfd_open(7, Ok(parent_fd)).on_pidfs_ino(7, Ok(Some(9)));
+        let (read, _) = ProcessId::of_ordered_with(&kernel, PID, Some(parent), None, None);
+        assert_eq!(read, Resolved::Found((id(101), None)), "{way:?}");
+    }
+}
+
+/// Mutants: either way the change shows answers `Gone`.
+#[skuld::test]
+fn a_group_member_that_takes_the_pid_during_the_read_is_a_member() {
+    for way in WAYS {
+        let (kernel, _writer) = taken_during_the_stat_read(way, &stat_of(7, 9));
+        let read = super::group_member(&kernel, PID, 9);
+        assert!(
+            matches!(read, GroupRead::Member { id: found, .. } if found == id(101)),
+            "{way:?}: {read:?}"
+        );
+    }
+}
+
+/// A pid that nobody holds after its `stat` was read is gone, from the look that follows.
+///
+/// Mutant: a proof that finds nobody is `Unknown`.
+#[skuld::test]
+fn a_pid_freed_after_its_pidfs_stat_read_is_gone() {
+    let (kernel, _writer) = kernel_showing(&stat_of(7, 9), 100);
+    let kernel = kernel.on_pidfd_open_after_reads(PID, STAT, 1, Err(Errno::SRCH));
     let (read, _) = ProcessId::of_stat_with(&kernel, PID);
     assert!(matches!(read, Resolved::Gone), "{read:?}");
-    assert_eq!(id(100).created_at_with(&kernel), None);
+    assert_eq!(kernel.reads_of(STAT), 1);
+}
+
+/// A caller that named the process is told it is gone by the read that saw the pid taken. Who holds the
+/// pid now is not asked: here that open would fail, and the answer would be `Unknown`.
+///
+/// Mutant: a read that names the process is made again.
+#[skuld::test]
+fn a_named_process_whose_pid_was_taken_during_the_stat_read_is_gone_with_no_second_look() {
+    let taken = |kernel: FakeKernel<'static>| {
+        kernel
+            .on_read(STAT, Err(libc::ESRCH))
+            .on_signal_probe(Pid::from_raw(PID as i32).unwrap(), Ok(()))
+            .on_pidfd_open_after_reads(PID, STAT, 1, Err(Errno::MFILE))
+    };
+    let (pidfs, _writer) = kernel_showing(b"", 100);
+    for (key, kernel) in [
+        (Key::Pidfs(100), taken(pidfs)),
+        (Key::Ticks(777), taken(ticks_host(PID).same_view())),
+    ] {
+        let (read, _) = ProcessId::of_ordered_with(&kernel, PID, None, Some(key), None);
+        assert_eq!(read, Resolved::Gone, "{key:?}");
+    }
+}
+
+/// `created_at` is asked of the process the id names, so one whose pid was taken during the `stat` read
+/// has none.
+///
+/// Mutant: the start time the pid shows now is the id's.
+#[skuld::test]
+fn a_pidfs_id_whose_pid_was_taken_during_the_stat_read_has_no_creation_time() {
+    for way in WAYS {
+        let (kernel, _writer) = taken_during_the_stat_read(way, &stat_of(7, 9));
+        assert_eq!(id(100).created_at_with(&kernel), None, "{way:?}");
+        assert_eq!(kernel.reads_of(STAT), 1, "{way:?}");
+    }
 }
 
 /// A `Pidfs` id is the pidfd's inode: nothing off Windows orders by the start time, so a `stat`

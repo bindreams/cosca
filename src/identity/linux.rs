@@ -350,6 +350,8 @@ pub(crate) enum HolderChange {
     ThreadReplaced,
     /// A `stat` read failed with `ESRCH` while `kill(pid, 0)` finds a task ([`StatOutcome::Replaced`]).
     StatReplaced,
+    /// The pid opens after a `stat` read as another inode than before it, or as none ([`Proof::Lost`]).
+    InodeReplaced,
     /// Two `stat` reads show two start times.
     StartTime,
     /// The opens before and after a `stat` read find two kinds of task.
@@ -363,6 +365,7 @@ impl std::fmt::Display for HolderChange {
             HolderChange::Opened => "pidfd_open took the pid after refusing it",
             HolderChange::ThreadReplaced => "the thread its pidfd names no longer holds the pid",
             HolderChange::StatReplaced => "the task whose stat was read is gone and another holds the pid",
+            HolderChange::InodeReplaced => "the process that held the pid before its stat read no longer holds it",
             HolderChange::StartTime => "two stat reads show two start times",
             HolderChange::Kind => "the opens before and after its stat read found two kinds of task",
         })
@@ -640,31 +643,26 @@ fn key_of(kernel: &dyn Kernel, pid: RawPid, look: Look) -> (Resolved<Key>, Unkno
 /// [`ProcessId::of_ordered_with`](super::ProcessId::of_ordered_with). A pidfd that shows another
 /// kind of key or another inode is `Gone` before the `stat` is read. The ticks are of the task
 /// [`labelled_stat`] shows the `stat` is of.
+///
+/// A read that saw the pid change holder is made again, whatever the kind of key, unless `expected` names
+/// the process: that one held the pid before the read, so it is `Gone`.
 pub(super) fn of_stat(
     kernel: &dyn Kernel,
     pid: RawPid,
     expected: Option<Key>,
 ) -> (Resolved<(Key, Vec<u8>)>, UnknownCause) {
     loop {
-        return match look(kernel, pid) {
+        let read = match look(kernel, pid) {
             Look::Pidfs(ino) if expected.is_some_and(|expected| expected != Key::Pidfs(ino)) => {
-                (Resolved::Gone, UnknownCause::default())
+                Ok((Resolved::Gone, UnknownCause::default()))
             }
-            Look::Ticks(_) if matches!(expected, Some(Key::Pidfs(_))) => (Resolved::Gone, UnknownCause::default()),
+            Look::Ticks(_) if matches!(expected, Some(Key::Pidfs(_))) => Ok((Resolved::Gone, UnknownCause::default())),
+            Look::Gone => Ok((Resolved::Gone, UnknownCause::default())),
+            Look::Unknown(cause) => Ok((Resolved::Unknown, cause)),
             Look::Pidfs(ino) => {
-                let (stat, cause) = bracketed_stat(kernel, pid, ino);
-                (stat.map(|stat| (Key::Pidfs(ino), stat)), cause)
+                bracketed_stat(kernel, pid, ino).map(|(stat, cause)| (stat.map(|stat| (Key::Pidfs(ino), stat)), cause))
             }
-            Look::Gone => (Resolved::Gone, UnknownCause::default()),
-            Look::Unknown(cause) => (Resolved::Unknown, cause),
-            Look::Ticks(task) => {
-                let (stat, cause) = match labelled_stat(kernel, pid, task) {
-                    Ok(read) => read,
-                    Err(change) => {
-                        log_read_again(pid, change);
-                        continue;
-                    }
-                };
+            Look::Ticks(task) => labelled_stat(kernel, pid, task).map(|(stat, cause)| {
                 let bytes = match &stat {
                     Resolved::Found(bytes) => bytes.clone(),
                     _ => Vec::new(),
@@ -673,8 +671,13 @@ pub(super) fn of_stat(
                     ticks_from(pid, stat).map(|ticks| (Key::of_task(task, ticks), bytes)),
                     cause,
                 )
-            }
+            }),
         };
+        match read {
+            Ok(read) => return read,
+            Err(_) if expected.is_some() => return (Resolved::Gone, UnknownCause::default()),
+            Err(change) => log_read_again(pid, change),
+        }
     }
 }
 
@@ -819,29 +822,37 @@ fn starttime_of(pid: RawPid, stat: &[u8]) -> Option<u64> {
 
 /// `pid`'s `stat` while the process with `pidfs` inode `ino` holds the pid: read, then proved again.
 /// A process that holds the pid when the proof is made held it from when the id was made, so the
-/// `stat` read between is its own; the other order would let a reuser's `stat` through. `Gone` when
-/// the proof finds another process, or the read saw the pid change holder.
-fn bracketed_stat(kernel: &dyn Kernel, pid: RawPid, ino: u64) -> (Resolved<Vec<u8>>, UnknownCause) {
-    let stat = match read_stat(kernel, pid).of_earlier_holder() {
-        (Resolved::Found(stat), _) => stat,
-        unread => return unread,
+/// `stat` read between is its own; the other order would let a reuser's `stat` through. `Err` when
+/// the read saw the pid change holder ([`StatOutcome::Replaced`]), or the proof finds another process
+/// or none.
+fn bracketed_stat(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    ino: u64,
+) -> Result<(Resolved<Vec<u8>>, UnknownCause), HolderChange> {
+    let stat = match read_stat(kernel, pid) {
+        StatOutcome::Found(stat) => stat,
+        StatOutcome::Gone => return Ok((Resolved::Gone, UnknownCause::default())),
+        StatOutcome::Replaced => return Err(HolderChange::StatReplaced),
+        StatOutcome::Unknown(cause) => return Ok((Resolved::Unknown, cause)),
     };
     match prove::prove(kernel, pid, ino) {
-        Proof::Holds { .. } => (Resolved::Found(stat), UnknownCause::default()),
-        Proof::Lost => (Resolved::Gone, UnknownCause::default()),
-        Proof::Unknown(call) => (Resolved::Unknown, UnknownCause::of_call(call)),
+        Proof::Holds { .. } => Ok((Resolved::Found(stat), UnknownCause::default())),
+        Proof::Lost => Err(HolderChange::InodeReplaced),
+        Proof::Unknown(call) => Ok((Resolved::Unknown, UnknownCause::of_call(call))),
     }
 }
 
 /// When the process `key` names started, in ticks: a `Ticks` key is that, and a `Pidfs` key's
-/// process shows it in its bracketed `stat`.
+/// process shows it in its bracketed `stat`. A pid that changed holder during that read is `Gone`: the
+/// process held it before.
 fn start_ticks(kernel: &dyn Kernel, pid: RawPid, key: Key) -> (Resolved<u64>, UnknownCause) {
     match key {
         Key::Ticks(ticks) | Key::ThreadTicks(ticks) => (Resolved::Found(ticks), UnknownCause::default()),
-        Key::Pidfs(ino) => {
-            let (stat, cause) = bracketed_stat(kernel, pid, ino);
-            (ticks_from(pid, stat), cause)
-        }
+        Key::Pidfs(ino) => match bracketed_stat(kernel, pid, ino) {
+            Ok((stat, cause)) => (ticks_from(pid, stat), cause),
+            Err(_) => (Resolved::Gone, UnknownCause::default()),
+        },
     }
 }
 
