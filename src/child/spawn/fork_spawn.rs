@@ -10,7 +10,7 @@ use super::policy::SpawnPolicy;
 use super::program::Program;
 use super::{held_teardown, Diagnosis, SpawnFailure, SpawnLockGuard};
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Past};
+use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::error::{Error, Failures};
 use crate::os_process::fork::ForkFn;
@@ -110,9 +110,9 @@ pub(super) fn died_before_exec(pid: u32) -> Error {
 }
 
 /// The failed spawn of the child in `owned` for `cause`, whose program did not start: it is torn down as
-/// one that never ran, `past` saying what is known of its handle.
-pub(super) fn not_started(owned: OwnedChild, cause: Error, past: Past, policy: SpawnPolicy) -> SpawnFailure {
-    let torn = held_teardown::tear_down_unexecuted(owned, None, past, policy, &mut Diagnosis::default());
+/// one that never ran.
+pub(super) fn not_started(owned: OwnedChild, cause: Error, policy: SpawnPolicy) -> SpawnFailure {
+    let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut Diagnosis::default());
     SpawnFailure::NotStartedWithChild { cause, fate: torn.fate }
 }
 

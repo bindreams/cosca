@@ -111,8 +111,8 @@ fn spawn_over(
             // A failure from here is marked as a front's by `spawn_unelevated`, from the report the
             // derived command carries, and by `finish_elevated`, from the report the child carries.
             // The derived program IS the backend; remap an exec failure to
-            // BackendUnavailable ONLY when the backend path is the culprit (a bad cwd
-            // yields the same kind and stays a plain Io). An already-elevated derived
+            // BackendUnavailable ONLY when the backend path is the culprit (the bad cwd of a
+            // sudo, doas or pkexec yields the same kind and stays a plain Io). An already-elevated derived
             // (sanitized original) has no backend path, so it is never remapped.
             let r = spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, inherited);
             let child = match backend_path.as_deref() {
@@ -671,13 +671,7 @@ fn spawn_reported<S: Start>(
                     None => spawn_identity_error(other, cause),
                 };
                 drop(prepared);
-                let torn = held_teardown::tear_down_unexecuted(
-                    owned,
-                    None,
-                    held_teardown::unexecuted_past(None),
-                    policy,
-                    &mut why,
-                );
+                let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
@@ -754,13 +748,6 @@ fn spawn_reported<S: Start>(
             } else {
                 failure
             };
-            // A failed look at the pidfd may have left the wait on it failing too.
-            #[cfg(target_os = "linux")]
-            let unexecuted = if failure.pidfd_unlooked {
-                crate::child::owned::teardown::Past::WaitMayFail
-            } else {
-                held_teardown::unexecuted_past(id_read)
-            };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -773,11 +760,6 @@ fn spawn_reported<S: Start>(
                 owned,
                 id_read,
                 failure,
-                #[cfg(target_os = "linux")]
-                unexecuted,
-                // A macOS attach proves nothing of the program: it is never an unexecuted one.
-                #[cfg(target_os = "macos")]
-                crate::child::owned::teardown::Past::WaitMayFail,
                 policy,
                 &mut why,
                 |owned, why| {
@@ -2957,7 +2939,7 @@ mod parent_std;
 
 #[cfg(test)]
 #[path = "spawn_tests.rs"]
-mod spawn_tests;
+pub(crate) mod spawn_tests;
 
 #[cfg(test)]
 #[path = "spawn/spawn_lock_tests.rs"]

@@ -54,7 +54,8 @@ pub(in crate::elevation::shim) struct Prepared {
     log_fd: RawFd,
     gate: Option<std::ffi::CString>,
     fault: bool,
-    /// The signal the child asks to receive when the shim dies: `SIGKILL`.
+    /// The signal the child asks to receive when the shim dies: `SIGKILL`. Unlike a hold on a pipe, it
+    /// stays across `execve` (unless the program's credentials change), so it covers the program too.
     parent_death_signal: libc::c_ulong,
 }
 

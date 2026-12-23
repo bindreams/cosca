@@ -4,10 +4,11 @@
 //! found while the root was alive, by identity (#940). Linux only: on macOS a `TreeWalk` root is an fd
 //! marker.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::identity::{Liveness, ProcessId};
+use crate::identity::{FakeKernel, HostKernel, Liveness, ProcessId};
 use crate::test_child::{wait_until_zombie, TERM_SURVIVOR_TREE_ARGV};
 use crate::{ContainMode, Containment, Recursive};
 
@@ -24,9 +25,23 @@ fn survivor_tree() -> (crate::Child, crate::PipeWriter, Vec<ProcessId>) {
 
 /// [`survivor_tree`] over `argv`, which prints `r\n` once its descendants are forked.
 fn tree_of(argv: &[&str]) -> (crate::Child, crate::PipeWriter, Vec<ProcessId>) {
-    let (child, stdin, stdout) = crate::test_child::ready_tree(argv, |cmd| {
-        cmd.contain_with(ContainMode::TreeWalk);
-    });
+    tree_spawned_by(argv, crate::Command::spawn)
+}
+
+/// [`survivor_tree`] whose walks ask `kernel`.
+fn survivor_tree_over(kernel: &Arc<FakeKernel<'static>>) -> (crate::Child, crate::PipeWriter, Vec<ProcessId>) {
+    tree_spawned_by(TERM_SURVIVOR_TREE_ARGV, |cmd| {
+        Ok(crate::child::spawn::spawn_with(cmd, Arc::clone(kernel))?)
+    })
+}
+
+/// [`tree_of`], which `spawn` starts.
+fn tree_spawned_by(
+    argv: &[&str],
+    spawn: impl FnOnce(&mut crate::Command) -> Result<crate::Child, Error>,
+) -> (crate::Child, crate::PipeWriter, Vec<ProcessId>) {
+    let contain = |cmd: &mut crate::Command| _ = cmd.contain_with(ContainMode::TreeWalk);
+    let (child, stdin, stdout) = crate::test_child::ready_tree_spawned_by(argv, contain, spawn);
     drop(stdout);
     assert_eq!(child.containment(), Containment::TreeWalk);
     let survivors = child
@@ -287,20 +302,26 @@ fn kill_tree_after_a_separate_terminate_tree_kills_the_held_members_and_is_unass
     child.wait().expect("reap the root");
 }
 
-/// A `kill_tree` whose walk was not made over a root its handle sees running keeps the members the tree
+fn assert_no_walk_was_made(err: &Error) {
+    let text = crate::error::Report(err).to_string();
+    assert!(
+        matches!(err, Error::Unassessable { .. }) && text.contains("the process snapshot could not be taken"),
+        "{err:?}"
+    );
+}
+
+/// A `kill_tree` whose walk could not be made over a root its handle sees running keeps the members the tree
 /// holds, and the retry's walk from that root reaches what an interior member forked since: the held
 /// subshell is not killed in the first call, so the leaf below it is still under the root when the
-/// retry walks, and ends with it. The first call is the sweep's own settlement, which the tree's
-/// settlement answers as `Child::kill_tree`'s unwalked arm does over a running root: no real walk can
-/// be made to fail.
+/// retry walks, and ends with it.
 ///
-/// Mutant: the held subshell is killed in the first call, so its leaf is reparented out of the retry's
-/// walk and survives it.
+/// Mutant: the held subshell or the root is killed in the first call, so the retry's walk does not reach the
+/// leaf.
 #[skuld::test]
 fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_member_forked() {
-    use crate::containment::dispatch::{Keeping, TreeKillOutcome};
     use crate::containment::treewalk::Listing;
-    let (child, stdin, survivors) = survivor_tree();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, stdin, survivors) = survivor_tree_over(&kernel);
     let root = child.id().expect("the root's identity");
     let [subshell] = root.children(Recursive::No).expect("the root's child")[..] else {
         panic!("the root has one child, the subshell");
@@ -313,24 +334,15 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
         },
         None,
     );
-    let unwalked = Error::Unassessable {
-        detail: "the process table could not be read".into(),
-        source: None,
-    };
 
-    let settled = child.tree.settle_for_kill_tree(
-        TreeKillOutcome::Unwalked(unwalked),
-        false,
-        Keeping::ForWalkFromRunningRoot,
-    );
+    let unreadable = kernel.state_every_pid_read("stat", Err(libc::EIO));
+    let err = child.kill_tree().expect_err("no walk was made");
+    drop(unreadable);
 
-    assert!(
-        matches!(settled.answer, Err(Error::Unassessable { .. })),
-        "{:?}",
-        settled.answer
-    );
-    assert_eq!(settled.killed_again, [], "the held subshell is kept for the retry");
-    assert_eq!(subshell.is_alive(), Liveness::Alive, "the held subshell runs on");
+    assert_no_walk_was_made(&err);
+    for kept in [root, subshell, leaf] {
+        assert_eq!(kept.is_alive(), Liveness::Alive, "{kept:?} is kept for the retry");
+    }
 
     child
         .kill_tree()
@@ -347,7 +359,34 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
     child.wait().expect("reap the root");
 }
 
-/// The drop of such a child warns once, as for any tree it cannot vouch for.
+/// A `kill_tree` whose walk could not be made over a root that has exited kills the members the tree holds, by
+/// identity and in that call: no later walk from the root could reach them.
+///
+/// Mutant: the held members are kept for a retry, as over a running root.
+#[skuld::test]
+fn an_unwalked_kill_tree_over_an_exited_root_kills_the_held_members() {
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, stdin, survivors) = survivor_tree_over(&kernel);
+    child.terminate_tree().expect("the walk found the whole tree");
+    wait_until_zombie(child.pid());
+
+    kernel.state_pids(Err(libc::EIO));
+    let err = child.kill_tree().expect_err("no walk was made");
+
+    assert_no_walk_was_made(&err);
+    for survivor in &survivors {
+        assert_eq!(
+            survivor.is_alive(),
+            Liveness::Dead,
+            "{survivor:?} is killed by identity"
+        );
+    }
+    drop(stdin);
+    child.wait().expect("reap the root");
+}
+
+/// The drop of a child whose root exited after a separate `terminate_tree` warns once, as for any tree it cannot
+/// vouch for.
 ///
 /// Mutant: a held member that is gone excuses the drop.
 #[skuld::test]

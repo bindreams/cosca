@@ -463,41 +463,6 @@ impl TeardownOutcome {
     }
 }
 
-/// What already happened to a handle a teardown goes over (a Linux pidfd, a Windows process handle),
-/// which the caller knows and the handle does not. What the handle allows is its constructor's
-/// ([`KillRefusal`]); the two make an [`Expect`].
-#[cfg_attr(
-    target_os = "macos",
-    allow(
-        dead_code,
-        reason = "a macOS wait can always fail, so macOS tears down as `WaitMayFail` throughout"
-    )
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Past {
-    /// Nothing happened to the handle, which can be waited on (a Windows handle holding
-    /// `SYNCHRONIZE`), so a wait on it does not fail: a child left uncollected is one whose kill was
-    /// refused, and still running.
-    #[cfg_attr(
-        all(target_os = "linux", not(test)),
-        allow(
-            dead_code,
-            reason = "a Linux spawn tears down a child that never ran as `Unexecuted`, and any other as `WaitMayFail`"
-        )
-    )]
-    Clean,
-    /// An earlier look on the handle failed, or may have, so a wait on it may fail too: a child the
-    /// teardown left uncollected need not be one whose kill was refused. What the kill may be refused
-    /// for is the handle's.
-    WaitMayFail,
-    /// As [`Clean`](Past::Clean), and the child never ran the program, so nothing but its being gone
-    /// can refuse its kill, and the teardown collects it. On Linux the child has this process's
-    /// credentials (it exited in its hook before `exec`); on Windows the handle is `CreateProcess`'s
-    /// own and holds `PROCESS_TERMINATE` ([`KillRefusal::Never`]), and a refusal that says the
-    /// process is exiting is answered as an exit.
-    Unexecuted,
-}
-
 /// What the root's own kill came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootKill {
@@ -513,25 +478,25 @@ pub(crate) enum RootKill {
     Refused,
 }
 
-/// What a teardown over a handle is expected to come to: what the handle allows, from its
-/// constructor, and what already happened to it, from the caller.
+/// What a teardown over a handle may come to: what the handle allows, from its constructor
+/// ([`KillRefusal`], [`OsChild::wait_may_fail`](crate::os_process::child::OsChild::wait_may_fail)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Expect {
     pub(crate) refusal: KillRefusal,
-    pub(crate) past: Past,
+    pub(crate) wait_may_fail: bool,
 }
 
 impl Expect {
-    /// What `past` and the allowance of `child`'s handle make of a teardown over it.
-    pub(crate) fn of(child: &OwnedChild, past: Past) -> Expect {
+    /// What `child`'s handle allows a teardown over it.
+    pub(crate) fn of(child: &OwnedChild) -> Expect {
         Expect {
             refusal: child.kill_refusal(),
-            past,
+            wait_may_fail: child.wait_may_fail(),
         }
     }
 }
 
-/// What a teardown over a handle came to, and what its caller expected of it.
+/// What a teardown over a handle came to, and what the handle allows.
 #[derive(Debug)]
 pub(crate) struct HandleTeardown {
     pub(crate) outcome: TeardownOutcome,
@@ -545,7 +510,7 @@ impl HandleTeardown {
 
     /// Says the teardown as a failed spawn's
     /// ([`failed_spawn_line`](TeardownOutcome::failed_spawn_line)): its warn, if it has one, is
-    /// logged through [`warn_teardown`], which asserts the teardown's contract with its caller.
+    /// logged through [`warn_teardown`], which asserts the teardown's contract.
     pub(crate) fn say_as_failed_spawn(self, why: &mut crate::child::spawn::Diagnosis) -> Remains {
         let (line, remains) = self.outcome.failed_spawn_line(why);
         warn_teardown(line.as_deref(), &remains, self.expect);
@@ -553,10 +518,10 @@ impl HandleTeardown {
     }
 }
 
-/// The one place the warn of a handle teardown is logged: `line`, then the teardown's contract
-/// with its caller, asserted after the warn so that a panic does not lose it. That a child left
+/// The one place the warn of a handle teardown is logged: `line`, then the teardown's
+/// contract, asserted after the warn so that a panic does not lose it. That a child left
 /// uncollected has a warn is not asserted: an outcome of one cannot be built without it.
-/// `remains` is the teardown's ([`TeardownOutcome::remains`]); `expect` is its caller's.
+/// `remains` is the teardown's ([`TeardownOutcome::remains`]); `expect` is its handle's.
 fn warn_teardown(line: Option<&str>, remains: &Remains, expect: Expect) {
     let Remains {
         fate,
@@ -564,17 +529,13 @@ fn warn_teardown(line: Option<&str>, remains: &Remains, expect: Expect) {
         refused,
         failures: _,
     } = *remains;
-    let Expect { refusal, past } = expect;
+    let Expect { refusal, wait_may_fail } = expect;
     if let Some(line) = line {
         log::warn!("{line}");
     }
     debug_assert!(
-        !uncollected || past == Past::WaitMayFail || matches!(fate, ChildFate::Running { .. }),
+        !uncollected || wait_may_fail || matches!(fate, ChildFate::Running { .. }),
         "a wait on a child's own handle failed: {fate:?}"
-    );
-    debug_assert!(
-        past != Past::Unexecuted || !matches!(fate, ChildFate::Running { .. }),
-        "the kill of a child that never ran the program was refused"
     );
     debug_assert!(
         refusal != KillRefusal::Never || refused.is_none(),

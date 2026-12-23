@@ -317,6 +317,10 @@ impl<K: Kernel + Send> OsChild for MacosChild<K> {
         KillRefusal::Any
     }
 
+    fn wait_may_fail(&self) -> bool {
+        true
+    }
+
     /// `waitid(WNOWAIT)` by pid, checked against the unique id; a running child whose id cannot be
     /// read is an error. Touches no kqueue.
     fn peek(&self) -> Result<PeekOutcome, Error> {

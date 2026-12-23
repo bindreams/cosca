@@ -8,8 +8,8 @@
 //! - an errno record: a step or the `execve` failed, the program did not start, and the errno is the
 //!   spawn's error;
 //! - no ready record: the child ended before its `execve`; the program did not start, and the child is
-//!   torn down through its box ([`Past::Unexecuted`]). Exception: a refused placement, which goes to the
-//!   attach (see `OnFailure::refusing_placement`);
+//!   torn down through its box. Exception: a refused placement, which goes to the attach (see
+//!   `OnFailure::refusing_placement`);
 //! - a ready record and no errno: the program started, or was killed between the ready record and the
 //!   `execve`. `Ok` means the spawn could not prove the program did not start, and the child's wait
 //!   reports the signal.
@@ -38,7 +38,6 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
-use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
 use crate::child::spawn::hold::{self, Hold, PidfdEdge, HELD_LEN};
@@ -360,9 +359,8 @@ fn mark_error(call: MarkCall, errno: i32, unlistable: Option<&Arc<ViewUnreadable
 pub(super) enum Verdict {
     /// The program started, or may have: the spawn goes on.
     Started,
-    /// The program did not start, for this reason: the child is torn down as one that never ran, with
-    /// what is known of its pidfd.
-    NotStarted(Error, Past),
+    /// The program did not start, for this reason: the child is torn down.
+    NotStarted(Error),
 }
 
 /// Why a held child whose gate message came without its descriptor ([`MoveOutcome::Truncated`]) did not
@@ -397,15 +395,14 @@ pub(super) fn verdict(
     refused: bool,
     unlistable: Option<&Arc<ViewUnreadable>>,
 ) -> Verdict {
-    let not_started = |cause| Verdict::NotStarted(cause, Past::Unexecuted);
     match held {
         None | Some(MoveOutcome::Moved | MoveOutcome::Settled) => {
             if refused {
                 return Verdict::Started;
             }
             match progress {
-                Ok(Progress::Failed(failure)) => not_started(failed(pid, failure, unlistable)),
-                Ok(progress) if !progress.could_have_started(kind) => not_started(died_before_exec(pid)),
+                Ok(Progress::Failed(failure)) => Verdict::NotStarted(failed(pid, failure, unlistable)),
+                Ok(progress) if !progress.could_have_started(kind) => Verdict::NotStarted(died_before_exec(pid)),
                 Ok(_) => Verdict::Started,
                 // A status channel that cannot be read proves nothing: the program did start, as far as
                 // this spawn can tell.
@@ -415,7 +412,7 @@ pub(super) fn verdict(
                 }
             }
         }
-        Some(MoveOutcome::ExitedUnmoved) => not_started(match progress {
+        Some(MoveOutcome::ExitedUnmoved) => Verdict::NotStarted(match progress {
             Ok(Progress::Failed(failure)) => failed(pid, failure, unlistable),
             Ok(_) => died_before_exec(pid),
             Err(e) => {
@@ -423,10 +420,10 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(MoveOutcome::Truncated) => not_started(Error::Io(io::Error::other(TRUNCATED))),
-        Some(MoveOutcome::Unmovable(e)) => not_started(Error::Io(io_context(UNMOVABLE, e))),
-        Some(MoveOutcome::Unknown(e)) => not_started(Error::Io(io_context(UNREADABLE, e))),
-        Some(MoveOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e)), Past::WaitMayFail),
+        Some(MoveOutcome::Truncated) => Verdict::NotStarted(Error::Io(io::Error::other(TRUNCATED))),
+        Some(MoveOutcome::Unmovable(e)) => Verdict::NotStarted(Error::Io(io_context(UNMOVABLE, e))),
+        Some(MoveOutcome::Unknown(e)) => Verdict::NotStarted(Error::Io(io_context(UNREADABLE, e))),
+        Some(MoveOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e))),
     }
 }
 
@@ -481,8 +478,7 @@ pub(super) fn conclude(
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
             return Err(match gate {
-                // Another thread may have `dup2`'d over the slot: a wait on it may fail.
-                Some(_) => not_started(owned, cause, Past::WaitMayFail, on_failure.policy),
+                Some(_) => not_started(owned, cause, on_failure.policy),
                 None => {
                     let torn_down = tear_down_started(owned, on_failure.policy, &mut Diagnosis::default());
                     may_have_started(cause, None, torn_down)
@@ -505,6 +501,6 @@ pub(super) fn conclude(
     let owned = OwnedChild::over_pidfd(kernel, Some(pid), pidfd, on_failure.elevation);
     match verdict {
         Verdict::Started => Ok(Started { pid, owned }),
-        Verdict::NotStarted(cause, past) => Err(not_started(owned, cause, past, on_failure.policy)),
+        Verdict::NotStarted(cause) => Err(not_started(owned, cause, on_failure.policy)),
     }
 }

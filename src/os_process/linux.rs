@@ -70,9 +70,12 @@ impl<K: Kernel + Send> OsChild for LinuxProcess<K> {
         &self.kernel
     }
 
-    /// `pidfd_send_signal` is refused only with `EPERM`.
     fn kill_refusal(&self) -> KillRefusal {
-        KillRefusal::Permission
+        KillRefusal::Any
+    }
+
+    fn wait_may_fail(&self) -> bool {
+        true
     }
 
     fn peek(&self) -> Result<PeekOutcome, Error> {

@@ -1163,8 +1163,8 @@ impl Command {
     /// `Auth::Interactive` + the default `EnvSanitizer`. Elevation wraps the
     /// CHILD, never this process.
     ///
-    /// On POSIX the backend is started in [`current_dir`](Self::current_dir), or this process's
-    /// cwd, and told to run the child there:
+    /// On POSIX, `sudo`, `doas` and `pkexec` are started in [`current_dir`](Self::current_dir), or
+    /// this process's cwd, and told to run the child there:
     ///
     /// - `sudo` and `doas` keep it by default; a sudoers `runcwd` moves `sudo`'s child —
     ///   measured, sudo 1.9.5–1.9.17 with `runcwd=~` ran it in `/root`.
@@ -1172,7 +1172,9 @@ impl Command {
     ///   [`Backend::Pkexec`](crate::elevation::Backend::Pkexec).
     /// - `osascript` (macOS, [`Auth::Gui`](crate::elevation::Auth::Gui)) does not carry the cwd
     ///   across its trampoline: with no `current_dir()`, the payload runs in the trampoline's
-    ///   directory. Pass an absolute `current_dir()` to fix that.
+    ///   directory. Pass an absolute `current_dir()` to fix that. Root enters it, after the prompt: a
+    ///   directory that is missing or that root cannot enter is a non-zero exit from `wait`, not a
+    ///   spawn error.
     ///
     /// The program is `argv[0]`. A command that sets
     /// [`executable`](Self::executable) or [`raw_executable`](Self::raw_executable) is refused with
@@ -1264,11 +1266,12 @@ impl Command {
     }
 
     /// The one construction of the command an elevated spawn runs in this one's place: this
-    /// command's argument source is replaced by `input` and its environment by `env_ops` (each
-    /// arm sets its own, and the POSIX arms sanitize theirs), and it carries `report`.
+    /// command's argument source is replaced by `input`, its environment by `env_ops` (each
+    /// arm sets its own, and the POSIX arms sanitize theirs) and its directory by `cwd` (`None` where
+    /// the front does not hand its own directory to the program), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
-    /// cwd, containment, kill-on-drop, `close_fds`, the creation flags and the lookup policy. It leaves
+    /// containment, kill-on-drop, `close_fds`, the creation flags and the lookup policy. It leaves
     /// the elevation request off, so spawning it cannot elevate again, and the executable, the held files
     /// and the fd-marker suppression at their defaults: an elevation refuses a caller's `executable`, and
     /// only a wrapper's command is given the others.
@@ -1276,6 +1279,7 @@ impl Command {
         &mut self,
         input: CommandInput,
         env_ops: Vec<EnvOp>,
+        cwd: Option<PathBuf>,
         report: crate::elevation::ElevationReport,
     ) -> Command {
         Command {
@@ -1283,7 +1287,7 @@ impl Command {
             executable: None,
             fds: std::mem::take(&mut self.fds),
             env_ops,
-            cwd: self.cwd.clone(),
+            cwd,
             kill_on_drop: self.kill_on_drop,
             contain: self.contain,
             closes_fds: self.closes_fds,

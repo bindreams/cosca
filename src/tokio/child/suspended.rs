@@ -18,7 +18,7 @@ use crate::{SuspendMode, Suspension};
 /// What `resume`'s hops are called in their errors.
 const RESUME: &str = "cosca::tokio::SuspendedChild::resume";
 
-// Windows: the test-only accessors.
+// Windows: `AsHandle` and the test-only accessors.
 #[cfg(windows)]
 #[path = "suspended/windows.rs"]
 mod platform;

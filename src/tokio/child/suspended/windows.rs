@@ -1,6 +1,16 @@
-//! The Windows async frozen child's test-only accessors.
+//! The Windows async frozen child's `AsHandle` and test-only accessors.
+
+use std::os::windows::io::{AsHandle, BorrowedHandle};
 
 use super::SuspendedChild;
+
+/// The frozen child's process handle, as the sync [`SuspendedChild`](crate::SuspendedChild) lends
+/// it, and the same one after [`resume`](SuspendedChild::resume).
+impl AsHandle for SuspendedChild {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.child.as_handle()
+    }
+}
 
 /// Test-only accessors, `pub` so integration tests can call them.
 impl SuspendedChild {

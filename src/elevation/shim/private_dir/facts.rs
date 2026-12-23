@@ -32,8 +32,8 @@ pub(crate) struct DirFacts {
     pub(crate) mode: u32,
     /// The volume does not track ownership, so `uid` says nothing.
     pub(crate) ignores_ownership: bool,
-    /// An ACL entry lets someone other than the euid and root add, remove or rename entries, or
-    /// grant themselves the right to. macOS only.
+    /// An ACL entry lets someone other than the euid and root change the directory's entries, delete or
+    /// rename it, or grant themselves either right. macOS only.
     pub(crate) acl_grants_others: bool,
     /// The filesystem's type (`f_type`) where the platform reports one (Linux); 0 elsewhere.
     pub(crate) fs_type: u64,
@@ -108,7 +108,7 @@ pub(crate) fn refused_filesystem(fs_type: u64) -> Option<&'static str> {
 /// Why a directory is unfit to hold the private directory.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unfit {
-    /// Another user could rename entries in it, or it cannot vouch for ownership.
+    /// Another user could change its entries, or delete or rename it; or it cannot vouch for ownership.
     Writable,
     Filesystem(&'static str),
 }
@@ -160,7 +160,7 @@ impl DirFacts {
     }
 
     /// The facts of the temp directory itself, open as `fd` at `path`, whose `stat` is `st`: its
-    /// filesystem is read from the descriptor (or from `over`, in a test).
+    /// filesystem is read from the descriptor (or from `over`, in a test), and its ACL by `path`.
     pub(crate) fn read_fd(
         fd: BorrowedFd<'_>,
         path: &Path,
@@ -181,8 +181,8 @@ impl DirFacts {
     }
 }
 
-/// True if no user but `euid` and root can rename or remove the entries of this directory that
-/// `euid` or root own.
+/// True if this directory's owner, mode and ACL let no user but `euid` and root change the entries that
+/// `euid` or root own, or delete or rename the directory.
 ///
 /// In a sticky directory, others can still rename the entries they own. That is why the private
 /// directory is `0700` and owned by us, which this check does not vouch for.
@@ -206,10 +206,11 @@ mod platform {
 
     use exacl::{getfacl, AclEntry, AclEntryKind, AclOption, Perm};
 
-    /// What lets a user other than the owner change a directory's entries, or give themselves
-    /// that right.
+    /// What lets a user other than the owner change a directory's entries, remove or rename the directory
+    /// itself, or give themselves either right.
     const ENTRY_CHANGING: Perm = Perm::WRITE
         .union(Perm::APPEND)
+        .union(Perm::DELETE)
         .union(Perm::DELETE_CHILD)
         .union(Perm::WRITESECURITY)
         .union(Perm::CHOWN);

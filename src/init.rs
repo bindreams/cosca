@@ -148,7 +148,7 @@ fn run_proxy(argv: &[OsString]) -> i32 {
 
 #[cfg(windows)]
 fn serve(args: &ProxyArgs) -> i32 {
-    let exit = crate::stop::proxy::run::run(args);
+    let exit = crate::stop::proxy::run::run(&crate::stop::proxy::console::HostConsole, args);
     if let Some(line) = exit.stderr_line() {
         role::line(role::PROXY, format_args!("{line}"));
     }

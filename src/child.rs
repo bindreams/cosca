@@ -215,11 +215,11 @@ impl Child {
         }
     }
 
-    /// The process handle, borrowed from `self`.
+    /// [`as_handle`](std::os::windows::io::AsHandle::as_handle), raw.
     #[cfg(windows)]
     pub(crate) fn process_handle(&self) -> std::os::windows::io::RawHandle {
-        use std::os::windows::io::AsRawHandle;
-        self.proc.os_handle().as_raw_handle()
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        self.as_handle().as_raw_handle()
     }
 
     /// Commit the spawn: apply `kill_on_drop` to the containment resource (see
@@ -785,7 +785,8 @@ impl Child {
     /// call until that wait ends; [`terminate_tree_timeout`](Child::terminate_tree_timeout) bounds it. What
     /// else the freeze cannot do (the calling process in the tree, the calling process ending while it holds
     /// the freeze, another program writing the leaf's `cgroup.freeze`, credentials that changed after the
-    /// spawn) is listed under "When the freeze cannot do its job" in `stop::send_signal`.
+    /// spawn, a thaw the kernel refuses) is listed under "When the freeze cannot do its job" in
+    /// `stop::send_signal`.
     ///
     /// What the rest of this documentation says of "the signal" is what the default action does, and
     /// what `stop::send_signal` does on a tree target with its signal. An
@@ -840,7 +841,8 @@ impl Child {
     /// [`Error::Unassessable`] (it could not be pinned or shown to
     /// be in the leaf: a `hidepid`-hidden member of another user before Linux 6.13 or without a
     /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
-    /// the leaf and pids. [`kill_tree`](Child::kill_tree) still reaches them.
+    /// the leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
+    /// members may have got none. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
     /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the
     /// process group's `hidepid` gap on Linux, a root reaped by something else, and a reap between a
@@ -884,7 +886,8 @@ impl Child {
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and what is not covered), of `wait_exit` and of the answers when the
     /// console-event proxy has not answered by then, or the timeout was past before it would be started, holds
-    /// here.
+    /// here. A Linux cgroup tree that has not frozen by then is sent nothing: the default's answer is
+    /// [`Error::TimedOut`], with outcome [`NotSent`](crate::stop::SendOutcome::NotSent).
     ///
     /// # Panics
     ///
@@ -1188,6 +1191,23 @@ impl Drop for Child {
         if self.kill_on_drop {
             _ = self.tear_down(TeardownCaller::Drop, Disposition::Leave);
         }
+    }
+}
+
+/// The child's process handle, to wait on, query or duplicate.
+///
+/// It has every access right, except for a child started through a UAC prompt: that handle has only
+/// the access Windows granted.
+///
+/// The child stays cosca's. A wait on the handle takes nothing from [`wait`](Child::wait), which
+/// still reads the exit status, and the drop still tears the child down as
+/// [`kill_on_drop`](Command::kill_on_drop) says. To put a child in a job of your own
+/// ([`Job::assign`](crate::Job::assign)), take the handle from its [`SuspendedChild`]: a job holds
+/// none of the descendants a running child already has.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Child {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.proc.os_handle()
     }
 }
 

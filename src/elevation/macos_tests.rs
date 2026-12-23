@@ -239,8 +239,6 @@ fn absoluteness_is_judged_by_posix_rules_not_the_build_hosts() {
 
 #[skuld::test]
 fn a_relative_working_directory_is_rejected() {
-    // It would resolve against two different bases: this process's directory for
-    // osascript, and the trampoline's for the `cd -P --` inside the script.
     let mut c = gui_cmd();
     c.current_dir("subdir");
     assert_rejected(&c, "absolute");
@@ -437,18 +435,19 @@ fn kill_on_drop_warns_that_it_cannot_reach_the_payload() {
     assert!(!crate::log_capture::contains_since(mark, QUIET));
 }
 
+/// A `chdir` before osascript's exec would be the caller's, and would refuse a directory only root can
+/// enter.
+///
+/// Mutant: the derived command carries the caller's `current_dir`.
 #[skuld::test]
-fn the_cwd_reaches_both_osascript_and_the_payload() {
+fn only_the_script_enters_the_current_dir() {
     let mut c = gui_cmd();
     c.current_dir("/tmp");
     let derived = build(&mut c, None).unwrap();
-    // Set on osascript so a bogus directory fails at spawn with a precise Io error…
-    assert_eq!(derived.cwd(), Some(Path::new("/tmp")));
+    assert_eq!(derived.cwd(), None);
     let CommandInput::Argv(argv) = derived.input() else {
         unreachable!()
     };
-    // …and stated in the script, so the payload's cwd does not depend on whether
-    // the trampoline happens to carry it.
     assert!(
         argv[2].to_str().unwrap().contains("cd -P -- /tmp && exec"),
         "{:?}",
@@ -497,9 +496,9 @@ fn the_rewrite_preserves_the_callers_argv_and_moves_its_fds() {
 /// production ones. Asserts the removal matched — a renamed clause must not
 /// silently turn this into a test of an unmodified string.
 #[cfg(target_os = "macos")]
-fn crate_script_without_the_privilege_clause(program: &OsStr, args: &[OsString]) -> String {
+fn crate_script_without_the_privilege_clause(program: &OsStr, args: &[OsString], cwd: Option<&Path>) -> String {
     const CLAUSE: &str = " with administrator privileges";
-    let shell_command = build_shell_command(program, args, None).unwrap();
+    let shell_command = build_shell_command(program, args, cwd).unwrap();
     let script = wrap_do_shell_script(&shell_command, None).unwrap();
     assert!(script.contains(CLAUSE), "the privilege clause moved: {script}");
     script.replace(CLAUSE, "")
@@ -565,7 +564,7 @@ fn both_quoting_layers_survive_a_real_osascript_round_trip() {
         OsString::from("sh"), // $0
     ];
     argv.extend(nasty.iter().map(OsString::from));
-    let script = crate_script_without_the_privilege_clause(OsStr::new("/bin/sh"), &argv);
+    let script = crate_script_without_the_privilege_clause(OsStr::new("/bin/sh"), &argv, None);
 
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([
@@ -593,6 +592,32 @@ fn both_quoting_layers_survive_a_real_osascript_round_trip() {
     let nfd = hex("cafe\u{301}");
     assert_ne!(nfc, nfd, "the NFC/NFD pair must remain byte-distinct");
     assert!(got.contains(&nfc.as_str()) && got.contains(&nfd.as_str()));
+}
+
+/// Unprivileged, so it raises no dialog.
+///
+/// Mutant: the script's `cd` is dropped, or no longer guards the `exec`.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_directory_the_script_cannot_enter_is_a_nonzero_exit_that_quotes_the_shells_message() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let missing = root.path().join("missing");
+    let script = crate_script_without_the_privilege_clause(OsStr::new("/usr/bin/true"), &[], Some(&missing));
+
+    let mut c = crate::test_child::command(Console::Hidden);
+    c.args([
+        OsString::from("/usr/bin/osascript"),
+        OsString::from("-e"),
+        script.into(),
+    ]);
+    let out = c.output().expect("osascript output");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The path alone could come from osascript quoting the script; without `cd -P --` it is the shell's message.
+    assert!(
+        stderr.contains(missing.to_str().unwrap()) && !stderr.contains("cd -P --"),
+        "{out:?}"
+    );
 }
 
 // UNGATED, macOS only: feeds the crate's UNMODIFIED elevated script to osacompile,
@@ -691,9 +716,8 @@ fn exit_tool(path: &Path, code: i32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod tool");
 }
 
-/// The script enters the directory the kernel's `chdir` would: `cd -P`, not the shell's logical
+/// The script enters the directory the unelevated spawn's `chdir` would: `cd -P`, not the shell's logical
 /// `cd`, which reads `link/..` as the directory holding `link` rather than the target's parent.
-/// osascript itself, and the unelevated spawn, `chdir` by the kernel's rule.
 #[cfg(unix)]
 #[skuld::test]
 fn the_script_enters_a_symlink_dotdot_directory_as_the_kernel_does() {

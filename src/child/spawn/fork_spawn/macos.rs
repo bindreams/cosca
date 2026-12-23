@@ -22,7 +22,6 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
-use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
 use crate::child::spawn::in_child::{InChild, Step};
@@ -222,7 +221,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
             let owned = adopt(armed, unique);
             return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
                 Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
-                Ok(Err(cause)) => Err(not_started(owned, cause, Past::WaitMayFail, policy)),
+                Ok(Err(cause)) => Err(not_started(owned, cause, policy)),
                 Ok(Ok(Execed::Garbled(e))) => Err(swept_and_torn_down(
                     owned,
                     pid,
@@ -244,7 +243,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
             let cause = ended(pid, status.progress());
             if let Some(unique) = unique {
                 let owned = adopt(armed, unique);
-                return Err(not_started(owned, cause, Past::WaitMayFail, policy));
+                return Err(not_started(owned, cause, policy));
             }
             (false, cause)
         }

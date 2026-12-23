@@ -51,6 +51,23 @@ struct HandleTableEntry {
 /// reuse its value, before `visit` runs, so a caller that queries the handle must say why that
 /// cannot change its answer. The attributes are the snapshot's own and need no query.
 pub fn walk_handles(mut visit: impl FnMut(HANDLE, u32)) {
+    walk_entries(|entry| visit(HANDLE(entry.handle_value as *mut _), entry.handle_attributes));
+}
+
+/// The access `handle`, one of this process's, was granted. It must stay open for the call.
+#[allow(dead_code, reason = "the testbin, which includes this file, reads no access")]
+pub fn granted_access(handle: HANDLE) -> u32 {
+    let mut granted = None;
+    walk_entries(|entry| {
+        if entry.handle_value == handle.0 as usize {
+            granted = Some(entry.granted_access);
+        }
+    });
+    granted.expect("the snapshot holds every open handle")
+}
+
+/// Calls `visit` with each entry of one snapshot of this process's handles.
+fn walk_entries(mut visit: impl FnMut(&HandleTableEntry)) {
     // `u64` words keep the buffer aligned for both structs.
     let mut words = vec![0u64; (size_of::<HandleSnapshotHeader>() + 64 * size_of::<HandleTableEntry>()) / 8];
     loop {
@@ -93,6 +110,6 @@ pub fn walk_handles(mut visit: impl FnMut(HANDLE, u32)) {
         )
     };
     for entry in entries {
-        visit(HANDLE(entry.handle_value as *mut _), entry.handle_attributes);
+        visit(entry);
     }
 }

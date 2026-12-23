@@ -297,7 +297,7 @@ fn command_without_elevate_is_disabled() {
 fn default_stdin_is_not_forced_when_auth_stdin_reserves_fd0() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["id"])
-        .elevation_auth(crate::elevation::Auth::Stdin(crate::elevation::Secret::new("pw")));
+        .elevation_auth(crate::elevation::Auth::Stdin(crate::Secret::new("pw")));
     c.apply_default_stdin(Stdio::null()).unwrap();
     assert!(
         c.fds().get(&Fd::STDIN).is_none(),
@@ -807,9 +807,9 @@ fn read_of_invalid_utf8_behind_a_front_keeps_the_wrapper_flag() {
 }
 
 /// The command an elevated spawn runs in the caller's place carries the caller's stdio (moved out),
-/// cwd, containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
-/// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source
-/// and environment are the ones passed in, not the caller's.
+/// containment, kill-on-drop, `close_fds`, creation flags and lookup policy and the report it is
+/// given, and starts with no elevation request, executable or fd-marker suppression. Its argument source,
+/// environment and cwd are the ones passed in, not the caller's.
 ///
 /// Mutants: the construction drops or defaults any one of those fields, or carries the caller's
 /// elevation request, executable or fd-marker suppression.
@@ -834,6 +834,7 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
     let derived = cmd.derive_for_elevation(
         CommandInput::Argv(vec![OsString::from("derived-program")]),
         Vec::new(),
+        Some("derived-dir".into()),
         crate::elevation::elevation_tests::report(ElevatedVia::Wrapped(Backend::Pkexec)),
     );
 
@@ -847,7 +848,11 @@ fn a_command_derived_for_elevation_carries_the_spawn_settings_and_nothing_else()
         "the stdio moves to the derived command"
     );
     assert!(cmd.fds().is_empty(), "and leaves the caller's");
-    assert_eq!(derived.cwd(), Some(Path::new("some-dir")));
+    assert_eq!(
+        derived.cwd(),
+        Some(Path::new("derived-dir")),
+        "the cwd is the one passed in"
+    );
     assert_eq!(derived.contain_request(), cmd.contain_request());
     assert_eq!(derived.contain_request().mode, Some(ContainMode::Strongest));
     assert_eq!(derived.contain_request().nesting, Nesting::Opaque);

@@ -544,7 +544,7 @@ fn assert_done(sock: &mut TcpStream) {
 /// group outside our console is accepted and delivered to no one, so a test that waits for a
 /// delivered break first requires `Some(true)`, after the member's handshake.
 pub(crate) fn in_our_console(pid: u32) -> Option<bool> {
-    crate::stop::proxy::run::console_holds(pid).ok()
+    crate::stop::proxy::console::console_holds(pid).ok()
 }
 
 /// A handle on a process that can wait for its exit and read its exit code. Dropping it terminates

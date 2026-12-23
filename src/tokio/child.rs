@@ -60,6 +60,15 @@ fn logged<T>(taken: std::io::Result<Option<T>>, fd: Fd, what: &str, consequence:
     })
 }
 
+/// The child's process handle, as the sync [`Child`](crate::Child) lends it. A wait on the handle
+/// blocks the thread; [`wait`](Child::wait) awaits the exit.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Child {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.inner.as_handle()
+    }
+}
+
 const BROKEN_PIPE: &str = "the child will see a broken pipe on writes";
 const EOF_ON_READS: &str = "the child will see EOF on reads";
 
@@ -427,7 +436,7 @@ impl Child {
     /// `killpg`/cgroup, or `CTRL_BREAK` to the job/console group. **Signal-only:** does
     /// not wait for the members to exit, and does not reap; on a Linux cgroup tree it awaits the tree's
     /// freeze, with no bound, before it sends (the sync call says what holds that wait and what the freeze
-    /// cannot do). Requires an actionable containment mechanism (errors
+    /// cannot do); a call dropped during that wait sends nothing. Requires an actionable containment mechanism (errors
     /// `Unsupported` otherwise). Cooperative best-effort: on the `TreeWalk` mechanism,
     /// [`Containment::TreeWalk`](crate::Containment::TreeWalk) says what the signal reaches, and what
     /// the call answers for a process the walk cannot read.
@@ -460,7 +469,8 @@ impl Child {
     /// [`terminate_tree`](Child::terminate_tree), with a bound on the waits cosca makes for the stop action: they
     /// end by `timeout` from the call's start. What [`terminate_timeout`](Child::terminate_timeout) says of the
     /// bound (which waits it covers, and that the proxy's start is not covered), of `wait_exit` and of the
-    /// answers holds here.
+    /// answers holds here, and so does what the sync
+    /// [`terminate_tree_timeout`](crate::Child::terminate_tree_timeout) says of a cgroup tree that has not frozen.
     ///
     /// # Runtime
     ///
