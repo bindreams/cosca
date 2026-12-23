@@ -46,12 +46,10 @@ fn take_forced_sweep() -> Option<Error> {
 #[derive(Debug)]
 pub(crate) enum SignalTreeCooperativelyOutcome {
     /// The cooperative signal went out, and `result` is what the check after it found; the sweep says
-    /// `earlier` was sent before it. `walk`: the token of this call's own complete `SIGTERM` walk, which
-    /// its sweep may stand on; `None` when the walk was incomplete or did not run.
+    /// `earlier` was sent before it.
     Sent {
         result: Result<(), Error>,
         earlier: Option<String>,
-        walk: Option<crate::containment::treewalk::WalkToken>,
     },
     /// The call ends now, with this error: nothing was sent, or what the root's number names was
     /// skipped and nothing else is left to signal.
@@ -436,7 +434,11 @@ impl Child {
     /// still running by their identities and waits for them, and the call returns the root's real
     /// status when every one is gone or killed. A root with no descendants is an empty listing. The
     /// limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. A walk that met a process it could not read
+    /// `SIGTERM` walk, is not seen. A [`kill_tree`](Child::kill_tree) from another thread after the root's
+    /// exit ends the members before the grace is over, and is itself
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable): it listed nothing while the root ran. This
+    /// call did, and its answer is the tree's: the root's status once every member is gone. A walk that met
+    /// a process it could not read
     /// lists the tree whole for nobody: its members are still killed by identity, but the call is
     /// [`Error::Unassessable`](crate::error::Error::Unassessable), with the `SIGTERM`'s error naming that
     /// process below it, whether or not the root outlived the grace and whatever the sweep found. A root
@@ -527,7 +529,7 @@ impl Child {
     /// **`Ok` promises what `graceful_shutdown_tree`'s `Ok` does:** the root's exit status, collected, with every
     /// member the call killed seen to exit (and the tree-walk row below). A root that exits within the grace on
     /// a `TreeWalk` still answers its real status once the members the `SIGTERM` walk listed are gone: the call
-    /// keeps the walk's token as the untimed call does.
+    /// stands on that walk as the untimed call does.
     ///
     /// **When the timeout runs out the answer is [`Error::TimedOut`](crate::error::Error::TimedOut)**:
     /// `members` are what the call's waits found running when the timeout ran out: the members its sweep
@@ -608,8 +610,8 @@ impl Child {
             .err()
             .is_some_and(|error| target.ran_into_deadline(error));
         match (target.into_tree_record(), acted) {
-            (Some(TreeRecord::Sent { earlier, walk, .. }), result) => {
-                SignalTreeCooperativelyOutcome::Sent { result, earlier, walk }
+            (Some(TreeRecord::Sent { earlier, .. }), result) => {
+                SignalTreeCooperativelyOutcome::Sent { result, earlier }
             }
             (Some(TreeRecord::Unfrozen(report)), Ok(())) => {
                 log::debug!(
@@ -619,7 +621,6 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result: Ok(()),
                     earlier: None,
-                    walk: None,
                 }
             }
             (Some(TreeRecord::Unfrozen(_)), Err(e)) => SignalTreeCooperativelyOutcome::Unfrozen(e),
@@ -636,7 +637,6 @@ impl Child {
                 SignalTreeCooperativelyOutcome::Sent {
                     result,
                     earlier: record.is_none().then(|| STOP_ACTION.to_owned()),
-                    walk: None,
                 }
             }
             #[cfg(target_os = "linux")]
@@ -859,7 +859,6 @@ pub(crate) mod fault {
             super::SignalTreeCooperativelyOutcome::Sent {
                 result: Err(error),
                 earlier: Some(default_stop().earlier()),
-                walk: None,
             }
         })
     }

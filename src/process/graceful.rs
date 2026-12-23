@@ -189,9 +189,9 @@ impl Process {
         let landed = wait.root_reach() == crate::containment::RootReach::Reached;
         // The root is left as any member is, and the error holds every member.
         let answer = match call {
-            Some(Settling { tree, walk, .. }) => {
+            Some(Settling { tree, walks, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.
-                let settled = tree.settle_for_kill_tree(report.in_call(walk.as_ref()), landed, Keeping::Nothing);
+                let settled = tree.settle_for_kill_tree(report.in_call(Some(walks)), landed, Keeping::Nothing);
                 wait.reaching(settled.killed_again);
                 settled.answer
             }
@@ -319,10 +319,13 @@ impl Process {
             }
         };
         let tree = Tree::contained(Mechanism::Walk(Walker::new(self.id, Arc::clone(kernel))));
-        let walk = listing.and_then(|listing| tree.hold_walked(listing, Some(&WalkToken::new())));
+        let walks = WalkToken::new();
+        if let Some(listing) = listing {
+            tree.hold_walked(listing, Some(&walks));
+        }
         Ok(Settling {
             tree,
-            walk,
+            walks,
             refusal,
             kernel: Arc::clone(kernel),
         })
@@ -395,12 +398,12 @@ impl Process {
 }
 
 /// A graceful shutdown's settlement ([`Process::begin_graceful`]): the tree its `SIGTERM` walk held its
-/// members in, and the token of that walk, if it read every candidate. It holds the walk's kernel for the
+/// members in, and the token of the call, which that tree knows its walk by. It holds the walk's kernel for the
 /// sweep, and the walk's `refusal`: the error of a process that refused the `SIGTERM` or could not be read,
 /// which the call takes out for its answer.
 pub(crate) struct Settling {
     tree: Tree,
-    walk: Option<WalkToken>,
+    walks: WalkToken,
     pub(crate) refusal: Option<Error>,
     kernel: SpawnKernel,
 }

@@ -398,7 +398,7 @@ fn terminate_sends_the_signal_it_is_given(mode: crate::ContainMode, gives: Conta
     assert_eq!(child.containment(), gives);
     {
         let root = child.proc.hold(child.pid());
-        let (outcome, _) = child
+        let outcome = child
             .tree
             .terminate(child.pid(), Some(&root), None, TreeStop::of(Signal::Usr1));
         let TerminateOutcome::Sent {

@@ -73,8 +73,8 @@ fn a_refused_send_replaces_the_record_of_an_earlier_one() {
 
 /// What a graceful shutdown goes on from, when its action answers a freeze's shortfall, is decided by every
 /// send of the call and not the last alone. A call with a send that went out, or may have, waits the grace.
-/// The record of the last send keeps its `walk` and `earlier` when that send is the one; after sends that
-/// reached nobody it names neither. A call with no such send sweeps at once.
+/// The record of the last send keeps its `earlier` when that send is the one; after sends that
+/// reached nobody it names none. A call with no such send sweeps at once.
 ///
 /// Mutants: "only the last record is read" (no grace after a later send that reached nobody); "a send that
 /// reached nobody counts" (a grace for a signal nobody got); "a later refusal forgets the earlier send"; "only
@@ -100,7 +100,7 @@ fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_
     enum Goes {
         /// The grace, on the record of the send that went out.
         GraceOnItsRecord,
-        /// The grace, on a record that names no earlier send and no walk.
+        /// The grace, on a record that names no earlier send.
         Grace,
         SweepAtOnce,
     }
@@ -136,42 +136,31 @@ fn a_freeze_that_falls_short_leaves_the_grace_to_any_send_of_the_call_that_went_
                 grace: Duration::ZERO,
             },
         );
-        let route = |outcome, walk| {
-            let _answer = target.shutdown_answer(outcome, walk, "SIGTEST", crate::signal::Sig::Kill);
+        let route = |outcome| {
+            let _answer = target.shutdown_answer(outcome, "SIGTEST", crate::signal::Sig::Kill);
         };
         let earlier = Some("an earlier stop".to_owned());
         for step in steps {
             match step {
-                Delivered => route(
-                    TerminateOutcome::Sent {
-                        result: Ok(()),
-                        earlier: earlier.clone(),
-                    },
-                    Some(call.clone()),
-                ),
-                MayHaveGone => route(
-                    TerminateOutcome::Unknown {
-                        error: error(),
-                        earlier: earlier.clone(),
-                    },
-                    Some(call.clone()),
-                ),
-                ReachedNobody => route(TerminateOutcome::NoneReached { result: Ok(()) }, None),
-                RootExited => route(TerminateOutcome::RootExited(error()), None),
-                Refused => route(TerminateOutcome::NotSent(error(), UnsentKind::NotSent), None),
+                Delivered => route(TerminateOutcome::Sent {
+                    result: Ok(()),
+                    earlier: earlier.clone(),
+                }),
+                MayHaveGone => route(TerminateOutcome::Unknown {
+                    error: error(),
+                    earlier: earlier.clone(),
+                }),
+                ReachedNobody => route(TerminateOutcome::NoneReached { result: Ok(()) }),
+                RootExited => route(TerminateOutcome::RootExited(error())),
+                Refused => route(TerminateOutcome::NotSent(error(), UnsentKind::NotSent)),
                 ShortFreeze => target.note_unfrozen(&error(), true),
             }
         }
 
         let next = child.after_tree_stop(target, Err(error()));
         let right = match (goes, &next) {
-            (
-                Goes::GraceOnItsRecord,
-                Next::Sent {
-                    earlier: named, walk, ..
-                },
-            ) => *named == earlier && *walk == Some(call.clone()),
-            (Goes::Grace, Next::Sent { earlier, walk, .. }) => earlier.is_none() && walk.is_none(),
+            (Goes::GraceOnItsRecord, Next::Sent { earlier: named, .. }) => *named == earlier,
+            (Goes::Grace, Next::Sent { earlier, .. }) => earlier.is_none(),
             (Goes::SweepAtOnce, Next::Unfrozen(_)) => true,
             _ => false,
         };
@@ -358,7 +347,6 @@ fn a_tree_routes_answer_is_recorded_as_how_the_send_went() {
         );
         let answer = target.shutdown_answer(
             route(error(what)),
-            None,
             "SIGTEST",
             #[cfg(unix)]
             crate::signal::Sig::Graceful(crate::signal::Signal::Term),

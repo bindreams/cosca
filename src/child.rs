@@ -475,8 +475,10 @@ impl Child {
     /// A root whose exit has begun (a zombie, a reaped root or one that no longer holds its pid
     /// included), or whose exit flag cannot be read, is `Unassessable` too: its children are reparented
     /// at its exit, so the walk says nothing of the tree. Members found are killed all the same; with
-    /// none found nothing is killed, and a retry can read an unreadable flag. A tree vouched for before
-    /// (a graceful shutdown's own complete `SIGTERM` listing, or an earlier kill) stays so.
+    /// none found nothing is killed, and a retry can read an unreadable flag. That holds while a
+    /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) runs on another thread too: its `SIGTERM`
+    /// listing vouches for the tree in its own answer, not in this call's. A tree already vouched for (by a
+    /// graceful shutdown that answered `Ok`, or an earlier kill) stays so.
     ///
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
@@ -665,7 +667,7 @@ impl Child {
     /// [`wait`](Swept::wait)s, and one that sends alone takes the [`answer`](Swept::answer). The caller has
     /// checked that the tree is contained ([`require_contained`](Self::require_contained)).
     ///
-    /// `call`: the `graceful_shutdown_tree` call whose complete `SIGTERM` walk the sweep may stand on
+    /// `call`: the `graceful_shutdown_tree` call this is the sweep of, whose own `SIGTERM` walks it may stand on
     /// ([`TreeKilled::settle`](crate::containment::dispatch::TreeKilled::settle)); `None` for every
     /// other caller.
     pub(crate) fn kill_tree_after(

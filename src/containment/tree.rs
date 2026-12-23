@@ -24,8 +24,8 @@ pub(crate) enum KillTree {
 /// The call a [`Tree::kill`] is a step of: what its settlement reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
-    /// The `graceful_shutdown_tree` call whose complete `SIGTERM` walk the kill may stand on
-    /// ([`TreeKillOutcome::in_call`]); `None` for every other caller.
+    /// The `graceful_shutdown_tree` call the kill is the sweep of, whose own `SIGTERM` walks it may stand
+    /// on ([`TreeKillOutcome::in_call`]); `None` for every other caller.
     pub(crate) walk: Option<&'a WalkToken>,
     /// Whether a walk from the root can follow this kill: asked only over a walk not made
     /// ([`Keeping`]) and a skip that leaves a root its handle pins ([`Skip::root_pinned`](crate::containment::Skip::root_pinned)).
@@ -396,7 +396,7 @@ impl Tree {
 
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
-    /// it. Returns the walk's token for `call` ([`hold_walked`](Self::hold_walked)). As for
+    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)). As for
     /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
     /// with no mechanism panics in every build, and a released tree is asserted in debug.
     pub(crate) fn terminate(
@@ -405,14 +405,16 @@ impl Tree {
         root: Option<&dyn Root>,
         call: Option<&WalkToken>,
         how: TreeStop,
-    ) -> (TerminateOutcome, Option<WalkToken>) {
+    ) -> TerminateOutcome {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
         let (outcome, listing) = mechanism.send_terminate(pid, root, how);
-        let walk = listing.and_then(|listing| self.hold_walked(listing, call));
-        (outcome, walk)
+        if let Some(listing) = listing {
+            self.hold_walked(listing, call);
+        }
+        outcome
     }
 
     /// Windows: the members of the tree other than the root `root`, as its mechanism names them
@@ -439,10 +441,9 @@ impl Tree {
         Ok(members)
     }
 
-    /// Holds what a walk that kills nothing found ([`TreeKilled::hold`]) and returns `call`'s token if the
-    /// listing is [`complete`](Listing::complete).
-    pub(crate) fn hold_walked(&self, listing: Listing, call: Option<&WalkToken>) -> Option<WalkToken> {
-        self.killed.hold(listing, call)
+    /// Holds what a walk of `call` that kills nothing found ([`TreeKilled::hold`]).
+    pub(crate) fn hold_walked(&self, listing: Listing, call: Option<&WalkToken>) {
+        self.killed.hold(listing, call);
     }
 
     /// Whether a kill sent through the mechanism would reach `pid` whatever its credentials (see
