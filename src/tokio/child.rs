@@ -60,6 +60,15 @@ fn logged<T>(taken: std::io::Result<Option<T>>, fd: Fd, what: &str, consequence:
     })
 }
 
+/// The child's process handle, as the sync [`Child`](crate::Child) lends it. A wait on the handle
+/// blocks the thread; [`wait`](Child::wait) awaits the exit.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Child {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.inner.as_handle()
+    }
+}
+
 const BROKEN_PIPE: &str = "the child will see a broken pipe on writes";
 const EOF_ON_READS: &str = "the child will see EOF on reads";
 

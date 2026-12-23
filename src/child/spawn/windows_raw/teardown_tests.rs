@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::HRESULT;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, STARTUPINFOEXW,
+    GetProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOEXW,
 };
 
 use super::proc::{create_process, without_error_box};
@@ -492,6 +492,44 @@ fn a_uac_childs_identity_is_read_by_the_shared_read() {
     };
     assert_eq!(id, Some(owner.id()));
     assert!(reached.get(), "the shared read's check point ran");
+}
+
+/// A UAC child lends the handle its launch returned, with that handle's access and no more: it names
+/// the child and can be waited on, and a kill through it is denied.
+///
+/// Mutants: `for_uac` keeps a handle reopened with every right; `as_handle` lends another process's.
+#[skuld::test]
+fn a_uac_child_lends_the_handle_its_launch_returned() {
+    use crate::elevation::windows::{adopt_launched, RunasOutcome};
+    use crate::identity::spawn_kernel;
+    use std::os::windows::io::AsHandle;
+
+    let owner = Suspended::spawn();
+    let adopted = adopt_launched(
+        owner.without_terminate_right(),
+        SpawnPolicy::SYNC,
+        spawn_kernel(HostKernel),
+    );
+    let Ok(RunasOutcome::Launched { owned, id }) = adopted else {
+        panic!("a UAC child is adopted")
+    };
+    let child = crate::child::Child::from_parts(
+        owned,
+        id,
+        Default::default(),
+        false,
+        crate::containment::Attachment::uac_elevated(),
+        SpawnPolicy::SYNC,
+        Default::default(),
+        Default::default(),
+    );
+    let handle = HANDLE(child.as_handle().as_raw_handle());
+
+    // SAFETY (all three): `child` owns the handle for the call.
+    assert_eq!(unsafe { GetProcessId(handle) }, owner.pid);
+    assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
+    let denied = unsafe { TerminateProcess(handle, 1) }.expect_err("a kill through the lent handle");
+    assert_eq!(denied.code(), HRESULT::from_win32(ERROR_ACCESS_DENIED.0));
 }
 
 // What each handle kind allows: the contract of a kill's refusal =====

@@ -303,6 +303,11 @@ path = "tests/ctrl_proxy_host.rs"
 harness = false
 
 [[test]]
+name = "windows_as_handle"
+path = "tests/windows_as_handle.rs"
+harness = false
+
+[[test]]
 name = "windows_breakaway"
 path = "tests/windows_breakaway.rs"
 harness = false
