@@ -430,7 +430,9 @@ impl Command {
     /// [`executable`](Self::executable), other spawn failures can be `InvalidInput` too.
     ///
     /// On Windows a `.bat`/`.cmd` is refused with [`Error::Unsupported`] (CVE-2024-24576), judged
-    /// on the name Win32 loads, so `setup.bat.` and `C:\t\.bat` are refused too.
+    /// on the name Win32 loads, so `setup.bat.` and `C:\t\.bat` are refused too. A name Windows reads
+    /// as a device (`NUL`, `CON`, `COM1`) goes to `CreateProcessW` like any other, and fails with its
+    /// error.
     ///
     /// # Elevation
     ///

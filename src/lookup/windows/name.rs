@@ -187,13 +187,8 @@ pub(super) fn same_root(a: &windows::Path, b: &windows::Path) -> bool {
 /// would turn `args(["more.com"])` into a search for the nonexistent `more.com.exe`, breaking
 /// resolution of a name the system-directory search makes work today.
 ///
-/// Script extensions (`.bat`/`.cmd`) are deliberately NOT in the allowlist — but NOT because this
-/// crate treats a script as an illegitimate target. Resolving a bare name to a script is a
-/// SEPARATE, CURRENTLY UNIMPLEMENTED feature: batch support needs its own `cmd.exe`
-/// metacharacter quoter (alongside the existing MSVCRT one) plus PATHEXT-based resolution. This
-/// is unrelated to — and does not weaken — this crate's existing, separate batch-path rejection
-/// (see `reject_batch_path`'s own message: "cmd.exe batch escaping is not implemented
-/// (CVE-2024-24576)").
+/// Script extensions (`.bat`/`.cmd`) are not in the allowlist: a bare name is never looked up as a
+/// script. A spawn refuses a program that is one (`reject_batch_path`, CVE-2024-24576).
 ///
 /// # Why a bare name has one candidate
 ///

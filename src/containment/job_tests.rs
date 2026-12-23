@@ -280,7 +280,7 @@ fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
     let members = child.tree.member_ids(root).expect("the job lists its members");
 
     // The failure is the listing's alone: the kill below reads the root's identity when the drain's snapshot
-    // still names it, and must not fail there (#1113).
+    // still names it, and must not fail there.
     drop(failed);
 
     assert!(
