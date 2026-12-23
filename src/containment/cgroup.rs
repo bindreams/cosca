@@ -49,15 +49,17 @@
 //! - the leaf's own removal — `rmdir` succeeds only on a leaf with no live member.
 //!
 //! `Unknown` is the report of a channel the spawn could not read: it is no proof of either, so the
-//! attach builds nothing on it (it fails the spawn), the leaf is killed through, and the child's
-//! process group is its containment too.
+//! attach builds nothing on it (it fails the spawn), and the leaf is killed through. Under
+//! `BestEffort` the program may run outside the leaf, so the child's process group is its containment
+//! too. Under `Strongest` the child is in the leaf or never ran the program, so the leaf's kill is the
+//! only one.
 //!
 //! **Kill.** cosca kills through a leaf whenever it lacks proof of absence, and never when it has
 //! it: an occupant of a leaf that provably holds nothing of the child's is not cosca's to kill.
 //! The one exception is a tree its caller opted out of teardown (`detach`, `kill_on_drop(false)`):
 //! that leaf is disarmed, and its `Drop` never kills. A child cosca gives up on is also killed
 //! itself, through its pidfd, whatever the leaf's kill returned — it may have left the leaf, or
-//! never entered it — and, when it exec'd outside the leaf, as the process group it leads. An
+//! never entered it — and, when it may have exec'd outside the leaf, as the process group it leads. An
 //! elevation front is sent nothing: an exited one is reaped, and one its leaf's kill reached is
 //! waited for (see `tear_down_held`, which looks at it through the leaf's `Subtree`).
 //!

@@ -359,11 +359,11 @@ fn a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running() {
     waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED).expect("reap the child");
 }
 
-/// The held `Strongest` spawn of `touch` whose placement report the spawn could not read, so its attach
-/// fails: what the spawn returned.
-fn held_spawn_of_unread_placement(marker: &Path) -> Result<SuspendedChild, Error> {
+/// The held spawn of `touch`, contained by `mode`, whose placement report the spawn could not read, so its
+/// attach fails: what the spawn returned.
+fn held_spawn_of_unread_placement(marker: &Path, mode: crate::ContainMode) -> Result<SuspendedChild, Error> {
     let mut cmd = touch(marker);
-    cmd.contain_with(crate::ContainMode::Strongest);
+    cmd.contain_with(mode);
     crate::containment::cgroup::fault::set_force_unread_report(libc::EIO);
     let spawned = cmd.spawn_suspended();
     assert_eq!(
@@ -374,8 +374,9 @@ fn held_spawn_of_unread_placement(marker: &Path) -> Result<SuspendedChild, Error
     spawned
 }
 
-/// A held spawn whose attach fails and whose attach's cleanup fails too (its process group's kill is
-/// refused) is not started, and says the cleanup's failure in the spawn's one warn, not a line of its own.
+/// A held spawn whose attach fails and whose attach's cleanup fails too (its process group's kill, which
+/// only a `BestEffort` attach sends beside its leaf's, is refused) is not started, and says the cleanup's
+/// failure in the spawn's one warn, not a line of its own.
 ///
 /// Mutant: the cleanup's failures are logged one warn each, beside the spawn's.
 #[skuld::test]
@@ -384,7 +385,7 @@ fn a_held_spawn_whose_attach_cleanup_fails_says_it_in_its_one_warn(#[fixture(cgr
     let (_dir, marker) = marker();
     let mark = crate::log_capture::mark();
     let refused = crate::containment::unix::fault::refuse_group_sends();
-    let spawned = held_spawn_of_unread_placement(&marker);
+    let spawned = held_spawn_of_unread_placement(&marker, crate::ContainMode::BestEffort);
     drop(refused);
 
     crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
@@ -428,7 +429,7 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
             assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
         }
     });
-    let spawned = held_spawn_of_unread_placement(&marker);
+    let spawned = held_spawn_of_unread_placement(&marker, crate::ContainMode::Strongest);
 
     crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
     // The teardown may have left the killed child uncollected: it ends, killed through its leaf.

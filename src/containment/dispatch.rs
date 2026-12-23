@@ -151,26 +151,26 @@ impl Prepared {
     }
 
     /// Whether the root's process group is its containment: the root is a Session or process-group
-    /// root, and no cgroup leaf provably took it, as `attach` would decide. A child whose placement
-    /// report could not be read may be in its process group as well as in its leaf. On Linux the leaf's
-    /// verdict is taken first ([`settle_verdict`](Self::settle_verdict)).
+    /// root, and no cgroup leaf holds all it can have started. A leaf does when the child provably entered
+    /// it, and always under `Strongest`, whose child enters the leaf or never runs the program. A
+    /// `BestEffort` child whose placement report could not be read may have run it in the process group.
+    /// On Linux the leaf's verdict is taken first.
     #[cfg(unix)]
     pub(crate) fn group_is_containment(&self) -> bool {
         #[cfg(target_os = "linux")]
-        let taken_by_a_leaf = self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in());
+        let taken_by_a_leaf =
+            self.cgroup_leaf.as_ref().is_some_and(|leaf| leaf.child_proven_in()) || self.refuses_failed_placement();
         #[cfg(not(target_os = "linux"))]
         let taken_by_a_leaf = false;
         self.is_root && !taken_by_a_leaf && matches!(self.mode, Some(mode) if !matches!(mode, ContainMode::TreeWalk))
     }
 
     /// Linux: `SIGKILL`, through `child`'s pidfd, the process group of a spawn that failed before its
-    /// attach, while the group has a member, where the spawn's kernel has
+    /// attach made a tree, while the group has a member, where the spawn's kernel has
     /// `PIDFD_SIGNAL_PROCESS_GROUP` ([`kill_group_through_pidfd`]). The pidfd names the group exactly,
-    /// whoever reaped the root. Only a root whose group is its containment is sent it: a Session
-    /// root, or a process-group root with no cgroup leaf or one its leaf did not take, as `attach`
-    /// would decide. The leaf's verdict is settled first ([`settle_verdict`](Self::settle_verdict)); a
-    /// leaf that took the child kills it with the leaf. `Err` is why nothing killed the group, whose
-    /// members may be left running.
+    /// whoever reaped the root. Only a root whose group is its containment is sent it
+    /// ([`group_is_containment`](Self::group_is_containment)); any other is killed with its leaf. `Err` is
+    /// why nothing killed the group, whose members may be left running.
     #[cfg(target_os = "linux")]
     pub(crate) fn kill_group_before_attach(&self, child: ChildHandle<'_>) -> Result<(), GroupUnkilled> {
         if !self.group_is_containment() {
@@ -1657,7 +1657,9 @@ pub(crate) fn prepare(
                     });
                 }
                 UnixSetup::ProcessGroup => {
-                    // Strongest: set a new process group + try cgroup.
+                    // Strongest and BestEffort: a new process group, with a cgroup leaf or without one.
+                    // The group is not a second container: it is the child's place relative to the
+                    // terminal and to this process, the same whichever mechanism the host offers.
                     steps.process_group();
                 }
             }
@@ -1842,32 +1844,33 @@ pub(crate) fn not_started_failure(
     })
 }
 
-/// The failure of an attach whose child has no proven placement (`reason`, in the leaf at `path`): the
-/// spawn could not read the child's status channel, so the child may be in the leaf, in its process group
-/// (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on it, in
-/// any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is dropped here, which
-/// kills through it (nothing proves it holds nothing of the child's). A child that exec'd outside the leaf
-/// may have forked into its process group, so that is killed through the `child`'s pidfd too where `kernel`
-/// has the flag, and a group nothing killed is the failure's `cleanup`. The read's errno is the error's
-/// source, and a failed read of `cgroup.procs` for the diagnosis a second cause beside it.
+/// The failure of an attach whose child has no proven placement (`reason`, in `prepared`'s leaf at `path`):
+/// the spawn could not read the child's status channel, so the child may be in the leaf, in its process
+/// group (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on
+/// it, in any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is dropped here,
+/// which kills through it (nothing proves it holds nothing of the child's). A `BestEffort` child may have
+/// run the program outside the leaf and forked into its process group, so that is killed too
+/// ([`Prepared::kill_group_before_attach`]), and a group nothing killed is the failure's `cleanup`. The
+/// read's errno is the error's source, and a failed read of `cgroup.procs` for the diagnosis a second cause
+/// beside it.
 #[cfg(target_os = "linux")]
 fn unproven_failure(
-    leaf: crate::containment::cgroup::CgroupLeaf,
+    prepared: Prepared,
     reason: crate::containment::cgroup::NotPlaced,
     path: &str,
     errno: i32,
     child: ChildHandle<'_>,
-    kernel: &dyn crate::identity::Kernel,
 ) -> AttachFailure {
     log::debug!(
         "cgroup v2: the child's placement is unknown: {report}",
         report = crate::error::Report(&reason)
     );
-    drop(leaf);
-    let pidfd_unlooked = reason.pidfd_unlooked();
-    let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
+    let cleanup = prepared
+        .kill_group_before_attach(child)
         .err()
         .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
+    drop(prepared);
+    let pidfd_unlooked = reason.pidfd_unlooked();
     let cause = Error::Containment {
         detail: format!(
             "cgroup v2: the spawn could not read the child's status channel, so it is not known whether the \
@@ -1990,7 +1993,8 @@ fn attach_tree(
                             // A report the spawn could not read proves nothing: no containment is built
                             // on it, and the leaf, which may hold the child, is killed through.
                             if let crate::containment::cgroup::NotEntered::Unknown(errno) = reason.report() {
-                                return Err(unproven_failure(leaf, reason, &path, errno, child, &*prepared.kernel));
+                                prepared.cgroup_leaf = Some(leaf);
+                                return Err(unproven_failure(prepared, reason, &path, errno, child));
                             }
                             leaf.remove_unentered();
                             let strict = prepared.mode.is_some_and(ContainMode::is_strict);
