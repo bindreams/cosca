@@ -90,9 +90,10 @@ impl Process {
     }
 
     /// Whether the process is still running (zombie-exclusive), read through the handle.
-    /// [`Liveness::Dead`] once it has exited, [`Liveness::Unknown`] when the look fails (on
-    /// Windows, a handle without `SYNCHRONIZE` on a process that has not exited; on macOS, a refused
-    /// read of its unique id or state, or a failed `poll` of its exit watch).
+    /// [`Liveness::Dead`] once it has exited (on Windows, for a handle without `SYNCHRONIZE`, once its
+    /// exit has begun), [`Liveness::Unknown`] when the look fails (on Windows, a handle without
+    /// `SYNCHRONIZE` on a process that runs or ended with exit code 259; on macOS, a refused read of its
+    /// unique id or state, or a failed `poll` of its exit watch).
     pub fn is_alive(&self) -> Liveness {
         match self.os.exited() {
             Ok(exit) => exit.liveness(),
@@ -111,11 +112,11 @@ impl Process {
     /// `ExitStatus` ([`Child::wait`](crate::Child::wait) returns one, as the parent). Non-reaping.
     /// Returns at once for a process that has already exited. On macOS
     /// "exited" is a zombie or gone: once this returns, [`ProcessId::is_alive`] never reads `Alive`.
-    /// `Err` only on a wait failure; on Windows, for a handle without `SYNCHRONIZE`, while the
-    /// process runs (`ERROR_ACCESS_DENIED`). On macOS the first look at the process (a wait, a
-    /// timed wait or [`is_alive`](Self::is_alive)) arms its exit watch, a kqueue, so a wait there
-    /// can also fail with [`Error::Io`] when the kqueue cannot be created or armed (`EMFILE`), or
-    /// [`Error::Unassessable`] when the process's unique id or state cannot be read.
+    /// `Err` only on a wait failure; on Windows a handle without `SYNCHRONIZE` always fails it
+    /// (`ERROR_ACCESS_DENIED`), whether or not the process has ended. On macOS the first look at the
+    /// process (a wait, a timed wait or [`is_alive`](Self::is_alive)) arms its exit watch, a kqueue, so a
+    /// wait there can also fail with [`Error::Io`] when the kqueue cannot be created or armed (`EMFILE`),
+    /// or [`Error::Unassessable`] when the process's unique id or state cannot be read.
     pub fn wait(&self) -> Result<(), Error> {
         let exited = crate::os_process::drive::exited_held(&*self.os, None)?;
         debug_assert!(exited);

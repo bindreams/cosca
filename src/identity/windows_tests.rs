@@ -212,12 +212,14 @@ fn waiting_on_an_access_denied_live_process_is_an_error() {
     );
 }
 
-/// A process that refuses an optional right and has exited still reports success: the open drops the
-/// right. The two entry points need different fixtures, because their masks differ.
+/// A process that denies `SYNCHRONIZE` and has exited still opens, without the right, and a wait for it is
+/// refused: nothing its handle shows says that the exit has finished.
+///
+/// Mutant: the exit code proves the end (the wait is `Ok`).
 #[skuld::test]
-fn wait_of_a_synchronize_denied_but_exited_process_reports_exited() {
+fn wait_of_a_synchronize_denied_process_that_exited_is_refused() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(wait_of_a_synchronize_denied_but_exited_process_reports_exited),
+        crate::test_own_process::test_path!(wait_of_a_synchronize_denied_process_that_exited_is_refused),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -229,9 +231,16 @@ fn wait_of_a_synchronize_denied_but_exited_process_reports_exited() {
     child.terminate();
     assert!(!child.is_running(), "precondition: the subject must have exited");
     assert_eq!(id.is_alive(), Liveness::Dead, "precondition: provably dead");
-    assert!(exited_now(id).expect("waiting on an already-exited process is success"));
+    let refused = exited_now(id).expect_err("a handle without SYNCHRONIZE cannot show the end");
+    assert_eq!(
+        crate::error::first_os_code(&refused),
+        Some(ERROR_ACCESS_DENIED.0 as i32),
+        "{refused:?}"
+    );
 }
 
+/// A process that denies `PROCESS_TERMINATE` and has exited: the open drops the right, and its refused kill
+/// is success.
 #[skuld::test]
 fn kill_of_a_terminate_denied_but_exited_process_reports_success() {
     let Some(done) = crate::test_own_process::own_process(
@@ -306,7 +315,7 @@ fn open_dropping_refused_drops_each_refused_right() {
 fn liveness_of(look: windows::core::Result<Look>) -> Liveness {
     match look {
         Ok(Look::Running) => Liveness::Alive,
-        Ok(Look::Exited) => Liveness::Dead,
+        Ok(Look::Exited | Look::Begun) => Liveness::Dead,
         Err(_) => Liveness::Unknown,
     }
 }
@@ -359,7 +368,7 @@ fn exit_look_agrees_with_is_running() {
     assert_eq!(
         is_running(&HostKernel, query_only.pid(), token),
         Liveness::Dead,
-        "an exit code proves it"
+        "an exit code proves that the exit has begun"
     );
 
     let unkillable = crate::identity::windows_fixture::spawn_unkillable(&done);
@@ -613,9 +622,9 @@ fn a_refusal_on_a_handle_without_terminate_is_the_exit_once_the_process_is_signa
 }
 
 /// A handle with neither `PROCESS_TERMINATE` nor `SYNCHRONIZE` to a process that has exited: its
-/// exit code is the proof of the exit.
+/// exit code is the proof that the exit has begun, with no read of the exit time (the kernel states none).
 ///
-/// Mutant: the exit code is not read, so the refusal stays `Failed`.
+/// Mutant: the exit code does not decide, so the exit time is read.
 #[skuld::test]
 fn a_refusal_on_a_handle_without_terminate_or_synchronize_is_the_exit_once_the_code_is_recorded() {
     let mut child = spawn_blocked_child();
@@ -623,11 +632,11 @@ fn a_refusal_on_a_handle_without_terminate_or_synchronize_is_the_exit_once_the_c
     child.kill().expect("end the fixture");
     // Reap through a real wait: the exit code is recorded when this returns.
     child.wait().expect("reap the fixture");
-    let outcome = limited.terminate();
+    let outcome = super::terminate_held(&refusing_the_next_terminate(), limited.0, limited.1);
     drop(limited);
     assert!(
         matches!(outcome, super::Termination::Exited),
-        "an exit code other than STILL_ACTIVE is the exit"
+        "an exit code other than STILL_ACTIVE says that the exit has begun"
     );
 }
 

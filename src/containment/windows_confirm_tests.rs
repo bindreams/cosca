@@ -379,3 +379,56 @@ fn an_unreadable_member_is_the_answer_once_the_others_exited_with_no_deadline_in
     };
     the_unobservable_member_is_the_answer(&done, Unobservable::Unreadable, false);
 }
+
+/// A member that lets nobody wait on it, whose exit the job's kill has begun and a debugger holds unfinished: its exit
+/// code is already recorded, and neither the sync nor the async drain takes that for the end. The listing is empty
+/// (forced), as a kill's first one can be, so the snapshot names the member.
+///
+/// Mutant: the exit code proves the end (the drain is `AllMembersExited` while the member is still in its exit).
+#[skuld::test]
+fn a_killed_member_that_cannot_be_waited_on_is_unassessable_until_its_exit_is_seen() {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    use crate::identity::windows_fixture::{drop_se_debug_privilege, restrict_opens_by_pid};
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(
+            a_killed_member_that_cannot_be_waited_on_is_unassessable_until_its_exit_is_seen
+        ),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let member = blocker();
+    let pid = member.id();
+    let job = JobHandle::create_empty_for_test();
+    job.assign_for_test(member.as_raw_handle())
+        .expect("assign the member to the job");
+    // Declared last, so the exit finishes before the member is reaped.
+    let _held =
+        crate::test_child::exiting::HeldExit::of(pid, || job.hard_kill().expect("the job's kill reaches the member"));
+    drop_se_debug_privilege(&done);
+    restrict_opens_by_pid(pid, PROCESS_QUERY_LIMITED_INFORMATION.0);
+    let assert_refused = |verdict: Result<TreeDrain, Error>, wait: &str| {
+        let code = verdict.as_ref().err().and_then(|e| crate::error::first_os_code(e));
+        assert_names(verdict, pid, wait);
+        assert_eq!(code, Some(ERROR_ACCESS_DENIED.0 as i32), "{wait}");
+    };
+
+    let forced = super::fault::force_job_pid_list(Vec::new());
+    let verdict = super::wait_drained_raw(&job, None);
+    drop(forced);
+    assert_refused(verdict, "sync");
+
+    #[cfg(feature = "tokio")]
+    {
+        let forced = super::fault::force_job_pid_list(Vec::new());
+        let verdict = crate::tokio::test_runtime::single_thread_pool_runtime()
+            .block_on(crate::containment::drain_edge::DrainEdge::Job(&job).wait_async(None));
+        drop(forced);
+        assert_refused(verdict, "async");
+    }
+}

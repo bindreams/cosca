@@ -60,9 +60,10 @@ pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
     fn os_handle(&self) -> child::OsHandle<'_>;
 }
 
-/// Whether `os` has exited, reaped or not: one look ([`OsProcess::exited`]), with no wait.
+/// Whether `os` has exited, reaped or not, or has begun to and cannot be seen further ([`Exit::Begun`]): one
+/// look ([`OsProcess::exited`]), with no wait.
 pub(crate) fn has_exited(os: &dyn OsProcess) -> Result<bool, Error> {
-    Ok(matches!(os.exited()?, Exit::Exited))
+    Ok(matches!(os.exited()?, Exit::Exited | Exit::Begun(_)))
 }
 
 /// The wait [`OsProcess::exit_wait`] makes: `Send`, so the asynchronous driver's future is.
@@ -72,6 +73,17 @@ pub(crate) type ExitWait<'a> = Box<dyn drive::Waitable<Output = ()> + Send + 'a>
 #[derive(Debug)]
 pub(crate) enum Exit<'a> {
     Exited,
+    /// Windows: the exit has begun, and the handle, which lacks `SYNCHRONIZE`, cannot show whether it has
+    /// finished. A look that only asks whether it runs reads this as exited. A wait for the exit fails with
+    /// the error, the refusal of the wait.
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "only a Windows handle can show an exit's beginning and not its end"
+        )
+    )]
+    Begun(std::io::Error),
     Running(WaitFor<'a>),
     /// macOS: the exit edge has fired but the process is not yet a zombie (or gone), or no edge will
     /// come (XNU withholds it while a tracer, or launchd after the tracer died, holds the process), and
@@ -85,11 +97,12 @@ pub(crate) enum Exit<'a> {
 }
 
 impl Exit<'_> {
-    /// Whether the look found the process running; a [`Exit::Recheck`] counts as running.
+    /// Whether the look found the process running; a [`Exit::Recheck`] counts as running, a [`Exit::Begun`]
+    /// does not.
     pub(crate) fn liveness(&self) -> crate::identity::Liveness {
         use crate::identity::Liveness;
         match self {
-            Exit::Exited => Liveness::Dead,
+            Exit::Exited | Exit::Begun(_) => Liveness::Dead,
             Exit::Running(_) | Exit::Recheck => Liveness::Alive,
         }
     }

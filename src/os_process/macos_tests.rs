@@ -75,6 +75,7 @@ fn an_unfired_watch_is_a_recheck_only_where_xnu_may_withhold_the_exit() {
         let look = match watch.look(&kernel, pid, unique).expect("look") {
             Exit::Recheck => "Recheck",
             Exit::Running(_) => "Running",
+            Exit::Begun(_) => "Begun",
             Exit::Exited => "Exited",
         };
         assert_eq!(look, want, "pbsi_ppid {ppid}, pbsi_flags {flags:#x}");

@@ -1,18 +1,23 @@
 //! A tree walk's kill of a member whose exit has begun and not finished: the kill is refused, and the member is
 //! waited for as one the kill reached. The member is real, held in its exit by a debugger, which is the test's
-//! thread.
+//! thread. A member that does not let this process wait on it is never taken to have ended.
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read as _, Write as _};
 use std::rc::Rc;
 use std::time::Duration;
 
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows::Win32::System::Threading::{
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+
 use super::fault::set_before_terminate;
 use crate::error::Error;
 use crate::identity::windows_fixture::{drop_se_debug_privilege, has_image, restrict_opens_by_pid};
 use crate::identity::{HostKernel, Liveness, ProcessId};
 use crate::os_process::drive::exited_held;
-use crate::os_process::{kill, open};
+use crate::os_process::{kill, open, OsProcess};
 use crate::test_child::exiting::HeldExit;
 use crate::test_child::{command, held_writer_stdin, windows_more, Console, IDENTITY_READ};
 use crate::test_own_process::{own_process, test_path, Completion};
@@ -34,9 +39,17 @@ const ROWS: [(Surface, bool); 4] = [
     (Surface::Child, false),
 ];
 
-/// A [`ContainMode::TreeWalk`] child, `cmd /c more`, whose `more` is held in its exit. The next walk on this thread
-/// finds every other process of the tree exited once it kills its first descendant, so `more` is the only one its
-/// wait can block on.
+/// What the member is doing when the walk sends its kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtTheKill {
+    Running,
+    InItsExit,
+    Exited,
+}
+
+/// A [`ContainMode::TreeWalk`] child, `cmd /c more`, whose `more` is the member. Unless the member runs, the next
+/// walk on this thread finds every other process of the tree exited once it kills its first descendant, so `more`
+/// is the only one its wait can block on.
 struct Tree {
     // Field order is drop order: the member's exit finishes first.
     held: Rc<RefCell<Option<HeldExit>>>,
@@ -44,6 +57,8 @@ struct Tree {
     /// before this is its own.
     others_ended: Rc<Cell<bool>>,
     member: ProcessId,
+    /// A handle to the member, so that its pid still opens once it has exited.
+    _pin: Rc<Box<dyn OsProcess>>,
     root: crate::Child,
     _stdin: crate::PipeWriter,
     _stdout: crate::PipeReader,
@@ -52,6 +67,12 @@ struct Tree {
 impl Tree {
     /// `kill_right`: whether an open of the member by its identity is granted `PROCESS_TERMINATE`.
     fn with_member_in_its_exit(alone: &Completion, kill_right: bool) -> Tree {
+        let granted = (!kill_right).then_some(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE);
+        Tree::with_member(alone, granted, AtTheKill::InItsExit)
+    }
+
+    /// `granted`: the rights an open of the member by its identity gets (`None`: every right).
+    fn with_member(alone: &Completion, granted: Option<PROCESS_ACCESS_RIGHTS>, at_the_kill: AtTheKill) -> Tree {
         let (stdin, mut writer) = held_writer_stdin();
         let mut cmd = command(Console::Hidden);
         cmd.args([
@@ -77,19 +98,17 @@ impl Tree {
         };
         others.push(id);
 
-        let process = open(member).expect("open the member").expect("the member runs");
-        let held = HeldExit::of(member.pid(), || kill(&*process).expect("kill the member"));
-        if !kill_right {
-            use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+        let process = Rc::new(open(member).expect("open the member").expect("the member runs"));
+        let held = (at_the_kill != AtTheKill::Running)
+            .then(|| HeldExit::of(member.pid(), || kill(&**process).expect("kill the member")));
+        let held = Rc::new(RefCell::new(held));
+        if let Some(granted) = granted {
             drop_se_debug_privilege(alone);
-            restrict_opens_by_pid(
-                member.pid(),
-                (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0,
-            );
+            restrict_opens_by_pid(member.pid(), granted.0);
         }
         assert!(
-            !exited_held(&*process, Some(Duration::ZERO)).expect("look at the member"),
-            "the handle of a process held in its exit is not signalled"
+            !exited_held(&**process, Some(Duration::ZERO)).expect("look at the member"),
+            "the handle of a process that runs or is held in its exit is not signalled"
         );
 
         let others: Vec<_> = others
@@ -97,20 +116,25 @@ impl Tree {
             .map(|id| open(id).expect("open a process of the tree").expect("it runs"))
             .collect();
         let others_ended = Rc::new(Cell::new(false));
-        set_before_terminate({
-            let others_ended = Rc::clone(&others_ended);
-            move || {
+        if at_the_kill != AtTheKill::Running {
+            let (held, process, others_ended) = (Rc::clone(&held), Rc::clone(&process), Rc::clone(&others_ended));
+            set_before_terminate(move || {
                 for other in &others {
                     kill(&**other).expect("end a process of the tree");
                     assert!(exited_held(&**other, None).expect("wait for a process of the tree"));
                 }
                 others_ended.set(true);
-            }
-        });
+                if at_the_kill == AtTheKill::Exited {
+                    drop(held.borrow_mut().take());
+                    assert!(exited_held(&**process, None).expect("wait for the member"));
+                }
+            });
+        }
         Tree {
-            held: Rc::new(RefCell::new(Some(held))),
+            held,
             others_ended,
             member,
+            _pin: process,
             root,
             _stdin: writer,
             _stdout: stdout,
@@ -276,6 +300,136 @@ fn an_async_kill_tree_waits_for_a_member_whose_exit_has_begun() {
         }
     }
 }
+
+// A member this process may not wait on =====
+
+/// `answer` is [`Error::Unassessable`] naming `member`, over the refusal of the wait.
+#[track_caller]
+fn assert_exit_unobserved(answer: Result<(), Error>, member: ProcessId, row: &str) {
+    match &answer {
+        Err(error @ Error::Unassessable { detail, .. }) => {
+            assert!(detail.contains(&format!("pid {}", member.pid())), "{row}: {error:?}");
+            assert_eq!(
+                crate::error::first_os_code(error),
+                Some(ERROR_ACCESS_DENIED.0 as i32),
+                "{row}: {error:?}"
+            );
+        }
+        other => panic!("{row}: a member that cannot be waited on was not reported: {other:?}"),
+    }
+}
+
+/// `kill_tree` through every surface, sync and async, over a member whose opens are granted `granted`, answers that
+/// the member's exit cannot be observed. So does `kill_tree_timeout`, asked only of a member that has begun to exit:
+/// the rest of a running tree may outlast a timeout.
+fn assert_every_kill_tree_says_unobserved(alone: &Completion, granted: PROCESS_ACCESS_RIGHTS, at_the_kill: AtTheKill) {
+    let timeouts: &[Option<Duration>] = match at_the_kill {
+        AtTheKill::Running => &[None],
+        AtTheKill::InItsExit | AtTheKill::Exited => &[None, Some(Duration::ZERO)],
+    };
+    for surface in [Surface::Process, Surface::Child] {
+        for &timeout in timeouts {
+            let row = format!("{surface:?}, {at_the_kill:?}, timeout {timeout:?}");
+            let tree = Tree::with_member(alone, Some(granted), at_the_kill);
+            let foreign = tree.foreign();
+            let answer = match (surface, timeout) {
+                (Surface::Process, None) => foreign.kill_tree(),
+                (Surface::Process, Some(timeout)) => foreign.kill_tree_timeout(timeout),
+                (Surface::Child, None) => tree.root.kill_tree(),
+                (Surface::Child, Some(timeout)) => tree.root.kill_tree_timeout(timeout),
+            };
+            assert_exit_unobserved(answer, tree.member, &row);
+
+            #[cfg(feature = "tokio")]
+            {
+                let tree = Tree::with_member(alone, Some(granted), at_the_kill);
+                let member = tree.member;
+                let answer = awaited_kill_tree(tree, surface, timeout);
+                assert_exit_unobserved(answer, member, &format!("async {row}"));
+            }
+        }
+    }
+}
+
+/// The async twin of a `kill_tree` call over `tree`, driven on this thread, which is the member's debugger.
+#[cfg(feature = "tokio")]
+fn awaited_kill_tree(tree: Tree, surface: Surface, timeout: Option<Duration>) -> Result<(), Error> {
+    let runtime = ::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build the runtime");
+    let foreign = crate::tokio::Process::from(tree.foreign());
+    let Tree {
+        held,
+        _pin,
+        root,
+        _stdin,
+        _stdout,
+        ..
+    } = tree;
+    let root = crate::tokio::Child { inner: root };
+    let answer = runtime.block_on(async {
+        match (surface, timeout) {
+            (Surface::Process, None) => foreign.kill_tree().await,
+            (Surface::Process, Some(timeout)) => foreign.kill_tree_timeout(timeout).await,
+            (Surface::Child, None) => root.kill_tree().await,
+            (Surface::Child, Some(timeout)) => root.kill_tree_timeout(timeout).await,
+        }
+    });
+    drop(held.borrow_mut().take());
+    answer
+}
+
+/// A member that grants the query right alone and whose exit has begun and not finished: its exit code is already
+/// recorded, and `kill_tree` does not take that for the end.
+///
+/// Mutant: the exit code proves the end (the call is `Ok` while the member is still in its exit).
+#[skuld::test]
+fn kill_tree_says_that_the_exit_of_a_query_only_member_cannot_be_observed() {
+    let Some(alone) = own_process(
+        test_path!(kill_tree_says_that_the_exit_of_a_query_only_member_cannot_be_observed),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    assert_every_kill_tree_says_unobserved(&alone, PROCESS_QUERY_LIMITED_INFORMATION, AtTheKill::InItsExit);
+}
+
+/// The same member once its exit has finished: its handle shows nothing that tells the two apart. The pid still opens,
+/// because the test holds a handle to it.
+///
+/// Mutant: the exit code proves the end (the call is `Ok`).
+#[skuld::test]
+fn kill_tree_says_the_same_of_a_query_only_member_whose_exit_has_finished() {
+    let Some(alone) = own_process(
+        test_path!(kill_tree_says_the_same_of_a_query_only_member_whose_exit_has_finished),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    assert_every_kill_tree_says_unobserved(&alone, PROCESS_QUERY_LIMITED_INFORMATION, AtTheKill::Exited);
+}
+
+/// A running member that lets this process kill it and not wait on it: the kill lands, and `kill_tree` does not take
+/// the exit code it left for the end.
+///
+/// Mutant: the exit code proves the end (the call is `Ok`).
+#[skuld::test]
+fn kill_tree_says_that_the_exit_of_a_member_it_killed_and_may_not_wait_on_cannot_be_observed() {
+    let Some(alone) = own_process(
+        test_path!(kill_tree_says_that_the_exit_of_a_member_it_killed_and_may_not_wait_on_cannot_be_observed),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    assert_every_kill_tree_says_unobserved(
+        &alone,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+        AtTheKill::Running,
+    );
+}
+
+// The walk's own answer =====
 
 /// The walk's own answer for a member in its exit, by its identity: reached, its exit begun.
 ///

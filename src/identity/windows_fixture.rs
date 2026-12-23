@@ -258,18 +258,19 @@ impl RestrictedChild {
     fn try_terminate(&self) -> Result<(), String> {
         // SAFETY: `self.handle` is our live, owned, full-access process handle.
         if let Err(e) = unsafe { TerminateProcess(self.handle(), 1) } {
-            if !self.is_running() {
-                return Ok(()); // it exited on its own between our read and the call — fine
+            // Do NOT fall through to the wait for a running child: nothing asked it to exit, so the
+            // wait would park forever. One whose exit has begun is waited for: its exit code does not
+            // say that it has finished, and the fixture's job cannot wait for a child that denies
+            // `SYNCHRONIZE`.
+            if self.is_running() {
+                return Err(format!(
+                    "fixture teardown: TerminateProcess(pid {}) failed: {e}",
+                    self.pid()
+                ));
             }
-            // Do NOT fall through to the wait: nothing asked the child to exit, so the wait
-            // would park forever.
-            return Err(format!(
-                "fixture teardown: TerminateProcess(pid {}) failed: {e}",
-                self.pid()
-            ));
         }
-        // SAFETY: `self.handle` is live and we just asked the child to exit, so this wait is
-        // bounded by that exit.
+        // SAFETY: `self.handle` is live and the child's exit was asked for or has begun, so this wait
+        // is bounded by that exit.
         let waited = unsafe { WaitForSingleObject(self.handle(), INFINITE) };
         if waited != WAIT_OBJECT_0 {
             return Err(format!(

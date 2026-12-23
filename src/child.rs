@@ -595,7 +595,8 @@ impl Child {
     /// member that was killed and reaped, and whose pid was taken again within its own start tick, is
     /// waited for in its successor's place (a documented limit of the by-identity open there). A
     /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
-    /// looked at) is an [`Error::Unassessable`] naming it, returned
+    /// looked at; on Windows, also one that does not let this process wait on it, even when the kill
+    /// landed) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
     /// that only sends. A caller that cannot wait without a bound uses
     /// [`kill_tree_timeout`](Child::kill_tree_timeout).

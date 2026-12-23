@@ -152,6 +152,7 @@ impl<K: Kernel + Send> Waitable for ChildExit<'_, K> {
         self.exit_seen |= exited;
         Ok(match self.child.exited()? {
             Exit::Exited => Step::Done(()),
+            Exit::Begun(refused) => return Err(Error::Io(refused)),
             Exit::Recheck => Step::Recheck,
             Exit::Running(_) if self.unarmed || self.exit_seen => Step::Recheck,
             Exit::Running(_) => Step::Wait(WaitFor::Readable(self.kq.as_fd())),

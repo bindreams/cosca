@@ -71,7 +71,8 @@ impl Process {
     /// own exit had begun before the walk's read may not be seen either: it needs no kill. On Windows
     /// such a member is waited for as a killed one is.
     /// On Linux below 6.9 a member that was killed and reaped, and whose pid was taken again within
-    /// its own start tick, is waited for in its successor's place. A member whose exit cannot be observed is
+    /// its own start tick, is waited for in its successor's place. A member, or the root, whose exit cannot
+    /// be observed (on Windows, one that does not let this process wait on it, even when the kill landed) is
     /// an [`Error::Unassessable`] naming it, returned once the others have been waited for. [`send_kill_tree`](Process::send_kill_tree) only sends.
     /// A caller that cannot wait without a bound uses [`kill_tree_timeout`](Process::kill_tree_timeout).
     pub fn kill_tree(&self) -> Result<(), Error> {

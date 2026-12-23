@@ -9,8 +9,8 @@
 //!   the process's *signaled state* — so it flips to dead the instant the process exits,
 //!   without the object-teardown window that an existence check (`OpenProcess` succeeding)
 //!   would have. Reading the signaled state needs `SYNCHRONIZE`; when only
-//!   `PROCESS_QUERY_LIMITED_INFORMATION` is granted, `GetExitCodeProcess` can still prove an
-//!   exit but not the absence of one.
+//!   `PROCESS_QUERY_LIMITED_INFORMATION` is granted, `GetExitCodeProcess` can still show
+//!   that an exit has begun, but neither that it has finished nor the absence of one.
 //!
 //! An `OpenProcess` failure is classified, never collapsed: `ERROR_INVALID_PARAMETER` is the
 //! OS saying "no such pid" and is the ONLY failure that means absence. Everything else —
@@ -162,7 +162,10 @@ pub(crate) fn terminate_held(kernel: &dyn Kernel, handle: HANDLE, granted: PROCE
         return Termination::Exited;
     }
     let exited = match exit_look(handle, granted.0 & PROCESS_SYNCHRONIZE.0 != 0) {
-        Ok(look) => matches!(look, Look::Exited),
+        Ok(Look::Exited) => true,
+        Ok(Look::Running) => false,
+        // The look has already answered what `exit_stage` would ask.
+        Ok(Look::Begun) => return Termination::Exited,
         // A look that cannot answer shows no exit; the read of whether it has begun still can.
         Err(e) => {
             log::debug!(
@@ -212,6 +215,8 @@ pub(crate) fn exit_stage(
 /// What one look at a process handle found.
 pub(crate) enum Look {
     Exited,
+    /// Its exit has begun. The handle lacks `SYNCHRONIZE`, so it cannot show whether it has finished.
+    Begun,
     Running,
 }
 
@@ -219,9 +224,10 @@ pub(crate) enum Look {
 /// says whether the handle was granted `SYNCHRONIZE`.
 ///
 /// With it, a zero-timeout wait reads the process's signalled state. Without it, only
-/// `GetExitCodeProcess` is left: an exit code other than `STILL_ACTIVE` proves an exit, but
-/// `STILL_ACTIVE` cannot be told from a process that exited with code 259, so a running process
-/// reads as `Err(ERROR_ACCESS_DENIED)`: the look is refused, not answered.
+/// `GetExitCodeProcess` is left. The code is recorded before the exit finishes, so one other than
+/// `STILL_ACTIVE` is [`Look::Begun`], never [`Look::Exited`]. `STILL_ACTIVE` cannot be told from a
+/// process that exited with code 259, so a running process reads as `Err(ERROR_ACCESS_DENIED)`: the
+/// look is refused, not answered.
 pub(crate) fn exit_look(handle: HANDLE, has_synchronize: bool) -> windows::core::Result<Look> {
     if has_synchronize {
         // SAFETY: the caller's live process handle; a zero-timeout wait only reads its state.
@@ -243,7 +249,7 @@ pub(crate) fn exit_look(handle: HANDLE, has_synchronize: bool) -> windows::core:
     // every handle this crate opens holds.
     unsafe { GetExitCodeProcess(handle, &mut code) }?;
     if code != STILL_ACTIVE.0 as u32 {
-        return Ok(Look::Exited);
+        return Ok(Look::Begun);
     }
     Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
         windows::Win32::Foundation::ERROR_ACCESS_DENIED.0,
@@ -540,7 +546,7 @@ pub(super) fn created_at(start: Key) -> Option<SystemTime> {
 
 pub(super) fn is_running(kernel: &dyn super::Kernel, pid: RawPid, start: Key) -> Liveness {
     // `SYNCHRONIZE` is asked for and dropped when refused: `QUERY_LIMITED` alone still rejects a
-    // reused pid and still lets `GetExitCodeProcess` prove an exit.
+    // reused pid and still lets `GetExitCodeProcess` show that an exit has begun.
     let (opened, granted) = open_dropping_refused(pid, &[PROCESS_SYNCHRONIZE]);
     let handle = match opened {
         Opened::Found(h) => h,
@@ -552,7 +558,7 @@ pub(super) fn is_running(kernel: &dyn super::Kernel, pid: RawPid, start: Key) ->
     let verdict = match kernel.creation_token(handle) {
         Ok(t) if t == start => match exit_look(handle, granted.0 & PROCESS_SYNCHRONIZE.0 != 0) {
             Ok(Look::Running) => Liveness::Alive,
-            Ok(Look::Exited) => Liveness::Dead,
+            Ok(Look::Exited | Look::Begun) => Liveness::Dead,
             // A look that never reported on the process: we learned nothing.
             Err(e) => {
                 log::debug!(

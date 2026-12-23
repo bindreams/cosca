@@ -173,10 +173,12 @@ fn open_of_a_denied_identity_is_unassessable_not_none() {
 }
 
 /// A handle with QUERY alone (no `SYNCHRONIZE`) cannot tell a running process from exit code 259:
-/// `is_alive` is `Unknown`, `wait_timeout` is the OS's `ERROR_ACCESS_DENIED`, and an exit proves
-/// itself, so `is_alive` reads `Dead` once the process is terminated.
+/// `is_alive` is `Unknown`, and every wait is the OS's `ERROR_ACCESS_DENIED`. Once the process is
+/// terminated its exit code says that its exit has begun, so `is_alive` reads `Dead`, but not that it
+/// has finished: every wait is still refused.
 ///
-/// Mutant: the refused look reads as `Alive`, as `Dead`, or as `Ok(false)` from `wait_timeout`.
+/// Mutants: the refused look reads as `Alive`, as `Dead`, or as `Ok(false)` from `wait_timeout`; the
+/// exit code proves the end (the waits are `Ok` after the termination).
 #[cfg(windows)]
 #[skuld::test]
 fn a_query_only_handle_is_unknown_while_running_and_dead_after_termination() {
@@ -195,17 +197,96 @@ fn a_query_only_handle_is_unknown_while_running_and_dead_after_termination() {
         .expect("a live process opens");
 
     assert_eq!(p.is_alive(), Liveness::Unknown);
-    let Err(Error::Io(io)) = p.wait_timeout(std::time::Duration::ZERO) else {
-        panic!("a look at a running process without SYNCHRONIZE must be Io");
-    };
-    assert_eq!(
-        io.raw_os_error(),
-        Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32),
-        "{io:?}"
-    );
+    assert_every_wait_is_refused(&p, "running");
 
     child.terminate();
     assert_eq!(p.is_alive(), Liveness::Dead);
+    assert_every_wait_is_refused(&p, "terminated");
+}
+
+/// Every wait for `p`, sync and async, is `Io(ERROR_ACCESS_DENIED)`.
+#[cfg(windows)]
+fn assert_every_wait_is_refused(p: &Process, state: &str) {
+    use std::time::Duration;
+
+    fn assert_refused<T: std::fmt::Debug>(answer: Result<T, Error>, wait: &str) {
+        let Err(Error::Io(io)) = answer else {
+            panic!("{wait}: a wait without SYNCHRONIZE must be Io, got {answer:?}");
+        };
+        assert_eq!(
+            io.raw_os_error(),
+            Some(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32),
+            "{wait}: {io:?}"
+        );
+    }
+
+    assert_refused(p.wait_timeout(Duration::ZERO), &format!("{state}: wait_timeout"));
+    assert_refused(p.wait(), &format!("{state}: wait"));
+    #[cfg(feature = "tokio")]
+    {
+        let runtime = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the runtime");
+        let p = crate::tokio::Process::open(p.id())
+            .expect("QUERY alone opens")
+            .expect("the fixture's handle keeps the process");
+        assert_refused(
+            runtime.block_on(p.wait_timeout(Duration::ZERO)),
+            &format!("{state}: async wait_timeout"),
+        );
+        assert_refused(runtime.block_on(p.wait()), &format!("{state}: async wait"));
+    }
+}
+
+/// `kill_tree` over a root that lets this process kill it and not wait on it: the kill lands, and the
+/// call answers that the root's exit cannot be observed.
+///
+/// Mutant: the exit code proves the end (the call is `Ok`).
+#[cfg(windows)]
+#[skuld::test]
+fn kill_tree_says_that_the_exit_of_a_root_it_may_not_wait_on_cannot_be_observed() {
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(
+            kill_tree_says_that_the_exit_of_a_root_it_may_not_wait_on_cannot_be_observed
+        ),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+
+    let assert_root_unobserved = |answer: Result<(), Error>, call: &str| match &answer {
+        Err(error @ Error::Unassessable { detail, .. }) => {
+            assert!(detail.contains("the root was killed"), "{call}: {error:?}");
+            assert_eq!(
+                crate::error::first_os_code(error),
+                Some(ERROR_ACCESS_DENIED.0 as i32),
+                "{call}: {error:?}"
+            );
+        }
+        other => panic!("{call}: a root that cannot be waited on was not reported: {other:?}"),
+    };
+    let open = |child: &crate::identity::windows_fixture::RestrictedChild| {
+        Process::open_pid(child.pid())
+            .expect("the root opens")
+            .expect("the root runs")
+    };
+
+    let child = crate::identity::windows_fixture::spawn_restricted(&done, PROCESS_QUERY_LIMITED_INFORMATION.0);
+    assert_root_unobserved(open(&child).kill_tree(), "kill_tree");
+
+    #[cfg(feature = "tokio")]
+    {
+        let child = crate::identity::windows_fixture::spawn_restricted(&done, PROCESS_QUERY_LIMITED_INFORMATION.0);
+        let runtime = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the runtime");
+        let root = crate::tokio::Process::from(open(&child));
+        assert_root_unobserved(runtime.block_on(root.kill_tree()), "async kill_tree");
+    }
 }
 
 /// An open by pid keeps the rights the process granted: a process that grants the query right alone

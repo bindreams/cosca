@@ -3,12 +3,13 @@
 //!
 //! Opening asks for `PROCESS_QUERY_LIMITED_INFORMATION` and for `SYNCHRONIZE` and `PROCESS_TERMINATE`,
 //! and drops each of the two that the process refuses. Without `SYNCHRONIZE` a look reads the exit
-//! code, which proves an exit and refuses to prove the absence of one; without `PROCESS_TERMINATE`
-//! a kill of a live process fails with the OS's denial.
+//! code, which shows that an exit has begun, but neither that it has finished nor the absence of one:
+//! every wait fails with `ERROR_ACCESS_DENIED`. Without `PROCESS_TERMINATE` a kill of a live process
+//! fails with the OS's denial.
 
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
 use windows::Win32::System::Threading::{
     PROCESS_ACCESS_RIGHTS, PROCESS_ALL_ACCESS, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
@@ -218,6 +219,9 @@ impl<K: Kernel + Send> OsProcess for WindowsProcess<K> {
     fn exited(&self) -> Result<Exit<'_>, Error> {
         match windows_exit_look(self.raw(), self.has_synchronize()) {
             Ok(Look::Exited) => Ok(Exit::Exited),
+            Ok(Look::Begun) => Ok(Exit::Begun(std::io::Error::from_raw_os_error(
+                ERROR_ACCESS_DENIED.0 as i32,
+            ))),
             // `exit_look` reports a running process only for a handle that can be waited on.
             Ok(Look::Running) => Ok(Exit::Running(WaitFor::Signalled(self.handle.as_handle()))),
             Err(e) => Err(Error::Io(win32_io_error(e))),

@@ -55,7 +55,8 @@ impl Process {
     }
 
     /// Resolve when the process exits. Death-watch: yields `()`, not an `ExitStatus`.
-    /// Non-reaping and signal-free; `Err` only on a watch failure. Dropping the future cancels the
+    /// Non-reaping and signal-free; `Err` only on a watch failure, as for the sync
+    /// [`wait`](crate::Process::wait). Dropping the future cancels the
     /// watch on every platform (the Windows registered wait is unregistered).
     ///
     /// # Runtime

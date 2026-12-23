@@ -627,7 +627,8 @@ impl ProcessId {
     /// `/proc` shows `Z`) or, before 6.9, its `/proc` state. A reused PID (different key) is never
     /// alive.
     /// [`Liveness::Unknown`] when the OS refuses the query, or answers ambiguously — never
-    /// `Dead` on a process we could not assess.
+    /// `Dead` on a process we could not assess. On Windows a process that does not grant
+    /// `SYNCHRONIZE` reads `Dead` once its exit has begun, which can be before it has finished.
     ///
     /// **An exit *edge* can precede that bookkeeping.** On macOS a pipe or socket EOF on the dying
     /// process's own descriptors fires while the kernel is still tearing the process down, before

@@ -285,6 +285,7 @@ impl<P: OsProcess + ?Sized> Waitable for ProcessExit<'_, P> {
     fn look(&mut self) -> Result<Step<'_, ()>, Error> {
         Ok(match self.0.exited()? {
             Exit::Exited => Step::Done(()),
+            Exit::Begun(refused) => return Err(Error::Io(refused)),
             Exit::Running(wait_for) => Step::Wait(wait_for),
             Exit::Recheck => Step::Recheck,
         })

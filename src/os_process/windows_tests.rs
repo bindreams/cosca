@@ -325,9 +325,12 @@ fn assert_access_denied<T: std::fmt::Debug>(result: Result<T, Error>, what: &str
 }
 
 /// QUERY alone: no `SYNCHRONIZE`, so a look reads the exit code. A running process cannot be told
-/// from exit code 259, so the look is refused; an exit proves itself.
+/// from exit code 259, so the look is refused. Any other code says that the exit has begun, not that
+/// it has finished: the look counts as an exit where the question is whether it runs, and a driven look is
+/// refused.
 ///
-/// Mutant: a look without `SYNCHRONIZE` reads `STILL_ACTIVE` as running, or as an exit.
+/// Mutants: a look without `SYNCHRONIZE` reads `STILL_ACTIVE` as running, or as an exit; the exit code
+/// proves the end; `has_exited` is false for a begun exit.
 #[skuld::test]
 fn a_look_without_synchronize_reads_the_exit_code() {
     let Some(done) = crate::test_own_process::own_process(
@@ -348,8 +351,13 @@ fn a_look_without_synchronize_reads_the_exit_code() {
     );
     child.terminate();
     assert!(
-        matches!(p.exited().unwrap(), Exit::Exited),
-        "an exit code proves the exit"
+        matches!(p.exited().unwrap(), Exit::Begun(_)),
+        "an exit code proves only that the exit has begun"
+    );
+    assert!(crate::os_process::has_exited(&*p).unwrap(), "its exit has begun");
+    assert_access_denied(
+        exited_held(&*p, Some(Duration::ZERO)),
+        "a driven look at a terminated process",
     );
 }
 
