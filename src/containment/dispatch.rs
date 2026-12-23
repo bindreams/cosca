@@ -621,14 +621,16 @@ impl TreeState {
 }
 
 /// The calls whose lists still name all of the tree ([`TreeState::listed`]) after a settlement that moved
-/// `prev` to `vouching` and `held`. None does once the tree is `Killed`, or once the settlement left
-/// something they do not name: the root (`root_left`: a walk saw it running, or its own kill failed), a
-/// process that could not be read, or a member not held before. A held member that was killed, is gone or
-/// refused its kill changes nothing.
+/// `prev` to `vouching` and `held`. None does once the tree is `Killed`, or once the kill met something they
+/// do not name: the root left running (`root_left`: a walk saw it running, or its own kill failed), a
+/// process that could not be read, or a member not held before, whether it is left (`held`) or the kill's walk
+/// ended it (`handled`): what else was forked since the lists were made may run too. A held member that was
+/// killed, is gone or refused its kill changes nothing.
 fn listed_after(
     prev: &TreeState,
     vouching: Vouching,
     held: &[crate::containment::treewalk::Left],
+    handled: &[crate::identity::ProcessId],
     root_left: bool,
 ) -> Vec<crate::containment::treewalk::WalkToken> {
     let names_all = match vouching {
@@ -637,7 +639,8 @@ fn listed_after(
             false
         }
         Vouching::Never | Vouching::Unvouched(UnvouchedKind::HeldMembersGone | UnvouchedKind::ExitUnread) => {
-            !root_left && held.iter().all(|member| prev.holds(member.id()))
+            let mut met = held.iter().map(|member| member.id()).chain(handled.iter().copied());
+            !root_left && met.all(|id| prev.holds(id))
         }
     };
     if names_all {
@@ -1424,8 +1427,8 @@ impl TreeKilled {
     /// that found nothing is an empty listing. That holds whichever kill ended or was refused the members
     /// meanwhile, and the other kill's own answer stays an error: it listed nothing while the root ran. The
     /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that had anything
-    /// else (members of a separate `terminate_tree` or of an incomplete walk, a member a kill's walk found
-    /// and was refused, a root that ran on, a process that could not be read) is not vouched: the answer is
+    /// else (members of a separate `terminate_tree` or of an incomplete walk, a member only a kill's walk
+    /// found, a root that ran on, a process that could not be read) is not vouched: the answer is
     /// the held members' own.
     ///
     /// Over a tree whose walk met a process it could not read
@@ -1522,7 +1525,13 @@ impl TreeKilled {
         let after = if listing_clear && root_left.is_none() {
             TreeState::new(Vouching::Killed, Vec::new(), Vec::new())
         } else {
-            let listed = listed_after(state, vouching, &held, root_seen_running || root_left.is_some());
+            let listed = listed_after(
+                state,
+                vouching,
+                &held,
+                &handled,
+                root_seen_running || root_left.is_some(),
+            );
             TreeState::new(vouching, held, listed)
         };
         if gone_root && result.is_ok() && !was_killed && !listing_clear {

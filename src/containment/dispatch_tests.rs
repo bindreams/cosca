@@ -2848,7 +2848,7 @@ fn a_calls_walk_does_not_vouch_for_a_tree_with_a_process_it_did_not_list() {
     // member is not in that list.
     type Between = fn(&TreeKilled, ProcessId, ProcessId, &WalkToken);
     #[rustfmt::skip]
-    let rows: [(&str, Between); 9] = [
+    let rows: [(&str, Between); 12] = [
         ("another call's walk found a member", |killed, listed, new, _| {
             killed.hold(whole_listing(vec![listed, new]), Some(&WalkToken::new()));
             another_kill_settles(killed, &walker(), TreeKillOutcome::NoRoot(ROOT_PID, None), None);
@@ -2885,6 +2885,19 @@ fn a_calls_walk_does_not_vouch_for_a_tree_with_a_process_it_did_not_list() {
         ("a kill's walk was refused a new member", |killed, _, new, _| {
             another_kill_settles(killed, &walker(), report_of_a_walk_refused_by(new), None);
         }),
+        ("a kill's walk from an exiting root killed a new member", |killed, _, new, _| {
+            let report = super::KillReport::from(TreeKillOutcome::RootExiting(ROOT_PID, None)).handling(vec![new]);
+            another_kill_settles(killed, &walker(), report, None);
+        }),
+        ("a kill's walk killed a new member and could not read the root's exit flag", |killed, _, new, _| {
+            let report = super::KillReport::from(TreeKillOutcome::ExitUnread(unnamed_left())).handling(vec![new]);
+            another_kill_settles(killed, &walker(), report, None);
+        }),
+        ("a kill's walk killed a new member and was refused a listed one", |killed, listed, new, _| {
+            let left = Unkilled { members: vec![refused_member(listed)], root: None, process_unread: false };
+            let report = super::KillReport::from(TreeKillOutcome::Ran(Err(left))).handling(vec![listed, new]);
+            another_kill_settles(killed, &walker(), report, None);
+        }),
         ("a kill's walk could not read a process", |killed, _, _, _| {
             let left = Unkilled { members: vec![member_left(8).into()], root: None, process_unread: true };
             another_kill_settles(killed, &walker(), TreeKillOutcome::Ran(Err(left)), None);
@@ -2914,6 +2927,36 @@ fn a_calls_walk_does_not_vouch_for_a_tree_with_a_process_it_did_not_list() {
         }
     }
     assert!(vouched.is_empty(), "each is `Unassessable`: {vouched:?}");
+}
+
+/// A kill whose walk met only members that the call's walk had listed takes nothing from the call's list,
+/// whatever the kill came to.
+///
+/// Mutant: any member that a kill's walk tried makes the settlement forget whose lists name the members.
+#[skuld::test]
+fn a_calls_walk_vouches_for_the_tree_after_another_kills_walk_met_only_members_it_listed() {
+    use super::{TreeKillOutcome, TreeKilled};
+    for outcome in [
+        TreeKillOutcome::RootExiting(ROOT_PID, None),
+        TreeKillOutcome::ExitUnread(unnamed_left()),
+    ] {
+        let row = format!("{outcome:?}");
+        let (member, stdin, id) = crate::test_child::over_fake::live_member();
+        let call = crate::containment::treewalk::WalkToken::new();
+        let killed = TreeKilled::default();
+        killed.hold(whole_listing(vec![id]), Some(&call));
+
+        let report = super::KillReport::from(outcome).handling(vec![id]);
+        another_kill_settles(&killed, &walker(), report, None);
+        let swept = swept_by(&killed, &call);
+
+        drop(stdin);
+        member.wait().expect("reap the member");
+        swept
+            .answer
+            .unwrap_or_else(|left| panic!("{row}: the call's own walk listed every member: {left:?}"));
+        assert_eq!(standing(&killed), Standing::Killed, "{row}");
+    }
 }
 
 /// The root refused its own kill beside a member that refused too. Once both are gone, the call's list,
