@@ -509,6 +509,110 @@ fn converge_re_verifies_a_member_through_its_kernel() {
     );
 }
 
+/// What a `SIGTERM` pass over the group a live child leads says of it, and whether it was probed, where each probe is
+/// refused and the read of the child's `stat` at the re-verify, the fourth, answers `re_verify`; `root` has the group.
+#[cfg(target_os = "linux")]
+fn pass_re_verifying(
+    re_verify: impl FnOnce(u32) -> Result<Vec<u8>, i32>,
+    root: crate::signal::RootState,
+) -> (u32, Result<GroupState, ListingFailure>, bool) {
+    use crate::send_log::{Capture, GroupStep};
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let answer = re_verify(pid);
+    let kernel = crate::identity::ticks_host(pid).on_read_after(
+        &format!("{pid}/stat"),
+        3,
+        answer.as_deref().map_err(|errno| *errno),
+    );
+    let root = std::cell::Cell::new(Some(root));
+    let root = crate::test_support::stated_root::StatedRoot::with_state(std::process::id(), || {
+        root.take().expect("the root is checked once")
+    });
+    let _refusing = crate::containment::unix::fault::refuse_probes();
+    let sends = Capture::start();
+    let state = super::converge(
+        &kernel,
+        pid as i32,
+        Signal::SIGTERM,
+        TO_THE_GROUP,
+        Some(&root),
+        &mut crate::containment::unix::KillReach::default(),
+    );
+    let probed = sends
+        .group_steps_with_probes()
+        .iter()
+        .any(|step| matches!(step, GroupStep::Member(..)));
+    (pid, state, probed)
+}
+
+/// The words of the one member `state` could not assess, `pid`, and whether its error has a cause.
+#[cfg(target_os = "linux")]
+fn one_unassessed(state: &Result<GroupState, ListingFailure>, pid: u32) -> (String, bool) {
+    use std::error::Error as _;
+    let Ok(GroupState::Unassessed { members }) = state else {
+        panic!("got {state:?}");
+    };
+    assert_eq!(members.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [pid]);
+    (members[0].1.to_string(), members[0].1.source().is_some())
+}
+
+/// A member whose re-verify cannot say is not probed, and its error says so: that its identity could not be
+/// re-verified, with no cause below it. One warn tells it.
+///
+/// Mutant: the member's error is the failed open's own.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_that_cannot_be_re_verified_is_not_probed_and_its_error_says_so() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+
+    let (pid, state, probed) = pass_re_verifying(|_| Err(libc::EACCES), crate::signal::RootState::Unreaped);
+
+    let (said, caused) = one_unassessed(&state, pid);
+    assert!(
+        said.contains("its identity could not be re-verified (access denied?), so it was not probed"),
+        "{said}"
+    );
+    assert!(!caused, "{state:?}");
+    assert!(!probed, "{state:?}");
+    assert_eq!(
+        crate::log_capture::levels_since(mark, &format!("pid {pid} could not be re-verified")),
+        [log::Level::Warn]
+    );
+}
+
+/// The root's check comes before a member's re-verify: where both fail, the member's error is the check's.
+///
+/// Mutant: the member is re-verified first.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_probe_that_the_roots_check_stops_says_so_whatever_the_re_verify_would_say() {
+    let (pid, state, probed) = pass_re_verifying(|_| Err(libc::EACCES), crate::signal::RootState::Reaped);
+
+    let (said, _) = one_unassessed(&state, pid);
+    assert!(said.contains("so it is not probed"), "{said}");
+    assert!(!said.contains("re-verified"), "{said}");
+    assert!(!probed, "{state:?}");
+}
+
+/// A member whose pid holds another process at the re-verify is gone: it is not probed, and is no survivor.
+///
+/// Mutant: whatever holds the pid is probed.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_whose_pid_has_a_new_owner_at_the_re_verify_is_not_probed() {
+    let (_, state, probed) = pass_re_verifying(
+        |pid| Ok(crate::test_child::stat_of_a_new_owner(pid)),
+        crate::signal::RootState::Unreaped,
+    );
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+    assert!(!probed, "the pid's new owner was probed");
+}
+
 /// A member the kernel shows as another process (its pid's new owner) is not alive, so the pass
 /// attempts nothing on it: the root is not even checked. The new owner shows from the third read of
 /// the `stat`: after the scan's and the identity's. Mutant: "the liveness look reads through
