@@ -863,6 +863,7 @@ fn a_tree_shutdown_over_a_walk_not_made_looks_at_the_root_again_only_if_the_grac
             Listing {
                 members: vec![id],
                 unread: false,
+                root_ran: true,
             },
             None,
         );
