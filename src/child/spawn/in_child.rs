@@ -3,8 +3,9 @@
 //! Each module that needs a step adds it here instead of registering a hook of its own. The steps run
 //! in a fixed order, whatever order they were added in:
 //!
-//! 1. macOS, a start-suspended spawn only: the move of the status channel, which reads the child's unique id
-//!    and sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate;
+//! 1. macOS, on the fork-exec core: the move of the status channel, which reads the child's unique id and
+//!    sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate. Nothing may
+//!    exec before it: until the id has come, the parent knows the child by what an exec changes;
 //! 2. on the fork-exec core: the `dup2`s of stdio (0 to 2);
 //! 3. enter the child's directory (`raw_executable()`; see `child::spawn::enter_in_child`; on the core
 //!    the directory of `current_dir` too);

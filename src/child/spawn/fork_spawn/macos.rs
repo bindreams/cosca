@@ -1,17 +1,20 @@
-//! macOS's start on the fork-exec core ([`fork_exec`](crate::child::spawn::fork_exec)): the start-suspended
-//! spawn.
+//! macOS's start on the fork-exec core ([`fork_exec`](crate::child::spawn::fork_exec)), of any [`Program`].
 //!
 //! The child is forked [`CloneKind::Plain`] by libc's `fork`, so it runs beside this process, which may hold
 //! no `spawn_lock` while it waits for it. Its first step ([`MoveStep`]) reads its own unique id and sends it
 //! over the gate, then moves the status channel onto a pipe only it can write to and sends the new read end,
 //! with one more byte. The parent, once [`clone_child`] has released the lock, waits for that message or the
-//! child's exit ([`await_move`]), and then for the moved channel's end, which only the exec (a
-//! `posix_spawn(SETEXEC | START_SUSPENDED)`, [`Program::exec`]) or the child's exit closes ([`ExecWait`]).
+//! child's exit ([`await_move`]), and then for the moved channel's end, which only the exec or the child's exit
+//! closes ([`ExecWait`]). The exec ([`Program::exec`]) is an `execve`, after which the program runs, or a
+//! start-suspended program's `posix_spawn(SETEXEC | START_SUSPENDED)`, which stops it before its first
+//! instruction. The start does not ask which: with the child's id in hand, a channel it cannot read through to
+//! its end fails the start of either as one that may have started, and the child is ended.
 //!
 //! The id is in hand once the message's first eight bytes are, whatever the child did after it sent them. A
 //! child whose id came is in a box ([`ArmedChild::adopt`]) and torn down through it; if its program may have
 //! started, its tree is killed too ([`Prepared::tree_to_kill`]). One whose id never came is
-//! given up ([`leave_child_without_id`]): nothing shows that its pid still names it.
+//! given up ([`leave_child_without_id`]): nothing shows that its pid still names it. An elevation front that may
+//! have started its program is sent nothing on either way.
 //!
 //! The kqueues of the box and the gate are made before the fork, and this process reads its own unique id
 //! ([`own_id`]): a refusal of any of them fails the spawn with no child. The wait for the message tells the
@@ -37,6 +40,8 @@ use crate::child::spawn::{
     Diagnosis, IdentityCheckError, SpawnFailure, SpawnLockGuard, TreeSweep, Unidentified,
 };
 use crate::containment::Prepared;
+use crate::elevation::front::TrackedKind;
+use crate::elevation::ElevationReport;
 use crate::error::{io_context, Error, Failures};
 use crate::identity::{Kernel, ProcessId, RawPid, Resolved, SpawnKernel, UnknownCause};
 use crate::os_process::fork::{CloneKind, ForkFn};
@@ -137,9 +142,7 @@ pub(in crate::child::spawn) fn own_id(kernel: &dyn Kernel) -> Result<u64, Error>
         Err(failure) => failure.into(),
     };
     Err(Error::Unassessable {
-        detail: "this process could not read its own unique id, which a start-suspended child must do; no child was \
-                 started"
-            .into(),
+        detail: "this process could not read its own unique id, which a macOS spawn needs; no child was started".into(),
         source: Some(Error::io_cause(cause)),
     })
 }
@@ -151,35 +154,43 @@ pub(in crate::child::spawn) struct Started {
     pub(in crate::child::spawn) unique: u64,
 }
 
-/// Spawns `program`, which must be start-suspended ([`Program::start_suspended`]), after `steps`, under `lock`
-/// ([`clone_child`] releases it). Returns once the child has reached its exec, stopped there, with `prepared`
-/// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program
-/// has its tree swept ([`Prepared::tree_to_kill`]), or with no id its marker's holders alone. `own` is this
-/// process's unique id ([`own_id`]).
-pub(in crate::child::spawn) fn start_suspended(
+/// What a failed spawn does with the child it made.
+pub(in crate::child::spawn) struct OnFailure {
+    /// The spawn's: when the wait for a child it killed warns, and what an `Unreaped` it hands back does.
+    pub(in crate::child::spawn) policy: SpawnPolicy,
+    /// What the spawn's elevation achieved, for the child's box: a front is sent nothing.
+    pub(in crate::child::spawn) elevation: Option<ElevationReport>,
+}
+
+/// Spawns `program` after `steps`, under `lock` ([`clone_child`] releases it). Returns once the child has made
+/// its exec, with `prepared` back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may
+/// have started its program has its tree swept ([`Prepared::tree_to_kill`]), or with no id its marker's holders
+/// alone, unless it is an elevation front, which is sent nothing. `own` is this process's unique id ([`own_id`]).
+pub(in crate::child::spawn) fn start(
     program: &Program,
     steps: InChild,
     prepared: Prepared,
     kernel: SpawnKernel,
     own: u64,
-    policy: SpawnPolicy,
+    on_failure: OnFailure,
     lock: SpawnLockGuard,
 ) -> Result<(Started, Prepared), SpawnFailure> {
-    start_suspended_via(fork_libc, program, steps, prepared, kernel, own, policy, lock)
+    start_via(fork_libc, program, steps, prepared, kernel, own, on_failure, lock)
 }
 
-/// [`start_suspended`] with the fork `fork`, which a test replaces.
-#[allow(clippy::too_many_arguments, reason = "what `start_suspended` takes, and the fork")]
-pub(in crate::child::spawn) fn start_suspended_via(
+/// [`start`] with the fork `fork`, which a test replaces.
+#[allow(clippy::too_many_arguments, reason = "what `start` takes, and the fork")]
+pub(in crate::child::spawn) fn start_via(
     fork: ForkFn,
     program: &Program,
     mut steps: InChild,
     prepared: Prepared,
     kernel: SpawnKernel,
     own: u64,
-    policy: SpawnPolicy,
+    on_failure: OnFailure,
     lock: SpawnLockGuard,
 ) -> Result<(Started, Prepared), SpawnFailure> {
+    let OnFailure { policy, elevation } = on_failure;
     let made = ChildKqueues::new(&*kernel).and_then(|kqueues| Ok((kqueues, gate_pair().map_err(Error::Io)?)));
     let (kqueues, gate) = match made {
         Ok((kqueues, (gate, childs_gate))) => {
@@ -200,15 +211,18 @@ pub(in crate::child::spawn) fn start_suspended_via(
     };
     let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
     let pid = child.pid.unsigned_abs();
+    let front = TrackedKind::of(elevation.as_ref()).front();
+    // A child with no id that may have started its program.
+    let unidentified = |prepared: Prepared| match front {
+        Some(front) => Unidentified::BehindFront(front),
+        None => Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
+    };
     let armed = match kqueues.arm(kernel, pid) {
         Ok(armed) => armed,
         // A broken contract of `arm`, which has asserted.
-        Err(e) => {
-            let left = Unidentified::MayHaveStarted {
-                holders: prepared.marker_holders(),
-            };
-            return Err(leave_child_without_id(pid, e, left, policy));
-        }
+        Err(e) => return Err(leave_child_without_id(pid, e, unidentified(prepared), policy)),
     };
     let mut reader = GateReader::new(gate.as_fd(), MESSAGE_LEN);
     let outcome = await_move(&mut reader, &mut status, &mut ArmedEdge { armed: &armed, own });
@@ -220,7 +234,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
     );
     let why = match (outcome, unique) {
         (MoveOutcome::Moved, Some(unique)) => {
-            let owned = adopt(armed, unique);
+            let owned = adopt(armed, unique, elevation);
             return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
                 Ok(Ok(Execed::Started)) => Ok((Started { pid, owned, unique }, prepared)),
                 Ok(Err(cause)) => Err(not_started(owned, cause, policy)),
@@ -254,13 +268,13 @@ pub(in crate::child::spawn) fn start_suspended_via(
             );
             let cause = ended(pid, status.progress());
             if let Some(unique) = unique {
-                let owned = adopt(armed, unique);
+                let owned = adopt(armed, unique, elevation);
                 return Err(not_started(owned, cause, policy));
             }
             return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
         }
         (MoveOutcome::Failed(why), Some(unique)) => {
-            let owned = adopt(armed, unique);
+            let owned = adopt(armed, unique, elevation);
             return Err(swept_and_torn_down(
                 owned,
                 pid,
@@ -275,15 +289,12 @@ pub(in crate::child::spawn) fn start_suspended_via(
         // Asserted above.
         (MoveOutcome::Moved, None) => MoveFailed::Unknown(io::Error::other("it came without the child's unique id")),
     };
-    let left = Unidentified::MayHaveStarted {
-        holders: prepared.marker_holders(),
-    };
-    Err(leave_child_without_id(pid, why.error(), left, policy))
+    Err(leave_child_without_id(pid, why.error(), unidentified(prepared), policy))
 }
 
-/// The box of the child `armed` watches, whose unique id is `unique`.
-fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
-    OwnedChild::new(Box::new(armed.adopt(unique)), None)
+/// The box of the child `armed` watches, whose unique id is `unique`, launched as `elevation` says.
+fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64, elevation: Option<ElevationReport>) -> OwnedChild {
+    OwnedChild::new(Box::new(armed.adopt(unique)), elevation)
 }
 
 /// What becomes of the child `pid`, in `owned`, whose identity check came to `check`, not to `Found`. A
@@ -370,7 +381,7 @@ pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
 }
 
 /// What failed for a child whose moved channel turned unreadable ([`Execed::Garbled`]).
-pub(super) const GARBLED: &str = "reading the start-suspended child's moved status channel";
+pub(super) const GARBLED: &str = "reading the child's moved status channel";
 
 /// The kind of the failure record of a failed `step`: each of the move's calls has its own.
 pub(super) fn step_kind(step: Step) -> u8 {

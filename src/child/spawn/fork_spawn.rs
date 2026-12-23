@@ -25,11 +25,12 @@ pub(super) use platform::keep_or_tear_down;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "macos")]
-pub(super) use platform::{own_id, start_suspended, MoveStep, StartCall};
+pub(super) use platform::{own_id, MoveStep, StartCall};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{prepare_hold, start_held_via, start_via};
+pub(super) use platform::{start, OnFailure};
 #[cfg(target_os = "linux")]
-pub(super) use platform::{start, Held, OnFailure, Started};
+pub(super) use platform::{Held, Started};
 
 /// The kind of step failure the child reports: an in-child step failed, with this errno.
 pub(crate) const KIND_STEP: u8 = 1;

@@ -379,7 +379,7 @@ fn spawn_reported<S: Start>(
     // path outside cosca's own spawn functions) that no local code can close. It is let go in between
     // only for a spawn that has no marker.
     //
-    // A start-suspended child is made by the fork-exec core (`fork_spawn::start_suspended`), which builds
+    // A start-suspended child is made by the fork-exec core (`fork_spawn::start`), which builds
     // its box from the unique id the child sends before its moved channel; any other through std, whose
     // child reports its id before `exec`.
     #[cfg(target_os = "macos")]
@@ -417,7 +417,11 @@ fn spawn_reported<S: Start>(
                 prepared.warn_if_unmarked();
                 guard = spawn_lock();
             }
-            let (child, prepared) = fork_spawn::start_suspended(&program, steps, prepared, kernel, own, policy, guard)?;
+            let on_failure = fork_spawn::OnFailure {
+                policy,
+                elevation: None,
+            };
+            let (child, prepared) = fork_spawn::start(&program, steps, prepared, kernel, own, on_failure, guard)?;
             #[cfg(test)]
             fault::run_at(fault::SpawnPoint::BeforeAdopt, child.pid);
             (prepared, child.pid, child.owned, child.unique, parent_ends)
