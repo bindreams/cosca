@@ -6,6 +6,7 @@ use super::proc_view::{proc_view_with, ProcView};
 use crate::identity::{Existence, Liveness, ProcessId, Resolved};
 use crate::test_child::fixture_path;
 use crate::test_child::namespaces as ns;
+use crate::test_child::pid_reuse::{in_fresh_pid_ns, reuse};
 use crate::test_child::Console;
 use crate::test_groups::{namespaces, pidfd_group_signal, Group};
 
@@ -95,3 +96,28 @@ fn fixture_outer_procfs_inner() {
     drop(spawned);
     teardown.assert_killed();
 }
+
+/// What the fakes state of a pid that changes holder during a `stat` read: the `stat` opened of a process
+/// that is then reaped answers `ESRCH`, though another process has its number, and `kill(pid, 0)` answers
+/// for that one.
+fn a_stat_opened_before_the_pid_was_reused_answers_esrch_body() {
+    use std::io::Read as _;
+
+    let mut first = crate::test_child::blocker().into_inner();
+    let pid = first.id();
+    let mut stat = std::fs::File::open(format!("/proc/{pid}/stat")).expect("open the child's stat");
+    first.kill().expect("kill the child");
+    first.wait().expect("reap the child");
+    let _reuser = reuse(pid);
+
+    let read = stat.read_to_end(&mut Vec::new()).map_err(|e| e.raw_os_error());
+    assert_eq!(read, Err(Some(libc::ESRCH)));
+    let target = rustix::process::Pid::from_raw(pid as i32).expect("a child's pid is nonzero");
+    assert_eq!(rustix::process::test_kill_process(target), Ok(()));
+}
+in_fresh_pid_ns!(
+    namespaces_a_stat_opened_before_the_pid_was_reused_answers_esrch,
+    fixture_reused_stat_driver,
+    fixture_reused_stat_init,
+    a_stat_opened_before_the_pid_was_reused_answers_esrch_body
+);

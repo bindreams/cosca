@@ -6,7 +6,7 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use rustix::io::Errno;
-use rustix::process::{getpid, pidfd_open, PidfdFlags};
+use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
 
 use super::open_verified_error_with;
 use crate::error::Error;
@@ -491,6 +491,32 @@ fn open_verified_is_unassessable_when_the_success_paths_exists_is_unknown() {
         UNASSESSABLE,
         mark,
     );
+}
+
+/// A process whose pid another process took while its `stat` was read (`ESRCH` while `kill(pid, 0)`
+/// finds a task) is gone, whether `pidfd_open` took the pid or refused it.
+///
+/// Mutant: a replaced holder is `Unknown` to a reader that knows the process (`Unassessable`).
+#[skuld::test]
+fn open_of_a_process_whose_pid_was_taken_during_the_read_is_none() {
+    let id = fabricated_id();
+    let pid = id.pid();
+    let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).expect("pidfd_open of this process");
+    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
+    let replaced = || {
+        FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{pid}/stat"), Err(libc::ESRCH))
+            .on_signal_probe(Pid::from_raw(pid as i32).expect("a positive pid"), Ok(()))
+    };
+    let took = replaced()
+        .on_pidfd_open(pid, Ok(pidfd))
+        .on_read(&fdinfo, Ok(&fdinfo_naming(i64::from(pid))));
+    let refused = replaced().on_pidfd_open(pid, Err(Errno::INVAL));
+    for (name, kernel) in [("took", took), ("refused", refused)] {
+        let result = open_verified_error_with(&kernel, id);
+        assert!(matches!(result, Ok(None)), "pidfd_open {name}: got {result:?}");
+    }
 }
 
 /// The success path's existence read that fails with a cause (`EIO`) carries it: the error's chain

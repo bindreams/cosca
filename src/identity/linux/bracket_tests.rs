@@ -79,6 +79,24 @@ fn a_stat_that_cannot_be_read_is_gone_only_when_kill_says_esrch() {
     }
 }
 
+/// A `stat` read that saw another process take the pid is the id's `Gone`, as a lost proof is.
+///
+/// Mutant: a replaced holder is `Unknown` to a reader that knows the process.
+#[skuld::test]
+fn a_pidfs_ids_stat_read_that_saw_the_pid_taken_is_gone() {
+    let (fd, _writer) = pidfd();
+    let kernel = FakeKernel::over(&HostKernel)
+        .same_view()
+        .on_read(STAT, Err(libc::ESRCH))
+        .on_pidfd_open(PID, Ok(fd))
+        .on_pidfs_ino(PID, Ok(Some(100)))
+        .on_pidfs_ino_after_read(PID, STAT, Ok(Some(101)))
+        .on_signal_probe(Pid::from_raw(PID as i32).unwrap(), Ok(()));
+    let (read, _) = ProcessId::of_stat_with(&kernel, PID);
+    assert!(matches!(read, Resolved::Gone), "{read:?}");
+    assert_eq!(id(100).created_at_with(&kernel), None);
+}
+
 /// A `Pidfs` id is the pidfd's inode: nothing off Windows orders by the start time, so a `stat`
 /// without one still gives the process, and its ppid. A `Ticks` id is the start time, which a `stat`
 /// without one does not give: `Unknown`, not a start of zero.

@@ -2,15 +2,15 @@
 //! answers. The rows state the answers; a `FakeKernel::new()` panics on a `/proc` read it has no row
 //! for, so a row that must not read `/proc` fails when it does.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 
 use rustix::io::Errno;
-use rustix::process::PidfdFlags;
+use rustix::process::{Pid, PidfdFlags};
 
 use super::kernel::{Kernel as _, PIDFD_THREAD};
 use crate::error::Error;
 use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads, Task};
-use crate::identity::{FakeKernel, HostKernel, Key, Liveness, ProcessId, Resolved, UnknownCause};
+use crate::identity::{ticks_host, FakeKernel, HostKernel, Key, Liveness, ProcessId, Resolved, UnknownCause};
 
 const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
@@ -176,6 +176,47 @@ fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
             );
         }
     }
+}
+
+/// A ticks host on which `PID` is taken by another process while its `stat` is first read: that read
+/// fails with `ESRCH` while `kill(pid, 0)` finds a task, and each later read shows the new holder's.
+fn replaced_during_the_first_stat_read() -> FakeKernel<'static> {
+    ticks_host(PID)
+        .same_view()
+        .on_read(STAT, Err(libc::ESRCH))
+        .on_read_after(STAT, 1, Ok(&stat_fixture("S", 778)))
+        .on_signal_probe(Pid::from_raw(PID as i32).expect("a positive pid"), Ok(()))
+}
+
+/// A `stat` read that saw the pid change holder says nothing of who holds the pid now, so the pid is
+/// read again from its open, and the id is the new holder's.
+///
+/// Mutant: `labelled_stat` answers a replaced holder as `Unknown`.
+#[skuld::test]
+fn a_pid_whose_holder_is_replaced_during_the_stat_read_is_read_again() {
+    for (name, kernel, got, _) in each_on_its_own(replaced_during_the_first_stat_read) {
+        match got {
+            Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(778), "{name}"),
+            other => panic!("{name}: got {other:?}"),
+        }
+        assert_eq!(kernel.reads_of(STAT), 2, "{name}: the stat is read again");
+    }
+}
+
+/// The process a held pidfd names had the pid before the read, so a pid that changed holder during it
+/// is the process's `Gone`, from the one read.
+///
+/// Mutant: a replaced holder is `Unknown` to a reader that knows the process.
+#[skuld::test]
+fn a_held_pidfds_process_whose_pid_was_taken_is_gone() {
+    let kernel = replaced_during_the_first_stat_read();
+    let target = Pid::from_raw(PID as i32).expect("a positive pid");
+    let held = kernel
+        .pidfd_open(target, PidfdFlags::empty())
+        .expect("the stand-in pidfd");
+    let (got, _) = ProcessId::of_held_with(&kernel, PID, held.as_fd());
+    assert!(matches!(got, Resolved::Gone), "got {got:?}");
+    assert_eq!(kernel.reads_of(STAT), 1);
 }
 
 /// The key `of_process_with` reads for `PID`, or `None` when it is `Gone`.
