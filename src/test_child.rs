@@ -1057,7 +1057,7 @@ mod bounded;
     not(target_os = "macos"),
     allow(unused_imports, reason = "only the macOS tracer fixtures use it so far")
 )]
-pub(crate) use bounded::{run_fixture_output_within, step, watchdog};
+pub(crate) use bounded::{run_fixture_output_within, step};
 #[cfg(unix)]
 mod scratch;
 #[cfg(unix)]

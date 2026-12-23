@@ -1,11 +1,11 @@
 //! Re-exec fixtures that block on something outside the library (a traced child, a kernel wait)
-//! get failure bounds: the driver's wait for the fixture, and the fixture's own watchdog. Both are
-//! bounds on an external event, never a synchronisation: a passing fixture exits long before.
+//! are bounded by the driver's wait for them. That is a failure bound on an external event, never a
+//! synchronisation: a passing fixture exits long before.
 
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Child, Output};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,37 +83,10 @@ fn output_within(mut child: Child, bound: Duration) -> Result<Output, Output> {
     }
 }
 
-/// Ends the watchdog when dropped.
-pub(crate) struct Watchdog(#[allow(dead_code, reason = "dropping the sender ends the watchdog")] Sender<()>);
-
-/// In a fixture: if it is still running after `bound`, name the step it is in ([`step`]) on the
-/// stderr and abort, so the driver's assertion shows where it hung.
-pub(crate) fn watchdog(name: &'static str, bound: Duration) -> Watchdog {
-    let (tx, rx) = channel::<()>();
-    std::thread::spawn(move || {
-        if rx.recv_timeout(bound) == Err(RecvTimeoutError::Timeout) {
-            // `writeln!`, not `eprintln!`: a failed write must not panic before the abort.
-            _ = writeln!(
-                std::io::stderr(),
-                "WATCHDOG: {name} still running after {bound:?}; last step: {}",
-                step_name()
-            );
-            std::process::abort();
-        }
-    });
-    Watchdog(tx)
-}
-
-static STEP: std::sync::Mutex<&'static str> = std::sync::Mutex::new("start");
-
-/// Record the step a fixture has reached, for the [`watchdog`].
-pub(crate) fn step(name: &'static str) {
+/// In a fixture: writes the step reached to stderr, so a fixture killed at
+/// [`run_fixture_output_within`]'s bound shows where it hung.
+pub(crate) fn step(name: &str) {
     _ = writeln!(std::io::stderr(), "step: {name}");
-    *STEP.lock().unwrap_or_else(|e| e.into_inner()) = name;
-}
-
-fn step_name() -> &'static str {
-    *STEP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
