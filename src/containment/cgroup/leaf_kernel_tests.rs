@@ -5,7 +5,7 @@
 
 use super::{CgroupLeaf, Unsignalled};
 use crate::child::owned::owned_tests::teardown::held_owned_blocker;
-use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, kill_record, pidfd_of};
+use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, kill_record, pidfd_of, FakeLeaf};
 use crate::containment::cgroup::{fault, NotPlaced, PlacedAtRemoval, Subtree, Swept};
 use crate::containment::mechanism::Contains;
 use crate::error::ChildFate;
@@ -41,6 +41,34 @@ fn a_leaf_records_its_fronts_place_through_the_kernel_it_was_given() {
     leaf.record_watched_place();
 
     assert_eq!(leaf.placed_for_test().of(STATED), Some(false));
+}
+
+/// A front whose path is the leaf's, or under it, is recorded inside while the leaf is there. Once another party has
+/// removed the leaf, that path is a live cgroup made in its place, and the front is recorded outside.
+///
+/// Mutant: the leaf hands its place's read no directory to look at.
+#[skuld::test]
+fn a_front_in_a_live_cgroup_at_a_removed_leafs_path_is_recorded_outside() {
+    for path in ["/leaf", "/leaf/sub"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").expect("state the leaf live");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(&format!("{STATED}/cgroup"), Ok(format!("0::{path}\n").as_bytes()));
+        let mut leaf = leaf_over(kernel, dir.path());
+        leaf.watch_front(STATED);
+
+        leaf.record_watched_place();
+        assert_eq!(leaf.placed_for_test().of(STATED), Some(true), "{path}, the leaf there");
+
+        FakeLeaf::remove(dir.path());
+        leaf.record_watched_place();
+        assert_eq!(
+            leaf.placed_for_test().of(STATED),
+            Some(false),
+            "{path}, the leaf removed"
+        );
+    }
 }
 
 /// A leaf pins the members it lists through the kernel its spawn started with: the row refuses the

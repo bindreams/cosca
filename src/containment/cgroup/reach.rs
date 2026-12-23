@@ -83,32 +83,22 @@ impl ProcPlace {
     }
 }
 
-/// Whether `/proc/<pid>/cgroup` names `leaf_path` (a unified-hierarchy path) or a cgroup under it
-/// (see [`names_leaf`]), for a leaf not known to be gone: `other_id` says the task's pidfd gave a cgroup
-/// id other than the leaf's, and `recorded` answers for the leaf's own path with ` (deleted)` after it.
-/// Fails as [`proc_place`] does.
-pub(crate) fn proc_names(
-    kernel: &dyn crate::identity::Kernel,
-    leaf_path: &str,
-    pid: u32,
-    recorded: impl FnOnce() -> Option<bool>,
-    other_id: bool,
-) -> Result<ProcPlace, Error> {
-    proc_place(kernel, pid, |path| {
-        names_leaf(path, leaf_path, false, other_id, recorded)
-    })
-}
-
-/// The place `inside` finds for the cgroup path `/proc/<pid>/cgroup` names (its `0::` line).
+/// Whether `/proc/<pid>/cgroup` (its `0::` line) names `leaf_path` (a unified-hierarchy path) or a cgroup
+/// under it (see [`names_leaf`]). `dir` is the leaf's directory, which says whether the leaf is gone;
+/// without one, the leaf is taken to be there. `other_id` says the task's pidfd gave a cgroup id other than
+/// the leaf's, and `recorded` answers for the leaf's own path with ` (deleted)` after it.
 ///
 /// Reads `pid`'s cgroup through `kernel`. A pid `/proc` does not show is [`ProcPlace::Hidden`]. A
 /// refusal is an [`Error::Unsupported`](crate::error::Error::Unsupported); a pid that exited fails with
 /// the read's own error; any other failure is an [`Error::Io`](crate::error::Error::Io) of the
 /// [`Unreadable`](crate::identity::pid_file::Unreadable), which names the pid and its file.
-fn proc_place(
+pub(crate) fn proc_names(
     kernel: &dyn crate::identity::Kernel,
+    leaf_path: &str,
+    dir: Option<BorrowedFd<'_>>,
     pid: u32,
-    inside: impl FnOnce(&str) -> io::Result<bool>,
+    recorded: impl FnOnce() -> Option<bool>,
+    other_id: bool,
 ) -> Result<ProcPlace, Error> {
     use crate::identity::pid_file::ReadOutcome;
 
@@ -122,16 +112,48 @@ fn proc_place(
         }
         crate::identity::ProcView::Unassessable(why) => return Err(view_unreadable(pid, why)),
     };
-    let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
-        Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
-        Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
-        Ok(ReadOutcome::Hidden(e)) => return Ok(ProcPlace::Hidden(e)),
-        Ok(ReadOutcome::Refused(refusal)) => return Err(refusal.unsupported(format!("reading pid {pid}'s cgroup"))),
-        Err(unreadable) => return Err(Error::Io(unreadable.into_io())),
+    // The task's path, or the error of a `/proc` that hides the task.
+    let read = || -> Result<Result<String, io::Error>, Error> {
+        let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
+            Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
+            Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
+            Ok(ReadOutcome::Hidden(e)) => return Ok(Err(e)),
+            Ok(ReadOutcome::Refused(refusal)) => return Err(refusal.unsupported(format!("reading pid {pid}'s cgroup"))),
+            Err(unreadable) => return Err(Error::Io(unreadable.into_io())),
+        };
+        let path = parse_v2_relative_path(&text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 `0::` line"))?;
+        Ok(Ok(path.to_owned()))
     };
-    let path = parse_v2_relative_path(&text)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 `0::` line"))?;
-    inside(path).map(ProcPlace::Names).map_err(Error::Io)
+    // A leaf still there after its path was read was there at the read.
+    let mut shown = read()?;
+    let plain = |path: &String| is_at_or_under(path, leaf_path) && !path.ends_with(DELETED);
+    let gone = shown.as_ref().is_ok_and(plain) && removed(dir);
+    if gone {
+        // Not a retry: a removed leaf stays removed, which decides what a path read from now on means.
+        shown = read()?;
+    }
+    match shown {
+        Ok(path) => names_leaf(&path, leaf_path, gone, other_id, recorded)
+            .map(ProcPlace::Names)
+            .map_err(Error::Io),
+        Err(hidden) => Ok(ProcPlace::Hidden(hidden)),
+    }
+}
+
+/// Whether the leaf whose directory is `dir` is removed: its `cgroup.events`, which every live cgroup but the
+/// root has, is not there (`ENOENT`) through it. An open that fails otherwise (`EMFILE`) does not say so, nor
+/// does a leaf with no directory held.
+fn removed(dir: Option<BorrowedFd<'_>>) -> bool {
+    dir.is_some_and(|dir| {
+        let opened = rustix::fs::openat(
+            dir,
+            "cgroup.events",
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        matches!(opened, Err(rustix::io::Errno::NOENT))
+    })
 }
 
 /// The error of reading `pid`'s cgroup through a `/proc` view that could not be established, `why`:
@@ -251,7 +273,7 @@ impl Subtree {
     /// leaf's, or one known to be under it, or one a walk of the leaf's descendants finds;
     /// outside if the walk finds it nowhere (see [`walk_places`](Self::walk_places)). Otherwise,
     /// before 6.13 or when the walk cannot tell, by `/proc/<pid>/cgroup`'s path and whether the leaf
-    /// was gone before that path was read ([`names_leaf`]). Every read is the compound, decided by its
+    /// was gone before that path was read ([`proc_names`]). Every read is the compound, decided by its
     /// own answers (the ioctl, then `/proc` where it did not place): nothing an earlier read answered is
     /// kept. A subtree with no unified-hierarchy path (a test leaf) holds
     /// nothing that read would place.
@@ -336,10 +358,8 @@ impl Subtree {
                 e,
             )
         };
-        // Looked at before the task's path: a leaf removed after that read held the task when it was read.
-        let gone = self.gone();
-        let inside = |found: &str| names_leaf(found, path, gone, elsewhere, || self.placed.of(pid));
-        match proc_place(kernel, pid, inside) {
+        let dir = self.dir.as_ref().map(|dir| dir.as_fd());
+        match proc_names(kernel, path, dir, pid, || self.placed.of(pid), elsewhere) {
             Ok(ProcPlace::Hidden(e)) if elsewhere => Ok((ProcPlace::Hidden(unread_elsewhere(e)), None)),
             Ok(place) => Ok((place, None)),
             Err(Error::Io(e)) if elsewhere => Err(Error::Io(unread_elsewhere(e))),
@@ -384,21 +404,6 @@ impl Subtree {
                 None
             }
         }
-    }
-
-    /// Whether the leaf is removed: its `cgroup.events`, which every live cgroup but the root has, is not
-    /// there (`ENOENT`) through its directory. An open that fails otherwise (`EMFILE`) does not say so, nor
-    /// does a subtree that holds no directory.
-    fn gone(&self) -> bool {
-        self.dir.as_ref().is_some_and(|dir| {
-            let opened = rustix::fs::openat(
-                dir.as_fd(),
-                "cgroup.events",
-                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            );
-            matches!(opened, Err(rustix::io::Errno::NOENT))
-        })
     }
 
     /// How many cgroups under the leaf are removed but not yet freed, by its `cgroup.stat`; `None`

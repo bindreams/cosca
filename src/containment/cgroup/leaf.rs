@@ -664,7 +664,7 @@ impl CgroupLeaf {
             let opened = self.dir.open("cgroup.events", rustix::fs::OFlags::PATH);
             opened.ok().map(|_| false)
         };
-        match super::proc_names(&*self.kernel, path, pid, outside_if_live, false)
+        match super::proc_names(&*self.kernel, path, Some(self.dir.dir()), pid, outside_if_live, false)
             .and_then(super::ProcPlace::shown_inside)
         {
             Ok(inside) => self.placed.record(pid, inside),

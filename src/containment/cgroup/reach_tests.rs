@@ -960,12 +960,39 @@ fn a_live_cgroup_at_a_removed_leafs_path_is_outside() {
     }
 }
 
-/// A leaf removed after the task's path was read held the task at that read, so the task is exiting and is still
-/// the leaf's. The leaf's path is this process's own, and the read of it removes the leaf.
+/// A leaf found gone after the task's path read plainly: the path is read once more, and ` (deleted)` in it says the
+/// task was in the leaf, or in a cgroup under it, and went with it. For the leaf's own path the place recorded before
+/// the leaf's removal says so.
 ///
-/// Mutant: whether the leaf is gone is looked at after the task's path is read.
+/// Mutant: the second read is dropped, so the first path is taken for a live cgroup's.
 #[skuld::test]
 fn a_leaf_removed_after_the_tasks_path_was_read_still_holds_the_task() {
+    let (leaf, dir) = stand_in_subtree(None);
+    let pid = std::process::id();
+    leaf.placed.record(pid, true);
+    FakeLeaf::remove(dir.path());
+    let file = format!("{pid}/cgroup");
+    for path in ["/stand-in-leaf", "/stand-in-leaf/sub"] {
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_pidfd_info(Support::Absent)
+            .on_read(&file, Ok(format!("0::{path}\n").as_bytes()))
+            .on_read_after(&file, 1, Ok(format!("0::{path} (deleted)\n").as_bytes()));
+
+        let place = leaf.reached_by(&kernel, pid, Some(own_pidfd().as_fd()), None);
+
+        assert!(matches!(place, Ok(ProcPlace::Names(true))), "{path}: {place:?}");
+        assert_eq!(kernel.reads_of(&file), 2, "{path}");
+    }
+}
+
+/// A leaf removed, and a cgroup made at its path, before the leaf is looked at: the task's path reads plainly both
+/// times, so the task is in that cgroup. The leaf's path is this process's own, whose cgroup stays, and the first
+/// read of it removes the stand-in.
+///
+/// Mutants: whether the leaf is gone is looked at before the task's path is read; the second path is judged as a live
+/// leaf's.
+#[skuld::test]
+fn a_cgroup_made_at_the_leafs_path_before_the_leaf_is_looked_at_is_outside() {
     let (stand_in, dir) = stand_in_subtree(None);
     let own = std::fs::read_to_string("/proc/self/cgroup").expect("read this process's cgroup");
     let own = crate::containment::cgroup::parse::parse_v2_relative_path(&own).expect("a cgroup v2 host");
@@ -979,13 +1006,43 @@ fn a_leaf_removed_after_the_tasks_path_was_read_still_holds_the_task() {
     );
     let removed_dir = dir.path().to_owned();
     let kernel = AfterCgroupRead {
-        after: move |_| FakeLeaf::remove(&removed_dir),
+        after: move |_| {
+            if removed_dir.exists() {
+                FakeLeaf::remove(&removed_dir);
+            }
+        },
     };
 
     let place = leaf.reached_by(&kernel, std::process::id(), Some(own_pidfd().as_fd()), None);
 
-    assert!(!dir.path().exists(), "the read removed the leaf");
-    assert!(matches!(place, Ok(ProcPlace::Names(true))), "{place:?}");
+    assert!(!dir.path().exists(), "the first read removed the leaf");
+    assert!(matches!(place, Ok(ProcPlace::Names(false))), "{place:?}");
+}
+
+/// The task's path is read once while the leaf is there, and once for a path that is not the leaf's, whether or not
+/// the leaf is.
+///
+/// Mutant: the path is always read twice.
+#[skuld::test]
+fn a_tasks_path_is_read_once_unless_it_is_a_removed_leafs() {
+    let (leaf, dir) = stand_in_subtree(None);
+    let pid = std::process::id();
+    let file = format!("{pid}/cgroup");
+    let read_at = |path: &str| {
+        let kernel = FakeKernel::over(&HostKernel)
+            .on_pidfd_info(Support::Absent)
+            .on_read(&file, Ok(format!("0::{path}\n").as_bytes()));
+        let inside = leaf
+            .reached_by(&kernel, pid, Some(own_pidfd().as_fd()), None)
+            .and_then(ProcPlace::shown_inside)
+            .expect("the stated path places the task");
+        (inside, kernel.reads_of(&file))
+    };
+
+    assert_eq!(read_at("/stand-in-leaf"), (true, 1), "the leaf there");
+    assert_eq!(read_at("/elsewhere"), (false, 1), "the leaf there");
+    FakeLeaf::remove(dir.path());
+    assert_eq!(read_at("/elsewhere"), (false, 1), "the leaf removed");
 }
 
 /// Only `ENOENT` says the leaf is gone: where its file cannot be opened for another reason (`ELOOP`, from a file
@@ -1188,7 +1245,7 @@ fn a_refused_views_errors_carry_the_refusals_chain() {
 fn a_refused_view_is_a_refusal_where_it_is_read() {
     let kernel = refused_view_kernel();
 
-    let err = proc_names(&kernel, "/leaf", 7, || None, false)
+    let err = proc_names(&kernel, "/leaf", None, 7, || None, false)
         .and_then(ProcPlace::shown_inside)
         .expect_err("a refused view reads no cgroup");
     assert!(matches!(err, crate::error::Error::Unsupported { .. }), "{err:?}");
@@ -2112,7 +2169,7 @@ fn proc_names_reads_the_cgroup_through_the_kernel_it_is_given() {
     let kernel = FakeKernel::over(&HostKernel)
         .same_view()
         .on_every_pid_read("cgroup", Ok(b"0::/leaf/sub\n"));
-    assert!(proc_names(&kernel, "/leaf", 2_000_000_000, || None, false)
+    assert!(proc_names(&kernel, "/leaf", None, 2_000_000_000, || None, false)
         .and_then(ProcPlace::shown_inside)
         .expect("the row places the pid"));
 }
@@ -2127,7 +2184,7 @@ fn proc_names_keeps_the_pids_eperm_beside_a_failed_recheck() {
         .same_view()
         .on_read(&format!("{pid}/cgroup"), Err(libc::EPERM))
         .on_read("self/stat", Err(libc::EIO));
-    let err = proc_names(&kernel, "/leaf", pid, || None, false)
+    let err = proc_names(&kernel, "/leaf", None, pid, || None, false)
         .and_then(ProcPlace::shown_inside)
         .expect_err("an unreadable cgroup");
     let said = crate::error::Report(&err).to_string();
@@ -2152,7 +2209,7 @@ fn proc_names_says_an_unreadable_cgroup_once() {
     let kernel = FakeKernel::over(&HostKernel)
         .same_view()
         .on_read(&format!("{pid}/cgroup"), Err(libc::EIO));
-    let err = proc_names(&kernel, "/leaf", pid, || None, false)
+    let err = proc_names(&kernel, "/leaf", None, pid, || None, false)
         .and_then(ProcPlace::shown_inside)
         .expect_err("an unreadable cgroup");
     assert!(matches!(err, crate::error::Error::Io(_)), "{err:?}");
