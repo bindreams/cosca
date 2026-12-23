@@ -1,30 +1,33 @@
 //! A drive-relative name (`E:tool`): the directory [`drive_base`] chooses for it, and the name
-//! [`search`] makes of it. Every test states the child's directory, the reader of its per-drive
-//! directories and the comparison of drives, so none reads this process's cwd or environment, and
-//! all run on any host.
+//! [`search`] makes of it. Every test states the child's directory and the reader of its per-drive
+//! directories, so none reads this process's cwd or environment.
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use cosca_path::windows;
+
 use super::drive_base;
 use crate::error::Error;
-use crate::lookup::{ascii_same_drive, join, no_system_dirs, search, ErrorPolicy, ResolveInput};
+use crate::lookup::windows::search::search_tests::{named, no_system_dirs};
+use crate::lookup::windows::search::{search, ResolveInput};
+use crate::lookup::ErrorPolicy;
 
 skuld::default_labels!(crate::test_harness::ROOT);
+
+fn parsed(name: &str) -> windows::PathBuf {
+    windows::PathBuf::parse(name).unwrap()
+}
 
 const CWD: &str = r"D:\cosca-149\work";
 
 /// What [`drive_base`] made of `name` for a child running in `cwd`, whose directory on a drive is
 /// `dirs`' answer: the completed path, and the drives the reader was asked about.
-fn complete_with(
-    name: &str,
-    cwd: &str,
-    dirs: &[(&str, &str)],
-    same_drive: &dyn Fn(&OsStr, &OsStr) -> bool,
-) -> (PathBuf, Vec<OsString>) {
+fn complete(name: &str, cwd: &str, dirs: &[(&str, &str)]) -> (PathBuf, Vec<OsString>) {
     let asked = RefCell::new(Vec::new());
-    let (base, rest) = drive_base(OsStr::new(name), Path::new(cwd), same_drive, |drive| {
+    let name = parsed(name);
+    let (base, rest) = drive_base(&name, Path::new(cwd), |drive| {
         asked.borrow_mut().push(drive.to_os_string());
         Ok(dirs
             .iter()
@@ -32,12 +35,9 @@ fn complete_with(
             .map(|(_, dir)| OsString::from(dir)))
     })
     .unwrap();
-    let path = PathBuf::from(join::append(base.path().as_os_str(), rest, "\\"));
+    let base = windows::OsString::from(base.path().as_os_str());
+    let path = PathBuf::from(windows::append(&base, rest).to_os_string());
     (path, asked.into_inner())
-}
-
-fn complete(name: &str, cwd: &str, dirs: &[(&str, &str)]) -> (PathBuf, Vec<OsString>) {
-    complete_with(name, cwd, dirs, &ascii_same_drive)
 }
 
 /// On the drive of the child's directory the rest is appended to that directory, whatever the
@@ -95,12 +95,12 @@ fn a_child_directory_with_no_drive_is_on_none() {
 #[skuld::test]
 fn a_failing_reader_fails_the_completion() {
     let failing = |_: &OsStr| Err(Error::Io(std::io::Error::other("no reading")));
-    match drive_base(OsStr::new("E:tool"), Path::new(CWD), &ascii_same_drive, failing) {
+    match drive_base(&parsed("E:tool"), Path::new(CWD), failing) {
         Err(Error::Io(e)) => assert_eq!(e.to_string(), "no reading"),
         Err(other) => panic!("the reader's own error is the answer, got {other:?}"),
         Ok(_) => panic!("a reader that fails fails the completion"),
     }
-    assert!(drive_base(OsStr::new("D:tool"), Path::new(CWD), &ascii_same_drive, failing).is_ok());
+    assert!(drive_base(&parsed("D:tool"), Path::new(CWD), failing).is_ok());
 }
 
 /// Nothing else is a source: a child on another drive with no `=C:` of its own gets the root of
@@ -120,19 +120,14 @@ fn a_digit_is_a_drive() {
     assert_eq!(path, PathBuf::from(r"1:\cosca-149\work\tool"));
 }
 
-/// Whether two drives are one is the comparator's answer, not a table of this module's: with a
-/// comparator that equates `é:` and `É:` they are the child's drive, with an ASCII one they are two.
+/// Drives are compared as Win32 compares them, by the upcase table of an environment key: `é:` is `É:`.
+///
+/// Mutant: they are compared by ASCII case.
 #[skuld::test]
-fn the_drive_comparison_is_the_one_given() {
-    let accents = |a: &OsStr, b: &OsStr| a == b || (a == "é:" && b == "É:") || (a == "É:" && b == "é:");
-    let cwd = r"É:\cosca-149\work";
-    let dirs = [("é:", r"C:\cosca-149\e")];
-    let (path, asked) = complete_with("é:tool", cwd, &dirs, &accents);
+fn a_drive_outside_ascii_is_compared_without_case() {
+    let (path, asked) = complete("é:tool", r"É:\cosca-149\work", &[("é:", r"C:\cosca-149\e")]);
     assert_eq!(path, PathBuf::from(r"É:\cosca-149\work\tool"));
-    assert!(asked.is_empty());
-    let (path, asked) = complete_with("é:tool", cwd, &dirs, &ascii_same_drive);
-    assert_eq!(path, PathBuf::from(r"C:\cosca-149\e\tool"));
-    assert_eq!(asked, [OsString::from("é:")]);
+    assert!(asked.is_empty(), "{asked:?}");
 }
 
 /// The names [`search`] handed to `normalise` and to the reader, for `name` and a child running in
@@ -156,15 +151,13 @@ fn run(name: &str, cwd: &str, dirs: &[(&str, &str)], answer: &dyn Fn(&Path) -> s
             .map(|(_, dir)| OsString::from(dir))
     };
     _ = search(ResolveInput {
-        program: Path::new(name),
-        cwd: Some(Path::new(cwd)),
+        program: &named(name),
+        cwd: Path::new(cwd),
         system_dirs: &no_system_dirs,
         path_var: None,
-        windows: true,
         policy: &ErrorPolicy::STOP,
         normalise: &normalise,
         child_drive_dir: &reader,
-        same_drive: &ascii_same_drive,
     });
     Run {
         normalised: normalised.into_inner(),

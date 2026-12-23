@@ -65,7 +65,7 @@ fn a_fully_qualified_image_path_passes() {
 /// `PRF_TRYPROGRAMEXTENSIONS`, `PathFileExistsDefExtW`), trying `.bat` and `.cmd` among others, and
 /// whether the `exefile` launch does on the consent route is unmeasured, so the elevated path takes
 /// only a token that already names an image. The rule is
-/// [`crate::lookup::reject_unloadable_image`]'s, so it refuses with `InvalidInput` and names
+/// [`crate::lookup::windows::reject_unloadable_image`]'s, so it refuses with `InvalidInput` and names
 /// `PATHEXT`, ahead of the fully-qualified rule.
 #[skuld::test]
 fn an_elevated_token_must_end_in_exe_or_com() {
@@ -119,9 +119,6 @@ fn an_elevated_program_must_be_fully_qualified() {
         "//server/share/setup.exe",
         r"\\?\C:\tools\setup.exe",
         r"\\.\C:\tools\setup.exe",
-        // The verbatim namespace `UNC/srv`, as NT reads it: `/` is no separator after `\\?\`, so
-        // this is no share-less UNC path.
-        r"\\?\UNC/srv",
     ] {
         assert!(
             super::reject_not_fully_qualified(Path::new(token)).is_ok(),
@@ -143,6 +140,8 @@ fn an_elevated_program_must_be_fully_qualified() {
         r"\:\setup.exe",
         // Two separators with no share name no file on any drive or share.
         r"\\setup.exe",
+        // No launch loads a verbatim path with a `/` in it.
+        r"\\?\UNC/srv",
     ] {
         assert!(
             matches!(

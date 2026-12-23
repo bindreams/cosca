@@ -126,6 +126,29 @@ fn a_drive_relative_current_dir_takes_the_drives_own_directory_as_win32_does(#[f
 }
 
 #[cfg(windows)]
+/// A process can hold a current directory on a digit drive, `\\?\1:\work`, and a rooted
+/// `raw_executable()` loads the file on that drive there, as it does with that directory as
+/// `current_dir`.
+///
+/// Mutant: only a letter's drive counts as a volume.
+///
+/// System-affecting: the probe maps the drive `1:` for the whole logon session, so it is the
+/// `DRIVE_MAPPING` group.
+#[skuld::test]
+fn a_rooted_exact_program_on_a_verbatim_digit_drive_loads_from_that_drive(#[fixture(drive_mapping)] _group: &Group) {
+    let report = probe("digit-drive", env!("CARGO_BIN_EXE_cosca_testbin_image"));
+    let facts: Vec<&str> = report.lines().collect();
+    let expected = [
+        r"std_written=ok,image=<d>\bin\tool.exe",
+        "set=ok",
+        r"cwd=\\?\1:\work",
+        r"raw_rooted=ok,image=<d>\bin\tool.exe",
+        r"raw_rooted_in_dir=ok,image=<d>\bin\tool.exe",
+    ];
+    assert_eq!(facts, expected, "full report:\n{report}");
+}
+
+#[cfg(windows)]
 /// M12: a process cwd on a `subst` drive that is then removed, or re-pointed at another
 /// directory. A child spawned with `NULL` (std's route), with the cwd string explicitly (std's and
 /// the raw backend's), and by the raw backend with no `current_dir` (which passes the cwd string,

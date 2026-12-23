@@ -313,9 +313,10 @@ In order:
    read end the same way (`child::spawn::moved_channel`). The parent waits for that message or the child's exit, then
    for the moved channel's end. After its ready record the child execs with
    `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
-   lookup is the public `cosca::lookup`, and its one search is the private `lookup::search`. Every
-   unix spawn finds its program in the parent with the public `lookup::find` (`Invocation::find`),
-   over that search on the POSIX grammar (the child's `PATH` only, the first file that exists, an
+   lookup is the public `cosca::lookup`: `lookup::posix` and `lookup::windows` each hold their host's
+   rules, read paths through the `cosca-path` crate, the one path grammar, and share one walk over the
+   candidates (`first_file`). Every unix spawn finds its program in the parent with the public
+   `lookup::find`, called by `Invocation::find` (the child's `PATH` only, the first file that exists, an
    entry that cannot be examined handled by the command's `Command::on_lookup_error`), and hands the
    child the file found for a bare name and a located name as written, by the found target's kind. A
    spawn checks its command's environment pairs once, at its entry, and `find` checks the entries of the

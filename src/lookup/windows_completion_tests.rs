@@ -97,7 +97,7 @@ fn matches_get_full_path_name_given_the_real_cwd() {
             Err(Error::Io(e)) => Err(e.kind()),
             Err(other) => panic!("{token:?}: unexpected error {other:?}"),
         };
-        let names_no_file = |p: &std::ffi::OsStr| crate::lookup::names_no_file(p, true);
+        let names_no_file = |p: &std::ffi::OsStr| Path::new(p).file_name().is_none();
         let oracle = || {
             if names_no_file(token.as_ref()) {
                 return Err(std::io::ErrorKind::InvalidInput);
@@ -115,6 +115,34 @@ fn matches_get_full_path_name_given_the_real_cwd() {
         let want = oracle();
         let got = outcome(absolutise_exact_on(Path::new(&token), || Ok(cwd.clone()), real_drive).map(|c| c.path));
         assert_eq!(got, want, "{token:?}");
+    }
+}
+
+/// Mutants: a device path into the namespace `UNC` is fully qualified with no share; the namespace alone is.
+#[skuld::test]
+fn fully_qualified_names_its_drive_share_or_device() {
+    for (name, want) in [
+        (r"C:\t\tool", true),
+        ("1:/tool", true),
+        (r"\\srv\\shr\tool", true),
+        (r"\\?\C:\t\tool", true),
+        (r"\\.\dev\tool", true),
+        (r"\\?\unc\srv\shr\tool", true),
+        (r"\\.\UNC\\srv\shr\tool", true),
+        (r"\\srv", false),
+        (r"\\?\UNC\srv\", false),
+        (r"\\.\unc\srv", false),
+        (r"\\.\UNC", false),
+        (r"\\?\unc", false),
+        (r"\\.\", false),
+        ("//?/UNC/t.exe", false),
+        (r"\\?\C:/t/tool", false),
+        (r"\t\tool", false),
+        ("C:tool", false),
+        ("tool", false),
+        ("", false),
+    ] {
+        assert_eq!(super::is_fully_qualified(Path::new(name)), want, "{name:?}");
     }
 }
 
@@ -460,11 +488,13 @@ fn a_rooted_exact_program_on_a_verbatim_directory_takes_its_volume() {
 /// refused, as a rooted path on a verbatim directory is, since cutting the directory back to its
 /// prefix would leave the volume (`\\?\GLOBALROOT\tools\x.exe`) or take `tools` for the share.
 ///
-/// Mutant: every verbatim prefix is accepted, as `join` rebuilds it.
+/// Mutants: every verbatim prefix is accepted; only a letter's drive is.
 #[skuld::test]
 fn a_rooted_exact_program_on_a_verbatim_directory_needs_a_volume_prefix() {
     for (dir, want) in [
         (r"\\?\C:\work", Some(r"\\?\C:\tools\x.exe")),
+        // Any one unit is a drive (loaded from one in `tests/windows_process_cwd.rs`).
+        (r"\\?\1:\work", Some(r"\\?\1:\tools\x.exe")),
         (r"\\?\UNC\srv\shr\work", Some(r"\\?\UNC\srv\shr\tools\x.exe")),
         (
             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\work",
@@ -546,7 +576,16 @@ fn the_base_without_a_current_dir_is_one_read() {
 fn the_base_refuses_a_share_less_unc_current_dir() {
     // `\\srv\\x` is not among them: Win32 collapses the doubled separator (measured), so it names
     // the share root `\\srv\x`.
-    for dir in [r"\\server", "//server", r"\\?\UNC\srv", r"\\?\UNC\", r"\\?\UNC\srv/shr"] {
+    for dir in [
+        r"\\server",
+        "//server",
+        r"\\?\UNC\srv",
+        r"\\?\UNC\",
+        r"\\?\UNC\srv/shr",
+        r"\\.\UNC",
+        "//./unc/",
+        r"\\.\C:\..",
+    ] {
         match base_on(Some(Path::new(dir)), &empty_env(), Path::is_dir, || {
             panic!("{dir:?} must not read the cwd")
         }) {
@@ -653,9 +692,41 @@ fn a_verbatim_directory_is_kept_or_refused_never_rewritten() {
 /// there.
 #[skuld::test]
 fn a_verbatim_exact_token_is_taken_as_written() {
-    for token in [r"\\?\C:\t\tool.exe.", r"\\?\C:\t\x\..\tool.exe", r"\\?\C:\t\..."] {
+    for token in [r"\\?\C:\t\tool.exe.", r"\\?\C:\\t\tool.exe", r"\\?\C:\t\..."] {
         let got = absolutise_exact_on(Path::new(token), || panic!("must not read the cwd"), no_drive).unwrap();
         assert_eq!(got.path, PathBuf::from(token), "{token:?}");
+    }
+}
+
+/// A verbatim token that `CreateProcessW` cannot load (error 123, measured) is refused before the
+/// launch, though `GetFullPathNameW` would make a file of it.
+///
+/// Mutant: a token that does not parse is taken as written.
+#[skuld::test]
+fn a_verbatim_exact_token_no_launch_loads_is_refused() {
+    for token in [r"\\?\C:\t\x\..\tool.exe", r"\\?\C:\t\\tool.exe", r"\\?\C:/t/tool.exe"] {
+        match absolutise_exact_on(Path::new(token), || panic!("must not read the cwd"), no_drive) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{token:?}: {e}"),
+            Err(other) => panic!("{token:?}: expected Io, got {other:?}"),
+            Ok(done) => panic!("{token:?}: must be refused, got {:?}", done.path),
+        }
+    }
+}
+
+/// A `..` in a rooted `raw_executable()` program stops at the root of the verbatim directory's volume.
+///
+/// Mutant: the name is put there before its `..` is applied.
+#[skuld::test]
+fn a_rooted_exact_program_does_not_climb_off_the_volume() {
+    const VOLUME: &str = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+    for root in [r"\\?\C:", r"\\?\UNC\srv\shr", VOLUME] {
+        let dir = PathBuf::from(format!(r"{root}\work"));
+        let got = absolutise_exact_on(Path::new(r"\a\..\..\..\tools\x.exe"), || Ok(dir.clone()), no_drive);
+        assert_eq!(
+            got.map(|done| done.path).map_err(|e| e.to_string()),
+            Ok(PathBuf::from(format!(r"{root}\tools\x.exe"))),
+            "{dir:?}"
+        );
     }
 }
 

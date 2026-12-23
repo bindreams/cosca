@@ -1,7 +1,7 @@
-//! The Windows program lookup: [`search`] on the Windows grammar, with the base completed against
+//! The Windows program lookup: [`search`] with the base completed against
 //! this process's current directory and the child's environment, and the system directories queried
-//! as `CreateProcessW` would. [`find`] is [`find_with`] over the real host, which tests hand a stated
-//! one. A Windows spawn completes `current_dir` by [`complete_base`] before its routes split; the raw
+//! as `CreateProcessW` would. [`find`] is [`find_with`] over the real host; tests pass a stated one. A
+//! Windows spawn completes `current_dir` by [`complete_base`] before its routes split; the raw
 //! `CreateProcessW` backend then calls [`find_in`] for a searched program, and completes a
 //! `raw_executable()` program by [`exact_in`], which searches nothing, both against that directory
 //! and the child's environment.
@@ -18,16 +18,31 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use cosca_path::windows::{append, complete, is_verbatim_spelling, Anchor};
+use cosca_path::{windows as grammar, PurePath};
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 
-use super::drive_relative::DriveBase;
-use super::{check_base, name_kind, refusal, search, ErrorPolicy, ResolveInput, Target};
+use super::{names_no_file, ErrorPolicy, NameKind, Target};
 use crate::error::Error;
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, to_wide_nul, Env, EnvKey};
 
+mod drive_relative;
+mod name;
+mod search;
+
+use drive_relative::DriveBase;
+use name::{name_kind, names_root, parse, refuse_nameless};
+pub(crate) use name::{reject_unloadable_image, Name};
+use search::{check_base, rooted_on_device, search, ResolveInput};
+
 // The lookup =====
+
+/// [`crate::lookup::classify`] on Windows.
+pub(super) fn classify(program: &OsStr) -> Result<NameKind, Error> {
+    Ok(Name::new(program)?.kind())
+}
 
 /// The state of this process a lookup reads, each part at most once per call.
 pub(crate) struct Host<'a> {
@@ -93,7 +108,7 @@ pub(crate) fn find_with(
 
 /// The file `program` resolves to for a child that runs in the directory `dir` gives, fully
 /// qualified, with the environment `env`, under `policy`, and that directory. `None`: searched,
-/// nothing found. A name [`refusal`] refuses is its error before `dir` is called. Then
+/// nothing found. A name [`Name::new`] refuses is its error before `dir` is called. Then
 /// [`check_base`]: a refusal that depends on the base before the base is probed, and the base's
 /// error, naming it, before any candidate is.
 ///
@@ -110,27 +125,23 @@ pub(crate) fn find_in(
     policy: &ErrorPolicy,
     system_dirs: &dyn Fn() -> Result<Vec<PathBuf>, Error>,
 ) -> Result<Option<Target>, Error> {
-    if let Some(refused) = refusal(program, true) {
-        return Err(refused);
-    }
+    let name = Name::new(program)?;
     let dir = dir()?;
     let input = ResolveInput {
-        program: Path::new(program),
-        cwd: Some(&dir),
+        program: &name,
+        cwd: &dir,
         system_dirs,
         path_var: env.get("PATH"),
-        windows: true,
         policy,
         normalise: &normalise_candidate,
         child_drive_dir: &|drive| drive_dirs.get(drive),
-        same_drive: &same_drive,
     };
     check_base(&input)?;
     let found = search(input)?;
     Ok(found.map(|file| Target {
         file,
         dir: Some(dir),
-        kind: name_kind(program, true),
+        kind: name.kind(),
     }))
 }
 
@@ -149,7 +160,7 @@ pub(crate) fn exact_in(
     Ok(Target {
         file,
         dir: Some(dir()?),
-        kind: name_kind(program.as_os_str(), true),
+        kind: name_kind(&parse(program.as_os_str())?),
     })
 }
 
@@ -200,12 +211,17 @@ fn check_current_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether `path` names its own drive, share or device ([`names_root`]): not `Path::is_absolute`, which
+/// knows only letter drives.
+pub(crate) fn is_fully_qualified(path: &Path) -> bool {
+    grammar::PathBuf::from_std_path(path).is_ok_and(|path| names_root(&path))
+}
+
 /// Refuse a completed field that is still not fully qualified: Win32 reads a path starting with two
 /// separators as UNC, and one naming no share (`\\tool.exe`) completes to itself, a path neither
-/// on a drive nor on a share. Judged by the lookup's classifier, not `Path::is_absolute`, which
-/// knows only letter drives.
+/// on a drive nor on a share.
 fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
-    if super::is_absolute_name(path.as_os_str(), true) {
+    if is_fully_qualified(path) {
         return Ok(());
     }
     Err(Error::Io(std::io::Error::new(
@@ -216,20 +232,21 @@ fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
 
 // The system directories =====
 
-/// The real system directories, in `CreateProcessW`'s NULL-`lpApplicationName` search order minus
-/// steps 1 (the app directory), 2 (the current directory), and 4 (the 16-bit system directory).
-/// Steps 1 and 2 are excluded deliberately, as planting vectors, not because either could not be
-/// determined; see [`crate::lookup::ResolveInput::system_dirs`] for the full argument for why
-/// each is excluded and why that does not extend to `System32`/the Windows directory. Step 4 is
-/// left out because Win32 provides no function to query it, and this crate does not reconstruct
-/// it: Microsoft's own `CreateProcess` reference lists it as searched and says "There is no
-/// function that obtains the path of this directory... The name of this directory is System."
-/// `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` cover only steps 3 and 5; step 4's path is
-/// conventionally `System` under the Windows directory step 5 returns, though Microsoft's text does
-/// not spell out that relationship explicitly, and this crate does not do that derivation — it
-/// omits step 4 rather than reconstruct a path Win32 itself provides no accessor for. Queried here,
-/// at the one caller that has ambient OS access, rather than inside `crate::lookup` itself, which
-/// is deliberately parameterised so its rules stay exercisable from a POSIX host.
+/// The real system directories: System32, then the Windows directory. `CreateProcessW` with a NULL
+/// `lpApplicationName` documents six steps: the app directory, the current directory, System32, the 16-bit
+/// system directory, the Windows directory, `PATH`. Three are left out:
+///
+/// - The app directory and the current directory, as planting vectors: a per-user install, an extracted
+///   zip or a build directory is writable by whoever runs it, while planting a file in either system
+///   directory takes privileges such a writer lacks on an ordinary install. `std::process::Command` does
+///   search the app directory, and not the current one. A name that only one of these two and a
+///   user-writable `PATH` entry hold is taken from `PATH` here, which on some installs is the less
+///   trustworthy file.
+/// - The 16-bit system directory: Microsoft's `CreateProcess` reference says "There is no function that
+///   obtains the path of this directory", and it is not reconstructed from its name, `System`.
+///
+/// The two that stay come before `PATH`, as in `CreateProcessW`: without them a user-writable directory
+/// early on `PATH` (`%LOCALAPPDATA%\...\WindowsApps`) could shadow `System32\find.exe`.
 ///
 /// Both directories come from the API, never from `%SystemRoot%`/`%windir%`, which any process can
 /// set. `GetSystemWindowsDirectoryW`, not `GetWindowsDirectoryW`: under Terminal Services
@@ -237,18 +254,14 @@ fn reject_not_fully_qualified(what: &str, path: &Path) -> Result<(), Error> {
 ///
 /// This function is [`Host::system_dirs`] on a real host: [`find`] and the raw backend pass it,
 /// unevaluated, and [`find_in`] hands it on as [`ResolveInput::system_dirs`], so
-/// `crate::lookup::search` only calls it from its `BareName` arm, after every shape refusal has
-/// already passed. A `Located` or absolute name never reaches this call at all, so a failed Win32
+/// [`search`] only calls it for a bare name. A located name never reaches this call, so a failed Win32
 /// query cannot break resolving one.
 ///
 /// For a bare name, a step this process cannot determine fails that lookup, rather than being
 /// dropped and falling through to whatever is left: a failed `GetSystemDirectoryW` or
 /// `GetSystemWindowsDirectoryW` call is returned to [`find_with`]'s caller as an error instead of
-/// letting the lookup continue on the other directory, then `PATH`. This fails CLOSED,
-/// on purpose: it produces the same accidental widening [`crate::lookup::ResolveInput::system_dirs`]'s
-/// doc describes for a `system_dirs` closure that returns no directories on purpose, so
-/// [`windows_system_dirs_via`] returns the Win32 failure rather than discard it — an ordinary spawn
-/// error instead of a silent search-order change.
+/// letting the lookup continue on the other directory, then `PATH`, where a planted file could take the
+/// place of a system one.
 pub(crate) fn windows_system_dirs() -> Result<Vec<PathBuf>, Error> {
     windows_system_dirs_via(
         |buf| {
@@ -347,41 +360,28 @@ fn grow_wide_buffer(f: impl Fn(Option<&mut [u16]>) -> u32) -> Result<PathBuf, st
     }
 }
 
-/// Refuse a program name that names no file — empty, separator-terminated, a root, or a final
-/// component of `.`/`..` — and, unless written verbatim, one whose final component is only dots and
-/// spaces.
+/// Refuse a program that names no file or share ([`refuse_nameless`]) and, unless written verbatim, one
+/// whose file name is only dots and spaces: `GetFullPathNameW` strips such a name whole on every base,
+/// drive, UNC or verbatim (measured), so the completed name is a directory.
 ///
 /// `raw_executable("")` is the sharpest case: as `lpApplicationName` an empty string becomes a
 /// pointer to a lone NUL rather than the NULL pointer, and whether `CreateProcessW` treats those
-/// identically is undocumented — if it does, the image search this crate exists to prevent is
+/// identically is undocumented. If it does, the image search this crate exists to prevent is
 /// back, including the current directory. The wider rule covers the rest of the shape:
 /// `raw_executable(r"C:\t\dir\")` promises "load exactly this file" while naming a directory, a
 /// promise no completion can keep.
 ///
-/// The predicate is [`crate::lookup::names_no_file`] rather than a local copy, so the `Exact` and
-/// `Search` arms cannot drift apart on what counts as a filename — and so the rule stays covered
-/// by tests that run on any host, not only the Windows runner.
-///
-/// `Search` refuses the names that name no file as written through [`crate::lookup::refusal`]; this is
-/// the `Exact` arms' equivalent.
-pub(crate) fn reject_unnameable_program(program: &Path) -> Result<(), Error> {
-    if crate::lookup::names_no_file(program.as_os_str(), true) || ends_in_dots_and_spaces(program) {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("the program path names no file: {program:?}"),
-        )));
+/// A searched name is judged by the same [`refuse_nameless`], in [`Name::new`].
+fn reject_unnameable_program(program: &Path) -> Result<(), Error> {
+    let path = parse(program.as_os_str())?;
+    refuse_nameless(program.as_os_str(), &path)?;
+    let only_dots_and_spaces = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().chars().all(|c| matches!(c, '.' | ' ')));
+    if only_dots_and_spaces && !is_verbatim(program) {
+        return Err(names_no_file(program.as_os_str()));
     }
     Ok(())
-}
-
-/// Whether `program`, not written verbatim, has a final component of only dots and spaces.
-/// `GetFullPathNameW` strips such a component whole on every base, drive, UNC or verbatim
-/// (measured), so the completed name is a directory.
-fn ends_in_dots_and_spaces(program: &Path) -> bool {
-    !is_verbatim(program)
-        && crate::lookup::final_component(program.as_os_str(), true)
-            .iter()
-            .all(|&b| matches!(b, b'.' | b' '))
 }
 
 /// A path Win32 has completed, and where the directory it was completed onto came from.
@@ -417,9 +417,9 @@ enum OnDevice {
     PutOnVolume,
 }
 
-/// Whether two drive prefixes name one drive: `RtlGetFullPathName_U` upcases both units by the table
-/// an environment key uses (`é:` and `É:` are one).
-fn same_drive(a: &OsStr, b: &OsStr) -> bool {
+/// Whether two names of a drive (`C:`), a device, a server or a share are one: Windows upcases both by the
+/// table an environment key uses (`é:` and `É:` are one drive to `RtlGetFullPathName_U`).
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
     EnvKey::new(a) == EnvKey::new(b)
 }
 
@@ -430,20 +430,16 @@ fn same_drive(a: &OsStr, b: &OsStr) -> bool {
 /// and refused when `GetFullPathNameW` would rewrite it. One made verbatim by a verbatim cwd is
 /// normalised like any other, as Win32 completes a relative name against that cwd.
 ///
-/// The path's type is [`crate::lookup::path_type`]'s, the one classifier the resolver uses too:
+/// By the path's [`Anchor`]:
 ///
-/// - [`Unc`](crate::lookup::PathType::Unc) or
-///   [`DriveAbsolute`](crate::lookup::PathType::DriveAbsolute): as written. Nothing is read.
-/// - [`DriveRelative`](crate::lookup::PathType::DriveRelative) (`C:x`): the cwd is read to learn
-///   the current drive. On that drive the rest is appended to the cwd. On another, it is appended
-///   to that drive's own directory as `drive_cwd` reports it ([`DriveDirs`] for a spawn), else to
-///   the drive's root, and the cwd is not used.
-/// - [`Rooted`](crate::lookup::PathType::Rooted) (`\x`): appended to the cwd's drive or share.
-///   Refused on a verbatim or device cwd, where Win32 completes it off the cwd's volume
-///   (`\\t.exe`, measured).
-/// - [`Relative`](crate::lookup::PathType::Relative): appended to the cwd. On a verbatim cwd it is
-///   appended as written, so `GetFullPathNameW` collapses its `..` with Win32's floor, after
-///   `\\?\UNC\` (measured), not std's.
+/// - A UNC, device or drive-absolute one: as written. Nothing is read.
+/// - A drive-relative one (`C:x`): the cwd is read to learn the current drive. On that drive the rest
+///   is appended to the cwd. On another, it is appended to that drive's own directory as `drive_cwd`
+///   reports it ([`DriveDirs`] for a spawn), else to the drive's root, and the cwd is not used.
+/// - A rooted one (`\x`): appended to the cwd's drive or share. Refused on a verbatim or device cwd,
+///   where Win32 completes it off the cwd's volume (`\\t.exe`, measured).
+/// - A relative one: appended to the cwd. On a verbatim cwd it is appended as written, so
+///   `GetFullPathNameW` collapses its `..` with Win32's floor, after `\\?\UNC\` (measured), not std's.
 ///
 /// Appended as units, never `Path::join`ed: `join` replaces its base when the rest parses a prefix
 /// of its own, so `C:D:\x` would become `D:\x` where Win32 reads `C:\cwd\D:\x`.
@@ -486,18 +482,21 @@ fn anchor(
     drive_cwd: impl FnOnce(&OsStr) -> Result<Option<OsString>, Error>,
     on_device: OnDevice,
 ) -> Result<Completed, Error> {
-    use crate::lookup::{path_type, PathType};
-    let name = path.as_os_str();
-    let done = match path_type(name) {
-        PathType::Unc | PathType::DriveAbsolute => Completed {
-            path: path.to_path_buf(),
-            origin: Origin::Written,
-        },
-        PathType::DriveRelative => {
+    let written = || Completed {
+        path: path.to_path_buf(),
+        origin: Origin::Written,
+    };
+    if is_verbatim(path) {
+        return Ok(written());
+    }
+    let name = parse(path.as_os_str())?;
+    let done = match name.anchor() {
+        Anchor::Unc { .. } | Anchor::Device { .. } | Anchor::Drive { rooted: true, .. } => written(),
+        Anchor::Drive { rooted: false, .. } => {
             let cwd = process_cwd()?;
             // `drive_base` asks for a drive's directory only when the name is on another drive.
             let mut asked = None;
-            let (base, rest) = crate::lookup::drive_relative::drive_base(name, &cwd, &same_drive, |drive| {
+            let (base, rest) = drive_relative::drive_base(&name, &cwd, |drive| {
                 let dir = drive_cwd(drive)?;
                 let var = drive_cwd_var(drive);
                 asked = Some(match &dir {
@@ -511,54 +510,61 @@ fn anchor(
             })?;
             debug_assert_eq!(asked.is_none(), matches!(base, DriveBase::Cwd(_)));
             Completed {
-                path: PathBuf::from(crate::lookup::join::append(base.path().as_os_str(), rest, "\\")),
+                path: std_path(&append(&grammar::OsString::from(base.path().as_os_str()), rest)),
                 origin: asked.unwrap_or(Origin::ProcessCwd),
             }
         }
-        PathType::Rooted | PathType::Relative => {
-            let cwd = process_cwd()?;
-            if crate::lookup::is_rooted_on_device(name, Some(cwd.as_os_str()))
-                && match on_device {
-                    OnDevice::Refuse => true,
-                    OnDevice::PutOnVolume => {
-                        !(is_verbatim(&cwd)
-                            && crate::lookup::join::verbatim_names_volume(cwd.as_os_str().as_encoded_bytes()))
-                    }
+        Anchor::Rooted | Anchor::None => {
+            let dir = process_cwd()?;
+            let cwd = grammar::OsString::from(dir.as_os_str());
+            let completed = complete(&cwd, name.as_os_str()).or_else(|e| {
+                match on_device {
+                    OnDevice::PutOnVolume if is_verbatim(&dir) => put_on_volume(&dir, &name),
+                    OnDevice::PutOnVolume | OnDevice::Refuse => None,
                 }
-            {
-                return Err(crate::lookup::rooted_on_device(path));
-            }
-            // On a verbatim cwd a relative name is joined as written: `GetFullPathNameW` then
-            // collapses it with Win32's floor, which `join` would already have applied as std's. A
-            // rooted one is `join`ed onto the cwd's drive or share.
-            let path = if is_verbatim(&cwd) && path_type(name) == PathType::Relative {
-                crate::lookup::join::concat(cwd.as_os_str(), name, "\\")
-            } else {
-                crate::lookup::join::join(cwd.as_os_str(), name, "\\")
-            };
+                .ok_or_else(|| rooted_on_device(name.as_os_str(), e))
+            })?;
             Completed {
-                path: PathBuf::from(path),
+                path: std_path(&completed),
                 origin: Origin::ProcessCwd,
             }
         }
     };
-    // `GetFullPathNameW` completes these two types without reading any process state.
+    // `GetFullPathNameW` completes such a path without reading any process state.
     debug_assert!(
-        matches!(
-            path_type(done.path.as_os_str()),
-            PathType::Unc | PathType::DriveAbsolute
-        ),
+        is_verbatim(&done.path)
+            || parse(done.path.as_os_str()).is_ok_and(|path| name_kind(&path) == NameKind::Absolute),
         "{path:?} must anchor to a fully qualified path, got {:?}",
         done.path
     );
     Ok(done)
 }
 
+/// The rooted name `name` on the volume of the verbatim directory `dir`, in its verbatim spelling. `None`
+/// for one that is on no drive, share or volume GUID:
+/// `\\?\GLOBALROOT` or a server with no share leaves the name nothing to be rooted on.
+fn put_on_volume(dir: &Path, name: &grammar::Path) -> Option<grammar::OsString> {
+    let dir = grammar::PathBuf::from_std_path(dir).ok()?;
+    let names_volume = match dir.anchor() {
+        Anchor::Drive { .. } => true,
+        Anchor::Unc { .. } => dir.is_fully_qualified(),
+        Anchor::Device { name } => {
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            name.starts_with("volume{") && name.ends_with('}')
+        }
+        Anchor::None | Anchor::Rooted => false,
+    };
+    if !names_volume {
+        return None;
+    }
+    // In normal form first, so a `..` in the name stops at the volume's root.
+    dir.join(&name.lexically_normal()).to_verbatim().ok()
+}
+
 /// Each drive's own directory for one spawn: the `=Q:` value in the child's environment
 /// when all of these hold, else none, so the drive's root is used:
 ///
-/// - it is [`DriveAbsolute`](crate::lookup::PathType::DriveAbsolute) (`Q:\x`), so not UNC, verbatim
-///   or device, rooted, relative, or a bare `Q:`;
+/// - it is drive-absolute (`Q:\x`), so not UNC, verbatim or device, rooted, relative, or a bare `Q:`;
 /// - `GetFullPathNameW` returns it unchanged, so not `Q:/x`, `Q:\x\.`, `Q:\x.` or `Q:\x\\y`;
 /// - it is at most 259 UTF-16 units, so it fits `MAX_PATH` with its NUL. A long-path-aware child
 ///   ignores a longer one too, so this is not a long-path feature;
@@ -609,7 +615,7 @@ impl<'a> DriveDirs<'a> {
     pub(crate) fn get(&self, drive: &OsStr) -> Option<OsString> {
         let dir = self.env.get(drive_cwd_var(drive)).filter(|dir| {
             dir.encode_wide().count() <= MAX_PATH_UNITS
-                && crate::lookup::path_type(dir) == crate::lookup::PathType::DriveAbsolute
+                && is_drive_absolute(dir)
                 // A drive-absolute path is normalised without reading any process state.
                 && full_path_name(Path::new(dir)).is_ok_and(|full| full.as_os_str() == *dir)
         })?;
@@ -668,7 +674,18 @@ pub(crate) fn absolutise_exact_on(
 
 /// Whether `path` is verbatim (`\\?\`), which Win32 passes to the filesystem unparsed.
 fn is_verbatim(path: &Path) -> bool {
-    path.as_os_str().as_encoded_bytes().starts_with(br"\\?\")
+    is_verbatim_spelling(&grammar::OsString::from(path.as_os_str()))
+}
+
+/// The string `path` spells, as a `std` path.
+fn std_path(path: &grammar::OsStr) -> PathBuf {
+    PathBuf::from(path.to_os_string())
+}
+
+/// Whether `path` is `Q:\x`, not verbatim.
+fn is_drive_absolute(path: &OsStr) -> bool {
+    !is_verbatim(Path::new(path))
+        && parse(path).is_ok_and(|path| matches!(path.anchor(), Anchor::Drive { rooted: true, .. }))
 }
 
 /// `GetFullPathNameW` on `path`.
@@ -707,10 +724,6 @@ fn check_exact(program: &Path) -> Result<(), Error> {
 /// the first checks pass. A token written verbatim is taken as written, as
 /// `CreateProcessW` loads it; one made verbatim by its base is normalised.
 ///
-/// The UNC share check runs on the form `CreateProcessW` would be handed: `\\tool.exe` and a verbatim
-/// `\\?\UNC\srv\\x.exe` are unchanged and refused, while `\\srv\\shr\x.exe` becomes
-/// `\\srv\shr\x.exe` and is admitted.
-///
 /// The elevated path hands `ShellExecuteEx` this too, for a program it has already held fully
 /// qualified, which `anchored` then returns as it is.
 pub(crate) fn complete_exact(
@@ -733,13 +746,10 @@ pub(crate) fn complete_exact(
         reject_unnameable_program(&full)?;
         full
     };
-    match super::unc_without_share_refusal(loaded.as_os_str(), true) {
-        Some(refused) => Err(refused),
-        None => Ok(loaded),
-    }
+    Ok(loaded)
 }
 
-/// [`crate::lookup::ResolveInput::normalise`]: `GetFullPathNameW`, as [`complete_exact`] completes
+/// [`ResolveInput::normalise`]: `GetFullPathNameW`, as [`complete_exact`] completes
 /// a `raw_executable()` token on a verbatim cwd. A candidate holds no NUL: the name, the base and the
 /// environment it is built from were each checked or cannot hold one.
 fn normalise_candidate(candidate: &Path) -> std::io::Result<PathBuf> {

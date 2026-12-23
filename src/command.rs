@@ -239,6 +239,9 @@ impl Command {
     /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
     /// above — DOES search the app directory.
     ///
+    /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
+    /// holds no program: see [`lookup`](crate::lookup).
+    ///
     /// The directory resolved against is the one the child runs in. `current_dir`, or this
     /// process's cwd when none is set, is read once and handed to `CreateProcessW` completed, so a
     /// concurrent `set_current_dir` cannot load one directory's file and run the child in another.
@@ -357,7 +360,8 @@ impl Command {
     ///   On Windows, a rooted name (`\bin\tool.exe`) resolved against a verbatim (`\\?\`) or
     ///   device (`\\.\`) working directory is refused too: Win32 completes it to
     ///   `\\bin\tool.exe`, off that directory's volume (measured). So is a relative one whose
-    ///   `..` Win32 completes past a verbatim share, to a share root or no share at all. The `std`
+    ///   `..` Win32 completes past a verbatim share, to a share root or no share at all, or off a
+    ///   device directory's drive, share or device (`..\..\t.exe` on `\\.\C:\d`). The `std`
     ///   backend and cosca before this rule resolved such a rooted name onto the directory's own
     ///   volume.
     /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, the search above ran,

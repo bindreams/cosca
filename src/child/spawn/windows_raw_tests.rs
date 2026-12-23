@@ -906,7 +906,7 @@ fn target_refuses_a_misshapen_exact_program_before_its_current_dir() {
     for (program, said) in [
         (r"\\tool.exe", "names no share"),
         (r"\\?\UNC\\x\t.exe", "names no share"),
-        (r"\\?\UNC\srv\\x.exe", "names no share"),
+        (r"\\?\UNC\srv\\x.exe", "cannot be read as a Windows path"),
         (r"\\.\UNC\\x\t.exe", "names no file"),
         (r"\\.\UNC\t.exe", "names no file"),
         (r"\\.\UNC\srv\\t.exe", "names no file"),
@@ -933,6 +933,28 @@ fn target_refuses_a_misshapen_exact_program_before_its_current_dir() {
             }
             Err(other) => panic!("{program:?}: expected Io(InvalidInput), got {other:?}"),
             Ok(got) => panic!("{program:?}: must be refused, got {got:?}"),
+        }
+    }
+}
+
+/// The std route names a program refused on its shape before a refused `current_dir` too.
+///
+/// Mutant: the std route leaves the program's shape unchecked.
+#[skuld::test]
+fn the_std_route_refuses_a_misshapen_program_before_its_current_dir() {
+    for (program, said) in [
+        (r"C:\t\", "names no file"),
+        (r"\\?\C:\t\.\x.exe", "cannot be read as a Windows path"),
+    ] {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        cmd.executable(program).args(["tool"]).current_dir("");
+        let env = spawn_env_with(&cmd, || panic!("{program:?}: must not read the cwd")).unwrap();
+        match crate::child::spawn::build_std_command(&cmd, &env) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{program:?}: {e}");
+                assert!(e.to_string().contains(said), "{program:?}: {e}");
+            }
+            other => panic!("{program:?}: expected Io(InvalidInput), got {other:?}"),
         }
     }
 }
