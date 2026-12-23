@@ -420,5 +420,5 @@ fn an_already_elevated_command_keeps_its_lookup_policy() {
         ),
         "precondition: the command runs as is"
     );
-    assert_eq!(rewritten.derived.lookup_policy(), &ErrorPolicy::PASS_OVER_DENIED);
+    assert_eq!(rewritten.derived.get_on_lookup_error(), &ErrorPolicy::PASS_OVER_DENIED);
 }

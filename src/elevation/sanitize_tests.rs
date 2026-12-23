@@ -94,3 +94,11 @@ fn filter_runs_the_closure() {
     assert_eq!(keys(&kept), vec!["PATH"]);
     assert_eq!(keys(&stripped), vec!["SECRET"]);
 }
+
+/// Mutant: `keeps` hands the filter another value than the one asked about.
+#[skuld::test]
+fn keeps_hands_a_filter_the_value() {
+    let s = EnvSanitizer::filter(|_k, v| v != "/tmp/evil");
+    assert!(s.keeps(OsStr::new("PATH"), OsStr::new("/usr/bin")));
+    assert!(!s.keeps(OsStr::new("PATH"), OsStr::new("/tmp/evil")));
+}

@@ -464,7 +464,9 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
     ) else {
         return;
     };
+    crate::log_capture::install();
     let (_dir, marker) = marker();
+    let mark = crate::log_capture::mark();
     let _refuse = crate::containment::cgroup::fault::set_on_take_placement(|| {
         #[cfg(target_arch = "x86_64")]
         let calls = [libc::SYS_ppoll, libc::SYS_poll];
@@ -493,18 +495,20 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
     );
     crate::test_child::assert_no_child_of_this_thread("a held spawn whose attach failed");
     assert!(!marker.exists(), "the program never ran");
-    remove_leaves_whose_drain_wait_was_refused();
+    remove_leaves_reported_left(mark);
 }
 
-/// Removes this process's cgroup leaves, now empty: the filter refused the polls of their drain waits, so
-/// their drops left them.
-fn remove_leaves_whose_drain_wait_was_refused() {
+/// Removes the leaves reported left behind since `mark` because their drain could not be watched: the filter refused
+/// the polls of the waits. One left for another reason, or with no report, is `StrayLeaves`'.
+fn remove_leaves_reported_left(mark: usize) {
+    let warns = crate::log_capture::warns_since(mark, "its drain could not be watched");
     let own = crate::test_groups::cgroup_leaf::own_cgroup().expect("this process's cgroup");
-    let prefix = format!("cosca-{}-", std::process::id());
     for entry in std::fs::read_dir(&own).expect("list the own cgroup") {
-        let entry = entry.expect("list the own cgroup");
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            std::fs::remove_dir(entry.path()).expect("remove the drained leaf");
+        let leaf = entry.expect("list the own cgroup").path();
+        let report = format!("{} was not removed", leaf.display());
+        if warns.iter().any(|warn| warn.contains(&report)) {
+            // Waits without `poll` or `ppoll`, which the filter refuses on this thread.
+            crate::test_groups::cgroup_leaf::drain_and_remove_leaf(&leaf);
         }
     }
 }

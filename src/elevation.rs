@@ -3,7 +3,7 @@
 //! Windows), never the calling process.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // Effect-layer submodules are crate-internal, matching the `containment` convention.
 // Pure and cross-tested, so it is compiled everywhere — but its only in-crate
@@ -94,14 +94,14 @@ pub(crate) fn elevation_argv<'a>(
     cmd: &'a crate::command::Command,
     words: &ArgvRefusals,
 ) -> Result<&'a [OsString], crate::error::Error> {
-    use crate::command::{CommandInput, ExecutableSpec};
+    use crate::command::{Arguments, ExecutableSpec};
     let refuse = |what: &str, detail: &str| crate::error::Error::Unsupported {
         op: format!("{} {what}", words.op_prefix),
         platform: words.platform,
         detail: detail.into(),
         source: None,
     };
-    if let Some(spec) = cmd.executable_spec() {
+    if let Some(spec) = cmd.get_executable() {
         let setter = match spec {
             ExecutableSpec::Search(_) => "executable",
             ExecutableSpec::Exact(_) => "raw_executable",
@@ -114,10 +114,10 @@ pub(crate) fn elevation_argv<'a>(
             "set a program via .args([...]) before .elevate()",
         )
     };
-    let argv = match cmd.input() {
-        CommandInput::Argv(argv) => argv,
-        CommandInput::Empty => return Err(no_program()),
-        CommandInput::CommandLine(_) => return Err(refuse("of a commandline() command", words.commandline)),
+    let argv = match cmd.get_arguments() {
+        Arguments::Argv(argv) => argv,
+        Arguments::Empty => return Err(no_program()),
+        Arguments::CommandLine(_) => return Err(refuse("of a commandline() command", words.commandline)),
     };
     if argv.is_empty() {
         return Err(no_program());
@@ -273,6 +273,22 @@ pub enum Auth {
     NonInteractive,
     Askpass(PathBuf),
     Stdin(crate::Secret),
+    Gui,
+}
+
+/// The [`Auth`] a command asks for, as
+/// [`Command::get_elevation_auth`](crate::Command::get_elevation_auth) reports it: without the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind<'a> {
+    /// [`Auth::Interactive`].
+    Interactive,
+    /// [`Auth::NonInteractive`].
+    NonInteractive,
+    /// [`Auth::Askpass`], with its program.
+    Askpass(&'a Path),
+    /// [`Auth::Stdin`].
+    Stdin,
+    /// [`Auth::Gui`].
     Gui,
 }
 

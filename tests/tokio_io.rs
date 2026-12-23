@@ -546,7 +546,6 @@ async fn linux_cgroup_v2_async_kill_tree_then_drop_leaves_no_leaf(#[fixture(cgro
     } = common::spawn_echo_tree_async(false).await;
     assert_eq!(child.containment(), cosca::Containment::CgroupV2);
     let leaf = common::cgroup::cgroup_of(grand_pid);
-    let _leaf_cleanup = common::cgroup::LeafGuard::new(leaf.clone());
 
     let grand_id = cosca::identity::ProcessId::of(grand_pid)
         .found()
@@ -590,7 +589,6 @@ async fn assert_async_opted_out_tree_survives(kill_on_drop: bool, opt_out: impl 
         "a process group's disarm is a no-op, so only CgroupV2 tests the leaf's"
     );
     let leaf = common::cgroup::cgroup_of(grand_pid);
-    let _leaf_cleanup = common::cgroup::LeafGuard::new(leaf.clone());
     assert!(
         leaf.file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("cosca-")),
