@@ -126,7 +126,7 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd
 }
 
 /// The dup2 plan, precomputed in the parent so the `pre_exec` closure does no allocation.
-pub(super) struct Plan {
+pub(crate) struct Plan {
     /// Child fd -> the parent fd `dup2`ed onto it.
     mappings: BTreeMap<RawFd, OwnedFd>,
     /// Every child fd number in `mappings`, sorted — used post-fork both to detect a
@@ -144,7 +144,7 @@ pub(super) struct Plan {
 impl Plan {
     /// The plan of the child's stdio: `mappings` put onto 0 to 2. Its sources may sit on any number,
     /// 0 to 2 included: pass 1 moves a source that sits on another mapping's number out of the way.
-    pub(super) fn stdio(mappings: BTreeMap<RawFd, OwnedFd>) -> Plan {
+    pub(crate) fn stdio(mappings: BTreeMap<RawFd, OwnedFd>) -> Plan {
         Plan::build(mappings, Vec::new())
     }
 

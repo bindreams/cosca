@@ -92,7 +92,7 @@ pub(super) const fn mark_kind(call: MarkCall) -> u8 {
 }
 
 /// A spawned child, in the box over the pidfd its clone gave it.
-pub(in crate::child::spawn) struct Started {
+pub(crate) struct Started {
     pub(in crate::child::spawn) pid: u32,
     pub(in crate::child::spawn) owned: OwnedChild,
 }

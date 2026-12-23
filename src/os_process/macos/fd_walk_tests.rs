@@ -160,13 +160,12 @@ fn a_walk_that_fails_in_the_child_fails_the_spawn() {
     let listing = FdListing {
         dev_fd: tempfile::tempfile().expect("tempfile").into(),
     };
-    let mut cmd = std::process::Command::new("/usr/bin/touch");
-    cmd.arg(&marker);
-    crate::child::spawn::in_child::register_alone(&mut cmd, |steps| steps.close_inherited(listing));
-    let spawned = crate::test_spawn::spawn(&mut cmd);
+    let mut steps = crate::child::spawn::in_child::InChild::default();
+    steps.close_inherited(listing);
+    let spawned = crate::child::spawn::in_child::spawn_sh(&format!("touch '{}'", marker.display()), steps);
     let failed = spawned.is_err();
-    if let Ok(mut child) = spawned {
-        child.wait().expect("reap touch");
+    if let Ok(started) = spawned {
+        _ = crate::child::spawn::in_child::exit_code(&started);
     }
     assert!(failed, "the walk of a regular file fails the spawn");
     assert!(!marker.exists(), "the program never ran");

@@ -1386,7 +1386,7 @@ fn a_failed_sweep_of_a_child_that_failed_its_identity_check_is_one_cleanup_failu
 
 // A child with no unique id =====
 
-/// A contained root started the std route's way: `prepare`'s steps over `kernel`, `fds` mapped, in one
+/// A contained root started by std: `prepare`'s steps over `kernel`, `fds` mapped, in one
 /// hook, so it holds a marker its `Prepared` names. `cmd` is built by the test.
 fn marked_std_child(
     mut cmd: std::process::Command,
@@ -1417,7 +1417,7 @@ fn marked_std_child(
         .expect("prepare a contained root")
     };
     assert!(prepared.marker.is_some(), "a contained macOS root gets a marker");
-    steps.register(&mut cmd);
+    crate::child::spawn::in_child::register_alone(&mut cmd, steps);
     let child = crate::test_child::StdChild::spawn(&mut cmd);
     (child, prepared)
 }

@@ -131,7 +131,7 @@ impl InChild {
 
     /// On the core: put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back
     /// to its default after it, as std does unless the binary was built with `-Zon-broken-pipe`.
-    pub(super) fn map_stdio(&mut self, plan: fd_map::Plan) {
+    pub(crate) fn map_stdio(&mut self, plan: fd_map::Plan) {
         debug_assert!(self.stdio.is_none(), "a spawn has one stdio plan");
         self.stdio = Some(plan);
         self.sigpipe_default = true;
@@ -337,35 +337,65 @@ impl InChild {
     }
 }
 
-/// Register a hook on `cmd` with only the steps `add` adds; returns what `add` returned.
-#[cfg(all(test, not(target_os = "linux")))]
-pub(crate) fn register_alone<R>(cmd: &mut std::process::Command, add: impl FnOnce(&mut InChild) -> R) -> R {
-    let mut steps = InChild::default();
-    let added = add(&mut steps);
-    steps.register(cmd);
-    added
+/// macOS: registers `steps` on `cmd` as a hook of std's, for a test that needs a process that holds a marker and
+/// itself holds `spawn_lock`, which the core's start takes. The hook owns every descriptor the steps hold, so
+/// they stay open for as long as `cmd` does.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn register_alone(cmd: &mut std::process::Command, mut steps: InChild) {
+    debug_assert!(steps.moved.is_none(), "a std hook has no status channel to move");
+    // SAFETY: every step makes only raw system calls on values made before the fork, and allocates nothing.
+    unsafe { cmd.pre_exec(move || steps.steps().map_err(|failed| failed.error)) };
 }
 
-/// Linux: `/bin/sh -c script`, spawned through the ordinary spawn's own entry ([`super::fork_spawn::start`]) with
-/// `steps` as the child's steps, in this process's environment. The spawn's error is the `io::Error` of its errno.
+/// Spawns `program` after `steps` by the platform's own start ([`super::fork_spawn::start`]), with no
+/// containment and no elevation. Takes `spawn_lock`.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn spawn_sh(script: &str, steps: InChild) -> io::Result<super::fork_spawn::Started> {
-    spawn_sh_placed(script, steps, None)
+pub(super) fn start_uncontained(
+    program: &super::program::Program,
+    steps: InChild,
+) -> Result<super::fork_spawn::Started, super::SpawnFailure> {
+    start_placed(program, steps, None)
 }
 
-/// [`spawn_sh`] for a child with a cgroup `leaf`, on which the spawn records the child's placement report.
+/// Spawns `program` after `steps` by the platform's own start ([`super::fork_spawn::start`]), with no
+/// containment and no elevation. Takes `spawn_lock`.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn start_uncontained(
+    program: &super::program::Program,
+    mut steps: InChild,
+) -> Result<super::fork_spawn::Started, super::SpawnFailure> {
+    let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
+    let own = super::fork_spawn::own_id(&*kernel).expect("own id");
+    let lock = super::spawn_lock();
+    let prepared = crate::containment::prepare(
+        &mut steps,
+        &crate::containment::ContainRequest::default(),
+        false,
+        &crate::command::flags::FlagsRequest::default(),
+        &[],
+        false,
+        None,
+        &kernel,
+    )
+    .expect("prepare no containment");
+    let on_failure = super::fork_spawn::OnFailure {
+        policy: super::policy::SpawnPolicy::SYNC,
+        elevation: None,
+    };
+    super::fork_spawn::start(program, steps, prepared, kernel, own, on_failure, lock).map(|(started, _)| started)
+}
+
+/// Linux: [`start_uncontained`] for a child with a cgroup `leaf`, on which the spawn records the child's
+/// placement report.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn spawn_sh_placed(
-    script: &str,
+fn start_placed(
+    program: &super::program::Program,
     steps: InChild,
     leaf: Option<&mut crate::containment::cgroup::CgroupLeaf>,
-) -> io::Result<super::fork_spawn::Started> {
-    let mut cmd = crate::Command::new();
-    cmd.executable("/bin/sh").args(["sh", "-c", script]);
-    let program = crate::test_support::program(&cmd, std::env::vars_os().collect());
+) -> Result<super::fork_spawn::Started, super::SpawnFailure> {
     let lock = super::spawn_lock();
     super::fork_spawn::start(
-        &program,
+        program,
         steps,
         crate::identity::spawn_kernel(crate::identity::HostKernel),
         super::fork_spawn::OnFailure {
@@ -376,12 +406,37 @@ pub(super) fn spawn_sh_placed(
         },
         lock,
     )
-    .map_err(|failure| failure.expect_not_started().into_io())
 }
 
-/// Linux: waits for a child [`spawn_sh`] started and returns its exit code.
+/// `/bin/sh -c script`, in this process's environment.
+#[cfg(all(test, unix))]
+fn sh(script: &str) -> super::program::Program {
+    let mut cmd = crate::Command::new();
+    cmd.executable("/bin/sh").args(["sh", "-c", script]);
+    crate::test_support::program(&cmd, std::env::vars_os().collect())
+}
+
+/// [`start_uncontained`] of `/bin/sh -c script`, in this process's environment. The spawn's error is the
+/// `io::Error` of its errno.
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_sh(script: &str, steps: InChild) -> io::Result<super::fork_spawn::Started> {
+    start_uncontained(&sh(script), steps).map_err(|failure| failure.expect_not_started().into_io())
+}
+
+/// Linux: [`spawn_sh`] for a child with a cgroup `leaf`, on which the spawn records the child's placement
+/// report.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn exit_code(started: &super::fork_spawn::Started) -> Option<i32> {
+pub(super) fn spawn_sh_placed(
+    script: &str,
+    steps: InChild,
+    leaf: &mut crate::containment::cgroup::CgroupLeaf,
+) -> io::Result<super::fork_spawn::Started> {
+    start_placed(&sh(script), steps, Some(leaf)).map_err(|failure| failure.expect_not_started().into_io())
+}
+
+/// Waits for a child [`spawn_sh`] started and returns its exit code.
+#[cfg(all(test, unix))]
+pub(crate) fn exit_code(started: &super::fork_spawn::Started) -> Option<i32> {
     use crate::child::owned::ChildWaitOutcome;
     use crate::os_process::child::ExitRecord;
 

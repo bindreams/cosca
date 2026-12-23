@@ -4,22 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io::Read;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{PipeReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-#[cfg(not(target_os = "linux"))]
-use std::os::unix::process::CommandExt;
-#[cfg(not(target_os = "linux"))]
-use std::process::{Command, Stdio};
 
 use super::install;
-#[cfg(not(target_os = "linux"))]
-use crate::child::spawn::in_child::register_alone;
-use crate::child::spawn::in_child::InChild;
+use crate::child::spawn::in_child::{exit_code, spawn_sh, InChild};
 use crate::test_own_process::{own_process, test_path};
-#[cfg(not(target_os = "linux"))]
-use crate::test_spawn::spawn;
 use crate::test_stdio::RestoreStdio;
 
 /// A throwaway file holding `content`, rewound to its start so a child reading it from the
@@ -31,48 +21,29 @@ fn file_with(content: &str) -> File {
     f
 }
 
-/// `install` on `cmd`, as the only step of its hook.
-#[cfg(not(target_os = "linux"))]
-fn install_on(cmd: &mut Command, mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Result<()> {
-    register_alone(cmd, |steps| install(steps, mappings))
-}
-
-/// Spawn `/bin/sh -c script` with `mappings` installed exactly as a real `Command::fd()` caller
-/// would, and return its captured stdout as a `String`.
-#[cfg(not(target_os = "linux"))]
-fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c").arg(script).stdout(Stdio::piped());
-    install_on(&mut cmd, mappings).expect("install");
-    let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn /bin/sh");
-    assert!(out.status.success(), "child failed: {out:?}");
-    String::from_utf8(out.stdout).expect("utf8 stdout")
-}
-
 /// Spawn `/bin/sh -c script` through the ordinary spawn's entry with `mappings` installed exactly as a real
 /// `Command::fd()` caller would, and return its captured stdout as a `String`.
-#[cfg(target_os = "linux")]
 fn run_sh(script: &str, mappings: BTreeMap<RawFd, OwnedFd>) -> String {
-    let (mut stdout_read, steps) = sh_steps(mappings);
-    let started = crate::child::spawn::in_child::spawn_sh(script, steps).expect("spawn /bin/sh");
-    let mut stdout = String::new();
-    stdout_read.read_to_string(&mut stdout).expect("read the stdout");
-    assert_eq!(
-        crate::child::spawn::in_child::exit_code(&started),
-        Some(0),
-        "child failed"
-    );
-    stdout
+    let (stdout, steps) = sh_steps(mappings);
+    output_of(script, stdout, steps)
 }
 
 /// The steps of a child whose stdout is a pipe (its read end is returned) and whose fds are `mappings`.
-#[cfg(target_os = "linux")]
-fn sh_steps(mappings: BTreeMap<RawFd, OwnedFd>) -> (std::io::PipeReader, InChild) {
+fn sh_steps(mappings: BTreeMap<RawFd, OwnedFd>) -> (PipeReader, InChild) {
     let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     let mut steps = InChild::default();
     steps.map_stdio(super::Plan::stdio(BTreeMap::from([(1, OwnedFd::from(stdout_write))])));
     install(&mut steps, mappings).expect("install");
     (stdout_read, steps)
+}
+
+/// What `/bin/sh -c script` with `steps` writes to its stdout, whose read end is `stdout`. The script succeeds.
+fn output_of(script: &str, mut stdout: PipeReader, steps: InChild) -> String {
+    let started = spawn_sh(script, steps).expect("spawn /bin/sh");
+    let mut written = String::new();
+    stdout.read_to_string(&mut written).expect("read the stdout");
+    assert_eq!(exit_code(&started), Some(0), "child failed");
+    written
 }
 
 /// A shell snippet that reads `fd` via `/dev/fd/N`, never via `<&N` (see the module docs).
@@ -159,12 +130,9 @@ fn preserve_clears_cloexec_so_the_fd_survives_exec() {
     let f = file_with("preserved");
     let owned: OwnedFd = f.into();
     let raw = owned.as_raw_fd();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c").arg(read_fd(raw)).stdout(Stdio::piped());
-    register_alone(&mut cmd, |steps| steps.preserve(owned));
-    let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn");
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "preserved");
+    let (stdout, mut steps) = sh_steps(BTreeMap::new());
+    steps.preserve(owned);
+    assert_eq!(output_of(&read_fd(raw), stdout, steps), "preserved");
 }
 
 /// Baseline for the previous test: the identical setup MINUS the preserve step must NOT
@@ -177,13 +145,9 @@ fn without_preserve_the_fd_is_closed_at_exec() {
     let f = file_with("not-preserved");
     let owned: OwnedFd = f.into();
     let raw = owned.as_raw_fd();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(format!("{} 2>/dev/null || echo CLOSED", read_fd(raw)))
-        .stdout(Stdio::piped());
-    let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn");
-    drop(owned); // keep it alive in the parent until after spawn, exactly like a real caller
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "CLOSED");
+    let out = run_sh(&format!("{} 2>/dev/null || echo CLOSED", read_fd(raw)), BTreeMap::new());
+    drop(owned); // open in the parent across the spawn, as the preserve step's descriptor is
+    assert_eq!(out.trim(), "CLOSED");
 }
 
 // Very large child fds fail at spawn, not at install =====
@@ -195,28 +159,16 @@ fn without_preserve_the_fd_is_closed_at_exec() {
 #[skuld::test]
 fn an_i32_max_child_fd_fails_at_spawn_not_at_install() {
     let f = file_with("x");
-    let mapping = BTreeMap::from([(i32::MAX, f.into())]);
-    #[cfg(not(target_os = "linux"))]
-    let err = {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg("true").stdout(Stdio::piped());
-        install_on(&mut cmd, mapping).expect("i32::MAX must be accepted by install");
-        crate::test_spawn::spawn(&mut cmd)
-            .and_then(|c| c.wait_with_output())
-            .expect_err("dup2 onto i32::MAX must fail the spawn with an Err, not abort the child")
-    };
-    #[cfg(target_os = "linux")]
-    let err = failed_spawn_of_true(mapping);
+    let err = failed_spawn_of_true(BTreeMap::from([(i32::MAX, f.into())]));
     // EBADF (or whatever the target OS reports for an out-of-range dup2 target) — not a crash,
     // not a hang, just a normal io::Error.
     assert!(err.raw_os_error().is_some(), "expected an OS error, got {err:?}");
 }
 
 /// The error of the spawn of `true` with `mappings` installed, which must fail.
-#[cfg(target_os = "linux")]
 fn failed_spawn_of_true(mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Error {
     let (_stdout, steps) = sh_steps(mappings);
-    match crate::child::spawn::in_child::spawn_sh("true", steps) {
+    match spawn_sh("true", steps) {
         Err(err) => err,
         Ok(started) => panic!("the spawn succeeded (child {})", started.pid),
     }
@@ -224,7 +176,6 @@ fn failed_spawn_of_true(mappings: BTreeMap<RawFd, OwnedFd>) -> std::io::Error {
 
 /// Lowers this process's soft `RLIMIT_NOFILE` to 256, which its children inherit: the limit the tests below
 /// need for the child's `dup2`s. For a process of the test's own, which the `Completion` witnesses.
-#[cfg(target_os = "linux")]
 fn lower_the_limit_to_256(_own_process: &crate::test_own_process::Completion) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -244,57 +195,24 @@ fn lower_the_limit_to_256(_own_process: &crate::test_own_process::Completion) {
 /// than an abort. This is the process-level regression test; `cosca::Command::fd`-level coverage
 /// lives in `tests/spawn_io.rs`.
 ///
-/// Lowers the `RLIMIT_NOFILE` of the CHILD to 256, so `1_000_000` is guaranteed out of range for THIS
-/// spawn regardless of the host's own ambient `ulimit -n`. Without it, this would depend on the
-/// runner: on Linux, a soft limit raised past `1_000_000` is entirely ordinary (see
-/// `tests/common::RestoreRlimitNofile`'s doc), so the same `dup2` this test expects to fail could
-/// instead succeed. On macOS a `pre_exec` hook registered BEFORE `install`'s does it; on Linux, which
-/// has no hook, the test's own process does (the child inherits the limit).
+/// The test's own process lowers its `RLIMIT_NOFILE` to 256, which the child inherits, so `1_000_000` is
+/// guaranteed out of range for THIS spawn regardless of the host's own ambient `ulimit -n`. Without it, this
+/// would depend on the runner: on Linux, a soft limit raised past `1_000_000` is entirely ordinary (see
+/// `tests/common::RestoreRlimitNofile`'s doc), so the same `dup2` this test expects to fail could instead
+/// succeed.
 #[skuld::test]
 fn an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install() {
-    #[cfg(target_os = "linux")]
-    {
-        let Some(done) = own_process(
-            test_path!(an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install),
-            crate::test_spawn::spawn,
-        ) else {
-            return;
-        };
-        lower_the_limit_to_256(&done);
-        let mapping = BTreeMap::from([(1_000_000, file_with("x").into())]);
-        let err = failed_spawn_of_true(mapping);
-        assert!(err.raw_os_error().is_some(), "expected an OS error, got {err:?}");
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let f = file_with("x");
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg("true").stdout(Stdio::piped());
-
-        // SAFETY: `pre_exec` runs post-fork, pre-exec, in the child only; `setrlimit` is a checked,
-        // non-allocating raw syscall. Registered first so it runs before the fd map's hook.
-        unsafe {
-            cmd.pre_exec(|| {
-                let lim = libc::rlimit {
-                    rlim_cur: 256,
-                    rlim_max: 256,
-                };
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        install_on(&mut cmd, BTreeMap::from([(1_000_000, f.into())]))
-            .expect("1_000_000 must be accepted by install (representable, just not achievable)");
-        let err = crate::test_spawn::spawn(&mut cmd)
-            .and_then(|c| c.wait_with_output())
-            .expect_err("dup2 onto an unachievable fd number must fail the spawn with an Err, not abort the child");
-        // EBADF (or whatever the target OS reports for an out-of-range dup2 target) — not a crash,
-        // not a hang, just a normal io::Error.
-        assert!(err.raw_os_error().is_some(), "expected an OS error, got {err:?}");
-    }
+    let Some(done) = own_process(
+        test_path!(an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    lower_the_limit_to_256(&done);
+    let err = failed_spawn_of_true(BTreeMap::from([(1_000_000, file_with("x").into())]));
+    // EBADF (or whatever the target OS reports for an out-of-range dup2 target) — not a crash,
+    // not a hang, just a normal io::Error.
+    assert!(err.raw_os_error().is_some(), "expected an OS error, got {err:?}");
 }
 
 // One distant child_fd must not inflate every temporary past a tight RLIMIT_NOFILE =====
@@ -307,9 +225,7 @@ fn an_out_of_range_but_representable_child_fd_fails_at_spawn_not_at_install() {
 /// 255 target.
 #[skuld::test]
 fn a_distant_high_target_does_not_inflate_every_other_temporary_past_a_tight_rlimit() {
-    // On Linux, which has no hook for the child's limit, the test's own process lowers it: the child
-    // inherits it.
-    #[cfg(target_os = "linux")]
+    // The test's own process lowers its limit, which the child inherits.
     let Some(done) = own_process(
         test_path!(a_distant_high_target_does_not_inflate_every_other_temporary_past_a_tight_rlimit),
         crate::test_spawn::spawn,
@@ -333,109 +249,30 @@ fn a_distant_high_target_does_not_inflate_every_other_temporary_past_a_tight_rli
         (255, c_owned),
     ]);
 
-    #[cfg(target_os = "linux")]
-    let stdout = {
-        lower_the_limit_to_256(&done);
-        run_sh(&script, mappings).into_bytes()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let stdout = {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(script).stdout(Stdio::piped());
-
-        // Lower the CHILD's RLIMIT_NOFILE to 256 before the fd map's hook runs. `pre_exec` hooks run
-        // in registration order, and the fd map's step runs last — so registering this one first
-        // mirrors the order containment steps rely on in production.
-        unsafe {
-            cmd.pre_exec(|| {
-                let lim = libc::rlimit {
-                    rlim_cur: 256,
-                    rlim_max: 256,
-                };
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        install_on(&mut cmd, mappings).expect("install");
-        let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn /bin/sh");
-        assert!(out.status.success(), "child failed: {out:?}");
-        out.stdout
-    };
+    lower_the_limit_to_256(&done);
     assert_eq!(
-        stdout, b"AAABBB",
+        run_sh(&script, mappings),
+        "AAABBB",
         "the swap must still resolve correctly even with a numerically distant child_fd \
          elsewhere in the mapping set"
     );
 }
 
-// A parent_fd below fd 3 must not be clobbered by std's own stdio dup2 =====
+// A parent_fd below fd 3 must not be clobbered by the child's stdio dup2 =====
 
 /// A mapping whose parent-side source starts out sitting at fd 2 — because the current process
 /// just closed its own fd 2 and the source is the next thing opened — must not be silently
-/// repointed to whatever std's OWN `.stderr()` setup later `dup2`s onto fd 2 in the child. Std
-/// runs that dup2 in the child BEFORE any `pre_exec` hook (including `install`'s own), so
-/// without a parent-side relocation, `fd_map`'s later `dup2(2, 3)` would duplicate the stderr
-/// pipe (now sitting at fd 2) instead of the mapping's actual source. Reproduces the bug measured
-/// on tokio: `close(2)`, `stderr(pipe())` + `fd(3, null)` delivered the stderr pipe's bytes
+/// repointed to the stderr pipe the child's stdio plan `dup2`s onto fd 2. That plan runs before the
+/// fd map's, so without a parent-side relocation, the map's later `dup2(2, 3)` would duplicate the
+/// stderr pipe (now sitting at fd 2) instead of the mapping's actual source. Reproduces the bug
+/// measured on tokio: `close(2)`, `stderr(pipe())` + `fd(3, null)` delivered the stderr pipe's bytes
 /// through fd 3 instead of the mapping's real source.
-#[cfg(not(target_os = "linux"))]
+///
+/// Mutant: the relocation above stdio is dropped.
 #[skuld::test]
 fn a_source_starting_below_fd_3_is_moved_before_stdio_dup2_can_clobber_it() {
     let Some(done) = own_process(
         test_path!(a_source_starting_below_fd_3_is_moved_before_stdio_dup2_can_clobber_it),
-        spawn,
-    ) else {
-        return;
-    };
-    let _restore = RestoreStdio::close(&done, &[2]);
-    // The next fd opened lands at 2 (just closed above by `RestoreStdio::close`) — this IS the
-    // mapping's source, at the exact number the bug needs to reproduce.
-    let owned: OwnedFd = file_with("fd3-token").into();
-    assert_eq!(
-        owned.as_raw_fd(),
-        2,
-        "test setup invariant: the source must land exactly at fd 2 to reproduce the bug"
-    );
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(format!(
-            // Without the relocation fd 3 is the stderr pipe, and `cat` on it would block on its own writer.
-            "if test -f /dev/fd/3; then {} >&1; else printf %s fd3-is-not-a-regular-file; fi; echo unrelated-stderr >&2",
-            read_fd(3)
-        ))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    install_on(&mut cmd, BTreeMap::from([(3, owned)])).expect("install");
-
-    let out = crate::test_spawn::output_captured(&mut cmd).expect("spawn /bin/sh");
-    assert!(out.status.success(), "child failed: {out:?}");
-    assert_ne!(
-        out.stdout, b"fd3-is-not-a-regular-file",
-        "fd 3 in the child is not a regular file: the relocation is missing and fd 3 is the stderr pipe"
-    );
-    assert_eq!(
-        out.stdout, b"fd3-token",
-        "fd 3 in the child must deliver the mapping's OWN source, not whatever std's stdio \
-         dup2 later put at the parent-side fd 2 number"
-    );
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap().trim(),
-        "unrelated-stderr",
-        "the stderr pipe must carry only the child's own stderr writes, not fd 3's bytes"
-    );
-}
-
-/// The same hazard on Linux, where the child's own steps `dup2` its stdio onto 0 to 2 (a plan of their
-/// own) before the fd map's: a source that starts out at fd 2 must not be repointed to the stderr
-/// pipe the stdio plan puts there.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it() {
-    let Some(done) = own_process(
-        test_path!(a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -449,7 +286,7 @@ fn a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it() 
         2,
         "test setup invariant: the source must land exactly at fd 2 to reproduce the bug"
     );
-    let (mut stdout_read, stdout_write) = std::io::pipe().expect("pipe");
+    let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     let (mut stderr_read, stderr_write) = std::io::pipe().expect("pipe");
     let mut steps = InChild::default();
     steps.map_stdio(super::Plan::stdio(BTreeMap::from([
@@ -463,15 +300,9 @@ fn a_source_starting_below_fd_3_is_moved_before_the_stdio_plan_can_clobber_it() 
         "if test -f /dev/fd/3; then {} >&1; else printf %s fd3-is-not-a-regular-file; fi; echo unrelated-stderr >&2",
         read_fd(3)
     );
-    let started = crate::child::spawn::in_child::spawn_sh(&script, steps).expect("spawn /bin/sh");
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    stdout_read.read_to_string(&mut stdout).expect("read the stdout");
+    let stdout = output_of(&script, stdout_read, steps);
+    let mut stderr = String::new();
     stderr_read.read_to_string(&mut stderr).expect("read the stderr");
-    assert_eq!(
-        crate::child::spawn::in_child::exit_code(&started),
-        Some(0),
-        "child failed"
-    );
     assert_ne!(
         stdout, "fd3-is-not-a-regular-file",
         "fd 3 in the child is not a regular file: the relocation is missing and fd 3 is the stderr pipe"

@@ -148,7 +148,7 @@ pub(in crate::child::spawn) fn own_id(kernel: &dyn Kernel) -> Result<u64, Error>
 }
 
 /// A spawned child, in the box its unique id built.
-pub(in crate::child::spawn) struct Started {
+pub(crate) struct Started {
     pub(in crate::child::spawn) pid: u32,
     pub(in crate::child::spawn) owned: OwnedChild,
     pub(in crate::child::spawn) unique: u64,
