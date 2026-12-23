@@ -82,6 +82,7 @@ pub(crate) struct FakeKernel<'a> {
     peeks: Rows<u32, io::Result<Option<Record>>>,
     consumes: Rows<u32, io::Result<Option<Record>>>,
     unique_infos: Rows<RawPid, UniqRead>,
+    lives: Rows<RawPid, bool>,
     short_bsds: Rows<RawPid, Result<libc::proc_bsdshortinfo, ReadErr>>,
     bsd_infos: Rows<RawPid, Result<libc::proc_bsdinfo, ReadErr>>,
     kinfos: Rows<RawPid, KinfoAnswer>,
@@ -124,6 +125,7 @@ impl<'a> FakeKernel<'a> {
             peeks: Rows::new(),
             consumes: Rows::new(),
             unique_infos: Rows::new(),
+            lives: Rows::new(),
             short_bsds: Rows::new(),
             bsd_infos: Rows::new(),
             kinfos: Rows::new(),
@@ -193,6 +195,12 @@ impl<'a> FakeKernel<'a> {
     /// a pid beforehand (a spawned child's) states the row from the spawn hook that knows it.
     pub(crate) fn state_unique_info(&self, pid: RawPid, answer: UniqRead) {
         self.unique_infos.push(pid, answer);
+    }
+
+    /// Every look at whether `pid` is live answers what `answer` says at that look.
+    pub(crate) fn on_every_is_live(self, pid: RawPid, answer: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.lives.push_every(pid, answer);
+        self
     }
 
     /// The next short BSD-info read of `pid` answers `answer`.
@@ -359,6 +367,7 @@ impl<'a> FakeKernel<'a> {
         self.peeks.spent()
             && self.consumes.spent()
             && self.unique_infos.spent()
+            && self.lives.spent()
             && self.short_bsds.spent()
             && self.bsd_infos.spent()
             && self.kinfos.spent()
@@ -393,6 +402,13 @@ impl Kernel for FakeKernel<'_> {
         self.unique_infos.take(&pid).unwrap_or_else(|| {
             self.real(format_args!("a unique-id read of pid {pid}"))
                 .unique_info(pid)
+        })
+    }
+
+    fn is_live(&self, pid: RawPid) -> bool {
+        self.lives.take(&pid).unwrap_or_else(|| {
+            self.real(format_args!("a look at whether pid {pid} is live"))
+                .is_live(pid)
         })
     }
 

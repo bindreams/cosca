@@ -12,7 +12,6 @@ use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{short_info, short_info_held_by, FakeKernel, HostKernel};
 use crate::test_child::blocker;
 use crate::wait::block_probe::{self, on_blocking, on_each_block};
-use crate::wait::exit_only::macos_tests::{forked_by_us_held_by, held_by_whom};
 
 /// A non-blocking pipe, as the parent's read end is.
 fn pipe() -> (OwnedFd, std::io::PipeWriter) {
@@ -470,6 +469,29 @@ fn awaiting_a_reaped_pid_answers_missing_without_blocking() {
     let report = await_report(&HostKernel, &r, pid);
     assert_eq!(block_probe::take(), [], "a reaped child is not waited for");
     assert!(matches!(report, Report::Missing), "{report:?}");
+}
+
+/// `kernel`, stating that the live child `pid` this process forked is held by whom `parent` says at
+/// each read: its `kinfo_proc` (this process at the attach) and its flavor-13 record (the parent now).
+fn forked_by_us_held_by(
+    kernel: FakeKernel<'static>,
+    pid: u32,
+    parent: impl Fn() -> u32 + Send + Sync + 'static,
+) -> FakeKernel<'static> {
+    kernel
+        .on_every_kinfo(pid, move || {
+            kinfo_proc::of_host_attached(pid, std::process::id() as libc::pid_t)
+        })
+        .on_every_short_bsd(pid, move || Ok(short_info_held_by(pid, parent(), 0)))
+}
+
+/// A kernel that reads the live child `pid` as forked by this process and held by whom `holder`
+/// says at each read, and is the host's otherwise.
+fn held_by_whom(pid: u32, holder: &Arc<AtomicU32>) -> FakeKernel<'static> {
+    let holder = Arc::clone(holder);
+    forked_by_us_held_by(FakeKernel::over(&HostKernel), pid, move || {
+        holder.load(Ordering::SeqCst)
+    })
 }
 
 /// A child that launchd holds, whose parent at a tracer's attach is this process: its tracer died

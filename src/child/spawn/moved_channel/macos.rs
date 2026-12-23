@@ -13,7 +13,7 @@ use crate::identity::Kernel;
 use crate::os_process::macos::child::ArmedChild;
 use crate::os_process::Exit;
 
-/// A child's exit as the watches of its box show it.
+/// A child's exit, as the look the spawn makes before it has a box shows it.
 impl<K: Kernel + Send> ExitEdge for ArmedChild<K> {
     fn look(&mut self) -> io::Result<Exit<'_>> {
         ArmedChild::look(self).map_err(Error::into_io)

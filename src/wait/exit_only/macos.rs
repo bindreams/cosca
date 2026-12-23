@@ -5,7 +5,7 @@
 
 use std::io;
 
-use crate::identity::{held_by, origin, Held, Kernel, Origin, UniqRead, LAUNCHD};
+use crate::identity::{held_by, Held, Kernel, UniqRead, LAUNCHD};
 
 use super::{exit_record_of, is_exit_record, Reap, Target};
 use crate::os_process::child::{Foreign, PeekOutcome};
@@ -57,46 +57,9 @@ pub(super) fn peek_with(target: &Target<'_>, verified: bool) -> io::Result<PeekO
     peek_holder(target, verified).map(|(peeked, _)| peeked)
 }
 
-/// The peek of a wait that follows the child's tracer: [`peek_holder`], and the same for a child whose unique
-/// id is not known yet.
-///
-/// Without the id, an `ECHILD` is answered by who forked the pid ([`origin`]): a process this one forked is
-/// held by a tracer, by launchd (its tracer died while it was exiting, see [`peek_holder`]) or by this process
-/// again. Any other is gone. A read that is refused is an error.
-///
-/// Residual: with no id, a foreign reap followed by a reuse of the pid by another child of this process reads
-/// as the child.
-pub(super) fn peek_traced(target: &Target<'_>) -> io::Result<(PeekOutcome, Option<u32>)> {
-    let (kernel, pid, unique) = parts(target);
-    if unique.is_some() {
-        return peek_holder(target, false);
-    }
-    match peek_raw(kernel, pid)? {
-        PeekOutcome::Foreign(Foreign::Gone) => {}
-        peeked => return Ok((peeked, None)),
-    }
-    match origin(kernel, pid) {
-        Origin::Ours { parent } if parent == LAUNCHD => Ok((PeekOutcome::Foreign(Foreign::Orphaned), None)),
-        // A tracer detached between the two reads: the child is ours again, and its own `NOTE_EXIT` reaches
-        // this process.
-        Origin::Ours { parent } if parent == std::process::id() => Ok((PeekOutcome::Running, None)),
-        Origin::Ours { parent } => Ok((PeekOutcome::Running, Some(parent))),
-        Origin::NotOurs => Ok((PeekOutcome::Foreign(Foreign::Other), None)),
-        Origin::Gone => Ok((PeekOutcome::Foreign(Foreign::Gone), None)),
-        Origin::Refused(errno) => Err(crate::error::io_context(
-            format!("pid {pid}: whether it is this process's child could not be read"),
-            io::Error::from_raw_os_error(errno),
-        )),
-        Origin::Unreadable(failure) => Err(crate::error::io_context(
-            format!("pid {pid}: whether it is this process's child could not be read (kinfo_proc)"),
-            failure,
-        )),
-    }
-}
-
 /// [`peek_with`], and the tracer that holds the child when the verdict is `Running` because a
 /// process other than this one and launchd holds it.
-fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(PeekOutcome, Option<u32>)> {
+pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(PeekOutcome, Option<u32>)> {
     let (kernel, pid, unique) = parts(target);
     let peeked = peek_raw(kernel, pid)?;
     let Some(unique) = unique else {

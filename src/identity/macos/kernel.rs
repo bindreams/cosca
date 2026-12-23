@@ -24,6 +24,12 @@ pub(crate) trait Kernel: Sync {
     /// user's process, and it sees zombies.
     fn unique_info(&self, pid: RawPid) -> UniqRead;
 
+    /// Whether a live process has the pid: `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO, 0)`. `false` is its
+    /// `ESRCH`: the process is past `P_REF_DEAD` in its exit, a zombie, or gone, whoever holds it. Any other
+    /// answer is a live one, a refusal too: the kernel looks the pid up before it asks its security policy
+    /// (`proc_pidinfo` in `proc_info.c`).
+    fn is_live(&self, pid: RawPid) -> bool;
+
     /// `proc_pidinfo(PROC_PIDT_SHORTBSDINFO, 1)`.
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
 
@@ -69,7 +75,7 @@ impl Kernel for HostKernel {
     fn unique_info(&self, pid: RawPid) -> UniqRead {
         // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
         let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
-        match pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, &mut info) {
+        match pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 1, &mut info) {
             Ok(()) => UniqRead::Found(UniqInfo {
                 unique_id: info.p_uniqueid,
                 id_version: info.p_idversion,
@@ -83,10 +89,19 @@ impl Kernel for HostKernel {
         }
     }
 
+    fn is_live(&self, pid: RawPid) -> bool {
+        // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
+        let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+        !matches!(
+            pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, &mut info),
+            Err(ReadErr::Gone)
+        )
+    }
+
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdshortinfo`.
         let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, &mut info)
+        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 1, &mut info)
             .inspect_err(|e| warn_partial(pid, libc::PROC_PIDT_SHORTBSDINFO, e))
             .map(|()| info)
     }
@@ -94,7 +109,7 @@ impl Kernel for HostKernel {
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdinfo`.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info)
+        pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, &mut info)
             .inspect_err(|e| warn_partial(pid, libc::PROC_PIDTBSDINFO, e))
             .map(|()| info)
     }
@@ -154,6 +169,7 @@ forward_kernel! {
     fn peek(&self, pid: u32) -> io::Result<Option<Record>>;
     fn consume(&self, pid: u32) -> io::Result<Option<Record>>;
     fn unique_info(&self, pid: RawPid) -> UniqRead;
+    fn is_live(&self, pid: RawPid) -> bool;
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr>;
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>);

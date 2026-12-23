@@ -1,10 +1,9 @@
 //! What the gate does on macOS alone.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,15 +11,13 @@ use super::super::{await_move, gate_pair, send_part, GateReader, MoveOutcome, Re
 use super::{gate, send_with, status_channel, DATA};
 use crate::child::lifecycle::echild;
 use crate::child::spawn::spawn_lock;
-use crate::identity::{FakeKernel, UniqRead, LAUNCHD};
+use crate::identity::{FakeKernel, HostKernel, ReadErr, UniqRead};
 use crate::os_process::fork::{CloneKind, Fork};
 use crate::os_process::macos::child::ChildKqueues;
 use crate::os_process::macos::fork::fork_libc;
-use crate::os_process::macos::kqueue::Subscription;
-use crate::test_child::{blocker, wait_until_zombie};
+use crate::test_child::blocker;
 use crate::test_support::exit_status;
 use crate::wait::block_probe::{self, on_each_block, Block};
-use crate::wait::exit_only::macos_tests::held_by_whom;
 
 const FULL_TABLE_MARKER: &str = "COSCA_TESTCFG_GATE_FULL_TABLE";
 const FULL_TABLE_CASE: &str = "COSCA_TESTCFG_GATE_FULL_TABLE_CASE";
@@ -122,25 +119,38 @@ fn a_full_table_with_no_data_behind_the_channel_answers_emfile() {
     assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{error}");
 }
 
-// The wait on a child a tracer holds =====
+// The wait on a child `waitid` does not answer for =====
+
+/// The kernel of a parent whose `waitid` answers `ECHILD` for the child `pid`, as it does while a tracer
+/// holds the child, and which may read neither the child's parents nor its id. `live` says at each look
+/// whether the pid is live. The rest is the host's.
+fn echild_and_unreadable(pid: u32, live: impl Fn() -> bool + Send + Sync + 'static) -> Arc<FakeKernel<'static>> {
+    Arc::new(
+        FakeKernel::over(&HostKernel)
+            .on_every_peek(pid, || Err(echild()))
+            .on_every_is_live(pid, live)
+            .on_every_unique_info(pid, || UniqRead::Refused(libc::EPERM))
+            .on_every_short_bsd(pid, || Err(ReadErr::Refused(libc::EPERM)))
+            .on_kinfo_refused(pid, libc::EPERM),
+    )
+}
 
 /// The wait for the move of the child `pid`, watched as a start does through `kernel`, while another process
-/// holds the channel and the gate. `on_block` runs at each block, and says whether what the wait blocks for
-/// can still come: if not, the channel is let go, so a wait that would never end settles instead.
+/// holds the channel. `on_block` runs at each block with the child's end of the gate, and says whether the
+/// wait may still go on: if not, the channel is let go, so a wait that would never end settles instead.
 fn await_move_held(
-    kernel: FakeKernel<'static>,
+    kernel: Arc<FakeKernel<'static>>,
     pid: u32,
-    mut on_block: impl FnMut(&Block<'_>) -> bool + 'static,
+    mut on_block: impl FnMut(&Block<'_>, &OwnedFd) -> bool + 'static,
 ) -> MoveOutcome {
-    let (gate, _held_gate) = gate();
+    let (gate, childs_gate) = gate();
     let (mut status, held_channel) = status_channel();
-    let kernel = Arc::new(kernel);
     let mut armed = ChildKqueues::new(&*kernel)
         .and_then(|kqueues| kqueues.arm(kernel, pid))
         .expect("watch the child");
     let held_channel = RefCell::new(Some(held_channel));
     let _hook = on_each_block(move |block| {
-        if !on_block(block) {
+        if !on_block(block, &childs_gate) {
             drop(held_channel.borrow_mut().take());
         }
     });
@@ -148,73 +158,66 @@ fn await_move_held(
     await_move(&mut GateReader::new(gate.as_fd(), DATA.len()), &mut status, &mut armed)
 }
 
-/// A child that launchd holds has ended: its tracer died while it was exiting, and no exit event of it
-/// reaches this process. The wait ends without blocking. The child really runs; its `waitid` and its parents
-/// are stated rows.
+/// A live child `waitid` answers `ECHILD` for, as one a debugger holds, is looked at again after the
+/// backoff until it moves. Nobody asks who holds it, which this process may not read.
 ///
-/// Mutant: the edge only looks at the exit watch.
+/// Mutants: an `ECHILD` is an exit; the look asks who holds the child.
 #[skuld::test]
-fn a_child_launchd_holds_has_exited_unmoved_without_a_block() {
+fn a_live_child_a_tracer_holds_is_waited_for_until_it_moves() {
     let child = blocker();
     let pid = child.id();
-    let holder = Arc::new(AtomicU32::new(LAUNCHD));
-    let kernel = held_by_whom(pid, &holder).on_every_peek(pid, || Err(echild()));
-    let outcome = await_move_held(kernel, pid, |_| false);
-    assert_eq!(block_probe::take(), [], "a child launchd holds is not waited for");
-    assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
-}
-
-/// A tracer that dies while the wait blocks wakes it, and the next look finds launchd holding the child. A
-/// live `cat` stands in for the tracer, and is ended at the first block with no timeout, by which the wait
-/// has registered it. It is also this process's child, which a real tracer need not be, so the `SIGCHLD` of
-/// its exit is stated never to come.
-///
-/// Mutant: the wait does not watch the tracer.
-#[skuld::test]
-fn a_tracer_that_dies_during_the_wait_for_the_move_wakes_it() {
-    let child = blocker();
-    let pid = child.id();
-    let mut tracer = blocker();
-    let tracer_pid = tracer.id();
-    let holder = Arc::new(AtomicU32::new(tracer_pid));
-    let kernel = held_by_whom(pid, &holder)
-        .on_every_peek(pid, || Err(echild()))
-        .on_subscribe(Subscription::Signal(libc::SIGCHLD));
-    let woken = Rc::new(Cell::new(None));
-    let mut tracer_stdin = tracer.stdin.take();
-    let outcome = await_move_held(kernel, pid, {
-        let woken = Rc::clone(&woken);
-        move |block| {
-            if block.armed.is_some() {
-                return true;
-            }
-            if let Some(stdin) = tracer_stdin.take() {
-                drop(stdin);
-                wait_until_zombie(tracer_pid);
-                holder.store(LAUNCHD, Ordering::SeqCst);
-                woken.set(block.ready());
-            }
-            woken.get() == Some(true)
+    let kernel = echild_and_unreadable(pid, || true);
+    let (moved, _moved_write) = io::pipe().expect("a pipe");
+    let mut sent = false;
+    let outcome = await_move_held(Arc::clone(&kernel), pid, move |_, gate| {
+        if sent {
+            return false;
         }
+        send_with(gate, &moved, &DATA);
+        sent = true;
+        true
     });
-    assert_eq!(woken.get(), Some(true), "the tracer's exit must wake the wait");
-    assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
+    assert_eq!(block_probe::take(), [Some(Duration::from_millis(1))]);
+    let reads = [
+        kernel.kinfo_reads(pid),
+        kernel.record_reads(pid),
+        kernel.unique_info_reads(pid),
+    ];
+    assert_eq!(reads, [0; 3], "the look asked who holds the child, or for its id");
 }
 
-/// A walk that finds the tracer gone has nothing that will wake the wait, so the wait looks again after its
-/// backoff.
+/// A child past its exit ends the wait at once, whoever holds it, though no exit event of it reached this
+/// process. The child really runs; what the kernel answers for it is stated.
+///
+/// Mutant: every `ECHILD` is a recheck.
+#[skuld::test]
+fn a_child_past_its_exit_has_exited_unmoved_without_a_block() {
+    let child = blocker();
+    let pid = child.id();
+    let kernel = echild_and_unreadable(pid, || false);
+    let outcome = await_move_held(kernel, pid, |_, _| false);
+    assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
+    assert_eq!(block_probe::take(), [], "a child past its exit is not waited for");
+}
+
+/// A child that dies in its tracer's hands while the wait pauses ends it: no event says so, and the next look
+/// finds it.
 ///
 /// Mutant: a recheck blocks with no timeout.
 #[skuld::test]
-fn a_tracer_found_gone_arms_the_wait_for_the_move_with_its_backoff() {
+fn a_child_that_dies_in_its_tracers_hands_ends_the_wait() {
     let child = blocker();
     let pid = child.id();
-    let tracer = blocker();
-    let holder = Arc::new(AtomicU32::new(tracer.id()));
-    let kernel = held_by_whom(pid, &holder)
-        .on_every_peek(pid, || Err(echild()))
-        .on_unique_info(tracer.id(), UniqRead::Gone);
-    let outcome = await_move_held(kernel, pid, |_| false);
+    let live = Arc::new(AtomicBool::new(true));
+    let kernel = echild_and_unreadable(pid, {
+        let live = Arc::clone(&live);
+        move || live.load(Ordering::SeqCst)
+    });
+    let outcome = await_move_held(kernel, pid, move |block, _| {
+        live.store(false, Ordering::SeqCst);
+        block.armed.is_some()
+    });
+    assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
     assert_eq!(block_probe::take(), [Some(Duration::from_millis(1))]);
-    assert!(matches!(outcome, MoveOutcome::Settled), "{outcome:?}");
 }

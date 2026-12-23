@@ -19,7 +19,9 @@ use crate::os_process::{kill, open, terminate, Exit, OsProcess, WaitFor, OPEN_CO
 use crate::send_log::Via;
 use crate::signal::{Sent, Sig};
 use crate::test_child::{wait_until_zombie, StdChild};
+use crate::test_groups::{tracer_group, Group};
 use crate::test_support::kill_and_two_graceful_signals;
+use crate::test_support::tracer::{self, Mode, Report, Tracee};
 use crate::wait::exit_only::macos_tests::unique_of;
 use crate::wait::exit_only::Reap;
 use crate::wait::macos::reap_registration;
@@ -108,7 +110,7 @@ fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
         }
     };
     wait_until_zombie(pid);
-    let mut armed = kqueues.arm(HostKernel, pid).expect("register a zombie");
+    let armed = kqueues.arm(HostKernel, pid).expect("register a zombie");
     let look = armed.look().expect("look");
     assert!(matches!(look, Exit::Exited), "the child has exited: {look:?}");
     let read = read_for_open(&HostKernel, pid, OPEN_CONSEQUENCE)
@@ -125,7 +127,7 @@ fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
 fn an_armed_watch_turns_readable_at_the_childs_exit() {
     let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
     let (mut child, id) = blocker();
-    let mut armed = kqueues.arm(HostKernel, id.pid()).expect("register a live child");
+    let armed = kqueues.arm(HostKernel, id.pid()).expect("register a live child");
     let edge = match armed.look().expect("look") {
         Exit::Running(WaitFor::Readable(edge)) => edge,
         other => panic!("the child runs: {other:?}"),
@@ -135,6 +137,32 @@ fn an_armed_watch_turns_readable_at_the_childs_exit() {
     // `NOTE_EXIT` precedes the zombie state, so the event is queued by now.
     wait_until_zombie(id.pid());
     assert!(is_readable(edge).expect("look"), "the child has exited");
+}
+
+/// A child killed while a live tracer holds it has exited for the spawn's look, though XNU sends its
+/// `NOTE_EXIT` to the tracer alone and this process's `waitid` answers `ECHILD` until the hand-back. While it
+/// runs in the tracer's hands, the look is a recheck.
+///
+/// Mutant: the look waits for the hand-back.
+#[skuld::test]
+fn a_dead_child_a_tracer_holds_has_exited_for_the_spawns_look(#[fixture(tracer_group)] _group: &Group) {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    let (tracee, _) = tracer::spawn_tracee(Tracee::Plain);
+    let armed = kqueues.arm(HostKernel, tracee.pid()).expect("register a live child");
+    let mut helper = tracer::start(Mode::Hold).attach_shared(&tracee);
+    assert_eq!(helper.recv(), Report::Attached);
+    let look = armed.look().expect("look");
+    assert!(matches!(look, Exit::Recheck), "the held child runs: {look:?}");
+
+    tracee.kill().expect("kill");
+    assert_eq!(helper.recv(), Report::Exited);
+    let look = armed.look().expect("look");
+    assert!(matches!(look, Exit::Exited), "the held child is dead: {look:?}");
+
+    helper.signal();
+    assert_eq!(helper.recv(), Report::Reaped);
+    drop(helper);
+    tracee.wait().expect("the handed-back zombie is ours to reap");
 }
 
 // MacosProcess =====

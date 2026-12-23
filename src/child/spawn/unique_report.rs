@@ -390,15 +390,38 @@ enum Check {
 
 /// Where `pid` is, by a `waitid` that consumes nothing. An exit record is [`Check::Gone`].
 ///
-/// `ECHILD` alone is not: a child a tracer holds is [`Check::Traced`] by it. See
-/// [`peek_traced`](crate::wait::exit_only::peek_traced) for a target with no unique id.
+/// `ECHILD` alone is not: while a tracer holds our child, its parent's `waitid` answers `ECHILD`
+/// too. So the pid is asked who forked it and who holds it ([`origin`](crate::identity::origin)). A
+/// process this one forked is [`Check::Traced`] by the process that holds it, unless that is
+/// launchd: XNU gives launchd a child whose tracer exited while the child was exiting, so it is
+/// gone. Any other answer means the child is gone. A read that is refused is an error.
 fn check(kernel: &dyn crate::identity::Kernel, pid: u32) -> io::Result<Check> {
+    use crate::identity::{origin, Origin, LAUNCHD};
     use crate::os_process::child::PeekOutcome;
-    use crate::wait::exit_only::{peek_traced, Target};
-    Ok(match peek_traced(&Target::pid(kernel, pid, None))? {
-        (PeekOutcome::Running, None) => Check::Running,
-        (PeekOutcome::Running, Some(tracer)) => Check::Traced(tracer),
-        (PeekOutcome::Exit(_) | PeekOutcome::Foreign(_), _) => Check::Gone,
+    use crate::wait::exit_only::{peek, Target};
+    Ok(match peek(&Target::pid(kernel, pid, None))? {
+        PeekOutcome::Running => Check::Running,
+        PeekOutcome::Exit(_) => Check::Gone,
+        PeekOutcome::Foreign(_) => match origin(kernel, pid) {
+            Origin::Ours { parent } if parent == LAUNCHD => Check::Gone,
+            // A tracer detached between the two reads: the child is ours again, and its own
+            // `NOTE_EXIT` reaches this process.
+            Origin::Ours { parent } if parent == std::process::id() => Check::Running,
+            Origin::Ours { parent } => Check::Traced(parent),
+            Origin::NotOurs | Origin::Gone => Check::Gone,
+            Origin::Refused(errno) => {
+                return Err(crate::error::io_context(
+                    format!("pid {pid}: whether it is this process's child could not be read"),
+                    io::Error::from_raw_os_error(errno),
+                ))
+            }
+            Origin::Unreadable(failure) => {
+                return Err(crate::error::io_context(
+                    format!("pid {pid}: whether it is this process's child could not be read (kinfo_proc)"),
+                    failure,
+                ))
+            }
+        },
     })
 }
 

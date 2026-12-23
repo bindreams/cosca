@@ -66,12 +66,7 @@ impl ChildKqueues {
             reap: self.reap,
             unarmed,
         };
-        Ok(ArmedChild {
-            kernel,
-            pid,
-            watches,
-            tracer: TracerWatch::default(),
-        })
+        Ok(ArmedChild { kernel, pid, watches })
     }
 }
 
@@ -90,20 +85,20 @@ struct Watches {
 }
 
 impl Watches {
-    /// The reap waiter's look at the child `pid`, checked against `unique` once the spawn has it:
+    /// The reap waiter's look at the child `pid`, checked against its unique id `unique`:
     /// [`OsChild::try_observe`]'s. `tracer` is the waiter's, one for all its looks.
     fn observe(
         &self,
         kernel: &dyn Kernel,
         pid: u32,
-        unique: Option<u64>,
+        unique: u64,
         tracer: &mut TracerWatch,
     ) -> Result<TryObserveOutcome<'_>, Error> {
         let (reaped, _exited) = drain_exit_events(&self.reap, pid, tracer).map_err(Error::Io)?;
         if reaped {
             return Ok(TryObserveOutcome::Foreign(Foreign::Gone));
         }
-        let (peeked, holder) = exit_only::peek_traced(&Target::pid(kernel, pid, unique)).map_err(Error::Io)?;
+        let (peeked, holder) = exit_only::peek_traced(&Target::pid(kernel, pid, Some(unique))).map_err(Error::Io)?;
         match peeked {
             PeekOutcome::Exit(record) => Ok(TryObserveOutcome::Exited(record)),
             PeekOutcome::Foreign(foreign) => Ok(TryObserveOutcome::Foreign(foreign)),
@@ -137,29 +132,33 @@ pub(crate) struct ArmedChild<K> {
     kernel: K,
     pid: u32,
     watches: Watches,
-    /// The tracers the reap kqueue also watches, by the looks so far.
-    tracer: TracerWatch,
 }
 
 impl<K: Kernel + Send> ArmedChild<K> {
-    /// Whether the child has exited, and what to wait on if not: the box's own look
-    /// ([`OsChild::try_observe`]), for the spawn, which waits for the child before it knows its unique id. A
-    /// child someone else reaped, or launchd holds, has exited. A tracer that holds the child is watched, so
-    /// its death wakes the wait.
+    /// Whether the child has exited, and what to wait on if not, for the spawn, which waits for the child
+    /// before it knows its unique id. A child past its exit has exited, whoever holds it: it says nothing more.
     ///
-    /// The exit watch is asked first: its event is this child's, whatever the pid names by now. Residual: a
-    /// child whose exit event was withheld by a tracer and which something else reaped, its pid then taken by
-    /// another child of this process, reads as running for as long as that one does.
-    pub(crate) fn look(&mut self) -> Result<Exit<'_>, Error> {
-        if self.watches.exit.exited()? {
+    /// The watches are asked first: their events are this child's, whatever the pid names by now. Then
+    /// `waitid`, and where it answers `ECHILD`, as it does while a tracer holds the child, whether the pid is
+    /// live ([`Kernel::is_live`]). No event need come for a live one (see [`ExitWatch::look`]), so it is a
+    /// recheck. A pid that another process took after a foreign reap ends at the next look: that reap queued
+    /// a `NOTE_REAP`.
+    pub(crate) fn look(&self) -> Result<Exit<'_>, Error> {
+        if self.watches.unarmed || self.watches.exit.exited()? {
             return Ok(Exit::Exited);
         }
-        let observed = self.watches.observe(&self.kernel, self.pid, None, &mut self.tracer)?;
-        Ok(match observed {
-            TryObserveOutcome::Exited(_) | TryObserveOutcome::Foreign(_) => Exit::Exited,
-            TryObserveOutcome::Running(wait_for) => Exit::Running(wait_for),
-            TryObserveOutcome::Recheck => Exit::Recheck,
-        })
+        // No tracer is watched before there is a box.
+        let (reaped, exited) =
+            drain_exit_events(&self.watches.reap, self.pid, &mut TracerWatch::default()).map_err(Error::Io)?;
+        if reaped || exited {
+            return Ok(Exit::Exited);
+        }
+        match exit_only::peek(&Target::pid(&self.kernel, self.pid, None)).map_err(Error::Io)? {
+            PeekOutcome::Exit(_) => Ok(Exit::Exited),
+            PeekOutcome::Running => Ok(Exit::Running(WaitFor::Readable(self.watches.reap.as_fd()))),
+            PeekOutcome::Foreign(_) if self.kernel.is_live(self.pid) => Ok(Exit::Recheck),
+            PeekOutcome::Foreign(_) => Ok(Exit::Exited),
+        }
     }
 
     /// The box of the child, whose unique id is `unique`.
@@ -169,7 +168,7 @@ impl<K: Kernel + Send> ArmedChild<K> {
             pid: self.pid,
             unique,
             watches: self.watches,
-            tracer: Mutex::new(self.tracer),
+            tracer: Mutex::new(TracerWatch::default()),
         }
     }
 }
@@ -320,7 +319,7 @@ impl<K: Kernel + Send> OsChild for MacosChild<K> {
     /// wait.
     fn try_observe(&self) -> Result<TryObserveOutcome<'_>, Error> {
         self.watches
-            .observe(&self.kernel, self.pid, Some(self.unique), &mut self.tracer())
+            .observe(&self.kernel, self.pid, self.unique, &mut self.tracer())
     }
 
     /// The peek-then-consume of [`exit_only::try_reap`], with `second_reap` for a child this process

@@ -218,8 +218,7 @@ pub(crate) enum MoveOutcome {
 }
 
 /// Waits, with no timeout, until the child whose exit is `child` has moved its channel, or shows it never
-/// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait; on
-/// macOS a live tracer that holds a dead child holds the wait too, until it hands the child back or dies.
+/// will, reading `gate` and `status` (the channel). The child's progress through its steps bounds the wait.
 /// On [`MoveOutcome::Moved`], `status` reads the moved channel. What the child sent of the message's data is
 /// `gate`'s to give, whatever the outcome but an error of the gate.
 ///

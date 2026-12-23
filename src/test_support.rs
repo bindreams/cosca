@@ -23,6 +23,20 @@ pub(crate) mod own_tracer;
 #[cfg(unix)]
 pub(crate) mod fork_holder;
 
+/// Enters, for good, a Seatbelt sandbox that denies this process `process-info*` and nothing else. Only a
+/// test that runs in a process of its own may call it.
+#[cfg(target_os = "macos")]
+pub(crate) fn deny_process_info() {
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const libc::c_char, flags: u64, errorbuf: *mut *mut libc::c_char) -> libc::c_int;
+    }
+    let profile = c"(version 1)(allow default)(deny process-info*)";
+    let mut error = std::ptr::null_mut();
+    // SAFETY: a profile text (flags 0), and a pointer for the error text.
+    let entered = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
+    assert_eq!(entered, 0, "sandbox_init");
+}
+
 #[cfg(unix)]
 pub(crate) fn kill_and_two_graceful_signals() -> [crate::signal::Sig; 3] {
     use crate::signal::{Sig, Signal};

@@ -172,10 +172,11 @@ In order:
      own, its tree swept around the root's kill (`late_child.rs`). A start-suspended child's box is
      built from the id it sends, once the wait for its moved status channel has ended
      (`fork_spawn/macos.rs`). Windows: right after the
-     process is created, a UAC launch right after `ShellExecuteEx` returns. Two reads
-     are by number alone, through `exit_only::peek_traced`, before the unique id is known: macOS's
+     process is created, a UAC launch right after `ShellExecuteEx` returns. Two looks
+     are by number alone, through `exit_only::Target`, before the unique id is known: macOS's
      `unique_report`, and the start-suspended spawn's wait for the move (`ArmedChild::look`, on the
-     watches the box then takes over). `OwnedChild::tear_down`
+     watches the box then takes over), which also asks whether the pid is live (`Kernel::is_live`), never
+     who holds it. `OwnedChild::tear_down`
      is the one kill-then-settle policy, split at its one wait (`begin_tear_down` returns the
      teardown's end or a pending wait, which `settle` blocks on and `settle_async` awaits), and
      `Child::drop` uses it. The async spawn is the sync spawn, run whole on tokio's blocking pool,
