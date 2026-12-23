@@ -1023,6 +1023,37 @@ fn a_resends_answer_is_the_members_outcome() {
     );
 }
 
+/// A probe's answer is the member's: one that takes signal 0 is delivered, and one that has gone (`ESRCH`) has ended.
+/// The second look would find a gone member ended too, so only the probe's own answer tells the two apart. Mutant:
+/// "`ESRCH` is `Refused`".
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_probes_answer_is_the_members_outcome() {
+    use super::MemberOutcome;
+    use crate::containment::unix::Sys;
+    use std::os::fd::AsFd as _;
+
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let pidfd = pidfd_of(pid);
+    let pass = super::Pass {
+        kernel: &HostKernel,
+        pgid: pid as i32,
+        signal: Signal::SIGTERM,
+        delivery: TO_THE_GROUP,
+        root: None,
+    };
+    let probe = || super::probed(&pass, pid, Sys::Pidfd(pidfd.as_fd(), 0));
+
+    let running = probe();
+    child.kill().expect("end the member");
+    child.wait().expect("reap the member");
+    let reaped = probe();
+    assert!(matches!(running, MemberOutcome::Delivered), "running: {running:?}");
+    assert!(matches!(reaped, MemberOutcome::Ended), "reaped: {reaped:?}");
+}
+
 /// Passes of one kill over a live member: the kill's record holds one outcome of it, the strongest told so far. A
 /// refusal stands over a later pass that cannot assess the member, and gives way to a later delivery; the wait is then
 /// for that member, once. Each pass's own verdict is of that pass alone.
