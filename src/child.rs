@@ -471,7 +471,10 @@ impl Child {
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
     /// [`Error::MembersLeft`] of every member, each an [`Error::MemberNotKilled`] naming it and why:
-    /// its identity could not be read, or its kill was refused. The handle keeps the members the walk
+    /// its identity could not be read, or its kill was refused. A process the walk could not read, but which the
+    /// handle holds and this call killed by identity, is not named as left: with nothing else left the call is
+    /// [`Error::Unassessable`], since what that process started was not looked for. The handle keeps the
+    /// members the walk
     /// left, and those a [`terminate_tree`](Child::terminate_tree) or
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) `SIGTERM` walk reached: a later
     /// `kill_tree`, or the

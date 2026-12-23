@@ -1441,6 +1441,8 @@ impl TreeKilled {
         // A walk already covered the tree unless it was never settled: a gone root adds no error of its own.
         let covered = gone_root && (listing_stands || state.vouching != Vouching::Never || !state.held.is_empty());
         let result = if covered { Ok(()) } else { outcome.into_result() };
+        // Asked of the walk's own answer: a held member may account for the process, and not for what is below it.
+        let process_unread = matches!(&result, Err(left) if left.met_unread());
         let crate::containment::mechanism::KillLeftOutcome {
             mut result,
             left: left_now,
@@ -1453,7 +1455,6 @@ impl TreeKilled {
         // forked first. Only the answer follows the root's end.
         let running = (result.is_err() && !looked_for_no_member) || root_left.is_some();
         let root_seen_running = matches!(&result, Err(left) if left.root.is_some());
-        let process_unread = matches!(&result, Err(left) if left.met_unread());
         let after = next(
             state,
             ran,

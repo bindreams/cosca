@@ -837,6 +837,48 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
     drop(child);
 }
 
+/// A member a `SIGTERM` walk read, whose pidfd the kill's walk is refused, against a settlement that can
+/// open it again and one that cannot: killed, it is not named as not killed; not killed, it is named once.
+///
+/// Mutant: the held member and the process the walk met are not matched.
+#[skuld::test]
+fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
+    use crate::containment::{Mechanism, Tree};
+    for opens_again in [true, false] {
+        let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
+        let owner =
+            crate::test_support::stated_root::StatedRoot::with_state(root.pid(), || crate::signal::RootState::Unreaped);
+        let settling = if opens_again {
+            FakeKernel::over(&HostKernel)
+        } else {
+            FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE))
+        };
+        let tree = Tree::contained(Mechanism::Walk(super::Walker::over(root, settling)));
+        tree.hold_walked(crate::test_child::over_fake::whole_listing(vec![descendant]), None);
+
+        let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome());
+
+        let answer = settled.answer.expect_err("what the walk met was never looked below");
+        assert_eq!(
+            crate::error::first_os_code(&answer),
+            Some(libc::EMFILE),
+            "opens again: {opens_again}: {answer:?}"
+        );
+        if opens_again {
+            assert_eq!(settled.killed_again, [descendant]);
+            assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
+        } else {
+            assert_eq!(settled.killed_again, []);
+            let Error::MembersLeft { members, .. } = &answer else {
+                panic!("the member was not killed: {answer:?}");
+            };
+            assert_eq!(members.iter().count(), 1, "{members:?}");
+            assert_not_killed(Err(answer), descendant.pid(), &["identity could not be read"]);
+        }
+        release(child);
+    }
+}
+
 /// A member that is gone when its kill comes was sent nothing, so it is not waited for: opens of its pid
 /// that fail from then on fail nothing. Its `stat` shows another start time from the kill's re-verify on.
 ///

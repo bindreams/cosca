@@ -1057,9 +1057,14 @@ impl Left {
 /// `walked`, the answer of a kill that walked a tree, with `earlier`, the held members this kill did not
 /// handle. The death of its parent or of the root reparents a descendant out of any later walk, so such a
 /// walk cannot find them: each is killed by its identity, so one that is gone stops failing the call and one
-/// that refuses is `MemberNotKilled`. A process the walk could not read may have the pid of an earlier member,
-/// and is another entry. The earlier members come first, as the first failure stands. Also the members killed
-/// here, which the kill's wait goes on to wait for.
+/// that refuses is `MemberNotKilled`. The earlier members come first, as the first failure stands. Also the
+/// members killed here, which the kill's wait goes on to wait for.
+///
+/// One pid names one process at a time. So where an earlier member is there for its kill, or cannot be told to
+/// be gone, a process the walk could not read under the same pid is not a second member left
+/// ([`not_looked_below`]). Where the earlier member is gone, the walk's process may be another that has the pid
+/// now, and stays an entry of its own. Either way the walk met a process it could not read, which the caller
+/// asks of `walked` ([`Unkilled::met_unread`]) before this call.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,
@@ -1074,12 +1079,16 @@ pub(crate) fn with_earlier(
     };
     let mut members = Vec::new();
     let mut killed = Vec::new();
+    let mut not_gone = Vec::new();
     for id in earlier.iter().map(Left::id) {
         #[cfg(any(unix, windows))]
         {
             let outcome = kill_one(kernel, id);
             if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
                 killed.push(id);
+            }
+            if !matches!(outcome, KillOutcome::AlreadyGone) {
+                not_gone.push(id.pid());
             }
             members.extend(left_behind(id, outcome));
         }
@@ -1089,9 +1098,24 @@ pub(crate) fn with_earlier(
     if members.is_empty() && walked.members.is_empty() && walked.root.is_none() {
         return (Ok(()), killed);
     }
-    members.append(&mut walked.members);
+    members.extend(walked.members.into_iter().map(|member| match member {
+        MemberLeft {
+            error: Error::MemberNotKilled { pid, source },
+            id: None,
+        } if not_gone.contains(&pid) => not_looked_below(pid, source).into(),
+        other => other,
+    }));
     walked.members = members;
     (Err(walked), killed)
+}
+
+/// What is left of a walk's failure to read `pid`, for `why`, once an earlier member accounts for the process
+/// itself: the walk looked for nothing below it ([`Walk`]).
+fn not_looked_below(pid: RawPid, why: Arc<Error>) -> Error {
+    Error::Unassessable {
+        detail: format!("the walk could not read pid {pid}, so whether what it started still runs is unknown"),
+        source: Some(why),
+    }
 }
 
 /// What a call that kills nothing still owes of `held`: each member an earlier kill refused and that

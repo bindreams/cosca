@@ -1894,35 +1894,6 @@ fn a_skipped_kills_wait_reads_through_the_kernel_the_call_was_given() {
     assert!(kernel.all_rows_taken(), "the wait read the row");
 }
 
-/// A held member whose pid the walk could not read is not taken for the process the walk met: it gets its one
-/// kill, by its identity, and the walk's own entry stands beside it.
-///
-/// Mutant: a held member is skipped by its number.
-#[skuld::test]
-fn a_held_member_whose_pid_the_walk_could_not_read_is_killed() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::Unkilled;
-    let (member, stdin, id) = crate::test_child::over_fake::live_member();
-    let why = Error::Unassessable {
-        detail: "stated".into(),
-        source: None,
-    };
-    let walked = Unkilled {
-        members: vec![not_killed(id.pid(), why).into()],
-        root: None,
-    };
-
-    let (left, killed_here) = with_earlier(&crate::identity::HostKernel, vec![Left::Resolved(id)], Err(walked));
-
-    // Released after the kill: a member sent nothing ends on the EOF, with success.
-    drop(stdin);
-    crate::test_child::assert_killed("the held member", member.wait().expect("reap the member"));
-    assert_eq!(killed_here, [id]);
-    let left = left.expect_err("the walk left a process");
-    assert_eq!(left.members.len(), 1, "{left:?}");
-    assert!(left.met_unread(), "what the walk met is passed on: {left:?}");
-}
-
 /// Reads that find nothing: no row can be shown to be an anchor but the parent's own.
 fn no_reads() -> AnchorReads<'static> {
     AnchorReads {

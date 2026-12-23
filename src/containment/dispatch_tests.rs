@@ -1387,6 +1387,88 @@ fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_with_a_proces
     );
 }
 
+/// The answer of a kill over a tree that holds `id`, whose walk could not read `id`'s pid for the OS error
+/// `CODES[0]`, with the members its settlement killed and the state it leaves.
+fn kill_that_could_not_read_the_pid_of(
+    id: crate::identity::ProcessId,
+    walker: &crate::containment::mechanism::Mechanism,
+) -> (crate::error::Error, Vec<crate::identity::ProcessId>, Standing) {
+    use super::{TreeKillOutcome, TreeKilled, Unkilled};
+    let killed = TreeKilled::default();
+    killed.hold(whole_listing(vec![id]), None);
+    let met = Unkilled {
+        members: vec![left_by(id.pid(), CODES[0]).into()],
+        root: None,
+    };
+    let super::Settled { answer, killed_again } = killed.settle(Some(walker), TreeKillOutcome::Ran(Err(met)));
+    let answer = answer.expect_err("a walk that met a process unread vouches for nothing");
+    (answer, killed_again, standing(&killed))
+}
+
+/// A held member killed by its identity held its pid during the walk that could not read it, so it is what
+/// the walk met (or that is gone): it is not named as not killed. The walk looked for nothing below it, so
+/// the call is an error with the walk's cause, and the tree is not vouched for.
+///
+/// Mutants: the member and the walk's process are not matched; the member is skipped by its pid; the
+/// settlement asks whether the walk met a process unread only after the match.
+#[skuld::test]
+fn a_held_member_killed_after_the_walk_could_not_read_it_is_not_named_as_left() {
+    let (member, stdin, id) = crate::test_child::over_fake::live_member();
+
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
+
+    assert_kill_accepted("killed", &member, &killed_again);
+    reap_accepted_kill("killed", member, stdin);
+    assert!(
+        matches!(answer, crate::error::Error::Unassessable { .. }),
+        "no member is left: {answer:?}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(&answer),
+        Some(CODES[0]),
+        "the walk's cause: {answer:?}"
+    );
+    assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
+}
+
+/// A held member that neither the walk nor its own kill could read is one member of the answer, and is held
+/// for the next kill.
+///
+/// Mutant: the member and the walk's process are not matched.
+#[skuld::test]
+fn a_held_member_that_neither_the_walk_nor_its_kill_could_read_is_named_once() {
+    let (unreaching, id) = walker_and_unreachable_member(1);
+
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &unreaching);
+
+    let named: Vec<u32> = members_of(&answer).into_iter().map(|(pid, _)| pid).collect();
+    assert_eq!(named, [id.pid()], "{answer:?}");
+    assert_eq!(killed_again, []);
+    assert_eq!(
+        left,
+        Standing::HeldOnUnvouched(vec![id.pid()], super::UnvouchedKind::ProcessUnread)
+    );
+}
+
+/// A held member that is gone says nothing of the process that has its pid now: the one the walk could not
+/// read is named.
+///
+/// Mutant: the member and the walk's process are matched although the member is gone.
+#[skuld::test]
+fn a_process_the_walk_could_not_read_under_the_pid_of_a_member_that_is_gone_is_named() {
+    let (member, stdin, id) = crate::test_child::over_fake::live_member();
+    drop(stdin);
+    member.wait().expect("reap the member");
+    // On Windows an open handle keeps the pid.
+    drop(member);
+
+    let (answer, killed_again, left) = kill_that_could_not_read_the_pid_of(id, &walker());
+
+    assert_eq!(members_of(&answer), [(id.pid(), Some(CODES[0]))]);
+    assert_eq!(killed_again, []);
+    assert_eq!(left, Standing::Unvouched(super::UnvouchedKind::ProcessUnread));
+}
+
 /// A complete walk over a tree whose earlier walk met a process it could not read says so, once the
 /// root it left has ended too, and a gone root says besides that the tree could not be walked.
 ///
