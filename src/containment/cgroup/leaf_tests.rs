@@ -2393,9 +2393,6 @@ fn cgroup_an_armed_drop_under_a_mount_over_its_parent_still_removes_the_leaf(#[f
     let (levels, _) = drop_under_a_mount(leaf, parent, name, stdin);
     let removed = !leaf_path.exists();
     let status = member.wait().expect("reap the member");
-    if !removed {
-        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-    }
 
     assert!(removed, "the real leaf must be killed through and removed");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "the real tree must be killed");
@@ -2444,10 +2441,9 @@ fn cgroup_an_armed_drop_whose_openat2_is_refused_kills_the_tree_and_reports_the_
         .join()
         .expect("the dropping thread");
         let status = member.wait().expect("reap the member");
+        assert!(leaf_path.exists(), "{errno_name}: the drop cannot remove the leaf");
         // This thread's `openat2` is not filtered.
-        if leaf_path.exists() {
-            crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
-        }
+        crate::containment::cgroup::test_support::remove_drained_leaf(&leaf_path);
 
         assert_eq!(
             status.signal(),

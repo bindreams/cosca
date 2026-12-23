@@ -315,10 +315,10 @@ pub use containment::{ContainMode, Containment};
 #[doc(hidden)]
 #[cfg(unix)]
 pub use elevation::shim::{Gate, Inject, ShimTestHooks};
-pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
+pub use elevation::{Auth, AuthKind, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
 #[cfg(unix)]
 pub use signal::Signal;
-pub use stdio::{Fd, Stdio};
+pub use stdio::{Fd, Stdio, StdioKind};
 #[cfg(windows)]
 pub use stop::proxy::protocol::CtrlEvent;
 #[cfg(windows)]
@@ -351,7 +351,7 @@ extern crate self as cosca;
 mod command;
 // Not cfg-gated: keeping the policy platform-independent is what makes it testable from any host.
 pub mod lookup;
-pub use command::Command;
+pub use command::{Arguments, Command, ExecutableSpec};
 pub use lookup::env::Env;
 
 mod wait;

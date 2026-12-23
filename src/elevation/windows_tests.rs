@@ -364,7 +364,7 @@ fn a_percent_in_current_dir_is_refused() {
 /// so its error names none. The process's cwd is read through `spawn_env_with`, so no test changes
 /// it.
 ///
-/// Mutant: the gate judges `cmd.cwd()` as written, or the error names a source the completion did
+/// Mutant: the gate judges `cmd.get_current_dir()` as written, or the error names a source the completion did
 /// not read.
 #[skuld::test]
 fn a_percent_in_the_completed_current_dir_is_refused() {
@@ -775,7 +775,7 @@ fn wide_nul_accepts_an_ordinary_value_and_terminates_it() {
 /// runner.
 ///
 /// One leg per field a caller can poison — `lpFile`, `lpParameters`, `lpDirectory`. A single-argv,
-/// no-cwd probe only reaches `lpFile`: with an empty joined parameter line and `cmd.cwd() == None`,
+/// no-cwd probe only reaches `lpFile`: with an empty joined parameter line and `cmd.get_current_dir() == None`,
 /// dropping either of the other two checks leaves every test green, which is exactly the gap this
 /// test exists to close. Each leg also asserts the detail names ITS field, not just `InvalidInput`
 /// — a swap that trips the right error kind but blames the wrong field would otherwise still pass.

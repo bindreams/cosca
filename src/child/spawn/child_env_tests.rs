@@ -26,7 +26,7 @@ fn write_tool(dir: &Path, printed: &str) {
 /// Runs `cmd` (whose program is the tool) over `inherited`, and returns its containment and output.
 fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (Containment, String) {
     cmd.stdout(crate::Stdio::pipe()).expect("set the stdout pipe");
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     let mut child = crate::child::spawn::spawn_reported(
         cmd,
         kill_on_drop,

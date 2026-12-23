@@ -15,6 +15,7 @@ use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio, Stdio};
 
 pub(crate) mod flags;
+mod getters;
 
 /// A process to be configured and (later) spawned.
 ///
@@ -34,7 +35,7 @@ pub(crate) mod flags;
 /// holds it: see [the crate's notes](crate#programs-started-without-cosca).
 #[derive(Debug)]
 pub struct Command {
-    input: CommandInput,
+    arguments: Arguments,
     executable: Option<ExecutableSpec>,
     fds: BTreeMap<Fd, ResolvedStdio>,
     env_ops: Vec<EnvOp>,
@@ -62,16 +63,11 @@ pub struct Command {
     held: Vec<std::sync::Arc<std::fs::File>>,
 }
 
-/// Which setter recorded the executable path, and therefore whether cosca resolves it before
-/// the OS sees it.
-///
-/// The variants are alternatives on ONE field: [`Command::executable`] and
-/// [`Command::raw_executable`] overwrite each other, last call wins. Downstream, only the sites
-/// that would otherwise resolve, and the elevation refusal that names the setter, need the
-/// discriminant — everything that merely wants the path uses [`Command::executable_path`], which
-/// is variant-agnostic.
-#[derive(Debug, Clone)]
-pub(crate) enum ExecutableSpec {
+/// The executable path a [`Command`] was given, and which setter recorded it, as
+/// [`Command::get_executable`] reads it back. [`Command::executable`] and
+/// [`Command::raw_executable`] replace each other: the last call wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutableSpec {
     /// From [`Command::executable`]: cosca resolves it (`PATH`, `.exe`) before the OS sees it.
     Search(PathBuf),
     /// From [`Command::raw_executable`]: never searched — at most anchored (`./tool`) or
@@ -81,9 +77,9 @@ pub(crate) enum ExecutableSpec {
 
 impl ExecutableSpec {
     /// The path as written, whichever setter recorded it.
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         match self {
-            ExecutableSpec::Search(p) | ExecutableSpec::Exact(p) => p,
+            ExecutableSpec::Search(path) | ExecutableSpec::Exact(path) => path,
         }
     }
 }
@@ -99,7 +95,7 @@ pub(crate) enum EnvOp {
 impl Default for Command {
     fn default() -> Command {
         Command {
-            input: CommandInput::Empty,
+            arguments: Arguments::Empty,
             executable: None,
             fds: BTreeMap::new(),
             env_ops: Vec::new(),
@@ -120,13 +116,18 @@ impl Default for Command {
     }
 }
 
-/// The argument source of truth. `Argv` and `CommandLine` are mutually
-/// exclusive — the last one set wins.
-#[derive(Debug, Clone, Default)]
-pub(crate) enum CommandInput {
+/// The program and arguments a [`Command`] was given, as [`Command::get_arguments`] reads them
+/// back. [`Command::arg`] and [`Command::args`] add to an argv; [`Command::commandline`] replaces
+/// it, and either replaces the other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Arguments {
+    /// None of the three setters was called.
     #[default]
     Empty,
+    /// From [`Command::arg`] and [`Command::args`]: the whole argv, `argv[0]` included. `args` of
+    /// nothing gives an empty one.
     Argv(Vec<OsString>),
+    /// From [`Command::commandline`]: the line as written.
     CommandLine(OsString),
 }
 
@@ -139,9 +140,9 @@ impl Command {
 
     /// Append one argument, switching to argv mode if a command line was set.
     pub fn arg<S: Into<OsString>>(&mut self, a: S) -> &mut Command {
-        match &mut self.input {
-            CommandInput::Argv(v) => v.push(a.into()),
-            _ => self.input = CommandInput::Argv(vec![a.into()]),
+        match &mut self.arguments {
+            Arguments::Argv(v) => v.push(a.into()),
+            _ => self.arguments = Arguments::Argv(vec![a.into()]),
         }
         self
     }
@@ -153,9 +154,9 @@ impl Command {
         S: Into<OsString>,
     {
         let items = args.into_iter().map(Into::into);
-        match &mut self.input {
-            CommandInput::Argv(v) => v.extend(items),
-            _ => self.input = CommandInput::Argv(items.collect()),
+        match &mut self.arguments {
+            Arguments::Argv(v) => v.extend(items),
+            _ => self.arguments = Arguments::Argv(items.collect()),
         }
         self
     }
@@ -179,7 +180,7 @@ impl Command {
     /// classic unquoted-service-path hijack vector, deliberately not replicated). Quote such a
     /// path.
     pub fn commandline<S: Into<OsString>>(&mut self, line: S) -> &mut Command {
-        self.input = CommandInput::CommandLine(line.into());
+        self.arguments = Arguments::CommandLine(line.into());
         self
     }
 
@@ -460,29 +461,6 @@ impl Command {
     pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
         self.lookup_policy = policy;
         self
-    }
-
-    pub(crate) fn lookup_policy(&self) -> &ErrorPolicy {
-        &self.lookup_policy
-    }
-
-    pub(crate) fn input(&self) -> &CommandInput {
-        &self.input
-    }
-
-    /// The executable path as written, whichever setter recorded it.
-    ///
-    /// Deliberately variant-agnostic: most readers — backend routing, the argv and command-line
-    /// builders — want the path and nothing else. Only a caller that must not resolve an `Exact`
-    /// path, or that must name the setter (the elevation refusal), should reach for
-    /// [`executable_spec`](Self::executable_spec).
-    pub(crate) fn executable_path(&self) -> Option<&Path> {
-        self.executable.as_ref().map(ExecutableSpec::path)
-    }
-
-    /// The path together with which setter recorded it.
-    pub(crate) fn executable_spec(&self) -> Option<&ExecutableSpec> {
-        self.executable.as_ref()
     }
 
     /// Set the executable spec directly: the POSIX elevation rewrite points its derived command
@@ -937,7 +915,10 @@ impl Command {
     }
 
     pub(crate) fn contain_request(&self) -> ContainRequest {
-        self.contain
+        ContainRequest {
+            mode: self.get_contain_mode(),
+            nesting: self.get_nesting(),
+        }
     }
 
     // ---- creation-flag intents ---------------------------------------
@@ -1231,8 +1212,10 @@ impl Command {
         self
     }
 
-    pub(crate) fn elevation_request(&self) -> &crate::elevation::ElevationRequest {
-        &self.elevation
+    /// The requested [`Auth`](crate::elevation::Auth) with its password, which
+    /// [`get_elevation_auth`](Self::get_elevation_auth) withholds.
+    pub(crate) fn elevation_auth_with_secret(&self) -> &crate::elevation::Auth {
+        &self.elevation.auth
     }
 
     /// Suppress the macOS fd marker for this spawn. Set on a REAL wrapper-spawn command
@@ -1266,8 +1249,8 @@ impl Command {
     }
 
     /// The one construction of the command an elevated spawn runs in this one's place: this
-    /// command's argument source is replaced by `input`, its environment by `env_ops` (each
-    /// arm sets its own, and the POSIX arms sanitize theirs) and its directory by `cwd` (`None` where
+    /// command's arguments are replaced by `arguments` (`None` keeps them), its environment by `env_ops`
+    /// (each arm sets its own, and the POSIX arms sanitize theirs) and its directory by `cwd` (`None` where
     /// the front does not hand its own directory to the program), and it carries `report`.
     ///
     /// It carries the stdio (moved out of this command: `ResolvedStdio::File` is not `Clone`), the
@@ -1277,13 +1260,13 @@ impl Command {
     /// only a wrapper's command is given the others.
     pub(crate) fn derive_for_elevation(
         &mut self,
-        input: CommandInput,
+        arguments: Option<Arguments>,
         env_ops: Vec<EnvOp>,
         cwd: Option<PathBuf>,
         report: crate::elevation::ElevationReport,
     ) -> Command {
         Command {
-            input,
+            arguments: arguments.unwrap_or_else(|| self.arguments.clone()),
             executable: None,
             fds: std::mem::take(&mut self.fds),
             env_ops,
@@ -1304,29 +1287,12 @@ impl Command {
     }
 
     // ---- crate-internal accessors for the spawn engine -------------
-    pub(crate) fn fds(&self) -> &BTreeMap<Fd, ResolvedStdio> {
-        &self.fds
-    }
-
     pub(crate) fn fds_mut(&mut self) -> &mut BTreeMap<Fd, ResolvedStdio> {
         &mut self.fds
     }
 
     pub(crate) fn env_ops(&self) -> &[EnvOp] {
         &self.env_ops
-    }
-
-    pub(crate) fn cwd(&self) -> Option<&Path> {
-        self.cwd.as_deref()
-    }
-
-    /// [`Command::close_fds`] was called.
-    pub(crate) fn closes_fds(&self) -> bool {
-        self.closes_fds
-    }
-
-    pub(crate) fn kill_on_drop_flag(&self) -> bool {
-        self.kill_on_drop
     }
 
     /// Sets the stop action itself: the async `Command`'s own kind, which the public setter of this

@@ -22,9 +22,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use super::{ElevatedStdio, ElevatedVia, ElevationReport, Launch};
-use crate::command::{Command, CommandInput};
+use crate::command::{Arguments, Command};
 use crate::error::Error;
-use crate::stdio::{Fd, ResolvedStdio};
+use crate::stdio::{Fd, StdioKind};
 
 fn unsupported(op: &str, detail: String) -> Error {
     Error::Unsupported {
@@ -209,7 +209,7 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
     let argv = super::elevation_argv(cmd, &ARGV_REFUSALS)?;
     // The trampoline does not carry a cwd across, so the script's `cd -P --` would resolve a
     // RELATIVE path against the trampoline's directory, not the caller's.
-    if let Some(dir) = cmd.cwd() {
+    if let Some(dir) = cmd.get_current_dir() {
         if !is_posix_absolute(dir.as_os_str())? {
             return Err(unsupported(
                 "macOS graphical elevation with a relative current_dir()",
@@ -233,7 +233,7 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
             ),
         ));
     }
-    for (&slot, resolved) in cmd.fds() {
+    for (slot, kind) in cmd.get_fds() {
         if slot.raw() >= 3 {
             return Err(unsupported(
                 "fd >= 3 on a macOS graphically-elevated child",
@@ -246,9 +246,9 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
         // is honest there (see ElevatedStdio::OsascriptRelay). fd0 is not: osascript
         // never reads it and the elevated program never sees it, so anything with
         // content behind it silently goes nowhere. Written as an ALLOW-list so a
-        // future `ResolvedStdio` variant (or `Stdio::merge`, which resolves to
+        // future `StdioKind` variant (or `Stdio::merge`, which is
         // `Merge` and would otherwise slip through) defaults to a loud rejection.
-        if slot == Fd::STDIN && !matches!(resolved, ResolvedStdio::Inherit | ResolvedStdio::Null) {
+        if slot == Fd::STDIN && !matches!(kind, StdioKind::Inherit | StdioKind::Null) {
             return Err(unsupported(
                 "a pipe or file on stdin for a macOS graphically-elevated child",
                 "the elevated program's stdin comes from Authorization Services; osascript never \
@@ -267,7 +267,7 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
                 .into(),
         ));
     }
-    if cmd.contain_request().mode.is_some() {
+    if cmd.get_contain_mode().is_some() {
         return Err(unsupported(
             ".contain() + macOS graphical elevation",
             "the elevated program runs under the authorization trampoline, parented to launchd \
@@ -298,11 +298,11 @@ pub(crate) fn osascript_report() -> ElevationReport {
 }
 
 /// Build the DERIVED command (`osascript -e <script>`) carrying `report`. The caller's `Command`
-/// keeps its `input`/`env_ops`; its fd 0-2 stdio is MOVED (`ResolvedStdio::File` is not `Clone`),
+/// keeps its `arguments`/`env_ops`; its fd 0-2 stdio is MOVED (`ResolvedStdio::File` is not `Clone`),
 /// as [`Command::derive_for_elevation`] does for every arm.
 ///
 /// Precondition: `launch` is what [`gui_structural_launch`] returned for `cmd`, so the
-/// program and `cmd.cwd()` are absolute (that gate made them so), and there are no env ops and no
+/// program and `cmd.get_current_dir()` are absolute (that gate made them so), and there are no env ops and no
 /// containment. `kill_on_drop` is NOT gated (see that function), so the derived command carries it.
 pub(crate) fn build_rewrite(
     cmd: &mut Command,
@@ -319,25 +319,25 @@ pub(crate) fn build_rewrite(
         "gui_structural_launch must reject env ops before build_rewrite"
     );
     debug_assert!(
-        cmd.contain_request().mode.is_none(),
+        cmd.get_contain_mode().is_none(),
         "gui_structural_launch must reject containment before build_rewrite"
     );
     debug_assert!(
-        cmd.fds().keys().all(|s| s.raw() < 3),
+        cmd.get_fds().all(|(s, _)| s.raw() < 3),
         "gui_structural_launch must reject fd >= 3 before build_rewrite"
     );
     let Launch { program, args } = launch;
-    let shell_command = build_shell_command(&program, &args, cmd.cwd())?;
+    let shell_command = build_shell_command(&program, &args, cmd.get_current_dir())?;
     let script = wrap_do_shell_script(&shell_command, arg_max)?;
 
     // No cwd: root enters it, in the script. Entering it here would check it as the caller, and
     // refuse a directory only root can enter.
     let derived = cmd.derive_for_elevation(
-        CommandInput::Argv(vec![
+        Some(Arguments::Argv(vec![
             osascript.as_os_str().to_os_string(),
             OsString::from("-e"),
             OsString::from(script),
-        ]),
+        ])),
         Vec::new(),
         None,
         report,
@@ -345,7 +345,7 @@ pub(crate) fn build_rewrite(
     // When kill_on_drop is set, SAY SO — the default must not be silent (see
     // `ElevatedVia::MacosOsascript` for why nothing can kill the payload). The program is
     // named so a test can assert on its OWN record in the process-global capture buffer.
-    if cmd.kill_on_drop_flag() {
+    if cmd.get_kill_on_drop() {
         log::warn!(
             "kill_on_drop is set on a macOS graphically-elevated child ({program:?}), which cannot be \
              killed: dropping it early leaves the root program and its osascript front-end running, \

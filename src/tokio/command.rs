@@ -8,6 +8,9 @@ use crate::stdio::Stdio;
 use super::child::Child;
 use super::wait::{require_drivers_in_runtime, WaitKind};
 
+#[path = "command/getters.rs"]
+mod getters;
+
 /// An async (tokio) process to configure and spawn — mirrors [`cosca::Command`](crate::Command).
 ///
 /// # Limitations

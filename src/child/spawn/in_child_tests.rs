@@ -310,7 +310,7 @@ fn a_start_suspended_child_gets_the_environment_an_ordinary_one_gets() {
         "precondition: std keeps one entry per name"
     );
     let exec = crate::child::spawn::invocation(&cmd)
-        .and_then(|invocation| invocation.find(&env, cmd.lookup_policy()))
+        .and_then(|invocation| invocation.find(&env, cmd.get_on_lookup_error()))
         .expect("an absolute name is found");
     let program = crate::child::spawn::suspended_program(&exec, &env).expect("no NUL");
     assert_eq!(envp_strings(&program.envp), ordinary, "the program's exec");

@@ -17,7 +17,7 @@ pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-use crate::command::{Command, CommandInput, EnvOp};
+use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::elevation::front::TrackedKind;
 #[cfg(target_os = "macos")]
 use crate::error::ChildFate;
@@ -82,7 +82,7 @@ fn spawn_over(
     // Once, before the routes split (elevated or not, then the backends): routes whose search reads
     // no pair would otherwise skip the check.
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -94,9 +94,9 @@ fn spawn_over(
     #[cfg(unix)]
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
-    // effect layers see/modify cmd.fds() while it is still populated (the honest Windows
+    // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
-    if cmd.elevation_request().enabled {
+    if cmd.get_elevate() {
         #[cfg(windows)]
         {
             return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
@@ -171,7 +171,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// A `close_fds()` command routes to raw too: std's `CreateProcessW` passes every inheritable
 /// handle, and only the raw backend hands the child just the handles it lists.
 ///
-/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.fds()`; after the take the
+/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.get_fds()`; after the take the
 /// map is empty and the fd term silently evaluates false.
 ///
 /// Pinned by `spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`,
@@ -179,15 +179,15 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// argv legs (an argv-only command reports the same `argv[0]` whichever backend spawned it).
 #[cfg(windows)]
 pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
-    refused_with_elevation(cmd) || cmd.closes_fds()
+    refused_with_elevation(cmd) || cmd.get_close_fds()
 }
 
 /// Whether `cmd` asks for what the Windows elevation refuses, so that no command with an elevation
 /// report does: `executable()` (`elevated_argv`) or a descriptor >= 3 (`reject_unsupported_config`).
-/// It reads `cmd.fds()`, as [`routes_to_raw_backend`] does: call it before the take.
+/// It reads `cmd.get_fds()`, as [`routes_to_raw_backend`] does: call it before the take.
 #[cfg(windows)]
 fn refused_with_elevation(cmd: &Command) -> bool {
-    cmd.executable_path().is_some() || cmd.fds().keys().any(|slot| slot.raw() >= 3)
+    cmd.get_executable().is_some() || cmd.get_fds().any(|(slot, _)| slot.raw() >= 3)
 }
 
 /// The non-elevated spawn core: resolve stdio, wire program/args, spawn, attach,
@@ -236,9 +236,9 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     kernel: K,
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
-    debug_assert!(!cmd.elevation_request().enabled, "a held spawn is never elevated");
+    debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     let elevation = cmd.elevation_report().cloned();
     spawn_reported(
         cmd,
@@ -326,6 +326,7 @@ fn spawn_reported<S: Start>(
     if let Some(report) = elevation.as_ref().filter(|_| refused_with_elevation(cmd)) {
         unreachable!("an elevated command with fd >= 3 or `executable()`, which elevation refuses ({report:?})");
     }
+    // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
 
     // Windows routing. The raw `CreateProcessW` backend owns the cases std cannot
@@ -348,7 +349,7 @@ fn spawn_reported<S: Start>(
         // with nothing to tear down.
         let exec = invocation(cmd)
             .not_started()?
-            .find(&env, cmd.lookup_policy())
+            .find(&env, cmd.get_on_lookup_error())
             .not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
@@ -356,7 +357,7 @@ fn spawn_reported<S: Start>(
         exec
     };
     #[cfg(target_os = "macos")]
-    if cmd.closes_fds() {
+    if cmd.get_close_fds() {
         steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
     }
     #[cfg(windows)]
@@ -390,7 +391,7 @@ fn spawn_reported<S: Start>(
             // Before anything is made, so a program that is nowhere fails the spawn with nothing to tear down.
             let exec = invocation(cmd)
                 .not_started()?
-                .find(&env, cmd.lookup_policy())
+                .find(&env, cmd.get_on_lookup_error())
                 .not_started()?;
             if let Some(dir) = &exec.cwd {
                 enter_in_child(&mut steps, dir).not_started()?;
@@ -510,7 +511,7 @@ fn spawn_reported<S: Start>(
     let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
-        if cmd.closes_fds() {
+        if cmd.get_close_fds() {
             // Off the numbers of the fd map, which `steps` holds by now: a hold lists through this
             // `/proc` after the map.
             let listing = in_child::FdListing::open(&*kernel, &steps.mapped_fds());
@@ -560,7 +561,7 @@ fn spawn_reported<S: Start>(
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
         // Before `prepare`, which mutates this process.
-        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.flags_request().new_console).not_started()?;
+        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.get_new_console()).not_started()?;
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
@@ -1310,7 +1311,7 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation(cmd)?;
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
-    let invocation = invocation.find(env, cmd.lookup_policy())?;
+    let invocation = invocation.find(env, cmd.get_on_lookup_error())?;
     // As on the raw backend, a program refused on its shape is named before a refused directory.
     #[cfg(windows)]
     if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
@@ -1421,15 +1422,15 @@ struct Resolved {
 fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
     let as_given = |exe: Option<&std::path::Path>| Resolved {
         program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
         #[cfg(unix)]
         enter: false,
         #[cfg(unix)]
         searched: true,
     };
     #[cfg(unix)]
-    if let Some(crate::command::ExecutableSpec::Exact(p)) = cmd.executable_spec() {
-        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.cwd())?;
+    if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
+        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.get_current_dir())?;
         return Ok(Resolved {
             program: a.program.into_os_string(),
             cwd: a.cwd,
@@ -1437,7 +1438,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
             searched: false,
         });
     }
-    Ok(as_given(cmd.executable_path()))
+    Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
 }
 
 // Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
@@ -1448,7 +1449,7 @@ fn resolve_program_argv<'a>(
     cmd: &'a Command,
     argv: &'a [std::ffi::OsString],
 ) -> Result<(Resolved, &'a [std::ffi::OsString]), Error> {
-    if argv.is_empty() && cmd.executable_path().is_none() {
+    if argv.is_empty() && cmd.get_executable().is_none() {
         return Err(Error::Io(std::io::Error::other("empty argv")));
     }
     let fallback = if argv.is_empty() {
@@ -1519,9 +1520,9 @@ impl Invocation {
 /// `<string-with-nul>` sentinel, so reading it back would hide the exact token the gate exists to judge
 /// (and would make this verdict differ by platform for reasons unrelated to Windows).
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
-    let invocation = match cmd.input() {
-        CommandInput::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
-        CommandInput::Argv(argv) => {
+    let invocation = match cmd.get_arguments() {
+        Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
+        Arguments::Argv(argv) => {
             let (
                 Resolved {
                     program,
@@ -1536,9 +1537,9 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
             Invocation {
                 program,
                 #[cfg(unix)]
-                arg0: cmd.executable_path().map(|exe| {
+                arg0: cmd.get_executable().map(|exe| {
                     argv.first()
-                        .map_or(exe.as_os_str(), std::ffi::OsString::as_os_str)
+                        .map_or(exe.path().as_os_str(), std::ffi::OsString::as_os_str)
                         .to_owned()
                 }),
                 args: rest.to_vec(),
@@ -1551,14 +1552,14 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 searched,
             }
         }
-        CommandInput::CommandLine(line) => invocation_of_commandline(cmd, line)?,
+        Arguments::CommandLine(line) => invocation_of_commandline(cmd, line)?,
     };
     reject_batch_path(std::path::Path::new(&invocation.program))?;
     Ok(invocation)
 }
 
 #[cfg(unix)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let words = crate::quote::posix::split(line.as_bytes())?;
@@ -1576,7 +1577,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
     } = resolve_program(cmd, argv[0].clone())?;
     // When executable() overrides the loaded file, argv[0] from the command
     // line is the user's intended name.
-    let arg0 = cmd.executable_path().map(|_| argv[0].clone());
+    let arg0 = cmd.get_executable().map(|_| argv[0].clone());
     let args = argv.split_off(1);
     Ok(Invocation {
         program,
@@ -1589,7 +1590,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
 }
 
 #[cfg(windows)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     // Windows is command-line-native. CRITICAL: std::process always PREPENDS a
     // quoted form of the program to lpCommandLine and then appends raw_arg. So
@@ -1608,7 +1609,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
         program: std::ffi::OsString::from_wide(&first),
         args: Vec::new(),
         raw_args: Some(std::ffi::OsString::from_wide(&rest)),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
     })
 }
 

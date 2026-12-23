@@ -46,6 +46,9 @@ pub fn fail_unless_panicking(message: String) {
 /// of the test every leaf of this pid is that test's. Each is killed, drained and removed with its child cgroups
 /// ([`cgroup_leaf::remove_tree`]). While the test is already panicking it only prints them.
 ///
+/// A test removes a leaf only when its subject keeps it, when the test made it itself, or when the removal is what the
+/// test stages.
+///
 /// It never disables itself: a cgroup that cannot be determined or listed fails the test.
 pub(crate) struct StrayLeaves {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only the Linux drop reads it"))]

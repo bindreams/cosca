@@ -138,7 +138,7 @@ pub(crate) fn program(
     use crate::child::spawn::{invocation, program::Program};
 
     let exec = invocation(cmd)
-        .and_then(|invocation| invocation.find(&env, cmd.lookup_policy()))
+        .and_then(|invocation| invocation.find(&env, cmd.get_on_lookup_error()))
         .expect("the program is found");
     Program::of(&exec, env).expect("no NUL")
 }

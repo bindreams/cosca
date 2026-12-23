@@ -62,12 +62,31 @@ pub(crate) enum Direction {
     Out,
 }
 
+/// Where a configured descriptor goes, as [`Command::get_fds`](crate::Command::get_fds) reports it: the kind
+/// of its [`Stdio`], without the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StdioKind {
+    /// [`Stdio::inherit`].
+    Inherit,
+    /// [`Stdio::null`].
+    Null,
+    /// A pipe the child reads: [`Stdio::pipe_in`], or [`Stdio::pipe`] on stdin.
+    PipeIn,
+    /// A pipe the child writes: [`Stdio::pipe_out`], or [`Stdio::pipe`] on stdout or stderr.
+    PipeOut,
+    /// [`Stdio::from_file`].
+    File,
+    /// [`Stdio::merge`] of this descriptor.
+    Merge(Fd),
+}
+
 /// A redirection target for a descriptor. Opaque; built via the constructors.
 #[derive(Debug)]
-pub struct Stdio(StdioKind);
+pub struct Stdio(StdioRequest);
 
 #[derive(Debug)]
-enum StdioKind {
+enum StdioRequest {
     Inherit,
     Null,
     /// `None` = infer direction from the slot at resolve time; `Some` = explicit.
@@ -87,28 +106,28 @@ impl Stdio {
     /// A descriptor >= 3 has no parent stream: `inherit` on one is refused at spawn with
     /// [`Error::Unsupported`].
     pub fn inherit() -> Stdio {
-        Stdio(StdioKind::Inherit)
+        Stdio(StdioRequest::Inherit)
     }
     /// Connect to the null device (`/dev/null` / `NUL`).
     pub fn null() -> Stdio {
-        Stdio(StdioKind::Null)
+        Stdio(StdioRequest::Null)
     }
     /// A pipe whose direction is inferred from the slot (stdin=child-reads,
     /// stdout/stderr=child-writes). Use [`Stdio::pipe_in`]/[`Stdio::pipe_out`] for fds >= 3.
     pub fn pipe() -> Stdio {
-        Stdio(StdioKind::Pipe(None))
+        Stdio(StdioRequest::Pipe(None))
     }
     /// A pipe the child reads (parent holds the write end).
     pub fn pipe_in() -> Stdio {
-        Stdio(StdioKind::Pipe(Some(Direction::In)))
+        Stdio(StdioRequest::Pipe(Some(Direction::In)))
     }
     /// A pipe the child writes (parent holds the read end).
     pub fn pipe_out() -> Stdio {
-        Stdio(StdioKind::Pipe(Some(Direction::Out)))
+        Stdio(StdioRequest::Pipe(Some(Direction::Out)))
     }
     /// Redirect to/from an already-open file.
     pub fn from_file(f: File) -> Stdio {
-        Stdio(StdioKind::File(f))
+        Stdio(StdioRequest::File(f))
     }
     /// Duplicate another descriptor's target onto this one (e.g. `2>&1`).
     ///
@@ -128,23 +147,23 @@ impl Stdio {
     /// A merge whose target is itself a merge is refused at spawn with
     /// [`Error::Unsupported`]; name a pipe, file, null or inherited slot instead.
     pub fn merge(other: Fd) -> Stdio {
-        Stdio(StdioKind::Merge(other))
+        Stdio(StdioRequest::Merge(other))
     }
     /// A pseudo-terminal. Not yet wired: resolves to `Unsupported`.
     #[cfg(feature = "pty")]
     pub fn pty() -> Stdio {
-        Stdio(StdioKind::Pty)
+        Stdio(StdioRequest::Pty)
     }
 
     /// Resolve to a concrete, direction-unambiguous target for `slot`.
     pub(crate) fn resolve(self, slot: Fd) -> Result<ResolvedStdio, Error> {
         Ok(match self.0 {
-            StdioKind::Inherit => ResolvedStdio::Inherit,
-            StdioKind::Null => ResolvedStdio::Null,
-            StdioKind::File(f) => ResolvedStdio::File(f),
-            StdioKind::Merge(t) => ResolvedStdio::Merge(t),
-            StdioKind::Pipe(Some(dir)) => ResolvedStdio::Pipe(dir),
-            StdioKind::Pipe(None) => match slot {
+            StdioRequest::Inherit => ResolvedStdio::Inherit,
+            StdioRequest::Null => ResolvedStdio::Null,
+            StdioRequest::File(f) => ResolvedStdio::File(f),
+            StdioRequest::Merge(t) => ResolvedStdio::Merge(t),
+            StdioRequest::Pipe(Some(dir)) => ResolvedStdio::Pipe(dir),
+            StdioRequest::Pipe(None) => match slot {
                 Fd::STDIN => ResolvedStdio::Pipe(Direction::In),
                 Fd::STDOUT | Fd::STDERR => ResolvedStdio::Pipe(Direction::Out),
                 other => {
@@ -157,7 +176,7 @@ impl Stdio {
                 }
             },
             #[cfg(feature = "pty")]
-            StdioKind::Pty => {
+            StdioRequest::Pty => {
                 return Err(Error::Unsupported {
                     op: format!("pty on {slot}"),
                     platform: std::env::consts::OS,
@@ -177,6 +196,19 @@ pub(crate) enum ResolvedStdio {
     Pipe(Direction),
     File(File),
     Merge(Fd),
+}
+
+impl ResolvedStdio {
+    pub(crate) fn kind(&self) -> StdioKind {
+        match self {
+            ResolvedStdio::Inherit => StdioKind::Inherit,
+            ResolvedStdio::Null => StdioKind::Null,
+            ResolvedStdio::Pipe(Direction::In) => StdioKind::PipeIn,
+            ResolvedStdio::Pipe(Direction::Out) => StdioKind::PipeOut,
+            ResolvedStdio::File(_) => StdioKind::File,
+            ResolvedStdio::Merge(target) => StdioKind::Merge(*target),
+        }
+    }
 }
 
 #[cfg(test)]

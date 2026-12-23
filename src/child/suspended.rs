@@ -419,7 +419,7 @@ struct Borrowed<'a> {
 
 impl<'a> Borrowed<'a> {
     fn new(cmd: &'a mut Command, suspension: Suspension) -> Borrowed<'a> {
-        let kill_on_drop = cmd.kill_on_drop_flag();
+        let kill_on_drop = cmd.get_kill_on_drop();
         cmd.kill_on_drop(true);
         let suspended = cmd.set_suspended(Some(suspension));
         Borrowed {
