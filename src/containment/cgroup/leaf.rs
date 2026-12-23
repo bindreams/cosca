@@ -1517,9 +1517,6 @@ impl CgroupLeaf {
         warn: &mut dyn TeardownWarn,
         kill_owed: bool,
     ) -> Option<std::sync::Arc<crate::error::Error>> {
-        // The pump the leaf owns stops and is joined before anything else: the teardown below
-        // uses the watch itself.
-        self.watch.stop_pump();
         self.procs_fd = None;
         // Before the verdict — a spawn that failed, maybe after its clone — abandon it. A spawn that
         // gave the leaf its child took the verdict already, so this is a spawn with none, or one whose

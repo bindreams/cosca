@@ -2806,8 +2806,8 @@ fn a_siblings_removal_wakes_no_wait() {
 /// A batch of changes the pump takes in notifies every listener that was already there: the
 /// broadcast is the only wake a blocked wait has, and two waits can block on one leaf.
 ///
-/// The pump reports a batch before it broadcasts it, so the test joins the pump with `stop_pump`
-/// before polling.
+/// The pump reports a batch before it broadcasts it, so the test joins the pump, taking the watch
+/// (`get_mut`), before polling.
 ///
 /// Mutants: the pump takes a change in and does not notify; it notifies one listener
 /// (`notify(1)`).
@@ -2831,7 +2831,7 @@ fn a_changed_batch_notifies_a_listener_that_was_there_before_it() {
         batches_rx.recv().expect("a batch"),
         "a write to cgroup.events is a change"
     );
-    leaf.watch.stop_pump();
+    _ = leaf.watch.get_mut();
 
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     for (which, listener) in [("first", &mut first), ("second", &mut second)] {
