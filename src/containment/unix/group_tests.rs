@@ -721,8 +721,13 @@ fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor(
     let id = ProcessId::from_parts_for_test(PID, crate::identity::Key::Pidfs(100));
 
     // The read shows it in one of two ways: it fails with `ESRCH` while `kill(pid, 0)` finds a task, or the pid
-    // opens as another inode after it. The second column counts the opens made until then.
-    let ways: [(Result<&[u8], i32>, usize); 2] = [(Err(libc::ESRCH), 1), (Ok(b"4242 (x) S 1 4242"), 2)];
+    // opens as another inode after it, whether or not it gave a `stat`. The second column counts the opens made
+    // until then.
+    let ways: [(Result<&[u8], i32>, usize); 3] = [
+        (Err(libc::ESRCH), 1),
+        (Ok(b"4242 (x) S 1 4242"), 2),
+        (Err(libc::ENOENT), 2),
+    ];
     for (read, opens) in ways {
         let (pidfd, _writer) = std::io::pipe().expect("a pipe");
         let kernel = FakeKernel::over(&HostKernel)

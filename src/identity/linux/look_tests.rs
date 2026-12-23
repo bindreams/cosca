@@ -117,11 +117,21 @@ fn an_id_reads_the_liveness_of_the_task_it_names_whatever_its_groups_thread_coun
     }
 }
 
-/// A ticks host on which `PID` shows one `stat` throughout. The opens before the `stat` is read
-/// answer `before`: a leader when the plain open succeeds (its pidfd has no inode), a thread that
-/// leads no group when both opens refuse with `EINVAL`. Every open after the read answers `after`.
-fn changing_kind_after_the_stat_read(before: Task, after: Task) -> FakeKernel<'static> {
-    let kernel = ticks_host_showing(&stat_fixture("S", 777)).on_pidfs_ino(PID, Ok(None));
+/// A ticks host on which `PID` shows one `stat` throughout, except that its first read fails with
+/// `unread` when that is given, while `kill(pid, 0)` finds a task.
+fn ticks_host_first_failing(unread: Option<i32>) -> FakeKernel<'static> {
+    let stat = stat_fixture("S", 777);
+    ticks_host_showing(&stat)
+        .on_read(STAT, unread.map_or(Ok(&stat[..]), Err))
+        .on_read_after(STAT, 1, Ok(&stat))
+        .on_signal_probe(Pid::from_raw(PID as i32).expect("a positive pid"), Ok(()))
+}
+
+/// [`ticks_host_first_failing`]. The opens before the `stat` is read answer `before`: a leader when the
+/// plain open succeeds (its pidfd has no inode), a thread that leads no group when both opens refuse
+/// with `EINVAL`. Every open after the read answers `after`.
+fn changing_kind_after_the_stat_read(before: Task, after: Task, unread: Option<i32>) -> FakeKernel<'static> {
+    let kernel = ticks_host_first_failing(unread).on_pidfs_ino(PID, Ok(None));
     match (before, after) {
         (Task::Thread, Task::GroupLeader) => {
             refused_twice(kernel, Errno::INVAL, Errno::INVAL).on_pidfd_open_after_reads(PID, STAT, 1, Ok(stand_in()))
@@ -133,9 +143,10 @@ fn changing_kind_after_the_stat_read(before: Task, after: Task) -> FakeKernel<'s
     }
 }
 
-/// A thread that leads no group, whose open after the `stat` read answers `after`.
-fn thread_then(after: Result<OwnedFd, Errno>) -> FakeKernel<'static> {
-    refused_twice(ticks_host_showing(&stat_fixture("S", 777)), Errno::INVAL, Errno::INVAL)
+/// A thread that leads no group, on [`ticks_host_first_failing`], whose open after the `stat` read
+/// answers `after`.
+fn thread_then(unread: Option<i32>, after: Result<OwnedFd, Errno>) -> FakeKernel<'static> {
+    refused_twice(ticks_host_first_failing(unread), Errno::INVAL, Errno::INVAL)
         .on_pidfd_open_after_reads(PID, STAT, 1, after)
 }
 
@@ -165,12 +176,12 @@ fn assert_each_logged_reading_again(mark: usize, change: HolderChange) {
 
 /// The label of an id (a thread's or a leader's) is of the task whose `stat` its ticks are. A pid that
 /// the first open called one kind of task and the open after the `stat` read another changed hands
-/// between them, so that `stat` may be the other task's: the pid is read again from its open, and the
-/// id is of the second pair.
+/// between them, so that `stat`, or its failure, may be the other task's: the pid is read again from its
+/// open, and the id is of the second pair.
 ///
-/// Mutant: "the label of the open before the read is the id's, the open after is not made": the id
-/// is `ThreadTicks` for a leader's `stat` (and the reverse), after one read; a loop that drops what the
-/// read saw logs nothing.
+/// Mutants: "the label of the open before the read is the id's, the open after is not made": the id
+/// is `ThreadTicks` for a leader's `stat` (and the reverse), after one read; the open after is made only
+/// for a `stat` that was read; a loop that drops what the read saw logs nothing.
 #[skuld::test]
 fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
     crate::log_capture::install();
@@ -178,49 +189,59 @@ fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
         (Task::Thread, Task::GroupLeader, Key::Ticks(777)),
         (Task::GroupLeader, Task::Thread, Key::ThreadTicks(777)),
     ] {
-        let mark = crate::log_capture::mark();
-        let reads = each_on_its_own(|| changing_kind_after_the_stat_read(before, after));
-        assert_each_logged_reading_again(mark, HolderChange::Kind);
-        for (name, kernel, got, _) in reads {
-            match got {
-                Resolved::Found(id) => assert_eq!(id.key(), expected, "{before:?} then {after:?}, {name}"),
-                other => panic!("{before:?} then {after:?}, {name}: got {other:?}"),
+        for unread in [None, Some(libc::ENOENT), Some(libc::EIO)] {
+            let row = format!("{before:?} then {after:?}, first read {unread:?}");
+            let mark = crate::log_capture::mark();
+            let reads = each_on_its_own(|| changing_kind_after_the_stat_read(before, after, unread));
+            for (name, kernel, got, _) in reads {
+                match got {
+                    Resolved::Found(id) => assert_eq!(id.key(), expected, "{row}, {name}"),
+                    other => panic!("{row}, {name}: got {other:?}"),
+                }
+                assert_eq!(kernel.reads_of(STAT), 2, "{row}, {name}: the stat is read again");
             }
-            assert_eq!(
-                kernel.reads_of(STAT),
-                2,
-                "{before:?} then {after:?}, {name}: the stat is read again"
-            );
+            assert_each_logged_reading_again(mark, HolderChange::Kind);
         }
     }
 }
 
+/// What `kill(pid, 0)` answers of a pid that another process took: that one is this user's, or another's.
+const HELD: [Result<(), Errno>; 2] = [Ok(()), Err(Errno::PERM)];
+
 /// A ticks host on which `PID` is taken by another process while its `stat` is first read: that read
-/// fails with `ESRCH` while `kill(pid, 0)` finds a task, and each later read shows the new holder's.
-fn replaced_during_the_first_stat_read() -> FakeKernel<'static> {
+/// fails with `ESRCH` while `kill(pid, 0)` finds a task and answers `kill`, one of [`HELD`]. Each later
+/// read shows the new holder's.
+fn replaced_during_the_first_stat_read(kill: Result<(), Errno>) -> FakeKernel<'static> {
     ticks_host(PID)
         .same_view()
         .on_read(STAT, Err(libc::ESRCH))
         .on_read_after(STAT, 1, Ok(&stat_fixture("S", 778)))
-        .on_signal_probe(Pid::from_raw(PID as i32).expect("a positive pid"), Ok(()))
+        .on_signal_probe(Pid::from_raw(PID as i32).expect("a positive pid"), kill)
 }
 
 /// A `stat` read that saw the pid change holder says nothing of who holds the pid now, so the pid is
 /// read again from its open, and the id is the new holder's.
 ///
-/// Mutants: `labelled_stat` answers a replaced holder as `Unknown`; a loop drops what the read saw.
+/// Mutants: `labelled_stat` answers a replaced holder as `Unknown`; `kill`'s `EPERM` is no holder; a
+/// loop drops what the read saw.
 #[skuld::test]
 fn a_pid_whose_holder_is_replaced_during_the_stat_read_is_read_again() {
     crate::log_capture::install();
-    let mark = crate::log_capture::mark();
-    let reads = each_on_its_own(replaced_during_the_first_stat_read);
-    assert_each_logged_reading_again(mark, HolderChange::StatReplaced);
-    for (name, kernel, got, _) in reads {
-        match got {
-            Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(778), "{name}"),
-            other => panic!("{name}: got {other:?}"),
+    for kill in HELD {
+        let mark = crate::log_capture::mark();
+        let reads = each_on_its_own(|| replaced_during_the_first_stat_read(kill));
+        for (name, kernel, got, _) in reads {
+            match got {
+                Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(778), "kill {kill:?}, {name}"),
+                other => panic!("kill {kill:?}, {name}: got {other:?}"),
+            }
+            assert_eq!(
+                kernel.reads_of(STAT),
+                2,
+                "kill {kill:?}, {name}: the stat is read again"
+            );
         }
-        assert_eq!(kernel.reads_of(STAT), 2, "{name}: the stat is read again");
+        assert_each_logged_reading_again(mark, HolderChange::StatReplaced);
     }
 }
 
@@ -230,25 +251,79 @@ fn a_pid_whose_holder_is_replaced_during_the_stat_read_is_read_again() {
 /// Mutant: a replaced holder is `Unknown` to a reader that knows the process.
 #[skuld::test]
 fn a_held_pidfds_process_whose_pid_was_taken_is_gone() {
-    let kernel = replaced_during_the_first_stat_read();
-    let target = Pid::from_raw(PID as i32).expect("a positive pid");
-    let held = kernel
-        .pidfd_open(target, PidfdFlags::empty())
-        .expect("the stand-in pidfd");
-    let (got, _) = ProcessId::of_held_with(&kernel, PID, held.as_fd());
-    assert!(matches!(got, Resolved::Gone), "got {got:?}");
-    assert_eq!(kernel.reads_of(STAT), 1);
+    for kill in HELD {
+        let kernel = replaced_during_the_first_stat_read(kill);
+        let target = Pid::from_raw(PID as i32).expect("a positive pid");
+        let held = kernel
+            .pidfd_open(target, PidfdFlags::empty())
+            .expect("the stand-in pidfd");
+        let (got, _) = ProcessId::of_held_with(&kernel, PID, held.as_fd());
+        assert!(matches!(got, Resolved::Gone), "kill {kill:?}: got {got:?}");
+        assert_eq!(kernel.reads_of(STAT), 1, "kill {kill:?}");
+    }
 }
 
-/// A `Ticks` key is known only from the `stat`, and a read that names one answers about no other: a `stat` that shows
-/// another start time is `Gone`.
+/// A caller that named a `Ticks` process is told it is gone by the read that saw the pid taken, for each
+/// change such a read can see. A second look would fail here, and the answer would be `Unknown`.
 ///
-/// Mutant: `of_stat` does not compare the key it read with the one named.
+/// Mutant: a read that names the process is made again, after any one of the changes.
 #[skuld::test]
-fn a_stat_that_shows_another_start_time_than_the_named_processs_is_gone() {
-    let kernel = ticks_host(PID).same_view().on_read(STAT, Ok(&stat_fixture("S", 778)));
-    let (read, _) = ProcessId::of_stat_with(&kernel, PID, Some(Key::Ticks(777)));
-    assert!(matches!(read, Resolved::Gone), "got {read:?}");
+fn a_named_ticks_process_whose_pid_was_taken_during_the_stat_read_is_gone_with_no_second_look() {
+    let mut rows = Vec::new();
+    for kill in HELD {
+        let kernel =
+            replaced_during_the_first_stat_read(kill).on_pidfd_open_after_reads(PID, STAT, 1, Err(Errno::MFILE));
+        rows.push((
+            format!("the stat's task replaced, kill {kill:?}"),
+            Key::Ticks(777),
+            kernel,
+        ));
+    }
+    for unread in [None, Some(libc::ENOENT)] {
+        // `earlier_opens` counts the opens that succeed: here the first of them is the one after the read.
+        let leader = changing_kind_after_the_stat_read(Task::Thread, Task::GroupLeader, unread)
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Err(Errno::MFILE));
+        rows.push((
+            format!("a leader took it, first read {unread:?}"),
+            Key::ThreadTicks(777),
+            leader,
+        ));
+        // No open succeeds after the read, so no row can fail the second look's open alone: its `stat` fails.
+        let thread = changing_kind_after_the_stat_read(Task::GroupLeader, Task::Thread, unread).on_read_after(
+            STAT,
+            1,
+            Err(libc::EIO),
+        );
+        rows.push((
+            format!("a thread took it, first read {unread:?}"),
+            Key::Ticks(777),
+            thread,
+        ));
+    }
+    for (row, key, kernel) in rows {
+        let (read, _) = ProcessId::of_stat_with(&kernel, PID, Some(key));
+        assert!(matches!(read, Resolved::Gone), "{row}: got {read:?}");
+        assert_eq!(kernel.reads_of(STAT), 1, "{row}");
+    }
+}
+
+/// A `Ticks` key is known only from the `stat` and the open, and a read that names one answers about no
+/// other: a holder with another start time, or of the other kind of task, is `Gone`.
+///
+/// Mutants: `of_stat` does not compare the key it read with the one named; it compares the start times
+/// alone.
+#[skuld::test]
+fn a_holder_with_another_ticks_key_than_the_named_processs_is_gone() {
+    let leader = |ticks| ticks_host(PID).same_view().on_read(STAT, Ok(&stat_fixture("S", ticks)));
+    let thread = refused_twice(ticks_host_showing(&stat_fixture("S", 777)), Errno::INVAL, Errno::INVAL);
+    for (row, named, kernel) in [
+        ("another start time", Key::Ticks(777), leader(778)),
+        ("a thread holds it", Key::Ticks(777), thread),
+        ("a leader holds it", Key::ThreadTicks(777), leader(777)),
+    ] {
+        let (read, _) = ProcessId::of_stat_with(&kernel, PID, Some(named));
+        assert!(matches!(read, Resolved::Gone), "{row}: got {read:?}");
+    }
 }
 
 /// The key `of_process_with` reads for `PID`, or `None` when it is `Gone`.
@@ -283,18 +358,43 @@ fn a_process_whose_number_a_thread_has_is_gone() {
     }
     let thread = refused_twice(ticks(), Errno::INVAL, Errno::INVAL);
     assert_eq!(process_key(&thread), None);
-    let taken = changing_kind_after_the_stat_read(Task::GroupLeader, Task::Thread);
+    let taken = changing_kind_after_the_stat_read(Task::GroupLeader, Task::Thread, None);
     assert_eq!(process_key(&taken), None);
 }
 
-/// A `stat` that was read, and a pid that the open after it finds free, is gone.
+/// A pid that the open after the `stat` read finds free is gone, whether or not the `stat` was read.
 ///
-/// Mutant: "the open after the read is not made".
+/// Mutants: "the open after the read is not made", or is made only for a `stat` that was read.
 #[skuld::test]
 fn a_pid_the_open_after_the_stat_read_finds_free_is_gone() {
-    for (name, kernel, got, _) in each_on_its_own(|| thread_then(Err(Errno::SRCH))) {
-        assert!(matches!(got, Resolved::Gone), "{name}: got {got:?}");
-        assert_eq!(kernel.reads_of(STAT), 1, "{name}");
+    for unread in [None, Some(libc::ENOENT), Some(libc::EIO)] {
+        for (name, kernel, got, _) in each_on_its_own(|| thread_then(unread, Err(Errno::SRCH))) {
+            assert!(
+                matches!(got, Resolved::Gone),
+                "first read {unread:?}, {name}: got {got:?}"
+            );
+            assert_eq!(kernel.reads_of(STAT), 1, "first read {unread:?}, {name}");
+        }
+    }
+}
+
+/// A `stat` read that cannot tell, of a pid that the open after it does not show taken, keeps its own
+/// answer and cause: `hidepid` hides a live task too, and an open that fails says nothing of the `stat`.
+///
+/// Mutants: a failed read is read again whatever the open finds; the open's errno is the cause.
+#[skuld::test]
+fn a_ticks_stat_read_that_cannot_tell_keeps_its_cause_unless_the_pid_was_taken() {
+    for (errno, cause_code) in [(libc::ENOENT, None), (libc::EIO, Some(libc::EIO))] {
+        for after in [Errno::INVAL, Errno::MFILE] {
+            for (name, kernel, got, cause) in each_on_its_own(|| thread_then(Some(errno), Err(after))) {
+                let row = format!("stat errno {errno}, then {after}, {name}");
+                assert!(matches!(got, Resolved::Unknown), "{row}: got {got:?}");
+                let error = cause.into_error("pid 4242");
+                let code = error.as_ref().and_then(|e| crate::error::first_os_code(e));
+                assert_eq!(code, cause_code, "{row}: {error:?}");
+                assert_eq!(kernel.reads_of(STAT), 1, "{row}");
+            }
+        }
     }
 }
 
@@ -304,7 +404,7 @@ fn a_pid_the_open_after_the_stat_read_finds_free_is_gone() {
 /// unchecked pair).
 #[skuld::test]
 fn a_failing_open_after_the_stat_read_is_unknown_with_the_errno() {
-    for (name, _, got, cause) in each_on_its_own(|| thread_then(Err(Errno::MFILE))) {
+    for (name, _, got, cause) in each_on_its_own(|| thread_then(None, Err(Errno::MFILE))) {
         assert_unknown_with(Errno::MFILE, "pidfd_open", (name, got, cause));
     }
 }

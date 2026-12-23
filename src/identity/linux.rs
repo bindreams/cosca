@@ -417,26 +417,27 @@ fn of_looked(
 /// pid space, and a thread never becomes a group leader or the reverse (an `execve` in a thread hands
 /// the leader's number to that thread, and frees the thread's own). A kind that changed means the pid
 /// changed hands: `Err`, and the caller opens it again; so does a read that saw the holder change
-/// ([`StatOutcome::Replaced`]). A pid the open after finds free is `Gone`. A read that found no `stat`
-/// has no label to check.
+/// ([`StatOutcome::Replaced`]). A pid the open after finds free is `Gone`. A read that could not tell is
+/// checked the same way, as it may have failed for the next holder: with the same kind of task after it,
+/// or an open that fails, its own answer and cause stand.
 fn labelled_stat(
     kernel: &dyn Kernel,
     pid: RawPid,
     task: Task,
 ) -> Result<(Resolved<Vec<u8>>, UnknownCause), HolderChange> {
-    let stat = match read_stat(kernel, pid) {
-        StatOutcome::Found(stat) => stat,
+    let read = match read_stat(kernel, pid) {
+        StatOutcome::Found(stat) => (Resolved::Found(stat), UnknownCause::default()),
         StatOutcome::Gone => return Ok((Resolved::Gone, UnknownCause::default())),
         StatOutcome::Replaced => return Err(HolderChange::StatReplaced),
-        StatOutcome::Unknown(cause) => return Ok((Resolved::Unknown, cause)),
+        StatOutcome::Unknown(cause) => (Resolved::Unknown, cause),
     };
-    let found = |stat| Ok((Resolved::Found(stat), UnknownCause::default()));
     match open(kernel, pid) {
-        Ok(_) if task == Task::GroupLeader => found(stat),
-        Err(NoPidfd::Thread) if task == Task::Thread => found(stat),
+        Ok(_) if task == Task::GroupLeader => Ok(read),
+        Err(NoPidfd::Thread) if task == Task::Thread => Ok(read),
         Ok(_) | Err(NoPidfd::Thread) => Err(HolderChange::Kind),
         Err(NoPidfd::Gone) => Ok((Resolved::Gone, UnknownCause::default())),
-        Err(NoPidfd::Unknown(cause)) => Ok((Resolved::Unknown, cause)),
+        Err(NoPidfd::Unknown(cause)) if matches!(read.0, Resolved::Found(_)) => Ok((Resolved::Unknown, cause)),
+        Err(NoPidfd::Unknown(_)) => Ok(read),
     }
 }
 
@@ -838,22 +839,26 @@ fn starttime_of(pid: RawPid, stat: &[u8]) -> Option<u64> {
 /// A process that holds the pid when the proof is made held it from when the id was made, so the
 /// `stat` read between is its own; the other order would let a reuser's `stat` through. `Err` when
 /// the read saw the pid change holder ([`StatOutcome::Replaced`]), or the proof finds another process
-/// or none.
+/// or none. A read that could not tell is proved too, as it may have failed for a reuser: with no change
+/// of holder shown, its own answer and cause stand.
 fn bracketed_stat(
     kernel: &dyn Kernel,
     pid: RawPid,
     ino: u64,
 ) -> Result<(Resolved<Vec<u8>>, UnknownCause), HolderChange> {
-    let stat = match read_stat(kernel, pid) {
-        StatOutcome::Found(stat) => stat,
+    let read = match read_stat(kernel, pid) {
+        StatOutcome::Found(stat) => (Resolved::Found(stat), UnknownCause::default()),
         StatOutcome::Gone => return Ok((Resolved::Gone, UnknownCause::default())),
         StatOutcome::Replaced => return Err(HolderChange::StatReplaced),
-        StatOutcome::Unknown(cause) => return Ok((Resolved::Unknown, cause)),
+        StatOutcome::Unknown(cause) => (Resolved::Unknown, cause),
     };
     match prove::prove(kernel, pid, ino) {
-        Proof::Holds { .. } => Ok((Resolved::Found(stat), UnknownCause::default())),
+        Proof::Holds { .. } => Ok(read),
         Proof::Lost => Err(HolderChange::InodeReplaced),
-        Proof::Unknown(call) => Ok((Resolved::Unknown, UnknownCause::of_call(call))),
+        Proof::Unknown(call) if matches!(read.0, Resolved::Found(_)) => {
+            Ok((Resolved::Unknown, UnknownCause::of_call(call)))
+        }
+        Proof::Unknown(_) => Ok(read),
     }
 }
 
