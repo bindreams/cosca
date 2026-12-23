@@ -1172,8 +1172,9 @@ impl CgroupLeaf {
     /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
     /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
     /// `/proc` hides was reached ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and so was
-    /// one whose place cannot be read because it was reaped. `Err` is the error of a place that cannot
-    /// otherwise be read.
+    /// one whose place cannot be read because it was reaped. A root whose exit the call already saw
+    /// ([`Root::exit_seen`](crate::containment::Root::exit_seen)) counts as reached, and its place is not read.
+    /// `Err` is the error of a place that cannot otherwise be read.
     pub(crate) fn root_reached_by_kill(
         &self,
         sent: &crate::containment::dispatch::TreeKillOutcome,
@@ -1182,6 +1183,9 @@ impl CgroupLeaf {
         let crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) = sent else {
             return Ok(false);
         };
+        if root.exit_seen() {
+            return Ok(true);
+        }
         let pidfd = root.pidfd().map(|pidfd| pidfd.fd);
         let placed = self
             .listing_subtree()

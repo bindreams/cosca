@@ -164,6 +164,30 @@ fn a_kill_whose_exit_flag_cannot_be_read_kills_its_members_and_answers_with_the_
     }
 }
 
+/// A root whose exit the call that holds it already saw has begun to exit: the kernel's flag, whose read would fail
+/// here, is not read. With no member there is no root to walk; with members they are killed.
+///
+/// Mutant: the flag is read though the exit was seen (`Unwalked`, and `ExitUnread`).
+#[skuld::test]
+fn a_kill_of_a_root_whose_exit_was_seen_does_not_read_its_exit_flag() {
+    use crate::containment::Seen;
+    use crate::signal::RootState;
+
+    let (child, root) = live_member();
+    let kernel = flag_unreadable(root);
+    let by_identity = super::ByIdentity::new(&kernel, root);
+    let outcome = super::hard_kill(&kernel, root, &Seen::new(&by_identity, RootState::Reaped)).outcome();
+    assert!(matches!(outcome, TreeKillOutcome::NoRoot(..)), "{outcome:?}");
+    release(child);
+
+    let (child, root, _descendant) = live_member_with_descendant();
+    let kernel = flag_unreadable(root);
+    let by_identity = super::ByIdentity::new(&kernel, root);
+    let outcome = super::hard_kill(&kernel, root, &Seen::new(&by_identity, RootState::Reaped)).outcome();
+    assert!(matches!(outcome, TreeKillOutcome::RootExiting(..)), "{outcome:?}");
+    assert_both_signalled("hard_kill", child, libc::SIGKILL);
+}
+
 /// The same for the terminate walk, whichever signal it sends: members and root are signalled, the
 /// listing cannot vouch for the tree, and the one `warn` says so naming that signal. Mutants: the walk
 /// is `NotSent` with nothing signalled, or its listing is `complete`; the `warn` names `SIGTERM`

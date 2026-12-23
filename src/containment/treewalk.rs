@@ -802,12 +802,17 @@ pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcom
 /// beginning. Always `false` on Windows. Asked after a walk and before the root is signalled, for a root
 /// cosca itself killed would show the flag.
 ///
+/// On Unix, a root whose exit the call already saw (`held`, [`Root::exit_seen`]) answers `true` with its flag unread.
+///
 /// # Errors
 ///
 /// [`Error::Unassessable`] when the flag cannot be read.
-fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<bool, Error> {
+fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId, held: &dyn Root) -> Result<bool, Error> {
     #[cfg(unix)]
     {
+        if held.exit_seen() {
+            return Ok(true);
+        }
         let (read, cause) = table.exit_begun(kernel, root);
         match read {
             Resolved::Found(begun) => Ok(begun),
@@ -826,7 +831,7 @@ fn exit_begun(kernel: &dyn Kernel, table: &Table, root: ProcessId) -> Result<boo
     }
     #[cfg(not(unix))]
     {
-        let _ = (kernel, table, root);
+        let _ = (kernel, table, root, held);
         Ok(false)
     }
 }
@@ -907,7 +912,7 @@ pub(crate) fn hard_kill<'a>(kernel: &'a dyn Kernel, root: ProcessId, held: &dyn 
     let walked = !descendants.is_empty() || !left.is_empty();
     // The read's error and where it stands among what is left, when the flag could not be read.
     let mut unread: Option<(usize, Error)> = None;
-    let begun = match exit_begun(kernel, &table, root) {
+    let begun = match exit_begun(kernel, &table, root, held) {
         Ok(true) if !walked && root_left.is_none() => {
             return TreeKill::of(TreeKillOutcome::NoRoot(root.pid(), None), kernel);
         }
@@ -1375,7 +1380,7 @@ pub(crate) fn terminate(
         // A root whose exit has begun, and whose walk finds no member, sends nothing, whether or not the
         // walk could read every candidate: a signal to its zombie reaches no one, and the exit may have
         // reparented every child. Read before the root's own signal, which would begin its exit.
-        let begun = match exit_begun(kernel, &table, root) {
+        let begun = match exit_begun(kernel, &table, root, held) {
             Ok(true) if walk.members.is_empty() => {
                 break 'walk (SendAnswer::RootExited(exited_root_error(root.pid())), None);
             }
