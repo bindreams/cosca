@@ -47,7 +47,7 @@ fn refused(listed: Result<super::Listing, ListingFailure>, why: &str) -> crate::
 /// following the same `waitid(WEXITED | WNOWAIT)` idiom `reap_now` uses in
 /// `src/tokio/child.rs` — including its EINTR retry, so a stray signal to the
 /// test process fails the wait, not the test.
-fn await_zombie(pid: u32) {
+pub(super) fn await_zombie(pid: u32) {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         // SAFETY: a well-formed `waitid` call; `info` is a valid, owned, zeroed
@@ -1464,7 +1464,7 @@ fn members_excludes_a_pid_proc_does_not_show_whose_identity_read_finds_it_gone()
 /// The live group of `child`, whose `stat` `/proc` hides (`EPERM`, as `hidepid=1` does another user's), on a host
 /// whose pidfds have the inode `ino`, if any. Its group is the real one.
 #[cfg(target_os = "linux")]
-fn hidden_child(child: &StdChild, ino: Option<u64>) -> FakeKernel<'static> {
+pub(super) fn hidden_child(child: &StdChild, ino: Option<u64>) -> FakeKernel<'static> {
     let pid = child.id();
     FakeKernel::over(&HostKernel)
         .on_read(&format!("{pid}/stat"), Err(libc::EPERM))
@@ -1474,7 +1474,7 @@ fn hidden_child(child: &StdChild, ino: Option<u64>) -> FakeKernel<'static> {
 
 /// A `SIGKILL` pass over the group `pid` leads, through `kernel`, and what it reached. `root` is another process.
 #[cfg(target_os = "linux")]
-fn sigkill_pass(
+pub(super) fn sigkill_pass(
     kernel: &FakeKernel<'_>,
     pid: u32,
 ) -> (Result<GroupState, ListingFailure>, crate::containment::unix::KillReach) {
@@ -1493,7 +1493,7 @@ fn sigkill_pass(
 /// `state` is `Refused`, naming `pid` alone.
 #[cfg(target_os = "linux")]
 #[track_caller]
-fn assert_refused_by(state: &Result<GroupState, ListingFailure>, pid: u32, why: &str) {
+pub(super) fn assert_refused_by(state: &Result<GroupState, ListingFailure>, pid: u32, why: &str) {
     assert!(
         matches!(state, Ok(GroupState::Refused { refused, unassessable })
             if refused.len() == 1 && refused[0].0 == pid && unassessable.is_empty()),

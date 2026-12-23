@@ -422,7 +422,9 @@ impl DropView {
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
 /// reached on a tree whose drain edge does not prove them gone, or that has none
-/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge.
+/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
+/// identity is not among them: that it was reached is recorded ([`Locked::unidentified`]), and a later kill that
+/// waits kills the tree again to find it.
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -430,12 +432,12 @@ pub(crate) struct TreeKilled {
     kill_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
-    /// Every member a kill of this handle reached and could name, on a tree whose drain edge does not prove
+    /// Every member a kill of this handle reached and has an identity for, on a tree whose drain edge does not prove
     /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
     /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
     /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
     /// an exit already caused.
-    reached: std::sync::Mutex<Vec<crate::containment::MemberName>>,
+    reached: std::sync::Mutex<Vec<crate::identity::ProcessId>>,
 }
 
 /// The record that the root does not run: set and never cleared, shared by the tree
@@ -501,17 +503,23 @@ struct TreeState {
     held: Vec<crate::containment::treewalk::Left>,
 }
 
-/// What [`TreeKilled`]'s lock guards: the settlement, and whether a kill of the tree is under way.
+/// What [`TreeKilled`]'s lock guards: the settlement, whether a kill of the tree is under way, and whether the last
+/// one left a member that only another kill finds.
 #[derive(Debug, Default)]
 struct Locked {
     state: TreeState,
     /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
     killing: bool,
+    /// The last kill that ran reached a member with no identity (Linux before 6.9, where `/proc` refuses the
+    /// member's record). Its number is not kept, so a kill that waits kills the tree again to find it, also over a
+    /// `Killed` tree.
+    unidentified: bool,
 }
 
 /// How a kill of the tree may go ([`TreeKilled::claim`]).
 pub(crate) enum KillClaim<'a> {
-    /// The tree is killed: the kill sends nothing.
+    /// The tree is killed, and the kill sends nothing: it does not wait, or every member the last kill reached has
+    /// an identity to wait by.
     Killed,
     /// The kill is this caller's to send and settle; it ends when the claim drops.
     Claimed(ClaimedKill<'a>),
@@ -615,10 +623,11 @@ impl TreeKilled {
     }
 
     /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
-    /// claim, which this caller settles before it drops. While another caller's claim is held, it waits
-    /// for that kill to end and decides from what it settled: a kill that failed leaves the tree to this
-    /// caller.
-    pub(crate) fn claim(&self) -> KillClaim<'_> {
+    /// claim, which this caller settles before it drops. A kill that waits (`kind`) claims a killed tree too where
+    /// the last kill reached a member with no identity ([`Locked::unidentified`]). While another caller's claim is
+    /// held, it waits for that kill to end and decides from what it settled: a kill that failed leaves the tree to
+    /// this caller.
+    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> KillClaim<'_> {
         let mut locked = self.lock();
         while locked.killing {
             #[cfg(test)]
@@ -628,11 +637,18 @@ impl TreeKilled {
                 .wait(locked)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if locked.state.vouching == Vouching::Killed {
+        let kills_again = locked.unidentified && matches!(kind, crate::containment::KillTree::Waiting);
+        if locked.state.vouching == Vouching::Killed && !kills_again {
             return KillClaim::Killed;
         }
         locked.killing = true;
         KillClaim::Claimed(ClaimedKill(self))
+    }
+
+    /// Records whether the kill that ran under `_claim` reached a member with no identity
+    /// ([`Locked::unidentified`]). Called before the kill's settlement.
+    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: bool) {
+        self.lock().unidentified = unidentified;
     }
 
     pub(crate) fn status(&self) -> TreeStatus {
@@ -705,17 +721,17 @@ impl TreeKilled {
     /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
     /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
     /// members gone, before the kill's settlement.
-    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = impl Into<crate::containment::MemberName>>) {
+    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(members.into_iter().map(Into::into));
+            .extend(members);
     }
 
     /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
     /// that finds the tree `Killed` sends nothing and waits for these, as the kill that reached them
     /// would have.
-    pub(crate) fn reached(&self) -> Vec<crate::containment::MemberName> {
+    pub(crate) fn reached(&self) -> Vec<crate::identity::ProcessId> {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

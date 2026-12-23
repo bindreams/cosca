@@ -453,7 +453,8 @@ impl Child {
     /// still run (over a running root nothing is killed to find out), and, over a root the handle sees
     /// exited, of those that survived their kill by identity, with the walk's error beside them. A tree
     /// this handle already killed, by this call or by [`send_kill_tree`](Self::send_kill_tree), is sent
-    /// nothing, and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
+    /// nothing (except on Linux below 6.9, where that kill reached a member with no identity: see below),
+    /// and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
     /// have waited for it: the tree's drain where it proves the members gone (a cgroup, a Job Object),
     /// else each member the kill reached (a macOS marker, whose drain a live member can hold off, a
     /// process group or session, a tree walk); and the root only when that kill reached it. A call that
@@ -503,10 +504,12 @@ impl Child {
     ///
     /// **On Linux a process group's or session's kill can return `Ok` with a live refuser left running, where the host
     /// tells this process nothing of that member.** Two hosts do so: one whose `/proc` is mounted with `hidepid=2`, which
-    /// does not list another user's processes, and one whose security policy (SELinux, for example) refuses this process
-    /// both the member's `/proc/<pid>/stat` and its `getpgid`. Such a member is not named, not sent the kill again and not
-    /// waited for. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it. Under `hidepid=1` alone a member is found
-    /// by its number, and is killed, waited for or reported as any other.
+    /// does not list another user's processes, or this user's non-dumpable ones, and one whose security policy (SELinux,
+    /// for example) refuses this process both the member's `/proc/<pid>/stat` and its `getpgid`. Such a member is not
+    /// named, not sent the kill again and not waited for. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it.
+    /// The root is never such a member: its own handle judges it. Where the listing shows no process in the group, the
+    /// root is not in it and the group still refuses a signal, the call is [`Error::Unassessable`]. Under `hidepid=1`
+    /// alone a member is found by its number, and is killed, waited for or reported as any other.
     ///
     /// **Kernel requirement.** Under [`CgroupV2`](crate::Containment::CgroupV2) the kill needs
     /// the `cgroup.kill` fork-race fix: see [`Command::kill_on_drop`](crate::Command::kill_on_drop).
@@ -599,10 +602,11 @@ impl Child {
     /// [`kill_on_drop`](crate::Command::kill_on_drop)). On Linux below 6.9 a
     /// member that was killed and reaped, and whose pid was taken again within its own start tick, is
     /// waited for in its successor's place (a documented limit of the by-identity open there).
-    /// There, a member whose `/proc` record is refused (`hidepid=1`) has no identity and is waited for by its number in the
-    /// group: if another process of the group took the number meanwhile, the call waits for that one, and a member moved
-    /// to another group after the kill is not waited for. A
-    /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
+    /// There, a member whose `/proc` record is refused (`hidepid=1`) has no identity, and the call that killed it waits for
+    /// it by its number in the tree's group: if another process of the group took the number meanwhile, the call waits for
+    /// that one, and a member moved to another group after the kill is not waited for. If something else reaped the root,
+    /// its exit cannot be observed. A later `kill_tree` or `kill_tree_timeout` kills the group again to find such a member.
+    /// A member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
     /// that only sends. A caller that cannot wait without a bound uses
@@ -772,6 +776,8 @@ impl Child {
                 };
                 // Read again: the sweep can be long, and a root orphaned meanwhile is a zombie launchd holds.
                 let waited = self.tree.root_ended() && !self.root_is_unpinned();
+                #[cfg(target_os = "linux")]
+                let wait = wait.in_group_of(self.proc.hold(self.pid()));
                 Swept::new(
                     op,
                     answer,

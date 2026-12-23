@@ -598,7 +598,7 @@ fn signal_group(
         ));
     }
     let before = group::caller_session(signal);
-    let sent = send_to_group(pgid, signal, root)?;
+    let sent = send_to_group(pgid, signal as libc::c_int, root)?;
     // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
     let reach = match sent {
         Ok(()) => Reach::Group,
@@ -660,8 +660,8 @@ impl Reach {
     }
 }
 
-/// The send to the whole group, and the kernel's answer to it. Where the root's kernel takes
-/// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) it goes through the root's pidfd with the flag. Without
+/// The send of signal number `signo` to the whole group, and the kernel's answer to it. Where the root's kernel
+/// takes `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) it goes through the root's pidfd with the flag. Without
 /// the flag, for a root with no pidfd, and always
 /// on macOS, it goes by the group's number, right after the root's check. A failed check sends
 /// nothing and is the `Err`.
@@ -670,16 +670,13 @@ impl Reach {
 /// between them, and the number can then name another group. That window is a standing property of
 /// process-group containment without the flag; a program with such a reaper should use cgroup
 /// containment, whose kill names no pid.
-fn send_to_group(pgid: i32, signal: Signal, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
+fn send_to_group(pgid: i32, signo: libc::c_int, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
     #[cfg(target_os = "linux")]
-    if let Some(sent) = root
-        .and_then(Root::pidfd)
-        .and_then(|pidfd| group_send(pidfd, signal as libc::c_int))
-    {
+    if let Some(sent) = root.and_then(Root::pidfd).and_then(|pidfd| group_send(pidfd, signo)) {
         return Ok(sent);
     }
     check_number(root)?;
-    Ok(send_signal(Target::Group, Sys::Group(pgid), signal))
+    Ok(send(Target::Group, Sys::Group(pgid), signo))
 }
 
 /// What a send through [`send_signal`] reaches.

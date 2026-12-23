@@ -198,7 +198,7 @@ impl FakeContains {
     /// [`answering_kills`](Self::answering_kills), each kill stating the members it reached.
     pub(crate) fn answering_kills_reaching(
         self,
-        answers: impl IntoIterator<Item = (TreeKillOutcome, Vec<ProcessId>)>,
+        answers: impl IntoIterator<Item = (TreeKillOutcome, Vec<impl Into<MemberName>>)>,
     ) -> FakeContains {
         *self
             .kill_answers

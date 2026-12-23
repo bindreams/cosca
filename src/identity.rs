@@ -1074,6 +1074,20 @@ impl ProcessId {
         }
     }
 
+    /// The id that `pidfd`, a pidfd of the process `pid`, tells by itself: its inode (Linux 6.9 and later). `None`
+    /// where pidfds have none; the id is then in `/proc`. Asks nothing by the number.
+    pub(crate) fn of_pidfd(
+        kernel: &dyn Kernel,
+        pid: RawPid,
+        pidfd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<ProcessId>, FailedCall> {
+        let ino = kernel.pidfs_ino(pidfd).map_err(FailedCall::pidfs_ino)?;
+        Ok(ino.map(|ino| ProcessId {
+            pid,
+            key: Key::Pidfs(ino),
+        }))
+    }
+
     /// [`of_with`](Self::of_with) for the child `pid` that the caller holds the pidfd `held` of: the
     /// key is read from `held` and the pid is not opened again. Before Linux 6.9, where `held` has
     /// no inode of its own, it is the `/proc` read by `pid`. The caller checks through `held` that

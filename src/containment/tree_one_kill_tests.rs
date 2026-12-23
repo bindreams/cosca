@@ -1,6 +1,7 @@
 //! A contained tree's one kill: the mechanism's, which ends the root with the rest. Nothing is sent to
-//! the root after it, a tree this handle killed is sent nothing again, and a kill that failed is the
-//! answer. Every row drives a `Child` over a mechanism and a root of stated answers.
+//! the root after it, a tree this handle killed is sent nothing again (unless that kill reached a member with
+//! no identity: `tree_kill_tests.rs`), and a kill that failed is the answer. Every row drives a `Child` over
+//! a mechanism and a root of stated answers.
 
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::fake::{FakeContains, KillGate};

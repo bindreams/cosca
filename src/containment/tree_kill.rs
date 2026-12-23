@@ -2,7 +2,8 @@
 //!
 //! A kill names its members, and nothing is held for them past the send: [`KillWait`] holds a
 //! [`MemberName`] for each, its identity where it has one, and re-opens them by it, one at a time, when
-//! it waits. A member whose open finds nothing has exited, or has left the group it was named in.
+//! it waits. A member whose open finds nothing has exited, or has left the group it was named in. A member named
+//! by its number is only of the kill's own wait: a later kill of the tree finds it anew.
 //!
 //! The Linux limits of an open by a `Ticks` identity and by a number in a group apply (see
 //! [`Child::kill_tree`](crate::Child::kill_tree)).
@@ -10,6 +11,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use crate::child::owned::RootHandle;
 use crate::containment::dispatch::TreeKillOutcome;
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::TreeDrain;
@@ -31,9 +33,10 @@ pub(crate) struct TreeKill<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MemberName {
     Identity(ProcessId),
-    /// A member whose identity the host does not tell: the process that holds the number `pid` while that is in
-    /// process group `pgid`. Not a checked pid: each use asks for the group again
-    /// ([`open_in_group`](crate::os_process::open_in_group)).
+    /// A member whose identity the host does not tell, only before Linux 6.9: from then on its pidfd tells it. It is
+    /// the process that holds the number `pid` while that is in process group `pgid`, the tree's. Not a checked pid,
+    /// and not kept past the call whose kill reached it: the call's wait opens the number, asks for its group and
+    /// then checks the root ([`open_by_number`]).
     #[cfg(target_os = "linux")]
     InGroup {
         pid: crate::identity::RawPid,
@@ -56,7 +59,7 @@ impl MemberName {
         }
     }
 
-    fn identity(self) -> Option<ProcessId> {
+    pub(crate) fn identity(self) -> Option<ProcessId> {
         match self {
             MemberName::Identity(id) => Some(id),
             #[cfg(target_os = "linux")]
@@ -79,6 +82,9 @@ pub(crate) struct KillWait<'a> {
     /// kill landed has one.
     edge: Option<DrainEdge<'a>>,
     root: RootEnd<'a>,
+    /// The root of the group a member is named in by its number ([`in_group_of`](Self::in_group_of)). Not a
+    /// `dyn Root`, so that the awaited wait is `Send`.
+    group_root: Option<RootHandle<'a>>,
     kernel: &'a dyn Kernel,
 }
 
@@ -268,6 +274,7 @@ impl<'a> KillWait<'a> {
             unobserved: Vec::new(),
             edge: None,
             root: RootEnd::NotWaited(RootReach::NotReached),
+            group_root: None,
             kernel,
         }
     }
@@ -277,11 +284,11 @@ impl<'a> KillWait<'a> {
     /// tree with none. The root is its owner's ([`with_root`](Self::with_root)).
     pub(crate) fn after_earlier_kill(
         edge: Option<DrainEdge<'a>>,
-        members: Vec<MemberName>,
+        members: Vec<ProcessId>,
         kernel: &'a dyn Kernel,
     ) -> KillWait<'a> {
         KillWait {
-            members,
+            members: members.into_iter().map(Into::into).collect(),
             edge,
             ..KillWait::none(kernel)
         }
@@ -337,6 +344,13 @@ impl<'a> KillWait<'a> {
         self
     }
 
+    /// A member named by its number is in the group that `root` leads, which the wait checks through its handle.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn in_group_of(mut self, root: RootHandle<'a>) -> KillWait<'a> {
+        self.group_root = Some(root);
+        self
+    }
+
     /// Wait until every member reached has exited, then the root, then the tree's own edge. There is no deadline
     /// unless the call was given a timeout: `deadline` is that timeout's instant, `None` for ever.
     ///
@@ -355,6 +369,7 @@ impl<'a> KillWait<'a> {
             unobserved: unnamed,
             edge,
             root,
+            group_root,
             kernel,
         } = self;
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Real));
@@ -363,7 +378,7 @@ impl<'a> KillWait<'a> {
         let mut unseen = Unseen::new(unnamed, deadline.is_some());
         for name in once_each(members) {
             settled.extend(name.identity());
-            if unseen.after_member(name, wait_for_member(kernel, name, by)) {
+            if unseen.after_member(name, wait_for_name(kernel, name, group_root.as_ref(), by)) {
                 reported.push(name.pid());
             }
         }
@@ -389,6 +404,7 @@ impl<'a> KillWait<'a> {
             unobserved: unnamed,
             edge,
             root,
+            group_root,
             kernel,
         } = self;
         // A process is waited for on the clock its wait runs on, the tree's edge on tokio's.
@@ -399,7 +415,7 @@ impl<'a> KillWait<'a> {
         let mut unseen = Unseen::new(unnamed, deadline.is_some());
         for name in once_each(members) {
             settled.extend(name.identity());
-            if unseen.after_member(name, wait_for_member_async(kernel, name, by).await) {
+            if unseen.after_member(name, wait_for_name_async(kernel, name, group_root.as_ref(), by).await) {
                 reported.push(name.pid());
             }
         }
@@ -617,40 +633,98 @@ fn drained(verdict: TreeDrain) -> Result<(), Error> {
     }
 }
 
-/// Wait for the member `name` to exit until `deadline` (`None`: for ever): re-open it by its name,
+/// Wait for the member `id` to exit until `deadline` (`None`: for ever): re-open it by its identity,
 /// wait on it, close it. `Ok(true)` is an exit, and so is a member that cannot be opened because it is
-/// gone, or is no longer in the group it is named in; `Ok(false)` is a member still running at the
-/// deadline's final look. One that cannot be opened for another reason has not exited as far as anyone
-/// can tell: the error is that cause.
-pub(crate) fn wait_for_member(
+/// gone; `Ok(false)` is a member still running at the deadline's final look. One that cannot be opened for
+/// another reason has not exited as far as anyone can tell: the error is that cause.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn wait_for_member(kernel: &dyn Kernel, id: ProcessId, deadline: Option<Instant>) -> Result<bool, Error> {
+    wait_for_name(kernel, id.into(), None, deadline)
+}
+
+/// [`wait_for_member`] for the member `name` names, where it can be named by its number in the group of `root`. One
+/// no longer in that group is over, as one that is gone is.
+fn wait_for_name(
     kernel: &dyn Kernel,
-    name: impl Into<MemberName>,
+    name: MemberName,
+    root: Option<&RootHandle<'_>>,
     deadline: Option<Instant>,
 ) -> Result<bool, Error> {
-    match open_member(kernel, name.into())? {
+    match open_member(kernel, name, root)? {
         Some(os) => crate::os_process::drive::exited_until(&*os, deadline),
         None => Ok(true),
     }
 }
 
-/// The member `name` names now, opened through `kernel`; `None` when it names none.
-fn open_member(kernel: &dyn Kernel, name: MemberName) -> Result<Option<Box<dyn OsProcess + '_>>, Error> {
+/// The member `name` names now, opened through `kernel`; `None` when it names none. `root`: the root of the group a
+/// name by number is in.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(unused_variables, reason = "only Linux names a member by its number")
+)]
+fn open_member<'k>(
+    kernel: &'k dyn Kernel,
+    name: MemberName,
+    root: Option<&RootHandle<'_>>,
+) -> Result<Option<Box<dyn OsProcess + 'k>>, Error> {
     match name {
-        MemberName::Identity(id) => crate::os_process::open_with(kernel, id),
+        MemberName::Identity(id) => {
+            crate::os_process::open_with(kernel, id).map_err(crate::os_process::OpenFailure::into_open_error)
+        }
         #[cfg(target_os = "linux")]
-        MemberName::InGroup { pid, pgid } => crate::os_process::open_in_group(kernel, pid, pgid),
+        MemberName::InGroup { pid, pgid } => open_by_number(kernel, pid, pgid, root),
     }
-    .map_err(crate::os_process::OpenFailure::into_open_error)
+}
+
+/// The process that holds the number `pid` in group `pgid`, the group of `root`. The root is checked after the open
+/// and its ask for the group: a check that holds then shows that the group was the root's at the ask. One that shows
+/// the root's group empty shows the member gone; any other that fails leaves the process unknown.
+#[cfg(target_os = "linux")]
+fn open_by_number<'k>(
+    kernel: &'k dyn Kernel,
+    pid: crate::identity::RawPid,
+    pgid: i32,
+    root: Option<&RootHandle<'_>>,
+) -> Result<Option<Box<dyn OsProcess + 'k>>, Error> {
+    use crate::containment::{check_number, NotItsGroup, Root};
+
+    let opened =
+        crate::os_process::open_in_group(kernel, pid, pgid).map_err(crate::os_process::OpenFailure::into_open_error)?;
+    if opened.is_none() {
+        return Ok(None);
+    }
+    match check_number(root.map(|root| root as &dyn Root)) {
+        Ok(()) => Ok(opened),
+        Err(why @ NotItsGroup::Empty) => {
+            log::debug!("{why}, so pid {pid}, which its kill reached there, is gone");
+            Ok(None)
+        }
+        Err(why) => Err(Error::Unassessable {
+            detail: format!("{why}, so process group {pgid} may be another one, and pid {pid} another process"),
+            source: why.cause(),
+        }),
+    }
 }
 
 /// [`wait_for_member`], awaited. A Windows `deadline` is on the real clock.
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", windows))]
 pub(crate) async fn wait_for_member_async(
     kernel: &dyn Kernel,
-    name: impl Into<MemberName>,
+    id: ProcessId,
     deadline: Option<Instant>,
 ) -> Result<bool, Error> {
-    match open_member(kernel, name.into())? {
+    wait_for_name_async(kernel, id.into(), None, deadline).await
+}
+
+/// [`wait_for_name`], awaited.
+#[cfg(feature = "tokio")]
+async fn wait_for_name_async(
+    kernel: &dyn Kernel,
+    name: MemberName,
+    root: Option<&RootHandle<'_>>,
+    deadline: Option<Instant>,
+) -> Result<bool, Error> {
+    match open_member(kernel, name, root)? {
         Some(os) => crate::tokio::drive::exited_until(&*os, deadline).await,
         None => Ok(true),
     }
