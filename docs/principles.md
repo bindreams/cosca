@@ -281,7 +281,8 @@ whose `stat` `/proc` refuses (`hidepid=1`, for another user's processes, or this
 ones) is signalled through its pidfd too. Below 6.9, where the
 `stat` holds its identity, the pidfd is opened by its number and the group is asked after the open;
 the wait of the same call opens it again by its number, asks for its group and then checks the root.
-No later call keeps the number: it kills the group again. Below 6.9 and on
+From 6.9 a member whose pidfd's inode cannot be read is waited for the same way.
+No later call keeps the number: it kills the group again, unless a call has seen that member exit. Below 6.9 and on
 macOS a reaper elsewhere in the process can reap the root between the check and a send by its
 number, which then reaches whoever holds it: a standing property of process-group and fd-marker
 containment. A program with such a reaper should use cgroup containment.

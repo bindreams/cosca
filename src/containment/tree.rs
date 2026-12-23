@@ -2,7 +2,9 @@
 //! mechanism, with where that tree stands after the kills that settled it. Everything the child does to
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
-use crate::containment::dispatch::{Keeping, KillClaim, Settled, TreeKillOutcome, TreeKilled, TreeStatus};
+use crate::containment::dispatch::{
+    Keeping, KillClaim, Settled, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
+};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
@@ -199,8 +201,9 @@ impl Tree {
     /// to settle. A tree already killed is sent nothing and answers `Ok`; its wait is for what the earlier
     /// kills reached: the drain edge where it proves them gone ([`DrainEdge::proves_exit`]), else the
     /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). One case is killed again:
-    /// `wait` is [`Waiting`](KillTree::Waiting) and the last kill that ran reached a member with no identity (Linux
-    /// before 6.9), which only another kill finds ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)). A
+    /// `wait` is [`Waiting`](KillTree::Waiting) and the last kill that ran reached a member with no identity (Linux)
+    /// that its own wait has not seen exit, which only another kill finds
+    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)). A
     /// kill that kills again waits for those recorded members too, besides what it reaches. `wait` says
     /// whether the members the kill reaches are read for a wait. The wait is never for the root: its owner
     /// waits for it when the tree's record says it ended ([`root_ended`](Self::root_ended)), which the
@@ -250,7 +253,11 @@ impl Tree {
         .split();
         if matches!(outcome, TreeKillOutcome::Ran(_)) {
             let unidentified = killed.members().iter().any(|member| member.identity().is_none());
-            self.killed.record_unidentified(&claimed, unidentified);
+            let record = unidentified.then(UnidentifiedKill::default);
+            if let Some(record) = &record {
+                killed.records_exits_in(record.clone());
+            }
+            self.killed.record_unidentified(&claimed, record);
         }
         // A later kill of the tree waits for what this one reached wherever the tree's edge does not prove
         // it gone: no edge, or an advisory one. One that kills again waits for what the earlier kills reached too.

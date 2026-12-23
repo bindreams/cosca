@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::child::owned::RootHandle;
-use crate::containment::dispatch::TreeKillOutcome;
+use crate::containment::dispatch::{TreeKillOutcome, UnidentifiedKill};
 use crate::containment::drain_edge::DrainEdge;
 use crate::containment::TreeDrain;
 use crate::error::Error;
@@ -33,7 +33,8 @@ pub(crate) struct TreeKill<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MemberName {
     Identity(ProcessId),
-    /// A member whose identity the host does not tell, only before Linux 6.9: from then on its pidfd tells it. It is
+    /// A member whose identity the host does not tell: before Linux 6.9, where its `/proc` record is refused, and from
+    /// then on where the inode of its pidfd could not be read. It is
     /// the process that holds the number `pid` while that is in process group `pgid`, the tree's. Not a checked pid,
     /// and not kept past the call whose kill reached it: the call's wait opens the number, asks for its group and
     /// then checks the root ([`open_by_number`]).
@@ -85,6 +86,9 @@ pub(crate) struct KillWait<'a> {
     /// The root of the group a member is named in by its number ([`in_group_of`](Self::in_group_of)). Not a
     /// `dyn Root`, so that the awaited wait is `Send`.
     group_root: Option<RootHandle<'a>>,
+    /// The record of a kill that reached a member with no identity, which this wait ends
+    /// ([`records_exits_in`](Self::records_exits_in)).
+    unidentified: Option<UnidentifiedKill>,
     kernel: &'a dyn Kernel,
 }
 
@@ -275,6 +279,7 @@ impl<'a> KillWait<'a> {
             edge: None,
             root: RootEnd::NotWaited(RootReach::NotReached),
             group_root: None,
+            unidentified: None,
             kernel,
         }
     }
@@ -298,6 +303,12 @@ impl<'a> KillWait<'a> {
     /// settlement).
     pub(crate) fn reaching(&mut self, members: impl IntoIterator<Item = impl Into<MemberName>>) {
         self.members.extend(members.into_iter().map(Into::into));
+    }
+
+    /// The wait records in `record` that everything it waits for has exited, once it has seen that. One that runs out,
+    /// fails or is dropped records nothing.
+    pub(crate) fn records_exits_in(&mut self, record: UnidentifiedKill) {
+        self.unidentified = Some(record);
     }
 
     /// The members a send or a re-kill reached, in the order they were reached.
@@ -370,12 +381,13 @@ impl<'a> KillWait<'a> {
             edge,
             root,
             group_root,
+            unidentified,
             kernel,
         } = self;
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Real));
         let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
-        let mut unseen = Unseen::new(unnamed, deadline.is_some());
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), unidentified);
         for name in once_each(members) {
             settled.extend(name.identity());
             if unseen.after_member(name, wait_for_name(kernel, name, group_root.as_ref(), by)) {
@@ -405,6 +417,7 @@ impl<'a> KillWait<'a> {
             edge,
             root,
             group_root,
+            unidentified,
             kernel,
         } = self;
         // A process is waited for on the clock its wait runs on, the tree's edge on tokio's.
@@ -412,7 +425,7 @@ impl<'a> KillWait<'a> {
         let edge_by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
         let mut settled = Vec::new();
         let mut reported = reported_pids(&unnamed);
-        let mut unseen = Unseen::new(unnamed, deadline.is_some());
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), unidentified);
         for name in once_each(members) {
             settled.extend(name.identity());
             if unseen.after_member(name, wait_for_name_async(kernel, name, group_root.as_ref(), by).await) {
@@ -445,16 +458,19 @@ struct Unseen {
     running_unidentified: Vec<String>,
     /// The tree's drain edge had not fired when the deadline ran out.
     drain_unseen: bool,
+    /// Where a wait that saw everything exit records it ([`KillWait::records_exits_in`]).
+    unidentified: Option<UnidentifiedKill>,
 }
 
 impl Unseen {
-    fn new(unnamed: Vec<Unnamed>, bounded: bool) -> Unseen {
+    fn new(unnamed: Vec<Unnamed>, bounded: bool, unidentified: Option<UnidentifiedKill>) -> Unseen {
         Unseen {
             unobserved: unnamed.into_iter().map(|unnamed| unnamed.why).collect(),
             bounded,
             running: Vec::new(),
             running_unidentified: Vec::new(),
             drain_unseen: false,
+            unidentified,
         }
     }
 
@@ -518,12 +534,16 @@ impl Unseen {
         debug_assert!(exited || self.bounded, "a wait with no deadline ends only on an exit");
     }
 
-    /// The answer: `Ok` when every exit was seen, [`Error::TimedOut`] when one was not, else the failures of
-    /// the exits that could not be observed.
+    /// The answer: `Ok` when every exit was seen, which it records, [`Error::TimedOut`] when one was not, else the
+    /// failures of the exits that could not be observed.
     fn answer(self) -> Result<(), Error> {
         let named = !self.running.is_empty() || !self.running_unidentified.is_empty();
         if !named && !self.drain_unseen {
-            return answer_of(self.unobserved);
+            let answer = answer_of(self.unobserved);
+            if let (Ok(()), Some(record)) = (&answer, &self.unidentified) {
+                record.record_seen();
+            }
+            return answer;
         }
         let detail = match (named, self.drain_unseen) {
             (true, true) => {

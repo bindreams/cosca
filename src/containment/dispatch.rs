@@ -423,8 +423,8 @@ impl DropView {
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
 /// reached on a tree whose drain edge does not prove them gone, or that has none
 /// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
-/// identity is not among them: that it was reached is recorded ([`Locked::unidentified`]), and a later kill that
-/// waits kills the tree again to find it.
+/// identity is not among them: that it was reached is recorded ([`Locked::unidentified`]), and until that kill's wait has
+/// seen it exit, a later kill that waits kills the tree again to find it.
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -510,16 +510,34 @@ struct Locked {
     state: TreeState,
     /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
     killing: bool,
-    /// The last kill that ran reached a member with no identity (Linux before 6.9, where `/proc` refuses the
-    /// member's record). Its number is not kept, so a kill that waits kills the tree again to find it, also over a
+    /// The record of the last kill that ran, if it reached a member with no identity
+    /// ([`MemberName::InGroup`](crate::containment::MemberName)). The member's number is not kept, so while the
+    /// record is not [`seen`](UnidentifiedKill::seen) a kill that waits kills the tree again to find it, also over a
     /// `Killed` tree.
-    unidentified: bool,
+    unidentified: Option<UnidentifiedKill>,
+}
+
+/// The record that one kill reached a member with no identity. The kill makes it, and its wait
+/// ([`KillWait::records_exits_in`](crate::containment::KillWait::records_exits_in)) ends it. Each kill has its own, so a
+/// wait says nothing of a member that a later kill reached.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UnidentifiedKill(std::sync::Arc<std::sync::OnceLock<()>>);
+
+impl UnidentifiedKill {
+    /// Everything the kill's wait was for has exited, so no member is left to find.
+    pub(crate) fn record_seen(&self) {
+        _ = self.0.set(());
+    }
+
+    fn seen(&self) -> bool {
+        self.0.get().is_some()
+    }
 }
 
 /// How a kill of the tree may go ([`TreeKilled::claim`]).
 pub(crate) enum KillClaim<'a> {
     /// The tree is killed, and the kill sends nothing: it does not wait, or every member the last kill reached has
-    /// an identity to wait by.
+    /// an identity to wait by or was seen to exit.
     Killed,
     /// The kill is this caller's to send and settle; it ends when the claim drops.
     Claimed(ClaimedKill<'a>),
@@ -624,9 +642,9 @@ impl TreeKilled {
 
     /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
     /// claim, which this caller settles before it drops. A kill that waits (`kind`) claims a killed tree too where
-    /// the last kill reached a member with no identity ([`Locked::unidentified`]). While another caller's claim is
-    /// held, it waits for that kill to end and decides from what it settled: a kill that failed leaves the tree to
-    /// this caller.
+    /// the last kill reached a member with no identity that its wait has not seen exit ([`Locked::unidentified`]).
+    /// While another caller's claim is held, it waits for that kill to end and decides from what it settled: a kill
+    /// that failed leaves the tree to this caller.
     pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> KillClaim<'_> {
         let mut locked = self.lock();
         while locked.killing {
@@ -637,7 +655,8 @@ impl TreeKilled {
                 .wait(locked)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        let kills_again = locked.unidentified && matches!(kind, crate::containment::KillTree::Waiting);
+        let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
+        let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);
         if locked.state.vouching == Vouching::Killed && !kills_again {
             return KillClaim::Killed;
         }
@@ -646,8 +665,8 @@ impl TreeKilled {
     }
 
     /// Records whether the kill that ran under `_claim` reached a member with no identity
-    /// ([`Locked::unidentified`]). Called before the kill's settlement.
-    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: bool) {
+    /// ([`Locked::unidentified`]): `unidentified` is then the record its wait ends. Called before the kill's settlement.
+    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: Option<UnidentifiedKill>) {
         self.lock().unidentified = unidentified;
     }
 

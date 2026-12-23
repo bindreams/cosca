@@ -366,8 +366,8 @@ pub(crate) enum GroupState {
     /// nothing can be said about whether the group is down. Each member is held with the error that
     /// left it unassessed.
     Unassessed { members: Vec<(RawPid, Error)> },
-    /// The group's membership could not be listed, or the listing shows nobody and the group has a member that
-    /// refuses signals (Linux, [`unlisted_refuser`]): nothing can be said about whether the group is down.
+    /// The group's membership could not be listed, or the group's send was not taken, the listing shows nobody, and
+    /// the group refuses signal 0 (Linux, [`unlisted_refuser`]): nothing can be said about whether the group is down.
     Unlistable { detail: String, source: ListingFailure },
 }
 
@@ -766,6 +766,9 @@ fn second_look_through(
 
 /// What the cooperative `signal` sent to group `pgid` left of `root`: its own pidfd `fd` is looked at, probed, and
 /// looked at again. The pidfd names the root exactly, so the probe needs no check of the root's number.
+///
+/// A root in another group is outside the tree, and is not judged: its group is asked before the probe, and again
+/// after one that the root did not take.
 #[cfg(target_os = "linux")]
 fn probe_root(
     kernel: &dyn crate::identity::Kernel,
@@ -776,15 +779,31 @@ fn probe_root(
     delivery: Delivery,
 ) -> MemberOutcome {
     let pid = root.pid();
+    let outside = || {
+        let outside = number_in_group(kernel, pgid, pid) == Some(false);
+        if outside {
+            log::debug!("containment::unix::group: the root (pid {pid}) is not in pgid {pgid}, so it is not judged");
+        }
+        outside
+    };
+    if outside() {
+        return MemberOutcome::NotASurvivor;
+    }
     let outcome = classify_member(pid, pidfd_liveness(pid, fd), || {
         probed(pid, super::Sys::Pidfd(fd, 0), pgid, signal, delivery)
     });
+    if matches!(outcome, MemberOutcome::Unassessable(..)) && outside() {
+        return MemberOutcome::NotASurvivor;
+    }
     reconfirm_survivor(outcome, || second_look_through(kernel, pgid, pid, fd))
 }
 
 /// The state of group `pgid`, whose listing showed nobody, if it has a member all the same: `root` is not in it, and
 /// it refuses signal 0. `None` where the listing's answer stands. A root that is in the group, or whose group cannot
 /// be asked, could be the one that refuses, so the group is not asked.
+///
+/// Asked only where the group's send was not taken. A process that took it takes signal 0 too until it is reaped, so
+/// the answer would depend on the moment.
 #[cfg(target_os = "linux")]
 fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> Option<GroupState> {
     use nix::errno::Errno;
@@ -817,12 +836,11 @@ fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn 
 
 /// The pass over one [`numbered`](Listing::numbered) member of group `pgid`: opened by its number
 /// ([`open_in_group`](crate::os_process::open_in_group)), then looked at, sent the kill or probed, and looked at again
-/// through that one pidfd. A delivered `SIGKILL` adds it to `killed`: by the identity its pidfd tells, or, before
-/// Linux 6.9, by its number in the group.
+/// through that one pidfd. A delivered `SIGKILL` adds it to `killed`: by the identity its pidfd tells, or, where that
+/// tells none (before Linux 6.9, or its inode cannot be read), by its number in the group.
 ///
-/// A member that is gone or in another group by the open is no survivor. One that cannot be opened, whose group
-/// is refused, or (for a `SIGKILL`) whose pidfd's inode cannot be read, was in the group when it was listed:
-/// unassessable, and sent nothing.
+/// A member that is gone or in another group by the open is no survivor. One that cannot be opened, or whose group
+/// is refused, was in the group when it was listed: unassessable, and sent nothing.
 #[cfg(target_os = "linux")]
 fn reach_by_number(
     kernel: &dyn crate::identity::Kernel,
@@ -851,7 +869,7 @@ fn reach_by_number(
         }
     };
     let pidfd = os.os_handle();
-    let mut delivered = None;
+    let mut delivered = false;
     let outcome = classify_member(pid, pidfd_liveness(pid, pidfd), || {
         if signal != Signal::SIGKILL {
             return match root_check_before_send(root, pid, None) {
@@ -862,24 +880,24 @@ fn reach_by_number(
         if excluded_from_sigkill_resend(pid, false) {
             return never_resent(pid, pgid);
         }
-        let name = match ProcessId::of_pidfd(kernel, pid, pidfd) {
+        let reached = resend_through(&*os, pid, root);
+        delivered = matches!(reached, Reached::Killed);
+        reached
+    });
+    if delivered {
+        killed.members.push(match ProcessId::of_pidfd(kernel, pid, pidfd) {
             Ok(Some(id)) => MemberName::Identity(id),
             Ok(None) => MemberName::InGroup { pid, pgid },
             Err(call) => {
-                let e = crate::os_process::OpenFailure::Call(call).into_open_error();
-                log::warn!(
-                    "containment::unix::group: the identity of pid {pid} in pgid {pgid} could not be read from its \
-                     pidfd, so it is not signalled: {report}",
-                    report = crate::error::Report(&e)
+                log::debug!(
+                    "containment::unix::group: the identity of pid {pid} could not be read from its pidfd, so the \
+                     kill's wait finds it by its number in pgid {pgid}: {report}",
+                    report = crate::error::Report(&crate::os_process::OpenFailure::Call(call).into_open_error())
                 );
-                return Reached::Unknown(e);
+                MemberName::InGroup { pid, pgid }
             }
-        };
-        let reached = resend_through(&*os, pid, root);
-        delivered = matches!(reached, Reached::Killed).then_some(name);
-        reached
-    });
-    killed.members.extend(delivered);
+        });
+    }
     reconfirm_survivor(outcome, || second_look_through(kernel, pgid, pid, pidfd))
 }
 
@@ -1134,8 +1152,7 @@ fn reconfirm_survivor(outcome: MemberOutcome, recheck: impl FnOnce() -> SecondLo
 /// its pidfd (`probe_root`); one with no pidfd (macOS) is a listed member like any other.
 ///
 /// **A listing that shows nobody** is not taken for an empty group on Linux, where `/proc` can hide a member
-/// (`hidepid=2`): `unlisted_refuser` asks the group again. Not after a `SIGCONT` the group took: a member of this
-/// process's session takes that and still refuses signal 0.
+/// (`hidepid=2`): `unlisted_refuser` asks the group again. Not after a send the group took.
 pub(crate) fn converge(
     kernel: &dyn crate::identity::Kernel,
     pgid: i32,
@@ -1226,7 +1243,7 @@ pub(crate) fn converge(
     let state = decide(refused, unassessable);
     #[cfg(target_os = "linux")]
     if let (true, GroupState::Cleared, Some(root)) = (none_listed, &state, root) {
-        if signal != Signal::SIGCONT || delivery.reach != super::Reach::Group {
+        if delivery.reach != super::Reach::Group {
             return Ok(unlisted_refuser(kernel, pgid, root).unwrap_or(state));
         }
     }
