@@ -1119,6 +1119,27 @@ fn a_refused_view_is_a_refusal_where_it_is_read() {
     }
 }
 
+/// An outer namespace's `/proc` reads no cgroup: the task's read fails with an `Error::Io` that names that
+/// namespace and the pid.
+///
+/// Mutant: the view's reason is dropped from the error.
+#[skuld::test]
+fn a_diverged_view_reads_no_cgroup_and_names_the_namespace_and_the_pid() {
+    let kernel = FakeKernel::over(&HostKernel).diverged_view();
+
+    let err = proc_names(&kernel, "/leaf", 7, || None, false)
+        .and_then(ProcPlace::shown_inside)
+        .expect_err("an outer namespace's /proc reads no cgroup");
+
+    let crate::error::Error::Io(io) = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::Other);
+    let said = crate::error::said(&err);
+    assert!(said.contains("outer pid namespace"), "{said}");
+    assert!(said.contains("pid 7's cgroup"), "{said}");
+}
+
 /// A forked probe, killed and reaped when dropped, so a probe a failing assertion would leave
 /// running does not outlive the test.
 struct ProbeGuard(OwnedFd);

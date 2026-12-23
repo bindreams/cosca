@@ -23,7 +23,7 @@ use crate::error::Error;
 use crate::identity::stat_parse::Task;
 use crate::identity::{
     log_read_again, Existence, FailedCall, HolderChange, Kernel, Liveness, Numbering, Occupant, OfOpenedOutcome,
-    Opened, ProcView, ProcessId, Proof, RawPid, UnknownCause, ViewUnreadable,
+    Opened, ProcessId, Proof, RawPid, UnknownCause, ViewUnreadable,
 };
 use crate::os_process::poll::{look_readable, PollFailure};
 use crate::os_process::{OpenFailure, OPEN_CONSEQUENCE};
@@ -165,29 +165,22 @@ const EXISTENCE_UNREAD: &str = "the existence query could not be read";
 /// `pidfd_open` refused `id`'s pid with `errno`. `Ok` when the process is provably gone;
 /// otherwise an error, since a live target cannot be waited on or signalled through a pidfd.
 ///
-/// - [`ProcView::Same`]: one read of `{pid}/stat` decides. A read that fails asks `kill(pid, 0)`
-///   once: `ESRCH` is gone. A process still there is a non-leader thread, and the same `stat` says
-///   whether it runs: `Dead` (a ptraced zombie) is exited, `Alive` is [`Error::NotThreadGroupLeader`].
-///   `Unknown` is `Unassessable`.
-/// - `Diverged`, or a view that could not be established: `kill(pid, 0)` answering `ESRCH` is `Gone`
-///   whatever `/proc` shows; otherwise `Unassessable` naming the view and the `pidfd_open` errno. A
-///   raw `Io` here would surface as a bare `NotFound` on 6.16+, which reads as "gone".
+/// - A `/proc` that is this process's own: one read of `{pid}/stat` decides. A read that fails asks
+///   `kill(pid, 0)` once: `ESRCH` is gone. A process still there is a non-leader thread, and the same
+///   `stat` says whether it runs: `Dead` (a ptraced zombie) is exited, `Alive` is
+///   [`Error::NotThreadGroupLeader`]. `Unknown` is `Unassessable`.
+/// - Any other `/proc`, or a view that could not be established: `kill(pid, 0)` answering `ESRCH` is
+///   `Gone` whatever `/proc` shows; otherwise `Unassessable` naming the view and the `pidfd_open` errno.
+///   A raw `Io` here would surface as a bare `NotFound` on 6.16+, which reads as "gone".
 fn verify_without_pidfd(kernel: &dyn Kernel, id: ProcessId, errno: rustix::io::Errno) -> Result<(), Error> {
-    match crate::identity::proc_view_with(kernel) {
-        ProcView::Same(proc_dir) => match id.occupant_in(kernel, &proc_dir, Task::Thread) {
+    match crate::identity::proc_view_with(kernel).into_dir() {
+        Ok(proc_dir) => match id.occupant_in(kernel, &proc_dir, Task::Thread) {
             Occupant::Gone => Ok(()),
             Occupant::Present(liveness) => leading_no_group(id.pid(), liveness, errno),
             Occupant::Unknown(cause) => Err(existence_unread(id.pid(), cause, Some(errno))),
         },
-        ProcView::Diverged => gone_by_signal_or(kernel, id, || {
-            unassessable(
-                id.pid(),
-                "this process's /proc is an outer pid namespace's",
-                None,
-                Some(errno),
-            )
-        }),
-        ProcView::Unassessable(why) => gone_by_signal_or(kernel, id, || view_unreadable(id.pid(), why, Some(errno))),
+        Err(_) if id.signal_says_no_such_process(kernel) => Ok(()),
+        Err(why) => Err(view_unreadable(id.pid(), why, Some(errno))),
     }
 }
 
@@ -200,16 +193,6 @@ fn existence_unread(pid: RawPid, cause: UnknownCause, pidfd_errno: Option<rustix
         cause.into_error(&format!("pid {pid}")).map(std::sync::Arc::new),
         pidfd_errno,
     )
-}
-
-/// `Ok` when `kill(pid, 0)` answers `ESRCH` for `id`'s pid, else `otherwise`, the error of the `/proc`
-/// view that cannot be read through.
-fn gone_by_signal_or(kernel: &dyn Kernel, id: ProcessId, otherwise: impl FnOnce() -> Error) -> Result<(), Error> {
-    if id.signal_says_no_such_process(kernel) {
-        Ok(())
-    } else {
-        Err(otherwise())
-    }
 }
 
 /// A thread leading no group at `pid`, which `pidfd_open` refused with `errno`, as `liveness` says:

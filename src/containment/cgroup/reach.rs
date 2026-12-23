@@ -100,16 +100,9 @@ pub(crate) fn proc_names(
 ) -> Result<ProcPlace, Error> {
     use crate::identity::pid_file::ReadOutcome;
 
-    let proc_dir = match crate::identity::proc_view_with(kernel) {
-        crate::identity::ProcView::Same(dir) => dir,
-        crate::identity::ProcView::Diverged => {
-            return Err(Error::Io(io::Error::other(format!(
-                "{}, so pid {pid}'s cgroup cannot be read",
-                crate::identity::DIVERGED_REASON
-            ))));
-        }
-        crate::identity::ProcView::Unassessable(why) => return Err(view_unreadable(pid, why)),
-    };
+    let proc_dir = crate::identity::proc_view_with(kernel)
+        .into_dir()
+        .map_err(|why| view_unreadable(pid, why))?;
     let text = match crate::identity::pid_file::read(kernel, &proc_dir, pid, "cgroup") {
         Ok(ReadOutcome::Read(bytes)) => crate::identity::utf8(bytes)?,
         Ok(ReadOutcome::Exited(e)) => return Err(Error::Io(e)),
