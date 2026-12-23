@@ -115,7 +115,7 @@ fn answer_of(
 /// leads no group (so the process listed is gone), or in another group.
 ///
 /// The group is asked after the open, so while the pidfd's process is not reaped the answer is about it: it holds the
-/// number until then. A send that was delivered or refused shows it, and so does a pidfd that does not poll readable.
+/// number until then. A delivered or refused send, or a pidfd that does not poll readable, shows it was not reaped.
 pub(crate) fn open_in_group(
     kernel: &dyn Kernel,
     pid: RawPid,

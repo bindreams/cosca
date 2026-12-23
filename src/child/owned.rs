@@ -566,6 +566,7 @@ impl Drop for OwnedChild {
 /// pid is checked against the handle's own [`state`](crate::containment::Root::state) right before
 /// it; on Linux the root's pidfd names the group exactly, and on macOS there is none. On Windows
 /// nothing is sent by the root's pid: the call sends the root its own signal through the handle.
+#[derive(Clone, Copy)]
 pub(crate) struct RootHandle<'a> {
     child: &'a OwnedChild,
     pid: u32,

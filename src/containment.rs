@@ -477,7 +477,7 @@ pub(crate) use tree::{Call, KillTree, Tree, TreeKilledNow, UnwalkedKill};
     unused_imports,
     reason = "a wait is named outside containment/ only by the callers that wait; the rest send alone"
 )]
-pub(crate) use tree_kill::{KillWait, MemberName, RootReach, TreeKill};
+pub(crate) use tree_kill::{KillWait, MemberName, RootReach, TreeKill, UnrootedWait};
 
 #[cfg(target_os = "macos")]
 #[path = "containment/marker_eof.rs"]

@@ -625,10 +625,9 @@ impl Child {
     /// shutdown is finished by its caller, sync or async, which waits for what that kill reached.
     #[cfg(unix)]
     pub(crate) fn holders_shutdown(&self, call: &SkipCall<'_>, skip: Skip) -> HoldersShutdown<'_> {
-        let (kill, mut wait) = {
-            let root_handle = self.proc.hold(self.pid());
-            self.tree.kill_unsettled(Some(&root_handle)).split()
-        };
+        let root = self.proc.hold(self.pid());
+        let (kill, wait) = self.tree.kill_unsettled(Some(&root)).split_unrooted();
+        let mut wait = wait.in_group_of(root);
         let settled = call.holders_settled(&self.tree, skip, kill);
         wait.reaching(settled.killed_again);
         HoldersShutdown {

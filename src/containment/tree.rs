@@ -11,7 +11,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, Mechanism};
 use crate::containment::root::kill_root;
 use crate::containment::treewalk::{Listing, WalkToken};
-use crate::containment::{Containment, KillWait, Root, TerminateOutcome, TreeStop};
+use crate::containment::{Containment, Root, TerminateOutcome, TreeStop, UnrootedWait};
 use crate::error::Error;
 #[cfg(unix)]
 use crate::signal::Sig;
@@ -42,7 +42,7 @@ pub(crate) struct TreeKilledNow<'a> {
     /// What the kill left. A skip's is its settlement's alone: the caller words the skip
     /// ([`skipped`](Self::skipped)).
     pub(crate) answer: Result<(), Error>,
-    pub(crate) wait: KillWait<'a>,
+    pub(crate) wait: UnrootedWait<'a>,
     /// What the kill skipped because the root's number may not name the root, settled: the facts the
     /// caller words ([`SkippedKill`](crate::containment::SkippedKill)).
     #[cfg(unix)]
@@ -200,10 +200,8 @@ impl Tree {
     /// into the tree's state in the same call. A caller that comes while another's kill runs waits for it
     /// to settle. A tree already killed is sent nothing and answers `Ok`; its wait is for what the earlier
     /// kills reached: the drain edge where it proves them gone ([`DrainEdge::proves_exit`]), else the
-    /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). One case is killed again:
-    /// `wait` is [`Waiting`](KillTree::Waiting) and the last kill that ran reached a member with no identity (Linux)
-    /// that its own wait has not seen exit, which only another kill finds
-    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)). A
+    /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). A waiting kill may kill it
+    /// again: see [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A
     /// kill that kills again waits for those recorded members too, besides what it reaches. `wait` says
     /// whether the members the kill reaches are read for a wait. The wait is never for the root: its owner
     /// waits for it when the tree's record says it ended ([`root_ended`](Self::root_ended)), which the
@@ -230,12 +228,12 @@ impl Tree {
                 let wait = match wait {
                     // The edge only where it proves the members gone: the earlier kill did not wait on an
                     // advisory one, and its members are recorded instead.
-                    KillTree::Waiting => KillWait::after_earlier_kill(
+                    KillTree::Waiting => UnrootedWait::after_earlier_kill(
                         mechanism.drain_edge().filter(DrainEdge::proves_exit),
                         self.killed.reached(),
                         mechanism.kernel(),
                     ),
-                    KillTree::SendOnly => KillWait::none(mechanism.kernel()),
+                    KillTree::SendOnly => UnrootedWait::none(mechanism.kernel()),
                 };
                 return TreeKilledNow {
                     answer: Ok(()),
@@ -250,7 +248,7 @@ impl Tree {
             KillTree::Waiting => mechanism.kill(root),
             KillTree::SendOnly => mechanism.send_kill(root),
         }
-        .split();
+        .split_unrooted();
         if matches!(outcome, TreeKillOutcome::Ran(_)) {
             let unidentified = killed.members().iter().any(|member| member.identity().is_none());
             let record = unidentified.then(UnidentifiedKill::default);

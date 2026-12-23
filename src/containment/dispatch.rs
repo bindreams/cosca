@@ -69,7 +69,7 @@ pub(crate) fn kill_group_through_pidfd(
     use nix::errno::Errno;
     let root = crate::containment::root::RootPidfd { fd: pidfd, kernel };
     let named = crate::child::spawn::named(pid);
-    match crate::containment::unix::group_send(root, libc::SIGKILL) {
+    match crate::containment::unix::group_send(root, Some(nix::sys::signal::Signal::SIGKILL)) {
         None => return Err(GroupUnkilled::NoFlag),
         Some(Ok(())) => log::debug!("spawn teardown: sent SIGKILL to the process group of {named} through its pidfd"),
         Some(Err(Errno::ESRCH)) => log::debug!("spawn teardown: the process group of {named} has no member left"),
@@ -423,8 +423,7 @@ impl DropView {
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
 /// reached on a tree whose drain edge does not prove them gone, or that has none
 /// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
-/// identity is not among them: that it was reached is recorded ([`Locked::unidentified`]), and until that kill's wait has
-/// seen it exit, a later kill that waits kills the tree again to find it.
+/// identity is not among them; see [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -518,8 +517,8 @@ struct Locked {
 }
 
 /// The record that one kill reached a member with no identity. The kill makes it, and its wait
-/// ([`KillWait::records_exits_in`](crate::containment::KillWait::records_exits_in)) ends it. Each kill has its own, so a
-/// wait says nothing of a member that a later kill reached.
+/// ([`UnrootedWait::records_exits_in`](crate::containment::UnrootedWait::records_exits_in)) ends it. Each kill has its
+/// own, so a wait says nothing of a member that a later kill reached.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UnidentifiedKill(std::sync::Arc<std::sync::OnceLock<()>>);
 

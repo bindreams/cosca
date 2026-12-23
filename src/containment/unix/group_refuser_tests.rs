@@ -225,7 +225,7 @@ const TO_THE_ROOT: Delivery = Delivery {
 };
 
 /// A group whose send was not taken, whose listing shows nobody, whose root is not in it and which still refuses
-/// signal 0 has a member that refuses signals: it is not cleared, and the refusal is the cause.
+/// signal 0 has a hidden member that refuses signals: it is not cleared, and the errno is kept.
 ///
 /// Mutants: an empty listing is a cleared group; the group is asked only when the send reached nobody.
 #[skuld::test]
@@ -247,24 +247,15 @@ fn an_empty_listing_of_a_group_that_refuses_a_signal_is_not_a_cleared_group() {
         ] {
             let state = pass(&unlisted_group(pid), pid, signal, delivery, &root);
 
-            let Ok(GroupState::Unlistable {
-                detail,
-                source: ListingFailure::Failed(source),
-            }) = &state
-            else {
-                panic!("{signal}, {delivery:?}, errno {errno}: got {state:?}");
-            };
-            assert_eq!(
-                detail,
-                &format!("process group {pid} has a member that refuses signals, and the listing shows none")
+            assert!(
+                matches!(state, Ok(GroupState::HiddenRefuser { errno: refusal }) if refusal as i32 == errno),
+                "{signal}, {delivery:?}, errno {errno}: got {state:?}"
             );
-            assert_eq!(first_os_code(source), Some(errno), "{signal}, {delivery:?}");
         }
     }
 }
 
-/// A group whose listing shows nobody is cleared where the group's signal 0 finds no member (`ESRCH`), is taken, or
-/// fails with an error that is no refusal, and where the root's check keeps it from being sent.
+/// A group whose listing shows nobody is cleared where the group's signal 0 finds no member (`ESRCH`) or is taken.
 ///
 /// Mutant: any failure is a refusal.
 #[skuld::test]
@@ -281,15 +272,162 @@ fn an_empty_listing_of_a_group_that_refuses_nothing_is_a_cleared_group() {
     };
 
     let root = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &flagged);
-    for errno in [libc::ESRCH, libc::EIO] {
-        let _answered = fault::answer_group_probes_with(errno);
-        assert_cleared(&root, &format!("errno {errno}"));
+    {
+        let _answered = fault::answer_group_probes_with(libc::ESRCH);
+        assert_cleared(&root, "no member");
     }
     // The live group takes signal 0 for real.
     let root = StatedRoot::with_state(pid, || RootState::Unreaped).with_pidfd(pidfd.as_fd(), &by_number);
     assert_cleared(&root, "taken");
+}
+
+/// A group whose listing shows nobody and that could not be asked for a hidden member is not cleared: its signal 0
+/// failed with an error that says nothing of a member, or the root's check kept it from being sent. The answer
+/// carries the cause.
+///
+/// Mutants: a signal 0 that failed clears the group; a check that failed clears it.
+#[skuld::test]
+fn an_empty_listing_of_a_group_that_cannot_be_asked_is_not_a_cleared_group() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let pidfd = pidfd_of(pid);
+    let flagged = FakeKernel::over(&HostKernel).on_pidfd_group_signal(true);
+    let by_number = without_group_signal();
+    let unsure = || RootState::Unknown(std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::EACCES)));
+    let assert_unasked = |root: &StatedRoot<'_>, words: &str, errno: Option<i32>| {
+        for signal in [Signal::SIGKILL, Signal::SIGTERM] {
+            let state = pass(&unlisted_group(pid), pid, signal, TO_NOBODY, root);
+            let Ok(GroupState::Unasked { why, cause }) = &state else {
+                panic!("{words}, {signal}: got {state:?}");
+            };
+            assert!(why.contains(words), "{words}, {signal}: {why}");
+            assert_eq!(
+                cause.as_deref().and_then(|cause| first_os_code(cause)),
+                errno,
+                "{words}, {signal}"
+            );
+        }
+    };
+
+    {
+        let _answered = fault::answer_group_probes_with(libc::EIO);
+        let root = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &flagged);
+        assert_unasked(&root, "signal 0 to it failed", Some(libc::EIO));
+    }
     let root = StatedRoot::with_state(pid, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &by_number);
-    assert_cleared(&root, "the root's check failed");
+    assert_unasked(&root, "was reaped elsewhere", None);
+    let root = StatedRoot::with_state(pid, unsure).with_pidfd(pidfd.as_fd(), &by_number);
+    assert_unasked(&root, "could not say whether it", Some(libc::EACCES));
+}
+
+/// A root whose group cannot be asked may be the one that refuses, so the listing's answer stands.
+///
+/// Mutant: only a root known to be in the group keeps the group from being asked (`HiddenRefuser`).
+#[skuld::test]
+fn an_empty_listing_beside_a_root_whose_group_cannot_be_asked_is_a_cleared_group() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let pidfd = pidfd_of(pid);
+    let flagged = FakeKernel::over(&HostKernel).on_pidfd_group_signal(true);
+    let root = StatedRoot::with_state(pid, || RootState::Unreaped).with_pidfd(pidfd.as_fd(), &flagged);
+    let kernel = unlisted_group(pid).on_process_group(pid, Err(Errno::ACCESS));
+    let _answered = fault::answer_group_probes_with(libc::EPERM);
+
+    let state = pass(&kernel, pid, Signal::SIGKILL, TO_NOBODY, &root);
+
+    assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
+}
+
+/// A root that the listing could not read, and whose group it could not ask, is not left unassessed: its own handle
+/// judges it.
+///
+/// Mutant: the root stays among the pids the listing could not read (`Unassessed`).
+#[skuld::test]
+fn a_root_the_listing_could_not_read_is_judged_by_its_handle_alone() {
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let (pidfd, group) = (pidfd_of(pid), without_group_signal());
+    let root = StatedRoot::with_state(pid, || RootState::Unreaped).with_pidfd(pidfd.as_fd(), &group);
+
+    for signal in [Signal::SIGKILL, Signal::SIGTERM] {
+        let state = pass(&untold(pid, libc::EMFILE), pid, signal, TO_THE_GROUP, &root);
+        assert!(matches!(state, Ok(GroupState::Cleared)), "{signal}: got {state:?}");
+    }
+}
+
+// A member reached by its number =====
+
+/// Pid 1 found in the group by its number is never sent the kill's resend, as a listed one is not: it is unassessed.
+///
+/// Mutant: a member reached by its number is sent the kill whatever its pid.
+#[skuld::test]
+fn pid_1_listed_by_its_number_is_not_sent_the_kill() {
+    const GROUP: i32 = 1234;
+    // Open and empty, it polls as the pidfd of a live process does; no signal can go through it.
+    let (stands_in, _writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, 1, libc::EPERM)
+        .on_read("self/stat", Ok(b""))
+        .on_signal_probe(rustix::process::Pid::INIT, Err(Errno::PERM))
+        .on_pidfs_kept(Some(false))
+        .on_pidfd_open(1, Ok(stands_in.into()))
+        .on_pidfs_ino(1, Ok(None))
+        .on_process_group(1, Ok(GROUP));
+    let sends = crate::send_log::Capture::start();
+
+    let (state, killed) = sigkill_pass(&kernel, GROUP as u32);
+
+    assert!(
+        matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1
+            && members[0].0 == 1
+            && crate::error::said(&members[0].1).contains("excluded from the SIGKILL resend")),
+        "got {state:?}"
+    );
+    assert_eq!(sends.entries(), []);
+    assert!(killed.members.is_empty(), "nothing was sent: {killed:?}");
+}
+
+/// A cooperative signal's probe of a member with no identity goes out only once the root's check shows the group is
+/// still the tree's: the member is unassessed where the check fails, and no survivor where it shows the group empty.
+///
+/// Mutant: the member is probed with no check (`Cleared` for a check that failed, and a probe sent).
+#[skuld::test]
+fn a_member_with_no_identity_is_probed_only_after_the_roots_check() {
+    use crate::send_log::{Capture, GroupStep};
+
+    // Above the kernel's `PID_MAX_LIMIT` (4194304), so no process holds it.
+    const ROOT: u32 = 2_000_000_000;
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let pid = child.id();
+    let pidfd = pidfd_of(pid);
+    let flagged = FakeKernel::over(&HostKernel).on_pidfd_group_signal(true);
+    let probe_pass = |signal, root: &StatedRoot<'_>| {
+        let kernel = hidden_child(&child, None).on_process_group(ROOT, Err(Errno::SRCH));
+        let sends = Capture::start();
+        let state = pass(&kernel, pid, signal, TO_THE_GROUP, root);
+        let probed = sends
+            .group_steps_with_probes()
+            .iter()
+            .any(|step| matches!(step, GroupStep::Member(..)));
+        assert!(!probed, "{signal}: the member was probed: {state:?}");
+        state
+    };
+
+    for signal in [Signal::SIGTERM, Signal::SIGCONT] {
+        let state = probe_pass(signal, &StatedRoot::with_state(ROOT, || RootState::Reaped));
+        assert!(
+            matches!(&state, Ok(GroupState::Unassessed { members }) if members.len() == 1 && members[0].0 == pid),
+            "{signal}: got {state:?}"
+        );
+
+        let _empty = fault::answer_group_probes_with(libc::ESRCH);
+        let root = StatedRoot::with_state(ROOT, || RootState::Reaped).with_pidfd(pidfd.as_fd(), &flagged);
+        let state = probe_pass(signal, &root);
+        assert!(matches!(state, Ok(GroupState::Cleared)), "{signal}: got {state:?}");
+    }
 }
 
 /// A group that took the signal is not asked by signal 0: a process that took it takes signal 0 too until it is

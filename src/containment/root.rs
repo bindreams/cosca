@@ -198,7 +198,7 @@ fn probe_group(root: &dyn Root) -> Result<Option<bool>, std::sync::Arc<Error>> {
     let Some(pidfd) = root.pidfd() else {
         return Ok(None);
     };
-    match crate::containment::unix::group_send(pidfd, 0) {
+    match crate::containment::unix::group_send(pidfd, None) {
         None => Ok(None),
         Some(Ok(())) => Ok(Some(true)),
         Some(Err(nix::errno::Errno::ESRCH)) => Ok(Some(false)),

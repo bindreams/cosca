@@ -760,6 +760,48 @@ fn a_group_whose_listing_failed_says_what_the_send_reached() {
     }
 }
 
+/// A group whose listing shows nobody and that has a hidden refuser, or that could not be asked for one, answers
+/// `Unassessable` with the errno as its source. It says what the send reached, and claims no failed listing.
+///
+/// Mutant: either answer is worded as a listing that failed.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_group_with_a_hidden_refuser_or_not_asked_for_one_says_so_and_what_the_send_reached() {
+    use super::group::GroupState;
+    use crate::error::Error;
+
+    for (reach, said) in SAID {
+        let refuser = GroupState::HiddenRefuser {
+            errno: nix::errno::Errno::EPERM,
+        };
+        let unasked = GroupState::Unasked {
+            why: "signal 0 to it failed".to_owned(),
+            cause: Some(Error::io_cause(std::io::Error::from_raw_os_error(libc::EIO))),
+        };
+        for (state, detail_before, errno) in [
+            (
+                refuser,
+                "process group 42 has a member that refuses signals, and the listing does not show it",
+                libc::EPERM,
+            ),
+            (
+                unasked,
+                "the listing of process group 42 shows nobody, and whether a member is hidden from it is not known: \
+                 signal 0 to it failed",
+                libc::EIO,
+            ),
+        ] {
+            let answer = super::answer_of(state, 42, nix::sys::signal::Signal::SIGKILL, reach)
+                .expect_err("the group was not cleared");
+            let Error::Unassessable { detail, .. } = &answer else {
+                panic!("{reach:?}: {answer:?}");
+            };
+            assert_eq!(detail, &format!("{detail_before}; {said}"), "{reach:?}");
+            assert_eq!(crate::error::first_os_code(&answer), Some(errno), "{reach:?}");
+        }
+    }
+}
+
 /// A listing that failed is no refusal, whatever its error's kind: std maps `ENOSYS` to `Unsupported`,
 /// and a listing that answers `ENOSYS` of its own is an unassessable group. Mutant: "an `io::Error` of
 /// kind `Unsupported` is a refusal".

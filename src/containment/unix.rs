@@ -598,7 +598,7 @@ fn signal_group(
         ));
     }
     let before = group::caller_session(signal);
-    let sent = send_to_group(pgid, signal as libc::c_int, root)?;
+    let sent = send_to_group(pgid, Some(signal), root)?;
     // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
     let reach = match sent {
         Ok(()) => Reach::Group,
@@ -660,7 +660,7 @@ impl Reach {
     }
 }
 
-/// The send of signal number `signo` to the whole group, and the kernel's answer to it. Where the root's kernel
+/// The send of `signal`, or of signal 0 (`None`), to the whole group, and the kernel's answer to it. Where the root's kernel
 /// takes `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9+) it goes through the root's pidfd with the flag. Without
 /// the flag, for a root with no pidfd, and always
 /// on macOS, it goes by the group's number, right after the root's check. A failed check sends
@@ -670,13 +670,13 @@ impl Reach {
 /// between them, and the number can then name another group. That window is a standing property of
 /// process-group containment without the flag; a program with such a reaper should use cgroup
 /// containment, whose kill names no pid.
-fn send_to_group(pgid: i32, signo: libc::c_int, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
+fn send_to_group(pgid: i32, signal: Option<Signal>, root: Option<&dyn Root>) -> Result<nix::Result<()>, NotItsGroup> {
     #[cfg(target_os = "linux")]
-    if let Some(sent) = root.and_then(Root::pidfd).and_then(|pidfd| group_send(pidfd, signo)) {
+    if let Some(sent) = root.and_then(Root::pidfd).and_then(|pidfd| group_send(pidfd, signal)) {
         return Ok(sent);
     }
     check_number(root)?;
-    Ok(send(Target::Group, Sys::Group(pgid), signo))
+    Ok(send(Target::Group, Sys::Group(pgid), signal))
 }
 
 /// What a send through [`send_signal`] reaches.
@@ -713,22 +713,23 @@ pub(crate) enum Sys<'a> {
 
 /// Sends `signal` to `target` by `sys`, and gives the kernel's answer. See [`send`].
 pub(crate) fn send_signal(target: Target, sys: Sys<'_>, signal: Signal) -> nix::Result<()> {
-    send(target, sys, signal as libc::c_int)
+    send(target, sys, Some(signal))
 }
 
 /// Sends signal 0 to `target` by `sys`: whether it exists and may be signalled. See [`send`].
 pub(crate) fn probe_signal(target: Target, sys: Sys<'_>) -> nix::Result<()> {
-    send(target, sys, 0)
+    send(target, sys, None)
 }
 
-/// Sends `signo` to `target` by `sys`, and gives the kernel's answer. Every send to a process
+/// Sends `signal`, or signal 0 (`None`), to `target` by `sys`, and gives the kernel's answer. Every send to a process
 /// group, its leader or a member, signal 0 included, goes through here and makes its syscall here,
 /// so a test build records it ([`GroupStep`](crate::send_log::GroupStep)) once the syscall
 /// returned, with its signal number: a send that is skipped leaves no record. In a test build a
 /// seam may answer in place of the kernel: `EPERM` for a group's signal, the seam's errno for a
 /// group's probe, `EPERM` for a member's probe.
-fn send(target: Target, sys: Sys<'_>, signo: libc::c_int) -> nix::Result<()> {
+fn send(target: Target, sys: Sys<'_>, signal: Option<Signal>) -> nix::Result<()> {
     use nix::errno::Errno;
+    let signo = signal.map_or(0, |signal| signal as libc::c_int);
     #[cfg(test)]
     let seam = match (target, sys) {
         (Target::Group, Sys::Pidfd(..)) if signo == 0 => fault::group_probe_errno().map(Errno::from_raw),
@@ -779,7 +780,7 @@ fn member_session(target: libc::pid_t) -> nix::Result<nix::unistd::Pid> {
     nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(target)))
 }
 
-/// `signo` to the process group `root`'s process leads, through its pidfd (a pidfd, or a `/proc/<pid>`
+/// `signal`, or signal 0 (`None`), to the process group `root`'s process leads, through its pidfd (a pidfd, or a `/proc/<pid>`
 /// directory, which the kernel takes as one) with `PIDFD_SIGNAL_PROCESS_GROUP`, which names the group
 /// exactly, where `root`'s kernel takes the flag (Linux 6.9+): the kernel's answer, whatever it is.
 /// `None` where it answers `EINVAL`, as a kernel without the flag or a filter on this thread does: this
@@ -788,13 +789,13 @@ fn member_session(target: libc::pid_t) -> nix::Result<nix::unistd::Pid> {
 #[cfg(target_os = "linux")]
 pub(crate) fn group_send(
     root: crate::containment::root::RootPidfd<'_>,
-    signo: libc::c_int,
+    signal: Option<Signal>,
 ) -> Option<crate::identity::GroupSent> {
     root.kernel.send_with_group_flag(&mut || {
         send(
             Target::Group,
             Sys::Pidfd(root.fd, libc::PIDFD_SIGNAL_PROCESS_GROUP),
-            signo,
+            signal,
         )
     })
 }
@@ -849,6 +850,21 @@ fn answer_of(state: group::GroupState, pgid: i32, signal: Signal, reach: Reach) 
                 source: Failures::collect(members).map(Failures::into_cause),
             })
         }
+        group::GroupState::HiddenRefuser { errno } => Err(Error::Unassessable {
+            detail: format!(
+                "process group {pgid} has a member that refuses signals, and the listing does not show it; {sent}",
+                sent = reach.said(signal)
+            ),
+            source: Some(Error::io_cause(errno.into())),
+        }),
+        group::GroupState::Unasked { why, cause } => Err(Error::Unassessable {
+            detail: format!(
+                "the listing of process group {pgid} shows nobody, and whether a member is hidden from it is not \
+                 known: {why}; {sent}",
+                sent = reach.said(signal)
+            ),
+            source: cause,
+        }),
         group::GroupState::Unlistable { detail, source } => {
             Err(match source {
                 // A refused listing is the platform's `Unsupported`, like a wait's or spawn's, not an unassessable

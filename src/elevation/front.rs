@@ -30,7 +30,7 @@ use std::io;
 
 use crate::child::owned::teardown::Reach;
 use crate::child::owned::OwnedChild;
-use crate::containment::{KillWait, TreeKilledNow};
+use crate::containment::{TreeKilledNow, UnrootedWait};
 use crate::elevation::ElevationReport;
 use crate::error::{ElevationErrorKind, Error, Failures};
 use crate::os_process::child::PeekOutcome;
@@ -157,7 +157,7 @@ pub(crate) enum Gated<'a> {
     FrontInCgroup {
         killed: Result<(), Error>,
         reached: Result<(), Unreached>,
-        wait: KillWait<'a>,
+        wait: UnrootedWait<'a>,
     },
     /// The tree's kill, root included.
     Killed(TreeKilledNow<'a>),

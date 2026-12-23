@@ -77,8 +77,8 @@ pub(crate) struct Listing {
     /// `stat` that holds it before Linux 6.9, or no descriptor was free. [`converge`] reaches each by its number.
     #[cfg(target_os = "linux")]
     pub(crate) numbered: Vec<(RawPid, Error)>,
-    /// On Linux, only pids whose group could not be asked, after it was once this one or where the host did not refuse
-    /// their `stat` too.
+    /// On Linux, pids whose group could not be asked: ones already seen in this group, and ones whose `stat` read failed
+    /// without being refused.
     pub(crate) unreadable: Vec<(RawPid, Error)>,
 }
 
@@ -135,8 +135,8 @@ fn unread(pid: RawPid, cause: crate::identity::UnknownCause) -> Error {
 /// [`Refusal`](crate::identity::Refusal), wherever in the listing it is met, is [`ListingFailure::Unsupported`].
 /// A pid whose `stat` cannot be read for any other reason (`hidepid=1` hides it, no descriptor is free), in the
 /// scan or in its own read, is listed by its number ([`list_by_number`]): leaving it out could clear a live group.
-/// One whose scan finds no entry (`ENOENT`/`ESRCH`) exited and is no member. `hidepid=2` leaves a hidden pid out of
-/// the listing, and a security policy may refuse both a pid's `stat` and its group, so such a member is not found: a
+/// One whose scan finds no entry (`ENOENT`/`ESRCH`) exited and is no member. `hidepid=2` and `hidepid=4` leave a hidden
+/// pid out of the listing, and a security policy may refuse both a pid's `stat` and its group, so such a member is not found: a
 /// limit `Child::kill_tree` states.
 #[cfg(target_os = "linux")]
 pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
@@ -366,8 +366,24 @@ pub(crate) enum GroupState {
     /// nothing can be said about whether the group is down. Each member is held with the error that
     /// left it unassessed.
     Unassessed { members: Vec<(RawPid, Error)> },
-    /// The group's membership could not be listed, or the group's send was not taken, the listing shows nobody, and
-    /// the group refuses signal 0 (Linux, [`unlisted_refuser`]): nothing can be said about whether the group is down.
+    /// Linux: the group's send was not taken and the listing shows nobody, and the group refuses signal 0 with `errno`.
+    /// So it has a member that refuses signals and that `/proc` hides ([`unlisted_refuser`]).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only Linux asks an unlisted group")
+    )]
+    HiddenRefuser { errno: nix::errno::Errno },
+    /// Linux: the group's send was not taken and the listing shows nobody, and the group could not be asked whether that
+    /// is so ([`unlisted_refuser`]), for the reason `why` and its `cause`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only Linux asks an unlisted group")
+    )]
+    Unasked {
+        why: String,
+        cause: Option<std::sync::Arc<Error>>,
+    },
+    /// The group's membership could not be listed: nothing can be said about whether the group is down.
     Unlistable { detail: String, source: ListingFailure },
 }
 
@@ -798,40 +814,32 @@ fn probe_root(
     reconfirm_survivor(outcome, || second_look_through(kernel, pgid, pid, fd))
 }
 
-/// The state of group `pgid`, whose listing showed nobody, if it has a member all the same: `root` is not in it, and
-/// it refuses signal 0. `None` where the listing's answer stands. A root that is in the group, or whose group cannot
-/// be asked, could be the one that refuses, so the group is not asked.
+/// The state of group `pgid`, whose listing showed nobody, where `/proc` may hide a member (`hidepid=2` or `4`):
+/// `root` is not in the group, and signal 0 to it is refused, or cannot be sent. `None` where the listing's answer
+/// stands: signal 0 is taken or finds the group empty. A root that is in the group, or whose group cannot be asked,
+/// could be the one that refuses, so the group is not asked.
 ///
 /// Asked only where the group's send was not taken. A process that took it takes signal 0 too until it is reaped, so
 /// the answer would depend on the moment.
 #[cfg(target_os = "linux")]
 fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> Option<GroupState> {
+    use crate::containment::NotItsGroup;
     use nix::errno::Errno;
     if number_in_group(kernel, pgid, root.pid()) != Some(false) {
         return None;
     }
-    let refusal = match super::send_to_group(pgid, 0, Some(root)) {
-        Ok(Ok(()) | Err(Errno::ESRCH)) => return None,
-        Ok(Err(refusal @ (Errno::EPERM | Errno::EACCES))) => refusal,
-        Ok(Err(e)) => {
-            log::debug!(
-                "containment::unix::group: signal 0 to pgid {pgid}, which the listing shows empty, failed: {report}",
-                report = crate::error::Report(&e)
-            );
-            return None;
-        }
-        Err(why) => {
-            log::debug!(
-                "containment::unix::group: {why}, so pgid {pgid}, which the listing shows empty, is not sent signal 0",
-                why = crate::error::Report(&why)
-            );
-            return None;
-        }
-    };
-    Some(GroupState::Unlistable {
-        detail: format!("process group {pgid} has a member that refuses signals, and the listing shows none"),
-        source: ListingFailure::Failed(refusal.into()),
-    })
+    match super::send_to_group(pgid, None, Some(root)) {
+        Ok(Ok(()) | Err(Errno::ESRCH)) | Err(NotItsGroup::Empty) => None,
+        Ok(Err(errno @ (Errno::EPERM | Errno::EACCES))) => Some(GroupState::HiddenRefuser { errno }),
+        Ok(Err(e)) => Some(GroupState::Unasked {
+            why: "signal 0 to it failed".to_owned(),
+            cause: Some(Error::io_cause(e.into())),
+        }),
+        Err(why) => Some(GroupState::Unasked {
+            why: why.to_string(),
+            cause: why.cause(),
+        }),
+    }
 }
 
 /// The pass over one [`numbered`](Listing::numbered) member of group `pgid`: opened by its number
@@ -1146,13 +1154,12 @@ fn reconfirm_survivor(outcome: MemberOutcome, recheck: impl FnOnce() -> SecondLo
 /// A `SIGKILL` resend that was delivered adds its member to `killed`: the kill's wait goes on to wait
 /// for it, by its identity or, for a numbered one whose pidfd tells none, by its number in the group.
 ///
-/// **The root** is judged by its own handle, and the listing decides nothing about it. For a `SIGKILL` it is passed
+/// **The root** is judged by its own handle. For a `SIGKILL` it is passed
 /// over here: [`settle_root`] reads its group and resends to it. The window above covers it too: a root that moves
 /// itself to another group between that read and the resend is still killed. For any other signal it is probed through
 /// its pidfd (`probe_root`); one with no pidfd (macOS) is a listed member like any other.
 ///
-/// **A listing that shows nobody** is not taken for an empty group on Linux, where `/proc` can hide a member
-/// (`hidepid=2`): `unlisted_refuser` asks the group again. Not after a send the group took.
+/// On Linux an empty listing is checked by `unlisted_refuser`.
 pub(crate) fn converge(
     kernel: &dyn crate::identity::Kernel,
     pgid: i32,

@@ -868,7 +868,7 @@ fn a_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits() {
     let wait_for = |deadline| {
         TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
             .reaching([name])
-            .split()
+            .split_unrooted()
             .1
             .in_group_of(root.proc.hold(root.pid()))
             .wait(deadline)
@@ -904,7 +904,7 @@ fn waits_that_check_the_group_of_a_member_with_no_identity(wait: impl Fn(KillWai
         let root = child_over(root);
         let (_, waiting) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), kernel)
             .reaching([name])
-            .split();
+            .split_unrooted();
         wait(waiting.in_group_of(root.proc.hold(root.pid())))
     };
 
@@ -945,15 +945,40 @@ fn a_wait_for_a_number_no_longer_in_the_group_is_over() {
 
     let (member, writer, _) = live_member();
     let name = in_its_group(&member);
+    let root = child_over(&unreaped_root([]));
     for group in [Ok(1), Err(rustix::io::Errno::SRCH)] {
         let kernel = FakeKernel::over(&HostKernel).on_process_group(member.pid(), group);
         let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &kernel)
             .reaching([name])
-            .split();
+            .split_unrooted();
 
-        wait.wait(Deadline::real(std::time::Duration::ZERO))
+        wait.in_group_of(root.proc.hold(root.pid()))
+            .wait(Deadline::real(std::time::Duration::ZERO))
             .unwrap_or_else(|e| panic!("{group:?}: {e:?}"));
     }
+    drop(writer);
+    _ = member.wait();
+}
+
+/// A wait made with no root cannot check the group of a member named by its number: its exit is one that cannot be
+/// observed, and the member is not taken for gone.
+///
+/// Mutant: such a member is left out of the wait (`Ok`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_wait_with_no_root_does_not_observe_the_exit_of_a_member_with_no_identity() {
+    let (member, writer, _) = live_member();
+    let (_, wait) = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
+        .reaching([in_its_group(&member)])
+        .split();
+
+    let error = wait.wait(None).expect_err("no root was given");
+
+    assert!(
+        matches!(&error, Error::Unassessable { detail, .. }
+            if *detail == format!("pid {} was killed, but its exit cannot be observed", member.pid())),
+        "{error:?}"
+    );
     drop(writer);
     _ = member.wait();
 }
@@ -1109,6 +1134,46 @@ fn a_kill_tree_after_one_that_timed_out_on_a_member_with_no_identity_sends_again
     }
 
     assert_eq!(*sends.lock().expect("the sends"), ["kill", "kill"]);
+}
+
+/// A wait that failed, or that was dropped, has not seen a member with no identity exit: the next `kill_tree` sends
+/// again.
+///
+/// Mutants: a wait that failed ends the record too; a kill whose wait is dropped leaves no record.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_kill_tree_after_a_wait_that_failed_or_was_dropped_on_a_member_with_no_identity_sends_again() {
+    use crate::containment::{Call, KillTree};
+
+    let (member, writer, _) = live_member();
+    // Each `kill_tree` looks once whether the root has exited.
+    let root = root_peeking([Answer::Exited, Answer::Exited, Answer::Exited], false, || {
+        PeekOutcome::Foreign(Foreign::Gone)
+    });
+    let (fake, sends) = FakeContains::new(Containment::Session, false);
+    let child = child_with(&root, fake.reaching([in_its_group(&member)]));
+    let kill_tree = || {
+        let error = child.kill_tree().expect_err("the number may name a stranger");
+        assert!(matches!(&error, Error::Unassessable { .. }), "{error:?}");
+    };
+
+    kill_tree();
+    kill_tree();
+    assert_eq!(
+        *sends.lock().expect("the sends"),
+        ["kill", "kill"],
+        "after a failed wait"
+    );
+
+    let call = Call {
+        walk: None,
+        walk_follows: &|| true,
+    };
+    drop(child.tree.kill(None, call, KillTree::Waiting).wait);
+    kill_tree();
+    assert_eq!(*sends.lock().expect("the sends"), ["kill"; 4], "after a dropped wait");
+    drop(writer);
+    _ = member.wait();
 }
 
 /// The wait of one kill says nothing of a member that a later kill reached: that one is still to be found again.
@@ -1641,7 +1706,7 @@ mod awaited {
         let wait = || {
             TreeKill::of(TreeKillOutcome::Ran(Ok(())), &HostKernel)
                 .reaching([name])
-                .split()
+                .split_unrooted()
                 .1
                 .in_group_of(root.proc.hold(root.pid()))
         };

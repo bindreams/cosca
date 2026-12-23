@@ -282,10 +282,11 @@ ones) is signalled through its pidfd too. Below 6.9, where the
 `stat` holds its identity, the pidfd is opened by its number and the group is asked after the open;
 the wait of the same call opens it again by its number, asks for its group and then checks the root.
 From 6.9 a member whose pidfd's inode cannot be read is waited for the same way.
-No later call keeps the number: it kills the group again, unless a call has seen that member exit. Below 6.9 and on
-macOS a reaper elsewhere in the process can reap the root between the check and a send by its
-number, which then reaches whoever holds it: a standing property of process-group and fd-marker
-containment. A program with such a reaper should use cgroup containment.
+The number is not kept past that call: until a call has seen the member exit, a later waiting kill
+kills the group again. Below 6.9 and on macOS a reaper elsewhere in the process can reap the root
+between the check and a send by its number, which then reaches whoever holds it: a standing property
+of process-group and fd-marker containment. A program with such a reaper should use cgroup
+containment.
 
 Where a check of a PID cannot be made atomic with its use, keep the window as small as it can be:
 check and use are two back-to-back actions. Every send by number has its own check right before it,
