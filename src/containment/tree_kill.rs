@@ -776,9 +776,12 @@ fn open_member<'k>(kernel: &'k dyn Kernel, member: Awaited<'_>) -> Result<Option
     }
 }
 
-/// The process that holds the number `pid` in group `pgid`, the group of `root`. The root is checked after the open
-/// and its ask for the group: a check that holds then shows that the group was the root's at the ask. One that shows
-/// the root's group empty shows the member gone; any other that fails leaves the process unknown.
+/// The process that holds the number `pid` in group `pgid`, the group of `root`. `None` for a holder that has exited,
+/// whatever the root shows: it is the member, or a stranger that took the number the member gave up.
+///
+/// For any other the root is checked after the open and its ask for the group: a check that holds then shows that the
+/// group was the root's at the ask. One that shows the root's group empty shows the member gone; any other that fails
+/// leaves the process unknown.
 #[cfg(target_os = "linux")]
 fn open_by_number<'k>(
     kernel: &'k dyn Kernel,
@@ -790,11 +793,19 @@ fn open_by_number<'k>(
 
     let opened =
         crate::os_process::open_in_group(kernel, pid, pgid).map_err(crate::os_process::OpenFailure::into_open_error)?;
-    if opened.is_none() {
+    let Some(os) = opened else {
         return Ok(None);
+    };
+    match crate::os_process::has_exited(&*os) {
+        Ok(true) => return Ok(None),
+        Ok(false) => {}
+        Err(look) => log::debug!(
+            "pid {pid} could not be looked at, so the root says whether it may be a member of pgid {pgid}: {report}",
+            report = crate::error::Report(&look)
+        ),
     }
     match check_number(Some(root)) {
-        Ok(()) => Ok(opened),
+        Ok(()) => Ok(Some(os)),
         Err(why @ NotItsGroup::Empty) => {
             log::debug!("{why}, so pid {pid}, which its kill reached there, is gone");
             Ok(None)

@@ -278,7 +278,8 @@ other members are signalled. Where `pidfd_open` is refused, the group cannot be 
 whose `stat` `/proc` refuses (`hidepid=1`, for another user's processes, or this user's non-dumpable
 ones) is signalled through its pidfd too. Below 6.9, where the
 `stat` holds its identity, the pidfd is opened by its number and the group is asked after the open;
-the wait of the same call opens it again by its number, asks for its group and then checks the root.
+the wait of the same call opens it again by its number, asks for its group and, unless the process has
+exited, then checks the root.
 From 6.9 a member whose pidfd's inode cannot be read is waited for the same way.
 The number is not kept past that call: until a call has seen the member exit, a later waiting kill
 kills the group again. Below 6.9 and on macOS a reaper elsewhere in the process can reap the root

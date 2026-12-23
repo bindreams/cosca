@@ -605,8 +605,8 @@ impl Child {
     /// A member with no identity (below 6.9, one whose `/proc` record is refused, as under `hidepid=1`; from 6.9, one whose
     /// pidfd cannot tell it) is waited for by its number in the tree's group. If another process of the group has taken the
     /// number, the call waits for that one; a member moved to another group after the kill is not waited for; and if
-    /// something else reaped the root, the member's exit cannot be observed. Until a call has seen it exit, a later
-    /// `kill_tree` or `kill_tree_timeout` kills the group again to find such a member.
+    /// something else reaped the root, the exit of a member that still runs cannot be observed. Until a call has seen
+    /// it exit, a later `kill_tree` or `kill_tree_timeout` kills the group again to find such a member.
     /// A member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call

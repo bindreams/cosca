@@ -886,12 +886,13 @@ fn a_wait_for_a_member_with_no_identity_names_it_by_its_pid_until_it_exits() {
     _ = member.wait();
 }
 
-/// What the wait for a live member named by its number answers when the root no longer proves the group's number:
-/// something else reaped the root, or the root's pidfd shows its group empty. `wait` drives the wait, with a deadline
-/// that has passed.
+/// What the wait for a member named by its number answers when the root no longer proves the group's number:
+/// something else reaped the root, or the root's pidfd shows its group empty. A holder of the number that runs, or
+/// whose look fails, may be a stranger. One that has exited is the member, or shows that the member gave the number up.
+/// `wait` drives the wait, with a deadline that has passed.
 ///
 /// Mutants: the group's number is not checked (`TimedOut`); the root is checked before the member's open (an error
-/// over a free number).
+/// over a free number), or before the look at the holder (an error over a zombie); a look that fails is an exit.
 #[cfg(target_os = "linux")]
 fn waits_that_check_the_group_of_a_member_with_no_identity(wait: impl Fn(KillWait<'_>) -> Result<(), Error>) {
     use crate::identity::FakeKernel;
@@ -919,8 +920,17 @@ fn waits_that_check_the_group_of_a_member_with_no_identity(wait: impl Fn(KillWai
         answer(&host, &root_reaped_elsewhere(true)).expect("the group is empty, so the member is gone");
     }
     answer(&free, &root_reaped_elsewhere(false)).expect("the member's number is free, so it is gone");
+    // The write end of a pipe with no reader polls `POLLERR`, so a look at it cannot say.
+    let (reader, unreadable) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let unsure = FakeKernel::over(&HostKernel).on_pidfd_open(member.pid(), Ok(unreadable.into()));
+    let error = answer(&unsure, &root_reaped_elsewhere(false)).expect_err("the look at the holder failed");
+    assert!(matches!(&error, Error::Unassessable { .. }), "{error:?}");
     drop(writer);
+    // The handle keeps the zombie, which holds the number and stays in the group.
     _ = member.wait();
+    assert_eq!(in_its_group(&member), name, "the zombie is in the group");
+    answer(&host, &root_reaped_elsewhere(false)).expect("the number's holder has exited, so the member is gone");
 }
 
 /// See [`waits_that_check_the_group_of_a_member_with_no_identity`].
