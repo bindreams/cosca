@@ -357,8 +357,7 @@ impl Child {
 
     /// Return the exit status if the child has already exited.
     pub fn try_wait(&self) -> Result<Option<std::process::ExitStatus>, Error> {
-        // One look at the present moment. A zombie launchd holds is the caller's to report.
-        self.wait_root(Some(crate::wait::now()), lifecycle::Orphaned::Quiet)
+        self.wait_root(Some(crate::wait::now()))
     }
 
     /// Hard-kill the process. Returns `Ok(())` if already dead. Unlike
@@ -464,8 +463,7 @@ impl Child {
     ///
     /// On the `TreeWalk` mechanism, a process table that could not be read or trusted is an
     /// [`Error::Unassessable`] (or `Unsupported`): the descendants could not be found, so NOTHING
-    /// was killed, the root included, and a retry can work. (A walk that was made and met a process it
-    /// could not read killed the rest: below.) The members the handle holds are the
+    /// was killed, the root included, and a retry can work. The members the handle holds are the
     /// exception once the handle sees the root exited: no walk reaches anything then, so they are
     /// killed by identity in that call. While it sees the root running, or cannot say, they are kept
     /// for the retry: its walk from the root reaches the ones still under it, and what they forked
@@ -483,11 +481,9 @@ impl Child {
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
     /// [`Error::MembersLeft`] of every member, each an [`Error::MemberNotKilled`] naming it and why:
-    /// its identity could not be read, or its kill was refused. A process the walk could not read, but which the
-    /// handle holds and this call killed by identity, is not named as left: with nothing else left the call is
-    /// [`Error::Unassessable`], since what that process started was not looked for. One that this call could
-    /// not kill by identity either is named once. The handle keeps the members the walk
-    /// left, and those a [`terminate_tree`](Child::terminate_tree) or
+    /// its identity could not be read, or its kill was refused. A held member the walk could not read is named
+    /// once if this call cannot kill it by identity either, and not at all if it can. The handle keeps the
+    /// members the walk left, and those a [`terminate_tree`](Child::terminate_tree) or
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) `SIGTERM` walk reached: a later
     /// `kill_tree`, or the
     /// drop, kills them again by identity. That holds whatever the later walk finds, a root that is gone
@@ -881,8 +877,8 @@ impl Child {
     /// [`Error::Containment`] if its send failed, else
     /// [`Error::Unassessable`] (it could not be pinned or shown to
     /// be in the leaf: a `hidepid`-hidden member of another user before Linux 6.13 or without a
-    /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
-    /// the leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
+    /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace). The error names the
+    /// leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
     /// members may have got none. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
     /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the

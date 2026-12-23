@@ -28,7 +28,7 @@
 
 use std::time::Duration;
 
-use crate::identity::{link, Kernel, Link, UniqRead, LAUNCHD};
+use crate::identity::{link, Kernel, Link, PidinfoFailure, LAUNCHD};
 use crate::os_process::macos::kqueue::{Event, Kqueue, Subscription};
 
 /// The backoff's first interval after a walk finds a tracer gone, and its cap.
@@ -101,7 +101,7 @@ impl TracerWatch {
                     self.disarm(kq, at)?;
                     return Ok(self.gone());
                 }
-                Link::Refused(errno) => return Err(refused(at, errno)),
+                Link::Refused(failure) => return Err(refused(at, failure)),
                 Link::Unreadable(failure) => {
                     return Err(WalkError::Identity(crate::error::io_context(
                         format!("tracer {at}: who holds it could not be read (kinfo_proc)"),
@@ -116,14 +116,14 @@ impl TracerWatch {
                     Err(e) if crate::error::first_os_code(&e) == Some(libc::ESRCH) => return Ok(self.gone()),
                     Err(e) => return Err(WalkError::Watch(e)),
                 }
-                match kernel.unique_info(at) {
-                    UniqRead::Found(info) if info.unique_id == unique => {}
-                    UniqRead::Found(_) | UniqRead::Gone => {
+                match kernel.unique_info(at).read() {
+                    Ok(Some(info)) if info.unique_id == unique => {}
+                    Ok(_) => {
                         // The registration may name another process: deleted, so a later one attaches.
                         delete(kq, at)?;
                         return Ok(self.gone());
                     }
-                    UniqRead::Refused(errno) => return Err(refused(at, errno)),
+                    Err(failure) => return Err(refused(at, failure)),
                 }
                 self.armed.push((at, unique));
                 fresh = true;
@@ -195,10 +195,10 @@ fn delete(kq: &Kqueue, pid: u32) -> Result<(), WalkError> {
     }
 }
 
-fn refused(pid: u32, errno: i32) -> WalkError {
+fn refused(pid: u32, failure: PidinfoFailure) -> WalkError {
     WalkError::Identity(crate::error::io_context(
         format!("tracer {pid}: its identity could not be read"),
-        std::io::Error::from_raw_os_error(errno),
+        failure.into(),
     ))
 }
 

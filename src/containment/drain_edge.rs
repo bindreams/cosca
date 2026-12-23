@@ -358,6 +358,18 @@ pub(crate) async fn await_leaf_steps<T: crate::containment::cgroup::LeafWaitAnsw
     }
 }
 
+/// What the snapshot of a job's members answered. It reads a job that lives on, so a future dropped before it read
+/// the answer is owed no report of its failure.
+#[cfg(all(feature = "tokio", windows))]
+struct Snapshot(Result<Vec<crate::containment::windows::Found>, Error>);
+
+#[cfg(all(feature = "tokio", windows))]
+impl crate::tokio::wait::HopValue for Snapshot {
+    fn into_failure(self) -> (Option<Error>, impl Send + 'static) {
+        (None, self)
+    }
+}
+
 /// The members of `job` a system snapshot names ([`unsignalled_members_of`](super::windows::unsignalled_members_of)), found on tokio's
 /// blocking pool: the scan opens every process on the system, which a runtime thread must not do.
 /// The task owns a duplicate of the job's handle and a clone of its kernel, because it can outlive the
@@ -375,7 +387,7 @@ async fn snapshot_members_on_pool(
     })?;
     let kernel = job.shared_kernel();
     crate::tokio::wait::on_blocking_pool("the snapshot of a job's members", move || {
-        unsignalled_members_of(&*kernel, held.as_handle())
+        Snapshot(unsignalled_members_of(&*kernel, held.as_handle()))
     })
     .await
     .map_err(|unjoined| {
@@ -396,6 +408,7 @@ async fn snapshot_members_on_pool(
             source: Some(std::sync::Arc::new(cause)),
         }
     })?
+    .0
 }
 
 /// Resolve when every process in the Windows job has EXITED (not reaped), or until `deadline`.

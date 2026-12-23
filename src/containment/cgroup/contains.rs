@@ -10,7 +10,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::tree_kill::Unnamed;
-use crate::containment::treewalk::Listing;
+use crate::containment::treewalk::Sighting;
 use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
@@ -33,9 +33,9 @@ impl CgroupLeaf {
     /// teardown to the drop. `child` is the child's pid, which names it in the debug lines.
     #[cfg(feature = "tokio")]
     pub(crate) async fn step_and_await_drain(&self, child: u32) {
-        // The leaf's drop makes this step again and reports what remains. A leaf that is occupied
-        // is the expected failure; one already gone is proof of a drain. Any other failure
-        // (EACCES, EIO) is the environment's, so it is logged, never asserted.
+        // The leaf's drop finishes from here and reports what remains. A leaf that is occupied is the
+        // expected failure; one already gone is proof of a drain. Any other failure (EACCES, EIO) is
+        // the environment's, so it is logged, never asserted.
         if let Err(super::RemovalFailure { rmdir: e, .. }) = self.remove_else_kill() {
             let occupied = matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
             if !occupied && !super::removed_after_drain(&e) {
@@ -120,14 +120,12 @@ impl Contains for CgroupLeaf {
         TreeKill::of(sent, &*self.kernel).root_reach(reach)
     }
 
-    fn send_terminate(
-        &self,
-        _pid: u32,
-        _root: Option<&dyn Root>,
-        how: TreeStop,
-    ) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         let signal = how.signal();
-        (TerminateOutcome::of(self.terminate(signal), Some(how.earlier())), None)
+        (
+            TerminateOutcome::of(self.terminate(signal), Some(how.earlier())),
+            Sighting::Nothing,
+        )
     }
 
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {

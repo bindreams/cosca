@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::Process;
 use crate::containment::dispatch::Keeping;
 use crate::containment::mechanism::Mechanism;
-use crate::containment::treewalk::{Listing, WalkToken, Walker};
+use crate::containment::treewalk::{Sighting, WalkToken, Walker};
 use crate::containment::{SendAnswer, Tree};
 use crate::error::Error;
 use crate::identity::SpawnKernel;
@@ -211,7 +211,8 @@ impl Process {
     /// [`Error::Unassessable`] when the process table cannot be read, or the root exists but cannot
     /// be queried: nothing is signalled. Also when the root's exit has begun (a zombie, a root reaped,
     /// or one still exiting), or whether it has cannot be read, and its walk finds no member: its
-    /// children were reparented at its exit, so a walk from its pid says nothing of the tree.
+    /// children were reparented at its exit, so a walk from its pid says nothing of the tree. Nothing is
+    /// signalled, and each process the walk could not read is named below the error.
     ///
     /// [`Error::Unsupported`] on Linux when the kernel refuses `openat2`, which the walk needs: nothing is
     /// signalled.
@@ -226,8 +227,8 @@ impl Process {
     /// none.
     ///
     /// A walk that finds members signals them whether or not the root's exit has begun, and that alone is no
-    /// error (a signal settles nothing), but the members it found are not taken for the whole tree, and a
-    /// graceful shutdown's sweep does not stand on them.
+    /// error, but the members it found are not taken for the whole tree, and a graceful shutdown's sweep does
+    /// not stand on them.
     ///
     /// **What `Ok` says.** Every process the walk found was signalled or is gone, so `Ok` does not say any
     /// signal reached a process: every one may have been gone. Nor does `Ok` say anything of a
@@ -251,7 +252,7 @@ impl Process {
 
     /// The `SIGTERM` walk of [`terminate_tree`](Self::terminate_tree), with what it found: the members it
     /// listed, which a graceful shutdown stands on ([`sweep`](Self::sweep)).
-    pub(crate) fn terminate_walk(&self, kernel: &dyn crate::identity::Kernel) -> (SendAnswer, Option<Listing>) {
+    pub(crate) fn terminate_walk(&self, kernel: &dyn crate::identity::Kernel) -> (SendAnswer, Sighting) {
         #[cfg(unix)]
         {
             crate::containment::treewalk::terminate(kernel, self.id, self, crate::containment::TreeStop::default())
@@ -272,7 +273,7 @@ impl Process {
                     },
                     crate::containment::UnsentKind::NotSent,
                 ),
-                None,
+                Sighting::Nothing,
             )
         }
         #[cfg(not(any(unix, windows)))]
@@ -280,7 +281,7 @@ impl Process {
             let _ = (kernel, self.id);
             (
                 SendAnswer::Sent(Ok(())),
-                Some(Listing {
+                Sighting::Listing(crate::containment::treewalk::Listing {
                     members: Vec::new(),
                     unread: false,
                     root_ran: true,
@@ -298,17 +299,14 @@ impl Process {
     /// As [`terminate_tree`](Process::terminate_tree) for a walk that could not be made: nothing is
     /// signalled. Windows: `Unsupported`.
     pub(crate) fn begin_graceful(&self, kernel: &crate::identity::SpawnKernel) -> Result<Settling, Error> {
-        let (sent, listing) = self.terminate_walk(&**kernel);
+        let (sent, sighting) = self.terminate_walk(&**kernel);
         let refusal = match sent {
             SendAnswer::NotSent(not_sent, _) => return Err(not_sent),
             SendAnswer::Unknown(failed) => {
                 debug_assert!(false, "a walk's send is never unknown: {failed}");
                 return Err(failed);
             }
-            SendAnswer::Sent(checked) | SendAnswer::NoneReached(checked) => {
-                debug_assert!(listing.is_some(), "a walk that sent returns its listing");
-                checked.err()
-            }
+            SendAnswer::Sent(checked) | SendAnswer::NoneReached(checked) => checked.err(),
             SendAnswer::RootExited(exited) => {
                 log::debug!(
                     "graceful_shutdown_tree({}): sent no SIGTERM: {report}",
@@ -320,9 +318,7 @@ impl Process {
         };
         let tree = Tree::contained(Mechanism::Walk(Walker::new(self.id, Arc::clone(kernel))));
         let walks = WalkToken::new();
-        if let Some(listing) = listing {
-            tree.hold_walked(listing, Some(&walks));
-        }
+        tree.hold_walked(sighting, Some(&walks));
         Ok(Settling {
             tree,
             walks,
@@ -346,14 +342,14 @@ impl Process {
     /// A process that refused the `SIGTERM`, or could not be read for it, does not end the call: the grace
     /// and the sweep follow. A sweep that cleared the tree supersedes a refusal (logged at debug), and to one
     /// that failed the error [`terminate_tree`](Process::terminate_tree) gives for it is a peer, before the
-    /// watch failure. After a `SIGTERM` walk that met a process it could not read no sweep clears the tree:
-    /// the call is [`Error::Unassessable`] with that error below it, whatever the sweep found, for what the
-    /// process started may still run. The sweep kills what it finds all the same.
+    /// watch failure. After a `SIGTERM` walk that met a process it could not read the call is never `Ok`, for
+    /// what the process started may still run: it is the sweep's own error, or [`Error::Unassessable`] when
+    /// the sweep left nothing else, with that error below it. The sweep kills what it finds all the same.
     ///
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
-    /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that walk is not seen, and may still run
-    /// after an `Ok`. A root that had exited before the call is
+    /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that
+    /// walk is not seen, and may still run after an `Ok`. A root that had exited before the call is
     /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
     /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk
     /// cannot be made (the process table cannot be read), they are killed and waited for, the root's

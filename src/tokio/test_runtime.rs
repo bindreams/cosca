@@ -216,6 +216,48 @@ impl std::task::Wake for Woken {
     }
 }
 
+/// When [`drop_unread`] drops a future, by its task on the blocking pool.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unread {
+    /// Before the task runs.
+    BeforeTheTask,
+    /// After the task ended, before the poll that would read its value.
+    AfterTheTask,
+}
+
+/// Polls once the future `call` makes, whose one task on the blocking pool is held until then, and drops it
+/// at `when`. Returns once the pool has run everything the task and the drop gave it.
+pub(crate) fn drop_unread<F: std::future::Future>(when: Unread, call: impl FnOnce() -> F) {
+    let rt = single_thread_pool_runtime();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(rt.spawn_blocking(move || held.recv()));
+    rt.block_on(async {
+        let (waker, finished) = counting_waker();
+        let mut call = Box::pin(call());
+        assert!(
+            call.as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending(),
+            "the task is queued behind the held thread"
+        );
+        match when {
+            Unread::BeforeTheTask => {
+                drop(call);
+                release.send(()).expect("release the held thread");
+            }
+            Unread::AfterTheTask => {
+                release.send(()).expect("release the held thread");
+                finished.recv().expect("the task finished");
+                drop(call);
+            }
+        }
+        // The pool's one thread runs its tasks in order, so this one ends after all of them.
+        ::tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("the pool's last task");
+    });
+}
+
 /// A waker, and the receiver that gets one `()` for each time it is woken.
 pub(crate) fn counting_waker() -> (std::task::Waker, std::sync::mpsc::Receiver<()>) {
     let (woken, wakes) = std::sync::mpsc::channel();

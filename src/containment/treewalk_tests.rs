@@ -52,7 +52,7 @@ fn a_tree_call_given_no_owner_sends_the_roots_term_by_identity() {
         None,
         crate::containment::TreeStop::default(),
     ) {
-        (crate::containment::TerminateOutcome::Sent { result: Ok(()), .. }, Some(_)) => {}
+        (crate::containment::TerminateOutcome::Sent { result: Ok(()), .. }, super::Sighting::Listing(_)) => {}
         other => panic!("the walk found the root and signalled it: {other:?}"),
     }
 
@@ -74,10 +74,10 @@ fn a_sends_answer_is_one_outcome_whoever_sent() {
     match KillOutcome::of(Err(Error::Io(std::io::Error::from(
         std::io::ErrorKind::PermissionDenied,
     )))) {
-        KillOutcome::NotAttempted(Error::Io(refused)) => {
+        KillOutcome::Refused(Error::Io(refused)) => {
             assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
         }
-        other => panic!("a refusal is not attempted, with the OS's own error: {other:?}"),
+        other => panic!("a refusal is `Refused`, with the OS's own error: {other:?}"),
     }
 }
 
@@ -1276,9 +1276,9 @@ fn a_walk_members_handle_can_be_waited_on_after_its_kill() {
 /// `kill_by_identity`-s pre-open Denied arm - the outcome that can leave a process running.
 #[cfg(windows)]
 #[skuld::test]
-fn kill_by_identity_reports_not_attempted_when_the_open_is_denied() {
+fn kill_by_identity_reports_not_opened_when_the_open_is_denied() {
     let Some(done) = crate::test_own_process::own_process(
-        crate::test_own_process::test_path!(kill_by_identity_reports_not_attempted_when_the_open_is_denied),
+        crate::test_own_process::test_path!(kill_by_identity_reports_not_opened_when_the_open_is_denied),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1289,13 +1289,13 @@ fn kill_by_identity_reports_not_attempted_when_the_open_is_denied() {
             .expect("the owned handle always yields an identity");
     assert!(child.is_running(), "precondition: the subject must be live");
     let outcome = super::kill_by_identity(&crate::identity::HostKernel, id);
-    assert!(matches!(outcome, super::KillOutcome::NotAttempted(_)), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::NotOpened(_)), "{outcome:?}");
     assert!(child.is_running(), "a denied open must leave the process running");
 }
 
 /// A root the walk may read but not terminate is left running, and `hard_kill` is an error naming it
 /// and why: the open succeeds with the rights the process grants, and the kill is refused. Mutant:
-/// `hard_kill` drops a `NotAttempted` outcome.
+/// `hard_kill` drops a `Refused` outcome.
 #[cfg(windows)]
 #[skuld::test]
 fn hard_kill_of_a_root_it_may_read_but_not_terminate_is_an_error_naming_it() {
@@ -1689,7 +1689,7 @@ fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
             crate::test_support::stated_root::StatedRoot::with_state(id.pid(), || crate::signal::RootState::Unreaped)
                 .answering(answered);
 
-        let (answer, listing) = super::terminate(&kernel, id, &held, crate::containment::TreeStop::default());
+        let (answer, sighting) = super::terminate(&kernel, id, &held, crate::containment::TreeStop::default());
 
         assert_eq!(
             answer.outcome(),
@@ -1697,7 +1697,7 @@ fn a_terminate_whose_every_send_found_its_process_gone_sent_to_nobody() {
             "{answered:?}: {answer:?}"
         );
         assert!(
-            matches!(answer, super::SendAnswer::NoneReached(Ok(()))) && listing.is_some(),
+            matches!(answer, super::SendAnswer::NoneReached(Ok(()))) && matches!(sighting, super::Sighting::Listing(_)),
             "the walk's listing is beside the answer: {answered:?}: {answer:?}"
         );
         drop(stdin);
@@ -1755,7 +1755,7 @@ fn kill_by_identity_spares_a_stale_identity_and_kills_a_matching_one() {
 
 /// A member that exits between `kill_by_identity`'s identity check and its `TerminateProcess`
 /// is gone, not a failed kill: Windows refuses `TerminateProcess` on an exited process with
-/// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `NotAttempted` unconditionally.
+/// `ERROR_ACCESS_DENIED`. Mutant: the error arm warns and answers `Refused` unconditionally.
 #[cfg(windows)]
 #[skuld::test]
 fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
@@ -1788,7 +1788,7 @@ fn kill_by_identity_reports_a_member_that_exits_before_the_terminate_as_gone() {
 /// `hard_kill` stays complete.
 ///
 /// Mutant: a refusal is gone only once the process reads signalled, so this one warns and answers
-/// `NotAttempted`.
+/// `Refused`.
 #[cfg(windows)]
 #[skuld::test]
 fn kill_by_identity_reports_a_member_that_is_exiting_but_not_signalled_as_gone() {

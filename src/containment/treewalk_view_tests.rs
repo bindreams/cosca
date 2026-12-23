@@ -234,27 +234,46 @@ fn every_id_walk_from_a_root_whose_state_cannot_be_read_is_unassessable_and_sign
     }
 }
 
+/// The error of `answer`, which sent nothing: `Unassessable`, and below it an entry for `unread`, with the
+/// `EMFILE` that kept the walk from reading it.
+#[track_caller]
+pub(super) fn assert_sent_nothing_and_names_the_unread(answer: super::SendAnswer, unread: ProcessId) -> Error {
+    assert_eq!(answer.outcome(), crate::stop::SendOutcome::NotSent, "{answer:?}");
+    let err = answer
+        .into_tree_result()
+        .expect_err("the walk could not read a process");
+    assert!(matches!(err, Error::Unassessable { .. }), "{err:?}");
+    let entry = format!("pid {}: could not be assessed", unread.pid());
+    let mut below = err.failures_below();
+    below.retain(|failure| failure.to_string().contains(&entry));
+    let [named] = below[..] else {
+        panic!("one entry names the process: {err:?}");
+    };
+    assert_eq!(crate::error::first_os_code(named), Some(libc::EMFILE), "{named:?}");
+    err
+}
+
 /// A root whose exit has begun sends nothing, whether or not the walk could read every candidate: a
-/// signal to its zombie reaches no one, and `Ok` would say it reached the tree. The listing says all the
-/// same that the walk met a process it could not read. Mutants: a root that has begun to exit, with an
-/// unread candidate, is walked and signalled; the walk hands on no listing.
+/// signal to its zombie reaches no one, and `Ok` would say it reached the tree. The walk tells all the
+/// same that it met a process it could not read, and the answer names that process. Mutants: a root that has
+/// begun to exit, with an unread candidate, is walked and signalled; the walk tells of nothing; the answer
+/// drops what the walk could not read, or says that the walk found no process.
 #[skuld::test]
 fn terminate_over_an_exited_root_with_an_unreadable_candidate_sends_nothing() {
-    let (child, root, _, kernel) = root_with_an_unreadable_descendant();
+    let (child, root, descendant, kernel) = root_with_an_unreadable_descendant();
     let kernel = super::treewalk_exiting_tests::with_exiting_root(kernel, root);
 
-    let walked = super::terminate(
+    let (answer, sighting) = super::terminate(
         &kernel,
         root,
         &super::ByIdentity::new(&kernel, root),
         crate::containment::TreeStop::default(),
     );
 
-    let (super::SendAnswer::RootExited(_), Some(listing)) = walked else {
-        panic!("nothing is sent, and what the walk met is told: {walked:?}");
-    };
-    assert_eq!(listing.members, []);
-    assert!(listing.unread && !listing.root_ran, "{listing:?}");
+    assert!(matches!(sighting, super::Sighting::ProcessUnread), "{sighting:?}");
+    let err = assert_sent_nothing_and_names_the_unread(answer, descendant);
+    assert!(err.to_string().contains("has exited"), "{err}");
+    assert!(!err.to_string().contains("finds none"), "the walk met one: {err}");
     release(child);
 }
 
@@ -432,7 +451,7 @@ fn kill_by_identity_spares_a_pid_the_kernel_cannot_read_or_shows_as_another_proc
         id,
         crate::signal::Sig::Graceful(crate::signal::Signal::Term),
     );
-    assert!(matches!(outcome, super::KillOutcome::NotAttempted(_)), "{outcome:?}");
+    assert!(matches!(outcome, super::KillOutcome::NotOpened(_)), "{outcome:?}");
     let new_owner = FakeKernel::over(&HostKernel)
         .live_without_pidfs(pid, pidfd_of(pid))
         .on_read(&format!("{pid}/stat"), Ok(&stat_of_a_new_owner(pid)));
@@ -457,8 +476,8 @@ fn kill_by_identity_spares_a_pidfs_pid_the_kernel_cannot_open_or_shows_as_anothe
     let refusing = FakeKernel::over(&HostKernel).on_pidfd_open(pid, Err(rustix::io::Errno::MFILE));
     // The reason is the refusal's own, so an error built from it names the process and why.
     let outcome = super::kill_by_identity(&refusing, id, crate::signal::Sig::Graceful(crate::signal::Signal::Term));
-    let super::KillOutcome::NotAttempted(why) = outcome else {
-        panic!("expected NotAttempted, got {outcome:?}");
+    let super::KillOutcome::NotOpened(why) = outcome else {
+        panic!("expected NotOpened, got {outcome:?}");
     };
     // An identity that could not be read is `Unassessable`, with the refusal as its source, and
     // the failed call is named.
@@ -838,9 +857,11 @@ fn a_complete_kill_after_one_that_met_a_process_unread_is_unassessable() {
 }
 
 /// A member a `SIGTERM` walk read, whose pidfd the kill's walk is refused, against a settlement that can
-/// open it again and one that cannot: killed, it is not named as not killed; not killed, it is named once.
+/// open it again and one that cannot: killed, it is not named as not killed; not killed, it is named once, for
+/// its kill's own cause, with what the walk could not read, and why, beside it.
 ///
-/// Mutant: the held member and the process the walk met are not matched.
+/// Mutants: the held member and the process the walk met are not matched; the walk's entry is dropped once an
+/// earlier member is left.
 #[skuld::test]
 fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
     use crate::containment::{Mechanism, Tree};
@@ -851,28 +872,34 @@ fn a_held_member_the_kills_walk_could_not_open_is_one_process_of_the_answer() {
         let settling = if opens_again {
             FakeKernel::over(&HostKernel)
         } else {
-            FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE))
+            FakeKernel::over(&HostKernel).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::NFILE))
         };
         let tree = Tree::contained(Mechanism::Walk(super::Walker::over(root, settling)));
-        tree.hold_walked(crate::test_child::over_fake::whole_listing(vec![descendant]), None);
+        tree.hold_walked(
+            super::Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![descendant])),
+            None,
+        );
 
         let settled = tree.settle(super::hard_kill(&kernel, root, &owner).outcome());
 
         let answer = settled.answer.expect_err("what the walk met was never looked below");
-        assert_eq!(
-            crate::error::first_os_code(&answer),
-            Some(libc::EMFILE),
-            "opens again: {opens_again}: {answer:?}"
-        );
         if opens_again {
             assert_eq!(settled.killed_again, [descendant]);
             assert!(matches!(answer, Error::Unassessable { .. }), "{answer:?}");
+            assert_eq!(crate::error::first_os_code(&answer), Some(libc::EMFILE), "{answer:?}");
         } else {
             assert_eq!(settled.killed_again, []);
-            let Error::MembersLeft { members, .. } = &answer else {
+            let Error::MembersLeft { members, others } = &answer else {
                 panic!("the member was not killed: {answer:?}");
             };
             assert_eq!(members.iter().count(), 1, "{members:?}");
+            assert_eq!(crate::error::first_os_code(&answer), Some(libc::ENFILE), "{answer:?}");
+            let beside = others.as_deref().expect("the walk's entry");
+            assert!(
+                matches!(beside, Error::Unassessable { detail, .. } if detail.contains(&format!("pid {}", descendant.pid()))),
+                "{beside:?}"
+            );
+            assert_eq!(crate::error::first_os_code(beside), Some(libc::EMFILE), "{beside:?}");
             assert_not_killed(Err(answer), descendant.pid(), &["identity could not be read"]);
         }
         release(child);
@@ -924,7 +951,7 @@ fn a_member_that_could_not_be_opened_for_its_signal_is_listed_as_read() {
         crate::containment::TreeStop::default(),
     );
 
-    let (super::SendAnswer::Sent(Err(unsent)), Some(listing)) = walked else {
+    let (super::SendAnswer::Sent(Err(unsent)), super::Sighting::Listing(listing)) = walked else {
         panic!("the root was signalled and the descendant was not");
     };
     assert_eq!(unsent.failures_below().len(), 1, "{unsent:?}");
@@ -1011,8 +1038,8 @@ fn a_failed_pidfd_call_is_the_same_error_at_the_kill_and_at_the_walk() {
         let (_, cause) = ProcessId::of_with(&kernel, PID);
         let walk = crate::identity::unqueryable(&format!("pid {PID}"), cause);
         let outcome = super::kill_by_identity(&kernel, id, crate::signal::Sig::Graceful(crate::signal::Signal::Term));
-        let super::KillOutcome::NotAttempted(kill) = outcome else {
-            panic!("{row}: expected NotAttempted, got {outcome:?}");
+        let super::KillOutcome::NotOpened(kill) = outcome else {
+            panic!("{row}: expected NotOpened, got {outcome:?}");
         };
         assert_eq!(format!("{kill:?}"), format!("{walk:?}"), "{row}");
         match (errno, &kill) {
@@ -1031,8 +1058,8 @@ fn a_failed_pidfd_call_is_the_same_error_at_the_kill_and_at_the_walk() {
 /// refusal. Mutant: "a finished open error is the kill's own error".
 #[track_caller]
 fn assert_unproved(row: &str, outcome: super::KillOutcome, pid: u32) {
-    let super::KillOutcome::NotAttempted(Error::Unassessable { detail, source }) = outcome else {
-        panic!("{row}: expected NotAttempted(Unassessable), got {outcome:?}");
+    let super::KillOutcome::NotOpened(Error::Unassessable { detail, source }) = outcome else {
+        panic!("{row}: expected NotOpened(Unassessable), got {outcome:?}");
     };
     assert!(
         detail.contains(&format!("pid {pid}")) && detail.contains("its pidfd could not be proved to name it"),
@@ -1092,8 +1119,8 @@ fn a_failed_inode_read_is_named_by_the_kill() {
             .on_pidfs_ino(PID, Err(errno));
         let id = ProcessId::from_parts_for_test(PID, Key::Pidfs(100));
         let outcome = super::kill_by_identity(&kernel, id, crate::signal::Sig::Graceful(crate::signal::Signal::Term));
-        let super::KillOutcome::NotAttempted(Error::Unassessable { detail, source }) = outcome else {
-            panic!("{errno}: expected NotAttempted(Unassessable), got {outcome:?}");
+        let super::KillOutcome::NotOpened(Error::Unassessable { detail, source }) = outcome else {
+            panic!("{errno}: expected NotOpened(Unassessable), got {outcome:?}");
         };
         assert!(
             detail.contains("pidfs_ino") && !detail.contains("pidfd_open"),

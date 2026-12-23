@@ -50,15 +50,21 @@ fn look(kernel: &FakeKernel) -> Look {
     look_at(kernel).expect("the question is answered")
 }
 
-/// [`look`], with the error that ends the question.
+/// [`look`], with the error that ends the question, which is the failure's only report.
+///
+/// Mutant: the scan warns of the failure or the refusal it returns.
 fn look_at(kernel: &FakeKernel) -> Result<Look, Error> {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let question = Question {
         kernel,
         dir: HostKernel.open_proc().expect("/proc opens"),
         pids: Vec::new(),
         target: target(),
     };
-    question.look(PID)
+    let looked = question.look(PID);
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    looked
 }
 
 /// [`process`] whose checked `/proc` reads `self/stat`, so that an `EPERM` is `hidepid`'s.
@@ -902,12 +908,17 @@ fn the_kernel_shows_that_a_process_has_ended() {
 
 // The question =====
 
-/// Mutant: a `/proc` that cannot be read is a host without processes.
+/// Mutants: a `/proc` that cannot be read is a host without processes; the scan warns of the failure it
+/// returns.
 #[skuld::test]
 fn a_proc_that_cannot_be_read_fails_the_question() {
+    crate::log_capture::install();
     let ask = |kernel: FakeKernel| {
         let file = tempfile::NamedTempFile::new().expect("a temporary file");
-        of_with(&kernel, file.path()).expect_err("nothing was looked at")
+        let mark = crate::log_capture::mark();
+        let failed = of_with(&kernel, file.path()).expect_err("nothing was looked at");
+        assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+        failed
     };
     let host = || FakeKernel::over(&HostKernel);
 

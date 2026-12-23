@@ -138,8 +138,7 @@ impl Process {
     /// Best-effort graceful (`SIGTERM`) identity-walk sweep. Unix only; Windows returns
     /// `Unsupported` (see [`Process::terminate_tree`](crate::Process::terminate_tree)).
     /// A failure is a [`StopError`](crate::stop::StopError) saying how the send went, as for the sync call.
-    /// As for the sync call, a process that refused the signal is an error, and `Ok` does not say a signal
-    /// reached a process.
+    /// Errors, and what `Ok` says, are the sync call's.
     pub fn terminate_tree(&self) -> Result<(), crate::stop::StopError> {
         self.inner.terminate_tree()
     }

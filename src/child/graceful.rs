@@ -437,14 +437,12 @@ impl Child {
     /// `SIGTERM` walk, is not seen. A [`kill_tree`](Child::kill_tree) from another thread after the root's
     /// exit ends the members before the grace is over, and is itself
     /// [`Error::Unassessable`](crate::error::Error::Unassessable): it listed nothing while the root ran. This
-    /// call did, and its answer is the tree's: the root's status once every member is gone. A walk that met
-    /// a process it could not read
-    /// lists the tree whole for nobody: its members are still killed by identity, but the call is
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable), with the `SIGTERM`'s error naming that
-    /// process below it, whether or not the root outlived the grace and whatever the sweep found. A root
-    /// already exited before the
-    /// call sends nothing and answers as `kill_tree` does. A root that outlives the grace is walked
-    /// and killed as usual, and the members reparented meanwhile are killed by identity too. A sweep
+    /// call did, and its answer is the tree's: the root's status once every member is gone. After a walk that
+    /// met a process it could not read, the members are still killed by identity, but the call is never `Ok`:
+    /// it is the sweep's own error, or [`Error::Unassessable`](crate::error::Error::Unassessable) when the
+    /// sweep left nothing else, with the `SIGTERM`'s error naming that process below it. A root already
+    /// exited before the call sends nothing and answers as `kill_tree` does. A root that outlives the grace is
+    /// walked and killed as usual, and the members reparented meanwhile are killed by identity too. A sweep
     /// whose walk cannot be made (the process table cannot be read) kills nothing of its own, the root
     /// included: the call is that walk's error. While the handle sees the root running, the members the
     /// `SIGTERM` walk listed, and any other it holds, are kept for the retry (a later `kill_tree`, or

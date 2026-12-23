@@ -209,7 +209,9 @@ impl Child {
     ///
     /// Dropping this future mid-grace cancels the exit watch (on all platforms) and performs no
     /// further signalling — the
-    /// child stays owned, and `Drop`'s teardown still applies.
+    /// child stays owned, and `Drop`'s teardown still applies. A failed graceful signal then
+    /// goes unreported; to bound the call and keep its answer, use
+    /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout).
     ///
     /// A watch failure never skips the sweep and reap. A sweep error is the call's error over it
     /// — and over a graceful root exit (survivors may remain) — and so is a reap

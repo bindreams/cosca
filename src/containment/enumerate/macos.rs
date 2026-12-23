@@ -14,9 +14,10 @@
 //!   the edges it could read.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use crate::error::Error;
-use crate::identity::{Kernel, RawPid, Resolved};
+use crate::error::{Error, Failures};
+use crate::identity::{Kernel, RawPid, Resolved, UnknownCause};
 
 /// How many denied pids to name in a snapshot's log line — enough to start a debugging
 /// session from, not so many that a snapshot with hundreds of denials floods the log.
@@ -25,8 +26,8 @@ const DENIED_SAMPLE_CAP: usize = 5;
 /// Read the parent pid of `pid` via `identity::macos_ppid_of`. The tri-state is forwarded whole,
 /// not collapsed to `Option`: [`join_edges`] needs to tell a genuine absence (`Gone` — the pid
 /// exited, a legitimate exclusion) apart from a refused query (`Unknown` — a persistent sandbox
-/// refusal, a real gap in the ppid-walk channel, not a legitimate one).
-fn ppid_of(kernel: &dyn Kernel, pid: libc::c_int) -> Resolved<RawPid> {
+/// refusal, a real gap in the ppid-walk channel, not a legitimate one), and why it was refused.
+fn ppid_of(kernel: &dyn Kernel, pid: libc::c_int) -> (Resolved<RawPid>, UnknownCause) {
     crate::identity::macos_ppid_of(kernel, pid as RawPid)
 }
 
@@ -45,42 +46,56 @@ fn listing_or_empty(listing: std::io::Result<Listing>) -> Listing {
     })
 }
 
-/// Push `pid` onto `sample` unless it is already at [`DENIED_SAMPLE_CAP`]. Factored out of
-/// [`join_edges`] so the cap is unit-testable on its own.
-fn push_denied_sample(sample: &mut Vec<libc::c_int>, pid: libc::c_int) {
-    if sample.len() < DENIED_SAMPLE_CAP {
-        sample.push(pid);
+/// The `(pid, ppid)` edges a join read, and the reads it was denied.
+#[derive(Debug, Default)]
+struct Joined {
+    edges: Vec<(RawPid, RawPid)>,
+    denied: Denied,
+}
+
+/// The pids whose ppid read was denied.
+#[derive(Debug, Default)]
+struct Denied {
+    count: usize,
+    /// The first [`DENIED_SAMPLE_CAP`] of them.
+    sample: Vec<libc::c_int>,
+    /// The failed read of each pid in `sample`, naming it.
+    failed: Vec<Arc<Error>>,
+}
+
+impl Denied {
+    fn push(&mut self, pid: libc::c_int, cause: UnknownCause) {
+        self.count += 1;
+        if self.sample.len() < DENIED_SAMPLE_CAP {
+            self.sample.push(pid);
+            self.failed
+                .extend(cause.into_error(&format!("pid {pid}")).map(Arc::new));
+        }
+    }
+
+    /// The failed reads of the sampled pids, as one cause.
+    fn into_cause(self) -> Option<Arc<Error>> {
+        Failures::collect(self.failed).map(Failures::into_cause)
     }
 }
 
-/// The edges, the denied-read count, and a sample of the denied pids.
-type Joined = (Vec<(RawPid, RawPid)>, usize, Vec<libc::c_int>);
-
-/// Join pids to `(pid, ppid)` edges, filtering non-positive pids first, reading each parent through
-/// `kernel`.
+/// Join pids to `(pid, ppid)` edges into `joined`, filtering non-positive pids first, reading each parent
+/// through `kernel`.
 ///
-/// Returns the edges, how many pids the OS DENIED a ppid read for, and a bounded sample of the
-/// denied pids for logging. A `Gone` pid is a legitimate exclusion, since it simply exited, and is
-/// not counted; only `Unknown` is, since that subtree is a real gap in the ppid-walk channel:
+/// A `Gone` pid is a legitimate exclusion, since it simply exited, and is not counted in
+/// [`Joined::denied`]; only `Unknown` is, since that subtree is a real gap in the ppid-walk channel:
 /// [`process_parents`] fails on it, [`snapshot`] returns the count.
-fn join_edges(kernel: &dyn Kernel, pids: &[libc::c_int]) -> Joined {
-    let mut edges = Vec::with_capacity(pids.len());
-    let mut denied = 0usize;
-    let mut sample = Vec::new();
+fn join_edges(kernel: &dyn Kernel, pids: &[libc::c_int], joined: &mut Joined) {
     for &pid in pids {
         if pid <= 0 {
             continue; // pid 0 is the kernel process, not a real ppid edge
         }
         match ppid_of(kernel, pid) {
-            Resolved::Found(ppid) => edges.push((pid as RawPid, ppid)),
-            Resolved::Gone => {}
-            Resolved::Unknown => {
-                denied += 1;
-                push_denied_sample(&mut sample, pid);
-            }
+            (Resolved::Found(ppid), _) => joined.edges.push((pid as RawPid, ppid)),
+            (Resolved::Gone, _) => {}
+            (Resolved::Unknown, cause) => joined.denied.push(pid, cause),
         }
     }
-    (edges, denied, sample)
 }
 
 /// The kernel's pids and their edges, and the same of each parent that a listed process names and the list
@@ -90,60 +105,60 @@ fn join_edges(kernel: &dyn Kernel, pids: &[libc::c_int]) -> Joined {
 /// could hand over the children that the first edges still name.
 fn listing(kernel: &dyn Kernel) -> std::io::Result<Listing> {
     let mut pids = kernel.pids()?;
-    let (mut edges, mut denied, mut sample) = join_edges(kernel, &pids);
+    let mut joined = Joined::default();
+    join_edges(kernel, &pids, &mut joined);
     let mut listed: HashSet<libc::c_int> = pids.iter().copied().collect();
     // Each round adds the parents the last one named; each pid is added once.
     loop {
-        let absent: Vec<libc::c_int> = edges
+        let absent: Vec<libc::c_int> = joined
+            .edges
             .iter()
             .map(|&(_, ppid)| ppid as libc::c_int)
             .filter(|&ppid| listed.insert(ppid))
             .collect();
         if absent.is_empty() {
-            return Ok((pids, (edges, denied, sample)));
+            return Ok((pids, joined));
         }
         log::debug!("the pid list lacks {absent:?}, parents of listed processes; reading them by pid");
-        let (more, more_denied, more_sample) = join_edges(kernel, &absent);
-        edges.extend(more);
-        denied += more_denied;
-        for pid in more_sample {
-            push_denied_sample(&mut sample, pid);
-        }
+        join_edges(kernel, &absent, &mut joined);
         pids.extend(absent);
     }
 }
 
 /// [`Error::Unassessable`] naming the `proc_listallpids` failure when no pid list can be taken,
-/// or the count and a sample of the pids denied a ppid read: each leaves its subtree out of the
-/// edges, and a walk over them would skip it. [`snapshot`] applies its own policy to the same denial.
-/// The pids are listed, and each parent read, through `kernel`.
+/// or the count and a sample of the pids denied a ppid read, with the sample's failed reads as its
+/// source: each denied pid leaves its subtree out of the edges, and a walk over them would skip it.
+/// [`snapshot`] applies its own policy to the same denial. The pids are listed, and each parent read,
+/// through `kernel`.
 pub(crate) fn process_parents(kernel: &dyn Kernel) -> Result<Vec<(RawPid, RawPid)>, Error> {
-    let (raw, (edges, denied, sample)) = listing(kernel).map_err(|e| {
-        let error = Error::Unassessable {
-            detail: "the process snapshot could not be taken: proc_listallpids failed".to_owned(),
-            source: Some(Error::io_cause(e)),
-        };
-        log::warn!("enumerate::process_parents: {}", crate::error::Report(&error));
-        error
+    let (raw, Joined { edges, denied }) = listing(kernel).map_err(|e| Error::Unassessable {
+        detail: "the process snapshot could not be taken: proc_listallpids failed".to_owned(),
+        source: Some(Error::io_cause(e)),
     })?;
-    if denied > 0 {
+    if denied.count > 0 {
         let detail = format!(
-            "the process snapshot could not be taken: {denied} of {} pids denied a ppid read, so their \
-             subtrees are missing from it; sample: {sample:?}",
-            raw.len()
+            "the process snapshot could not be taken: {} of {} pids denied a ppid read, so their \
+             subtrees are missing from it; sample: {:?}",
+            denied.count,
+            raw.len(),
+            denied.sample
         );
-        log::warn!("enumerate::process_parents: {detail}");
-        return Err(Error::Unassessable { detail, source: None });
+        return Err(Error::Unassessable {
+            detail,
+            source: denied.into_cause(),
+        });
     }
     Ok(edges)
 }
 
 /// One `debug` line per snapshot, not per denied pid.
-fn log_denied(denied: usize, total: usize, sample: &[libc::c_int]) {
-    if denied > 0 {
+fn log_denied(denied: Denied, total: usize) {
+    let (count, sample) = (denied.count, denied.sample.clone());
+    if let Some(cause) = denied.into_cause() {
         log::debug!(
-            "containment snapshot: {denied} of {total} pids denied a ppid read; their subtrees are \
-             invisible to the ppid-walk channel this round; sample: {sample:?}"
+            "containment snapshot: {count} of {total} pids denied a ppid read; their subtrees are \
+             invisible to the ppid-walk channel this round; sample: {sample:?}: {report}",
+            report = crate::error::Report(&*cause)
         );
     }
 }
@@ -159,10 +174,11 @@ fn log_denied(denied: usize, total: usize, sample: &[libc::c_int]) {
 /// legitimate absence like a pid that simply exited. `snapshot` logs the count (at `debug`) and
 /// returns it; `Marker::sweep` folds a nonzero count into its `incomplete`.
 pub(crate) fn snapshot(kernel: &dyn Kernel) -> (Vec<RawPid>, Vec<(RawPid, RawPid)>, usize) {
-    let (raw, (edges, denied, sample)) = listing_or_empty(listing(kernel));
-    log_denied(denied, raw.len(), &sample);
+    let (raw, Joined { edges, denied }) = listing_or_empty(listing(kernel));
+    let denied_count = denied.count;
+    log_denied(denied, raw.len());
     let pids = raw.into_iter().filter(|&p| p > 0).map(|p| p as RawPid).collect();
-    (pids, edges, denied)
+    (pids, edges, denied_count)
 }
 
 #[cfg(test)]

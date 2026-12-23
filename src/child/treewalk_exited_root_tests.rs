@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::containment::treewalk::Sighting;
 use crate::error::Error;
 use crate::identity::{FakeKernel, HostKernel, Liveness, ProcessId};
 use crate::test_child::{wait_until_zombie, TERM_SURVIVOR_TREE_ARGV};
@@ -472,9 +473,10 @@ fn a_retry_after_an_unwalked_kill_tree_over_a_running_root_reaches_what_a_held_m
         panic!("the root has one child, the subshell");
     };
     let leaf = *survivors.iter().find(|member| **member != subshell).expect("the leaf");
-    child
-        .tree
-        .hold_walked(crate::test_child::over_fake::whole_listing(vec![subshell]), None);
+    child.tree.hold_walked(
+        Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![subshell])),
+        None,
+    );
 
     let unreadable = kernel.state_every_pid_read("stat", Err(libc::EIO));
     let err = child.kill_tree().expect_err("no walk was made");
@@ -535,7 +537,7 @@ fn kill_tree_after_a_sigterm_walk_that_met_a_process_unread_kills_the_tree_and_i
     let (child, stdin, members) = survivor_tree();
     child
         .tree
-        .hold_walked(crate::test_child::over_fake::unread_listing(), None);
+        .hold_walked(Sighting::Listing(crate::test_child::over_fake::unread_listing()), None);
 
     let err = child
         .kill_tree()
@@ -551,6 +553,59 @@ fn kill_tree_after_a_sigterm_walk_that_met_a_process_unread_kills_the_tree_and_i
     let warns = drop_warns(child);
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(warns[0].contains("met a process that it could not read"), "{warns:?}");
+    drop(stdin);
+}
+
+/// A `graceful_shutdown_tree` whose `SIGTERM` walk cannot be made ends with the walk's failure, which is its
+/// one report: no member was asked to exit, and none is killed.
+///
+/// Mutants: the call goes on to its sweep and drops the failure; the scan warns of the failure too.
+#[skuld::test]
+fn a_graceful_shutdown_tree_whose_walk_cannot_be_made_answers_the_walks_failure() {
+    crate::log_capture::install();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, stdin, members) = survivor_tree_over(&kernel);
+    kernel.state_pids(Err(libc::EIO));
+    let mark = crate::log_capture::mark();
+
+    let err = child
+        .graceful_shutdown_tree(Duration::ZERO)
+        .expect_err("the SIGTERM walk was not made");
+
+    assert_eq!(crate::log_capture::warns_since(mark, ""), Vec::<String>::new());
+    assert_no_walk_was_made(&err);
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::EIO), "{err:?}");
+    for member in &members {
+        assert_eq!(member.is_alive(), Liveness::Alive, "{member:?} was sent nothing");
+    }
+    // No walk can be made through this kernel, so the members are ended by the close of the stdin they read.
+    drop(stdin);
+    child.wait().expect("reap the root");
+}
+
+/// The drop of a child whose walk could not be made returns no error, so it says the walk's failure: one
+/// `warn`, with the OS error.
+///
+/// Mutants: the scan warns of the failure too; the drop leaves it out.
+#[skuld::test]
+fn dropping_a_child_whose_walk_cannot_be_made_warns_once_with_the_walks_failure() {
+    crate::log_capture::install();
+    let kernel = Arc::new(FakeKernel::over(&HostKernel));
+    let (child, stdin, _members) = survivor_tree_over(&kernel);
+    kernel.state_pids(Err(libc::EIO));
+    let mark = crate::log_capture::mark();
+
+    drop(child);
+
+    let warns = crate::log_capture::warns_since(mark, "");
+    let os_error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    assert!(
+        matches!(warns.as_slice(), [warn] if warn.starts_with(DROP_WARN)
+            && warn.contains("/proc could not be listed")
+            && warn.contains(&os_error)),
+        "{warns:?}"
+    );
+    // The drop reaches only the root, so its descendants end on their own once the stdin they read closes.
     drop(stdin);
 }
 

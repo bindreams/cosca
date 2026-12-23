@@ -167,7 +167,7 @@ fn graceful_status_of_reap(
     seen: RootSeen,
     outcome: Result<ChildWaitOutcome, Error>,
 ) -> Result<ExitStatus, Error> {
-    use crate::child::lifecycle::{echild, unbounded_status, Orphaned};
+    use crate::child::lifecycle::{echild, unbounded_status};
 
     match outcome? {
         ChildWaitOutcome::DeadlinePassed => {
@@ -201,7 +201,7 @@ fn graceful_status_of_reap(
                 source: Some(std::sync::Arc::new(Error::Io(echild()))),
             })
         }
-        reaped => unbounded_status(Some(pid), reaped, Orphaned::Quiet),
+        reaped => unbounded_status(Some(pid), reaped),
     }
 }
 

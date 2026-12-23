@@ -179,10 +179,3 @@ impl Refusal {
         }
     }
 }
-
-/// `error`, what a [`Refusal`] ended the scan `caller` with, logged at `warn` and handed back. The
-/// one place such a refusal is warned about, where it is met: its caller does not log it again.
-pub(crate) fn warn_refused<E: std::error::Error + 'static>(caller: &str, error: E) -> E {
-    log::warn!("{caller}: {report}", report = crate::error::Report(&error));
-    error
-}

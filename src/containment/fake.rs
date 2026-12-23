@@ -14,7 +14,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
-use crate::containment::treewalk::{Left, Listing};
+use crate::containment::treewalk::{Left, Sighting};
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
 
@@ -365,12 +365,7 @@ impl Contains for FakeContains {
         }
     }
 
-    fn send_terminate(
-        &self,
-        _pid: u32,
-        _root: Option<&dyn Root>,
-        how: TreeStop,
-    ) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         self.record("terminate");
         let stated = self
             .terminate_answers
@@ -388,7 +383,7 @@ impl Contains for FakeContains {
                 earlier,
             }
         });
-        (sent, None)
+        (sent, Sighting::Nothing)
     }
 
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),

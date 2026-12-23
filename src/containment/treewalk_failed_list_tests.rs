@@ -22,7 +22,7 @@ fn assert_names_the_list(kernel: &FakeKernel, result: Result<(), Error>, what: &
 }
 
 /// Mutants: "the walk reads an empty snapshot for a failed one" (`Ok`); "terminate the root, then
-/// return the error".
+/// return the error"; "the snapshot warns of the failure the error holds".
 #[skuld::test]
 fn every_walk_over_a_failed_list_errors_and_terminates_nothing() {
     type Walk = fn(&dyn Kernel, &crate::Process) -> Result<(), Error>;
@@ -39,21 +39,79 @@ fn every_walk_over_a_failed_list_errors_and_terminates_nothing() {
         let (child, id) = live_member();
         let process = open_live(id);
         let kernel = refusing_the_process_list();
+        crate::log_capture::install();
+        let mark = crate::log_capture::mark();
         let result = walk(&kernel, &process);
         assert_names_the_list(&kernel, result, name);
+        assert_eq!(
+            crate::log_capture::warns_since(mark, ""),
+            Vec::<String>::new(),
+            "{name}"
+        );
         release(child);
     }
 }
 
-/// Mutant: "`children` maps the snapshot's error to `Ok(vec![])`".
+/// Mutants: "`children` maps the snapshot's error to `Ok(vec![])`"; "the snapshot warns of the failure
+/// the error holds".
 #[skuld::test]
 fn children_over_a_failed_list_are_unassessable() {
+    crate::log_capture::install();
     let me = ProcessId::current();
     for (name, recursive) in [("children(No)", Recursive::No), ("children(Yes)", Recursive::Yes)] {
         let kernel = refusing_the_process_list();
+        let mark = crate::log_capture::mark();
         let result = me.children_with(&kernel, recursive).map(|_| ());
         assert_names_the_list(&kernel, result, name);
+        assert_eq!(
+            crate::log_capture::warns_since(mark, ""),
+            Vec::<String>::new(),
+            "{name}"
+        );
     }
+}
+
+/// The drop of a `TreeWalk` child returns no error, so it says what its walk met: one `warn`, with the
+/// list's own failure. The drop's kill of the root is a stated `terminate` that ends nothing, and the root
+/// exits by its closed stdin.
+///
+/// Mutants: the snapshot warns too; the drop leaves the failure out.
+#[skuld::test]
+fn a_drop_over_a_failed_list_warns_once_with_the_lists_failure() {
+    use std::sync::Arc;
+
+    use crate::identity::Key;
+
+    crate::log_capture::install();
+    let refused = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32);
+    let said = refused.to_string();
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_creation_token(Ok(Key::from_raw(1)))
+            .on_processes(Err(refused))
+            .on_terminate(Ok(())),
+    );
+    let (stdin, writer) = crate::test_child::held_writer_stdin();
+    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
+    cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
+    // The raw backend: `CreateProcessW`, not std's spawn.
+    cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
+    cmd.stdin(stdin).expect("set stdin");
+    cmd.contain_with(crate::ContainMode::TreeWalk);
+    let child = crate::child::spawn::spawn_with(&mut cmd, Arc::clone(&kernel)).expect("spawn");
+    drop(writer);
+    let mark = crate::log_capture::mark();
+
+    drop(child);
+
+    assert!(kernel.all_rows_taken(), "the drop walked, then killed the root");
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert!(
+        matches!(warns.as_slice(), [warn] if warn.starts_with("Child::drop")
+            && warn.contains("the process list could not be read")
+            && warn.contains(&said)),
+        "{warns:?}"
+    );
 }
 
 /// A root that no longer holds its pid has no descendants: its pid's new owner's children are not

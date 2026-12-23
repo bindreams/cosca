@@ -932,8 +932,8 @@ fn a_tree_whose_members_could_not_all_be_named_is_a_failure_that_names_the_first
     }
 }
 
-/// A `WM_CLOSE` to a tree whose walk met a process it could not read leaves no later kill of that tree an
-/// `Ok`, whether or not the send reached a window.
+/// A `WM_CLOSE` to a tree whose walk met a process it could not read, and that found no window to ask, leaves
+/// no later kill of that tree an `Ok`.
 ///
 /// Mutant: the send's listing is not remembered.
 #[skuld::test]

@@ -535,6 +535,17 @@ impl FakeLeaf {
     }
 }
 
+/// Writes another party's freeze to `leaf`, and returns once every member is frozen.
+#[cfg(target_os = "linux")]
+pub(crate) fn freeze_as_another_party(leaf: &crate::containment::cgroup::CgroupLeaf) {
+    std::fs::write(leaf.path().join("cgroup.freeze"), "1").expect("freeze the leaf as another party");
+    let held = leaf.freeze().expect("hold the other party's freeze");
+    assert_eq!(
+        held.wait(None).expect("wait for frozen 1"),
+        crate::containment::FreezeOutcome::Frozen
+    );
+}
+
 /// Remove a real leaf once it drains: one the test's subject keeps, or whose removal the test stages. Blocks on the
 /// leaf's own drain watch.
 #[cfg(target_os = "linux")]

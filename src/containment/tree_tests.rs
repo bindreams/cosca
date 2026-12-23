@@ -173,7 +173,10 @@ fn a_held_member_only_an_earlier_kill_reached_is_killed() {
         crate::identity::HostKernel,
     )));
     tree.killed.record_reached(&[id]);
-    tree.hold_walked(crate::test_child::over_fake::whole_listing(vec![id]), None);
+    tree.hold_walked(
+        crate::containment::treewalk::Sighting::Listing(crate::test_child::over_fake::whole_listing(vec![id])),
+        None,
+    );
     let call = Call {
         walk: None,
         walk_follows: &|| false,
@@ -233,6 +236,7 @@ fn a_released_tree_keeps_its_kind() {
             }
             .into()],
             root: None,
+            process_unread: true,
         }))
     };
     walk.settle(left_running()).answer.expect_err("a member is running");
