@@ -3449,16 +3449,15 @@ fn an_unreported_child_fails_the_attach_in_every_mode() {
 }
 
 /// The failed attach of a `mode` root whose report the spawn could not read, with every group send refused:
-/// the group sends it made, and the failure.
+/// the group sends it made, what its leaf's `cgroup.kill` holds after it, and the failure.
 ///
 /// Asserts what holds in either mode. No containment is built on the child: the attach fails as a spawn that
-/// may have started, naming the leaf and keeping the read's errno as its source, and the leaf is killed
-/// through, since nothing proves it holds nothing of the child's. The kernel is stated to have
+/// may have started, naming the leaf and keeping the read's errno as its source. The kernel is stated to have
 /// `PIDFD_SIGNAL_PROCESS_GROUP`, so a group kill goes through the pidfd on any host.
 #[cfg(target_os = "linux")]
 fn fail_an_unreadable_attach(
     mode: crate::containment::ContainMode,
-) -> (Vec<crate::send_log::GroupStep>, super::AttachFailure) {
+) -> (Vec<crate::send_log::GroupStep>, Vec<u8>, super::AttachFailure) {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = occupied_leaf_for_test(dir.path(), "cosca-unknown-report-leaf");
 
@@ -3490,12 +3489,15 @@ fn fail_an_unreadable_attach(
         )
     );
     assert_eq!(crate::error::first_os_code(&failure.cause), Some(libc::EISDIR));
-    assert_eq!(
-        std::fs::read(leaf_path.join("cgroup.kill")).expect("read cgroup.kill"),
-        b"1",
-        "the leaf is killed through: nothing proves it holds nothing of the child's"
-    );
-    (steps, failure)
+    let kill = std::fs::read(leaf_path.join("cgroup.kill")).expect("read cgroup.kill");
+    (steps, kill, failure)
+}
+
+/// The OS code of each failure in the `cleanup` of `failure`, in order.
+#[cfg(target_os = "linux")]
+fn cleanup_codes(failure: &super::AttachFailure) -> Vec<Option<i32>> {
+    let failures = failure.cleanup.iter().flat_map(|failures| failures.iter());
+    failures.map(|e| crate::error::first_os_code(e.as_ref())).collect()
 }
 
 /// A `Strongest` child of unknown placement is in its leaf or never ran the program, so the leaf's kill is
@@ -3506,10 +3508,28 @@ fn fail_an_unreadable_attach(
 #[cfg(target_os = "linux")]
 #[skuld::test(labels = [crate::test_harness::CGROUP])]
 fn an_unreadable_report_under_strongest_kills_through_the_leaf_alone() {
-    let (steps, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::Strongest);
+    let (steps, kill, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::Strongest);
 
     assert_eq!(steps, [], "the child's process group is sent nothing");
+    assert_eq!(kill, b"1", "the leaf is killed through");
     assert!(failure.cleanup.is_none(), "{failure:?}");
+}
+
+/// The leaf's kill is the only one a `Strongest` attach makes, so when the kernel refuses it a descendant may
+/// still run, and the failure's `cleanup` says so. The refusal is final: the leaf's drop writes nothing. Only
+/// the first write is refused, so a second one would show in the file.
+///
+/// Mutants: the refused kill is dropped; the drop writes `cgroup.kill` again.
+#[cfg(target_os = "linux")]
+#[skuld::test(labels = [crate::test_harness::CGROUP])]
+fn an_unreadable_report_under_strongest_answers_with_the_leafs_refused_kill() {
+    let refused = crate::containment::cgroup::fault::fail_next_kill_write();
+    let (steps, kill, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::Strongest);
+    drop(refused);
+
+    assert_eq!(steps, [], "the child's process group is sent nothing");
+    assert_eq!(cleanup_codes(&failure), [Some(libc::EIO)], "{failure:?}");
+    assert_eq!(kill, b"", "the refused write is the only one");
 }
 
 /// A `BestEffort` child of unknown placement may have run the program outside its leaf, in its process
@@ -3520,7 +3540,7 @@ fn an_unreadable_report_under_strongest_kills_through_the_leaf_alone() {
 #[cfg(target_os = "linux")]
 #[skuld::test(labels = [crate::test_harness::CGROUP])]
 fn an_unreadable_report_under_best_effort_kills_through_the_leaf_and_the_group() {
-    let (steps, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::BestEffort);
+    let (steps, kill, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::BestEffort);
 
     assert_eq!(
         steps,
@@ -3530,16 +3550,28 @@ fn an_unreadable_report_under_best_effort_kills_through_the_leaf_and_the_group()
         )],
         "the child's process group is killed through its pidfd"
     );
-    let cleanup = failure
-        .cleanup
-        .as_ref()
-        .expect("the refused group kill is the cleanup's");
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert_eq!(kill, b"1", "the leaf is killed through");
+    assert_eq!(cleanup_codes(&failure), [Some(libc::EPERM)], "{failure:?}");
+}
+
+/// A `BestEffort` attach makes two kills, the group's and then the leaf's. When both are refused, both are in
+/// the failure's `cleanup`, in that order, and neither is made again.
+///
+/// Mutants: either refusal is dropped; the drop writes `cgroup.kill` again.
+#[cfg(target_os = "linux")]
+#[skuld::test(labels = [crate::test_harness::CGROUP])]
+fn an_unreadable_report_under_best_effort_answers_with_both_refused_kills() {
+    let refused = crate::containment::cgroup::fault::fail_next_kill_write();
+    let (steps, kill, failure) = fail_an_unreadable_attach(crate::containment::ContainMode::BestEffort);
+    drop(refused);
+
+    assert_eq!(steps.len(), 1, "the group is sent one kill: {steps:?}");
     assert_eq!(
-        crate::error::first_os_code(cleanup.first().as_ref()),
-        Some(libc::EPERM),
-        "{cleanup:?}"
+        cleanup_codes(&failure),
+        [Some(libc::EPERM), Some(libc::EIO)],
+        "{failure:?}"
     );
+    assert_eq!(kill, b"", "the refused write is the only one");
 }
 
 /// The process group is the containment of a child that may have run the program outside a leaf: one of a

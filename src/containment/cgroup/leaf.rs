@@ -385,8 +385,9 @@ pub(crate) struct CgroupLeaf {
     /// Whether the child may be in the leaf (it reported entering it, or the spawn could not read its
     /// report), recorded when the verdict is taken: the leaf is killed through unless it is false.
     pub(super) entered: bool,
-    /// Whether `entered` rests on an unreadable report rather than the child's own: the child may be
-    /// outside the leaf, in its process group, so the leaf is not its whole containment.
+    /// Whether `entered` rests on an unreadable report rather than the child's own. A `BestEffort` child
+    /// may then be outside the leaf, in its process group; a `Strongest` one is in the leaf or never ran
+    /// the program.
     pub(super) unproven: bool,
     /// The leaf's unified-hierarchy path, as `/proc/<pid>/cgroup` prints it. `None` for a leaf
     /// created outside the cgroup filesystem.
@@ -487,8 +488,9 @@ impl CgroupLeaf {
     }
 
     /// Whether the child reported entering this leaf, so that the leaf is its whole containment, once
-    /// the verdict is taken. `false` for a child whose report could not be read: it may be in its
-    /// process group instead.
+    /// the verdict is taken. `false` for a child whose report could not be read: under `BestEffort` it may
+    /// be in its process group instead. Under `Strongest` the leaf is its whole containment all the same,
+    /// which [`Prepared::group_is_containment`](crate::containment::Prepared::group_is_containment) adds.
     pub(crate) fn child_proven_in(&self) -> bool {
         debug_assert!(self.verdict.is_none(), "the verdict is not taken yet");
         self.entered && !self.unproven
