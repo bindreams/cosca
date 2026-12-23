@@ -154,7 +154,7 @@ fn windows_unprivileged_elevates_via_uac() {
 fn structural_posix_matrix_is_privilege_independent() {
     let cases: &[(Backend, Auth)] = &[
         (Backend::Doas, Auth::Askpass(PathBuf::from("/x"))),
-        (Backend::Doas, Auth::Stdin(crate::elevation::Secret::new("p"))),
+        (Backend::Doas, Auth::Stdin(crate::Secret::new("p"))),
         (Backend::Pkexec, Auth::Interactive),
         (Backend::Pkexec, Auth::NonInteractive),
         (Backend::Pkexec, Auth::Askpass(PathBuf::from("/x"))),
@@ -188,7 +188,7 @@ fn structural_windows_matrix_is_privilege_independent() {
         )));
         assert!(is_unsupported(win_host(elevated).plan(
             Privilege::Elevated,
-            facts(Backend::Auto, Auth::Stdin(crate::elevation::Secret::new("p")))
+            facts(Backend::Auto, Auth::Stdin(crate::Secret::new("p")))
         )));
     }
 }
@@ -245,7 +245,7 @@ fn auto_resolving_to_doas_rejects_stdin() {
         assert!(
             is_unsupported(h.plan(
                 Privilege::Elevated,
-                facts(Backend::Auto, Auth::Stdin(crate::elevation::Secret::new("p")))
+                facts(Backend::Auto, Auth::Stdin(crate::Secret::new("p")))
             )),
             "expected Unsupported for Auto+Stdin on a doas-only host (elevated={elevated})",
         );
@@ -333,7 +333,7 @@ fn an_elevated_caller_runs_as_is_where_the_front_is_unusable_and_one_that_is_not
         ] {
             let cause = matches!(sudo, FrontState::Unexamined(_)).then_some(40);
             for auth in [
-                Auth::Stdin(crate::elevation::Secret::new("p")),
+                Auth::Stdin(crate::Secret::new("p")),
                 Auth::Askpass("/usr/bin/ssh-askpass".into()),
                 Auth::Interactive,
                 Auth::NonInteractive,
@@ -451,7 +451,7 @@ const DOAS_OPEN: &str = "Auth::Stdin, Auth::Askpass and a forwarded .env() need 
 /// the auth and whether the request forwards a variable.
 fn sudo_needs() -> [(Auth, bool); 3] {
     [
-        (Auth::Stdin(crate::elevation::Secret::new("p")), false),
+        (Auth::Stdin(crate::Secret::new("p")), false),
         (Auth::Askpass("/usr/bin/ssh-askpass".into()), false),
         (Auth::NonInteractive, true),
     ]

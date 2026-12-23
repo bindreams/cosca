@@ -5,8 +5,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use zeroize::Zeroize;
-
 // Effect-layer submodules are crate-internal, matching the `containment` convention.
 // Pure and cross-tested, so it is compiled everywhere — but its only in-crate
 // caller is `posix.rs`, which is `cfg(unix)`. Off-unix every item is therefore
@@ -274,7 +272,7 @@ pub enum Auth {
     Interactive,
     NonInteractive,
     Askpass(PathBuf),
-    Stdin(Secret),
+    Stdin(crate::Secret),
     Gui,
 }
 
@@ -512,33 +510,6 @@ pub(crate) fn remap_derived_spawn_error(
             }
         }
         other => other,
-    }
-}
-
-/// A password supplied for [`Auth::Stdin`]. Zeroized on drop; its `Debug` is
-/// redacted so it never reaches a log line. `expose` is the only readout, used
-/// by the POSIX effect layer to feed `sudo -S`.
-#[derive(Clone)]
-pub struct Secret(Vec<u8>);
-
-impl Secret {
-    pub fn new(bytes: impl Into<Vec<u8>>) -> Secret {
-        Secret(bytes.into())
-    }
-    pub fn expose(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.zeroize();
     }
 }
 

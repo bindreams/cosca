@@ -12,11 +12,12 @@ use zeroize::Zeroize;
 use super::pkexec::{Pkexec, PkexecVersion};
 use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
-use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege, Secret};
+use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
 use crate::command::{Command, CommandInput, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
 use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio};
+use crate::Secret;
 
 /// A valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`, ASCII only. A name
 /// with a comma / `=` / non-ASCII byte has no lossless place in `--preserve-env`'s

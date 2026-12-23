@@ -94,7 +94,7 @@ fn posix_stdin_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
     let mut c = common::command(common::Console::Hidden);
     c.args(["whoami"])
         .elevation_backend(cosca::elevation::Backend::Sudo)
-        .elevation_auth(cosca::elevation::Auth::Stdin(cosca::elevation::Secret::new(pw)));
+        .elevation_auth(cosca::elevation::Auth::Stdin(cosca::Secret::new(pw)));
     let out = c.output().expect("stdin-auth elevated output");
     assert!(out.status.success(), "sudo -S whoami failed: {out:?}");
     assert_eq!(

@@ -297,7 +297,7 @@ fn command_without_elevate_is_disabled() {
 fn default_stdin_is_not_forced_when_auth_stdin_reserves_fd0() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args(["id"])
-        .elevation_auth(crate::elevation::Auth::Stdin(crate::elevation::Secret::new("pw")));
+        .elevation_auth(crate::elevation::Auth::Stdin(crate::Secret::new("pw")));
     c.apply_default_stdin(Stdio::null()).unwrap();
     assert!(
         c.fds().get(&Fd::STDIN).is_none(),

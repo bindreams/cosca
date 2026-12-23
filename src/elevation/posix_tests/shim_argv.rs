@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use super::super::{build_argv, build_shim_argv};
 use crate::elevation::shim::fixtures::shim_args;
 use crate::elevation::shim::protocol::ShimArgs;
-use crate::elevation::{Auth, Backend, Secret};
+use crate::elevation::{Auth, Backend};
 use crate::error::Error;
 use crate::role::{ELEVATION_SHIM, HELPER_ENV};
+use crate::Secret;
 
 const EXE: &str = "/opt/host/app";
 const FRONT: &str = "/usr/bin/front";

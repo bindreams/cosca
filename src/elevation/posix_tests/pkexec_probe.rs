@@ -5,8 +5,9 @@ use crate::elevation::elevation_tests::{facts, forwarding};
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::launches_pkexec;
 use crate::elevation::plan::{FrontState, Os, Transition};
-use crate::elevation::{Auth, Backend, Privilege, Secret};
+use crate::elevation::{Auth, Backend, Privilege};
 use crate::error::{ElevationErrorKind, Error};
+use crate::Secret;
 use std::path::{Path, PathBuf};
 
 /// An executable-mode `#!/bin/sh` script named `pkexec` holding `body`, in `dir`. Never exec'd

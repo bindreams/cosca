@@ -69,7 +69,7 @@ fn sudo_stdin_uses_dash_s() {
     let argv = build_argv(
         Backend::Sudo,
         OsStr::new("/usr/bin/sudo"),
-        &Auth::Stdin(crate::elevation::Secret::new("pw")),
+        &Auth::Stdin(crate::Secret::new("pw")),
         OsStr::new("id"),
         &[],
         &[],
@@ -302,7 +302,7 @@ mod rewrite_tests {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
-            .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
+            .elevation_auth(Auth::Stdin(crate::Secret::new("pw")));
         let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
         // Stdio::from_file(reader) resolves to ResolvedStdio::File(_).
         assert!(matches!(rw.derived.fds().get(&Fd::STDIN), Some(ResolvedStdio::File(_))));
@@ -322,7 +322,7 @@ mod rewrite_tests {
         let mut c = crate::test_child::command(Console::Hidden);
         c.args(["id"])
             .elevation_backend(Backend::Sudo)
-            .elevation_auth(Auth::Stdin(crate::elevation::Secret::new("pw")));
+            .elevation_auth(Auth::Stdin(crate::Secret::new("pw")));
         c.stdin(Stdio::pipe()).unwrap();
         assert!(matches!(
             rewrite_on(&mut c, &sudo_host()),
@@ -574,7 +574,7 @@ mod rewrite_tests {
         let (mut reader, writer) = std::io::pipe().unwrap();
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new("pw"),
+            secret: crate::Secret::new("pw"),
         };
         pp.write_after_spawn().expect("password delivered");
         let mut buf = Vec::new();
@@ -589,7 +589,7 @@ mod rewrite_tests {
         drop(reader);
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new("pw"),
+            secret: crate::Secret::new("pw"),
         };
         assert!(
             pp.write_after_spawn().is_ok(),
@@ -607,7 +607,7 @@ mod rewrite_tests {
         let secret_bytes = vec![b'x'; 1 << 20]; // 1 MiB, far exceeds the ~64 KiB pipe buffer
         let pp = PendingPassword {
             writer,
-            secret: crate::elevation::Secret::new(secret_bytes.clone()),
+            secret: crate::Secret::new(secret_bytes.clone()),
         };
         let drain = std::thread::spawn(move || {
             let mut buf = Vec::new();

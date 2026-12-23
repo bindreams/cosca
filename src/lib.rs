@@ -309,7 +309,7 @@ pub use containment::{ContainMode, Containment};
 #[doc(hidden)]
 #[cfg(unix)]
 pub use elevation::shim::{Gate, Inject, ShimTestHooks};
-pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege, Secret};
+pub use elevation::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, EnvSanitizer, Privilege};
 #[cfg(unix)]
 pub use signal::Signal;
 pub use stdio::{Fd, Stdio};
@@ -335,6 +335,9 @@ pub use child::{Child, SuspendMode, SuspendedChild, Suspension, Unreaped};
 mod pipe;
 pub use pipe::{PipeReader, PipeWriter};
 
+mod secret;
+pub use secret::Secret;
+
 // Lets files of `tests/common` that name `cosca::` (`locked.rs`, `raw_spawn.rs`) compile into the lib's tests.
 #[cfg(test)]
 extern crate self as cosca;
@@ -358,6 +361,9 @@ mod signal;
 
 #[cfg(test)]
 mod log_capture;
+
+#[cfg(test)]
+mod test_alloc;
 
 #[cfg(test)]
 mod graceful_hooks;

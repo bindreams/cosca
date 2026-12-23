@@ -6,9 +6,10 @@ use super::rewrite_tests::{derived_argv, macos_gui_host, rewrite_on};
 use crate::command::Command;
 use crate::elevation::pkexec::PkexecVersion;
 use crate::elevation::plan::{FrontState, Host};
-use crate::elevation::{ArgvRefusals, Auth, Backend, Secret};
+use crate::elevation::{ArgvRefusals, Auth, Backend};
 use crate::error::Error;
 use crate::test_child::Console;
+use crate::Secret;
 use crate::Stdio;
 
 /// Each backend a host can plan, as `(name, backend, auth, host, the words it refuses in)`.
