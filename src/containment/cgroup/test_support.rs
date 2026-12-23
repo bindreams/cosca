@@ -184,15 +184,12 @@ impl Drop for KillOnDrop {
             return;
         }
 
-        let reaped = loop {
-            match rustix::process::waitid(
+        let reaped = rustix::io::retry_on_intr(|| {
+            rustix::process::waitid(
                 rustix::process::WaitId::PidFd(pidfd.as_fd()),
                 rustix::process::WaitIdOptions::EXITED,
-            ) {
-                Err(rustix::io::Errno::INTR) => continue,
-                other => break other,
-            }
-        };
+            )
+        });
         if reaped.is_err() {
             if panicking {
                 _ = writeln!(std::io::stderr(), "KillOnDrop: waitid: {reaped:?}");
