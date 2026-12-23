@@ -309,7 +309,8 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // nothing, and the sweep follows at once.
     let own_walks = WalkToken::new();
     let stopped = signal_tree_cooperatively(&*w, &own_walks, grace, deadline).await;
-    // Whom the listing could not name, a walk of the action's sends may have read since.
+    // A member the listing could not name, a walk of the action's sends may have read since; a listing that failed
+    // whole, a complete walk makes up for.
     own_walks.drop_resolved(&mut listed.unnamed);
     let (term, earlier, walk, graced) = match stopped {
         SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),

@@ -263,6 +263,41 @@ fn graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root
     assert_eq!(drop_warns(child), Vec::<String>::new());
 }
 
+/// Has `child`, a `TreeWalk`, walk its tree through `kernel`, and stop by `between` and then the default action. The
+/// listing before the stop reads `stat`, a member's, once, for its table: `kernel` refuses to open that member. The
+/// stop's walk reads it again.
+fn stop_through(
+    child: &mut crate::Child,
+    kernel: &std::sync::Arc<crate::identity::FakeKernel<'static>>,
+    stat: String,
+    between: impl Fn() + Send + Sync + 'static,
+) {
+    use crate::containment::mechanism::Mechanism;
+
+    let kernel = std::sync::Arc::clone(kernel);
+    let root = child.id().expect("the root's identity");
+    let walker = crate::containment::treewalk::Walker::new(root, crate::identity::spawn_kernel(kernel.clone()));
+    child.tree = crate::containment::Tree::contained(Mechanism::Walk(walker));
+    child.proc.link_tree(child.tree.root_ended_record());
+    child.stop = crate::stop::StopAction::sync(move |target| {
+        assert_eq!(kernel.reads_of(&stat), 1, "the listing read the table once");
+        between();
+        crate::stop::default(target)?;
+        assert!(kernel.reads_of(&stat) > 1, "the stop walked the tree");
+        Ok(())
+    });
+}
+
+/// Kills `member`, a descendant of the test's child, and returns once it has exited: its children are reparented by
+/// then.
+fn end_member(member: ProcessId) {
+    let process = crate::Process::open(member)
+        .expect("open the member")
+        .expect("the member runs");
+    process.kill().expect("kill the member");
+    process.wait().expect("the member exits");
+}
+
 /// A member that the listing before the stop could not read (`EMFILE`), and that the call's own `SIGTERM` walk read
 /// and signalled, is waited for as any other. Nobody was left out of the wait, so the answer is the root's status.
 ///
@@ -270,7 +305,6 @@ fn graceful_shutdown_tree_waits_the_grace_for_a_member_that_exits_after_the_root
 #[skuld::test]
 fn graceful_shutdown_tree_is_ok_when_its_sigterm_walk_read_whom_its_listing_could_not() {
     use crate::child::front_cgroup_tests::pidfd_of;
-    use crate::containment::mechanism::Mechanism;
     use crate::identity::{FakeKernel, HostKernel};
 
     let (mut child, stdin, stdout) =
@@ -288,19 +322,7 @@ fn graceful_shutdown_tree_is_ok_when_its_sigterm_walk_read_whom_its_listing_coul
             .on_pidfd_open(leaf.pid(), Err(rustix::io::Errno::MFILE))
             .on_pidfd_open_after_reads(leaf.pid(), &stat, 2, Ok(pidfd_of(leaf.pid()))),
     );
-    let walker = crate::containment::treewalk::Walker::new(root, crate::identity::spawn_kernel(kernel.clone()));
-    child.tree = crate::containment::Tree::contained(Mechanism::Walk(walker));
-    child.proc.link_tree(child.tree.root_ended_record());
-    child.stop = crate::stop::StopAction::sync({
-        let kernel = std::sync::Arc::clone(&kernel);
-        let stat = stat.clone();
-        move |target| {
-            assert_eq!(kernel.reads_of(&stat), 1, "the listing read the table once");
-            crate::stop::default(target)?;
-            assert_eq!(kernel.reads_of(&stat), 2, "the walk read it once");
-            Ok(())
-        }
-    });
+    stop_through(&mut child, &kernel, stat, || {});
     let (after_term, _blocks) = crate::test_child::end_stdin_at_the_first_wait_past_the_root(child.pid(), stdin);
 
     let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
@@ -313,6 +335,74 @@ fn graceful_shutdown_tree_is_ok_when_its_sigterm_walk_read_whom_its_listing_coul
     );
     let status = answer.expect("the walk read everybody, and everybody exited in the grace");
     assert_eq!(status.code(), Some(0), "the root's own exit: {status:?}");
+}
+
+/// A member that the listing could not read, and whose parent exits before the call's `SIGTERM` walk, is out of the
+/// tree by then: the walk reads every candidate and never meets it. Nobody signals it, waits for it or kills it, and
+/// the call's error names it.
+///
+/// Mutant: a complete walk drops every failure of the listing (the call answers the root's status).
+#[skuld::test]
+fn graceful_shutdown_tree_names_a_member_its_listing_could_not_read_and_its_complete_walk_never_met() {
+    use crate::identity::{FakeKernel, HostKernel};
+
+    let (mut child, stdin, survivors) = survivor_tree();
+    let root = child.id().expect("the root's identity");
+    let [middle] = root.children(Recursive::No).expect("the root's child")[..] else {
+        panic!("the root has one child, the subshell");
+    };
+    let leaf = *survivors.iter().find(|member| **member != middle).expect("the leaf");
+    let kernel =
+        std::sync::Arc::new(FakeKernel::over(&HostKernel).on_pidfd_open(leaf.pid(), Err(rustix::io::Errno::MFILE)));
+    stop_through(&mut child, &kernel, format!("{}/stat", leaf.pid()), move || {
+        end_member(middle);
+    });
+
+    let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+    assert_eq!(leaf.is_alive(), Liveness::Alive, "nobody ended the leaf: {answer:?}");
+    let Err(Error::Unassessable { detail, .. }) = &answer else {
+        panic!("the call left the leaf running and does not say so: {answer:?}");
+    };
+    assert!(
+        detail.contains(&format!("pid {} ", leaf.pid())) && detail.contains("the grace did not wait for it"),
+        "{detail}"
+    );
+    drop(stdin);
+}
+
+/// A member that the listing could not read, and that the call's `SIGTERM` walk found exited and unreaped, has
+/// nothing left to wait for: the answer is the root's status.
+///
+/// Mutant: only a member that still runs is resolved (the call names one that has exited).
+#[skuld::test]
+fn graceful_shutdown_tree_is_ok_when_its_sigterm_walk_found_whom_its_listing_could_not_read_exited() {
+    use crate::child::front_cgroup_tests::pidfd_of;
+    use crate::identity::{FakeKernel, HostKernel};
+
+    // The member says `r` once the root is `cat`, which reaps nobody: a shell may reap it as it exits.
+    let (mut child, stdin, members) = tree_of(&[
+        "sh",
+        "-c",
+        "exec 3<&0; \
+         { until read -r name </proc/$$/comm && [ \"$name\" = cat ]; do :; done; echo r; exec cat <&3 3<&-; } & \
+         exec cat",
+    ]);
+    let [member] = members[..] else {
+        panic!("the root has one descendant: {members:?}");
+    };
+    let stat = format!("{}/stat", member.pid());
+    let kernel = std::sync::Arc::new(
+        FakeKernel::over(&HostKernel)
+            .on_pidfd_open(member.pid(), Err(rustix::io::Errno::MFILE))
+            .on_pidfd_open_after_reads(member.pid(), &stat, 2, Ok(pidfd_of(member.pid()))),
+    );
+    stop_through(&mut child, &kernel, stat, move || end_member(member));
+
+    let answer = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+    assert_sigtermed(answer.expect("the walk found the member exited"));
+    drop(stdin);
 }
 
 /// The members are listed before the stop action runs: an action that ends the root by a signal of its own,

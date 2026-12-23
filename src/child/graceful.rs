@@ -347,9 +347,11 @@ impl Child {
     /// Those members are waited for one at a time, all within the one grace. One forked after the action's last
     /// send is not waited for; the sweep looks for it. A member that could not be listed or watched does not stop
     /// the wait for the others, and is a watch failure (below) if the root exited with grace left; with none left
-    /// nobody would have waited for it, and it is logged at `debug`. It is no failure if one of the
-    /// action's sends read that member after all. A caller inside the tree is signalled, waited for and at the end of
-    /// the grace killed like every other member, so the call may not return.
+    /// nobody would have waited for it, and it is logged at `debug`. It is no failure if one of the action's sends
+    /// read that very member after all, or, where the whole listing failed, read the whole tree. A member that no
+    /// send met stays one, whatever else the sends read: it may have exited, or its parent has, which takes it out
+    /// of the tree, and then nothing signals or kills it. A caller inside the tree is signalled, waited for and at
+    /// the end of the grace killed like every other member, so the call may not return.
     ///
     /// **Windows: what the default action signals, and what the grace costs.** For a root that leads
     /// its group on this process's console, `CTRL_BREAK` goes to the root's **process group** only: a

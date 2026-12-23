@@ -144,7 +144,7 @@ pub(crate) trait Contains: fmt::Debug {
     /// The members a graceful shutdown's grace waits for after the root, one by one, on a mechanism with no
     /// [`drain_edge`](Self::drain_edge), and each it could not name, which the call reports as a failure of
     /// that wait if there was grace left for it. `graceful_shutdown_tree` asks once, before its stop action runs,
-    /// adds the members that the action's sends signalled, and drops what those sends could name after all
+    /// adds the members that the action's sends signalled, and drops what those sends resolved
     /// ([`WalkToken::drop_resolved`](crate::containment::treewalk::WalkToken::drop_resolved)). It sends nothing and
     /// logs nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge, or
     /// the root alone.

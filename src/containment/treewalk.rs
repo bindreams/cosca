@@ -1051,7 +1051,8 @@ pub(crate) struct WalkToken(Arc<std::sync::Mutex<Walked>>);
 /// What the `SIGTERM` walks of one call found so far.
 #[derive(Debug, Default)]
 pub(crate) struct Walked {
-    /// Every member that any of them signalled, whom the call's grace waits for.
+    /// Every member that any of them read and sent its signal, one it found exited included: whom the call's grace
+    /// waits for.
     pub(crate) signalled: std::collections::HashSet<ProcessId>,
     /// One of them read every candidate.
     complete: bool,
@@ -1075,12 +1076,18 @@ impl WalkToken {
     }
 
     /// Drops from `unnamed`, which a listing made before the call's walks could not name, what they resolved:
-    /// everything once one of them read every candidate, else each pid that one of them signalled. The pid is
-    /// enough: where another process has it by then, the one that could not be named is gone.
+    ///
+    /// - An entry with a pid, once one of them read that pid: it signalled the member, or found it exited. The pid
+    ///   is enough: where another process has it by then, the one that could not be named is gone. A walk that read
+    ///   every candidate and never met the pid says nothing of it: a member whose parent exited first is out of
+    ///   the tree, and runs on.
+    /// - An entry without one (a listing that failed whole), once one of them read every candidate.
     pub(crate) fn drop_resolved(&self, unnamed: &mut Vec<Unnamed>) {
         let walked = self.walked();
-        let signalled = |pid| walked.signalled.iter().any(|id| id.pid() == pid);
-        unnamed.retain(|one| !walked.complete && !one.pid.is_some_and(signalled));
+        unnamed.retain(|one| match one.pid {
+            Some(pid) => !walked.signalled.iter().any(|id| id.pid() == pid),
+            None => !walked.complete,
+        });
     }
 }
 

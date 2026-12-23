@@ -2521,10 +2521,12 @@ fn the_members_a_call_signalled_are_those_of_its_own_walks_that_are_still_held()
     _ = blocker.wait();
 }
 
-/// Of what a call could not name before its walks, a walk that read every candidate resolves all, and one that did
-/// not only the pids it signalled. Another call's walk resolves nothing, and neither does no walk.
+/// Of what a call could not name before its walks, a pid is resolved by a walk that read it, complete or not, and a
+/// listing that failed whole (no pid) by a walk that read every candidate. A complete walk that never met the pid says
+/// nothing of it. Another call's walk resolves nothing, and neither does no walk.
 ///
-/// Mutants: nothing is dropped; everything is dropped after an incomplete walk; only the last walk counts.
+/// Mutants: nothing is dropped; a complete walk drops the pids it never met; it keeps the entry without a pid; an
+/// incomplete walk drops everything, or nothing; only the last walk counts.
 #[skuld::test]
 fn what_a_call_could_not_name_is_dropped_once_one_of_its_walks_resolved_it() {
     use super::TreeKilled;
@@ -2558,10 +2560,20 @@ fn what_a_call_could_not_name_is_dropped_once_one_of_its_walks_resolved_it() {
         [None],
         "two incomplete"
     );
-    assert_eq!(left_of(&[(&[13], true)], false), [], "complete");
     assert_eq!(
-        left_of(&[(&[], true), (&[13], false)], false),
-        [],
+        left_of(&[(&[13], true)], false),
+        [Some(11), Some(12)],
+        "complete, and met neither pid"
+    );
+    assert_eq!(
+        left_of(&[(&[11, 13], true)], false),
+        [Some(12)],
+        "complete, and met one"
+    );
+    assert_eq!(left_of(&[(&[11, 12], true)], false), [], "complete, and met both");
+    assert_eq!(
+        left_of(&[(&[], true), (&[12], false)], false),
+        [Some(11)],
         "complete, then incomplete"
     );
 }
