@@ -1,9 +1,9 @@
 //! The blanket `Kernel` impls (a borrow, a `Box` or an `Arc` of a kernel is one), and what the host's
-//! `is_live` answers.
+//! `live_parent_id` answers.
 
 use super::fake::FakeKernel;
 use super::{HostKernel, Kernel};
-use crate::identity::{UniqInfo, UniqRead};
+use crate::identity::{own_unique_id, ReadErr, UniqInfo, UniqRead};
 use crate::test_child::{blocker, wait_until_zombie, StdChild};
 
 fn unique(unique_id: u64) -> UniqRead {
@@ -36,20 +36,28 @@ fn live_and_zombie() -> (StdChild, StdChild) {
     (live, zombie)
 }
 
-/// A pid above the kernel's limit stands in for a reaped one, whose number another process may have taken.
+/// The parent's id tells this process's live child from a process it did not fork, here itself. A pid above the
+/// kernel's limit stands in for a reaped one, whose number another process may have taken.
 ///
-/// Mutant: the read is made with `arg = 1`, which finds the zombie.
+/// Mutants: the read returns the process's own id (`p_uniqueid`); it is made with `arg = 1`, which finds the
+/// zombie.
 #[skuld::test]
-fn a_live_child_is_live_and_a_zombie_or_a_pid_of_no_process_is_not() {
+fn a_live_childs_parent_id_is_ours_and_a_zombie_or_a_pid_of_no_process_is_gone() {
+    let own = own_unique_id().expect("own id");
     let (live, zombie) = live_and_zombie();
-    assert!(HostKernel.is_live(live.id()), "a running child");
-    assert!(!HostKernel.is_live(zombie.id()), "an unreaped zombie");
-    assert!(!HostKernel.is_live(i32::MAX as u32), "a pid no process has");
+    let read = HostKernel.live_parent_id(live.id());
+    assert!(matches!(read, Ok(parent) if parent == own), "a running child: {read:?}");
+    let read = HostKernel.live_parent_id(std::process::id());
+    assert!(matches!(read, Ok(parent) if parent != own), "this process: {read:?}");
+    let read = HostKernel.live_parent_id(zombie.id());
+    assert!(matches!(read, Err(ReadErr::Gone)), "an unreaped zombie: {read:?}");
+    let read = HostKernel.live_parent_id(i32::MAX as u32);
+    assert!(matches!(read, Err(ReadErr::Gone)), "a pid no process has: {read:?}");
 }
 
 /// Where this process may read nothing about another one, a live child and a zombie still read apart.
 ///
-/// Mutant: a refused read is a pid that is not live.
+/// Mutant: a refused read is `Gone`.
 #[skuld::test]
 fn a_sandbox_that_denies_process_info_does_not_hide_whether_a_child_is_live() {
     let Some(_done) = crate::test_own_process::own_process(
@@ -65,6 +73,8 @@ fn a_sandbox_that_denies_process_info_does_not_hide_whether_a_child_is_live() {
         matches!(read, UniqRead::Refused(_)),
         "the precondition: the sandbox refuses the read: {read:?}"
     );
-    assert!(HostKernel.is_live(live.id()), "a running child");
-    assert!(!HostKernel.is_live(zombie.id()), "an unreaped zombie");
+    let read = HostKernel.live_parent_id(live.id());
+    assert!(matches!(read, Err(ReadErr::Refused(_))), "a running child: {read:?}");
+    let read = HostKernel.live_parent_id(zombie.id());
+    assert!(matches!(read, Err(ReadErr::Gone)), "an unreaped zombie: {read:?}");
 }

@@ -8,7 +8,8 @@ use crate::child::spawn::spawn_lock;
 use crate::error::Error;
 use crate::identity::kinfo::kinfo_proc;
 use crate::identity::{
-    short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, ProcessId, ReadErr, UniqInfo, UniqRead,
+    own_unique_id, short_info, short_info_with_exit, FakeKernel, HostKernel, Kernel as _, ProcessId, ReadErr, UniqInfo,
+    UniqRead,
 };
 use crate::os_process::child::OsChild as _;
 use crate::os_process::drive::exited_held;
@@ -111,7 +112,7 @@ fn an_armed_watch_of_a_child_that_already_exited_reads_exited() {
     };
     wait_until_zombie(pid);
     let armed = kqueues.arm(HostKernel, pid).expect("register a zombie");
-    let look = armed.look().expect("look");
+    let look = armed.look(own_unique_id().expect("own id")).expect("look");
     assert!(matches!(look, Exit::Exited), "the child has exited: {look:?}");
     let read = read_for_open(&HostKernel, pid, OPEN_CONSEQUENCE)
         .expect("read the zombie's unique id")
@@ -128,7 +129,7 @@ fn an_armed_watch_turns_readable_at_the_childs_exit() {
     let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
     let (mut child, id) = blocker();
     let armed = kqueues.arm(HostKernel, id.pid()).expect("register a live child");
-    let edge = match armed.look().expect("look") {
+    let edge = match armed.look(own_unique_id().expect("own id")).expect("look") {
         Exit::Running(WaitFor::Readable(edge)) => edge,
         other => panic!("the child runs: {other:?}"),
     };
@@ -139,24 +140,39 @@ fn an_armed_watch_turns_readable_at_the_childs_exit() {
     assert!(is_readable(edge).expect("look"), "the child has exited");
 }
 
+/// A live process this one did not fork, as one that took the child's pid before the watches were registered,
+/// shows the child gone. This process's own parent stands in for it.
+///
+/// Mutant: any live pid is a recheck.
+#[skuld::test]
+fn a_live_stranger_that_has_the_childs_pid_shows_the_child_exited() {
+    let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
+    // SAFETY: `getppid` has no preconditions.
+    let stranger = unsafe { libc::getppid() } as u32;
+    let armed = kqueues.arm(HostKernel, stranger).expect("register a live process");
+    let look = armed.look(own_unique_id().expect("own id")).expect("look");
+    assert!(matches!(look, Exit::Exited), "the stranger is not the child: {look:?}");
+}
+
 /// A child killed while a live tracer holds it has exited for the spawn's look, though XNU sends its
 /// `NOTE_EXIT` to the tracer alone and this process's `waitid` answers `ECHILD` until the hand-back. While it
 /// runs in the tracer's hands, the look is a recheck.
 ///
-/// Mutant: the look waits for the hand-back.
+/// Mutants: the look waits for the hand-back; it compares the current parent, which is the tracer.
 #[skuld::test]
 fn a_dead_child_a_tracer_holds_has_exited_for_the_spawns_look(#[fixture(tracer_group)] _group: &Group) {
+    let own = own_unique_id().expect("own id");
     let kqueues = ChildKqueues::new(&HostKernel).expect("the box's kqueues");
     let (tracee, _) = tracer::spawn_tracee(Tracee::Plain);
     let armed = kqueues.arm(HostKernel, tracee.pid()).expect("register a live child");
     let mut helper = tracer::start(Mode::Hold).attach_shared(&tracee);
     assert_eq!(helper.recv(), Report::Attached);
-    let look = armed.look().expect("look");
+    let look = armed.look(own).expect("look");
     assert!(matches!(look, Exit::Recheck), "the held child runs: {look:?}");
 
     tracee.kill().expect("kill");
     assert_eq!(helper.recv(), Report::Exited);
-    let look = armed.look().expect("look");
+    let look = armed.look(own).expect("look");
     assert!(matches!(look, Exit::Exited), "the held child is dead: {look:?}");
 
     helper.signal();

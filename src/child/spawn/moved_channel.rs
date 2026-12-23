@@ -29,6 +29,8 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "moved_channel/macos.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::ArmedEdge;
 
 #[path = "moved_channel/exec_wait.rs"]
 mod exec_wait;

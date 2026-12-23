@@ -396,7 +396,7 @@ fn spawn_reported<S: Start>(
                 enter_in_child(&mut steps, dir).not_started()?;
             }
             let program = suspended_program(&exec, &env).not_started()?;
-            fork_spawn::check_own_id(&*kernel).not_started()?;
+            let own = fork_spawn::own_id(&*kernel).not_started()?;
             let mut guard = spawn_lock();
             // Under the lock, which macOS needs to make a pipe (see `pipe::unix::child_pipe`).
             let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
@@ -418,10 +418,10 @@ fn spawn_reported<S: Start>(
                 prepared.warn_if_unmarked();
                 guard = spawn_lock();
             }
-            let (started, prepared) = fork_spawn::start_suspended(&program, steps, prepared, kernel, policy, guard)?;
+            let (child, prepared) = fork_spawn::start_suspended(&program, steps, prepared, kernel, own, policy, guard)?;
             #[cfg(test)]
-            fault::run_at(fault::SpawnPoint::BeforeAdopt, started.pid);
-            (prepared, started.pid, started.owned, started.unique, parent_ends)
+            fault::run_at(fault::SpawnPoint::BeforeAdopt, child.pid);
+            (prepared, child.pid, child.owned, child.unique, parent_ends)
         } else {
             let (mut std_cmd, report) =
                 build_std_command_with(cmd, &mut steps, &env, unique_report::register).not_started()?;

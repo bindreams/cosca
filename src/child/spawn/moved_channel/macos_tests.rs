@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::{await_move, gate_pair, send_part, GateReader, MoveOutcome, Received};
+use super::super::{await_move, gate_pair, send_part, ArmedEdge, GateReader, MoveOutcome, Received};
 use super::{gate, send_with, status_channel, DATA};
 use crate::child::lifecycle::echild;
 use crate::child::spawn::spawn_lock;
@@ -121,14 +121,20 @@ fn a_full_table_with_no_data_behind_the_channel_answers_emfile() {
 
 // The wait on a child `waitid` does not answer for =====
 
+/// This process's unique id, as the tests below state it.
+const OWN: u64 = 7;
+
 /// The kernel of a parent whose `waitid` answers `ECHILD` for the child `pid`, as it does while a tracer
-/// holds the child, and which may read neither the child's parents nor its id. `live` says at each look
-/// whether the pid is live. The rest is the host's.
-fn echild_and_unreadable(pid: u32, live: impl Fn() -> bool + Send + Sync + 'static) -> Arc<FakeKernel<'static>> {
+/// holds the child, and which may read neither who holds the child nor its id. `parent` answers each read of
+/// the id of the process that forked it. The rest is the host's.
+fn echild_and_unreadable(
+    pid: u32,
+    parent: impl Fn() -> Result<u64, ReadErr> + Send + Sync + 'static,
+) -> Arc<FakeKernel<'static>> {
     Arc::new(
         FakeKernel::over(&HostKernel)
             .on_every_peek(pid, || Err(echild()))
-            .on_every_is_live(pid, live)
+            .on_every_live_parent_id(pid, parent)
             .on_every_unique_info(pid, || UniqRead::Refused(libc::EPERM))
             .on_every_short_bsd(pid, || Err(ReadErr::Refused(libc::EPERM)))
             .on_kinfo_refused(pid, libc::EPERM),
@@ -145,7 +151,7 @@ fn await_move_held(
 ) -> MoveOutcome {
     let (gate, childs_gate) = gate();
     let (mut status, held_channel) = status_channel();
-    let mut armed = ChildKqueues::new(&*kernel)
+    let armed = ChildKqueues::new(&*kernel)
         .and_then(|kqueues| kqueues.arm(kernel, pid))
         .expect("watch the child");
     let held_channel = RefCell::new(Some(held_channel));
@@ -155,36 +161,53 @@ fn await_move_held(
         }
     });
     block_probe::take();
-    await_move(&mut GateReader::new(gate.as_fd(), DATA.len()), &mut status, &mut armed)
+    await_move(
+        &mut GateReader::new(gate.as_fd(), DATA.len()),
+        &mut status,
+        &mut ArmedEdge {
+            armed: &armed,
+            own: OWN,
+        },
+    )
 }
 
 /// A live child `waitid` answers `ECHILD` for, as one a debugger holds, is looked at again after the
-/// backoff until it moves. Nobody asks who holds it, which this process may not read.
+/// backoff until it moves, also where this process may not read who forked it. Nobody asks who holds it.
 ///
-/// Mutants: an `ECHILD` is an exit; the look asks who holds the child.
+/// Mutants: an `ECHILD` is an exit; a refused read is an exit; the look asks who holds the child.
 #[skuld::test]
 fn a_live_child_a_tracer_holds_is_waited_for_until_it_moves() {
-    let child = blocker();
-    let pid = child.id();
-    let kernel = echild_and_unreadable(pid, || true);
-    let (moved, _moved_write) = io::pipe().expect("a pipe");
-    let mut sent = false;
-    let outcome = await_move_held(Arc::clone(&kernel), pid, move |_, gate| {
-        if sent {
-            return false;
-        }
-        send_with(gate, &moved, &DATA);
-        sent = true;
-        true
-    });
-    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
-    assert_eq!(block_probe::take(), [Some(Duration::from_millis(1))]);
-    let reads = [
-        kernel.kinfo_reads(pid),
-        kernel.record_reads(pid),
-        kernel.unique_info_reads(pid),
+    type Row = (&'static str, fn() -> Result<u64, ReadErr>);
+    let rows: [Row; 2] = [
+        ("our own id", || Ok(OWN)),
+        ("a refused read", || Err(ReadErr::Refused(libc::EPERM))),
     ];
-    assert_eq!(reads, [0; 3], "the look asked who holds the child, or for its id");
+    for (row, parent) in rows {
+        let child = blocker();
+        let pid = child.id();
+        let kernel = echild_and_unreadable(pid, parent);
+        let (moved, _moved_write) = io::pipe().expect("a pipe");
+        let mut sent = false;
+        let outcome = await_move_held(Arc::clone(&kernel), pid, move |_, gate| {
+            if sent {
+                return false;
+            }
+            send_with(gate, &moved, &DATA);
+            sent = true;
+            true
+        });
+        assert!(matches!(outcome, MoveOutcome::Moved), "{row}: {outcome:?}");
+        assert_eq!(block_probe::take(), [Some(Duration::from_millis(1))], "{row}");
+        let reads = [
+            kernel.kinfo_reads(pid),
+            kernel.record_reads(pid),
+            kernel.unique_info_reads(pid),
+        ];
+        assert_eq!(
+            reads, [0; 3],
+            "{row}: the look asked who holds the child, or for its id"
+        );
+    }
 }
 
 /// A child past its exit ends the wait at once, whoever holds it, though no exit event of it reached this
@@ -195,7 +218,7 @@ fn a_live_child_a_tracer_holds_is_waited_for_until_it_moves() {
 fn a_child_past_its_exit_has_exited_unmoved_without_a_block() {
     let child = blocker();
     let pid = child.id();
-    let kernel = echild_and_unreadable(pid, || false);
+    let kernel = echild_and_unreadable(pid, || Err(ReadErr::Gone));
     let outcome = await_move_held(kernel, pid, |_, _| false);
     assert!(matches!(outcome, MoveOutcome::ExitedUnmoved), "{outcome:?}");
     assert_eq!(block_probe::take(), [], "a child past its exit is not waited for");
@@ -212,7 +235,13 @@ fn a_child_that_dies_in_its_tracers_hands_ends_the_wait() {
     let live = Arc::new(AtomicBool::new(true));
     let kernel = echild_and_unreadable(pid, {
         let live = Arc::clone(&live);
-        move || live.load(Ordering::SeqCst)
+        move || {
+            if live.load(Ordering::SeqCst) {
+                Ok(OWN)
+            } else {
+                Err(ReadErr::Gone)
+            }
+        }
     });
     let outcome = await_move_held(kernel, pid, move |block, _| {
         live.store(false, Ordering::SeqCst);

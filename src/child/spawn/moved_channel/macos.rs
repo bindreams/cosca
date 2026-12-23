@@ -13,10 +13,16 @@ use crate::identity::Kernel;
 use crate::os_process::macos::child::ArmedChild;
 use crate::os_process::Exit;
 
-/// A child's exit, as the look the spawn makes before it has a box shows it.
-impl<K: Kernel + Send> ExitEdge for ArmedChild<K> {
+/// A child's watches before it has a box, as the edge of its exit ([`ArmedChild::look`]).
+pub(crate) struct ArmedEdge<'a, K> {
+    pub(crate) armed: &'a ArmedChild<K>,
+    /// This process's unique id, read before the fork.
+    pub(crate) own: u64,
+}
+
+impl<K: Kernel + Send> ExitEdge for ArmedEdge<'_, K> {
     fn look(&mut self) -> io::Result<Exit<'_>> {
-        ArmedChild::look(self).map_err(Error::into_io)
+        self.armed.look(self.own).map_err(Error::into_io)
     }
 }
 

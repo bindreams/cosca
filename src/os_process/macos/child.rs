@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use super::{ExitWatch, Kqueue};
 use crate::error::Error;
-use crate::identity::Kernel;
+use crate::identity::{Kernel, ReadErr};
 use crate::os_process::child::{Foreign, KillRefusal, OsChild, PeekOutcome, TryObserveOutcome};
 use crate::os_process::drive::{Step, Waitable};
 use crate::os_process::{Exit, ExitWait, OsProcess, WaitFor};
@@ -137,13 +137,18 @@ pub(crate) struct ArmedChild<K> {
 impl<K: Kernel + Send> ArmedChild<K> {
     /// Whether the child has exited, and what to wait on if not, for the spawn, which waits for the child
     /// before it knows its unique id. A child past its exit has exited, whoever holds it: it says nothing more.
+    /// `own` is this process's unique id.
     ///
-    /// The watches are asked first: their events are this child's, whatever the pid names by now. Then
-    /// `waitid`, and where it answers `ECHILD`, as it does while a tracer holds the child, whether the pid is
-    /// live ([`Kernel::is_live`]). No event need come for a live one (see [`ExitWatch::look`]), so it is a
-    /// recheck. A pid that another process took after a foreign reap ends at the next look: that reap queued
-    /// a `NOTE_REAP`.
-    pub(crate) fn look(&self) -> Result<Exit<'_>, Error> {
+    /// The watches are asked first, then `waitid`. Where that answers `ECHILD`, as it does while a tracer holds
+    /// the child, the live process that has the pid is the child if this process forked it
+    /// ([`Kernel::live_parent_id`]). That holds until the child's exec, before which it sends its whole message. No
+    /// event need come for a live child (see [`ExitWatch::look`]), so it is a recheck. A refused read is one too:
+    /// a zombie or a free pid is never refused, and a live child under a debugger may be.
+    ///
+    /// Stated limit: if something else in this program reaps the child before the watches are registered, and
+    /// another child of this process takes its pid, or any process does while a sandbox refuses the read, that
+    /// process is taken for the child until it exits.
+    pub(crate) fn look(&self, own: u64) -> Result<Exit<'_>, Error> {
         if self.watches.unarmed || self.watches.exit.exited()? {
             return Ok(Exit::Exited);
         }
@@ -156,8 +161,11 @@ impl<K: Kernel + Send> ArmedChild<K> {
         match exit_only::peek(&Target::pid(&self.kernel, self.pid, None)).map_err(Error::Io)? {
             PeekOutcome::Exit(_) => Ok(Exit::Exited),
             PeekOutcome::Running => Ok(Exit::Running(WaitFor::Readable(self.watches.reap.as_fd()))),
-            PeekOutcome::Foreign(_) if self.kernel.is_live(self.pid) => Ok(Exit::Recheck),
-            PeekOutcome::Foreign(_) => Ok(Exit::Exited),
+            PeekOutcome::Foreign(_) => Ok(match self.kernel.live_parent_id(self.pid) {
+                Err(ReadErr::Gone) => Exit::Exited,
+                Ok(parent) if parent != own => Exit::Exited,
+                Ok(_) | Err(ReadErr::Refused(_) | ReadErr::Partial { .. }) => Exit::Recheck,
+            }),
         }
     }
 

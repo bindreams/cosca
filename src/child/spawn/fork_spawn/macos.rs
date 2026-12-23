@@ -14,8 +14,8 @@
 //! given up ([`leave_child_without_id`]): nothing shows that its pid still names it.
 //!
 //! The kqueues of the box and the gate are made before the fork, and this process reads its own unique id
-//! ([`check_own_id`]), which the kernel would refuse the child on the same grounds: a refusal of any of them
-//! fails the spawn with no child.
+//! ([`own_id`]): a refusal of any of them fails the spawn with no child. The wait for the message tells the
+//! child from a process that took its pid by that id ([`ArmedChild::look`], which states the limit).
 
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -26,7 +26,9 @@ use crate::child::owned::teardown::Past;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
 use crate::child::spawn::in_child::{InChild, Step};
-use crate::child::spawn::moved_channel::{await_move, gate_pair, send_part, ExecWait, Execed, GateReader, MoveOutcome};
+use crate::child::spawn::moved_channel::{
+    await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveOutcome,
+};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::unique_report::refused_error;
@@ -125,12 +127,12 @@ impl MoveStep {
 /// The length of the gate's message: the child's unique id, and the byte its channel comes with.
 const MESSAGE_LEN: usize = std::mem::size_of::<u64>() + 1;
 
-/// Fails if this process cannot read its own unique id: the child, which has its credentials and sandbox,
-/// would be refused too, and a child with no id cannot be reaped. Called before `spawn_lock` is taken: the
-/// read may log.
-pub(in crate::child::spawn) fn check_own_id(kernel: &dyn Kernel) -> Result<(), Error> {
+/// This process's unique id, which its child's `p_puniqueid` is until the child's exec. A refusal fails the
+/// start: the child, which has this process's credentials and sandbox, would be refused its own id too, and a
+/// child with no id cannot be reaped. Called before `spawn_lock` is taken: the read may log.
+pub(in crate::child::spawn) fn own_id(kernel: &dyn Kernel) -> Result<u64, Error> {
     let errno = match kernel.unique_info(std::process::id() as RawPid) {
-        UniqRead::Found(_) => return Ok(()),
+        UniqRead::Found(info) => return Ok(info.unique_id),
         UniqRead::Refused(errno) => errno,
         UniqRead::Gone => libc::ESRCH,
     };
@@ -152,25 +154,28 @@ pub(in crate::child::spawn) struct Started {
 /// Spawns `program`, which must be start-suspended ([`Program::start_suspended`]), after `steps`, under `lock`
 /// ([`clone_child`] releases it). Returns once the child has reached its exec, stopped there, with `prepared`
 /// back. The box owns `kernel`. A failed spawn consumes `prepared`: a child that may have started its program,
-/// with or without its id, has its marker's holders swept.
+/// with or without its id, has its marker's holders swept. `own` is this process's unique id ([`own_id`]).
 pub(in crate::child::spawn) fn start_suspended(
     program: &Program,
     steps: InChild,
     prepared: Prepared,
     kernel: SpawnKernel,
+    own: u64,
     policy: SpawnPolicy,
     lock: SpawnLockGuard,
 ) -> Result<(Started, Prepared), SpawnFailure> {
-    start_suspended_via(fork_libc, program, steps, prepared, kernel, policy, lock)
+    start_suspended_via(fork_libc, program, steps, prepared, kernel, own, policy, lock)
 }
 
 /// [`start_suspended`] with the fork `fork`, which a test replaces.
+#[allow(clippy::too_many_arguments, reason = "what `start_suspended` takes, and the fork")]
 pub(in crate::child::spawn) fn start_suspended_via(
     fork: ForkFn,
     program: &Program,
     mut steps: InChild,
     prepared: Prepared,
     kernel: SpawnKernel,
+    own: u64,
     policy: SpawnPolicy,
     lock: SpawnLockGuard,
 ) -> Result<(Started, Prepared), SpawnFailure> {
@@ -194,7 +199,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
     };
     let Spawned { child, mut status } = clone_child(fork, options, program, steps, lock)?;
     let pid = child.pid.unsigned_abs();
-    let mut armed = match kqueues.arm(kernel, pid) {
+    let armed = match kqueues.arm(kernel, pid) {
         Ok(armed) => armed,
         // A broken contract of `arm`, which has asserted.
         Err(e) => {
@@ -209,7 +214,7 @@ pub(in crate::child::spawn) fn start_suspended_via(
         }
     };
     let mut reader = GateReader::new(gate.as_fd(), MESSAGE_LEN);
-    let outcome = await_move(&mut reader, &mut status, &mut armed);
+    let outcome = await_move(&mut reader, &mut status, &mut ArmedEdge { armed: &armed, own });
     debug_assert!(status.reported().is_none(), "no macOS step writes a report");
     let unique = reader.data().first_chunk().copied().map(u64::from_ne_bytes);
     let (could_have_started, error) = match (outcome, unique) {

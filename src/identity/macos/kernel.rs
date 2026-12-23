@@ -24,11 +24,12 @@ pub(crate) trait Kernel: Sync {
     /// user's process, and it sees zombies.
     fn unique_info(&self, pid: RawPid) -> UniqRead;
 
-    /// Whether a live process has the pid: `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO, 0)`. `false` is its
-    /// `ESRCH`: the process is past `P_REF_DEAD` in its exit, a zombie, or gone, whoever holds it. Any other
-    /// answer is a live one, a refusal too: the kernel looks the pid up before it asks its security policy
-    /// (`proc_pidinfo` in `proc_info.c`).
-    fn is_live(&self, pid: RawPid) -> bool;
+    /// `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO, 0)`: the unique id of the process that forked the live process
+    /// `pid` (`p_puniqueid`). A tracer's attach or detach and a reparenting leave it; an exec takes it again, from
+    /// the parent at that moment, a tracer included (`pinsertchild` in `kern_proc.c`). [`ReadErr::Gone`]: the
+    /// process is past `P_REF_DEAD` in its exit, a zombie, or gone, whoever holds it. Any other error is of a live
+    /// process: the kernel looks the pid up before it asks its security policy (`proc_pidinfo` in `proc_info.c`).
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr>;
 
     /// `proc_pidinfo(PROC_PIDT_SHORTBSDINFO, 1)`.
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
@@ -89,13 +90,12 @@ impl Kernel for HostKernel {
         }
     }
 
-    fn is_live(&self, pid: RawPid) -> bool {
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr> {
         // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
         let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
-        !matches!(
-            pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, &mut info),
-            Err(ReadErr::Gone)
-        )
+        pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, &mut info)
+            .inspect_err(|e| warn_partial(pid, PROC_PIDUNIQIDENTIFIERINFO, e))
+            .map(|()| info.p_puniqueid)
     }
 
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr> {
@@ -169,7 +169,7 @@ forward_kernel! {
     fn peek(&self, pid: u32) -> io::Result<Option<Record>>;
     fn consume(&self, pid: u32) -> io::Result<Option<Record>>;
     fn unique_info(&self, pid: RawPid) -> UniqRead;
-    fn is_live(&self, pid: RawPid) -> bool;
+    fn live_parent_id(&self, pid: RawPid) -> Result<u64, ReadErr>;
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr>;
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr>;
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>);

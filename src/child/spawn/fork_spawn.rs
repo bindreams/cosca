@@ -24,7 +24,7 @@ pub(crate) use platform::hold_kind;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "macos")]
-pub(super) use platform::{check_own_id, start_suspended, MoveStep, StartCall};
+pub(super) use platform::{own_id, start_suspended, MoveStep, StartCall};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{prepare_hold, start_held_via, start_via};
 #[cfg(target_os = "linux")]

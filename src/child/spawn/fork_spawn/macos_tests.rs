@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use super::failed;
-use super::platform::{start_suspended_via, NoContext, StartCall, Started};
+use super::platform::{own_id, start_suspended_via, NoContext, StartCall, Started};
 use crate::child::spawn::fork_exec::{Failure, StepFailure};
 use crate::child::spawn::identity_macos_tests::{is_reaped, reap_by_pid};
 use crate::child::spawn::in_child::InChild;
@@ -85,6 +85,7 @@ unsafe fn forked_alone(kind: CloneKind) -> Result<Fork, i32> {
 /// The start of `program` through `fork`, with a `Prepared` for `mode`.
 fn start(fork: ForkFn, program: &Program, mode: Option<ContainMode>) -> Result<(Started, Prepared), SpawnFailure> {
     let kernel: SpawnKernel = Arc::new(HostKernel);
+    let own = own_id(&*kernel).expect("own id");
     let mut steps = InChild::default();
     let lock = spawn_lock();
     let prepared = crate::containment::prepare(
@@ -106,7 +107,7 @@ fn start(fork: ForkFn, program: &Program, mode: Option<ContainMode>) -> Result<(
         mode.is_some(),
         "precondition: a contained root, and only one, has a marker"
     );
-    start_suspended_via(fork, program, steps, prepared, kernel, SpawnPolicy::SYNC, lock)
+    start_suspended_via(fork, program, steps, prepared, kernel, own, SpawnPolicy::SYNC, lock)
 }
 
 /// `path` with its own name as its argv, start-suspended.
