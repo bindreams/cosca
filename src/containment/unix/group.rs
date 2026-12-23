@@ -868,13 +868,7 @@ fn reach_by_number(
             log::debug!("containment::unix::group: pid {pid} is gone or no longer in pgid {pgid}: not a survivor");
             return MemberOutcome::NotASurvivor;
         }
-        Err(e) => {
-            log::warn!(
-                "containment::unix::group: pid {pid} could not be opened by its number in pgid {pgid}: {report}",
-                report = crate::error::Report(&e)
-            );
-            return MemberOutcome::Unassessable(pid, e);
-        }
+        Err(e) => return MemberOutcome::Unassessable(pid, e),
     };
     let pidfd = os.os_handle();
     let mut delivered = false;
@@ -886,7 +880,7 @@ fn reach_by_number(
             };
         }
         if excluded_from_sigkill_resend(pid, false) {
-            return never_resent(pid, pgid);
+            return never_resent();
         }
         let reached = resend_through(&*os, pid, root);
         delivered = matches!(reached, Reached::Killed);
@@ -1206,7 +1200,7 @@ pub(crate) fn converge(
         let mut delivered = false;
         let outcome = classify_member(id.pid(), id.is_alive_with(kernel), || {
             if signal == Signal::SIGKILL && excluded_from_sigkill_resend(id.pid(), m.system) {
-                return never_resent(id.pid(), pgid);
+                return never_resent();
             }
             if signal == Signal::SIGKILL {
                 let reached = resend_sigkill(kernel, id, root);
@@ -1272,14 +1266,8 @@ fn excluded_from_sigkill_resend(pid: RawPid, system: bool) -> bool {
     pid == 1 || system
 }
 
-/// The answer of a member of group `pgid` that [`excluded_from_sigkill_resend`] leaves out.
-fn never_resent(pid: RawPid, pgid: i32) -> Reached {
-    log::warn!(
-        "containment::unix::group: pid {pid} in process group {pgid} is excluded \
-         from the SIGKILL resend (mirrors xnu's own killpg1 exclusion for init/ \
-         P_SYSTEM) and reported unassessable, not cleared, since it was never \
-         actually reached"
-    );
+/// The answer of a member that [`excluded_from_sigkill_resend`] leaves out.
+fn never_resent() -> Reached {
     Reached::Unknown(Error::Unassessable {
         detail: "it is excluded from the SIGKILL resend (init, or a system process), so it was never reached"
             .to_owned(),
