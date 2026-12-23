@@ -282,6 +282,35 @@ async fn an_async_detached_contained_root_is_refused_for_having_no_console() {
     }
 }
 
+/// Async twin of the sync `a_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one`; see there.
+#[skuld::test]
+async fn an_async_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
+    // The debugger that holds the child is this thread.
+    crate::tokio::test_runtime::assert_current_thread();
+    let fixture = Fixture::answering(ProxyAnswer::AttachDenied.code());
+    let (mut child, sock) =
+        root_stopping_through(&fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
+    let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+    let exited = crate::tokio::stop::wait_exit(&StopTarget::from(&child.inner), Duration::ZERO).await;
+    assert!(
+        !exited.expect("look at the child"),
+        "the handle of a child held in its exit is not signalled"
+    );
+
+    child
+        .terminate()
+        .await
+        .unwrap_or_else(|e| panic!("a child in its exit is Ok: {e:?}"));
+    assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::AttachDenied);
+    let stopped = child.terminate_tree().await.expect_err("nothing was sent to the tree");
+    assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::AttachDenied);
+    assert!(matches!(stopped.error(), Error::Unassessable { .. }), "{stopped:?}");
+
+    drop(held);
+    child.wait().await.expect("reap the root");
+    drop(sock);
+}
+
 /// Async twin of the sync `a_child_on_our_console_without_a_group_is_refused_by_the_direct_send_without_the_proxy`;
 /// see there.
 #[skuld::test]

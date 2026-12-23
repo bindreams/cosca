@@ -159,7 +159,8 @@ pub(crate) enum TerminateOutcome {
     /// Nothing was sent: the call ends with this error.
     NotSent(Error, UnsentKind),
     /// Nothing was sent: the root has exited, so its children were reparented at its exit (Unix: the walk
-    /// found no member), or no event can be named to a member that outlived it (Windows).
+    /// found no member), or it has exited or its exit has begun, so no event can be named to a member that
+    /// outlived it (Windows).
     RootExited(Error),
     /// The send may have gone out, and its answer cannot say (Windows: the console-event proxy's): `error` is
     /// the answer, and a call that goes on to wait and sweep does, as for [`Sent`](Self::Sent).
@@ -253,9 +254,9 @@ pub(crate) enum SendAnswer {
     /// target records a refusal, and a tree call ends with the error. `UnsentKind` says which
     /// [`SendOutcome`] the stop's error reports.
     NotSent(Error, UnsentKind),
-    /// Nothing was sent because the root had exited when cosca looked. A tree call ends as for any
-    /// exited root: `terminate_tree` answers the error, and `graceful_shutdown_tree` goes on to its
-    /// grace, sweep and reap with nothing sent.
+    /// Nothing was sent because the root had exited, or its exit had begun (Windows, the console-event proxy),
+    /// when cosca looked. A tree call ends as for any exited root: `terminate_tree` answers the error, and
+    /// `graceful_shutdown_tree` goes on to its grace, sweep and reap with nothing sent.
     ///
     /// Unix: the walk found no member, so the children were reparented at the root's exit. Windows: the
     /// proxy names a console by a process of the root, so nothing is addressed to a member that

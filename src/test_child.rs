@@ -18,6 +18,9 @@ pub(crate) mod ctrl_break;
 #[cfg(windows)]
 pub(crate) mod desktop;
 
+#[cfg(windows)]
+pub(crate) mod exiting;
+
 /// The handle a spawn's parent end holds, for a test that inspects it.
 #[cfg(windows)]
 pub(crate) fn parent_handle(end: &crate::pipe::ParentEnd) -> std::os::windows::io::BorrowedHandle<'_> {

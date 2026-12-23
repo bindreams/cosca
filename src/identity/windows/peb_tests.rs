@@ -38,8 +38,6 @@ fn a_child_with_a_console_reads_finished_with_a_real_console_handle() {
 }
 
 /// A child that has exited cannot be read, though its handle is held: the read fails, and answers no state.
-/// The proxy route reads the child first and looks at it only after a failed read (`stop/proxy.rs`), which
-/// rests on this.
 ///
 /// Mutant: a failed read of `Ldr` is taken for a null word (the exited child reads `NotBegun`).
 #[skuld::test]

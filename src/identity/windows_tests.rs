@@ -456,6 +456,24 @@ impl Drop for Limited {
     }
 }
 
+/// The kernel's own answer to whether an exit has begun, through a handle that may only query: no while the
+/// process runs, yes once it was killed and waited for.
+///
+/// Mutant: the creation time is read in place of the exit time (the running child reads yes).
+#[skuld::test]
+fn an_exit_has_begun_only_once_the_process_ends() {
+    use crate::identity::Kernel as _;
+
+    let mut child = spawn_blocked_child();
+    let limited = Limited::of(&child, PROCESS_QUERY_LIMITED_INFORMATION);
+    let running = HostKernel.exit_begun(limited.0).expect("read a running child");
+    child.kill().expect("end the fixture");
+    child.wait().expect("reap the fixture");
+    let exited = HostKernel.exit_begun(limited.0).expect("read an exited child");
+    assert!(!running, "a running child's exit has not begun");
+    assert!(exited, "an exited child's exit has begun");
+}
+
 /// The `FakeKernel`'s terminate row refuses a process that stays alive and unsignalled.
 ///
 /// Mutant: a refusal is `Exited` only for a signalled process, so this one is `Failed`.

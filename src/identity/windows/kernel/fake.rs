@@ -20,6 +20,8 @@ pub(crate) struct FakeKernel {
     creation_tokens: Mutex<VecDeque<Result<Key, HRESULT>>>,
     /// The raw handles the `creation_token` calls were asked of, in call order.
     creation_token_handles: Mutex<Vec<isize>>,
+    /// The answers of the `exit_begun` calls, in call order; `Err` is the failure's `HRESULT`.
+    exits_begun: Mutex<VecDeque<Result<bool, HRESULT>>>,
     /// The answers of the `terminate` calls, in call order; `Err` is the failure's `HRESULT`.
     terminates: Mutex<VecDeque<Result<(), HRESULT>>>,
     /// The answers of the `start_state` calls, in call order.
@@ -50,6 +52,7 @@ impl FakeKernel {
         FakeKernel {
             creation_tokens: Mutex::new(VecDeque::new()),
             creation_token_handles: Mutex::new(Vec::new()),
+            exits_begun: Mutex::new(VecDeque::new()),
             terminates: Mutex::new(VecDeque::new()),
             start_states: Mutex::new(VecDeque::new()),
             process_lists: Mutex::new(VecDeque::new()),
@@ -59,6 +62,15 @@ impl FakeKernel {
     /// The next `creation_token` call after the earlier rows answers `answer`, and reads nothing.
     pub(crate) fn on_creation_token(mut self, answer: Result<Key, HRESULT>) -> Self {
         self.creation_tokens
+            .get_mut()
+            .expect("no thread holds the rows")
+            .push_back(answer);
+        self
+    }
+
+    /// The next `exit_begun` call after the earlier rows answers `answer`, and reads nothing.
+    pub(crate) fn on_exit_begun(mut self, answer: Result<bool, HRESULT>) -> Self {
+        self.exits_begun
             .get_mut()
             .expect("no thread holds the rows")
             .push_back(answer);
@@ -113,6 +125,11 @@ impl FakeKernel {
                 .expect("no thread panics holding the rows")
                 .is_empty()
             && self
+                .exits_begun
+                .lock()
+                .expect("no thread panics holding the rows")
+                .is_empty()
+            && self
                 .start_states
                 .lock()
                 .expect("no thread panics holding the rows")
@@ -140,6 +157,16 @@ impl Kernel for FakeKernel {
             Ok(key) => Ok(key),
             Err(code) => Err(windows::core::Error::from_hresult(code)),
         }
+    }
+
+    fn exit_begun(&self, _handle: HANDLE) -> windows::core::Result<bool> {
+        let row = self
+            .exits_begun
+            .lock()
+            .expect("no thread panics holding the rows")
+            .pop_front();
+        row.expect("the fake kernel has no row left for exit_begun")
+            .map_err(windows::core::Error::from_hresult)
     }
 
     fn terminate(&self, _handle: HANDLE, _exit_code: u32) -> windows::core::Result<()> {

@@ -237,17 +237,39 @@ pub(crate) fn granted_access(handle: HANDLE) -> std::io::Result<u32> {
 /// The exit code `terminate_held` ends a process with.
 pub(crate) const TERMINATE_EXIT_CODE: u32 = 1;
 
-/// Read the creation FILETIME of an open process handle as a raw token, preserving the
-/// failure. `creation_token` is this with the error dropped.
+/// What cosca takes from one `GetProcessTimes`.
+struct ProcessTimes {
+    /// The creation `FILETIME`, as a start token.
+    creation: Key,
+    /// Whether the exit `FILETIME` is set. Microsoft calls it undefined before the exit. Measured on x64 and
+    /// ARM64: 0 while the process ran, and set before its handle was signalled.
+    exit_begun: bool,
+}
+
+/// The one `GetProcessTimes` call.
 // SAFETY: `handle` must be a live process handle with QUERY_LIMITED rights.
-pub(crate) fn creation_token_result(handle: HANDLE) -> windows::core::Result<Key> {
+fn process_times(handle: HANDLE) -> windows::core::Result<ProcessTimes> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }?;
-    let ft = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-    Ok(Key::from_raw(ft))
+    let raw = |time: FILETIME| ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
+    Ok(ProcessTimes {
+        creation: Key::from_raw(raw(creation)),
+        exit_begun: raw(exit) != 0,
+    })
+}
+
+/// Read the creation FILETIME of an open process handle as a raw token, preserving the
+/// failure. `creation_token` is this with the error dropped.
+pub(crate) fn creation_token_result(handle: HANDLE) -> windows::core::Result<Key> {
+    process_times(handle).map(|times| times.creation)
+}
+
+/// Whether the exit of the process `handle` names has begun ([`Kernel::exit_begun`]).
+fn exit_begun(handle: HANDLE) -> windows::core::Result<bool> {
+    process_times(handle).map(|times| times.exit_begun)
 }
 
 pub(super) fn creation_token(handle: HANDLE) -> Option<Key> {

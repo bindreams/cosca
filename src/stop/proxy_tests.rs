@@ -822,17 +822,16 @@ fn a_detached_child_is_asked_and_gets_the_proxys_no_console_answer() {
 /// What `result_of` answers when the attach found no console (or failed with Win32 error 31) and the read
 /// returns each state in the table: `NotSent` only for finished with handle `0`, `NotYet` for any other
 /// state; for a failed read or a child of another layout, `NotSent` with the read as `source()` (no-console
-/// arm) or the failed step's `Io` with code 31 (setup arm). A read that succeeds is made of a child that has
-/// not exited, so no look at the exit is made; a failed read is followed by one, which finds the child
-/// running.
+/// arm) or the failed step's `Io` with code 31 (setup arm). The child is running: the one look at its exit and
+/// the one read of whether the exit has begun say so.
 ///
 /// Mutants: the arm answers `NotBegun` or `Initializing` as finished; any handle other than `0` reads as
 /// finished; a failed read reads as `NotYet` or as finished; the failed read's cause is dropped; the
-/// error's words say the child will never have a console; a look is made before the read (the row's count of
-/// looks is one more); no look follows a failed read (one fewer).
+/// error's words say the child will never have a console; more or fewer looks than one are made; whether
+/// the exit has begun is not read (a row is left).
 #[skuld::test]
 fn the_state_the_read_returns_decides_not_yet_from_finished_without_a_console() {
-    use crate::identity::StartupRead;
+    use crate::identity::{FakeKernel, StartupRead};
     use crate::os_process::fake::Answer;
 
     /// What the rule says of a read.
@@ -885,13 +884,11 @@ fn the_state_the_read_returns_decides_not_yet_from_finished_without_a_console() 
             )
         };
         for (what, read, want) in rows {
-            // One look, after a read that failed.
-            let looks = usize::from(want == Want::Unread);
-            let (answer, pid, made, read_made) =
-                answer_over_a_stated_read(exit, read(), [Answer::Running].repeat(looks));
+            let kernel = FakeKernel::new().on_start_state(read()).on_exit_begun(Ok(false));
+            let (answer, pid, looks, reads_made) = answer_over(exit, kernel, [Answer::Running]);
             let label = format!("{arm}, {what}");
-            assert!(read_made, "{label}: the read was made");
-            assert_eq!(made, looks, "{label}: the looks made");
+            assert!(reads_made, "{label}: the reads were made");
+            assert_eq!(looks, 1, "{label}: the looks made");
             match (want, answer) {
                 (Want::NotYet, SendAnswer::NotSent(Error::Unsupported { detail, source, .. }, UnsentKind::NotYet)) => {
                     assert!(source.is_none(), "{label}");
@@ -959,29 +956,17 @@ fn the_state_the_read_returns_decides_not_yet_from_finished_without_a_console() 
 }
 
 /// An attach that failed with a refusal that is none of "no console" or "setup", or a proxy that answered
-/// anything but no console, makes no read: the fake kernel has no row to answer one with, and a read would
-/// fail the call. An attach refused or that found its target gone, for a child that exited, is answered
-/// `RootExited` by the one look, with no read.
+/// anything but no console, makes no read of the start-up state: the fake kernel has no row to answer one
+/// with, and a read would fail the call. An attach refused or that found its target gone, for a child that exited, is answered
+/// `RootExited` by the one look, with no read at all.
 ///
 /// Mutants: the read is made for every refused attach; for every failed step; the look is dropped from the
 /// arms with no read.
 #[skuld::test]
 fn only_the_attach_that_found_no_console_reads_the_child() {
-    use crate::child::graceful::shutdown::{run_ready, BlockingDriver};
-    use crate::identity::{spawn_kernel, FakeKernel};
-    use crate::os_process::fake::{Answer, FakeProcess};
+    use crate::identity::FakeKernel;
+    use crate::os_process::fake::Answer;
 
-    let answering = |exited: Answer, exit: ProxyExit| {
-        let fake = FakeProcess::new([exited]).with_kernel(spawn_kernel(FakeKernel::new()));
-        let child = crate::test_child::over_fake::child_over(&fake);
-        run_ready(super::result_of(
-            &BlockingDriver(&child),
-            &StopTarget::from(&child),
-            CtrlEvent::CtrlC,
-            std::path::Path::new("proxy.exe"),
-            exit,
-        ))
-    };
     for exit in [
         ProxyExit::from(ProxyAnswer::AttachDenied),
         ProxyExit::from(ProxyAnswer::TargetGone),
@@ -990,7 +975,8 @@ fn only_the_attach_that_found_no_console_reads_the_child() {
         ProxyExit::from(Cause::new(Step::AttachConsole, None)),
         ProxyExit::from(Cause::new(Step::Generate, Some(31))),
     ] {
-        let answer = answering(Answer::Running, exit);
+        let kernel = FakeKernel::new().on_exit_begun(Ok(false));
+        let (answer, ..) = answer_over(exit, kernel, [Answer::Running]);
         assert_ne!(answer.outcome(), crate::stop::SendOutcome::NotYet, "{exit:?}");
     }
 
@@ -998,7 +984,7 @@ fn only_the_attach_that_found_no_console_reads_the_child() {
         ProxyExit::from(ProxyAnswer::AttachDenied),
         ProxyExit::from(ProxyAnswer::TargetGone),
     ] {
-        let answer = answering(Answer::Exited, exit);
+        let (answer, ..) = answer_over(exit, FakeKernel::new(), [Answer::Exited]);
         assert!(matches!(answer, SendAnswer::RootExited(_)), "{exit:?}: {answer:?}");
     }
 }
@@ -1012,14 +998,15 @@ fn only_the_attach_that_found_no_console_reads_the_child() {
 /// looks).
 #[skuld::test]
 fn a_child_that_exited_before_the_read_is_answered_as_exited() {
+    use crate::identity::FakeKernel;
     use crate::os_process::fake::Answer;
 
     for exit in [
         ProxyExit::from(ProxyAnswer::TargetHasNoConsole),
         ProxyExit::from(Cause::new(Step::AttachConsole, Some(31))),
     ] {
-        let read = Err(std::io::Error::from_raw_os_error(299));
-        let (answer, _, looks, read_made) = answer_over_a_stated_read(exit, read, vec![Answer::Exited]);
+        let kernel = FakeKernel::new().on_start_state(Err(std::io::Error::from_raw_os_error(299)));
+        let (answer, _, looks, read_made) = answer_over(exit, kernel, [Answer::Exited]);
         assert!(read_made, "{exit:?}: the read comes first");
         assert_eq!(looks, 1, "{exit:?}: one look, after the failed read");
         let SendAnswer::RootExited(Error::Unassessable { detail, .. }) = &answer else {
@@ -1056,19 +1043,231 @@ fn an_attach_that_failed_in_setup_for_a_child_with_no_console_is_the_failed_step
     kill_release_reap(&child, sock, false);
 }
 
+/// The answers that say nothing was sent for a reason the child's own exit can be behind, each with the start-up
+/// read it is made over (`None`: it makes none). Every step before the generate is one, whatever its code;
+/// `AttachConsole` with Win32 error 31 reads the child's start-up state, and so does the attach that found no
+/// console.
+fn answers_an_exit_can_be_behind() -> Vec<(ProxyExit, Option<std::io::Result<crate::identity::StartupRead>>)> {
+    use crate::identity::StartupRead;
+
+    let mut answers = vec![
+        (ProxyExit::from(ProxyAnswer::AttachDenied), None),
+        (ProxyExit::from(ProxyAnswer::TargetGone), None),
+    ];
+    for exit in [
+        ProxyExit::from(ProxyAnswer::TargetHasNoConsole),
+        ProxyExit::from(Cause::new(Step::AttachConsole, Some(31))),
+    ] {
+        answers.extend([
+            (exit, Some(Err(std::io::Error::from_raw_os_error(299)))),
+            (exit, Some(Ok(StartupRead::NotBegun))),
+            (exit, Some(Ok(StartupRead::Initializing))),
+            (exit, Some(Ok(StartupRead::Finished { console_handle: 0 }))),
+            (exit, Some(Ok(StartupRead::Finished { console_handle: 92 }))),
+        ]);
+    }
+    for step in Step::ALL.into_iter().filter(|step| *step != Step::WaitForOwnCopy) {
+        answers.push((Cause::new(step, Some(5)).into(), None));
+        answers.push((Cause::new(step, None).into(), None));
+    }
+    answers
+}
+
+/// A kernel that answers the start-up read `read`, when there is one.
+fn kernel_reading(read: Option<std::io::Result<crate::identity::StartupRead>>) -> crate::identity::FakeKernel {
+    let kernel = crate::identity::FakeKernel::new();
+    match read {
+        Some(read) => kernel.on_start_state(read),
+        None => kernel,
+    }
+}
+
+/// A child whose exit has begun, though the look at its handle finds it running, is answered `RootExited` by
+/// every answer that sent nothing for a reason its exit can be behind, also where its start-up state still
+/// reads: an exit begins before the reads fail.
+///
+/// Mutants: whether the exit has begun is not read, is read for one answer only, or only after a failed
+/// start-up read.
+#[skuld::test]
+fn a_child_whose_exit_has_begun_is_answered_as_exited() {
+    use crate::os_process::fake::Answer;
+
+    for (exit, read) in answers_an_exit_can_be_behind() {
+        let label = format!("{exit:?} over the read {read:?}");
+        let kernel = kernel_reading(read).on_exit_begun(Ok(true));
+        let (answer, _, looks, reads_made) = answer_over(exit, kernel, [Answer::Running]);
+        let SendAnswer::RootExited(Error::Unassessable { detail, .. }) = &answer else {
+            panic!("{label}: {answer:?}")
+        };
+        assert!(
+            detail.contains("the child's exit had begun when cosca looked"),
+            "{label}: {detail}"
+        );
+        assert!(detail.contains("nothing was sent"), "{label}: {detail}");
+        assert_eq!(looks, 1, "{label}: the looks made");
+        assert!(reads_made, "{label}: the reads were made");
+    }
+}
+
+/// A child that had exited is answered `RootExited` by the same answers, from the look alone: whether the exit
+/// has begun is not read. The answer names the step that failed.
+///
+/// Mutant: a failed step makes no look (the answer is the step's `Io`).
+#[skuld::test]
+fn a_child_that_exited_during_the_ask_is_answered_as_exited_whatever_the_proxy_failed_at() {
+    use crate::os_process::fake::Answer;
+
+    for (exit, read) in answers_an_exit_can_be_behind() {
+        let label = format!("{exit:?} over the read {read:?}");
+        let (answer, _, looks, _) = answer_over(exit, kernel_reading(read), [Answer::Exited]);
+        let SendAnswer::RootExited(Error::Unassessable { detail, .. }) = &answer else {
+            panic!("{label}: {answer:?}")
+        };
+        assert!(
+            detail.contains("the child had exited when cosca looked"),
+            "{label}: {detail}"
+        );
+        if let ProxyExit::Cause(cause) = exit {
+            assert!(detail.contains(cause.step.name()), "{label}: {detail}");
+        }
+        assert_eq!(looks, 1, "{label}: the looks made");
+    }
+}
+
+/// A failed step of a proxy whose child runs on is the step's `Io`, `NotSent`, for every step before the
+/// generate.
+///
+/// Mutant: a failed step is answered as an exited child whatever the look and the read say.
+#[skuld::test]
+fn a_failed_step_over_a_running_child_is_the_steps_error() {
+    use crate::identity::FakeKernel;
+    use crate::os_process::fake::Answer;
+
+    for step in Step::ALL.into_iter().filter(|step| *step != Step::WaitForOwnCopy) {
+        let kernel = FakeKernel::new().on_exit_begun(Ok(false));
+        let (answer, ..) = answer_over(Cause::new(step, Some(5)).into(), kernel, [Answer::Running]);
+        assert!(
+            matches!(&answer, SendAnswer::NotSent(Error::Io(e), UnsentKind::NotSent) if e.to_string().contains(step.name())),
+            "{step:?}: {answer:?}"
+        );
+    }
+}
+
+/// A look at the exit that fails, or a read of whether it has begun that fails, is the answer, `NotSent`, with
+/// the OS's error.
+///
+/// Mutants: a failed read is taken for a running child, or for one whose exit has begun.
+#[skuld::test]
+fn a_look_or_an_exit_read_that_fails_is_the_answer() {
+    use windows::core::HRESULT;
+
+    use crate::identity::FakeKernel;
+    use crate::os_process::fake::Answer;
+
+    const ERROR_INVALID_HANDLE: i32 = 6;
+    for exit in [
+        ProxyExit::from(ProxyAnswer::AttachDenied),
+        ProxyExit::from(Cause::new(Step::OpenTarget, Some(5))),
+    ] {
+        let kernel = FakeKernel::new().on_exit_begun(Err(HRESULT::from_win32(ERROR_INVALID_HANDLE as u32)));
+        let (answer, ..) = answer_over(exit, kernel, [Answer::Running]);
+        let SendAnswer::NotSent(failed @ Error::Io(_), UnsentKind::NotSent) = &answer else {
+            panic!("{exit:?}: {answer:?}")
+        };
+        assert_eq!(
+            crate::error::first_os_code(failed),
+            Some(ERROR_INVALID_HANDLE),
+            "{exit:?}: {failed:?}"
+        );
+
+        let kind = std::io::ErrorKind::OutOfMemory;
+        let (answer, ..) = answer_over(exit, FakeKernel::new(), [Answer::Err(kind)]);
+        assert!(
+            matches!(&answer, SendAnswer::NotSent(Error::Io(e), UnsentKind::NotSent) if e.kind() == kind),
+            "{exit:?}: {answer:?}"
+        );
+    }
+}
+
+/// An answer the child's exit cannot be behind, or one after the event was generated, is given with no look at
+/// the child and no read: the kernel has no row to answer one with.
+///
+/// Mutant: the look follows every answer.
+#[skuld::test]
+fn an_answer_the_childs_exit_is_not_behind_makes_no_look() {
+    use crate::identity::FakeKernel;
+    use crate::os_process::fake::Answer;
+
+    for exit in [
+        ProxyExit::from(ProxyAnswer::Sent),
+        ProxyExit::from(ProxyAnswer::Unconfirmed),
+        wait_failed_after_generate(),
+        ProxyExit::from(ProxyAnswer::ConsoleIsCallers),
+        ProxyExit::from(ProxyAnswer::VersionMismatch),
+        ProxyExit::from(ProxyAnswer::Usage),
+        ProxyExit::from(ProxyAnswer::NoProxyHere),
+    ] {
+        let (answer, _, looks, _) = answer_over(exit, FakeKernel::new(), [Answer::Exited]);
+        assert_eq!(looks, 0, "{exit:?}: the looks made");
+        assert!(!matches!(answer, SendAnswer::RootExited(_)), "{exit:?}: {answer:?}");
+    }
+}
+
+/// A real child held in its exit, its handle not signalled: a stop whose proxy sent nothing is `Ok` on the
+/// root, and "nothing was sent" on the tree, as for an exited child.
+///
+/// Mutant: whether the exit has begun is not read (both calls are refused, as for a running child).
+#[skuld::test]
+fn a_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
+    for exit in [
+        ProxyExit::from(ProxyAnswer::AttachDenied),
+        ProxyExit::from(ProxyAnswer::TargetHasNoConsole),
+        ProxyExit::from(Cause::new(Step::OpenTarget, Some(5))),
+    ] {
+        let fixture = Fixture::answering(exit.code());
+        let (child, sock) = stopping_member(&fixture, ContainMode::Strongest);
+        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
+        assert!(
+            !StopTarget::from(&child)
+                .wait_exit(std::time::Duration::ZERO)
+                .expect("look at the child"),
+            "{exit:?}: the handle of a child held in its exit is not signalled"
+        );
+
+        child
+            .terminate()
+            .unwrap_or_else(|e| panic!("{exit:?}: a child in its exit is Ok: {e:?}"));
+        assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, exit);
+        let stopped = child.terminate_tree().expect_err("nothing was sent to the tree");
+        assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, exit);
+        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{exit:?}");
+        let Error::Unassessable { detail, .. } = stopped.error() else {
+            panic!("{exit:?}: {stopped:?}")
+        };
+        assert!(
+            detail.contains("the child's exit had begun when cosca looked"),
+            "{exit:?}: {detail}"
+        );
+
+        drop(held);
+        child.wait().expect("reap the member");
+        drop(sock);
+    }
+}
+
 /// `result_of`'s answer for the proxy's `exit`, for a child whose successive looks at its exit answer
-/// `looks`, and whose start-up state the fake kernel answers `read`; the child's pid, how many looks at its
-/// exit were made, and whether the read was made.
-fn answer_over_a_stated_read(
+/// `looks` and whose kernel is `kernel`; the child's pid, how many looks at its exit were made, and whether
+/// every row of `kernel` was taken.
+fn answer_over(
     exit: ProxyExit,
-    read: std::io::Result<crate::identity::StartupRead>,
-    looks: Vec<crate::os_process::fake::Answer>,
+    kernel: crate::identity::FakeKernel,
+    looks: impl IntoIterator<Item = crate::os_process::fake::Answer>,
 ) -> (SendAnswer, u32, usize, bool) {
     use crate::child::graceful::shutdown::{run_ready, BlockingDriver};
-    use crate::identity::{spawn_kernel, FakeKernel};
+    use crate::identity::spawn_kernel;
     use crate::os_process::fake::FakeProcess;
 
-    let kernel = std::sync::Arc::new(FakeKernel::new().on_start_state(read));
+    let kernel = std::sync::Arc::new(kernel);
     let fake = FakeProcess::new(looks).with_kernel(spawn_kernel(std::sync::Arc::clone(&kernel)));
     let child = crate::test_child::over_fake::child_over(&fake);
     let answer = run_ready(super::result_of(

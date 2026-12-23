@@ -818,8 +818,8 @@ impl Child {
     ///
     /// **What an error of the default says on Windows.** As for [`terminate`](Child::terminate). One more
     /// [`Error::Unassessable`] says the opposite of the proxy's: a root
-    /// the default sends through the proxy had exited when the call looked, and nothing was sent (the proxy
-    /// cannot name a member that outlived the root), with no proxy started. The variant alone cannot tell
+    /// the default sends through the proxy had exited, or its exit had begun, when the call looked, and nothing
+    /// was sent (the proxy cannot name a member that outlived the root). The variant alone cannot tell
     /// the two apart; the [`outcome`](crate::stop::StopError::outcome) does ([`NotSent`](crate::stop::SendOutcome::NotSent)
     /// here, [`Unknown`](crate::stop::SendOutcome::Unknown) for the proxy's). A caller that only wants the tree
     /// gone calls [`kill_tree`](Child::kill_tree) after any error.

@@ -15,6 +15,11 @@ pub(crate) trait Kernel: Sync {
     /// `PROCESS_QUERY_LIMITED_INFORMATION`. The caller decides what a failure means.
     fn creation_token(&self, handle: HANDLE) -> windows::core::Result<Key>;
 
+    /// Whether the exit of the process `handle` names has begun: its exit time is set (`GetProcessTimes`). The
+    /// kernel sets it before it signals the handle, so this can be `true` for a process a wait still finds
+    /// running. The handle needs `PROCESS_QUERY_LIMITED_INFORMATION`. The caller decides what a failure means.
+    fn exit_begun(&self, handle: HANDLE) -> windows::core::Result<bool>;
+
     /// `TerminateProcess(handle, exit_code)` on a live process handle the caller holds. Never
     /// blocks. The caller decides what a refusal means (`terminate_held`).
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()>;
@@ -37,6 +42,10 @@ impl Kernel for HostKernel {
         super::creation_token_result(handle)
     }
 
+    fn exit_begun(&self, handle: HANDLE) -> windows::core::Result<bool> {
+        super::exit_begun(handle)
+    }
+
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()> {
         // SAFETY: the caller's live process handle.
         unsafe { TerminateProcess(handle, exit_code) }
@@ -53,6 +62,7 @@ impl Kernel for HostKernel {
 
 forward_kernel! {
     fn creation_token(&self, handle: HANDLE) -> windows::core::Result<Key>;
+    fn exit_begun(&self, handle: HANDLE) -> windows::core::Result<bool>;
     fn terminate(&self, handle: HANDLE, exit_code: u32) -> windows::core::Result<()>;
     fn start_state(&self, handle: HANDLE) -> std::io::Result<StartupRead>;
     fn processes(&self) -> std::io::Result<Vec<ListedProcess>>;

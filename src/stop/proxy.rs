@@ -465,16 +465,71 @@ fn start_unread(saw: &str, read: std::io::Error) -> SendAnswer {
     )
 }
 
-/// One look at whether the child has exited, which reaps nothing: the answer when it had or the look
-/// failed, `None` when it had not. `cause` says what the proxy's failure was, up to and including that the
-/// child had exited when cosca looked.
+/// Whether `exit` says that nothing was sent for a reason the child's own exit can be behind. The other answers
+/// that sent nothing are about the caller's console or the program started as the proxy.
 #[cfg(windows)]
-async fn answer_if_exited<D: StopWaits>(driver: &D, cause: &str) -> Option<SendAnswer> {
-    match driver.root_exited(Duration::ZERO).await {
-        Err(look_failed) => Some(SendAnswer::NotSent(look_failed, UnsentKind::NotSent)),
-        Ok(true) => Some(SendAnswer::RootExited(root_exited(cause, PROXY_CANNOT_REACH_OUTLIVERS))),
-        Ok(false) => None,
+fn exit_can_be_behind(exit: ProxyExit) -> bool {
+    match exit {
+        ProxyExit::Cause(cause) => !cause.step.event_generated(),
+        ProxyExit::Answer(answer) => match answer {
+            ProxyAnswer::TargetGone | ProxyAnswer::TargetHasNoConsole | ProxyAnswer::AttachDenied => true,
+            ProxyAnswer::Sent
+            | ProxyAnswer::Usage
+            | ProxyAnswer::VersionMismatch
+            | ProxyAnswer::ConsoleIsCallers
+            | ProxyAnswer::Unconfirmed
+            | ProxyAnswer::NoProxyHere => false,
+        },
     }
+}
+
+/// Settles an `exit` that sent nothing ([`exit_can_be_behind`]) by the child's own exit: the answer for a child
+/// that had exited, or whose exit had begun, else `unsent`. It makes one look at the child's handle, which reaps
+/// nothing, and, when the look finds the child running, one read of whether its exit has begun: the handle is
+/// signalled only after that. A look or a read that fails is the answer.
+#[cfg(windows)]
+async fn settle_unsent<D: StopWaits>(
+    driver: &D,
+    target: &StopTarget<'_>,
+    exit: ProxyExit,
+    unsent: SendAnswer,
+) -> SendAnswer {
+    let child = target.child();
+    let found = match driver.root_exited(Duration::ZERO).await {
+        Ok(true) => "the child had exited",
+        Ok(false) => match child.proc.kernel().exit_begun(HANDLE(child.process_handle())) {
+            Ok(true) => "the child's exit had begun",
+            Ok(false) => return unsent,
+            Err(unread) => {
+                return SendAnswer::NotSent(
+                    Error::Io(crate::error::io_context(
+                        "nothing was sent, and whether the child's exit had begun could not be read",
+                        crate::error::win32_io_error(unread),
+                    )),
+                    UnsentKind::NotSent,
+                )
+            }
+        },
+        Err(look_failed) => return SendAnswer::NotSent(look_failed, UnsentKind::NotSent),
+    };
+    let what = match exit {
+        ProxyExit::Answer(answer) => format!("answered {answer:?}"),
+        ProxyExit::Cause(cause) => format!(
+            "failed at {}{}",
+            cause.step.name(),
+            cause
+                .os_code
+                .map_or_else(String::new, |code| format!(" with Win32 error {code}"))
+        ),
+    };
+    SendAnswer::RootExited(root_exited(
+        &format!(
+            "the console-event proxy for the child (pid {}) {what} (exit {}), and {found} when cosca looked",
+            target.pid(),
+            exit_text(exit.code())
+        ),
+        PROXY_CANNOT_REACH_OUTLIVERS,
+    ))
 }
 
 /// What the proxy's `exit` came to as the stop's send.
@@ -486,6 +541,19 @@ async fn result_of<D: StopWaits>(
     exe: &Path,
     exit: ProxyExit,
 ) -> SendAnswer {
+    // Reads the child's start-up state where the answer needs it. The look and the exit read come after it: an
+    // exit that began during the read is then seen.
+    let answer = answer_to(target, event, exe, exit);
+    if exit_can_be_behind(exit) {
+        settle_unsent(driver, target, exit, answer).await
+    } else {
+        answer
+    }
+}
+
+/// What the proxy's `exit` says of the send, for a child that has not exited.
+#[cfg(windows)]
+fn answer_to(target: &StopTarget<'_>, event: CtrlEvent, exe: &Path, exit: ProxyExit) -> SendAnswer {
     let sent = event.name();
     let answer = match exit {
         ProxyExit::Answer(answer) => answer,
@@ -495,12 +563,6 @@ async fn result_of<D: StopWaits>(
                 ERROR_GEN_FAILURE.0,
                 exit_text(exit.code())
             );
-            // A read that succeeds was of a child that had not exited, so only a failed read is followed by a look.
-            // Measured, not promised (native x64, build 26100, 10,000 exits per case): reads failed with
-            // `ERROR_PARTIAL_COPY` before the handle was signalled and never succeeded after, for the child's own
-            // exit after start-up, `TerminateProcess` before, during and after start-up, a start-up failed in the loader, and
-            // `TerminateJobObject` during and after start-up. A debugged child and ARM64 were not measured.
-            let exited = format!("{saw}, and the child had exited when cosca looked");
             let failed = || SendAnswer::NotSent(Error::Io(failed_step(cause, sent)), UnsentKind::NotSent);
             return match read_start(target) {
                 Ok(read) if read.finished_without_console() => failed(),
@@ -510,7 +572,7 @@ async fn result_of<D: StopWaits>(
                         "console-event proxy for pid {}: reading the child's start-up state failed: {read}",
                         target.pid()
                     );
-                    answer_if_exited(driver, &exited).await.unwrap_or_else(failed)
+                    failed()
                 }
             };
         }
@@ -528,14 +590,6 @@ async fn result_of<D: StopWaits>(
                 "the console-event proxy's attach to the child's console did not succeed (answer {answer:?}, exit \
                  {code})"
             );
-            let exited = format!(
-                "the console-event proxy's attach to the console of the child (pid {}) did not succeed \
-                 (answer {answer:?}, exit {code}), and the child had exited when cosca looked",
-                target.pid()
-            );
-            // The child's own exit is the one thing the proxy's answer cannot say: one look, after a failed read
-            // where the arm reads. A read that succeeds was of a child that had not exited, on the measured order
-            // the error-31 arm above cites (and its limits).
             let attach_refused = |looked: &str, cause: &str, remedies: &str| {
                 SendAnswer::NotSent(
                     unsupported(format!("{saw}{looked}, so nothing was sent. {cause} {remedies}"), None),
@@ -553,18 +607,15 @@ async fn result_of<D: StopWaits>(
                             "console-event proxy for pid {}: reading the child's start-up state failed: {read}",
                             target.pid()
                         );
-                        answer_if_exited(driver, &exited)
-                            .await
-                            .unwrap_or_else(|| start_unread(&saw, read))
+                        start_unread(&saw, read)
                     }
                 },
-                _ => answer_if_exited(driver, &exited).await.unwrap_or_else(|| {
-                    attach_refused(
-                        ", and the child had not exited when cosca looked",
-                        ATTACH_DENIED_CAUSE,
-                        REMEDIES,
-                    )
-                }),
+                // Given only once the look has found the child running.
+                _ => attach_refused(
+                    ", and the child had not exited when cosca looked",
+                    ATTACH_DENIED_CAUSE,
+                    REMEDIES,
+                ),
             }
         }
         ProxyAnswer::ConsoleIsCallers => not_sent(unsupported(
