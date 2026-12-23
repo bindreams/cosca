@@ -114,24 +114,28 @@ impl DrainWatch {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.fd, &mut buf);
         loop {
-            match reader.next() {
-                Ok(event) => {
-                    let flags = event.events();
+            // An event borrows the reader, so the closure hands back owned parts of it.
+            let next = rustix::io::retry_on_intr(|| {
+                reader.next().map(|event| {
                     let named_us = event
                         .file_name()
                         .is_some_and(|n| n.to_bytes() == self.name.as_encoded_bytes());
-                    if event.wd() == self.parent && flags.contains(ReadFlags::DELETE) && named_us {
+                    (event.wd(), event.events(), named_us)
+                })
+            });
+            match next {
+                Ok((wd, flags, named_us)) => {
+                    if wd == self.parent && flags.contains(ReadFlags::DELETE) && named_us {
                         self.gone = true;
                         changed = true;
                     }
                     if flags.intersects(ReadFlags::QUEUE_OVERFLOW | ReadFlags::IGNORED)
-                        || (event.wd() == self.events_watch && flags.contains(ReadFlags::MODIFY))
+                        || (wd == self.events_watch && flags.contains(ReadFlags::MODIFY))
                     {
                         changed = true;
                     }
                 }
                 Err(rustix::io::Errno::AGAIN) => return Ok(changed),
-                Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(Error::Io(e.into())),
             }
         }

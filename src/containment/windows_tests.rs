@@ -2811,7 +2811,7 @@ fn resume_initial_threads_asserts_its_handle_contract_in_debug() {
     _ = super::resume_initial_threads(std::ptr::null_mut(), super::SuspendCount::Any);
 }
 
-/// Release builds return the error instead. Runs in the release lane.
+/// Release builds return the error instead. No CI lane runs this.
 #[cfg(not(debug_assertions))]
 #[skuld::test]
 fn resume_initial_threads_reports_a_broken_handle_contract_in_release() {
