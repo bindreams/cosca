@@ -51,7 +51,9 @@ use self::prove::Proof;
 use self::refusal::FailedCall;
 use super::probe::{classify_unreadable, SignalProbe};
 use super::stat_parse::{parse_pgrp, parse_ppid, parse_starttime_jiffies, running_from_stat, Task};
-use super::{Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause};
+use super::{
+    Candidate, Existence, GroupRead, Liveness, OrderedRead, ParentRead, RawPid, Resolved, TokenKind, UnknownCause,
+};
 use crate::error::Error;
 
 /// `kill(pid, 0)` — existence/permission check only, no signal delivered. The target
@@ -685,22 +687,14 @@ pub(super) fn of_stat(
     }
 }
 
-/// Whether the process `pid` names is in process group `pgid`, read from one `stat` that gives both its identity and
-/// its group. A `stat` with no parseable group is [`GroupRead::Unknown`], with no cause.
+/// Whether `candidate` is in process group `pgid`, read from one `stat` that gives both its identity and its group. A
+/// `stat` with no parseable group is [`GroupRead::Unknown`], with no cause.
 ///
-/// `expected`: the process the caller means, when it has one. A pid that another process holds is [`GroupRead::Gone`],
-/// and so is one that changed holder during the read ([`of_stat`]).
-pub(crate) fn group_member(
-    kernel: &dyn Kernel,
-    pid: RawPid,
-    pgid: RawPid,
-    expected: Option<super::ProcessId>,
-) -> GroupRead {
-    debug_assert!(
-        !expected.is_some_and(|expected| expected.pid() != pid),
-        "{expected:?} is not the process asked about, at pid {pid}"
-    );
-    match super::ProcessId::of_stat_with(kernel, pid, expected.map(|id| id.key)) {
+/// A [`Candidate::Process`] whose pid another process holds is [`GroupRead::Gone`], and so is one whose pid changed
+/// holder during the read ([`of_stat`]).
+pub(crate) fn group_member(kernel: &dyn Kernel, candidate: Candidate, pgid: RawPid) -> GroupRead {
+    let pid = candidate.pid();
+    match super::ProcessId::of_stat_with(kernel, pid, candidate.key()) {
         (Resolved::Found((id, stat)), _) => match parse_pgrp(&stat) {
             Some(group) if group == pgid => GroupRead::Member { id, system: false },
             Some(_) => GroupRead::Elsewhere,

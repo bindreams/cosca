@@ -708,7 +708,7 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
 /// A member whose pid another process takes while the second look reads its `stat` is no survivor, on that read
 /// alone: every later open of the pid fails here (`EMFILE`), which would keep the refusal.
 ///
-/// Mutant: `second_look` passes `group_member` no identity.
+/// Mutant: `second_look` asks `group_member` about whoever holds the number.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor() {

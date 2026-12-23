@@ -9,7 +9,7 @@ use rustix::process::{Pid, PidfdFlags};
 
 use super::HolderChange;
 use crate::identity::stat_parse::stat_fixture;
-use crate::identity::{ticks_host, FakeKernel, GroupRead, HostKernel, Key, ProcessId, Resolved};
+use crate::identity::{ticks_host, Candidate, FakeKernel, GroupRead, HostKernel, Key, ProcessId, Resolved};
 
 const PID: u32 = 4242;
 const STAT: &str = "4242/stat";
@@ -173,7 +173,7 @@ fn a_child_that_takes_the_pid_during_the_read_is_found_under_its_parent() {
 fn a_group_member_that_takes_the_pid_during_the_read_is_a_member() {
     for way in ways() {
         let (kernel, _writer) = taken_during_the_stat_read(way, &stat_of(7, 9));
-        let read = super::group_member(&kernel, PID, 9, None);
+        let read = super::group_member(&kernel, Candidate::HolderOf(PID), 9);
         assert!(
             matches!(read, GroupRead::Member { id: found, .. } if found == id(101)),
             "{way:?}: {read:?}"

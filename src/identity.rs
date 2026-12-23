@@ -737,7 +737,36 @@ pub(crate) use backend::descriptors::{descriptors, DescriptorsOutcome};
 #[cfg(unix)]
 pub(crate) use backend::group_member;
 
-/// What [`group_member`] found of a pid its process group's listing named.
+/// Whom [`group_member`] is asked about.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Candidate {
+    /// Whichever process holds this number.
+    HolderOf(RawPid),
+    /// This process, and no other that holds its number now.
+    Process(ProcessId),
+}
+
+#[cfg(unix)]
+impl Candidate {
+    /// The number to read.
+    fn pid(self) -> RawPid {
+        match self {
+            Candidate::HolderOf(pid) => pid,
+            Candidate::Process(id) => id.pid,
+        }
+    }
+
+    /// The key the number's holder must have; `None`: any.
+    fn key(self) -> Option<Key> {
+        match self {
+            Candidate::HolderOf(_) => None,
+            Candidate::Process(id) => Some(id.key),
+        }
+    }
+}
+
+/// What [`group_member`] found of a [`Candidate`].
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) enum GroupRead {
@@ -746,7 +775,7 @@ pub(crate) enum GroupRead {
     Member { id: ProcessId, system: bool },
     /// The process that holds the pid is in another group now.
     Elsewhere,
-    /// No process holds the pid, or, for a caller that named one, that process does not.
+    /// No process holds the pid, or, for a [`Candidate::Process`], that process does not.
     Gone,
     /// The read failed, as the cause says.
     Unknown(UnknownCause),
