@@ -354,10 +354,9 @@ pub enum ElevatedVia {
     ///   spawn-time [`crate::error::ElevationErrorKind::AuthDeclined`].
     /// - Process containment cannot span the boundary, so `.contain()` is rejected
     ///   up front.
-    /// - A `current_dir()` the caller can traverse but root cannot (NFS
-    ///   `root_squash`) fails the `cd` on the far side of the trampoline: the program
-    ///   never runs and the failure surfaces as a bare non-zero exit, because the
-    ///   explaining stderr is not relayed.
+    /// - Root enters the `current_dir()`, after the authentication dialog. If it is
+    ///   missing, or root cannot enter it (NFS `root_squash`), the program never runs:
+    ///   a non-zero exit, not a spawn error.
     ///
     /// The command text is visible to anyone able to inspect the running processes —
     /// a real difference from `sudo` and from UAC. Do not put a secret in the argv of
@@ -479,8 +478,9 @@ fn backend_unusable(backend_path: &std::path::Path) -> bool {
 }
 
 /// Remap a DERIVED-backend spawn error honestly. The derived command's program IS the
-/// elevation backend, but it also carries the caller's `current_dir()` — a bad cwd
-/// yields the same `NotFound`/`PermissionDenied` kinds. So only remap to
+/// elevation backend, but for `sudo`, `doas` and `pkexec` it also carries the caller's
+/// `current_dir()`, and a bad one yields the same `NotFound`/`PermissionDenied` kinds
+/// (osascript's carries none: root enters it, in the script). So only remap to
 /// `BackendUnavailable` when the backend path itself is unusable (missing, or on unix
 /// present-but-not-executable); otherwise the original `Io` survives. The remapped error names the
 /// backend path, and the underlying `io::Error` is its `source`.

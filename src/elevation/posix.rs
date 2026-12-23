@@ -810,6 +810,7 @@ pub(crate) fn rewrite_with(
             let derived = cmd.derive_for_elevation(
                 input,
                 env_ops,
+                cmd.cwd().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::AlreadyElevated,
                     stripped_env: stripped,
@@ -873,6 +874,7 @@ pub(crate) fn rewrite_with(
             let mut derived = cmd.derive_for_elevation(
                 CommandInput::Argv(argv),
                 new_ops,
+                cmd.cwd().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::Wrapped(backend),
                     stripped_env: stripped,

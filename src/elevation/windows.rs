@@ -714,6 +714,7 @@ fn spawn_already_elevated(
     let mut derived = cmd.derive_for_elevation(
         input,
         env_ops,
+        cmd.cwd().map(ToOwned::to_owned),
         crate::elevation::already_elevated_report(ElevatedStdio::Passthrough),
     );
     crate::child::spawn::spawn_unelevated(&mut derived, kill_on_drop, policy, kernel, env)

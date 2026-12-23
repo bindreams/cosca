@@ -79,19 +79,16 @@ fn is_posix_absolute(s: &OsStr) -> Result<bool, Error> {
 /// The `/bin/sh` command text: an optional `cd`, then `exec` of the quoted argv.
 ///
 /// `exec` replaces the shell so the payload is the trampoline's direct child rather
-/// than sitting under an idle `sh`. The cwd is stated rather than inherited: `do
-/// shell script` does not carry the caller's working directory across the
-/// authorization trampoline.
+/// than sitting under an idle `sh`. The `cd` is the only entry into the cwd: `do shell
+/// script` does not carry a working directory across the authorization trampoline.
 ///
-/// Requiring the cwd to be absolute makes osascript's directory and the script's
-/// `cd -P --` resolve the same PATH. `-P` makes the `cd` read it as the kernel's `chdir` does —
-/// osascript's own cwd, and the unelevated spawn's: a shell's default logical `cd` takes
-/// `link/..` to the directory holding `link`, not to the parent of its target, and would run
-/// the payload in a different directory. It does not make them resolve the same OUTCOME:
-/// the `cd` runs as root on the far side of the trampoline, so a directory the
-/// caller can traverse but root cannot (NFS `root_squash`) fails there, `&&`
-/// short-circuits, and the payload never runs. That surfaces as a bare non-zero
-/// exit, since [`ElevatedStdio::OsascriptRelay`] never relays the payload's stderr.
+/// `-P` makes the `cd` read the path as the kernel's `chdir` does, and so as the unelevated
+/// spawn does: a shell's default logical `cd` takes `link/..` to the directory holding
+/// `link`, not to the parent of its target, and would run the payload in a different directory.
+///
+/// Root runs the `cd`, after the prompt; see
+/// [`ElevatedVia::MacosOsascript`](crate::elevation::ElevatedVia::MacosOsascript) for a directory it
+/// cannot enter.
 ///
 /// Precondition: `program` and `cwd` are POSIX-absolute — enforced by
 /// [`gui_structural_launch`].
@@ -210,18 +207,15 @@ pub(crate) fn gui_structural_launch(cmd: &Command) -> Result<Launch, Error> {
     // First, so a program set by `executable()` or `raw_executable()` is refused whatever else is
     // wrong, as on every backend.
     let argv = super::elevation_argv(cmd, &ARGV_REFUSALS)?;
-    // The caller's cwd is applied twice — to osascript, and as `cd -P --` inside the
-    // script — and the trampoline does not carry a cwd across, so a RELATIVE path
-    // resolves against two different bases and the two silently disagree. Absolute
-    // makes them name the same directory.
+    // The trampoline does not carry a cwd across, so the script's `cd -P --` would resolve a
+    // RELATIVE path against the trampoline's directory, not the caller's.
     if let Some(dir) = cmd.cwd() {
         if !is_posix_absolute(dir.as_os_str())? {
             return Err(unsupported(
                 "macOS graphical elevation with a relative current_dir()",
                 format!(
-                    "{dir:?} would resolve against this process's directory for osascript but \
-                     against whatever the authorization trampoline hands the elevated shell for \
-                     the command itself; pass an absolute path"
+                    "{dir:?} would resolve against whatever directory the authorization trampoline \
+                     hands the elevated shell; pass an absolute path"
                 ),
             ));
         }
@@ -336,12 +330,8 @@ pub(crate) fn build_rewrite(
     let shell_command = build_shell_command(&program, &args, cmd.cwd())?;
     let script = wrap_do_shell_script(&shell_command, arg_max)?;
 
-    // The derived command carries the cwd AS WELL AS the script stating it: a bogus
-    // directory becomes a precise spawn-time `Io` error instead of an opaque non-zero
-    // exit, and the script's `cd -P --` makes the payload's cwd deterministic either
-    // way. The two name the same directory by construction. It carries kill_on_drop too:
-    // the async spawn recurses with `spawn(&mut derived)` and re-reads the flag off the
-    // DERIVED command, so a caller's `.kill_on_drop(false)` must reach it.
+    // No cwd: root enters it, in the script. Entering it here would check it as the caller, and
+    // refuse a directory only root can enter.
     let derived = cmd.derive_for_elevation(
         CommandInput::Argv(vec![
             osascript.as_os_str().to_os_string(),
@@ -349,6 +339,7 @@ pub(crate) fn build_rewrite(
             OsString::from(script),
         ]),
         Vec::new(),
+        None,
         report,
     );
     // When kill_on_drop is set, SAY SO — the default must not be silent (see
