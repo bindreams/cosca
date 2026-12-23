@@ -357,20 +357,25 @@ async fn async_posix_elevated_child_runs_as_root(#[fixture(elevation)] _group: &
 }
 
 // `Backend::Pkexec` with `Auth::Gui`: the lane's polkit rule authorizes the user, so no agent is needed.
+// The shell prints its own pid. `pkexec` execs the program, so that is the pid the spawn tracks.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn pkexec_gui_auth_reaches_root(#[fixture(elevation)] _group: &Group) {
     require_unelevated();
     let mut c = common::command(common::Console::Hidden);
-    c.args(["/usr/bin/id", "-u"])
+    c.args(["/bin/sh", "-c", "id -u; echo $$"])
         .elevation_backend(cosca::elevation::Backend::Pkexec)
         .elevation_auth(cosca::elevation::Auth::Gui);
-    let out = c.output().expect("pkexec elevated output");
-    assert!(out.status.success(), "pkexec id -u failed: {out:?}");
+    c.stdin(cosca::Stdio::null()).unwrap();
+    c.stdout(cosca::Stdio::pipe()).unwrap();
+    c.stderr(cosca::Stdio::pipe()).unwrap();
+    let mut child = c.spawn().expect("pkexec elevated spawn");
+    let out = child.communicate(None).expect("pkexec elevated output");
+    assert!(out.status.success(), "the pkexec shell failed: {out:?}");
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "0",
-        "the pkexec child was not root"
+        String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(),
+        ["0", &child.pid().to_string()],
+        "expected uid 0 and the tracked process's pid: {out:?}"
     );
 }
 
