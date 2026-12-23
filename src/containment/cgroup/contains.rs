@@ -36,14 +36,15 @@ impl CgroupLeaf {
         // The leaf's drop makes this step again and reports what remains. A leaf that is occupied
         // is the expected failure; one already gone is proof of a drain. Any other failure
         // (EACCES, EIO) is the environment's, so it is logged, never asserted.
-        if let Err(super::RemovalFailure { rmdir: e, .. }) = self.remove_else_kill() {
-            let occupied = matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
-            if !occupied && !super::removed_after_drain(&e) {
-                log::debug!(
-                    "child {child}: its leaf's first rmdir failed ({report})",
-                    report = crate::error::Report(&e)
-                );
-            }
+        let Err(super::RemovalFailure { rmdir, .. }) = self.remove_else_kill() else {
+            return;
+        };
+        let occupied = matches!(rmdir.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY));
+        if !occupied && !super::removed_after_drain(&rmdir) {
+            log::debug!(
+                "child {child}: its leaf's first rmdir failed ({report})",
+                report = crate::error::Report(&rmdir)
+            );
         }
         if !self.kill_landed() {
             return;
@@ -162,8 +163,8 @@ impl Contains for CgroupLeaf {
             .and_then(super::ProcPlace::shown_inside)
     }
 
-    /// A `cgroup.kill` that landed (or found the leaf gone) and where `child` is says it was in the
-    /// leaf (see [`Subtree::reached_by`](super::Subtree::reached_by)).
+    /// A `cgroup.kill` landed, or the leaf is gone, and where `child` is says it was in the leaf
+    /// (see [`Subtree::reached_by`](super::Subtree::reached_by)).
     fn reached(&self, child: &crate::child::owned::OwnedChild) -> Result<bool, crate::error::Error> {
         self.subtree()?.reached(child)
     }

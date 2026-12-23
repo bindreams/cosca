@@ -4,10 +4,14 @@
 //! the same way (`cgroup_a_created_leaf_reads_through_the_kernel_it_was_created_over`).
 
 use super::{CgroupLeaf, Unsignalled};
-use crate::containment::cgroup::test_support::{handle_of, kill_record, pidfd_of};
-use crate::containment::cgroup::{NotPlaced, PlacedAtRemoval, Subtree, Swept};
+use crate::child::owned::owned_tests::teardown::held_owned_blocker;
+use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, kill_record, pidfd_of};
+use crate::containment::cgroup::{fault, NotPlaced, PlacedAtRemoval, Subtree, Swept};
 use crate::containment::mechanism::Contains;
+use crate::error::ChildFate;
 use crate::identity::{spawn_kernel, FakeKernel, HostKernel};
+use crate::os_process::child::ExitRecord;
+use crate::os_process::fake::ReapAnswer;
 use crate::test_groups::{cgroup, Group};
 
 /// A pid above any `pid_max`: no host process has it.
@@ -347,4 +351,73 @@ fn a_subtree_places_a_child_through_the_kernel_its_box_owns() {
     );
 
     assert!(subtree.reached(&child).expect("the stated row places the child"));
+}
+
+/// The cgroup id [`look_after_removal`] states for its leaf.
+const LEAF_ID: u64 = 7;
+
+/// The fate a look finds for a front whose pidfd states the cgroup id `placed_in`, once the empty leaf that
+/// was given it is gone: `remove` runs first, then the leaf's own teardown. `reaps` states what each look at the
+/// front's exit answers, so a front whose exit does not show yet is `Running` first. `/proc` names a cgroup
+/// outside the leaf.
+fn look_after_removal(placed_in: u64, reaps: Vec<ReapAnswer>, remove: impl FnOnce(&std::path::Path)) -> ChildFate {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let leaf_path = dir.path().join("cosca-removed-under-a-front");
+    std::fs::create_dir(&leaf_path).expect("create the leaf");
+    let mut leaf = entered_leaf_at(leaf_path.clone());
+    leaf.set_cgroup_path_for_test("/leaf".to_owned());
+    let subtree = leaf.subtree_with(Some(LEAF_ID));
+    let elsewhere = FakeKernel::over(&HostKernel).on_every_pid_read("cgroup", Ok(b"0::/elsewhere\n"));
+    let (front, stdin) = held_owned_blocker(|f| f.reaps(reaps).with_kernel(spawn_kernel(elsewhere)));
+    let pid = front.pid().expect("the held child has a pid");
+
+    remove(&leaf_path);
+    drop(leaf);
+    assert!(!leaf_path.exists(), "the empty leaf is removed");
+    let look = {
+        let _placed = fault::force_pidfd_cgroup_id(placed_in);
+        front.look_at_front(None, Ok(Some(&subtree)), None)
+    };
+
+    // The real blocker ends on its stdin's close, and is the test's to reap.
+    drop((front, stdin));
+    crate::child::front_kill_tests::reap(pid);
+    look.fate
+}
+
+/// A front whose exit does not show yet, then does.
+fn exiting() -> Vec<ReapAnswer> {
+    let record = ExitRecord::Status(std::process::ExitStatus::default());
+    vec![ReapAnswer::Running, ReapAnswer::Exited(record)]
+}
+
+/// An exiting task leaves its cgroup's count of live tasks before its exit shows, so an empty leaf can be
+/// removed while its front still reads as running. The front is placed in the removed leaf, so its exit
+/// follows: the look waits for it and reaps it, though no `cgroup.kill` was written.
+///
+/// Mutant: the leaf's removal is not recorded, so the front is left running.
+#[skuld::test]
+fn a_front_placed_in_a_leaf_its_teardown_removed_is_waited_for_and_reaped() {
+    assert_eq!(look_after_removal(LEAF_ID, exiting(), |_| {}), ChildFate::Reaped);
+}
+
+/// The same front, whose empty leaf another party removed before the teardown: its `rmdir` finds the leaf gone.
+///
+/// Mutant: only a removal by the leaf's own `rmdir` is recorded.
+#[skuld::test]
+fn a_front_placed_in_a_leaf_another_party_removed_is_waited_for_and_reaped() {
+    let fate = look_after_removal(LEAF_ID, exiting(), |leaf| {
+        std::fs::remove_dir(leaf).expect("remove the leaf behind the handle's back");
+    });
+    assert_eq!(fate, ChildFate::Reaped);
+}
+
+/// The removal says nothing of a front that left the leaf before it: it may run on, so it is looked at once and
+/// never waited for.
+///
+/// Mutant: a removed leaf counts every task as reached, wherever it is.
+#[skuld::test]
+fn a_front_that_left_its_leaf_before_the_removal_is_left_running() {
+    let fate = look_after_removal(LEAF_ID + 1, exiting(), |_| {});
+    assert_eq!(fate, ChildFate::Running { id: None });
 }

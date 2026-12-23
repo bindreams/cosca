@@ -154,7 +154,8 @@ before it removes the leaf ([#194]). `kill_tree()` waits for the drain itself, s
 `async fn` that awaits it, so its drop finds the leaf drained; `send_kill_tree()`, sync or async,
 leaves the wait to the drop, which blocks the dropping thread: await `wait_tree()` first. So does an
 async `kill_tree()` future dropped after its kill was sent: the members stay killed, and only the
-wait stops.
+wait stops. A leaf's removal bounds the wait as a landed kill does: `rmdir` succeeds only once no live
+process is in the leaf, so a root still placed in a removed leaf is exiting.
 
 A drop with no landed kill does bounded work only: disarmed and never killed, or armed with a kill
 that failed, could not be sent or did not reach the root, so the root may still run. It may send a bounded number of

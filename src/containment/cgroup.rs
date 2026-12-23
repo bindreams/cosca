@@ -60,8 +60,9 @@
 //! that leaf is disarmed, and its `Drop` never kills. A child cosca gives up on is also killed
 //! itself, through its pidfd, whatever the leaf's kill returned — it may have left the leaf, or
 //! never entered it — and, when it may have exec'd outside the leaf, as the process group it leads. An
-//! elevation front is sent nothing: an exited one is reaped, and one its leaf's kill reached is
-//! waited for (see `tear_down_held`, which looks at it through the leaf's `Subtree`).
+//! elevation front is sent nothing: an exited one is reaped, and one its leaf's kill reached, or
+//! still placed in a leaf that is gone, is waited for (see `tear_down_held`, which looks at it
+//! through the leaf's `Subtree`).
 //!
 //! **Ownership.** The child is this process's own, but another reaper in the process may reap it
 //! (see `Command::contain`), so cosca looks at it through its handle before anything it sends by

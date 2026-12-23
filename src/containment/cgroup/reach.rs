@@ -198,7 +198,7 @@ impl PlacedAtRemoval {
 /// leaf is removed: the leaf's own cgroup id (`None` if unreadable: tasks are then placed through
 /// `/proc`), its directory, its unified-hierarchy path, the ids of the cgroups known to be under it
 /// (see [`Swept`](super::Swept)), its front's place before its removal, whether a kill through
-/// it has landed (the leaf's own record).
+/// it has landed or it is gone (the leaf's own record).
 #[derive(Debug)]
 pub(crate) struct Subtree {
     leaf_id: Option<u64>,
@@ -384,12 +384,14 @@ impl Subtree {
         Ok(dying_in(&text))
     }
 
-    /// Whether a kill through the leaf landed and reached the task `pid` (see [`holds`](Self::holds)):
-    /// only then does the task's exit follow, so only then may it be waited for. `seen` is as in
+    /// Whether a kill through the leaf landed and reached the task `pid` (see [`holds`](Self::holds)),
+    /// or the leaf is gone and the task is still placed in it, which only an exiting task is
+    /// ([`KillRecord`]): only then does the task's exit follow, so only then may it be waited
+    /// for. `seen` is as in
     /// [`holds_seen`](Self::holds_seen): the pidfd route answers from it when the leaf's id is
-    /// unknown. `holds` alone says where the task is; this adds that the kill landed. It reads
-    /// `false` for a kill that did not land and for a task that left the leaf, so a caller cannot tell
-    /// them apart.
+    /// unknown. `holds` alone says where the task is; this adds that the kill landed or the leaf is
+    /// gone. It reads `false` for a live leaf whose kill did not land and for a task that left the
+    /// leaf, so a caller cannot tell them apart.
     pub(crate) fn reached_by(
         &self,
         kernel: &dyn crate::identity::Kernel,

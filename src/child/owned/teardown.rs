@@ -116,7 +116,8 @@ pub(crate) struct Kill {
 
 /// Whether a kill sent elsewhere (a cgroup leaf's `cgroup.kill`) reached a child.
 pub(crate) trait Reach {
-    /// `Ok(true)`: the kill landed and reached `child`, so its exit follows. `Err`: where `child` is
+    /// `Ok(true)`: the kill landed and reached `child`, or `child` is still placed in a leaf that is
+    /// gone, which only an exiting task is; either way its exit follows. `Err`: where `child` is
     /// could not be read, so whether the kill reached it is not known.
     fn reached(&self, child: &OwnedChild) -> Result<bool, Error>;
 

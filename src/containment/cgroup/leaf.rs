@@ -398,10 +398,11 @@ pub(crate) struct CgroupLeaf {
     /// Whether the caller still wants cosca to manage the tree. Cleared by `disarm`, for
     /// `detach()` and `kill_on_drop(false)`. `Drop` kills only while this and `entered` both hold.
     armed: AtomicBool,
-    /// What [`hard_kill`](Self::hard_kill)'s `cgroup.kill` writes answered. A teardown of the leaf
-    /// reads it, and writes only if none was made. A disarmed `Drop` reads it to tell a tree the
-    /// caller killed, whose leaf has not drained yet, from one left running, and a kill that failed
-    /// from one never made. [`terminate`](Self::terminate) does not set it: a SIGTERM can be caught.
+    /// What [`hard_kill`](Self::hard_kill)'s `cgroup.kill` writes answered, and whether the leaf is
+    /// gone. A teardown of the leaf reads it, and writes only if none was made. A disarmed `Drop`
+    /// reads it to tell a tree the caller killed, whose leaf has not drained yet, from one left
+    /// running, and a kill that failed from one never made. [`terminate`](Self::terminate) does not
+    /// set it: a SIGTERM can be caught.
     kill: std::sync::Arc<KillRecord>,
     /// The elevation front this leaf's child is, by pid, whose place is recorded in `placed` before
     /// each `rmdir` (see [`watch_front`](Self::watch_front)).
@@ -600,7 +601,7 @@ impl CgroupLeaf {
 
     /// The leaf as a place to read a task's membership in, once the leaf may be gone: its own
     /// cgroup id, its directory, its path, what its sweep removed, and whether a kill through it
-    /// has landed.
+    /// has landed or it is gone.
     pub(crate) fn subtree(&self) -> Result<Subtree, crate::error::Error> {
         #[cfg(test)]
         if let Some(errno) = fault::subtree_fails() {
@@ -678,7 +679,8 @@ impl CgroupLeaf {
         }
     }
 
-    /// Removes the leaf's directory, once: after a removal that succeeded, `Ok` without touching it.
+    /// Removes the leaf's directory, once: after a removal that succeeded, `Ok` without touching it. A
+    /// leaf removed here, or found gone, is recorded as a landed kill is ([`KillRecord`]).
     fn rmdir_leaf(&self) -> io::Result<()> {
         if self.removed.load(Ordering::Relaxed) {
             return Ok(());
@@ -698,6 +700,9 @@ impl CgroupLeaf {
         let removed = self.dir.rmdir();
         if removed.is_ok() {
             self.removed.store(true, Ordering::Relaxed);
+        }
+        if removed.as_ref().err().is_none_or(removed_after_drain) {
+            self.kill.record(Ok(()));
         }
         removed
     }
@@ -757,9 +762,10 @@ impl CgroupLeaf {
         }
     }
 
-    /// Whether a `cgroup.kill` write on this leaf landed, or found the leaf gone, by any handle's
-    /// teardown. A failed write after it does not undo it: the landed kill still bounds the leaf's
-    /// drain. Every reader that asks whether a kill landed asks here.
+    /// Whether a `cgroup.kill` write on this leaf landed, by any handle's teardown, or the leaf is
+    /// gone: the exit of whatever is placed in it follows. A failed write after it does not undo it:
+    /// the landed kill still bounds the leaf's drain. Every teardown that asks whether a kill landed
+    /// asks here.
     pub(crate) fn kill_landed(&self) -> bool {
         self.kill.landed()
     }
@@ -775,11 +781,12 @@ impl CgroupLeaf {
     }
 
     /// The first step of the leaf's teardown, which [`Drop`] and an awaited teardown both take: the
-    /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write ([`kill_unless_written`](Self::kill_unless_written))
-    /// when the child entered the leaf and it is armed. A leaf that is empty is removed and records
-    /// no kill. The awaited teardown awaits the drain this kill bounds before it drops the leaf, so
-    /// the drop finds it drained. `Err` says why the leaf was not removed, and whether the kill
-    /// through it was refused.
+    /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write
+    /// ([`kill_unless_written`](Self::kill_unless_written)) when the child entered the leaf and it
+    /// is armed. A leaf that is empty is removed with no write, and its removal recorded
+    /// ([`rmdir_leaf`](Self::rmdir_leaf)). The awaited teardown awaits the drain this kill bounds
+    /// before it drops the leaf, so the drop finds it drained. `Err` says why the leaf was not
+    /// removed, and whether the kill through it was refused.
     pub(crate) fn remove_else_kill(&self) -> Result<(), RemovalFailure> {
         let Err(rmdir) = self.rmdir_leaf() else {
             return Ok(());
