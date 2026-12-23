@@ -887,8 +887,8 @@ impl CgroupLeaf {
     /// makes the call an error (see [`terminate_tree`](crate::Child::terminate_tree)); `cgroup.kill`
     /// still reaches it.
     ///
-    /// A listed member that got no signal for any reason but its exit is logged at `warn`, naming
-    /// the leaf and the pid, and makes the call an error once every member was tried:
+    /// A listed member that got no signal for any reason but its exit makes the call an error, which names
+    /// the leaf and the pid, once every member was tried:
     /// [`Error::Containment`](crate::error::Error::Containment) if a send failed, otherwise
     /// [`Error::Unassessable`](crate::error::Error::Unassessable) for members that could not be
     /// pinned or placed, a listed pid `0` (a member in a pid namespace this process cannot see), or
@@ -1034,7 +1034,6 @@ impl CgroupLeaf {
         } else {
             Error::Unassessable { detail, source }
         };
-        log::warn!("cgroup terminate: {}", crate::error::Report(&error));
         answer(Err(error))
     }
 
