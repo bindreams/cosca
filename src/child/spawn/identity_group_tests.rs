@@ -53,7 +53,7 @@ impl Armed {
 
 /// The record the cleanup owes when it cannot kill the group of `pid`: one `warn` that names it.
 pub(crate) fn left_running_note(pid: u32) -> String {
-    format!("members of the process group of pid {pid} may be left running")
+    format!("its members may be left running: killing the process group of pid {pid}")
 }
 
 /// What a failed spawn did, as the tests below read it.
@@ -77,10 +77,13 @@ pub(crate) enum Container {
     /// `BestEffort` with no cgroup leaf made (what a host without a delegated cgroup gives), so the
     /// process group set before the spawn is the containment.
     Leafless,
+    /// A `Strongest` root in its cgroup leaf, whose placement report the spawn could not read: the leaf is
+    /// the containment.
+    LeafUnread,
 }
 
 impl Container {
-    /// The mode to contain the root with, and a guard that ends a forced placement failure.
+    /// The mode to contain the root with, and a guard that ends the forced leaf or placement failure.
     pub(crate) fn arm(self) -> (crate::ContainMode, PlacementForced) {
         match self {
             Container::Session => (crate::ContainMode::Session, PlacementForced),
@@ -94,18 +97,23 @@ impl Container {
                 crate::containment::cgroup::fault::set_force_leaf_open_failure(libc::EMFILE);
                 (crate::ContainMode::BestEffort, PlacementForced)
             }
+            Container::LeafUnread => {
+                crate::containment::cgroup::fault::set_force_unread_report(libc::EISDIR);
+                (crate::ContainMode::Strongest, PlacementForced)
+            }
         }
     }
 }
 
 /// Clears this thread's forced placement result, which only the forked child takes, and a forced
-/// leaf failure the spawn did not reach.
+/// leaf failure or unread report the spawn did not reach.
 pub(crate) struct PlacementForced;
 
 impl Drop for PlacementForced {
     fn drop(&mut self) {
         crate::containment::cgroup::fault::take_force_placement_write_result();
         crate::containment::cgroup::fault::take_force_leaf_open_failure();
+        crate::containment::cgroup::fault::take_force_unread_report();
     }
 }
 
@@ -250,4 +258,41 @@ fn cgroup_a_spawn_whose_leaf_did_not_take_its_root_reaped_before_its_identity_re
     #[fixture(cgroup)] _cgroup: &Group,
 ) {
     below_6_9_sends_nothing_to_the_group(Container::LeafNotTaken);
+}
+
+/// A `Strongest` root of unread placement that was reaped before its identity read has its leaf's kill alone. When
+/// the kernel refuses that kill, the member the root left lives on, and the spawn's error says so in its `cleanup`.
+/// Only the first write is refused, so a second one would kill the member.
+///
+/// Mutants: the refusal is only the leaf's warn; the group is killed beside the leaf; `cgroup.kill` is written again.
+#[skuld::test]
+fn cgroup_a_spawn_of_unread_placement_whose_root_was_reaped_and_whose_leafs_kill_is_refused_says_so(
+    #[fixture(cgroup)] _cgroup: &Group,
+) {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let refused = crate::containment::cgroup::fault::fail_next_kill_write();
+    let failed = failed_spawn(Container::LeafUnread, crate::Command::spawn);
+    drop(refused);
+
+    assert_eq!(failed.steps, [], "the root's process group is sent nothing");
+    failed.member.assert_survived();
+    let cleanup = failed
+        .cleanup
+        .expect("the refused `cgroup.kill` is the teardown's failure");
+    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert_eq!(
+        crate::error::first_os_code(&**cleanup.first()),
+        Some(libc::EIO),
+        "{cleanup:?}"
+    );
+    // The subject leaves it: a refused kill's leaf is left behind.
+    let left = crate::log_capture::warns_since(mark, "the kill through it failed");
+    assert_eq!(left.len(), 1, "{left:?}");
+    let leaf = left[0]
+        .strip_prefix("cgroup leaf ")
+        .and_then(|rest| rest.split_once(" was not removed"))
+        .map(|(leaf, _)| std::path::PathBuf::from(leaf))
+        .unwrap_or_else(|| panic!("the warn names the leaf: {left:?}"));
+    crate::test_groups::cgroup_leaf::drain_and_remove_leaf(&leaf);
 }
