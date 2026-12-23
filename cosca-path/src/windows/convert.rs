@@ -577,4 +577,4 @@ mod convert_wtf8_tests;
 
 #[cfg(all(test, windows))]
 #[path = "convert_win32_tests.rs"]
-mod convert_win32_tests;
+pub(super) mod convert_win32_tests;

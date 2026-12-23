@@ -1122,9 +1122,7 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation.find(env, cmd.get_on_lookup_error())?;
     // As on the raw backend, a program refused on its shape is named before a refused directory.
     #[cfg(windows)]
-    if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
-        return Err(refused);
-    }
+    crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);

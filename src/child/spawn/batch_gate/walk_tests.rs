@@ -147,3 +147,19 @@ fn an_interior_dots_segment_is_a_name_a_later_pop_removes() {
         );
     }
 }
+
+/// Mutant: the drive after a verbatim prefix is read as the one the text opens with.
+#[skuld::test]
+fn a_drive_prefix_is_the_one_the_text_opens_with() {
+    for (text, want) in [
+        ("C:x", Some(2)),
+        (r"1:\x", Some(2)),
+        ("\u{e9}:", Some(3)),
+        ("\u{1d4b3}:", None),
+        (r"\:x", None),
+        (r"\\?\C:\x", None),
+        ("x", None),
+    ] {
+        assert_eq!(super::drive_prefix_len(text), want, "{text:?}");
+    }
+}

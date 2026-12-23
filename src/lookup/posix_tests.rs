@@ -616,3 +616,47 @@ fn fixture_relative_name_on_relative_base_reads_no_cwd() {
         target(NameKind::Relative, "../other/bin/tool", Some(base))
     );
 }
+
+/// `\` is a filename byte, so `bin\` and `a\.` are names with a stem.
+///
+/// Mutant: the Windows separator set on a POSIX host.
+#[skuld::test]
+fn a_name_with_a_stem_is_searched() {
+    let bin = tempfile::tempdir().unwrap();
+    let path = path_of(&[bin.path()]);
+    for name in [
+        r"bin\",
+        r"a\.",
+        ".helper",
+        "..helper",
+        "tool.",
+        "tool ",
+        "...",
+        "python3.11",
+    ] {
+        let want = plant(bin.path(), name, 0o755);
+        assert_eq!(
+            find_on(name, None, &path).unwrap(),
+            target(NameKind::Bare, want, None),
+            "{name:?}"
+        );
+    }
+}
+
+/// Only `:` splits `PATH`: a `"` and a `;` are filename bytes, so an entry in quotes is a relative path.
+///
+/// Mutant: a quoted entry is unquoted.
+#[skuld::test]
+fn quotes_in_path_are_filename_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(r#""a;b""#);
+    std::fs::create_dir(&dir).unwrap();
+    let want = plant(&dir, "tool", 0o755);
+    assert_eq!(
+        find_on("tool", None, dir.as_os_str()).unwrap(),
+        target(NameKind::Bare, want, None)
+    );
+    let quoted = format!("\"{}\"", root.path().display());
+    plant(root.path(), "tool", 0o755);
+    assert_eq!(find_on("tool", None, OsStr::new(&quoted)).unwrap(), None);
+}
