@@ -357,8 +357,7 @@ impl Child {
 
     /// Return the exit status if the child has already exited.
     pub fn try_wait(&self) -> Result<Option<std::process::ExitStatus>, Error> {
-        // One look at the present moment. A zombie launchd holds is the caller's to report.
-        self.wait_root(Some(crate::wait::now()), lifecycle::Orphaned::Quiet)
+        self.wait_root(Some(crate::wait::now()))
     }
 
     /// Hard-kill the process. Returns `Ok(())` if already dead. Unlike
@@ -876,8 +875,8 @@ impl Child {
     /// [`Error::Containment`] if its send failed, else
     /// [`Error::Unassessable`] (it could not be pinned or shown to
     /// be in the leaf: a `hidepid`-hidden member of another user before Linux 6.13 or without a
-    /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace); one `warn` names
-    /// the leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
+    /// readable leaf id, or a member listed as pid `0` in an unseen pid namespace). The error names the
+    /// leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
     /// members may have got none. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
     /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the

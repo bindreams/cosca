@@ -409,10 +409,10 @@ fn check(kernel: &dyn crate::identity::Kernel, pid: u32) -> io::Result<Check> {
             Origin::Ours { parent } if parent == std::process::id() => Check::Running,
             Origin::Ours { parent } => Check::Traced(parent),
             Origin::NotOurs | Origin::Gone => Check::Gone,
-            Origin::Refused(errno) => {
+            Origin::Refused(failure) => {
                 return Err(crate::error::io_context(
                     format!("pid {pid}: whether it is this process's child could not be read"),
-                    io::Error::from_raw_os_error(errno),
+                    failure.into(),
                 ))
             }
             Origin::Unreadable(failure) => {

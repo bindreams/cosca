@@ -9,10 +9,16 @@ fn snapshot_with(kernel: &dyn Kernel) -> (Result<Vec<(u32, u32)>, crate::error::
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
     let got = process_parents(kernel);
-    (
-        got,
-        crate::log_capture::records_since_on_current_thread(mark, "enumerate::process_parents"),
-    )
+    (got, crate::log_capture::records_since_on_current_thread(mark, ""))
+}
+
+/// The snapshot returned its failure, so it logged nothing above `debug`.
+#[track_caller]
+fn assert_no_warns(records: &Records, row: &str) {
+    assert!(
+        records.iter().all(|(level, _)| *level >= log::Level::Debug),
+        "{row}: {records:?}"
+    );
 }
 
 fn assert_unassessable_naming(got: Result<Vec<(u32, u32)>, crate::error::Error>, cause: &str) {
@@ -25,23 +31,19 @@ fn assert_unassessable_naming(got: Result<Vec<(u32, u32)>, crate::error::Error>,
 }
 
 /// An outer namespace's `/proc` lists processes whose pids mean nothing here, and the tree walk
-/// signals by pid: the snapshot is `Unassessable` naming the view (and logged at `warn`), never
-/// an empty list a walk would read as "no descendants". Mutants: "scan `/proc` by path whatever
-/// the view"; "return an empty snapshot for a view that is not `Same`".
+/// signals by pid: the snapshot is `Unassessable` naming the view, never an empty list a walk would
+/// read as "no descendants". Mutants: "scan `/proc` by path whatever the view"; "return an empty
+/// snapshot for a view that is not `Same`"; "the scan warns of the failure it returns".
 #[skuld::test]
-fn a_diverged_view_is_unassessable_and_warned_about() {
+fn a_diverged_view_is_unassessable_and_not_warned_about() {
     let (got, records) = snapshot_with(&FakeKernel::over(&HostKernel).diverged_view());
     assert_unassessable_naming(got, "outer pid namespace");
-    assert!(
-        records
-            .iter()
-            .any(|(level, m)| *level == log::Level::Warn && m.contains("outer pid namespace")),
-        "{records:?}"
-    );
+    assert_no_warns(&records, "a diverged view");
 }
 
+/// Mutant: "the scan warns of the failure it returns".
 #[skuld::test]
-fn an_unassessable_view_is_unassessable_and_warned_about_naming_the_cause() {
+fn an_unassessable_view_is_unassessable_naming_the_cause_and_not_warned_about() {
     let (got, records) = snapshot_with(&FakeKernel::over(&HostKernel).unreadable_view());
     // The read's error is the source, with its code, and the text names only the view.
     match &got {
@@ -53,13 +55,7 @@ fn an_unassessable_view_is_unassessable_and_warned_about_naming_the_cause() {
         other => panic!("expected Unassessable, got {other:?}"),
     }
     assert_unassessable_naming(got, UNREADABLE_STATUS_REASON);
-    let os_error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
-    assert!(
-        records.iter().any(|(level, m)| *level == log::Level::Warn
-            && m.contains(UNREADABLE_STATUS_REASON)
-            && m.contains(&os_error)),
-        "{records:?}"
-    );
+    assert_no_warns(&records, "an unreadable view");
 }
 
 /// The ordinary snapshot lists this process under its real parent.
@@ -122,19 +118,16 @@ fn any_other_stat_read_failure_is_unassessable_naming_pid_and_errno() {
     }
 }
 
-/// The warn of a snapshot a failed `stat` read ended carries the OS error.
+/// The error of a snapshot a failed `stat` read ended says the OS error, and is its only report. Mutant:
+/// "the scan warns of the failure it returns".
 #[skuld::test]
-fn the_warn_of_a_failed_stat_read_says_the_os_error() {
+fn the_error_of_a_failed_stat_read_says_the_os_error_and_is_not_warned_about() {
     let kernel = FakeKernel::listing_unreadable_pid(&HostKernel, PID, libc::EIO);
     let (got, records) = snapshot_with(&kernel);
-    assert!(got.is_err(), "{got:?}");
+    let error = got.expect_err("a failed read is no snapshot");
     let os_error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
-    assert!(
-        records
-            .iter()
-            .any(|(level, line)| *level == log::Level::Warn && line.contains(&os_error)),
-        "{records:?}"
-    );
+    assert!(crate::error::said(&error).contains(&os_error), "{error:?}");
+    assert_no_warns(&records, "a failed stat read");
 }
 
 /// `EPERM` whose re-check of the checked directory fails without refusing is `Unassessable` saying the
@@ -164,10 +157,11 @@ fn eperm_is_unassessable_with_its_peer_when_the_checked_directory_fails_without_
 
 /// An `openat2` refused after the view opened (a seccomp filter installed mid-scan) is the same host
 /// condition as a refused view-open: `Unsupported` naming `openat2`, with the refusing errno as the
-/// source, and warned about. The refusal shows as the pid's `stat` answering `ENOSYS`/`ENODEV`, or as
+/// source. The refusal shows as the pid's `stat` answering `ENOSYS`/`ENODEV`, or as
 /// `EPERM` beside a checked directory that refuses `self/stat` too, and then the pid's own failure,
 /// which names the pid, is the second cause. Mutant: "a refusal mid-scan is `Unassessable`"; "the
-/// pid's `EPERM` is the source of a refusal the directory made"; "the pid's `EPERM` is dropped".
+/// pid's `EPERM` is the source of a refusal the directory made"; "the pid's `EPERM` is dropped"; "the
+/// scan warns of the refusal it returns".
 #[skuld::test]
 fn a_refused_openat2_mid_scan_is_unsupported_naming_the_refusing_errno() {
     // The pid's `stat` answer, the `self/stat` answer where there is one, and the refusing errno.
@@ -206,23 +200,14 @@ fn a_refused_openat2_mid_scan_is_unsupported_naming_the_refusing_errno() {
             }
             other => panic!("{stat}/{recheck:?}: expected Unsupported, got {other:?}"),
         }
-        assert_warned_once_about_openat2(&records, &format!("{stat}/{recheck:?}"));
+        assert_no_warns(&records, &format!("{stat}/{recheck:?}"));
     }
-}
-
-/// The snapshot logged exactly one warning, and it names the `openat2` requirement.
-fn assert_warned_once_about_openat2(records: &Records, row: &str) {
-    let warns: Vec<_> = records.iter().filter(|(level, _)| *level == log::Level::Warn).collect();
-    assert!(
-        matches!(warns.as_slice(), [(_, line)] if line.contains("requires openat2")),
-        "{row}: {records:?}"
-    );
 }
 
 /// An `openat2` refused before any pid is read is the same `Unsupported`: the `/proc` listing, and the
 /// read of `self/status` that establishes the view, one row each (the errno table is
-/// `ReadFailure::refusal`'s). Each is warned about once. Any other listing failure stays `Unassessable`.
-/// Mutant: "an `openat2` refused before any pid is read is `Unassessable`".
+/// `ReadFailure::refusal`'s). Any other listing failure stays `Unassessable`. Mutants: "an `openat2`
+/// refused before any pid is read is `Unassessable`"; "the scan warns of the refusal it returns".
 #[skuld::test]
 fn a_refused_openat2_in_the_listing_or_the_view_read_is_unsupported() {
     let errno = libc::ENOSYS;
@@ -236,7 +221,7 @@ fn a_refused_openat2_in_the_listing_or_the_view_read_is_unsupported() {
             }
             other => panic!("{what}: expected Unsupported, got {other:?}"),
         }
-        assert_warned_once_about_openat2(&records, what);
+        assert_no_warns(&records, what);
     }
 }
 

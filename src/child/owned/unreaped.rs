@@ -8,7 +8,7 @@ use super::teardown::{Disposition, LEFT};
 use super::OwnedChild;
 #[cfg(feature = "tokio")]
 use crate::child::lifecycle::unbounded_status;
-use crate::child::lifecycle::{wait_for_status, wait_to_exit, Orphaned, Settlement};
+use crate::child::lifecycle::{wait_for_status, wait_to_exit, Settlement};
 use crate::error::Error;
 use crate::identity::ProcessId;
 use crate::os_process::child_named;
@@ -90,7 +90,7 @@ impl Unreaped {
     /// failed; the child is settled either way.
     pub fn wait(mut self) -> Result<ExitStatus, Error> {
         let child = self.child.take().expect("a live Unreaped holds its child");
-        wait_for_status(&child, Orphaned::Warn)
+        wait_for_status(&child)
     }
 
     /// [`wait`](Unreaped::wait), awaited: the same status and errors, without blocking the runtime
@@ -111,7 +111,7 @@ impl Unreaped {
             let outcome = self.child.wait_async(None).await;
             // Settled once, whatever the outcome, as `wait` does.
             let child = self.child.take().expect("a live Unreaped holds its child");
-            unbounded_status(child.pid(), outcome?, Orphaned::Warn)
+            unbounded_status(child.pid(), outcome?)
         }
     }
 

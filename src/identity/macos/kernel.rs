@@ -9,7 +9,7 @@
 use std::io;
 
 use super::kinfo::{self, kinfo_proc};
-use super::{pidinfo, warn_partial, ProcUniqIdentifierInfo, ReadErr, UniqInfo, UniqRead, PROC_PIDUNIQIDENTIFIERINFO};
+use super::{pidinfo, ProcUniqIdentifierInfo, ReadErr, UniqInfo, UniqRead, PROC_PIDUNIQIDENTIFIERINFO};
 use crate::identity::{RawPid, Record, Resolved};
 use crate::os_process::macos::kqueue::{Kqueue, Subscription};
 
@@ -76,27 +76,20 @@ impl Kernel for HostKernel {
             }),
             Err(ReadErr::Gone) => UniqRead::Gone,
             Err(ReadErr::Refused(errno)) => UniqRead::Refused(errno),
-            Err(partial @ ReadErr::Partial { .. }) => {
-                warn_partial(pid, PROC_PIDUNIQIDENTIFIERINFO, &partial);
-                UniqRead::Refused(libc::EIO)
-            }
+            Err(ReadErr::Partial { wrote, expected }) => UniqRead::Partial { wrote, expected },
         }
     }
 
     fn short_bsd(&self, pid: RawPid) -> Result<libc::proc_bsdshortinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdshortinfo`.
         let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, &mut info)
-            .inspect_err(|e| warn_partial(pid, libc::PROC_PIDT_SHORTBSDINFO, e))
-            .map(|()| info)
+        pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, &mut info).map(|()| info)
     }
 
     fn bsd_info(&self, pid: RawPid) -> Result<libc::proc_bsdinfo, ReadErr> {
         // SAFETY: all-zero is a valid `proc_bsdinfo`.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info)
-            .inspect_err(|e| warn_partial(pid, libc::PROC_PIDTBSDINFO, e))
-            .map(|()| info)
+        pidinfo(pid, libc::PROC_PIDTBSDINFO, &mut info).map(|()| info)
     }
 
     fn kinfo(&self, pid: RawPid) -> (Resolved<kinfo_proc>, Option<io::Error>) {

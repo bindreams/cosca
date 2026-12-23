@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::child::front_cgroup_tests::WithoutCap;
 use crate::containment::cgroup::parse_frozen;
-use crate::containment::cgroup::test_support::FuseServer;
+use crate::containment::cgroup::test_support::{freeze_as_another_party, FuseServer};
 use crate::containment::TreeDrain;
 use crate::stop::SendOutcome;
 use crate::test_child::{command, Console};
@@ -41,17 +41,6 @@ fn leaf_of(child: &crate::Child) -> PathBuf {
     assert_eq!(child.containment(), Containment::CgroupV2);
     let leaf = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
     leaf.path().to_owned()
-}
-
-/// Writes another party's freeze to `child`'s leaf, and returns once every member is frozen.
-fn freeze_as_another_party(child: &crate::Child) {
-    std::fs::write(leaf_of(child).join("cgroup.freeze"), "1").expect("freeze the leaf as another party");
-    let cgroup = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
-    let held = cgroup.freeze().expect("hold the other party's freeze");
-    assert_eq!(
-        held.wait(None).expect("wait for frozen 1"),
-        crate::containment::FreezeOutcome::Frozen
-    );
 }
 
 /// Sets the mode of `path`.
@@ -379,7 +368,7 @@ fn terminate_tree_timeout_zero_on_a_tree_another_party_froze_writes_nothing_and_
 ) {
     let (child, stdin) = term_blocking_child();
     let leaf = leaf_of(&child);
-    freeze_as_another_party(&child);
+    freeze_as_another_party(child.tree.cgroup_leaf_for_test().expect("a cgroup leaf"));
 
     let refused = child
         .terminate_tree_timeout(Duration::ZERO)
@@ -407,7 +396,7 @@ fn graceful_shutdown_tree_leaves_another_partys_freeze_and_sweeps_the_tree(#[fix
     let (child, stdin, stdout) =
         crate::test_child::ready_tree(crate::test_child::signal_reporting_tree_argv(), |cmd| _ = cmd.contain());
     let leaf = leaf_of(&child);
-    freeze_as_another_party(&child);
+    freeze_as_another_party(child.tree.cgroup_leaf_for_test().expect("a cgroup leaf"));
     let pid = child.pid();
     let seen = std::rc::Rc::new(std::cell::Cell::new(None));
     let _after = at(HookPoint::AfterTerminate, {
