@@ -62,7 +62,7 @@ fn refused_twice(kernel: FakeKernel<'static>, first: Errno, retry: Errno) -> Fak
 /// `of_with` and `of_stat_with`, which share the open.
 fn both(kernel: &FakeKernel<'_>) -> [(&'static str, Resolved<ProcessId>, UnknownCause); 2] {
     let (id, id_cause) = ProcessId::of_with(kernel, PID);
-    let (with_stat, stat_cause) = ProcessId::of_stat_with(kernel, PID);
+    let (with_stat, stat_cause) = ProcessId::of_stat_with(kernel, PID, None);
     [
         ("of_with", id, id_cause),
         ("of_stat_with", with_stat.map(|(id, _)| id), stat_cause),
@@ -145,7 +145,7 @@ fn each_on_its_own(
 ) -> [(&'static str, FakeKernel<'static>, Resolved<ProcessId>, UnknownCause); 2] {
     let (of, of_stat) = (kernel(), kernel());
     let (id, id_cause) = ProcessId::of_with(&of, PID);
-    let (with_stat, stat_cause) = ProcessId::of_stat_with(&of_stat, PID);
+    let (with_stat, stat_cause) = ProcessId::of_stat_with(&of_stat, PID, None);
     [
         ("of_with", of, id, id_cause),
         ("of_stat_with", of_stat, with_stat.map(|(id, _)| id), stat_cause),

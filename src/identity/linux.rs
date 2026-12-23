@@ -683,8 +683,22 @@ pub(super) fn of_stat(
 
 /// Whether the process `pid` names is in process group `pgid`, read from one `stat` that gives both its identity and
 /// its group. A `stat` with no parseable group is [`GroupRead::Unknown`], with no cause.
-pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
-    match super::ProcessId::of_stat_with(kernel, pid) {
+///
+/// `expected`: the process the caller means, when it has one. A pid that another process holds is [`GroupRead::Gone`],
+/// and so is one that changed holder during the read ([`of_stat`]).
+pub(crate) fn group_member(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    pgid: RawPid,
+    expected: Option<super::ProcessId>,
+) -> GroupRead {
+    debug_assert!(
+        !expected.is_some_and(|expected| expected.pid() != pid),
+        "{expected:?} is not the process asked about, at pid {pid}"
+    );
+    match super::ProcessId::of_stat_with(kernel, pid, expected.map(|id| id.key)) {
+        // A `Ticks` id of another start time is told apart by the `stat` that was read.
+        (Resolved::Found((id, _)), _) if expected.is_some_and(|expected| expected != id) => GroupRead::Gone,
         (Resolved::Found((id, stat)), _) => match parse_pgrp(&stat) {
             Some(group) if group == pgid => GroupRead::Member { id, system: false },
             Some(_) => GroupRead::Elsewhere,

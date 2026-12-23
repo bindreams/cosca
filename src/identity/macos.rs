@@ -308,9 +308,19 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
 }
 
 /// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`
-/// from one [`read_identity`], so the membership and the key are of the same process.
-pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
-    match read_identity(kernel, pid, None) {
+/// from one [`read_identity`], so the membership and the key are of the same process. `expected`: the process the
+/// caller means, when it has one; a pid that another process holds is [`GroupRead::Gone`].
+pub(crate) fn group_member(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    pgid: RawPid,
+    expected: Option<super::ProcessId>,
+) -> GroupRead {
+    debug_assert!(
+        !expected.is_some_and(|expected| expected.pid() != pid),
+        "{expected:?} is not the process asked about, at pid {pid}"
+    );
+    match read_identity(kernel, pid, expected.map(|id| id.key)) {
         (Resolved::Found((key, short)), _) if short.pgid == pgid => GroupRead::Member {
             id: super::ProcessId { pid, key },
             system: short.system,

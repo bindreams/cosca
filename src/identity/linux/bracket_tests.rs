@@ -123,7 +123,7 @@ fn a_pid_taken_during_a_pidfs_stat_read_is_read_again() {
     for way in WAYS {
         let (kernel, _writer) = taken_during_the_stat_read(way, &new);
         let mark = crate::log_capture::mark();
-        let (read, _) = ProcessId::of_stat_with(&kernel, PID);
+        let (read, _) = ProcessId::of_stat_with(&kernel, PID, None);
         assert_eq!(read, Resolved::Found((id(101), new.clone())), "{way:?}");
         assert_eq!(kernel.reads_of(STAT), 2, "{way:?}");
         let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
@@ -155,7 +155,7 @@ fn a_child_that_takes_the_pid_during_the_read_is_found_under_its_parent() {
 fn a_group_member_that_takes_the_pid_during_the_read_is_a_member() {
     for way in WAYS {
         let (kernel, _writer) = taken_during_the_stat_read(way, &stat_of(7, 9));
-        let read = super::group_member(&kernel, PID, 9);
+        let read = super::group_member(&kernel, PID, 9, None);
         assert!(
             matches!(read, GroupRead::Member { id: found, .. } if found == id(101)),
             "{way:?}: {read:?}"
@@ -170,7 +170,7 @@ fn a_group_member_that_takes_the_pid_during_the_read_is_a_member() {
 fn a_pid_freed_after_its_pidfs_stat_read_is_gone() {
     let (kernel, _writer) = kernel_showing(&stat_of(7, 9), 100);
     let kernel = kernel.on_pidfd_open_after_reads(PID, STAT, 1, Err(Errno::SRCH));
-    let (read, _) = ProcessId::of_stat_with(&kernel, PID);
+    let (read, _) = ProcessId::of_stat_with(&kernel, PID, None);
     assert!(matches!(read, Resolved::Gone), "{read:?}");
     assert_eq!(kernel.reads_of(STAT), 1);
 }

@@ -743,7 +743,7 @@ pub(crate) enum GroupRead {
     Member { id: ProcessId, system: bool },
     /// The process that holds the pid is in another group now.
     Elsewhere,
-    /// No process holds the pid.
+    /// No process holds the pid, or, for a caller that named one, that process does not.
     Gone,
     /// The read failed, as the cause says.
     Unknown(UnknownCause),
@@ -1106,9 +1106,13 @@ impl ProcessId {
 
     /// [`of_with`](Self::of_with), and the process's own `stat` record (its `ppid`, `pgrp`, ...),
     /// read so that it belongs to the identity returned: a `stat` of a later holder of the pid is
-    /// never paired with this id.
-    pub(crate) fn of_stat_with(kernel: &dyn Kernel, pid: RawPid) -> (Resolved<(ProcessId, Vec<u8>)>, UnknownCause) {
-        let (read, cause) = backend::of_stat(kernel, pid, None);
+    /// never paired with this id. `expected`: see [`of_ordered_with`](Self::of_ordered_with).
+    pub(crate) fn of_stat_with(
+        kernel: &dyn Kernel,
+        pid: RawPid,
+        expected: Option<Key>,
+    ) -> (Resolved<(ProcessId, Vec<u8>)>, UnknownCause) {
+        let (read, cause) = backend::of_stat(kernel, pid, expected);
         (read.map(|(key, stat)| (ProcessId { pid, key }, stat)), cause)
     }
 

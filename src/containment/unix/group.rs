@@ -102,7 +102,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
     for pid in pids {
         debug_assert!(pid > 0, "the kernel listed pid {pid} in process group {pgid}");
         let pid = pid as RawPid;
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, pid, pgid as RawPid, None) {
             GroupRead::Member { id, system } => out.members.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
@@ -200,7 +200,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
         if g != pgid as u32 {
             continue;
         }
-        match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+        match crate::identity::group_member(kernel, pid, pgid as RawPid, None) {
             GroupRead::Member { id, system } => out.push(Member { id, system }),
             GroupRead::Elsewhere => {
                 log::debug!("containment::unix::group::members: pid {pid} is no longer in pgid {pgid}; excluding it");
@@ -745,7 +745,7 @@ fn root_group(_: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> Ro
 fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
     use crate::identity::{GroupRead, Liveness};
     let pid = root.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
+    match crate::identity::group_member(kernel, pid, pgid as RawPid, None) {
         GroupRead::Member { id, .. } if id.is_alive_with(kernel) == Liveness::Dead => RootPlace::Exited,
         GroupRead::Member { .. } => RootPlace::Inside,
         GroupRead::Elsewhere => RootPlace::Elsewhere,
@@ -803,9 +803,12 @@ enum SecondLook {
 fn second_look(kernel: &dyn crate::identity::Kernel, id: ProcessId, pgid: i32) -> SecondLook {
     use crate::identity::GroupRead;
     let pid = id.pid();
-    match crate::identity::group_member(kernel, pid, pgid as RawPid) {
-        GroupRead::Member { id: held, .. } if held == id => SecondLook::Member(id.is_alive_with(kernel)),
-        GroupRead::Member { .. } | GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
+    match crate::identity::group_member(kernel, pid, pgid as RawPid, Some(id)) {
+        GroupRead::Member { id: held, .. } => {
+            debug_assert_eq!(held, id, "a read that names a process answers about no other");
+            SecondLook::Member(id.is_alive_with(kernel))
+        }
+        GroupRead::Elsewhere | GroupRead::Gone => SecondLook::Outside,
         GroupRead::Unknown(cause) => {
             let why = cause.into_error(&format!("pid {pid}"));
             log::debug!(
