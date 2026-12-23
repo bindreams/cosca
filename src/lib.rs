@@ -299,6 +299,8 @@ pub mod containment;
 pub mod elevation;
 pub mod error;
 mod graceful;
+#[cfg(target_os = "linux")]
+pub mod holders;
 pub mod identity;
 pub mod quote;
 pub mod stdio;

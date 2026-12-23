@@ -1,5 +1,6 @@
-//! One pid's file (`<pid>/stat`, `<pid>/cgroup`) or link (`<pid>/ns/pid`) through the checked `/proc`:
-//! [`read`] and [`read_link`] are the one read of such a file in the crate, and the one place that
+//! One pid's file (`<pid>/stat`, `<pid>/cgroup`, a thread's `stat`, `fdinfo/<fd>` or `mountinfo`), link
+//! (`<pid>/ns/pid`, a thread's `exe`) or listing (`<pid>/task`, a thread's `fd`) through the checked
+//! `/proc`: the functions here are the one read of such an entry in the crate, and the one place that
 //! decides what its failure means.
 //!
 //! A scan that skips a pid it could not read reports a table with a live process missing, and a
@@ -12,22 +13,24 @@ use std::io;
 use std::sync::Arc;
 
 use super::kernel::Kernel;
-use super::proc_read::{read_own, OwnUnreadable, ProcDir, ReadFailure};
+use super::proc_read::{read_own, OpenFile, OwnUnreadable, ProcDir, ReadFailure};
 use super::refusal::Refusal;
 use crate::error::io_context;
 
-/// What reading one pid's file yielded: its bytes, or for a listing of the pid's threads
-/// ([`read_tasks`]) the thread ids.
+/// What reading one pid's entry yielded: a file's bytes, a link's target, or a listing's numbers.
 #[derive(Debug)]
 pub(crate) enum ReadOutcome<T = Vec<u8>> {
     Read(T),
     /// The pid exited: `ESRCH`, of the open, of a file's `read(2)` or of a link's `readlinkat`; or, of
     /// a link's `readlinkat`, `ENOENT` (the task has no namespace left). The error is why.
     Exited(io::Error),
-    /// The pid is not shown to us: it is gone (`ENOENT`), or `hidepid` hides it (`EACCES`, or `EPERM`
-    /// while the checked directory still answers); of a link's `readlinkat`, `EACCES`, with its reason
-    /// (ptrace of the task is denied, or the task has exited) as the error's words. The error is why. A
-    /// caller that holds the pid unreaped, so that it cannot be gone, reads this as `/proc` hiding it.
+    /// The entry is not there (`ENOENT`): the pid or thread is gone, or `hidepid` 2 or 4 does not list
+    /// it. The error is why. A caller that holds the pid unreaped, so that it cannot be gone, reads this
+    /// as `/proc` hiding it.
+    Missing(io::Error),
+    /// The pid is not shown to us: `hidepid` hides it (`EACCES`, or `EPERM` while the checked directory
+    /// still answers); of a link's `readlinkat`, `EACCES`, with its reason (ptrace of the task is denied,
+    /// or the task has exited) as the error's words. The error is why.
     Hidden(io::Error),
     /// The `openat2` was refused.
     Refused(Refusal),
@@ -117,7 +120,7 @@ impl std::error::Error for Unreadable {
 }
 
 /// `pid`'s `file` (`stat`, `cgroup`) through `dir`: a pid that is not there for us is
-/// [`ReadOutcome::Exited`] or [`ReadOutcome::Hidden`], a [`Refusal`] is [`ReadOutcome::Refused`], any
+/// [`ReadOutcome::Exited`], [`ReadOutcome::Missing`] or [`ReadOutcome::Hidden`], a [`Refusal`] is [`ReadOutcome::Refused`], any
 /// other failure is [`Unreadable`].
 ///
 /// Never asks `kill(pid, 0)`: under `hidepid` it answers a foreign uid `EPERM` too, so the first
@@ -138,28 +141,95 @@ pub(crate) fn read(
     )
 }
 
-/// [`read`] of the `stat` of the thread `tid` of `pid`: `<pid>/task/<tid>/stat`. A thread that exited
-/// is [`ReadOutcome::Hidden`] (`ENOENT`) or [`ReadOutcome::Exited`] (`ESRCH`), as a pid does.
-pub(crate) fn read_task_stat(
+/// [`read`] of the file `file` of the thread `tid` of `pid`: `<pid>/task/<tid>/<file>`, its `stat`,
+/// `mountinfo` or `fdinfo/<fd>`. A thread that exited is [`ReadOutcome::Missing`] (`ENOENT`) or
+/// [`ReadOutcome::Exited`] (`ESRCH`), as a pid does; so is a descriptor closed since its `fdinfo` was
+/// opened, and a thread whose `mountinfo` finds no namespace left.
+pub(crate) fn read_task(
     kernel: &dyn Kernel,
     dir: &ProcDir,
     pid: u32,
     tid: u32,
+    file: &str,
+) -> Result<ReadOutcome, Unreadable> {
+    let entry = match file {
+        "mountinfo" => Entry::Mountinfo,
+        _ if file.starts_with("fdinfo/") => Entry::Fdinfo,
+        _ => Entry::File,
+    };
+    classify(
+        kernel,
+        dir,
+        pid,
+        format!("task/{tid}/{file}").into(),
+        entry,
+        kernel.read(dir, &format!("{pid}/task/{tid}/{file}")),
+    )
+}
+
+/// [`read_link`] of the link `file` (`exe`) of the thread `tid` of `pid`.
+pub(crate) fn read_task_link(
+    kernel: &dyn Kernel,
+    dir: &ProcDir,
+    pid: u32,
+    tid: u32,
+    file: &str,
 ) -> Result<ReadOutcome, Unreadable> {
     classify(
         kernel,
         dir,
         pid,
-        format!("task/{tid}/stat").into(),
-        Entry::File,
-        kernel.read(dir, &format!("{pid}/task/{tid}/stat")),
+        format!("task/{tid}/{file}").into(),
+        Entry::Link,
+        kernel.read_link(dir, &format!("{pid}/task/{tid}/{file}")),
     )
 }
 
 /// [`read`] of the directory `<pid>/task`: the ids of the threads listed, [`ReadOutcome::Read`] of them.
 /// Each call lists afresh.
 pub(crate) fn read_tasks(kernel: &dyn Kernel, dir: &ProcDir, pid: u32) -> Result<ReadOutcome<Vec<u32>>, Unreadable> {
-    classify(kernel, dir, pid, "task".into(), Entry::File, kernel.tids(dir, pid))
+    classify(kernel, dir, pid, "task".into(), Entry::Listing, kernel.tids(dir, pid))
+}
+
+/// [`read_tasks`] of the descriptor table of the thread `tid` of `pid`, `<pid>/task/<tid>/fd`: the
+/// descriptor numbers listed.
+pub(crate) fn read_descriptors(
+    kernel: &dyn Kernel,
+    dir: &ProcDir,
+    pid: u32,
+    tid: u32,
+) -> Result<ReadOutcome<Vec<u32>>, Unreadable> {
+    classify(
+        kernel,
+        dir,
+        pid,
+        format!("task/{tid}/fd").into(),
+        Entry::Listing,
+        kernel.descriptors(dir, &format!("{pid}/task/{tid}/fd")),
+    )
+}
+
+/// The file behind descriptor `fd` of the thread `tid` of `pid`. The `openat2` of the table is classed
+/// as [`read`] classes one; the `statx` follows the link into the file's own file system, so its errno
+/// is that file system's answer, [`ReadOutcome::Read`] of an `Err`.
+pub(crate) fn read_descriptor_file(
+    kernel: &dyn Kernel,
+    dir: &ProcDir,
+    pid: u32,
+    tid: u32,
+    fd: u32,
+) -> Result<ReadOutcome<io::Result<OpenFile>>, Unreadable> {
+    match kernel.descriptor_file(dir, &format!("{pid}/task/{tid}/fd"), fd) {
+        Err(ReadFailure::Read(e)) => Ok(ReadOutcome::Read(Err(e))),
+        read => classify(
+            kernel,
+            dir,
+            pid,
+            format!("task/{tid}/fd/{fd}").into(),
+            Entry::File,
+            read.map(Ok),
+        ),
+    }
 }
 
 /// [`read`] of the symlink `<pid>/<file>` (`ns/pid`): its target is the [`ReadOutcome::Read`] bytes.
@@ -180,15 +250,22 @@ pub(crate) fn read_link(
     )
 }
 
-/// What kind of entry of a pid's directory is read, which decides what its read step's errno means.
+/// What kind of entry of a pid's directory is read, which decides what its read step's errno means,
+/// and for `mountinfo` one errno of its open.
 #[derive(Clone, Copy)]
 enum Entry {
     File,
     Link,
+    /// A directory listed: `task`, or a thread's `fd`.
+    Listing,
+    /// A thread's `fdinfo/<fd>`.
+    Fdinfo,
+    /// A thread's `mountinfo`.
+    Mountinfo,
 }
 
-/// The one rule of a pid's `file`, a file or a link as `entry` says, applied to `read`, the result of
-/// reading it through `kernel` and `dir`: what the read yielded.
+/// The one rule of a pid's `file`, of the kind `entry` says, applied to `read`, the result of reading
+/// it through `kernel` and `dir`: what the read yielded.
 fn classify<T>(
     kernel: &dyn Kernel,
     dir: &ProcDir,
@@ -220,6 +297,12 @@ fn classify<T>(
                 )));
             }
             (Entry::Link, Some(libc::ENOENT)) => return Ok(ReadOutcome::Exited(source)),
+            // The task went after the open. Linux v5.6, fs/proc/base.c `proc_task_readdir`
+            // (`proc_inode_is_dead`) and fs/proc/fd.c `proc_readfd_common` (`get_proc_task`).
+            (Entry::Listing, Some(libc::ENOENT)) => return Ok(ReadOutcome::Exited(source)),
+            // The descriptor was closed after the open, or its task went. Linux v5.6, fs/proc/fd.c
+            // `seq_show`.
+            (Entry::Fdinfo, Some(libc::ENOENT)) => return Ok(ReadOutcome::Missing(source)),
             _ => {
                 return Err(Unreadable {
                     pid,
@@ -231,11 +314,15 @@ fn classify<T>(
             }
         },
     };
-    let (kind, cause, peer) = match source.raw_os_error() {
-        Some(libc::ESRCH) => return Ok(ReadOutcome::Exited(source)),
-        Some(libc::ENOENT | libc::EACCES) => return Ok(ReadOutcome::Hidden(source)),
+    let (kind, cause, peer) = match (entry, source.raw_os_error()) {
+        (_, Some(libc::ESRCH)) => return Ok(ReadOutcome::Exited(source)),
+        // The task has no namespaces left, which is exiting. Linux v5.6, fs/proc_namespace.c
+        // `mounts_open_common`.
+        (Entry::Mountinfo, Some(libc::EINVAL)) => return Ok(ReadOutcome::Exited(source)),
+        (_, Some(libc::ENOENT)) => return Ok(ReadOutcome::Missing(source)),
+        (_, Some(libc::EACCES)) => return Ok(ReadOutcome::Hidden(source)),
         // `hidepid`'s answer only if the checked directory still reads.
-        Some(libc::EPERM) => match read_own(kernel, dir, "self/stat") {
+        (_, Some(libc::EPERM)) => match read_own(kernel, dir, "self/stat") {
             Ok(_) => return Ok(ReadOutcome::Hidden(source)),
             Err(OwnUnreadable::Refused(refusal)) => {
                 let pid_failure = Unreadable {
@@ -249,7 +336,7 @@ fn classify<T>(
             }
             Err(OwnUnreadable::Failed(recheck)) => (Kind::RecheckFailed, recheck, Some(source)),
         },
-        Some(libc::EXDEV | libc::ELOOP) => (Kind::BeyondMount, source, None),
+        (_, Some(libc::EXDEV | libc::ELOOP)) => (Kind::BeyondMount, source, None),
         _ => {
             let failure = ReadFailure::Open(source);
             match failure.refusal() {

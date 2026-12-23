@@ -748,8 +748,9 @@ jobs:
       # virtme-ng on the runner's KVM and run the tests of `elevation::shim::` there, and those of the fork-exec core
       # (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the ordinary spawn's vfork release), as the unprivileged user that
       # built them (with a setuid-root copy of the test binary for the test that refuses one) and as root for the tests
-      # that need root. The guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result
-      # file only on full success. That file is the verdict, not vng's exit status: each kernel's check step fails without
+      # that need root. The tests of `holders::of` run there too: the kernel shows it less below 5.8, 5.14 and 6.9. The
+      # guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result file only on full
+      # success. That file is the verdict, not vng's exit status: each kernel's check step fails without
       # the exact result, so a guest that failed or never ran cannot pass the job.
       - name: "Shim on Linux: install virtme-ng and allow KVM"
         id: shim_vng
@@ -785,7 +786,7 @@ jobs:
             ~/.cache/virtme-ng/v6.1/amd64
           key: virtme-ng-mainline-v5.6-v6.1-amd64
 
-      # The guest runs `cargo nextest run --lib` on this checkout, so the library's tests are built here first. The
+      # The guest runs `cargo nextest run --lib`, and `--test holders`, on this checkout, so they are built here first. The
       # test that refuses a setuid copy of the shim runs a setuid-root copy of the test binary, which the guest makes;
       # the binary is built here, as the user who owns the checkout.
       - name: "Shim on Linux: build the tests and the test binary"
@@ -794,7 +795,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo nextest run --locked --lib --no-run
+          cargo nextest run --locked --lib --test holders --no-run
           testbin="$(cargo build --locked --bin cosca_testbin --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "cosca_testbin") | .executable' \
             | grep -v '^null$' | grep . | head -n1)"

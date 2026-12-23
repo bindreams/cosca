@@ -95,7 +95,7 @@ fn list_threads(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid) -> Result<Vec<u
             Err(UnknownCause::default())
         }
         Ok(ReadOutcome::Read(tids)) => Ok(tids),
-        Ok(ReadOutcome::Exited(_) | ReadOutcome::Hidden(_)) => Err(UnknownCause::default()),
+        Ok(ReadOutcome::Exited(_) | ReadOutcome::Missing(_) | ReadOutcome::Hidden(_)) => Err(UnknownCause::default()),
         Ok(ReadOutcome::Refused(refusal)) => Err(UnknownCause::of_refusal(refusal)),
         Err(unreadable) => Err(UnknownCause::of_unreadable(unreadable)),
     }
@@ -113,7 +113,7 @@ enum Thread {
 
 /// The state of the thread `tid` of `pid`.
 fn thread_exiting(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid, tid: u32) -> Result<Thread, UnknownCause> {
-    match pid_file::read_task_stat(kernel, dir, pid, tid) {
+    match pid_file::read_task(kernel, dir, pid, tid, "stat") {
         Ok(ReadOutcome::Read(stat)) => match exiting_from_stat(&stat) {
             Some(true) => Ok(Thread::Exiting),
             Some(false) => Ok(Thread::Running),
@@ -124,9 +124,9 @@ fn thread_exiting(kernel: &dyn Kernel, dir: &ProcDir, pid: RawPid, tid: u32) -> 
             }
         },
         Ok(ReadOutcome::Exited(_)) => Ok(Thread::Vanished),
-        // `ENOENT` of a thread the listing named: it exited and was reaped since. Any other `Hidden`
-        // is `hidepid`, which hides the whole pid and so fails the listing first: nothing is known.
-        Ok(ReadOutcome::Hidden(e)) if e.raw_os_error() == Some(libc::ENOENT) => Ok(Thread::Vanished),
+        // A thread the listing named: it exited and was reaped since.
+        Ok(ReadOutcome::Missing(_)) => Ok(Thread::Vanished),
+        // `hidepid`, which hides the whole pid and so fails the listing first: nothing is known.
         Ok(ReadOutcome::Hidden(_)) => Err(UnknownCause::default()),
         Ok(ReadOutcome::Refused(refusal)) => Err(UnknownCause::of_refusal(refusal)),
         Err(unreadable) => Err(UnknownCause::of_unreadable(unreadable)),
