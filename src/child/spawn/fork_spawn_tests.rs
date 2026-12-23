@@ -1546,17 +1546,36 @@ fn reap_cloned_child() {
     );
 }
 
+thread_local! {
+    /// The child of [`clone_then_refuse_polls`] sends nothing until this end is closed.
+    static SILENT_UNTIL_CLOSED: RefCell<Option<std::io::PipeWriter>> = const { RefCell::new(None) };
+}
+
 /// The real clone, after which this thread's `poll`s fail with `EPERM`: a seccomp filter the parent arm
-/// installs, which the child, cloned before it, does not have.
+/// installs, which the child, cloned before it, does not have. The child waits for [`SILENT_UNTIL_CLOSED`]: a
+/// message there at the parent's first look would be a start, whatever the look answers.
 ///
 /// # Safety
 ///
 /// As `fork_with_pidfd`.
 unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
+    let (read, write) = std::io::pipe().expect("a pipe");
+    let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
     // SAFETY: the caller's contract.
     let forked = unsafe { crate::os_process::linux::fork::fork_with_pidfd(kind) }?;
+    if let Fork::Child = &forked {
+        let mut byte = 0u8;
+        // SAFETY: async-signal-safe, on the child's own copies of the two ends.
+        unsafe {
+            libc::close(write_fd);
+            while libc::read(read_fd, (&raw mut byte).cast(), 1) == -1 && *libc::__errno_location() == libc::EINTR {}
+        }
+        std::mem::forget((read, write));
+        return Ok(forked);
+    }
     if let Fork::Parent(child) = &forked {
         CLONED.set(Some(child.pid.unsigned_abs()));
+        SILENT_UNTIL_CLOSED.set(Some(write));
         #[cfg(target_arch = "x86_64")]
         let calls = [libc::SYS_ppoll, libc::SYS_poll];
         #[cfg(not(target_arch = "x86_64"))]
@@ -1604,6 +1623,7 @@ fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_t
     let said = crate::error::Report(&cause).to_string();
     assert!(said.contains("looking at the held child's pidfd"), "{said}");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
+    drop(SILENT_UNTIL_CLOSED.take());
     reap_cloned_child();
     assert!(!marker.exists(), "the program never ran");
 }
