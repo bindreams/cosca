@@ -46,7 +46,7 @@
 //! | Target | Containment | The signal reaches |
 //! |---|---|---|
 //! | root (`terminate`, `graceful_shutdown`) | any | the root alone (`send_signal` says how the handle names it) |
-//! | tree (`terminate_tree`, `graceful_shutdown_tree`) | [`CgroupV2`](crate::Containment::CgroupV2) | the processes in the leaf itself, each pinned by a pidfd before it is signalled; not one in a cgroup under the leaf, nor one in a pid namespace this process cannot see (that one makes the call an error), which `kill_tree` reaches |
+//! | tree (`terminate_tree`, `graceful_shutdown_tree`) | [`CgroupV2`](crate::Containment::CgroupV2) | the processes in the leaf and in every cgroup under it, listed while the tree is frozen (see `send_signal`), each pinned by a pidfd before it is signalled; not one in a pid namespace this process cannot see: `terminate_tree` answers an error for it, and `kill_tree` and `graceful_shutdown_tree`'s sweep kill it and answer an error too, as its exit cannot be observed |
 //! | tree | [`ProcessGroup`](crate::Containment::ProcessGroup), [`Session`](crate::Containment::Session) | the members of the process group the root leads (for a session, its first group) when the signal is sent; a member that left the group, as a `setsid` child does, is not reached |
 //! | tree | [`TreeWalk`](crate::Containment::TreeWalk) | the root and every descendant the walk finds from the root's identity; a process reparented away from the tree, or whose identity cannot be read, is not reached |
 //! | tree | [`FdMarker`](crate::Containment::FdMarker) (macOS) | the process group, the root's descendants and the marker's holders; a member of the group that is also a descendant or a holder is sent the signal twice (see [`Containment::FdMarker`](crate::Containment::FdMarker)) |
@@ -148,6 +148,8 @@
 //!   [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree).
 //! - **A front that does not relay the signal.** An elevated child behind such a front is refused the
 //!   signal, with nothing sent: see `send_signal`.
+//! - **A Linux cgroup tree is frozen for its send,** and a member that cannot freeze holds an untimed
+//!   `terminate_tree`: see `send_signal`.
 //! - **A direct send's success does not prove delivery:** see [`Child::terminate`](crate::Child::terminate).
 //! - **`send_wm_close` asks only visible windows without an owner, on the calling thread's desktop:** see
 //!   `send_wm_close`.
@@ -305,15 +307,26 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 /// nothing. In `graceful_shutdown_tree` a freeze that falls short goes straight to the sweep, with no grace
 /// waited, unless an earlier send of the stop action went out or the action goes on and answers `Ok`.
 /// Concurrent calls on one tree share the freeze: the last to return thaws it. A tree a third party froze
-/// stays frozen after the call.
+/// stays frozen after the call. A signal sent to a frozen member may take effect only after the thaw, even
+/// one whose default action ends the member. In `graceful_shutdown_tree`, a member that the signal has not
+/// ended, and that a third party holds frozen until the sweep, is killed by the sweep and never acts on the
+/// signal.
 ///
 /// On a macOS [`FdMarker`](crate::Containment::FdMarker) tree that has a process group, a member can be sent
 /// the signal twice (see there). A handler that must run once per request tolerates a repeat, or the caller
 /// sends to the root target.
 ///
+/// A tree send of `Signal::Cont` to a process group may not report a member of this process's own session
+/// that a security module (Landlock's signal scope, SELinux, macOS App Sandbox) kept the signal from while
+/// the rest of the group took it: the kernel lets a `SIGCONT` through within a session, so such a member can
+/// count as reached. On Linux, where this process's session is led from outside its pid namespace
+/// (`getsid(0)` answers 0, as under `unshare --pid --fork` without `setsid`), the shared session cannot be
+/// seen, and a member of another user is reported as refusing a `SIGCONT` it took. A session started inside
+/// the namespace (`setsid`, `bwrap --new-session`) avoids it.
+///
 /// # When the freeze cannot do its job
 ///
-/// The limits of a cgroup tree's freeze, and what ends each:
+/// The limits of a cgroup tree's freeze:
 ///
 /// - **A member that cannot freeze** holds an untimed `terminate_tree` (above) until its own wait ends.
 ///   `kill_tree` from another thread ends the call once that wait can end, and `terminate_tree_timeout`
@@ -323,8 +336,8 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///   `0` to the leaf's `cgroup.freeze` or kills it.
 /// - **The calling process ends while it holds the freeze** (a signal at its default action, `SIGKILL`, an
 ///   abort, `std::process::exit` from another thread). No thaw runs: the tree stays frozen until another
-///   process writes `0` to the leaf's `cgroup.freeze` or kills the tree. The window is the wait for the
-///   freeze, which has no end in an untimed `terminate_tree` over a member that cannot freeze.
+///   process writes `0` to the leaf's `cgroup.freeze` or kills the tree. The window has no end in an
+///   untimed `terminate_tree` over a member that cannot freeze.
 /// - **Another program writes the leaf's `cgroup.freeze`** while a call runs. The file is cosca's to write
 ///   then. A `0` written after the tree froze and before the send lets a member fork past the signal. A `0`
 ///   written before every member is frozen makes the call wait until the tree is empty or the leaf is frozen

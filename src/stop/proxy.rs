@@ -496,10 +496,7 @@ async fn result_of<D: StopWaits>(
                 exit_text(exit.code())
             );
             // A read that succeeds was of a child that had not exited, so only a failed read is followed by a look.
-            // Measured, not promised (native x64, build 26100, 10,000 exits per case): reads failed with
-            // `ERROR_PARTIAL_COPY` before the handle was signalled and never succeeded after, for the child's own
-            // exit after start-up, `TerminateProcess` before, during and after start-up, a start-up failed in the loader, and
-            // `TerminateJobObject` during and after start-up. A debugged child and ARM64 were not measured.
+            // Measured, not promised: see `send_console_event_via_proxy`'s "What it reaches".
             let exited = format!("{saw}, and the child had exited when cosca looked");
             let failed = || SendAnswer::NotSent(Error::Io(failed_step(cause, sent)), UnsentKind::NotSent);
             return match read_start(target) {
@@ -534,8 +531,8 @@ async fn result_of<D: StopWaits>(
                 target.pid()
             );
             // The child's own exit is the one thing the proxy's answer cannot say: one look, after a failed read
-            // where the arm reads. A read that succeeds was of a child that had not exited, on the measured order
-            // the error-31 arm above cites (and its limits).
+            // where the arm reads. A read that succeeds was of a child that had not exited: measured, not promised, see
+            // `send_console_event_via_proxy`'s "What it reaches".
             let attach_refused = |looked: &str, cause: &str, remedies: &str| {
                 SendAnswer::NotSent(
                     unsupported(format!("{saw}{looked}, so nothing was sent. {cause} {remedies}"), None),

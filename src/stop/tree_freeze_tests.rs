@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::child::front_cgroup_tests::WithoutCap;
 use crate::containment::cgroup::parse_frozen;
 use crate::containment::cgroup::test_support::FuseServer;
+use crate::containment::TreeDrain;
 use crate::stop::SendOutcome;
 use crate::test_child::{command, Console};
 use crate::test_groups::{cgroup, Group};
@@ -40,6 +41,17 @@ fn leaf_of(child: &crate::Child) -> PathBuf {
     assert_eq!(child.containment(), Containment::CgroupV2);
     let leaf = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
     leaf.path().to_owned()
+}
+
+/// Writes another party's freeze to `child`'s leaf, and returns once every member is frozen.
+fn freeze_as_another_party(child: &crate::Child) {
+    std::fs::write(leaf_of(child).join("cgroup.freeze"), "1").expect("freeze the leaf as another party");
+    let cgroup = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
+    let held = cgroup.freeze().expect("hold the other party's freeze");
+    assert_eq!(
+        held.wait(None).expect("wait for frozen 1"),
+        crate::containment::FreezeOutcome::Frozen
+    );
 }
 
 /// Sets the mode of `path`.
@@ -191,11 +203,11 @@ fn terminate_tree_reaches_the_child_a_member_forks_during_the_call(#[fixture(cgr
     child.kill_tree().expect("kill what is left");
 }
 
-/// A probe that fails the test at a block of the wait for a freeze that is unbounded, or armed for
-/// longer than `at_most`.
+/// A probe that fails the test at a block of the wait for a freeze, a thread's or a task's, that is
+/// unbounded, or armed for longer than `at_most`.
 fn every_freeze_block_armed_within(at_most: Duration) -> impl Sized {
     on_each_block(move |block| {
-        if matches!(block.on, WaitObject::Freeze) {
+        if matches!(block.on, WaitObject::Freeze | WaitObject::FreezeAwait) {
             assert!(
                 block.armed.is_some_and(|armed| armed <= at_most),
                 "a wait for a freeze armed past {at_most:?}: {block:?}"
@@ -367,15 +379,7 @@ fn terminate_tree_timeout_zero_on_a_tree_another_party_froze_writes_nothing_and_
 ) {
     let (child, stdin) = term_blocking_child();
     let leaf = leaf_of(&child);
-    std::fs::write(leaf.join("cgroup.freeze"), "1").expect("freeze the leaf as another party");
-    {
-        let cgroup = child.tree.cgroup_leaf_for_test().expect("a cgroup leaf");
-        let held = cgroup.freeze().expect("hold the other party's freeze");
-        assert_eq!(
-            held.wait(None).expect("wait for frozen 1"),
-            crate::containment::FreezeOutcome::Frozen
-        );
-    }
+    freeze_as_another_party(&child);
 
     let refused = child
         .terminate_tree_timeout(Duration::ZERO)
@@ -389,6 +393,47 @@ fn terminate_tree_timeout_zero_on_a_tree_another_party_froze_writes_nothing_and_
     assert!(!term_pending(child.pid()), "the root was sent its SIGTERM");
     std::fs::write(leaf.join("cgroup.freeze"), "0").expect("thaw the leaf as the other party");
     child.kill_tree().expect("kill the tree");
+    drop(stdin);
+}
+
+/// A graceful shutdown leaves another party's freeze on the leaf in place: the members, which handle
+/// `SIGTERM`, are sent it while frozen, run no handler, and die of the sweep's kill.
+///
+/// Mutant: "the shutdown thaws a freeze it did not write" (`cgroup.freeze` reads `0`).
+#[skuld::test]
+fn graceful_shutdown_tree_leaves_another_partys_freeze_and_sweeps_the_tree(#[fixture(cgroup)] _group: &Group) {
+    use crate::child::graceful::fault::{at, HookPoint};
+
+    let (child, stdin, stdout) =
+        crate::test_child::ready_tree(crate::test_child::signal_reporting_tree_argv(), |cmd| _ = cmd.contain());
+    let leaf = leaf_of(&child);
+    freeze_as_another_party(&child);
+    let pid = child.pid();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let _after = at(HookPoint::AfterTerminate, {
+        let seen = std::rc::Rc::clone(&seen);
+        let leaf = leaf.clone();
+        move || seen.set(Some((freeze_file(&leaf), term_pending(pid))))
+    });
+
+    let status = child
+        .graceful_shutdown_tree(Duration::from_millis(100))
+        .expect("the sweep ends the tree");
+
+    assert_eq!(
+        seen.take(),
+        Some(("1".to_owned(), true)),
+        "after the stop action: the leaf still frozen and the SIGTERM pending"
+    );
+    assert_eq!(freeze_file(&leaf), "1", "the call thawed another party's freeze");
+    crate::test_child::assert_killed("the root", status);
+    let drained = child.wait_tree_timeout(Duration::ZERO).expect("look at the tree");
+    assert_eq!(drained, TreeDrain::AllMembersExited);
+    assert_eq!(
+        crate::test_child::signal_reports_to_end(stdout),
+        Vec::<String>::new(),
+        "a member ran its handler"
+    );
     drop(stdin);
 }
 
@@ -968,10 +1013,11 @@ fn async_send_signal_in_a_shutdown_with_a_zero_grace_needs_no_driver(#[fixture(c
     drop(stdin);
 }
 
-/// An async `terminate_tree` dropped while it awaits the freeze thaws the leaf.
+/// An async `terminate_tree` dropped while it awaits the freeze thaws the leaf and sends nothing.
 ///
 /// Mutants: "no freeze" (the call returns before it awaits); "the freeze is not let go when the future
-/// is dropped" (`cgroup.freeze` reads `1`).
+/// is dropped" (`cgroup.freeze` reads `1`); "the dropped future sends" (the member has the `SIGTERM`
+/// pending).
 #[cfg(feature = "tokio")]
 #[skuld::test]
 fn a_dropped_async_terminate_tree_thaws_the_leaf(#[fixture(cgroup)] _group: &Group) {
@@ -988,6 +1034,47 @@ fn a_dropped_async_terminate_tree_thaws_the_leaf(#[fixture(cgroup)] _group: &Gro
         }
 
         assert_eq!(freeze_file(&leaf), "0", "the dropped call left the leaf frozen");
+        // Before the write is answered, so a `SIGTERM` sent to the member is still pending.
+        assert!(!term_pending(stuck.child.inner.pid()), "the dropped call sent the SIGTERM");
+        stuck.server.answer_writes();
+        stuck.child.kill_tree().await.expect("kill the writer");
+    });
+}
+
+/// [`terminate_tree_timeout_on_a_member_that_cannot_freeze_thaws_and_sends_nothing`] for the async
+/// `Child`, which awaits the freeze.
+///
+/// Mutants: "the send goes out at the deadline" (the member has the `SIGTERM` pending); "the leaf is
+/// not thawed at the deadline" (`cgroup.freeze` reads `1`); "the freeze wait ignores the deadline" (an
+/// unbounded block, which the probe fails).
+#[cfg(feature = "tokio")]
+#[skuld::test]
+fn async_terminate_tree_timeout_on_a_member_that_cannot_freeze_thaws_and_sends_nothing(
+    #[fixture(cgroup)] _group: &Group,
+) {
+    runtime().block_on(async {
+        let timeout = Duration::from_millis(100);
+        let mut stuck = stuck_async_child().await;
+        let leaf = leaf_of(&stuck.child.inner);
+        let probe = every_freeze_block_armed_within(timeout);
+
+        let refused = stuck
+            .child
+            .terminate_tree_timeout(timeout)
+            .await
+            .expect_err("the tree never froze");
+        drop(probe);
+
+        assert!(
+            matches!(refused.error(), crate::error::Error::TimedOut { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(refused.outcome(), SendOutcome::NotSent, "{refused:?}");
+        assert_eq!(freeze_file(&leaf), "0", "the call left the leaf frozen");
+        assert!(
+            !term_pending(stuck.child.inner.pid()),
+            "the member was sent its SIGTERM"
+        );
         stuck.server.answer_writes();
         stuck.child.kill_tree().await.expect("kill the writer");
     });
