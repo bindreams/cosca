@@ -4,11 +4,13 @@
 //! Ctrl+C or Ctrl+Break to that whole console, and answers by exit code.
 //!
 //! [`protocol`] is the argv a caller starts it with and the exit codes it answers with; [`run`] is
-//! its own sequence; the rest of this file is the caller's side (Windows): the program a stop starts
-//! ([`CtrlProxy`]), and [`send`], which starts it, waits for its answer and maps the answer to the stop's
-//! result. `send` is written once, over the `StopWaits` that start and wait for the proxy: the sync
+//! its own sequence, over the console calls of [`console`]; the rest of this file is the caller's side
+//! (Windows): the program a stop starts ([`CtrlProxy`]), and [`send`], which starts it, waits for its
+//! answer and maps the answer to the stop's result. `send` is written once, over the `StopWaits` that start and wait for the proxy: the sync
 //! stop blocks, the async stop awaits.
 
+#[cfg(windows)]
+pub(crate) mod console;
 pub(crate) mod protocol;
 #[cfg(windows)]
 pub(crate) mod run;

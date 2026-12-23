@@ -51,7 +51,7 @@ fn every_window_that_qualifies_is_asked_in_the_listings_order() {
     assert_eq!(asked_handles(&[plain(3), plain(1), plain(2)], PID), [3, 1, 2]);
 }
 
-/// Mutant: hidden windows are asked.
+/// Mutants: hidden windows are asked; the rule is an `or` of its conditions.
 #[skuld::test]
 fn a_hidden_window_is_not_asked() {
     let hidden = Listed {
@@ -61,7 +61,8 @@ fn a_hidden_window_is_not_asked() {
     assert_eq!(asked_handles(&[hidden, plain(2)], PID), [2]);
 }
 
-/// Mutant: owned windows are asked (an input-method helper window is owned).
+/// Mutants: owned windows are asked (an input-method helper window is owned); the rule is an `or` of its
+/// conditions.
 #[skuld::test]
 fn an_owned_window_is_not_asked() {
     let owned = Listed {
@@ -120,29 +121,6 @@ fn another_processs_window_is_not_asked() {
     };
     assert_eq!(asked_handles(&[other.clone(), plain(2)], PID), [2]);
     assert_eq!(asked_handles(&[other, plain(2)], PID + 1), [1]);
-}
-
-/// Every condition has to hold. Mutant: the rule is an `or` of them.
-#[skuld::test]
-fn a_window_that_fails_any_one_condition_is_not_asked() {
-    let none_qualifies = [
-        Listed {
-            visible: false,
-            has_owner: true,
-            ..plain(1)
-        },
-        Listed {
-            has_owner: true,
-            class: Class::Console,
-            ..plain(2)
-        },
-        Listed {
-            visible: false,
-            class: Class::Unread,
-            ..plain(3)
-        },
-    ];
-    assert!(asked(&none_qualifies, PID).is_empty());
 }
 
 // A call that fails with no error -----

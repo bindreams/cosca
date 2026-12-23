@@ -2760,7 +2760,7 @@ mod parent_std;
 
 #[cfg(test)]
 #[path = "spawn_tests.rs"]
-mod spawn_tests;
+pub(crate) mod spawn_tests;
 
 #[cfg(test)]
 #[path = "spawn/spawn_lock_tests.rs"]

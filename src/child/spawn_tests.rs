@@ -2060,14 +2060,14 @@ fn piping_one_childs_stdout_into_anothers_stdin_delivers_the_bytes() {
 /// another thread's `SetStdHandle` during a spawn. The restore is for the next row of a test that
 /// swaps several slots in turn: a row's handle closes after its row.
 #[cfg(windows)]
-struct StdSwap {
+pub(crate) struct StdSwap {
     which: windows::Win32::System::Console::STD_HANDLE,
     saved: windows::Win32::Foundation::HANDLE,
 }
 
 #[cfg(windows)]
 impl StdSwap {
-    fn new(
+    pub(crate) fn new(
         _alone: &crate::test_own_process::Completion,
         which: windows::Win32::System::Console::STD_HANDLE,
     ) -> StdSwap {
@@ -2077,7 +2077,7 @@ impl StdSwap {
         StdSwap { which, saved }
     }
 
-    fn set(&self, h: std::os::windows::io::RawHandle) {
+    pub(crate) fn set(&self, h: std::os::windows::io::RawHandle) {
         use windows::Win32::System::Console::SetStdHandle;
         // SAFETY: a plain handle value, or null; `SetStdHandle` only stores it.
         unsafe { SetStdHandle(self.which, windows::Win32::Foundation::HANDLE(h)) }.expect("SetStdHandle");
