@@ -1025,9 +1025,9 @@ pub(crate) enum Left {
     Termed(ProcessId),
 }
 
-/// A call that walks a tree with `SIGTERM` and will sweep it. The tree remembers the calls whose complete
-/// walks named every member it has held, and a call's own sweep asks whether it is one of them. One value
-/// per call, equal only to its own clones.
+/// A call that walks a tree with `SIGTERM` and will sweep it. The tree remembers what the complete walks of
+/// each such call listed, and the call's own sweep asks whether its list still stands. One value per call,
+/// equal only to its own clones.
 #[derive(Debug, Clone)]
 pub(crate) struct WalkToken(Arc<()>);
 

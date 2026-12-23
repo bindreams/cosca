@@ -524,8 +524,8 @@ impl RootEnded {
 /// A `Killed` tree holds no members: a `SIGTERM` walk that finds live ones on it has seen it run on,
 /// and only the call's own complete walk can vouch for it again.
 ///
-/// Beside the vouching the tree remembers whose lists still name all of it ([`listed`](Self::listed)). A
-/// `SIGTERM` walk writes that ([`TreeKilled::hold`]), and a settlement keeps or clears it ([`listed_after`]).
+/// Beside the vouching the tree remembers whose lists still stand for it ([`listed`](Self::listed)). A
+/// `SIGTERM` walk writes them ([`TreeKilled::hold`]), and a settlement keeps or drops them ([`listed_after`]).
 #[derive(Debug, Default)]
 struct TreeState {
     vouching: Vouching,
@@ -535,9 +535,24 @@ struct TreeState {
     /// told apart by the entry ([`Left`](crate::containment::treewalk::Left)): `Resolved` is a leftover
     /// of a kill that was refused it, `Termed` a member of a `SIGTERM` walk, which nothing has refused.
     held: Vec<crate::containment::treewalk::Left>,
-    /// The calls whose own complete `SIGTERM` walks named every member this tree has held. The sweep of
-    /// such a call may vouch for the tree over a gone root, whatever other kills did to the members meanwhile.
-    listed: Vec<crate::containment::treewalk::WalkToken>,
+    /// The lists that still stand for the tree: each names every member held. The sweep of such a call may
+    /// vouch for the tree over a gone root.
+    listed: Vec<CallList>,
+}
+
+/// A running graceful shutdown, and every member that its own complete `SIGTERM` walks named. A member stays
+/// in it once a kill has ended it, so a walk that meets it again finds nothing new.
+#[derive(Debug, Clone)]
+struct CallList {
+    call: crate::containment::treewalk::WalkToken,
+    members: Vec<crate::identity::ProcessId>,
+}
+
+impl CallList {
+    /// Whether the list names each of `ids`.
+    fn names_all(&self, ids: impl IntoIterator<Item = crate::identity::ProcessId>) -> bool {
+        ids.into_iter().all(|id| self.members.contains(&id))
+    }
 }
 
 /// What [`TreeKilled`]'s lock guards: the settlement, and whether a kill of the tree is under way.
@@ -549,7 +564,7 @@ struct Locked {
 }
 
 /// A graceful shutdown of the tree while it walks and sweeps. However it ends, a dropped async call included,
-/// it leaves the calls whose lists name the tree ([`TreeState::listed`]).
+/// it takes its list from the tree's ([`TreeState::listed`]).
 pub(crate) struct ShutdownCall<'a>(
     pub(crate) &'a TreeKilled,
     pub(crate) crate::containment::treewalk::WalkToken,
@@ -557,7 +572,7 @@ pub(crate) struct ShutdownCall<'a>(
 
 impl Drop for ShutdownCall<'_> {
     fn drop(&mut self) {
-        self.0.lock().state.listed.retain(|call| *call != self.1);
+        self.0.lock().state.listed.retain(|list| list.call != self.1);
     }
 }
 
@@ -607,11 +622,7 @@ impl Vouching {
 }
 
 impl TreeState {
-    fn new(
-        vouching: Vouching,
-        held: Vec<crate::containment::treewalk::Left>,
-        listed: Vec<crate::containment::treewalk::WalkToken>,
-    ) -> TreeState {
+    fn new(vouching: Vouching, held: Vec<crate::containment::treewalk::Left>, listed: Vec<CallList>) -> TreeState {
         debug_assert!(
             vouching != Vouching::Killed || held.is_empty(),
             "a killed tree holds no member"
@@ -622,44 +633,55 @@ impl TreeState {
                     vouching,
                     Vouching::Never | Vouching::Unvouched(UnvouchedKind::HeldMembersGone | UnvouchedKind::ExitUnread)
                 ),
-            "no call's list names all of a {vouching:?} tree"
+            "no call's list stands for a {vouching:?} tree"
+        );
+        debug_assert!(
+            listed
+                .iter()
+                .all(|list| list.names_all(held.iter().map(|member| member.id()))),
+            "a call's list names every held member"
         );
         TreeState { vouching, held, listed }
     }
-
-    /// Whether the tree holds the process `id`.
-    fn holds(&self, id: crate::identity::ProcessId) -> bool {
-        self.held.iter().any(|member| member.names(id))
-    }
 }
 
-/// The calls whose lists still name all of the tree ([`TreeState::listed`]) after a settlement that moved
-/// `prev` to `vouching` and `held`. None does once the tree is `Killed`, or once the kill met something they
-/// do not name: the root left running (`root_left`: a walk saw it running, or its own kill failed), a
-/// process that could not be read, or a member not held before, whether it is left (`held`) or the kill's walk
-/// ended it (`handled`): what else was forked since the lists were made may run too. A held member that was
-/// killed, is gone or refused its kill changes nothing.
+/// The lists that still stand ([`TreeState::listed`]) after a kill's settlement that moved `prev` to `vouching`
+/// and `held`. A call's list stands only if all of these hold:
+///
+/// 1. The kill did not leave the root running (`root_left`): its walk did not leave the root, and the root's
+///    own kill did not fail.
+/// 2. If the kill ended any member (`ended_member`), the root is known to have ended (`root_ended`). A member
+///    ended under a root that may run says nothing of what that root starts next.
+/// 3. Every process the kill met was read, and the list names each one, whether the kill's walk handled it
+///    (`handled`) or it is left (`held`). A process that the list does not name shows that the tree forked
+///    since the list was made, and what else it forked may run too.
+///
+/// A `Killed` tree needs no list.
 fn listed_after(
     prev: &TreeState,
     vouching: Vouching,
     held: &[crate::containment::treewalk::Left],
     handled: &[crate::identity::ProcessId],
+    ended_member: bool,
     root_left: bool,
-) -> Vec<crate::containment::treewalk::WalkToken> {
-    let names_all = match vouching {
+    root_ended: bool,
+) -> Vec<CallList> {
+    match vouching {
         Vouching::Killed
         | Vouching::Unvouched(UnvouchedKind::RootSeenRunning | UnvouchedKind::Earlier | UnvouchedKind::ProcessUnread) => {
-            false
+            Vec::new()
         }
         Vouching::Never | Vouching::Unvouched(UnvouchedKind::HeldMembersGone | UnvouchedKind::ExitUnread) => {
-            let mut met = held.iter().map(|member| member.id()).chain(handled.iter().copied());
-            !root_left && met.all(|id| prev.holds(id))
+            if root_left || (ended_member && !root_ended) {
+                return Vec::new();
+            }
+            let met = || held.iter().map(|member| member.id()).chain(handled.iter().copied());
+            prev.listed
+                .iter()
+                .filter(|list| list.names_all(met()))
+                .cloned()
+                .collect()
         }
-    };
-    if names_all {
-        prev.listed.clone()
-    } else {
-        Vec::new()
     }
 }
 
@@ -851,11 +873,11 @@ impl TreeKilled {
     /// ([`record_process_unread`](Self::record_process_unread)), with members or none; held members then move
     /// the vouching by [`Vouching::under_held`].
     ///
-    /// `call` is the call that walked, if it will sweep. It joins the calls whose lists name all of the tree
+    /// `call` is the call that walked, if it will sweep. Its list joins the tree's
     /// ([`listed`](TreeState::listed)) when its listing is
     /// [`complete`](crate::containment::treewalk::Listing::complete) and names every member held before, each
-    /// still `Termed`, and the tree is not unvouched. A member not held before is in no earlier list, so it
-    /// takes every other call out, and `call` too unless this listing is complete.
+    /// still `Termed`, and the tree is not unvouched; a later complete listing of the call adds its members to
+    /// that list. A list that does not name every member of `listing` leaves, `call`'s own included.
     pub(crate) fn hold(
         &self,
         listing: crate::containment::treewalk::Listing,
@@ -873,8 +895,17 @@ impl TreeKilled {
             .held
             .iter()
             .all(|member| matches!(member, Left::Termed(id) if listing.members.contains(id)));
+        let mut listed = state.listed.clone();
+        if let Some(own) = listed.iter_mut().find(|list| Some(&list.call) == call) {
+            for &id in &listing.members {
+                if !own.names_all([id]) {
+                    own.members.push(id);
+                }
+            }
+        }
+        listed.retain(|list| list.names_all(listing.members.iter().copied()));
         let mut held = state.held.clone();
-        for id in listing.members {
+        for &id in &listing.members {
             if !held.iter().any(|member| member.names(id)) {
                 held.push(Left::Termed(id));
             }
@@ -885,14 +916,13 @@ impl TreeKilled {
             // A `SIGTERM` walk is no kill's settlement: it names no root seen running.
             state.vouching.under_held(false)
         };
-        let mut listed = state.listed.clone();
-        if held.len() > state.held.len() {
-            listed.retain(|earlier| Some(earlier) == call);
-        }
         // `Never` is the one state a list can vouch for: a `Killed` tree with nothing held needs none.
-        if let Some(call) = call.filter(|call| names_all_held && !listed.contains(call)) {
+        if let Some(call) = call.filter(|call| names_all_held && !listed.iter().any(|list| list.call == **call)) {
             if vouching == Vouching::Never {
-                listed.push(call.clone());
+                listed.push(CallList {
+                    call: call.clone(),
+                    members: listing.members,
+                });
             }
         }
         *state = TreeState::new(vouching, held, listed);
@@ -1435,13 +1465,13 @@ impl TreeKilled {
     ///
     /// A gone root whose outcome names a call ([`TreeKillOutcome::in_call`]) is that call's sweep, and
     /// it may stand on the call's own `SIGTERM` walks, which were a kill's walk before the root exited:
-    /// when they named every member the tree has held ([`listed`](TreeState::listed)), and each is gone or
-    /// killed by identity and waited for, the tree is vouched for, `Killed`, and the answer `Ok`; a walk
-    /// that found nothing is an empty listing. That holds whichever kill ended or was refused the members
-    /// meanwhile, and the other kill's own answer stays an error: it listed nothing while the root ran. The
-    /// limit is `kill_tree`'s: a process forked after the listing is not seen. A tree that had anything
-    /// else (members of a separate `terminate_tree` or of an incomplete walk, a member only a kill's walk
-    /// found, a root that ran on, a process that could not be read) is not vouched: the answer is
+    /// while their list stands ([`listed`](TreeState::listed)) and names every process this sweep's own walk
+    /// handled, and each held member is gone or killed by identity and waited for, the tree is vouched for,
+    /// `Killed`, and the answer `Ok`; a walk that found nothing is an empty listing. The list stands after
+    /// another kill that did not leave the root running, that ended members only of a root known to have
+    /// ended, and that read every process it met, each one in the list ([`listed_after`]). That other kill's own
+    /// answer stays an error: it listed nothing while the root ran. The limit is `kill_tree`'s: a process
+    /// forked after the listing that no walk meets is not seen. Over a list that does not stand, the answer is
     /// the held members' own.
     ///
     /// Over a tree whose walk met a process it could not read
@@ -1494,7 +1524,14 @@ impl TreeKilled {
             _ => (None, None),
         };
         let gone_root = gone_root_pid.is_some();
-        let listing_stands = call.is_some_and(|call| state.listed.contains(call));
+        let listing_stands = call.is_some_and(|call| {
+            state
+                .listed
+                .iter()
+                .any(|list| list.call == *call && list.names_all(handled.iter().copied()))
+        });
+        // Read before the held members are killed: a root that ends only later may have outlived them.
+        let root_known_ended = gone_root || self.root_ended();
         let ran = matches!(
             outcome,
             TreeKillOutcome::Ran(_) | TreeKillOutcome::Answered(_) | TreeKillOutcome::ExitUnread(_)
@@ -1543,7 +1580,9 @@ impl TreeKilled {
                 vouching,
                 &held,
                 &handled,
+                !(handled.is_empty() && killed_again.is_empty()),
                 root_seen_running || root_left.is_some(),
+                root_known_ended,
             );
             TreeState::new(vouching, held, listed)
         };

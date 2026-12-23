@@ -434,10 +434,15 @@ impl Child {
     /// still running by their identities and waits for them, and the call returns the root's real
     /// status when every one is gone or killed. A root with no descendants is an empty listing. The
     /// limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. A [`kill_tree`](Child::kill_tree) from another thread after the root's
+    /// `SIGTERM` walk, is not seen. Where a kill does meet one under a root whose exit has begun, this call's
+    /// own sweep or a [`kill_tree`](Child::kill_tree) from another thread, this call is
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable): what else was forked since the listing may
+    /// still run. A [`kill_tree`](Child::kill_tree) from another thread after the root's
     /// exit ends the members before the grace is over, and is itself
     /// [`Error::Unassessable`](crate::error::Error::Unassessable): it listed nothing while the root ran. This
-    /// call did, and its answer is the tree's: the root's status once every member is gone. After a walk that
+    /// call did, and its answer is the tree's: the root's status once every member is gone. One that ends members
+    /// while the root may still run makes this call
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable) too: that root may start others. After a walk that
     /// met a process it could not read, the members are still killed by identity, but the call is never `Ok`:
     /// it is the sweep's own error, or [`Error::Unassessable`](crate::error::Error::Unassessable) when the
     /// sweep left nothing else, with the `SIGTERM`'s error naming that process below it. A root already
