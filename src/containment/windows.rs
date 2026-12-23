@@ -324,10 +324,14 @@ impl Gap {
     }
 
     /// For a send that asks each member by itself: a pid that cannot be named is not asked.
-    fn for_send(self) -> crate::error::Error {
+    fn for_send(self) -> Unnamed {
         use crate::error::Error;
 
-        match self {
+        let pid = match &self {
+            Gap::Unidentified { pid, .. } | Gap::Unproved { pid, .. } => Some(*pid),
+            Gap::Listing(_) | Gap::Settling(_) => None,
+        };
+        let why = match self {
             Gap::Unidentified { pid, cause } => Error::Unassessable {
                 detail: format!("pid {pid} is a member of the job but could not be named, so it is not asked"),
                 source: Some(std::sync::Arc::new(cause)),
@@ -348,7 +352,8 @@ impl Gap {
                     .to_owned(),
                 source: Some(Error::io_cause(e)),
             },
-        }
+        };
+        Unnamed { pid, why }
     }
 }
 
@@ -483,7 +488,7 @@ impl crate::containment::Contains for JobHandle {
         let mut unnamed = Vec::new();
         for gap in gaps {
             if matches!(gap, Gap::Listing(_)) {
-                return Err(gap.for_send());
+                return Err(gap.for_send().why);
             }
             unnamed.push(gap.for_send());
         }

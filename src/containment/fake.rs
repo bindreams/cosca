@@ -12,6 +12,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome, Members};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
+use crate::containment::tree_kill::Unnamed;
 use crate::containment::treewalk::{Left, Listing};
 use crate::containment::{Containment, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
@@ -51,9 +52,9 @@ pub(crate) struct FakeContains {
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
     terminate_answers: Mutex<VecDeque<TerminateOutcome>>,
-    /// The members each [`send_terminate`](Contains::send_terminate) states its walk signalled, in order,
-    /// once; a send past them states no listing.
-    signalled: Mutex<VecDeque<Vec<ProcessId>>>,
+    /// The members each [`send_terminate`](Contains::send_terminate) states its walk signalled, and whether that
+    /// walk read the whole tree, in order, once; a send past them states no listing.
+    signalled: Mutex<VecDeque<(Vec<ProcessId>, bool)>>,
     sends: Sends,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
@@ -224,8 +225,8 @@ impl FakeContains {
     }
 
     /// A mechanism whose successive [`send_terminate`](Contains::send_terminate)s state that they walked the
-    /// tree whole and signalled `listings`.
-    pub(crate) fn signalling(self, listings: impl IntoIterator<Item = Vec<ProcessId>>) -> FakeContains {
+    /// tree and signalled `listings`: each the members, and whether the walk read every candidate.
+    pub(crate) fn signalling(self, listings: impl IntoIterator<Item = (Vec<ProcessId>, bool)>) -> FakeContains {
         *self.signalled.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = listings.into_iter().collect();
         self
     }
@@ -304,7 +305,12 @@ impl FakeContains {
             Some(detail) => Err(unassessable(detail)),
             None => Ok(Members {
                 named: self.members.named.clone(),
-                unnamed: self.members.unnamed.iter().map(unassessable).collect(),
+                unnamed: self
+                    .members
+                    .unnamed
+                    .iter()
+                    .map(|detail| Unnamed::nameless(unassessable(detail)))
+                    .collect(),
             }),
         }
     }
@@ -396,9 +402,9 @@ impl Contains for FakeContains {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
-        let listing = signalled.map(|members| Listing {
+        let listing = signalled.map(|(members, complete)| Listing {
             members,
-            complete: true,
+            complete,
             unread: Vec::new(),
         });
         (sent, listing)

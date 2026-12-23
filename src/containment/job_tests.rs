@@ -296,7 +296,7 @@ fn a_jobs_member_ids_name_the_roots_child_and_leave_out_the_root() {
         members
             .unnamed
             .iter()
-            .all(|gap| !crate::error::said(gap).contains(&root_named)),
+            .all(|gap| !crate::error::said(&gap.why).contains(&root_named)),
         "the root is a member that could not be named: {members:?}"
     );
     drop(grand);

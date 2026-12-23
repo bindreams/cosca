@@ -342,7 +342,11 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
     let listed = super::listed_members(unassessed_only);
     assert!(listed.named.is_empty(), "{listed:?}");
     // Worded for a send, as the Job's gaps are, with the read's own error as the cause.
-    let [Error::Unassessable { detail, source }] = &listed.unnamed[..] else {
+    let [unnamed] = &listed.unnamed[..] else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(unnamed.pid, Some(200));
+    let Error::Unassessable { detail, source } = &unnamed.why else {
         panic!("{listed:?}")
     };
     assert_eq!(

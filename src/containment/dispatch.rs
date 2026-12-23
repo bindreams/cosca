@@ -732,7 +732,7 @@ impl TreeKilled {
     /// that walked, if it will sweep: the returned token is the one its sweep may vouch with, `Some`
     /// only for a complete walk, and tags the members it reached. A member held already (the same
     /// process, by pid and start identity, in either kind) is held once, and is tagged by the call
-    /// that reached it now. The vouching follows [`Vouching::under_held`]. `call` itself notes `members`,
+    /// that reached it now. The vouching follows [`Vouching::under_held`]. `call` itself notes the walk,
     /// complete or not ([`signalled_by`](Self::signalled_by)).
     pub(crate) fn hold(
         &self,
@@ -744,7 +744,7 @@ impl TreeKilled {
 
         let walk = call.filter(|_| complete).cloned();
         if let Some(call) = call {
-            call.note_signalled(&members);
+            call.note_walk(&members, complete);
         }
         let mut locked = self.lock();
         let state = &mut locked.state;
@@ -779,7 +779,7 @@ impl TreeKilled {
     ) -> Vec<crate::identity::ProcessId> {
         use crate::containment::treewalk::Left;
 
-        let signalled = call.signalled();
+        let walked = call.walked();
         self.lock()
             .state
             .held
@@ -788,7 +788,7 @@ impl TreeKilled {
                 Left::Resolved(id) | Left::Termed { id, .. } => Some(*id),
                 Left::Unread { .. } => None,
             })
-            .filter(|id| signalled.contains(id))
+            .filter(|id| walked.signalled.contains(id))
             .collect()
     }
 }

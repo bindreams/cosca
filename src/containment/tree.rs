@@ -446,7 +446,7 @@ impl Tree {
     pub(crate) fn grace_members(&self) -> Members {
         self.for_the_grace().grace_members().unwrap_or_else(|unlisted| Members {
             named: Vec::new(),
-            unnamed: vec![unlisted],
+            unnamed: vec![crate::containment::tree_kill::Unnamed::nameless(unlisted)],
         })
     }
 

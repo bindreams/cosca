@@ -725,7 +725,8 @@ fn a_descendant_that_cannot_be_read_is_named_to_the_grace() {
         let [unnamed] = &listed.unnamed[..] else {
             panic!("one member could not be named: {listed:?}");
         };
-        let said = crate::error::said(unnamed);
+        assert_eq!(unnamed.pid, Some(descendant.pid()));
+        let said = crate::error::said(&unnamed.why);
         assert!(said.contains(&format!("pid {}", descendant.pid())), "{said}");
         assert!(said.contains("the grace did not wait for it"), "{said}");
     };

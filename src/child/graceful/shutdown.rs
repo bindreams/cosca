@@ -302,13 +302,16 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     let call = || format!("graceful_shutdown_tree({pid})");
     // Before the stop action runs: the root can exit while it does, which reparents its children out of a
     // walk, and an action of the caller's own may send nothing that would list them.
-    let listed = w.child().tree.grace_members();
+    let mut listed = w.child().tree.grace_members();
     // The mechanism's look at the root decides the cooperative signal (see `terminate_tree`), and
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
     // nothing, and the sweep follows at once.
     let own_walks = WalkToken::new();
-    let (term, earlier, walk, graced) = match signal_tree_cooperatively(&*w, &own_walks, grace, deadline).await {
+    let stopped = signal_tree_cooperatively(&*w, &own_walks, grace, deadline).await;
+    // Whom the listing could not name, a walk of the action's sends may have read since.
+    own_walks.drop_resolved(&mut listed.unnamed);
+    let (term, earlier, walk, graced) = match stopped {
         SignalTreeCooperativelyOutcome::Sent { result, earlier, walk } => (result, earlier, walk, true),
         SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, None, false),
         SignalTreeCooperativelyOutcome::End(e) => {

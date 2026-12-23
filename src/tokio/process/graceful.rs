@@ -40,8 +40,8 @@ impl Process {
     /// Cooperative-then-forced shutdown of the foreign process's tree: `SIGTERM`-walk, wait
     /// up to `grace` for the root and every member the walk listed to exit, then a hard identity-walk
     /// sweep. Best-effort (the `TreeWalk` contract); no `ExitStatus`. Unix only (Windows `terminate_tree`
-    /// is `Unsupported`). The calling process, where it is the root or a member, is signalled and swept as any
-    /// other, but not waited for: it cannot exit during the call.
+    /// is `Unsupported`). A caller inside the tree is signalled, waited for and at the end of the grace killed
+    /// like every other member, so the call may not return.
     ///
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
@@ -74,7 +74,7 @@ impl Process {
 
     /// Both graceful tree shutdowns, reading through `kernel`: every wait ends by `deadline` (`None`: no
     /// bound).
-    pub(crate) async fn shutdown_tree(
+    async fn shutdown_tree(
         &self,
         kernel: &SpawnKernel,
         grace: Duration,
@@ -86,11 +86,7 @@ impl Process {
         let call = || format!("graceful_shutdown_tree({})", self.id().pid());
         let by = Deadline::grace_by(deadline, grace, ClockKind::ASYNC_PROCESS_WAIT);
         let grace_end = by.and_then(|by| by.at_on(ClockKind::ASYNC_PROCESS_WAIT));
-        let root = if crate::graceful::is_caller(self.id()) {
-            Ok(false)
-        } else {
-            crate::tokio::drive::exited_until(self.inner.os(), grace_end).await
-        };
+        let root = crate::tokio::drive::exited_until(self.inner.os(), grace_end).await;
         let watch = crate::graceful::watch_tree(
             call,
             root,

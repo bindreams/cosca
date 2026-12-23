@@ -43,17 +43,20 @@ pub(crate) struct KillWait<'a> {
     kernel: &'a dyn Kernel,
 }
 
-/// A member a kill's send reached but whose identity could not be had (or a listing that failed
-/// whole), so its exit cannot be observed. `why` says so; `pid` names the member where the listing
-/// had one, so a later wait that meets the same member does not report it again ([`Settled`]).
+/// A member, or a pid that may be one, whose identity could not be had (or a listing that failed whole).
+/// `why` says so, and what that keeps the caller from: observing the exit of a member a kill's send reached,
+/// asking it, waiting for it. `pid` names the member where the listing had one, so that who meets the same member
+/// later does not report it again ([`Settled`], [`WalkToken::drop_resolved`]).
+///
+/// [`WalkToken::drop_resolved`]: crate::containment::treewalk::WalkToken::drop_resolved
 #[derive(Debug)]
 pub(crate) struct Unnamed {
     pub(crate) pid: Option<u32>,
-    why: Error,
+    pub(crate) why: Error,
 }
 
 impl Unnamed {
-    /// The member `pid`, whose identity could not be had for `cause`.
+    /// The member `pid` a kill reached, whose identity could not be had for `cause`.
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn member(pid: u32, cause: Error) -> Unnamed {
         Unnamed {
@@ -63,15 +66,8 @@ impl Unnamed {
     }
 
     /// A member, or a listing, with no pid to name: `why` is the whole error.
-    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn nameless(why: Error) -> Unnamed {
         Unnamed { pid: None, why }
-    }
-
-    /// The error saying the member's exit cannot be observed, for a row that states its words.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
-    pub(crate) fn why(&self) -> &Error {
-        &self.why
     }
 }
 

@@ -520,7 +520,7 @@ fn attempt(target: &StopTarget<'_>, list: impl Fn(&[u32]) -> io::Result<Vec<List
         named.iter().all(|id| id.pid() != root),
         "a mechanism named the root among the members: {named:?}"
     );
-    let unasked: Vec<Unasked> = unnamed.into_iter().map(|cause| Unasked { cause }).collect();
+    let unasked: Vec<Unasked> = unnamed.into_iter().map(|one| Unasked { cause: one.why }).collect();
     let pids: Vec<u32> = std::iter::once(root).chain(named.iter().map(ProcessId::pid)).collect();
     let listing = match list(&pids) {
         Ok(listing) => listing,

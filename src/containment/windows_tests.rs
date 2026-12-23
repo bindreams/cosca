@@ -804,12 +804,12 @@ fn list_members_reports_the_unproved_pids_and_the_listing_when_the_second_listin
         .find(|unnamed| unnamed.pid.is_none())
         .expect("the failed listing is returned, nameless");
     assert_eq!(
-        crate::error::first_os_code(listing.why()),
+        crate::error::first_os_code(&listing.why),
         Some(ERROR_NOT_ENOUGH_MEMORY.0 as i32),
         "{listing:?}"
     );
     assert!(
-        matches!(listing.why(), crate::error::Error::Unassessable { detail, .. }
+        matches!(&listing.why, crate::error::Error::Unassessable { detail, .. }
             if !detail.contains("before the kill")),
         "{listing:?}"
     );
@@ -875,9 +875,11 @@ fn a_member_a_send_cannot_name_is_not_asked_and_the_error_says_so() {
     // The member is not the root: this process is.
     let listed = job.member_ids(std::process::id()).expect("the listing is made");
     assert!(listed.named.is_empty(), "{listed:?}");
-    let [error] = &listed.unnamed[..] else {
+    let [unnamed] = &listed.unnamed[..] else {
         panic!("the one member that could not be named: {listed:?}")
     };
+    assert_eq!(unnamed.pid, Some(pid));
+    let error = &unnamed.why;
 
     assert!(
         matches!(error, crate::error::Error::Unassessable { detail, .. }
@@ -901,7 +903,7 @@ fn a_gap_is_worded_for_a_send_by_what_is_known_of_its_pid_and_for_a_kill_alike()
     use crate::error::{said, Error};
 
     let cause = || Error::Io(std::io::Error::from_raw_os_error(5));
-    let detail = |gap: Gap| match gap.for_send() {
+    let detail = |gap: Gap| match gap.for_send().why {
         Error::Unassessable { detail, .. } => detail,
         other => panic!("{other:?}"),
     };
@@ -915,7 +917,7 @@ fn a_gap_is_worded_for_a_send_by_what_is_known_of_its_pid_and_for_a_kill_alike()
         "pid 9 was listed by the job but its membership could not be established, so it is not asked"
     );
 
-    let killed = |gap: Gap| said(gap.for_kill().why());
+    let killed = |gap: Gap| said(&gap.for_kill().why);
     assert_eq!(
         killed(Gap::Unidentified { pid: 9, cause: cause() }),
         killed(Gap::Unproved { pid: 9, cause: cause() })

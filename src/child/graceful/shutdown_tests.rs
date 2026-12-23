@@ -837,7 +837,7 @@ fn graceful_shutdown_tree_waits_for_the_members_every_walk_of_the_call_signalled
     let mut child = child_with(
         &reaped_root(Answer::Exited),
         fake.naming([ids[0]])
-            .signalling([vec![ids[0], ids[1]], vec![ids[1], ids[2]]]),
+            .signalling([(vec![ids[0], ids[1]], true), (vec![ids[1], ids[2]], true)]),
     );
     child.stop = StopAction::sync(|target| {
         stated_stop(target)?;
@@ -850,44 +850,36 @@ fn graceful_shutdown_tree_waits_for_the_members_every_walk_of_the_call_signalled
     answer.expect("every member exited in the grace");
 }
 
-/// A listing that could not be made before the stop action ran leaves the members its send signalled to wait for,
-/// and is a failure of the call.
+/// A listing that could not be made before the stop action ran leaves the members its send signalled to wait for.
+/// It is a failure of the call only if no send of the call read the whole tree either: one that did leaves nobody
+/// out of the wait.
 ///
-/// Mutant: a failed listing ends the grace at the root.
+/// Mutants: a failed listing ends the grace at the root; it is a failure whatever the send read; it is none after
+/// a send that could not read every candidate.
 #[cfg(unix)]
 #[skuld::test]
 fn graceful_shutdown_tree_waits_for_the_members_it_signalled_when_it_could_not_list_the_tree() {
-    let members = GraceMembers::new(2);
-    let (fake, _) = FakeContains::new(Containment::Session, false);
-    let child = child_with(
-        &reaped_root(Answer::Exited),
-        fake.unable_to_list("no table").signalling([members.ids()]),
-    );
+    for whole in [false, true] {
+        let members = GraceMembers::new(2);
+        let (fake, _) = FakeContains::new(Containment::Session, false);
+        let child = child_with(
+            &reaped_root(Answer::Exited),
+            fake.unable_to_list("no table").signalling([(members.ids(), whole)]),
+        );
 
-    let answer = child.graceful_shutdown_tree(GRACE);
+        let answer = child.graceful_shutdown_tree(GRACE);
 
-    members.assert_each_waited_for(&answer);
-    assert!(
-        matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail == "no table"),
-        "{answer:?}"
-    );
-}
-
-/// The calling process can be in its child's tree, where it is in the child's session or group. The grace does not
-/// wait for it, for it cannot exit during the call. The sweep runs as for any tree.
-///
-/// Mutant: the calling process is waited for (the call blocks).
-#[cfg(unix)]
-#[skuld::test]
-fn graceful_shutdown_tree_does_not_wait_for_the_calling_process() {
-    let (fake, sends) = FakeContains::new(Containment::Session, false);
-    let child = child_with(&reaped_root(Answer::Exited), fake.naming([ProcessId::current()]));
-    let _blocks = block_probe::on_each_block(|_| panic!("the call waits, and only its own process runs"));
-
-    let answer = child.graceful_shutdown_tree(GRACE);
-
-    answer.expect("the root exited in the grace");
-    assert_eq!(sends.lock().unwrap().as_slice(), ["terminate", "kill"]);
+        members.assert_each_waited_for(&answer);
+        if whole {
+            let status = answer.expect("the send read the whole tree, and every member exited in the grace");
+            assert_eq!(status, std::process::ExitStatus::default());
+        } else {
+            assert!(
+                matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail == "no table"),
+                "{answer:?}"
+            );
+        }
+    }
 }
 
 /// With no grace left when the root's wait returned, what the call could not name or list is no failure of it: the

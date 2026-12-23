@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
+use crate::containment::tree_kill::Unnamed;
 use crate::containment::treewalk::{Left, Listing};
 #[cfg(target_os = "linux")]
 use crate::containment::TreeFreezer;
@@ -46,7 +47,7 @@ pub(crate) struct Members {
     pub(crate) named: Vec<ProcessId>,
     /// Each member, or pid that may be a member, it could not name, as the mechanism words it for the
     /// caller.
-    pub(crate) unnamed: Vec<Error>,
+    pub(crate) unnamed: Vec<Unnamed>,
 }
 
 impl Members {
@@ -143,8 +144,10 @@ pub(crate) trait Contains: fmt::Debug {
     /// The members a graceful shutdown's grace waits for after the root, one by one, on a mechanism with no
     /// [`drain_edge`](Self::drain_edge), and each it could not name, which the call reports as a failure of
     /// that wait if there was grace left for it. `graceful_shutdown_tree` asks once, before its stop action runs,
-    /// and adds the members that the action's sends signalled. It sends nothing and logs nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge,
-    /// or the root alone.
+    /// adds the members that the action's sends signalled, and drops what those sends could name after all
+    /// ([`WalkToken::drop_resolved`](crate::containment::treewalk::WalkToken::drop_resolved)). It sends nothing and
+    /// logs nothing; the error is a listing that could not be made. Default: none, so the grace watches the edge, or
+    /// the root alone.
     fn grace_members(&self) -> Result<Members, Error> {
         Ok(Members::default())
     }

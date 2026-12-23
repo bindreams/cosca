@@ -336,8 +336,8 @@ impl Process {
     /// `Unsupported`).
     ///
     /// The members are waited for after the root, one at a time, all within the one grace, and one that
-    /// ignores the signal uses it up. The calling process, where it is the root or a member, is not waited for,
-    /// since it cannot exit during the call; the signal and the sweep treat it as any other. The table of
+    /// ignores the signal uses it up. A caller inside the tree is signalled, waited for and at the end of the
+    /// grace killed like every other member, so the call may not return. The table of
     /// [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) sets this beside a `Child`'s
     /// mechanisms.
     ///
@@ -388,11 +388,7 @@ impl Process {
         let call = format!("graceful_shutdown_tree({})", self.id.pid());
         let by = Deadline::grace_by(deadline, grace, ClockKind::Real);
         let grace_end = by.and_then(|by| by.at_on(ClockKind::Real));
-        let root = if crate::graceful::is_caller(self.id) {
-            Ok(false)
-        } else {
-            crate::os_process::drive::exited_until(&*self.os, grace_end)
-        };
+        let root = crate::os_process::drive::exited_until(&*self.os, grace_end);
         let watch = run_ready(crate::graceful::watch_tree(
             || call.clone(),
             root,

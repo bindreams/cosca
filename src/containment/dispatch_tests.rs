@@ -2521,6 +2521,51 @@ fn the_members_a_call_signalled_are_those_of_its_own_walks_that_are_still_held()
     _ = blocker.wait();
 }
 
+/// Of what a call could not name before its walks, a walk that read every candidate resolves all, and one that did
+/// not only the pids it signalled. Another call's walk resolves nothing, and neither does no walk.
+///
+/// Mutants: nothing is dropped; everything is dropped after an incomplete walk; only the last walk counts.
+#[skuld::test]
+fn what_a_call_could_not_name_is_dropped_once_one_of_its_walks_resolved_it() {
+    use super::TreeKilled;
+    use crate::containment::tree_kill::Unnamed;
+    use crate::containment::treewalk::WalkToken;
+    use crate::identity::{Key, ProcessId};
+    let member = |pid| ProcessId::from_parts_for_test(pid, Key::for_test(1));
+    let left_of = |walks: &[(&[u32], bool)], other: bool| {
+        let own = WalkToken::new();
+        let killed = TreeKilled::default();
+        for (pids, complete) in walks {
+            let call = if other { WalkToken::new() } else { own.clone() };
+            killed.hold(pids.iter().map(|pid| member(*pid)).collect(), *complete, Some(&call));
+        }
+        let mut unnamed: Vec<_> = [Some(11), Some(12), None]
+            .map(|pid| Unnamed {
+                pid,
+                why: crate::error::Error::Io(std::io::Error::other("stated")),
+            })
+            .into();
+        own.drop_resolved(&mut unnamed);
+        unnamed.iter().map(|one| one.pid).collect::<Vec<_>>()
+    };
+
+    let everything = [Some(11), Some(12), None];
+    assert_eq!(left_of(&[], false), everything, "no walk");
+    assert_eq!(left_of(&[(&[11], true)], true), everything, "another call's");
+    assert_eq!(left_of(&[(&[11, 13], false)], false), [Some(12), None], "incomplete");
+    assert_eq!(
+        left_of(&[(&[11], false), (&[12], false)], false),
+        [None],
+        "two incomplete"
+    );
+    assert_eq!(left_of(&[(&[13], true)], false), [], "complete");
+    assert_eq!(
+        left_of(&[(&[], true), (&[13], false)], false),
+        [],
+        "complete, then incomplete"
+    );
+}
+
 /// The kind of an unvouched tree survives a held member whose kill by identity is refused and that then
 /// exits: `RootSeenRunning`, held, refused, gone, is still `RootSeenRunning`. A setuid-root helper
 /// refuses the kill of its caller.

@@ -126,6 +126,7 @@ use crate::containment::enumerate::Table;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome, Members};
+use crate::containment::tree_kill::Unnamed;
 #[cfg(target_os = "macos")]
 use crate::containment::Why;
 use crate::containment::{Containment, Root, RootReach, Skip, TerminateOutcome, TreeKill, TreeStop};
@@ -371,7 +372,10 @@ fn listed_members(walk: Walk) -> Members {
         unnamed: walk
             .unassessed
             .into_iter()
-            .map(|(pid, why)| not_asked(pid, why))
+            .map(|(pid, why)| Unnamed {
+                pid: Some(pid),
+                why: not_asked(pid, why),
+            })
             .collect(),
     }
 }
@@ -397,14 +401,17 @@ fn waited_members(walk: Walk) -> Members {
 
 /// What a grace says of each candidate a walk could not read: it is not waited for.
 #[cfg(unix)]
-fn not_waited(unassessed: Vec<(RawPid, Error)>) -> Vec<Error> {
+fn not_waited(unassessed: Vec<(RawPid, Error)>) -> Vec<Unnamed> {
     unassessed
         .into_iter()
-        .map(|(pid, why)| Error::Unassessable {
-            detail: format!(
-                "pid {pid} is a candidate member of the tree that could not be read, so the grace did not wait for it"
-            ),
-            source: Some(Arc::new(why)),
+        .map(|(pid, why)| Unnamed {
+            pid: Some(pid),
+            why: Error::Unassessable {
+                detail: format!(
+                    "pid {pid} is a candidate member of the tree that could not be read, so the grace did not wait for it"
+                ),
+                source: Some(Arc::new(why)),
+            },
         })
         .collect()
 }
@@ -1037,24 +1044,43 @@ pub(crate) enum Left {
 
 /// A call that walks a tree with `SIGTERM` and will sweep it: the tag of the members its complete
 /// walk reached ([`Left::Termed`]), which that call's own sweep asks the settlement about, and the record of
-/// every member that any of its walks signalled, whom its grace waits for. One value per call, equal only to
-/// its own clones.
+/// what its walks found ([`Walked`]). One value per call, equal only to its own clones.
 #[derive(Debug, Clone)]
-pub(crate) struct WalkToken(Arc<std::sync::Mutex<std::collections::HashSet<ProcessId>>>);
+pub(crate) struct WalkToken(Arc<std::sync::Mutex<Walked>>);
+
+/// What the `SIGTERM` walks of one call found so far.
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    /// Every member that any of them signalled, whom the call's grace waits for.
+    pub(crate) signalled: std::collections::HashSet<ProcessId>,
+    /// One of them read every candidate.
+    complete: bool,
+}
 
 impl WalkToken {
     pub(crate) fn new() -> WalkToken {
         WalkToken(Arc::default())
     }
 
-    /// A walk of the call signalled `members`.
-    pub(crate) fn note_signalled(&self, members: &[ProcessId]) {
-        self.signalled().extend(members);
+    /// A walk of the call signalled `members`. `complete`: it read every candidate.
+    pub(crate) fn note_walk(&self, members: &[ProcessId], complete: bool) {
+        let mut walked = self.walked();
+        walked.signalled.extend(members);
+        walked.complete |= complete;
     }
 
-    /// The members that the call's walks signalled so far.
-    pub(crate) fn signalled(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<ProcessId>> {
+    /// What the call's walks found so far.
+    pub(crate) fn walked(&self) -> std::sync::MutexGuard<'_, Walked> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drops from `unnamed`, which a listing made before the call's walks could not name, what they resolved:
+    /// everything once one of them read every candidate, else each pid that one of them signalled. The pid is
+    /// enough: where another process has it by then, the one that could not be named is gone.
+    pub(crate) fn drop_resolved(&self, unnamed: &mut Vec<Unnamed>) {
+        let walked = self.walked();
+        let signalled = |pid| walked.signalled.iter().any(|id| id.pid() == pid);
+        unnamed.retain(|one| !walked.complete && !one.pid.is_some_and(signalled));
     }
 }
 
@@ -1339,6 +1365,7 @@ pub(crate) mod fault {
     #[cfg(unix)]
     impl WalkRecorder {
         /// The root pids walked since the recorder was made.
+        /// What the call's walks found so far.
         pub(crate) fn walked(&self) -> Vec<u32> {
             WALKS.with(|w| w.borrow().clone().expect("the recorder is live"))
         }
@@ -1487,7 +1514,7 @@ pub(crate) struct Listing {
     /// could not read is warned of, and a listing without it cannot vouch for the tree.
     pub(crate) complete: bool,
     /// Each candidate the walk could not read, worded for a grace that waits for the listed members.
-    pub(crate) unread: Vec<Error>,
+    pub(crate) unread: Vec<Unnamed>,
 }
 
 impl Listing {

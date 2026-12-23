@@ -5,6 +5,7 @@ use std::cell::Cell;
 use super::{after_grace, after_tree_grace, watch_tree, TreeWatch};
 use crate::child::graceful::shutdown::run_ready;
 use crate::containment::mechanism::Members;
+use crate::containment::tree_kill::Unnamed;
 use crate::error::{said, Error};
 use crate::identity::ProcessId;
 
@@ -353,7 +354,7 @@ fn watch_tree_ends_at_the_first_process_still_running() {
 #[skuld::test]
 fn watch_tree_waits_for_the_others_when_one_cannot_be_watched() {
     let listed = Members {
-        unnamed: vec![containment("unnamed")],
+        unnamed: vec![Unnamed::nameless(containment("unnamed"))],
         ..naming(&[11, 12, 13])
     };
     let (watch, waited) = watched(
@@ -378,7 +379,9 @@ fn watch_tree_waits_for_the_others_when_one_cannot_be_watched() {
 /// Members of which pid 11 is named, and two are not.
 fn partly_named() -> Members {
     Members {
-        unnamed: vec![containment("the first unnamed"), containment("the second unnamed")],
+        unnamed: ["the first unnamed", "the second unnamed"]
+            .map(|detail| Unnamed::nameless(containment(detail)))
+            .into(),
         ..naming(&[11])
     }
 }
@@ -448,15 +451,16 @@ fn watch_tree_waits_for_nobody_once_the_grace_is_over() {
     assert!(watch.into_failure().is_none());
 }
 
-/// The calling process cannot exit while it is in the call, so the grace does not wait for it when it is in the
-/// tree. The others are waited for.
+/// The calling process is waited for as any other member: another of its threads can handle the signal, clean up
+/// and exit while the call waits.
 ///
-/// Mutants: the calling process is waited for; it ends the wait for the members after it.
+/// Mutant: it is left out.
 #[skuld::test]
-fn watch_tree_leaves_the_calling_process_out() {
-    let listed = naming(&[11, std::process::id(), 13]);
-    let (watch, waited) = watched(Ok(true), listed, Grace::Left, vec![Ok(true), Ok(true)]);
-    assert_eq!(waited, [11, 13]);
+fn watch_tree_waits_for_the_calling_process_as_for_any_member() {
+    let own = std::process::id();
+    let answers = vec![Ok(true), Ok(true), Ok(true)];
+    let (watch, waited) = watched(Ok(true), naming(&[11, own, 13]), Grace::Left, answers);
+    assert_eq!(waited, [11, own, 13]);
     assert!(watch.into_failure().is_none());
 }
 
@@ -469,7 +473,7 @@ fn watch_tree_leaves_the_calling_process_out() {
 fn members_and_others_are_each_named_once() {
     let reused = ProcessId::from_parts_for_test(11, crate::identity::Key::for_test(2));
     let listed = Members {
-        unnamed: vec![containment("unnamed")],
+        unnamed: vec![Unnamed::nameless(containment("unnamed"))],
         ..naming(&[11, 12])
     };
 
