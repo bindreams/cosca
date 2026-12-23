@@ -23,7 +23,7 @@ fn write_tool(dir: &Path, printed: &str) {
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod the tool");
 }
 
-/// Runs `cmd` (whose program is the tool) over `inherited`, and returns its containment and output.
+/// Runs `cmd` over `inherited`, and returns its containment and output.
 fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (Containment, String) {
     cmd.stdout(crate::Stdio::pipe()).expect("set the stdout pipe");
     let kill_on_drop = cmd.get_kill_on_drop();
@@ -98,21 +98,21 @@ fn every_decision_comes_from_the_environment_the_spawn_read() {
     );
 }
 
-/// A macOS child given a reading that carries `PATH` twice, with nothing changing it, gets the first entry:
-/// the one searched, and `getenv`'s answer.
+/// A child whose environment nothing changes gets the reading as it is: every entry of a name it carries
+/// twice, in the reading's order. `env` prints its environment entry by entry.
 ///
-/// Mutant: `one_per_name` keeps the last entry of a name.
-#[cfg(target_os = "macos")]
+/// Mutants: the child gets one entry per name; the list is sorted.
 #[skuld::test]
-fn a_macos_child_gets_the_first_entry_of_a_name_the_reading_carries_twice() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    write_tool(dir.path(), "\"$PATH\"");
+fn a_child_gets_every_entry_of_a_name_the_reading_carries_twice() {
+    let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
     let inherited = vec![
-        (OsString::from("PATH"), dir.path().as_os_str().to_owned()),
-        (OsString::from("PATH"), OsString::from("/cosca-env-once-second")),
+        pair("Z", "1"),
+        pair("COSCA_TWICE", "b"),
+        pair("A", "2"),
+        pair("COSCA_TWICE", "a"),
     ];
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args([TOOL]);
+    cmd.args(["/usr/bin/env"]);
     let (_, out) = run_tool(&mut cmd, inherited);
-    assert_eq!(out, format!("{}\n", dir.path().display()));
+    assert_eq!(out, "Z=1\nCOSCA_TWICE=b\nA=2\nCOSCA_TWICE=a\n");
 }
