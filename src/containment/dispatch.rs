@@ -1847,9 +1847,9 @@ pub(crate) fn not_started_failure(
 /// The failure of an attach whose child has no proven placement (`reason`, in `prepared`'s leaf at `path`):
 /// the spawn could not read the child's status channel, so the child may be in the leaf, in its process
 /// group (a `BestEffort` write that failed), or neither, and the program may have run. Nothing is built on
-/// it, in any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is killed through
-/// here (nothing proves it holds nothing of the child's) and dropped. A `BestEffort` child may have run the
-/// program outside the leaf and forked into its process group, so that is killed first
+/// it, in any mode: the failure is the spawn's, whose teardown ends the child, and the leaf is removed here,
+/// killed through if it is occupied (nothing proves its occupants are not the child's). A `BestEffort` child
+/// may have run the program outside the leaf and forked into its process group, so that is killed first
 /// ([`Prepared::kill_group_before_attach`]). Each kill that failed is in the failure's `cleanup`, in that
 /// order. The read's errno is the error's source, and a failed read of `cgroup.procs` for the diagnosis a
 /// second cause beside it.
@@ -1869,9 +1869,11 @@ fn unproven_failure(
         .kill_group_before_attach(child)
         .err()
         .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
-    // The leaf records the answer, so its drop writes no second kill, after a refused one either.
-    let leaf = prepared.cgroup_leaf.as_ref().and_then(|leaf| leaf.hard_kill().err());
-    let cleanup = Failures::merged(group, Failures::collect(leaf.map(Arc::new)));
+    // The first step of the leaf's drop, made here for its answer. The leaf records it, so the drop goes on
+    // from it and writes no second kill, after a refused one either.
+    let step = prepared.cgroup_leaf.as_ref().map(|leaf| leaf.remove_else_kill());
+    let refused_kill = step.and_then(Result::err).and_then(|failure| failure.refused_kill);
+    let cleanup = Failures::merged(group, Failures::collect(refused_kill));
     drop(prepared);
     let pidfd_unlooked = reason.pidfd_unlooked();
     let cause = Error::Containment {

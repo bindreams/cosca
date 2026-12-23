@@ -440,6 +440,18 @@ fn wait_deadline_seamed(listener: event_listener::EventListener, at: std::time::
     listener.wait_deadline(at).is_some()
 }
 
+/// Why the first step of a leaf's teardown ([`remove_else_kill`](CgroupLeaf::remove_else_kill)) did not
+/// remove the leaf.
+#[cfg(target_os = "linux")]
+pub(crate) struct RemovalFailure {
+    /// The `rmdir`'s failure. One that says the leaf is already gone ([`removed_after_drain`]) is no
+    /// failure of the teardown.
+    pub(crate) rmdir: io::Error,
+    /// The refusal of the leaf's `cgroup.kill`, by this step or by an earlier write. `None` when a
+    /// kill landed, and when this step had none to make.
+    pub(crate) refused_kill: Option<std::sync::Arc<crate::error::Error>>,
+}
+
 /// What `hard_kill` writes to `cgroup.kill`.
 #[cfg(target_os = "linux")]
 pub(crate) const KILL_PAYLOAD: &[u8] = b"1";
@@ -718,28 +730,30 @@ impl CgroupLeaf {
         };
         #[cfg(not(test))]
         let written = self.dir.write("cgroup.kill", KILL_PAYLOAD);
-        let gone = written.as_ref().err().is_some_and(removed_after_drain);
         // Every answer is recorded here, a gone leaf's included: it is the teardown's one write.
-        self.kill.record(match &written {
-            Err(e) if !gone => Err(e),
-            _ => Ok(()),
-        });
         match written {
             Ok(()) => {
+                self.kill.record(Ok(()));
                 #[cfg(test)]
                 fault::record_leaf_step(|| "kill".to_string());
                 #[cfg(test)]
                 fault::run_after_kill_write();
                 Ok(())
             }
-            Err(_) if gone => {
+            Err(e) if removed_after_drain(&e) => {
+                self.kill.record(Ok(()));
                 log::debug!("cgroup.kill: leaf {} is already gone", path.display());
                 Ok(())
             }
-            Err(e) => Err(crate::error::Error::Containment {
-                detail: format!("the kernel refused the write of {}", path.display()),
-                source: Some(crate::error::Error::io_cause(e)),
-            }),
+            Err(e) => {
+                let cause = crate::error::Error::io_cause(e);
+                let refused = || crate::error::Error::Containment {
+                    detail: format!("the kernel refused the write of {}", path.display()),
+                    source: Some(cause.clone()),
+                };
+                self.kill.record(Err(std::sync::Arc::new(refused())));
+                Err(refused())
+            }
         }
     }
 
@@ -755,8 +769,6 @@ impl CgroupLeaf {
     /// teardown of the leaf asks here.
     pub(crate) fn kill_unless_written(&self) -> KillAnswer {
         self.kill.answer().unwrap_or_else(|| {
-            // The write records its answer, as the text of the OS error's whole chain, which every
-            // teardown of the leaf reads: the writer words its failure as a later one does.
             _ = self.hard_kill();
             self.kill.answer().expect("`hard_kill` records its answer")
         })
@@ -766,16 +778,15 @@ impl CgroupLeaf {
     /// first `rmdir`, and, if the leaf is occupied, the `cgroup.kill` write ([`kill_unless_written`](Self::kill_unless_written))
     /// when the child entered the leaf and it is armed. A leaf that is empty is removed and records
     /// no kill. The awaited teardown awaits the drain this kill bounds before it drops the leaf, so
-    /// the drop finds it drained. `Err` is the `rmdir`'s failure; a failed write is the teardown's
-    /// answer, which the drop reports.
-    pub(crate) fn remove_else_kill(&self) -> io::Result<()> {
-        let first = self.rmdir_leaf();
-        if let Err(e) = &first {
-            if !removed_after_drain(e) && self.child_entered() && self.armed.load(Ordering::Relaxed) {
-                _ = self.kill_unless_written();
-            }
-        }
-        first
+    /// the drop finds it drained. `Err` says why the leaf was not removed, and whether the kill
+    /// through it was refused.
+    pub(crate) fn remove_else_kill(&self) -> Result<(), RemovalFailure> {
+        let Err(rmdir) = self.rmdir_leaf() else {
+            return Ok(());
+        };
+        let kills = !removed_after_drain(&rmdir) && self.child_entered() && self.armed.load(Ordering::Relaxed);
+        let refused_kill = kills.then(|| self.kill_unless_written().err()).flatten();
+        Err(RemovalFailure { rmdir, refused_kill })
     }
 
     /// Block until every process in the leaf has EXITED (not reaped) — `cgroup.events`'s
@@ -1521,7 +1532,7 @@ impl CgroupLeaf {
         // makes the drain wait for that process to exit, warned past 1 s. A migrant came from a
         // party that already controls the subtree (see `LeafDir::rmdir`), and the fork race is the
         // documented assumption of `Command::kill_on_drop`.
-        let Err(first) = self.remove_else_kill() else {
+        let Err(RemovalFailure { rmdir: first, .. }) = self.remove_else_kill() else {
             return;
         };
         // `Drop` kills only when the child entered the leaf and it is still armed:
@@ -1618,8 +1629,9 @@ impl CgroupLeaf {
         }
         if let Err(e) = self.kill_unless_written() {
             why.add(format_args!(
-                "cgroup leaf {}: cgroup.kill failed ({e})",
-                self.leaf_path.display()
+                "cgroup leaf {}: cgroup.kill failed ({})",
+                self.leaf_path.display(),
+                crate::error::Report(&*e)
             ));
         }
     }
@@ -1666,7 +1678,7 @@ impl CgroupLeaf {
             let failed = if kill_owed {
                 "the kill through it failed, as reported with the abandonment".to_string()
             } else {
-                format!("cgroup.kill failed ({e})")
+                format!("cgroup.kill failed ({})", crate::error::Report(&*e))
             };
             warn_leaf_left_behind(&self.leaf_path, format_args!("rmdir failed {context}; {failed}"));
             return;
@@ -1765,7 +1777,7 @@ impl CgroupLeaf {
         let unread = unread.map_or(String::new(), |e| {
             format!("; its drain could not be read ({})", crate::error::Report(e))
         });
-        if self.kill.failure().is_some() {
+        if let Some(Err(_)) = self.kill.answer() {
             warn_leaf_left_behind(
                 &self.leaf_path,
                 format_args!(
