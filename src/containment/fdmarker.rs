@@ -1228,6 +1228,12 @@ impl Marker {
     /// caught only by the marker; a member that lost the marker AND was reparented but stayed in
     /// the group is caught only by `killpg`.
     ///
+    /// **One `SIGKILL` for each process.** The channels overlap, and the group's `SIGKILL` already resends to
+    /// each member it lists and to the root. So a process that the sweep's kills reached, on this pass or an
+    /// earlier one, is sent nothing by identity, whichever channel finds it, and neither is a root that refused
+    /// the group's resend ([`KillReach::settles`]). Each still counts as found. A member that refused the
+    /// group's resend is sent its kill by identity too: the group's error names it by pid alone.
+    ///
     /// **The group signal's re-fire gate.** Pass 1 fires unconditionally, carrying exactly
     /// today's baseline `killpg`/`ProcessGroup` pgid-reuse risk (`src/containment/unix.rs`) — a
     /// resolve-then-signal window this design does not try to close further. A LATER pass
@@ -1237,20 +1243,10 @@ impl Marker {
     /// (`ESRCH`), so a successful, matching call is itself live-membership proof — no separate
     /// liveness check is needed, and no zombie can satisfy it: `holders()` only reports pids the
     /// fd-table scan found with an OPEN descriptor, which a zombie cannot hold (every fd closes
-    /// before a process becomes a zombie), so this candidate set is narrower than `self.root`'s
-    /// own `is_alive()` in exactly the way that matters — this design tried `self.root`'s
-    /// identity as the anchor first, and it does not work: pass 1's `killpg` signals the WHOLE
-    /// group, including the root itself (the root is always a member of its own `self.pgid`, by
-    /// this crate's process-group convention), so `self.root` is already a SIGKILL target the
-    /// instant pass 1's group signal is sent — deferring only the walk channel's OWN
-    /// `kill_by_identity(root)` call changes nothing, because the root dies from the group
-    /// signal regardless of what the walk channel does. And once signalled, a root that has not
-    /// yet been reaped reads `Liveness::Dead` (`identity/macos.rs` reports `Dead` for a zombie),
-    /// not merely "eventually recycled" — so `root.is_alive()` is false on every later pass of
-    /// an ORDINARY teardown, not just an unlucky one, and the group signal would never re-fire
-    /// at all. A live, marker-confirmed member has no such flaw: it is not the process pass 1's
-    /// own signal necessarily kills, so when the scan finds one, it is real, current evidence,
-    /// not a proxy this design's own prior action already invalidated.
+    /// before a process becomes a zombie). The root's own identity is no such anchor: the root is a member of
+    /// its group, so pass 1's `killpg` kills it, and until it is reaped it reads `Liveness::Dead`
+    /// (`identity/macos.rs` reports `Dead` for a zombie), so the signal would never re-fire in an ordinary
+    /// teardown.
     ///
     /// **What this gate proves, and what it does not — stated precisely, not overclaimed.** A
     /// successful, matching `getpgid` call is a real, positive fact: AT THAT INSTANT, a live
@@ -1499,6 +1495,10 @@ impl Marker {
         if found == 0 {
             return 0;
         }
+        // A cooperative signal leaves no reach, so this keeps every process of its pass.
+        let unsettled = |id: &ProcessId| !killed.settles(*id, Some(*id) == self.root);
+        new_walk.retain(unsettled);
+        new_holders.retain(unsettled);
         for id in new_walk {
             // Test-only fault seam: skip the root's identity kill (take semantics, see `fault`).
             #[cfg(test)]

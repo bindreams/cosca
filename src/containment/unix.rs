@@ -196,10 +196,29 @@ pub(crate) struct KillReach {
 impl KillReach {
     /// Folds in what one look at the root, or one send to it, found, and the error it `left`.
     pub(crate) fn found_root(&mut self, reach: RootReach, left: Option<Error>) {
+        // A marker's later pass can be refused again; the first refusal says it.
+        let said = reach == RootReach::NotReached && self.root_refused();
         self.root = self.root.and(reach);
-        self.root_left.extend(left);
+        self.root_left.extend(left.filter(|_| !said));
         if self.root == RootReach::Reached {
             self.root_left.clear();
+        }
+    }
+
+    /// Whether the root was sent its `SIGKILL` and refused it. A root that was sent nothing left no error, or is
+    /// of [`Unknown`](RootReach::Unknown) reach.
+    fn root_refused(&self) -> bool {
+        self.root == RootReach::NotReached && !self.root_left.is_empty()
+    }
+
+    /// Whether a `SIGKILL` to `id` by its identity would repeat one this kill made: `id` is a member it reached,
+    /// or the `root`, and it reached the root or the root refused it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn settles(&self, id: crate::identity::ProcessId, root: bool) -> bool {
+        if root {
+            self.root == RootReach::Reached || self.root_refused()
+        } else {
+            self.members.contains(&id)
         }
     }
 
