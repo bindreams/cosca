@@ -400,7 +400,7 @@ fn pid_1_listed_by_its_number_is_not_sent_the_kill() {
         "got {state:?}"
     );
     assert_eq!(sends.entries(), []);
-    assert!(killed.members.is_empty(), "nothing was sent: {killed:?}");
+    assert!(killed.members().is_empty(), "nothing was sent: {killed:?}");
 }
 
 /// A cooperative signal's probe of a member with no identity goes out only once the root's check shows the group is
@@ -519,7 +519,7 @@ fn a_member_whose_pidfd_tells_its_identity_is_named_by_it_for_the_wait() {
 
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     let id = ProcessId::from_parts_for_test(pid, Key::Pidfs(100));
-    assert_eq!(killed.members, [id.into()]);
+    assert_eq!(killed.members(), [id.into()]);
 }
 
 /// A member whose pidfd opens but whose inode cannot be read is sent the kill, which needs the pidfd alone, and is
@@ -541,7 +541,7 @@ fn a_member_whose_pidfd_inode_cannot_be_read_is_killed_and_named_by_its_number()
     assert!(matches!(state, Ok(GroupState::Cleared)), "got {state:?}");
     assert_eq!(sends.entries(), [(pid, crate::signal::Sig::Kill, Via::Pidfd)]);
     assert_eq!(
-        killed.members,
+        killed.members(),
         [crate::containment::MemberName::InGroup { pid, pgid: pid as i32 }]
     );
 }

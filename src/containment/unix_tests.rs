@@ -586,8 +586,11 @@ fn a_group_with_refusers_answers_containment_with_every_members_cause() {
 
     let answer = super::answer_of(
         GroupState::Refused {
-            refused: vec![(7, member_cause(libc::EPERM)), (8, member_cause(libc::EACCES))],
-            unassessable: vec![(9, member_cause(libc::EIO))],
+            refused: vec![
+                (7, member_cause(libc::EPERM).into()),
+                (8, member_cause(libc::EACCES).into()),
+            ],
+            unassessable: vec![(9, member_cause(libc::EIO).into())],
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
@@ -620,7 +623,7 @@ fn a_group_with_one_refuser_has_that_member_as_its_cause() {
 
     let answer = super::answer_of(
         GroupState::Refused {
-            refused: vec![(7, member_cause(libc::EPERM))],
+            refused: vec![(7, member_cause(libc::EPERM).into())],
             unassessable: vec![],
         },
         42,
@@ -645,7 +648,10 @@ fn a_group_with_only_unassessable_members_answers_unassessable_with_every_cause(
 
     let answer = super::answer_of(
         GroupState::Unassessed {
-            members: vec![(5, member_cause(libc::EIO)), (6, member_cause(libc::EACCES))],
+            members: vec![
+                (5, member_cause(libc::EIO).into()),
+                (6, member_cause(libc::EACCES).into()),
+            ],
         },
         42,
         nix::sys::signal::Signal::SIGKILL,
@@ -904,6 +910,59 @@ fn a_refused_macos_group_listing_says_what_the_send_reached() {
         );
         assert_eq!(crate::error::first_os_code(&answer), Some(libc::EPERM), "{reach:?}");
         assert!(kernel.all_rows_taken(), "{reach:?}");
+    }
+}
+
+/// What two passes of one kill find of a member makes one outcome, whatever pair it is: a pass that could not assess
+/// the member changes nothing an earlier one told, any other tells what holds now, and a delivered kill stays the
+/// member's outcome, so that the wait looks for its exit.
+///
+/// Mutants: a later "not assessed" overwrites each of the others; a later outcome never replaces "not assessed"; a
+/// member found ended after its kill was delivered is not waited for.
+#[skuld::test]
+fn two_passes_make_one_outcome_of_a_member() {
+    use super::MemberOutcome::{self, Delivered, Ended, NotAssessed, Refused};
+
+    let name = crate::identity::ProcessId::of(std::process::id())
+        .found()
+        .expect("this process resolves")
+        .into();
+    let refused = |code| Refused(member_cause(code).into());
+    let unassessed = |code| NotAssessed(member_cause(code).into());
+    // The error's code tells the first pass's refusal from the second's.
+    let kind = |outcome: &MemberOutcome| match outcome {
+        Delivered => ("delivered", None),
+        Ended => ("ended", None),
+        Refused(why) => ("refused", crate::error::first_os_code(why)),
+        NotAssessed(why) => ("not assessed", crate::error::first_os_code(why)),
+    };
+    let (first, second) = (Some(1), Some(2));
+    let rows = [
+        (Delivered, Delivered, ("delivered", None)),
+        (Delivered, Ended, ("delivered", None)),
+        (Delivered, refused(2), ("delivered", None)),
+        (Delivered, unassessed(2), ("delivered", None)),
+        (Ended, Delivered, ("delivered", None)),
+        (Ended, Ended, ("ended", None)),
+        (Ended, unassessed(2), ("ended", None)),
+        (refused(1), Delivered, ("delivered", None)),
+        (refused(1), Ended, ("ended", None)),
+        (refused(1), refused(2), ("refused", second)),
+        (refused(1), unassessed(2), ("refused", first)),
+        (unassessed(1), Delivered, ("delivered", None)),
+        (unassessed(1), Ended, ("ended", None)),
+        (unassessed(1), refused(2), ("refused", second)),
+        (unassessed(1), unassessed(2), ("not assessed", second)),
+    ];
+    for (earlier, later, expected) in rows {
+        let row = format!("{earlier:?}, then {later:?}");
+        let mut killed = super::KillReach::default();
+        killed.record(name, earlier);
+        killed.record(name, later);
+
+        let found: Vec<_> = killed.outcomes.iter().map(|(_, outcome)| kind(outcome)).collect();
+        assert_eq!(found, [expected], "{row}");
+        assert_eq!(killed.members().len(), usize::from(expected.0 == "delivered"), "{row}");
     }
 }
 

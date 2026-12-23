@@ -765,7 +765,7 @@ fn a_member_probe_is_a_recorded_send() {
 
     for member in members {
         assert!(
-            steps.contains(&GroupStep::Member(Route::Number, member, 0)),
+            steps.contains(&GroupStep::Member(Route::Pidfd, member, 0)),
             "member {member} was probed: {steps:?}"
         );
     }

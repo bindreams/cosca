@@ -1050,8 +1050,8 @@ impl Error {
     /// `source`: an [`Error::Unassessable`] when it could not be assessed (`unassessed`), else an
     /// [`Error::Containment`], for a member that refused or failed.
     #[cfg(unix)]
-    pub(crate) fn of_member(pid: u32, words: &str, cause: Error, unassessed: bool) -> Error {
-        let (detail, source) = (format!("pid {pid}: {words}"), Some(Arc::new(cause)));
+    pub(crate) fn of_member(pid: u32, words: &str, cause: impl Into<Arc<Error>>, unassessed: bool) -> Error {
+        let (detail, source) = (format!("pid {pid}: {words}"), Some(cause.into()));
         if unassessed {
             Error::Unassessable { detail, source }
         } else {

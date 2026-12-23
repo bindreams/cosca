@@ -669,11 +669,11 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
         )
         .expect("hard_kill");
     assert!(
-        killed.members.contains(&orphan_id.into()),
+        killed.members().contains(&orphan_id.into()),
         "the orphan is among the members the sweep reached, for the wait: {killed:?}"
     );
     assert!(
-        !killed.members.contains(&inert_root().into()),
+        !killed.members().contains(&inert_root().into()),
         "the root is not: its owner waits for it: {killed:?}"
     );
 
@@ -744,7 +744,7 @@ fn hard_kill_never_reaches_a_pid_that_closed_the_marker_before_the_sweep() {
         )
         .expect("hard_kill");
     assert!(
-        killed.members.iter().all(|id| id.pid() != kid),
+        killed.members().iter().all(|id| id.pid() != kid),
         "a holder that closed the marker is not among the members the sweep reached: {killed:?}"
     );
 
@@ -1241,7 +1241,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
     assert_eq!(found, 1, "cat is the only identity no earlier pass had seen");
     assert!(state.seen.contains(&cat));
     drop(state);
-    assert_eq!(reached.members, [cat.into()], "the pass signals cat alone");
+    assert_eq!(reached.members(), [cat.into()], "the pass signals cat alone");
 
     _ = sh.kill();
     _ = sh.wait();
@@ -1886,7 +1886,7 @@ fn a_member_whose_exit_had_begun_is_waited_for_but_is_no_signal_delivered() {
         let mut state = super::SweepState::new(&mut reached);
         state.record(id, signal, &outcome, false);
         assert_eq!(state.delivered, delivered, "{outcome:?} {signal}");
-        assert_eq!(!reached.members.is_empty(), waited, "{outcome:?} {signal}");
+        assert_eq!(!reached.members().is_empty(), waited, "{outcome:?} {signal}");
     }
 }
 
@@ -1917,7 +1917,7 @@ fn the_roots_own_kill_reports_the_root_reached_and_names_no_member() {
             reached_root,
             "{outcome:?}"
         );
-        assert!(reached.members.is_empty(), "the root is no member: {outcome:?}");
+        assert!(reached.members().is_empty(), "the root is no member: {outcome:?}");
     }
 }
 

@@ -685,7 +685,7 @@ use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::NumberLook;
 use crate::containment::sweep_passes::run_passes;
 use crate::containment::treewalk::{KillOutcome, Listing};
-use crate::containment::unix::KillReach;
+use crate::containment::unix::{KillReach, MemberOutcome};
 use crate::containment::{
     Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
 };
@@ -752,7 +752,7 @@ impl<'k> SweepState<'k> {
                 self.delivered |= matches!(outcome, KillOutcome::Terminated);
                 match (signal == Sig::Kill, root) {
                     (true, true) => self.killed.found_root(RootReach::Reached, None),
-                    (true, false) => self.killed.members.push(id.into()),
+                    (true, false) => self.killed.record(id.into(), MemberOutcome::Delivered),
                     (false, _) => {}
                 }
             }

@@ -1,9 +1,125 @@
 //! The Linux half of a group's pass: the listing from `/proc`, and what a pidfd makes possible.
 
-use nix::sys::signal::Signal;
+use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 
-use super::*;
-use crate::containment::{unix, Root};
+use super::{
+    failed_listing, judge, not_re_verified, probed, reach, resend_sigkill, resend_through, root_check_before_send,
+    second_look, unread, GroupState, Listing, ListingFailure, Member, MemberOutcome, Pass, RefusedListing, RootLook,
+    RootPlace, SecondLook,
+};
+use crate::containment::{unix, MemberName, Root};
+use crate::error::Error;
+use crate::identity::{Kernel, Liveness, ProcessId, RawPid};
+use crate::os_process::{OpenFailure, OsProcess};
+
+/// How a pass holds a process of the group.
+pub(super) enum Handle<'a> {
+    /// A listed member, by its identity: its pidfd is opened for the resend or the probe.
+    Listed(ProcessId),
+    /// A listed pid with no identity: its pidfd, opened by its number while that was in the group.
+    Numbered { pid: RawPid, os: Box<dyn OsProcess + 'a> },
+    /// The root, by its own pidfd, for a cooperative signal. After a `SIGKILL`, `settle_root` settles it.
+    Root { pid: RawPid, pidfd: BorrowedFd<'a> },
+}
+
+impl Handle<'_> {
+    pub(super) fn listed(member: Member) -> Self {
+        Handle::Listed(member.id)
+    }
+
+    pub(super) fn pid(&self) -> RawPid {
+        match self {
+            Handle::Listed(id) => id.pid(),
+            Handle::Numbered { pid, .. } | Handle::Root { pid, .. } => *pid,
+        }
+    }
+
+    /// [`Member::system`].
+    pub(super) fn system(&self) -> bool {
+        false
+    }
+
+    pub(super) fn liveness(&self, pass: &Pass<'_>) -> Liveness {
+        match self {
+            Handle::Listed(id) => id.is_alive_with(pass.kernel),
+            Handle::Numbered { pid, os } => pidfd_liveness(*pid, os.os_handle()),
+            Handle::Root { pid, pidfd } => pidfd_liveness(*pid, *pidfd),
+        }
+    }
+
+    /// The `SIGKILL` resend.
+    pub(super) fn resend(&self, pass: &Pass<'_>) -> Option<MemberOutcome> {
+        match self {
+            Handle::Listed(id) => resend_sigkill(pass.kernel, *id, pass.root),
+            Handle::Numbered { pid, os } => resend_through(&**os, *pid, pass.root),
+            // `settle_root`'s: a `SIGKILL` pass judges no root.
+            Handle::Root { .. } => None,
+        }
+    }
+
+    /// Signal 0 through the pidfd. The root's own names it exactly. The listing found any other by the group's number,
+    /// so the root's check goes first: it shows whether that number is still the root's group.
+    pub(super) fn probe(&self, pass: &Pass<'_>) -> Option<MemberOutcome> {
+        let pid = self.pid();
+        if !matches!(self, Handle::Root { .. }) {
+            if let Err(stopped) = root_check_before_send(pass.root, pid, None) {
+                return stopped;
+            }
+        }
+        let opened;
+        let pidfd = match self {
+            Handle::Listed(id) => {
+                opened = match crate::os_process::open_with(pass.kernel, *id) {
+                    Ok(Some(os)) => os,
+                    Ok(None) => return Some(MemberOutcome::Ended),
+                    Err(_) => return Some(not_re_verified(pid)),
+                };
+                opened.os_handle()
+            }
+            Handle::Numbered { os, .. } => os.os_handle(),
+            Handle::Root { pidfd, .. } => *pidfd,
+        };
+        Some(probed(pass, pid, unix::Sys::Pidfd(pidfd, 0)))
+    }
+
+    /// The process's group, then whether it runs.
+    pub(super) fn second_look(&self, pass: &Pass<'_>) -> SecondLook {
+        let pid = match self {
+            Handle::Listed(id) => return second_look(pass.kernel, *id, pass.pgid),
+            Handle::Numbered { pid, .. } | Handle::Root { pid, .. } => *pid,
+        };
+        match number_in_group(pass.kernel, pass.pgid, pid) {
+            Some(true) => SecondLook::Member(self.liveness(pass)),
+            Some(false) => SecondLook::Outside,
+            None => SecondLook::Unread(self.liveness(pass)),
+        }
+    }
+
+    /// The name that `outcome` is recorded under. A numbered member has one only where the resend was delivered to it,
+    /// for the kill's wait: the identity its pidfd tells, or, where that tells none (before Linux 6.9, or its inode
+    /// cannot be read), its number in the group.
+    pub(super) fn name(&self, pass: &Pass<'_>, outcome: &MemberOutcome) -> Option<MemberName> {
+        let (pid, os) = match self {
+            Handle::Listed(id) => return Some(MemberName::Identity(*id)),
+            Handle::Numbered { pid, os } if matches!(outcome, MemberOutcome::Delivered) => (*pid, os),
+            Handle::Numbered { .. } | Handle::Root { .. } => return None,
+        };
+        let pgid = pass.pgid;
+        Some(match ProcessId::of_pidfd(pass.kernel, pid, os.os_handle()) {
+            Ok(Some(id)) => MemberName::Identity(id),
+            Ok(None) => MemberName::InGroup { pid, pgid },
+            Err(call) => {
+                log::debug!(
+                    "containment::unix::group: the identity of pid {pid} could not be read from its pidfd, so the \
+                     kill's wait finds it by its number in pgid {pgid}: {report}",
+                    report = crate::error::Report(&OpenFailure::Call(call).into_open_error())
+                );
+                MemberName::InGroup { pid, pgid }
+            }
+        })
+    }
+}
 
 /// Linux: scan the checked `/proc` (`identity::linux::proc_view_with`) and keep the entries whose
 /// `stat` field 5 is `pgid`. Each such pid is then read by
@@ -18,7 +134,7 @@ use crate::containment::{unix, Root};
 /// One whose scan finds no entry (`ENOENT`/`ESRCH`) exited and is no member. `hidepid=2` and `hidepid=4` leave a hidden
 /// pid out of the listing, and a security policy may refuse both a pid's `stat` and its group, so such a member is not found: a
 /// limit `Child::kill_tree` states.
-pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
+pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, ListingFailure> {
     use crate::identity::pid_file::{self, ReadOutcome};
     use crate::identity::stat_parse::parse_pgrp;
     use crate::identity::GroupRead;
@@ -52,7 +168,7 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
                 continue;
             }
             Ok(ReadOutcome::Refused(refusal)) => return Err(refused_listing(pgid, Some(pid), &refusal)),
-            Err(e) => Err((std::sync::Arc::new(e.into_cause()), false)),
+            Err(e) => Err((Arc::new(e.into_cause()), false)),
         };
         let stat = match read {
             Ok(stat) => stat,
@@ -107,8 +223,8 @@ pub(crate) fn members(kernel: &dyn crate::identity::Kernel, pgid: i32) -> Result
 ///
 /// The number is asked again once the identity is made: a process that took the pid outside the group, between
 /// the first ask and the identity read, is no member.
-pub(super) fn list_by_number(
-    kernel: &dyn crate::identity::Kernel,
+fn list_by_number(
+    kernel: &dyn Kernel,
     pgid: i32,
     pid: RawPid,
     why: Error,
@@ -169,7 +285,7 @@ pub(super) fn list_by_number(
 
 /// Whether the number `pid` is in group `pgid` now; `None` where the kernel refuses to say. A free number is in
 /// no group.
-pub(super) fn number_in_group(kernel: &dyn crate::identity::Kernel, pgid: i32, pid: RawPid) -> Option<bool> {
+fn number_in_group(kernel: &dyn Kernel, pgid: i32, pid: RawPid) -> Option<bool> {
     let target = crate::identity::probe::signal_target(pid).and_then(rustix::process::Pid::from_raw);
     debug_assert!(target.is_some(), "/proc listed pid {pid}");
     match crate::os_process::linux::open::group_of_number(kernel, target?) {
@@ -186,26 +302,25 @@ pub(super) fn number_in_group(kernel: &dyn crate::identity::Kernel, pgid: i32, p
 }
 
 /// The refused listing of process group `pgid` that `refusal` ended, met at `pid` when it was a member's.
-pub(super) fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawPid>) -> RefusedListing {
+fn refused_error(refusal: &crate::identity::Refusal, pgid: i32, pid: Option<RawPid>) -> RefusedListing {
     let at = pid.map_or(String::new(), |pid| format!(" at pid {pid}"));
     RefusedListing {
         op: format!("listing process group {pgid}{at}"),
         platform: "linux",
         detail: refusal.requirement().to_owned(),
-        source: Some(std::sync::Arc::new(refusal.cause())),
+        source: Some(Arc::new(refusal.cause())),
     }
 }
 
 /// Wraps a refusal as [`ListingFailure::Unsupported`]. Not logged here: the listing's error is its
 /// caller's answer, as a [`ListingFailure::Failed`] is, and a drop, which has no caller to answer, logs
 /// it in its one teardown warn.
-pub(super) fn refused_listing(pgid: i32, pid: Option<RawPid>, refusal: &crate::identity::Refusal) -> ListingFailure {
+fn refused_listing(pgid: i32, pid: Option<RawPid>, refusal: &crate::identity::Refusal) -> ListingFailure {
     ListingFailure::Unsupported(refused_error(refusal, pgid, pid))
 }
 
 /// Whether the process `pid` that `pidfd` holds runs, as the pidfd polls. A poll that fails cannot say.
-pub(super) fn pidfd_liveness(pid: RawPid, pidfd: std::os::fd::BorrowedFd<'_>) -> crate::identity::Liveness {
-    use crate::identity::Liveness;
+fn pidfd_liveness(pid: RawPid, pidfd: BorrowedFd<'_>) -> Liveness {
     match crate::os_process::poll::is_readable(pidfd) {
         Ok(true) => Liveness::Dead,
         Ok(false) => Liveness::Alive,
@@ -219,111 +334,67 @@ pub(super) fn pidfd_liveness(pid: RawPid, pidfd: std::os::fd::BorrowedFd<'_>) ->
     }
 }
 
-/// [`second_look`] at the process `pid` that `pidfd` holds: the group of its number, then whether it runs.
-pub(super) fn second_look_through(
-    kernel: &dyn crate::identity::Kernel,
-    pgid: i32,
-    pid: RawPid,
-    pidfd: std::os::fd::BorrowedFd<'_>,
-) -> SecondLook {
-    match number_in_group(kernel, pgid, pid) {
-        Some(true) => SecondLook::Member(pidfd_liveness(pid, pidfd)),
-        Some(false) => SecondLook::Outside,
-        None => SecondLook::Unread(pidfd_liveness(pid, pidfd)),
-    }
+/// Whether the number `pid` is known to be free or in another group.
+pub(super) fn number_left_group(kernel: &dyn Kernel, pgid: i32, pid: RawPid) -> bool {
+    number_in_group(kernel, pgid, pid) == Some(false)
 }
 
-/// What the cooperative `signal` sent to group `pgid` left of `root`: its own pidfd `fd` is looked at, probed, and
+/// What the pass's cooperative signal left of `root`: its own pidfd is looked at, probed, and
 /// looked at again. The pidfd names the root exactly, so the probe needs no check of the root's number.
 ///
 /// A root in another group is outside the tree, and is not judged: its group is asked before the probe, and again
 /// after one that the root did not take.
-pub(super) fn probe_root(
-    kernel: &dyn crate::identity::Kernel,
-    root: &dyn Root,
-    fd: std::os::fd::BorrowedFd<'_>,
-    pgid: i32,
-    signal: Signal,
-    delivery: Delivery,
-) -> MemberOutcome {
-    let pid = root.pid();
+pub(super) fn judge_root(pass: &Pass<'_>, root: &dyn Root) -> RootLook {
+    let Some(own) = root.pidfd() else {
+        return RootLook::AsListed;
+    };
+    let (pid, pgid) = (root.pid(), pass.pgid);
     let outside = || {
-        let outside = number_in_group(kernel, pgid, pid) == Some(false);
+        let outside = number_left_group(pass.kernel, pgid, pid);
         if outside {
             log::debug!("containment::unix::group: the root (pid {pid}) is not in pgid {pgid}, so it is not judged");
         }
         outside
     };
     if outside() {
-        return MemberOutcome::NotASurvivor;
+        return RootLook::ByItsHandle(None);
     }
-    let outcome = classify_member(pid, pidfd_liveness(pid, fd), || {
-        probed(pid, unix::Sys::Pidfd(fd, 0), pgid, signal, delivery)
-    });
-    if matches!(outcome, MemberOutcome::Unassessable(..)) && outside() {
-        return MemberOutcome::NotASurvivor;
+    let outcome = judge(pass, &Handle::Root { pid, pidfd: own.fd });
+    if matches!(outcome, Some(MemberOutcome::NotAssessed(_))) && outside() {
+        return RootLook::ByItsHandle(None);
     }
-    reconfirm_survivor(outcome, || second_look_through(kernel, pgid, pid, fd))
+    RootLook::ByItsHandle(outcome)
 }
 
-/// The pass over one [`numbered`](Listing::numbered) member of group `pgid`: opened by its number
-/// ([`open_in_group`](crate::os_process::open_in_group)), then looked at, sent the kill or probed, and looked at again
-/// through that one pidfd. A delivered `SIGKILL` adds it to `killed`: by the identity its pidfd tells, or, where that
-/// tells none (before Linux 6.9, or its inode cannot be read), by its number in the group.
+/// Reaches each [`numbered`](Listing::numbered) member, opened by its number
+/// ([`open_in_group`](crate::os_process::open_in_group)), and gives what the pass finds of each.
 ///
-/// A member that is gone or in another group by the open is no survivor. One that cannot be opened, or whose group
+/// A member that is gone or in another group by the open has no outcome. One that cannot be opened, or whose group
 /// is refused, was in the group when it was listed: unassessable, and sent nothing.
-pub(super) fn reach_by_number(
-    kernel: &dyn crate::identity::Kernel,
-    pid: RawPid,
-    pgid: i32,
-    signal: Signal,
-    delivery: Delivery,
-    root: Option<&dyn Root>,
+pub(super) fn reach_numbered(
+    pass: &Pass<'_>,
+    numbered: Vec<(RawPid, Error)>,
     killed: &mut unix::KillReach,
-) -> MemberOutcome {
-    use crate::containment::MemberName;
-
-    let opened = crate::os_process::open_in_group(kernel, pid, pgid);
-    let os = match opened.map_err(crate::os_process::OpenFailure::into_open_error) {
-        Ok(Some(os)) => os,
-        Ok(None) => {
-            log::debug!("containment::unix::group: pid {pid} is gone or no longer in pgid {pgid}: not a survivor");
-            return MemberOutcome::NotASurvivor;
-        }
-        Err(e) => return MemberOutcome::Unassessable(pid, e),
-    };
-    let pidfd = os.os_handle();
-    let mut delivered = false;
-    let outcome = classify_member(pid, pidfd_liveness(pid, pidfd), || {
-        if signal != Signal::SIGKILL {
-            return match root_check_before_send(root, pid, None) {
-                Err(reached) => reached,
-                Ok(()) => probed(pid, unix::Sys::Pidfd(pidfd, 0), pgid, signal, delivery),
-            };
-        }
-        if excluded_from_sigkill_resend(pid, false) {
-            return never_resent();
-        }
-        let reached = resend_through(&*os, pid, root);
-        delivered = matches!(reached, Reached::Killed);
-        reached
-    });
-    if delivered {
-        killed.members.push(match ProcessId::of_pidfd(kernel, pid, pidfd) {
-            Ok(Some(id)) => MemberName::Identity(id),
-            Ok(None) => MemberName::InGroup { pid, pgid },
-            Err(call) => {
-                log::debug!(
-                    "containment::unix::group: the identity of pid {pid} could not be read from its pidfd, so the \
-                     kill's wait finds it by its number in pgid {pgid}: {report}",
-                    report = crate::error::Report(&crate::os_process::OpenFailure::Call(call).into_open_error())
-                );
-                MemberName::InGroup { pid, pgid }
+) -> Vec<(RawPid, Option<MemberOutcome>)> {
+    let pgid = pass.pgid;
+    let mut outcomes = Vec::new();
+    for (pid, why) in numbered {
+        log::debug!(
+            "containment::unix::group: pid {pid} has no identity ({report}), so it is reached by its number in pgid \
+             {pgid}",
+            report = crate::error::Report(&why)
+        );
+        let outcome = match crate::os_process::open_in_group(pass.kernel, pid, pgid) {
+            Ok(Some(os)) => reach(pass, &Handle::Numbered { pid, os }, killed),
+            Ok(None) => {
+                log::debug!("containment::unix::group: pid {pid} is gone or no longer in pgid {pgid}: not a survivor");
+                None
             }
-        });
+            Err(failure) => Some(MemberOutcome::not_assessed(failure.into_open_error())),
+        };
+        outcomes.push((pid, outcome));
     }
-    reconfirm_survivor(outcome, || second_look_through(kernel, pgid, pid, pidfd))
+    outcomes
 }
 
 /// The state of group `pgid`, whose listing showed nobody, where `/proc` may hide a member (`hidepid=2` or `4`):
@@ -336,7 +407,7 @@ pub(super) fn reach_by_number(
 ///
 /// Asked only where the group's send was not taken. A process that took it takes signal 0 too until it is reaped, so
 /// the answer would depend on the moment.
-pub(super) fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> Option<GroupState> {
+pub(super) fn unlisted_refuser(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> Option<GroupState> {
     use crate::containment::NotItsGroup;
     use nix::errno::Errno;
     if number_in_group(kernel, pgid, root.pid()) != Some(false) {
@@ -362,7 +433,7 @@ pub(super) fn unlisted_refuser(kernel: &dyn crate::identity::Kernel, pgid: i32, 
 
 /// [`root_place`] by the group of `root`'s pid, which named the root if signal 0 through its pidfd finds it
 /// unreaped after the read. `EPERM` finds it too: the kernel looks up the process before it checks the permission.
-pub(super) fn root_group(kernel: &dyn crate::identity::Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+pub(super) fn root_group(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
     use nix::errno::Errno;
     let pid = root.pid();
     let number = crate::identity::probe::signal_target(pid).and_then(rustix::process::Pid::from_raw);
