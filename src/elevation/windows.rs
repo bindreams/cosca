@@ -248,7 +248,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Past};
+use crate::child::owned::teardown::Disposition;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::held_teardown::tear_down_failed_spawn;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -537,14 +537,7 @@ pub(crate) fn end_untracked(
     read_failure: windows::core::Error,
     policy: SpawnPolicy,
 ) -> SpawnFailure {
-    let torn = tear_down_failed_spawn(
-        owned,
-        None,
-        Past::Clean,
-        Disposition::HandBack,
-        policy,
-        &mut Diagnosis::default(),
-    );
+    let torn = tear_down_failed_spawn(owned, None, Disposition::HandBack, policy, &mut Diagnosis::default());
     untracked_failure(read_failure, torn)
 }
 

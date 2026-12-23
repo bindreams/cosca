@@ -201,16 +201,13 @@ In order:
      containment that needs one fails the attach. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
-     finds the child or cannot say, so no Windows spawn fails on it. A
-     teardown over a handle
-     (`held_teardown::tear_down_expecting`) is told once what its caller knows became of the handle
-     (`Past`, in `child::owned::teardown`); what the handle allows is its constructor's
-     (`OsChild::kill_refusal`: a pidfd is refused for permission alone, a `CreateProcess` handle
-     never, a UAC handle by the access it was granted), and the two make the `Expect` that
-     `warn_teardown`, which logs the teardown's warn, asserts (the Windows spawns' teardown,
-     `held_teardown::tear_down_failed_spawn`, is told the same, and logs through it too; a macOS
-     kill is refused for any reason, `KillRefusal::Any`, since the identity read it is checked
-     by is refused with any errno). No spawn starts a background reaping thread.
+     finds the child or cannot say, so no Windows spawn fails on it. For a
+     teardown over a handle, the handle's constructor decides what a kill may be refused for
+     (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
+     macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
+     handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
+     fail: a `CreateProcess` handle has that right, a UAC handle what it was granted. Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
+     asserts. No spawn starts a background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
      child left uncollected has only a warn, so no clause of one can be built at another level);

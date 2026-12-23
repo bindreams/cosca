@@ -343,8 +343,8 @@ pub(crate) enum HeldOutcome {
     /// The gate or the channel could not be read, with this error. The child may be held, or have
     /// ended; it was not released.
     Unknown(io::Error),
-    /// A look at the child's pidfd failed with this error, so a wait on it may fail too. The child
-    /// may be held, or have ended; it was not released.
+    /// A look at the child's pidfd failed with this error. The child may be held, or have ended; it was
+    /// not released.
     Unlooked(io::Error),
 }
 
