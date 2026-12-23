@@ -3,7 +3,7 @@
 
 use super::kernel::HostKernel;
 use super::proc_view::{proc_view_with, ProcView};
-use crate::identity::{Existence, Liveness, ProcessId, Resolved};
+use crate::identity::{Existence, FakeKernel, Liveness, ProcessId, Resolved};
 use crate::test_child::fixture_path;
 use crate::test_child::namespaces as ns;
 use crate::test_child::pid_reuse::{in_fresh_pid_ns, reuse};
@@ -121,3 +121,68 @@ in_fresh_pid_ns!(
     fixture_reused_stat_init,
     a_stat_opened_before_the_pid_was_reused_answers_esrch_body
 );
+
+/// A live process of another user under a `hidepid` mount: its `/proc` entry does not exist to this
+/// reader (`ENOENT`), and `kill(pid, 0)` refuses it (`EPERM`). Where `/proc` tells processes apart (before
+/// Linux 6.9), that is no answer about it: `Unknown`, never `Gone` or `Dead`.
+///
+/// Mutant: `signal_probe` reads `EPERM` as "no such process".
+#[skuld::test]
+fn namespaces_another_users_process_behind_hidepid_is_unknown(#[fixture(namespaces)] _group: &Group) {
+    ns::run_dropping_to_nobody(fixture_path!(fixture_hidepid_driver));
+}
+
+#[skuld::test]
+fn fixture_hidepid_driver() {
+    if !ns::is_child() {
+        return;
+    }
+    ns::enter_new_pid_ns_for_children();
+    ns::run(fixture_path!(fixture_hidepid_reader));
+}
+
+#[skuld::test]
+fn fixture_hidepid_reader() {
+    if !ns::is_child_in_new_pid_ns() {
+        return;
+    }
+    ns::enter_private_mount_ns();
+    // `hidepid=invisible`, by the number that kernels before 5.8 take too.
+    ns::mount_proc(std::path::Path::new("/proc"), Some(c"hidepid=2"));
+    // Ended by the end of its stdin: this process may not signal it once it is `nobody`.
+    let (mut child, stdin) = crate::test_child::blocker().into_parts();
+    let pid = child.id();
+    // The one fact stated is that a pidfd has no inode of its own; every refusal is the kernel's.
+    let kernel = FakeKernel::over(&HostKernel)
+        .on_pidfs_kept(Some(false))
+        .on_pidfs_ino(pid, Ok(None));
+    let id = ProcessId::of_with(&kernel, pid)
+        .0
+        .found()
+        .expect("root reads its child");
+
+    ns::drop_to_nobody();
+    let stat = std::fs::File::open(format!("/proc/{pid}/stat")).map(drop);
+    assert_eq!(
+        stat.map_err(|e| e.raw_os_error()),
+        Err(Some(libc::ENOENT)),
+        "precondition: hidepid hides the child's stat"
+    );
+    let target = rustix::process::Pid::from_raw(pid as i32).expect("a child's pid is nonzero");
+    assert_eq!(
+        rustix::process::test_kill_process(target),
+        Err(rustix::io::Errno::PERM),
+        "precondition: kill(pid, 0) refuses the child"
+    );
+
+    let (read, _) = ProcessId::of_with(&kernel, pid);
+    assert!(matches!(read, Resolved::Unknown), "got {read:?}");
+    assert_eq!(id.exists_with(&kernel).0, Existence::Unknown);
+    assert_eq!(id.is_alive_with(&kernel), Liveness::Unknown);
+
+    drop(stdin);
+    assert!(
+        child.wait().expect("reap the child").success(),
+        "the child lived until its stdin ended"
+    );
+}

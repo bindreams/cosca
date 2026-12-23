@@ -139,7 +139,7 @@ fn fixture_group_outer_sessions_caller() {
         return;
     }
     ns::enter_private_mount_ns();
-    ns::mount_proc(std::path::Path::new("/proc"));
+    ns::mount_proc(std::path::Path::new("/proc"), None);
     ns::drop_to_nobody();
     let member = Pid::from_raw(1);
     let unnumbered = Ok(Pid::from_raw(0));

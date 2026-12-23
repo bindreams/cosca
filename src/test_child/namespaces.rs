@@ -61,15 +61,16 @@ pub(crate) fn bind_over(source: &Path, target: &Path) {
     mount_bind(source, target).unwrap_or_else(|e| panic!("bind {} over {}: {e}", source.display(), target.display()));
 }
 
-/// Mount a procfs of this process's own pid namespace on `target`.
-pub(crate) fn mount_proc(target: &Path) {
+/// Mount a procfs of this process's own pid namespace on `target`, with the mount `options` given
+/// (`hidepid=2`).
+pub(crate) fn mount_proc(target: &Path, options: Option<&std::ffi::CStr>) {
     use rustix::mount::MountFlags;
     mount(
         "proc",
         target,
         "proc",
         MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-        None::<&std::ffi::CStr>,
+        options,
     )
     .unwrap_or_else(|e| panic!("mount proc on {}: {e}", target.display()));
 }

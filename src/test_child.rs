@@ -65,6 +65,9 @@ pub(crate) mod member;
 
 pub(crate) mod over_fake;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod seatbelt;
+
 #[cfg(any(target_os = "linux", all(windows, feature = "tokio")))]
 mod parked;
 #[cfg(any(target_os = "linux", all(windows, feature = "tokio")))]

@@ -54,28 +54,19 @@ fn a_guard_that_cannot_say_answers_unknown() {
     assert_eq!(guard.origin(), Origin::Unknown);
 }
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn sandbox_init(profile: *const libc::c_char, flags: u64, errorbuf: *mut *mut libc::c_char) -> libc::c_int;
-}
-
 /// Seatbelt entered after creation denies `proc_pidinfo` on the process itself, which the audit
 /// token does not need. Mutant: the guard reads its unique id with `proc_pidinfo`.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn macos_the_original_is_still_the_original_inside_a_sandbox() {
-    let Some(_done) = crate::test_own_process::own_process(
+    let Some(done) = crate::test_own_process::own_process(
         crate::test_own_process::test_path!(macos_the_original_is_still_the_original_inside_a_sandbox),
         crate::test_spawn::spawn,
     ) else {
         return;
     };
     let guard = ForkGuard::new().unwrap();
-    let profile = std::ffi::CString::new("(version 1)(allow default)(deny process-info*)").unwrap();
-    let mut error = std::ptr::null_mut();
-    // SAFETY: a profile text (flags 0), and a pointer for the error text.
-    let entered = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
-    assert_eq!(entered, 0, "sandbox_init");
+    crate::test_child::seatbelt::deny_process_info(&done);
     assert_eq!(guard.origin(), Origin::Original);
 }
 
