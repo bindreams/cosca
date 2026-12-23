@@ -14,8 +14,9 @@
 //!
 //! **Ownership and teardown.** The pump is a thread owned by the leaf, not by the process: it is
 //! started by the leaf's first wait that blocks, and stopped (an eventfd it polls alongside the watch) and
-//! joined by the leaf's `Drop`, before that `Drop` uses the watch itself. It holds nothing but the
-//! leaf's own watch. A wait cancelled or never polled again holds nothing at all.
+//! joined by whoever takes the watch ([`Watcher::get_mut`]), else when the [`Watcher`] drops with the
+//! leaf. It holds nothing but the leaf's own watch. A wait cancelled or never polled again holds nothing
+//! at all.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,8 +108,8 @@ impl Watcher {
         shared.watch.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut()
     }
 
-    /// Stop and join the pump, if one runs. Called by the leaf's `Drop` first of all.
-    pub(crate) fn stop_pump(&mut self) {
+    /// Stop and join the pump, if one runs.
+    fn stop_pump(&mut self) {
         let Some(pump) = self.pump.get_mut().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
