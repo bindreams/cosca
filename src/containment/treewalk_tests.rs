@@ -1890,197 +1890,33 @@ fn a_skipped_kills_wait_reads_through_the_kernel_the_call_was_given() {
     assert!(kernel.all_rows_taken(), "the wait read the row");
 }
 
-/// The held member's `source` is the first report's own `Arc`.
+/// A held member whose pid the walk could not read is not taken for the process the walk met: it gets its one
+/// kill, by its identity, and the walk's own entry stands beside it.
 ///
-/// Mutant: the held member copies the cause or drops the note.
+/// Mutant: a held member is skipped by its number.
 #[skuld::test]
-fn a_member_never_read_is_held_with_its_own_cause() {
-    use super::{not_killed, Left};
-    use crate::containment::dispatch::Unkilled;
-    let code = if cfg!(windows) { 5 } else { 13 };
-    let Error::MemberNotKilled { pid, source, .. } = not_killed(
-        7,
-        Error::Unassessable {
-            detail: "pid 7 identity could not be confirmed".into(),
-            source: Some(std::sync::Arc::new(Error::Containment {
-                detail: "the middle layer".into(),
-                source: Some(Error::io_cause(std::io::Error::from_raw_os_error(code))),
-            })),
-        },
-    ) else {
-        unreachable!("`not_killed` builds a `MemberNotKilled`");
-    };
-    let member = Error::MemberNotKilled {
-        pid,
-        source: std::sync::Arc::clone(&source),
-    };
-    let first = Unkilled {
-        members: vec![member.into()],
-        root: None,
-    };
-
-    let held = Left::of(&first);
-
-    let [Left::Unread { pid: 7, source: held }] = held.as_slice() else {
-        panic!("never read: {held:?}");
-    };
-    assert!(
-        std::sync::Arc::ptr_eq(held, &source),
-        "the held source is the member's own"
-    );
-    assert_eq!(crate::error::first_os_code(&**held), Some(code), "{held:?}");
-}
-
-/// A member the walk never read, held over two later `kill_left` rounds, is reported each time as the
-/// first round reported it: the `Report` does not grow a layer per round, and a bare OS error stays an
-/// `Error::Io` with its code on the `io::Error`, where a caller matches it.
-///
-/// Each round's member is the first round's own: its `source` is the same `Arc`.
-///
-/// Mutants: a round wraps the held cause in another layer; the held cause is rebuilt as another
-/// variant, so the code is no longer on the `Error::Io`; a round rebuilds the source from parts, so
-/// it is not the first round's.
-#[skuld::test]
-fn a_member_never_read_is_reported_the_same_over_every_round() {
+fn a_held_member_whose_pid_the_walk_could_not_read_is_killed() {
     use super::{not_killed, with_earlier, Left};
     use crate::containment::dispatch::Unkilled;
-    let code = if cfg!(windows) { 5 } else { 13 };
-    let bare = || std::io::Error::from_raw_os_error(code);
-    let layered = || Error::Containment {
-        detail: "the middle layer".into(),
-        source: Some(Error::io_cause(crate::error::io_context("w", bare()))),
-    };
-    for (what, below) in [
-        ("a bare OS error", Error::Io(bare())),
-        ("layers over an OS error", layered()),
-    ] {
-        let Error::MemberNotKilled { pid, source, .. } = not_killed(
-            7,
-            Error::Unassessable {
-                detail: "pid 7 identity could not be confirmed".into(),
-                source: Some(std::sync::Arc::new(below)),
-            },
-        ) else {
-            unreachable!("`not_killed` builds a `MemberNotKilled`");
-        };
-        let mut round = Unkilled {
-            members: vec![Error::MemberNotKilled {
-                pid,
-                source: std::sync::Arc::clone(&source),
-            }
-            .into()],
-            root: None,
-        };
-        let first = crate::error::said(&round.members[0].error);
-        for n in 2..=3 {
-            let held = Left::of(&round);
-            round = with_earlier(&crate::identity::HostKernel, held, Ok(()))
-                .0
-                .expect_err("never read, so never shown killed");
-            assert_eq!(crate::error::said(&round.members[0].error), first, "{what}, round {n}");
-            let Error::MemberNotKilled { source: again, .. } = &round.members[0].error else {
-                panic!("{round:?}");
-            };
-            assert!(
-                std::sync::Arc::ptr_eq(again, &source),
-                "{what}, round {n}: the first round's source"
-            );
-        }
-        assert_eq!(
-            crate::error::first_os_code(&round.members[0].error),
-            Some(code),
-            "{what}"
-        );
-        let Error::MemberNotKilled { source, .. } = &round.members[0].error else {
-            panic!("{round:?}");
-        };
-        let Error::Unassessable {
-            source: Some(cause), ..
-        } = &**source
-        else {
-            panic!("{source:?}");
-        };
-        if what == "a bare OS error" {
-            assert!(
-                matches!(&**cause, Error::Io(e) if e.raw_os_error() == Some(code)),
-                "{cause:?}"
-            );
-        }
-    }
-}
-
-/// A member the walk never read, reported as `Unsupported`, is reported again as `Unsupported`, with
-/// its `op` and `platform`: not as `Unassessable`.
-///
-/// Mutant: the held member is re-reported as `Unassessable` whatever its first error was.
-#[skuld::test]
-fn a_member_never_read_is_reported_again_as_the_variant_it_was() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::Unkilled;
-    let first = Unkilled {
-        members: vec![not_killed(
-            7,
-            Error::Unsupported {
-                op: "process open".into(),
-                platform: "linux",
-                detail: "pidfd_open was refused".into(),
-                source: None,
-            },
-        )
-        .into()],
-        root: None,
-    };
-    let held = Left::of(&first);
-
-    let again = with_earlier(&crate::identity::HostKernel, held, Ok(()))
-        .0
-        .expect_err("never read, so never shown killed");
-
-    let Error::MemberNotKilled { pid, source, .. } = &again.members[0].error else {
-        panic!("{again:?}");
-    };
-    assert_eq!(*pid, 7);
-    assert!(
-        matches!(&**source, Error::Unsupported { op, platform: "linux", detail, .. }
-            if op == "process open" && detail == "pidfd_open was refused"),
-        "{source:?}"
-    );
-}
-
-/// A member no earlier walk could read, whose identity this kill's walk read and whose kill was refused, is one
-/// member left, held by the identity: the walk's own entry stands for it.
-///
-/// Mutant: only an entry the walk could not read stands for a held member with its pid.
-#[skuld::test]
-fn a_member_never_read_that_the_walk_reads_and_cannot_kill_is_left_once() {
-    use super::{not_killed, with_earlier, Left};
-    use crate::containment::dispatch::{MemberLeft, Unkilled};
-    let why = |detail: &str| Error::Unassessable {
-        detail: detail.into(),
+    let (member, stdin, id) = crate::test_child::over_fake::live_member();
+    let why = Error::Unassessable {
+        detail: "stated".into(),
         source: None,
     };
-    let held = vec![Left::Unread {
-        pid: 7,
-        source: std::sync::Arc::new(why("its identity could not be read")),
-    }];
     let walked = Unkilled {
-        members: vec![MemberLeft {
-            error: not_killed(7, why("it refused its kill")),
-            id: Some(id(7, 1)),
-        }],
+        members: vec![not_killed(id.pid(), why).into()],
         root: None,
     };
 
-    let left = with_earlier(&crate::identity::HostKernel, held, Err(walked))
-        .0
-        .expect_err("the member was left");
+    let (left, killed_here) = with_earlier(&crate::identity::HostKernel, vec![Left::Resolved(id)], Err(walked));
 
+    // Released after the kill: a member sent nothing ends on the EOF, with success.
+    drop(stdin);
+    crate::test_child::assert_killed("the held member", member.wait().expect("reap the member"));
+    assert_eq!(killed_here, [id]);
+    let left = left.expect_err("the walk left a process");
     assert_eq!(left.members.len(), 1, "{left:?}");
-    let now = Left::of(&left);
-    assert!(
-        matches!(now[..], [Left::Resolved(member)] if member == id(7, 1)),
-        "{now:?}"
-    );
+    assert!(left.met_unread(), "what the walk met is passed on: {left:?}");
 }
 
 /// Reads that find nothing: no row can be shown to be an anchor but the parent's own.

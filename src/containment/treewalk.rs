@@ -66,7 +66,9 @@
 //!   [`TreeKillOutcome::ExitUnread`], not a member seen running; one that left something holds the read's
 //!   error in its [`Unkilled`]. A `terminate`'s [`Listing`] is not complete.
 //!
-//! Members a `terminate` walk reached while the root ran are held by identity (`TreeKilled::hold`).
+//! Members a `terminate` walk reached while the root ran are held by identity (`TreeKilled::hold`). A
+//! walk that met a process it could not read says so ([`Unkilled::met_unread`], [`Listing`]'s `unread`), whether
+//! or not it sent anything: no later kill of the handle vouches for the tree.
 //!
 //! # The parent-order rule (Windows only)
 //!
@@ -190,7 +192,13 @@ impl Contains for Walker {
         let (merged, killed) = with_earlier(&*self.kernel, left, result);
         let left_now = match &merged {
             Ok(()) => Vec::new(),
-            Err(left) => Left::of(left),
+            // A member a `SIGTERM` walk reached that this kill was refused is `Resolved` from now on.
+            Err(left) => left
+                .members
+                .iter()
+                .filter_map(|member| member.id)
+                .map(Left::Resolved)
+                .collect(),
         };
         KillLeftOutcome {
             result: merged,
@@ -994,15 +1002,13 @@ fn kill_one(kernel: &dyn Kernel, id: ProcessId) -> KillOutcome {
 }
 
 /// A member of a `TreeWalk` tree that a walk left, as the handle holds it for the next kill
-/// ([`with_earlier`]).
+/// ([`with_earlier`]): always by the identity a walk read. A process a walk could not read is not held:
+/// the tree remembers that one was met
+/// ([`ProcessUnread`](crate::containment::dispatch::UnvouchedKind::ProcessUnread)).
 #[derive(Debug, Clone)]
 pub(crate) enum Left {
     /// The walk read its identity and its kill was refused: a later kill kills it by identity again.
     Resolved(ProcessId),
-    /// The walk never read its identity, so nothing can act on it: a later kill reports it again as
-    /// the member it was first reported as, [`Error::MemberNotKilled`] with this `source` (the same
-    /// `Arc`).
-    Unread { pid: RawPid, source: Arc<Error> },
     /// A `SIGTERM` walk reached it while the root ran, and nothing has refused it: a later kill, which
     /// cannot walk to it once the root has exited, kills it by identity. `walk` names the call whose
     /// walk listed the tree whole and reached it, if one did ([`WalkToken`]); a member of a walk that
@@ -1035,53 +1041,24 @@ impl Left {
         !matches!(self, Left::Termed { .. })
     }
 
-    /// Every member `left` names, in order: each [`Error::MemberNotKilled`]. The error of a walk that
-    /// was not made, or found no root, or whose root's exit had begun, names no process, so none is
-    /// held. A member never read shares its `source` with its `Left`.
-    pub(crate) fn of(left: &Unkilled) -> Vec<Left> {
-        let mut held = Vec::new();
-        for member in &left.members {
-            let Error::MemberNotKilled { pid, source } = &member.error else {
-                debug_assert!(
-                    matches!(member.error, Error::Unassessable { .. } | Error::Unsupported { .. }),
-                    "an error that is no member is the walk's not made, or its root's exit begun: {member:?}"
-                );
-                continue;
-            };
-            held.push(match member.id {
-                Some(id) => Left::Resolved(id),
-                None => Left::Unread {
-                    pid: *pid,
-                    source: Arc::clone(source),
-                },
-            });
-        }
-        held
-    }
-
-    /// Whether this member is the process `id`, by its identity: never for one that was not read.
+    /// Whether this member is the process `id`, by its identity.
     pub(crate) fn names(&self, id: ProcessId) -> bool {
-        match self {
-            Left::Resolved(held) | Left::Termed { id: held, .. } => *held == id,
-            Left::Unread { .. } => false,
-        }
+        self.id() == id
     }
 
-    pub(crate) fn pid(&self) -> RawPid {
+    pub(crate) fn id(&self) -> ProcessId {
         match self {
-            Left::Resolved(id) | Left::Termed { id, .. } => id.pid(),
-            Left::Unread { pid, .. } => *pid,
+            Left::Resolved(id) | Left::Termed { id, .. } => *id,
         }
     }
 }
 
 /// `walked`, the answer of a kill that walked a tree, with `earlier`, the held members this kill did not
 /// handle. The death of its parent or of the root reparents a descendant out of any later walk, so such a
-/// walk cannot find them: each one read is killed by its identity, so one that is gone stops failing the
-/// call and one that refuses is `MemberNotKilled`; one never read is `MemberNotKilled` again as it was. A
-/// held member and one the walk left with the same pid are taken for one where either was not read: the
-/// walk's own entry stands. The earlier members come first, as the first failure stands. Also the members
-/// killed here, which the kill's wait goes on to wait for.
+/// walk cannot find them: each is killed by its identity, so one that is gone stops failing the call and one
+/// that refuses is `MemberNotKilled`. A process the walk could not read may have the pid of an earlier member,
+/// and is another entry. The earlier members come first, as the first failure stands. Also the members killed
+/// here, which the kill's wait goes on to wait for.
 pub(crate) fn with_earlier(
     kernel: &dyn Kernel,
     earlier: Vec<Left>,
@@ -1094,32 +1071,19 @@ pub(crate) fn with_earlier(
         },
         Err(left) => left,
     };
-    let walk_left = Left::of(&walked);
-    let unread = |left: &Left| matches!(left, Left::Unread { .. });
-    let stands_for = |now: &Left, left: &Left| now.pid() == left.pid() && (unread(now) || unread(left));
     let mut members = Vec::new();
     let mut killed = Vec::new();
-    for left in earlier {
-        if walk_left.iter().any(|now| stands_for(now, &left)) {
-            continue;
-        }
-        match left {
-            // A member a `SIGTERM` walk reached that this kill refuses becomes a refused one: the
-            // next kill finds it `Resolved`.
-            Left::Resolved(id) | Left::Termed { id, .. } => {
-                #[cfg(any(unix, windows))]
-                {
-                    let outcome = kill_one(kernel, id);
-                    if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
-                        killed.push(id);
-                    }
-                    members.extend(left_behind(id, outcome));
-                }
-                #[cfg(not(any(unix, windows)))]
-                let _ = (kernel, id);
+    for id in earlier.iter().map(Left::id) {
+        #[cfg(any(unix, windows))]
+        {
+            let outcome = kill_one(kernel, id);
+            if matches!(outcome, KillOutcome::Terminated | KillOutcome::Exited) {
+                killed.push(id);
             }
-            Left::Unread { pid, source } => members.push(Error::MemberNotKilled { pid, source }.into()),
+            members.extend(left_behind(id, outcome));
         }
+        #[cfg(not(any(unix, windows)))]
+        let _ = (kernel, id);
     }
     if members.is_empty() && walked.members.is_empty() && walked.root.is_none() {
         return (Ok(()), killed);
@@ -1130,9 +1094,8 @@ pub(crate) fn with_earlier(
 }
 
 /// What a call that kills nothing still owes of `held`: each member an earlier kill refused and that
-/// may still run, as that kill's [`Error::MemberNotKilled`] (a member never read as it was reported; a
-/// member whose identity was read, and that is not gone, with a source that says this call did not try
-/// again). A member a `SIGTERM` walk reached was refused by nothing, so it is not owed.
+/// may still run, as an [`Error::MemberNotKilled`] whose source says this call did not try again. A
+/// member a `SIGTERM` walk reached was refused by nothing, so it is not owed.
 pub(crate) fn refused_still(kernel: &dyn Kernel, held: &[Left]) -> Vec<Error> {
     held.iter()
         .filter_map(|left| match left {
@@ -1146,10 +1109,6 @@ pub(crate) fn refused_still(kernel: &dyn Kernel, held: &[Left]) -> Vec<Error> {
                         source: None,
                     },
                 )
-            }),
-            Left::Unread { pid, source } => Some(Error::MemberNotKilled {
-                pid: *pid,
-                source: Arc::clone(source),
             }),
             Left::Termed { .. } => None,
         })
@@ -1352,8 +1311,10 @@ pub(crate) mod fault {
 ///
 /// How the send went is a [`SendAnswer`]: [`Sent`](SendAnswer::Sent) when the signal reached a process,
 /// [`NoneReached`](SendAnswer::NoneReached) when every process was gone, refused it or could not be
-/// assessed. The [`Listing`] is beside it exactly then, whether or not the answer holds an error. Asserted in
-/// debug before the pair is handed on.
+/// assessed. The [`Listing`] is beside it then, whether or not the answer holds an error. Beside
+/// [`RootExited`](SendAnswer::RootExited) or [`NotSent`](SendAnswer::NotSent) there is one, with no member,
+/// exactly when the walk was made and met a process it could not read. Asserted in debug before the pair is
+/// handed on.
 #[cfg(not(windows))]
 pub(crate) fn terminate(
     kernel: &dyn Kernel,
@@ -1364,29 +1325,39 @@ pub(crate) fn terminate(
     debug_assert_eq!(held.pid(), root.pid(), "the held root is not the walk's root");
     #[cfg(unix)]
     let paired = 'walk: {
-        let not_sent = |error| (SendAnswer::NotSent(error, UnsentKind::NotSent), None);
+        let not_sent = |error, listing| (SendAnswer::NotSent(error, UnsentKind::NotSent), listing);
         let signal = how.signal();
         let table = match crate::containment::enumerate::process_table(kernel) {
             Ok(table) => table,
-            Err(unreadable) => break 'walk not_sent(unreadable),
+            Err(unreadable) => break 'walk not_sent(unreadable, None),
         };
         let walk = match walk_from(kernel, root, &table.parents, Recursive::Yes) {
             Ok(Some(walk)) => walk,
             Ok(None) => break 'walk (SendAnswer::RootExited(exited_root_error(root.pid())), None),
-            Err(unwalkable) => break 'walk not_sent(unwalkable),
+            Err(unwalkable) => break 'walk not_sent(unwalkable, None),
         };
         #[cfg(test)]
         fault::note_walk(root.pid());
+        // Taken before the sends, which add the members they could not open.
+        let unread = !walk.unassessed.is_empty();
+        // What a walk that sends nothing still tells of the tree.
+        let unsent_listing = || {
+            unread.then(|| Listing {
+                members: Vec::new(),
+                unread,
+                root_ran: false,
+            })
+        };
         // A root whose exit has begun, and whose walk finds no member, sends nothing, whether or not the
         // walk could read every candidate: a signal to its zombie reaches no one, and the exit may have
         // reparented every child. Read before the root's own signal, which would begin its exit.
         // `None`: the flag could not be read.
         let begun = match exit_begun(kernel, &table, root) {
             Ok(true) if walk.members.is_empty() => {
-                break 'walk (SendAnswer::RootExited(exited_root_error(root.pid())), None);
+                break 'walk (SendAnswer::RootExited(exited_root_error(root.pid())), unsent_listing());
             }
             Ok(begun) => Some(begun),
-            Err(unreadable) if walk.members.is_empty() => break 'walk not_sent(unreadable),
+            Err(unreadable) if walk.members.is_empty() => break 'walk not_sent(unreadable, unsent_listing()),
             // The members are signalled as before the flag was read; the listing cannot vouch for the tree.
             Err(unreadable) => {
                 log::warn!(
@@ -1402,9 +1373,6 @@ pub(crate) fn terminate(
             members,
             mut unassessed,
         } = walk;
-        // A root whose exit had begun, or whose flag could not be read, may have had children reparented out
-        // of the walk.
-        let complete = unassessed.is_empty() && begun == Some(false);
         let sig = how.sig();
         let (mut reached, mut refused) = (false, Vec::new());
         let mut note = |id: ProcessId, outcome: KillOutcome| match outcome {
@@ -1431,7 +1399,13 @@ pub(crate) fn terminate(
             } else {
                 SendAnswer::NoneReached(checked)
             },
-            Some(Listing { members, complete }),
+            Some(Listing {
+                members,
+                unread,
+                // A root whose exit had begun, or whose flag could not be read, may have had children
+                // reparented out of the walk.
+                root_ran: begun == Some(false),
+            }),
         )
     };
     #[cfg(not(unix))]
@@ -1441,14 +1415,18 @@ pub(crate) fn terminate(
             SendAnswer::Sent(Ok(())),
             Some(Listing {
                 members: Vec::new(),
-                complete: true,
+                unread: false,
+                root_ran: true,
             }),
         )
     };
     debug_assert!(
-        paired.1.is_some() == matches!(paired.0, SendAnswer::Sent(_) | SendAnswer::NoneReached(_)),
-        "a walk's listing is beside `Sent` or `NoneReached` and beside no other outcome: {:?}",
-        paired.0
+        match (&paired.0, &paired.1) {
+            (SendAnswer::Sent(_) | SendAnswer::NoneReached(_), listing) => listing.is_some(),
+            (_, Some(listing)) => listing.unread && listing.members.is_empty() && !listing.root_ran,
+            (_, None) => true,
+        },
+        "a walk that sent has a listing, and one that did not only for a process it could not read: {paired:?}"
     );
     paired
 }
@@ -1490,13 +1468,23 @@ fn unsignalled(
     Err(Error::Containment { detail, source })
 }
 
-/// The members a cooperative walk found, the root apart.
+/// What a cooperative walk found, the root apart.
 #[derive(Debug)]
 pub(crate) struct Listing {
+    /// Every member the walk read, one whose signal could not be sent included.
     pub(crate) members: Vec<ProcessId>,
-    /// The walk assessed every candidate, so `members` list the tree whole as the walk saw it; a listing
-    /// without one it could not read cannot vouch for the tree.
-    pub(crate) complete: bool,
+    /// The walk met a process it could not read. A member that could not be opened for its signal was
+    /// read, and is in `members`.
+    pub(crate) unread: bool,
+    /// The root's exit was read as not begun when the walk ended, so it reparented no child out of the walk.
+    pub(crate) root_ran: bool,
+}
+
+impl Listing {
+    /// Whether `members` list the tree whole as the walk saw it. Only such a listing vouches for the tree.
+    pub(crate) fn complete(&self) -> bool {
+        self.root_ran && !self.unread
+    }
 }
 
 /// The error of a cooperative signal that sent nothing because the root `pid` has exited.
@@ -1576,7 +1564,8 @@ pub(crate) fn terminate_tree(
                 )
                 .then(|| Listing {
                     members: Vec::new(),
-                    complete: true,
+                    unread: false,
+                    root_ran: true,
                 });
                 (outcome, listing)
             }

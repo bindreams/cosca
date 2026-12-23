@@ -163,7 +163,6 @@ fn a_released_tree_keeps_what_its_kills_settled() {
 /// Mutant: the settlement drops the members the wait names, which the earlier kills' are among.
 #[skuld::test]
 fn a_held_member_only_an_earlier_kill_reached_is_killed() {
-    use crate::containment::treewalk::Listing;
     use crate::containment::{Call, KillTree};
     use crate::test_child::{assert_killed, held_uncontained_blocker, IDENTITY_READ};
     let (root, root_stdin) = held_uncontained_blocker(false);
@@ -174,13 +173,7 @@ fn a_held_member_only_an_earlier_kill_reached_is_killed() {
         crate::identity::HostKernel,
     )));
     tree.killed.record_reached(&[id]);
-    tree.hold_walked(
-        Listing {
-            members: vec![id],
-            complete: true,
-        },
-        None,
-    );
+    tree.hold_walked(crate::test_child::over_fake::whole_listing(vec![id]), None);
     let call = Call {
         walk: None,
         walk_follows: &|| false,
@@ -247,7 +240,7 @@ fn a_released_tree_keeps_its_kind() {
     assert_eq!(walk.containment(), Containment::TreeWalk);
     walk.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
-        .expect_err("the walk still holds the member it left running");
+        .expect_err("the walk still knows that it met a process it could not read");
 }
 
 /// A tree released is not one to act or wait on, whether its release consumed the mechanism or gave it

@@ -435,9 +435,11 @@ impl Child {
     /// still running by their identities and waits for them, and the call returns the root's real
     /// status when every one is gone or killed. A root with no descendants is an empty listing. The
     /// limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. An incomplete walk (a candidate it could not read) lists the tree
-    /// whole for nobody: its members are still killed by identity, but the call is
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable). A root already exited before the
+    /// `SIGTERM` walk, is not seen. A walk that met a process it could not read
+    /// lists the tree whole for nobody: its members are still killed by identity, but the call is
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable), with the `SIGTERM`'s error naming that
+    /// process below it, whether or not the root outlived the grace and whatever the sweep found. A root
+    /// already exited before the
     /// call sends nothing and answers as `kill_tree` does. A root that outlives the grace is walked
     /// and killed as usual, and the members reparented meanwhile are killed by identity too. A sweep
     /// whose walk cannot be made (the process table cannot be read) kills nothing of its own, the root

@@ -42,8 +42,9 @@ impl Process {
     ///
     /// A grace-watch failure does not strand the tree: the hard sweep still runs, and the
     /// watch error is surfaced afterward; a sweep failure is the call's error, and the watch
-    /// failure joins it as a peer, as for the sync call. So does a process that refused the `SIGTERM` or
-    /// could not be read, which a sweep that cleared the tree supersedes. Dropping this
+    /// failure joins it as a peer, as for the sync call. So does a process that refused the `SIGTERM`,
+    /// which a sweep that cleared the tree supersedes. After a `SIGTERM` walk that met a process it could not
+    /// read the call is [`Error::Unassessable`], whatever the sweep found. Dropping this
     /// future mid-grace cancels the watch and performs no further signalling.
     ///
     /// A caller that cannot wait without a bound uses

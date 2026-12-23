@@ -444,10 +444,10 @@ impl Tree {
         mechanism.member_ids(root)
     }
 
-    /// Holds the members a `SIGTERM` walk reached ([`TreeKilled::hold`]) and returns `call`'s token if
-    /// the listing is `complete`.
+    /// Holds what a `SIGTERM` walk found ([`TreeKilled::hold`]) and returns `call`'s token if the listing is
+    /// [`complete`](Listing::complete).
     pub(crate) fn hold_walked(&self, listing: Listing, call: Option<&WalkToken>) -> Option<WalkToken> {
-        self.killed.hold(listing.members, listing.complete, call)
+        self.killed.hold(listing, call)
     }
 
     /// Whether a kill sent through the mechanism would reach `pid` whatever its credentials (see

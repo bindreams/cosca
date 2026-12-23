@@ -476,8 +476,11 @@ impl Child {
     /// left, and those a [`terminate_tree`](Child::terminate_tree) or
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) `SIGTERM` walk reached: a later
     /// `kill_tree`, or the
-    /// drop, kills those whose identity was read again, and reports the others again. That holds
-    /// whatever the later walk finds, a root that is gone included. A walk that cannot be made kills
+    /// drop, kills them again by identity. That holds whatever the later walk finds, a root that is gone
+    /// included. Once a walk of this handle, a `terminate_tree`'s included, met a process whose identity
+    /// could not be read, every later `kill_tree` kills what it finds and is an error,
+    /// [`Error::Unassessable`] where nothing else is left: whether that process, or what it started, still
+    /// runs is unknown, and the drop warns. A walk that cannot be made kills
     /// nothing of its own (the root stays for a retry's walk of what is still under it), and over a
     /// root the handle sees running it keeps the members held and still answers the ones an earlier
     /// kill refused (above). Once those

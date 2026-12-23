@@ -282,7 +282,8 @@ impl Process {
                 SendAnswer::Sent(Ok(())),
                 Some(Listing {
                     members: Vec::new(),
-                    complete: true,
+                    unread: false,
+                    root_ran: true,
                 }),
             )
         }
@@ -340,13 +341,15 @@ impl Process {
     /// failure in its `others`.
     ///
     /// A process that refused the `SIGTERM`, or could not be read for it, does not end the call: the grace
-    /// and the sweep follow. A sweep that cleared the tree supersedes it (logged at debug), and to one that
-    /// failed the error [`terminate_tree`](Process::terminate_tree) gives for it is a peer, before the watch
-    /// failure.
+    /// and the sweep follow. A sweep that cleared the tree supersedes a refusal (logged at debug), and to one
+    /// that failed the error [`terminate_tree`](Process::terminate_tree) gives for it is a peer, before the
+    /// watch failure. After a `SIGTERM` walk that met a process it could not read no sweep clears the tree:
+    /// the call is [`Error::Unassessable`] with that error below it, whatever the sweep found, for what the
+    /// process started may still run. The sweep kills what it finds all the same.
     ///
     /// As for a `Child` on a `TreeWalk` tree ([`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree)): the members the call's
     /// own `SIGTERM` walk found are killed by identity if the root exits within the grace, and the call
-    /// is `Ok` when every one is gone. A process forked after that walk is not seen, and may still run
+    /// is `Ok` when that walk read every process it met and every one is gone. A process forked after that walk is not seen, and may still run
     /// after an `Ok`. A root that had exited before the call is
     /// [`Error::Unassessable`]. A foreign handle keeps nothing for a retry: the members the call's own
     /// `SIGTERM` walk found are killed by identity on every sweep, walked or not. When the sweep's walk

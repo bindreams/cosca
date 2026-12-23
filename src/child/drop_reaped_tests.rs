@@ -519,27 +519,36 @@ fn drop_after_an_incomplete_tree_walk_kill_and_wait_still_warns(#[fixture(stray_
     assert_eq!(records[0].0, log::Level::Warn);
 }
 
-/// The handle remembers a member a walk left: the walk killed the root, which stays a zombie
-/// until it is reaped, so a second walk from it finds no member. The member's identity was never
-/// read, so the second `kill_tree` reports it again instead of settling the tree as killed.
+/// What a tree says of itself once one of its walks met a process it could not read.
+#[cfg(not(target_os = "macos"))]
+const PROCESS_UNREAD: &str = "met a process that it could not read";
+
+#[cfg(not(target_os = "macos"))]
+#[track_caller]
+fn assert_process_unread(error: &crate::error::Error) {
+    assert!(
+        matches!(error, crate::error::Error::Unassessable { detail, .. } if detail.contains(PROCESS_UNREAD)),
+        "{error:?}"
+    );
+}
+
+/// The handle remembers that a walk met a process it could not read: the walk killed the root, which
+/// stays a zombie until it is reaped, so a second walk from it finds no member. The second `kill_tree` is
+/// `Unassessable` and says so, instead of settling the tree as killed.
 ///
 /// Mutant: a walk that finds less settles the tree as killed.
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
-fn a_second_kill_tree_after_a_walk_left_a_member_reports_it_again_and_does_not_mark_the_tree(
+fn a_second_kill_tree_after_a_walk_met_a_process_unread_is_unassessable_and_does_not_mark_the_tree(
     #[fixture(stray_signal)] _stray: &Group,
 ) {
     use crate::containment::treewalk::fault::LeftBehind;
     let (child, stdin) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Descendant);
-    let first = child.kill_tree().expect_err("the walk left a member");
+    child.kill_tree().expect_err("the walk left a member");
     let second = child
         .kill_tree()
-        .expect_err("the member the first walk left is not shown killed");
-    let pid_of = |error: &crate::error::Error| match error.left_members()[0] {
-        crate::error::Error::MemberNotKilled { pid, .. } => *pid,
-        other => panic!("expected MemberNotKilled, got {other:?}"),
-    };
-    assert_eq!(pid_of(&second), pid_of(&first), "{first:?}, {second:?}");
+        .expect_err("the process the first walk could not read is not shown killed");
+    assert_process_unread(&second);
     assert!(!child.tree.is_killed(), "a member was left");
     drop(stdin);
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
@@ -547,12 +556,12 @@ fn a_second_kill_tree_after_a_walk_left_a_member_reports_it_again_and_does_not_m
 
 /// The drop is the second reader of what a walk left. After a `kill_tree` that left a member, the
 /// root is still an unreaped zombie, so the drop kills as usual, and its walk finds nothing: the
-/// drop still warns of the member, once.
+/// drop still warns, once, that a walk met a process it could not read.
 ///
 /// Mutant: the drop's walk settles the tree as killed and warns nothing.
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
-fn a_drop_after_a_kill_tree_that_left_a_member_warns_of_it(#[fixture(stray_signal)] _stray: &Group) {
+fn a_drop_after_a_kill_tree_that_met_a_process_unread_warns_of_it(#[fixture(stray_signal)] _stray: &Group) {
     use crate::containment::treewalk::fault::LeftBehind;
     crate::log_capture::install();
     let (child, stdin) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Descendant);
@@ -561,23 +570,22 @@ fn a_drop_after_a_kill_tree_that_left_a_member_warns_of_it(#[fixture(stray_signa
     let mark = crate::log_capture::mark();
     drop(child);
 
-    let records = crate::log_capture::records_since_on_current_thread(mark, "was not killed");
+    let records = crate::log_capture::records_since_on_current_thread(mark, PROCESS_UNREAD);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].0, log::Level::Warn);
     drop(stdin);
 }
 
-/// The handle's memory of a member outlives the root's reap: once `wait` has reaped the root, a
-/// `kill_tree` has no root to walk from, and still answers with the member the first one left, not
-/// with the gone root.
+/// The handle's memory of a process unread outlives the root's reap: once `wait` has reaped the root, a
+/// `kill_tree` has no root to walk from, and still says that an earlier walk met one.
 ///
-/// Mutant: the held members are retried only when the new kill ran.
+/// Mutant: a gone root's answer is the one of a tree never settled.
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
-fn a_kill_tree_after_wait_reports_the_member_an_earlier_kill_left(#[fixture(stray_signal)] _stray: &Group) {
+fn a_kill_tree_after_wait_says_that_an_earlier_walk_met_a_process_unread(#[fixture(stray_signal)] _stray: &Group) {
     use crate::containment::treewalk::fault::LeftBehind;
     let (child, stdin) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Descendant);
-    let first = child.kill_tree().expect_err("the walk left a member");
+    child.kill_tree().expect_err("the walk left a member");
     drop(stdin);
     crate::test_child::assert_killed("the root", child.wait().expect("reap the root"));
 
@@ -585,21 +593,17 @@ fn a_kill_tree_after_wait_reports_the_member_an_earlier_kill_left(#[fixture(stra
         .kill_tree()
         .expect_err("the root is gone, and the member is not shown killed");
 
-    let pid_of = |error: &crate::error::Error| match error.left_members()[0] {
-        crate::error::Error::MemberNotKilled { pid, .. } => *pid,
-        other => panic!("expected MemberNotKilled, got {other:?}"),
-    };
-    assert_eq!(pid_of(&second), pid_of(&first), "{first:?}, {second:?}");
+    assert_process_unread(&second);
     assert!(!child.tree.is_killed(), "a member was left");
 }
 
 /// The drop after `wait` is the same reader: the root is reaped, so the drop's walk has no root, and
-/// it still warns of the member a `kill_tree` left, once.
+/// it still warns, once, that a `kill_tree`'s walk met a process it could not read.
 ///
-/// Mutant: the drop's reaped path does not retry the held members.
+/// Mutant: the drop's reaped path warns of nothing over a tree it cannot walk.
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
-fn a_drop_after_a_kill_tree_that_left_a_member_and_a_wait_warns_of_it(#[fixture(stray_signal)] _stray: &Group) {
+fn a_drop_after_a_kill_tree_that_met_a_process_unread_and_a_wait_warns_of_it(#[fixture(stray_signal)] _stray: &Group) {
     use crate::containment::treewalk::fault::LeftBehind;
     crate::log_capture::install();
     let (child, stdin) = crate::test_child::held_treewalk_blocker_leaving(LeftBehind::Descendant);
@@ -610,7 +614,7 @@ fn a_drop_after_a_kill_tree_that_left_a_member_and_a_wait_warns_of_it(#[fixture(
     let mark = crate::log_capture::mark();
     drop(child);
 
-    let records = crate::log_capture::records_since_on_current_thread(mark, "was not killed");
+    let records = crate::log_capture::records_since_on_current_thread(mark, PROCESS_UNREAD);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].0, log::Level::Warn);
 }

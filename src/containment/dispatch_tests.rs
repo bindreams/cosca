@@ -8,6 +8,17 @@ use crate::test_groups::setuid;
 #[cfg(target_os = "linux")]
 use crate::test_groups::{cgroup, Group};
 
+use crate::test_child::over_fake::{unread_listing, walker_and_unreachable_member, whole_listing};
+
+/// The listing of a `SIGTERM` walk that found `members` from a root whose exit had begun, and read every
+/// candidate.
+fn listing_of_an_exiting_root(members: Vec<crate::identity::ProcessId>) -> crate::containment::treewalk::Listing {
+    crate::containment::treewalk::Listing {
+        root_ran: false,
+        ..whole_listing(members)
+    }
+}
+
 /// The pid a gone root's outcome names.
 const ROOT_PID: u32 = 4242;
 
@@ -36,6 +47,14 @@ fn skipped_kill(action: &str, holders: Option<Result<(), crate::error::Error>>) 
         no_holder_reached: false,
         holders,
     })
+}
+
+/// What a mechanism that is not a walk answers for a kill that left something running: it names no member.
+fn unnamed_left() -> crate::error::Error {
+    crate::error::Error::Containment {
+        detail: "the kill was refused".into(),
+        source: None,
+    }
 }
 
 /// Three OS codes that name three different failures on this platform.
@@ -910,7 +929,6 @@ fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
             Ok(SettleOutcome::Skipped { over_killed: false }),
             false,
         ),
-        (skipped(Some(Err(left(7)))), true, Err((7, vec![])), false),
         (
             TreeKillOutcome::Answered(Ok(())),
             false,
@@ -963,6 +981,12 @@ fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
         assert_eq!(got, want, "{label}");
         assert_eq!(killed.is_set(), marked, "{label}");
     }
+
+    let killed = TreeKilled::default();
+    let swept = killed.settle_with_root(Some(&walker()), skipped(Some(Err(unnamed_left()))).into(), true, None);
+    let left = swept.answer.expect_err("the sweep of the holders left something");
+    assert!(matches!(left, crate::error::Error::Containment { .. }), "{left:?}");
+    assert!(!killed.is_set());
 }
 
 /// A walk that was not made, or found no root, killed nothing: `settle` answers it with an error
@@ -1029,7 +1053,7 @@ fn standing(killed: &super::TreeKilled) -> Standing {
 /// `state`, as a `Standing`.
 fn standing_of(state: &super::TreeState) -> Standing {
     use super::Vouching;
-    let pids: Vec<u32> = state.held.iter().map(crate::containment::treewalk::Left::pid).collect();
+    let pids: Vec<u32> = state.held.iter().map(|member| member.id().pid()).collect();
     match (state.vouching, pids.is_empty()) {
         (Vouching::Never, true) => Standing::Never,
         (Vouching::Never, false) => Standing::Left(pids),
@@ -1047,25 +1071,21 @@ fn standing_of(state: &super::TreeState) -> Standing {
 /// left with an identity is something left running; the root seen running is a walk's fact. The
 /// state it answers is whole, the kind included: the latest fact names the kind (the root seen
 /// running, then held members all gone, then something else left with no identity), and a settlement
-/// with no new fact keeps the stored one.
+/// with no new fact keeps the stored one. A process a walk could not read is a fact over every other:
+/// it names the kind from any state, and no settlement leaves that kind.
 ///
-/// Mutants: a fact that walked nothing vouches; a member seen running leaves a state as it was
-/// (`Never` included: it means only that nothing has settled the tree); held members outlive their
-/// own end; an unvouched tree keeps its kind over a newer fact (a root seen running over
-/// `HeldMembersGone` or `Earlier`, with members left or none); a kind changes without a fact (a skipped kill, a gone root or a walk not made
-/// over a stored kind); members left or gone over an unvouched tree lose its kind; a killed tree
-/// stays vouched over members seen running.
+/// Mutants: a complete walk vouches for a tree whose walk met a process it could not read; the root seen
+/// running renames that kind; the members left over it are not held; a fact that walked nothing vouches; a
+/// member seen running leaves a state as it was (`Never` included: it means only that nothing has settled
+/// the tree); held members outlive their own end; an unvouched tree keeps its kind over a newer fact (a
+/// root seen running over `HeldMembersGone` or `Earlier`, with members left or none); a kind changes
+/// without a fact (a skipped kill, a gone root or a walk not made over a stored kind); members left or
+/// gone over an unvouched tree lose its kind; a killed tree stays vouched over members seen running.
 #[skuld::test]
 fn next_is_the_one_transition_of_state_and_facts() {
     use super::{TreeState, UnvouchedKind, Vouching};
     use crate::containment::treewalk::Left;
-    let unread = |pid| Left::Unread {
-        pid,
-        source: std::sync::Arc::new(crate::error::Error::Unassessable {
-            detail: "its identity could not be read".into(),
-            source: None,
-        }),
-    };
+    let refused = |pid| Left::Resolved(stated_id(pid));
     let prev_names = [
         "Never",
         "Killed",
@@ -1074,47 +1094,61 @@ fn next_is_the_one_transition_of_state_and_facts() {
         "Unvouched(RootSeenRunning)",
         "Unvouched(Earlier)",
         "Unvouched(Earlier) with 7 held",
+        "Unvouched(ProcessUnread)",
+        "Unvouched(ProcessUnread) with 7 held",
     ];
     let prev_at = |at: usize| match at {
         0 => TreeState::new(Vouching::Never, vec![]),
         1 => TreeState::new(Vouching::Killed, vec![]),
-        2 => TreeState::new(Vouching::Never, vec![unread(7)]),
+        2 => TreeState::new(Vouching::Never, vec![refused(7)]),
         3 => TreeState::new(Vouching::Unvouched(UnvouchedKind::HeldMembersGone), vec![]),
         4 => TreeState::new(Vouching::Unvouched(UnvouchedKind::RootSeenRunning), vec![]),
         5 => TreeState::new(Vouching::Unvouched(UnvouchedKind::Earlier), vec![]),
-        _ => TreeState::new(Vouching::Unvouched(UnvouchedKind::Earlier), vec![unread(7)]),
+        6 => TreeState::new(Vouching::Unvouched(UnvouchedKind::Earlier), vec![refused(7)]),
+        7 => TreeState::new(Vouching::Unvouched(UnvouchedKind::ProcessUnread), vec![]),
+        _ => TreeState::new(Vouching::Unvouched(UnvouchedKind::ProcessUnread), vec![refused(7)]),
     };
-    // (label, walked, left_now, running, root_seen_running, next from each state of `prev_names`)
-    type Row = (&'static str, bool, Vec<Left>, bool, bool, [Standing; 7]);
+    // (label, walked, left_now, running, root_seen_running, process_unread, next from each state of
+    // `prev_names`)
+    type Row = (&'static str, bool, Vec<Left>, bool, bool, bool, [Standing; 9]);
     let killed = || Standing::Killed;
     let left_8 = || Standing::Left(vec![8]);
     let held = || Standing::Unvouched(UnvouchedKind::HeldMembersGone);
     let root = || Standing::Unvouched(UnvouchedKind::RootSeenRunning);
     let earlier = || Standing::Unvouched(UnvouchedKind::Earlier);
     let on = |kind| Standing::HeldOnUnvouched(vec![8], kind);
+    let unread = || Standing::Unvouched(UnvouchedKind::ProcessUnread);
+    let on_unread = || on(UnvouchedKind::ProcessUnread);
     #[rustfmt::skip]
     let facts: Vec<Row> = vec![
-        ("walk, nothing left", true, vec![], false, false,
-            [killed(), killed(), killed(), killed(), killed(), killed(), killed()]),
-        ("walk, something running with no identity", true, vec![], true, false,
-            [earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), earlier()]),
-        ("walk, the root seen running", true, vec![], true, true,
-            [root(), root(), root(), root(), root(), root(), root()]),
-        ("no walk, nothing left (skipped kill, gone root, walk not made)", false, vec![], false, false,
-            [Standing::Never, killed(), held(), held(), root(), earlier(), earlier()]),
-        ("no walk, something running with no identity", false, vec![], true, false,
-            [earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), earlier()]),
-        ("walk, member 8 left", true, vec![unread(8)], true, false,
+        ("walk, nothing left", true, vec![], false, false, false,
+            [killed(), killed(), killed(), killed(), killed(), killed(), killed(), unread(), unread()]),
+        ("walk, something running with no identity", true, vec![], true, false, false,
+            [earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), unread(), unread()]),
+        ("walk, the root seen running", true, vec![], true, true, false,
+            [root(), root(), root(), root(), root(), root(), root(), unread(), unread()]),
+        ("no walk, nothing left (skipped kill, gone root, walk not made)", false, vec![], false, false, false,
+            [Standing::Never, killed(), held(), held(), root(), earlier(), earlier(), unread(), unread()]),
+        ("no walk, something running with no identity", false, vec![], true, false, false,
+            [earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), earlier(), unread(), unread()]),
+        ("walk, member 8 left", true, vec![refused(8)], true, false, false,
             [left_8(), left_8(), left_8(), on(UnvouchedKind::HeldMembersGone), on(UnvouchedKind::RootSeenRunning),
-             on(UnvouchedKind::Earlier), on(UnvouchedKind::Earlier)]),
-        ("walk, member 8 left and the root seen running", true, vec![unread(8)], true, true,
+             on(UnvouchedKind::Earlier), on(UnvouchedKind::Earlier), on_unread(), on_unread()]),
+        ("walk, member 8 left and the root seen running", true, vec![refused(8)], true, true, false,
             [left_8(), left_8(), left_8(), on(UnvouchedKind::RootSeenRunning), on(UnvouchedKind::RootSeenRunning),
-             on(UnvouchedKind::RootSeenRunning), on(UnvouchedKind::RootSeenRunning)]),
-        ("no walk, member 8 left", false, vec![unread(8)], true, false,
+             on(UnvouchedKind::RootSeenRunning), on(UnvouchedKind::RootSeenRunning), on_unread(), on_unread()]),
+        ("no walk, member 8 left", false, vec![refused(8)], true, false, false,
             [left_8(), left_8(), left_8(), on(UnvouchedKind::HeldMembersGone), on(UnvouchedKind::RootSeenRunning),
-             on(UnvouchedKind::Earlier), on(UnvouchedKind::Earlier)]),
+             on(UnvouchedKind::Earlier), on(UnvouchedKind::Earlier), on_unread(), on_unread()]),
+        ("walk, a process unread", true, vec![], true, false, true, std::array::from_fn(|_| unread())),
+        ("walk, a process unread and the root seen running", true, vec![], true, true, true,
+            std::array::from_fn(|_| unread())),
+        ("walk, a process unread and member 8 left", true, vec![refused(8)], true, false, true,
+            std::array::from_fn(|_| on_unread())),
+        ("walk, a process unread, member 8 left and the root seen running", true, vec![refused(8)], true, true, true,
+            std::array::from_fn(|_| on_unread())),
     ];
-    for (label, walked, left_now, running, root_seen_running, wants) in facts {
+    for (label, walked, left_now, running, root_seen_running, process_unread, wants) in facts {
         for (at, want) in wants.into_iter().enumerate() {
             let got = super::next(
                 &prev_at(at),
@@ -1123,21 +1157,32 @@ fn next_is_the_one_transition_of_state_and_facts() {
                 running,
                 root_seen_running,
                 false,
+                process_unread,
             );
 
             assert_eq!(standing_of(&got), want, "{} x {label}", prev_names[at]);
         }
     }
     // A walk that killed all it found and could not read the root's exit flag: unvouched from any state,
-    // with the kind it names, nothing held.
+    // with the kind it names unless a process was met unread, nothing held.
     for (at, name) in prev_names.iter().enumerate() {
-        let got = super::next(&prev_at(at), true, vec![], false, false, true);
+        let got = super::next(&prev_at(at), true, vec![], false, false, true, false);
+        let want = if name.contains("ProcessUnread") {
+            UnvouchedKind::ProcessUnread
+        } else {
+            UnvouchedKind::ExitUnread
+        };
         assert_eq!(
             standing_of(&got),
-            Standing::Unvouched(UnvouchedKind::ExitUnread),
+            Standing::Unvouched(want),
             "{name} x the exit flag unread"
         );
     }
+}
+
+/// An identity that no process of this host is asked about: a stated member.
+fn stated_id(pid: u32) -> crate::identity::ProcessId {
+    crate::identity::ProcessId::from_parts_for_test(pid, crate::identity::Key::for_test(1))
 }
 
 /// The five outcomes of the table, fresh.
@@ -1148,7 +1193,7 @@ fn table_outcomes() -> [(&'static str, super::TreeKillOutcome); 5] {
         (
             "Ran(Err member 8)",
             TreeKillOutcome::Ran(Err(Unkilled {
-                members: vec![member_left(8).into()],
+                members: vec![refused_member(stated_id(8))],
                 root: None,
             })),
         ),
@@ -1245,6 +1290,7 @@ fn gone() -> Vec<String> {
 
 /// A tree that holds the member `pid`, which no outcome shows killed: every answer starts with it, a
 /// gone root adds nothing of its own, and the tree stays left.
+#[cfg(unix)]
 fn holding_rows(pid: u32) -> [Want; 5] {
     let held = format!("pid {pid}");
     let two = vec![held.clone(), "pid 8".to_owned()];
@@ -1258,18 +1304,25 @@ fn holding_rows(pid: u32) -> [Want; 5] {
     ]
 }
 
-/// `settle` over a tree no walk has settled, one that is killed, and one left an unread member: what
-/// each outcome answers, and the state it leaves. The held member is answered first; a gone root adds
-/// no error of its own once a walk covered the tree; a member seen running moves a killed tree to
-/// left; the state is one value, so no row can be killed and holding at once.
+/// A tree whose kill's walk met a process it could not read, and killed the rest.
+fn tree_with_a_process_unread() -> super::TreeKilled {
+    tree_left_with(member_left(7).into())
+}
+
+/// `settle` over a tree no walk has settled, one that is killed, and one whose walk met a process it
+/// could not read: what each outcome answers, and the state it leaves. A gone root adds no error of its
+/// own once a walk covered the tree; a member seen running moves a killed tree to left; the state is one
+/// value, so no row can be killed and holding at once. Over an unread process no outcome vouches: a
+/// complete walk and a gone root are both `Unassessable`, a member left is named, and the unread process
+/// is not, for its number may be another's by then.
 ///
 /// Mutants: a gone root over a covered tree adds its own error; a tree stays killed while it holds a
-/// member; an outcome skips the held member.
+/// member; a walk that ran answers `Ok` over an unread process, or vouches for the tree.
 #[skuld::test]
-fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_left_an_unread_member() {
+fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_with_a_process_unread() {
     use super::{
-        SettleOutcome::{Killed, Skipped},
-        TreeKillOutcome, TreeKilled,
+        SettleOutcome::{Killed, Skipped, Unvouched},
+        TreeKillOutcome, TreeKilled, UnvouchedKind,
     };
     let nothing = || -> AfterRow { Box::new(|_, _| {}) };
 
@@ -1306,9 +1359,143 @@ fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_left_an_unrea
             (killed, 0, nothing())
         },
     );
-    check_table("left, unread", holding_rows, || {
-        (tree_left_with(member_left(7).into()), 7, nothing())
+    let unread = || Standing::Unvouched(UnvouchedKind::ProcessUnread);
+    check_table(
+        "a process unread",
+        |_| {
+            [
+                (Err(gone()), unread()),
+                (
+                    Err(vec!["pid 8".to_owned()]),
+                    Standing::HeldOnUnvouched(vec![8], UnvouchedKind::ProcessUnread),
+                ),
+                (Err(gone()), unread()),
+                (Err(gone()), unread()),
+                // A skipped kill answers its caller by itself, and is no success.
+                (
+                    Ok(Unvouched {
+                        kind: UnvouchedKind::ProcessUnread,
+                    }),
+                    unread(),
+                ),
+            ]
+        },
+        || (tree_with_a_process_unread(), 0, nothing()),
+    );
+}
+
+/// A complete walk over a tree whose earlier walk met a process it could not read says so, once the
+/// root it left has ended too, and a gone root says besides that the tree could not be walked.
+///
+/// Mutants: a walk that left only the root answers `Ok` once the root ended; the answer is another
+/// kind's text.
+#[skuld::test]
+fn a_kill_over_a_process_unread_says_that_a_walk_met_one() {
+    use super::{TreeKillOutcome, Unkilled};
+    use crate::error::Error;
+    let root_left = || {
+        TreeKillOutcome::Ran(Err(Unkilled {
+            members: Vec::new(),
+            root: Some(Box::new(member_left(1))),
+        }))
+    };
+    let rows = [
+        ("complete walk", TreeKillOutcome::Ran(Ok(())), false),
+        ("the root left, and ended by its own kill", root_left(), false),
+        ("gone root", TreeKillOutcome::NoRoot(ROOT_PID, None), true),
+    ];
+    for (row, outcome, unwalked) in rows {
+        let killed = tree_with_a_process_unread();
+
+        let answer = killed
+            .settle_with_root(Some(&walker()), outcome.into(), true, None)
+            .answer;
+
+        let Err(Error::Unassessable { detail, .. }) = &answer else {
+            panic!("{row}: {answer:?}");
+        };
+        assert!(
+            detail.contains("met a process that it could not read"),
+            "{row}: {detail}"
+        );
+        assert_eq!(
+            detail.contains("could not be walked from its exited root"),
+            unwalked,
+            "{row}: {detail}"
+        );
+    }
+}
+
+/// A `SIGTERM` walk that met a process it could not read makes the tree unvouched for as `ProcessUnread`
+/// from any state, though it found no member to hold. A listing incomplete only for the root's exit does
+/// not, and a second, complete listing of the same call does not vouch for the tree again.
+///
+/// Mutants: a listing with no members returns early; any incomplete listing names the kind; the later
+/// token vouches.
+#[skuld::test]
+fn a_listing_with_a_process_unread_unvouches_the_tree_for_good() {
+    use super::{TreeKillOutcome, TreeKilled, UnvouchedKind};
+    use crate::containment::treewalk::WalkToken;
+    let fresh = || (TreeKilled::default(), Standing::Never);
+    let settled = || {
+        let killed = TreeKilled::default();
+        killed
+            .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
+            .answer
+            .expect("a complete kill");
+        (killed, Standing::Killed)
+    };
+    type Enter<'a> = &'a dyn Fn() -> (TreeKilled, Standing);
+    let states: [(&str, Enter<'_>); 2] = [("never", &fresh), ("killed", &settled)];
+    for (state, enter) in states {
+        let call = WalkToken::new();
+        let (exiting, before) = enter();
+        let walk = exiting.hold(listing_of_an_exiting_root(Vec::new()), Some(&call));
+        assert!(walk.is_none(), "{state}: an incomplete listing has no token");
+        assert_eq!(
+            standing(&exiting),
+            before,
+            "{state}: the root's exit alone is no process unread"
+        );
+
+        let (killed, _) = enter();
+        let walk = killed.hold(unread_listing(), Some(&call));
+        assert!(walk.is_none(), "{state}: an incomplete listing has no token");
+        let unread = || Standing::Unvouched(UnvouchedKind::ProcessUnread);
+        assert_eq!(standing(&killed), unread(), "{state}");
+
+        let later = killed.hold(whole_listing(Vec::new()), Some(&call));
+        assert!(later.is_some(), "{state}: the later listing is complete");
+        killed
+            .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, later))
+            .answer
+            .expect_err("a later listing does not vouch for what an earlier walk could not read");
+        assert_eq!(standing(&killed), unread(), "{state}: after the call's sweep");
+    }
+}
+
+/// A `SIGTERM` walk that overlaps a kill of the tree may record what it met before or after the kill
+/// settles: the state is the same.
+///
+/// Mutant: the settlement of a complete walk writes `Killed` over a process unread.
+#[skuld::test]
+fn a_listing_with_a_process_unread_leaves_one_state_before_or_after_a_kill_settles() {
+    use super::{TreeKillOutcome, TreeKilled, UnvouchedKind};
+    let [before, after] = [true, false].map(|held_first| {
+        let killed = TreeKilled::default();
+        if held_first {
+            killed.hold(unread_listing(), None);
+        }
+        // Its answer is the call's own: only a listing held before it is told to it.
+        let answer = killed.settle(Some(&walker()), TreeKillOutcome::Ran(Ok(()))).answer;
+        assert_eq!(answer.is_err(), held_first, "{answer:?}");
+        if !held_first {
+            killed.hold(unread_listing(), None);
+        }
+        standing(&killed)
     });
+    assert_eq!(before, Standing::Unvouched(UnvouchedKind::ProcessUnread));
+    assert_eq!(after, before);
 }
 
 /// A member whose kill by identity succeeds is gone after any outcome: each row asserts that
@@ -1473,14 +1660,14 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
         .settle(
             Some(&non_walk()),
             TreeKillOutcome::Ran(Err(Unkilled {
-                members: vec![member_left(8).into()],
+                members: vec![unnamed_left().into()],
                 root: None,
             })),
         )
         .answer
         .expect_err("a member was left");
 
-    assert_eq!(pid_left(first_left(&left)), 8);
+    assert!(matches!(left, crate::error::Error::Containment { .. }), "{left:?}");
     assert_eq!(standing(&killed), Standing::Unvouched(UnvouchedKind::Earlier));
 
     // The same for a skipped kill whose sweep of the holders left a member.
@@ -1489,7 +1676,7 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
         .answer
         .expect("a complete kill");
     assert_eq!(standing(&killed), Standing::Killed);
-    let skipped_with_a_member = || skipped_kill("walk", Some(Err(member_left(9))));
+    let skipped_with_a_member = || skipped_kill("walk", Some(Err(unnamed_left())));
     killed
         .settle(Some(&non_walk()), skipped_with_a_member())
         .answer
@@ -1553,43 +1740,53 @@ fn pid_left(error: &crate::error::Error) -> u32 {
     }
 }
 
-/// A member whose identity was never read stays left: a later kill whose walk finds nothing does not
-/// settle the tree as killed, but answers with the same member and marks nothing. Once a later kill
-/// names it itself, it is not repeated.
+/// A member no kill reaches stays left: a later kill whose walk finds nothing tries it by its identity,
+/// answers with it and marks nothing. A later kill whose own walk read it and left it does not try it
+/// again, nor name it twice.
 ///
 /// Mutants: a later walk that finds less settles the tree as killed; the member is forgotten after
-/// one report; the member is reported twice when the walk names it again.
+/// one report; the member is tried and reported again when the walk left it itself.
 #[skuld::test]
-fn a_member_whose_identity_was_never_read_is_reported_again_until_a_kill_shows_it_killed() {
+fn a_member_no_kill_reaches_is_left_until_a_kill_shows_it_killed() {
     use super::{TreeKillOutcome, TreeKilled, Unkilled};
+    // One kill: a third settlement that tried the member again would name it twice, or have no row for it.
+    let (walker, id) = walker_and_unreachable_member(1);
     let killed = TreeKilled::default();
-    let left = |pids: &[u32]| {
+    let left = |ids: &[crate::identity::ProcessId]| {
         TreeKillOutcome::Ran(Err(Unkilled {
-            members: pids.iter().map(|pid| member_left(*pid).into()).collect(),
+            members: ids.iter().copied().map(refused_member).collect(),
             root: None,
         }))
     };
 
     let first = killed
-        .settle(Some(&walker()), left(&[7]))
+        .settle(Some(&walker), left(&[id]))
         .answer
         .expect_err("a member was left");
-    assert_eq!(pid_left(first_left(&first)), 7);
+    assert_eq!(pid_left(first_left(&first)), id.pid());
 
     let later = killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
+        .settle(Some(&walker), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect_err("a walk that finds nothing does not show the member killed");
-    assert_eq!(later.left_members().into_iter().map(pid_left).collect::<Vec<_>>(), [7]);
+    assert_eq!(
+        later.left_members().into_iter().map(pid_left).collect::<Vec<_>>(),
+        [id.pid()]
+    );
     assert!(!killed.is_set());
 
     let named_again = killed
-        .settle(Some(&walker()), left(&[7, 8]))
+        .settle_with_root(
+            Some(&walker),
+            super::KillReport::from(left(&[id, stated_id(8)])).handling(vec![id, stated_id(8)]),
+            false,
+            None,
+        )
         .answer
         .expect_err("two members are left");
     assert_eq!(
         named_again.left_members().into_iter().map(pid_left).collect::<Vec<_>>(),
-        [7, 8]
+        [id.pid(), 8]
     );
 }
 
@@ -1606,12 +1803,13 @@ fn a_held_member_is_answered_first_whatever_the_next_kill_found() {
         ("Skipped", &skipped),
     ];
     for (label, outcome) in outcomes {
+        let (walker, id) = walker_and_unreachable_member(1);
         let killed = TreeKilled::default();
         killed
             .settle(
-                Some(&walker()),
+                Some(&walker),
                 TreeKillOutcome::Ran(Err(Unkilled {
-                    members: vec![member_left(7).into()],
+                    members: vec![refused_member(id)],
                     root: None,
                 })),
             )
@@ -1619,11 +1817,11 @@ fn a_held_member_is_answered_first_whatever_the_next_kill_found() {
             .expect_err("a member was left");
 
         let again = killed
-            .settle(Some(&walker()), outcome())
+            .settle(Some(&walker), outcome())
             .answer
             .expect_err("the member is not shown killed");
 
-        assert_eq!(pid_left(first_left(&again)), 7, "{label}: {again}");
+        assert_eq!(pid_left(first_left(&again)), id.pid(), "{label}: {again}");
         assert!(!killed.is_set(), "{label}");
     }
 }
@@ -1634,17 +1832,18 @@ fn a_held_member_is_answered_first_whatever_the_next_kill_found() {
 #[skuld::test]
 fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
     use super::{SettleOutcome, TreeKillOutcome, TreeKilled, Unkilled};
+    let (unreaching, id) = walker_and_unreachable_member(1);
     let killed = TreeKilled::default();
     killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
+        .settle(Some(&unreaching), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a complete kill");
     assert!(killed.is_set());
     killed
         .settle(
-            Some(&walker()),
+            Some(&unreaching),
             TreeKillOutcome::Ran(Err(Unkilled {
-                members: vec![member_left(7).into()],
+                members: vec![refused_member(id)],
                 root: None,
             })),
         )
@@ -1652,10 +1851,10 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
         .expect_err("a later kill left a member");
 
     let again = killed
-        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
+        .settle(Some(&unreaching), TreeKillOutcome::NoRoot(ROOT_PID, None))
         .answer
         .expect_err("the member is not shown killed");
-    assert_eq!(pid_left(first_left(&again)), 7, "{again}");
+    assert_eq!(pid_left(first_left(&again)), id.pid(), "{again}");
 
     let nothing_held = TreeKilled::default();
     nothing_held
@@ -1687,7 +1886,6 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
 #[skuld::test]
 fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root_looks_exited() {
     use crate::containment::fake::FakeContains;
-    use crate::containment::treewalk::Listing;
     use crate::containment::Containment;
     use crate::error::Error;
     use crate::os_process::fake::Answer;
@@ -1703,13 +1901,7 @@ fn a_child_kill_tree_over_an_unwalked_walk_keeps_the_held_member_unless_its_root
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let root = root_looking([looks; 4]);
         let child = child_with(&root, fake.unwalked().killing_again([id]));
-        child.tree.hold_walked(
-            Listing {
-                members: vec![id],
-                complete: true,
-            },
-            None,
-        );
+        child.tree.hold_walked(whole_listing(vec![id]), None);
 
         let swept = child.kill_tree_after("kill_tree", None, None);
 
@@ -1836,10 +2028,10 @@ fn members_a_cooperative_walk_reached_are_killed_by_identity_when_the_root_is_go
     let killed = TreeKilled::default();
     let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
 
-    killed.hold(Vec::new(), true, None);
+    killed.hold(whole_listing(Vec::new()), None);
     assert_eq!(standing(&killed), Standing::Never);
-    killed.hold(vec![id], true, None);
-    killed.hold(vec![id], true, None);
+    killed.hold(whole_listing(vec![id]), None);
+    killed.hold(whole_listing(vec![id]), None);
     assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]));
 
     let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None));
@@ -1878,7 +2070,7 @@ fn a_held_member_the_calls_own_kill_handled_is_not_killed_again() {
             tree_left_with(refused_member(id))
         } else {
             let killed = TreeKilled::default();
-            killed.hold(vec![id], true, None);
+            killed.hold(whole_listing(vec![id]), None);
             killed
         };
 
@@ -1915,7 +2107,7 @@ fn a_held_member_is_not_taken_for_a_handled_process_with_its_pid() {
     let id = member.id().expect(crate::test_child::IDENTITY_READ);
     let namesake = crate::identity::ProcessId::from_parts_for_test(id.pid(), crate::identity::Key::for_test(1));
     let killed = TreeKilled::default();
-    killed.hold(vec![id], true, None);
+    killed.hold(whole_listing(vec![id]), None);
 
     let settled = killed.settle_for_kill_tree(
         Some(&walker()),
@@ -1959,7 +2151,7 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
             )
             .answer
             .expect_err("a member was left");
-        killed.hold(vec![termed_id], true, None);
+        killed.hold(whole_listing(vec![termed_id]), None);
         let held = Standing::Left(vec![refused_id.pid(), termed_id.pid()]);
         assert_eq!(standing(&killed), held);
 
@@ -1990,7 +2182,6 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
 #[skuld::test]
 fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follows() {
     use crate::containment::fake::FakeContains;
-    use crate::containment::treewalk::Listing;
     use crate::containment::{Call, Containment, KillTree};
     use crate::signal::Sig;
     use crate::test_child::over_fake::{child_with, live_member, root_looking};
@@ -1999,13 +2190,7 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
         let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
         let root = root_looking([]);
         let child = child_with(&root, fake.unwalked().killing_again([id]));
-        child.tree.hold_walked(
-            Listing {
-                members: vec![id],
-                complete: true,
-            },
-            None,
-        );
+        child.tree.hold_walked(whole_listing(vec![id]), None);
 
         let held = child.proc.hold(child.pid());
         let killed = child.tree.kill(
@@ -2038,9 +2223,8 @@ fn a_tree_kill_over_a_walk_not_made_kills_the_root_only_in_a_call_no_walk_follow
 
 /// A settlement of a walk not made that a `Child` keeps for a walk from its running root kills
 /// nothing, and still answers every member an earlier kill could not kill beside the walk's own
-/// `Unassessable`: the one whose identity was read and that still runs, and the one never read. A
-/// refused member that is gone is not named, and a member only a `SIGTERM` walk reached was refused by
-/// nothing. The state is left as it was.
+/// `Unassessable`: the one that still runs. A refused member that is gone is not named, and a member only
+/// a `SIGTERM` walk reached was refused by nothing. The state is left as it was.
 ///
 /// Mutants: the answer is the walk's error alone; a refused member that is gone is named; a `Termed`
 /// one is named; a member is killed.
@@ -2056,23 +2240,18 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
     let (refused, refused_stdin, refused_id) = alive_member();
     let (termed, termed_stdin, termed_id) = alive_member();
     let (gone, gone_stdin, gone_id) = alive_member();
-    let never_read = u32::MAX - 1;
     let killed = TreeKilled::default();
     killed
         .settle(
             Some(&walker()),
             TreeKillOutcome::Ran(Err(Unkilled {
-                members: vec![
-                    refused_member(refused_id),
-                    member_left(never_read).into(),
-                    refused_member(gone_id),
-                ],
+                members: vec![refused_member(refused_id), refused_member(gone_id)],
                 root: None,
             })),
         )
         .answer
         .expect_err("the members were left");
-    killed.hold(vec![termed_id], true, None);
+    killed.hold(whole_listing(vec![termed_id]), None);
     drop(gone_stdin);
     gone.wait().expect("the member exits on its own and is reaped");
     let held = standing(&killed);
@@ -2088,7 +2267,7 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
     let error = settled.answer.expect_err("a walk not made");
     assert_eq!(
         members_of(&error).iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
-        [refused_id.pid(), never_read],
+        [refused_id.pid()],
         "{error}"
     );
     assert!(
@@ -2210,8 +2389,8 @@ fn a_kept_settlement_names_a_refused_member_its_walkers_kernel_shows_running() {
 
 /// A call whose own complete `SIGTERM` walk reached the held members stands on it when the root has
 /// exited: every one gone or killed leaves the tree vouched for and the answer `Ok`; a walk that found
-/// nothing is an empty listing. A member another call's walk reached, a walk that could not read every
-/// candidate (it still holds and kills what it reached), and a gone root with no call do not vouch.
+/// nothing is an empty listing. A member another call's walk reached, a walk from a root whose exit had
+/// begun (it still holds and kills what it reached), and a gone root with no call do not vouch.
 ///
 /// Mutants: the token is ignored; a member held by another call is vouched; an empty walk is none; an
 /// incomplete walk vouches or does not hold its members.
@@ -2224,7 +2403,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     // An empty complete walk over a tree never settled.
     let killed = TreeKilled::default();
     let call = WalkToken::new();
-    let walk = killed.hold(Vec::new(), true, Some(&call));
+    let walk = killed.hold(whole_listing(Vec::new()), Some(&call));
     killed
         .settle(Some(&walker()), gone_root(walk))
         .answer
@@ -2242,7 +2421,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let (named, named_stdin) = crate::test_child::held_uncontained_blocker(false);
     let named_id = named.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
-    let walk = killed.hold(vec![named_id], true, Some(&call));
+    let walk = killed.hold(whole_listing(vec![named_id]), Some(&call));
     let settled = killed.settle(Some(&walker()), gone_root(walk));
     settled.answer.expect("every member the walk reached is killed");
     assert_eq!(settled.killed_again, vec![named_id]);
@@ -2252,7 +2431,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let (other, other_stdin) = crate::test_child::held_uncontained_blocker(false);
     let other_id = other.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
-    killed.hold(vec![other_id], true, Some(&WalkToken::new()));
+    killed.hold(whole_listing(vec![other_id]), Some(&WalkToken::new()));
     let settled = killed.settle(Some(&walker()), gone_root(Some(call.clone())));
     settled.answer.expect_err("the held member is another call's");
     assert_eq!(settled.killed_again, vec![other_id]);
@@ -2265,7 +2444,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let (partial, partial_stdin) = crate::test_child::held_uncontained_blocker(false);
     let partial_id = partial.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
-    let walk = killed.hold(vec![partial_id], false, Some(&call));
+    let walk = killed.hold(listing_of_an_exiting_root(vec![partial_id]), Some(&call));
     assert!(walk.is_none(), "an incomplete walk has no token to vouch with");
     assert_eq!(standing(&killed), Standing::Left(vec![partial_id.pid()]));
     let settled = killed.settle(Some(&walker()), gone_root(walk));
@@ -2280,13 +2459,13 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     crate::test_child::assert_killed("the incomplete walk's member", partial.wait().expect("reap the member"));
 }
 
-/// The call stands on its walk only when every held member is one that walk reached: one member of the
-/// call's own walk held beside a tokenless walk's, another call's, a refused kill's leftover whose
-/// identity was read (`Resolved`) or one never read (`Unread`) is not vouched. Each member that can be
-/// killed is, by identity, and the answer is the held members' own.
+/// The call stands on its walk only when every held member is one that walk reached, and no walk of the
+/// handle met a process it could not read: one member of the call's own walk held beside a tokenless
+/// walk's, another call's or a refused kill's leftover (`Resolved`), or over a process unread, is not
+/// vouched. Each held member is killed by identity, and the answer is `Unassessable`.
 ///
-/// Mutants: the vouching asks for any held member of the call's, not all; a `Resolved` or an `Unread`
-/// member counts as the call's own.
+/// Mutants: the vouching asks for any held member of the call's, not all; a `Resolved` member counts as
+/// the call's own; a process an earlier kill could not read is forgotten.
 #[skuld::test]
 fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
     use super::{TreeKillOutcome, TreeKilled, Unkilled, UnvouchedKind};
@@ -2312,12 +2491,12 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
                 .expect_err("a member was left")
         };
         match other {
-            "tokenless" => _ = killed.hold(vec![second_id], true, None),
-            "another call's" => _ = killed.hold(vec![second_id], true, Some(&WalkToken::new())),
+            "tokenless" => _ = killed.hold(whole_listing(vec![second_id]), None),
+            "another call's" => _ = killed.hold(whole_listing(vec![second_id]), Some(&WalkToken::new())),
             "resolved" => _ = left(refused_member(second_id)),
             _ => _ = left(member_left(8).into()),
         }
-        let walk = killed.hold(vec![own_id], true, Some(&call));
+        let walk = killed.hold(whole_listing(vec![own_id]), Some(&call));
         assert!(walk.is_some(), "{other}: the call's walk is complete");
 
         let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk));
@@ -2328,14 +2507,17 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
             settled.killed_again.contains(&own_id),
             "{other}: the call's member is killed"
         );
+        assert!(
+            matches!(answer, crate::error::Error::Unassessable { .. }),
+            "{other}: {answer}"
+        );
         if other == "unread" {
-            assert_eq!(pid_left(first_left(&answer)), 8, "{other}");
-            assert_eq!(standing(&killed), Standing::Left(vec![8]), "{other}");
-        } else {
-            assert!(
-                matches!(answer, crate::error::Error::Unassessable { .. }),
-                "{other}: {answer}"
+            assert_eq!(
+                standing(&killed),
+                Standing::Unvouched(UnvouchedKind::ProcessUnread),
+                "{other}"
             );
+        } else {
             assert_eq!(
                 standing(&killed),
                 Standing::Unvouched(UnvouchedKind::HeldMembersGone),
@@ -2355,7 +2537,7 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
         crate::test_child::assert_killed("the call's member", own.wait().expect("reap the member"));
         let status = second.wait().expect("reap the member");
         if other == "unread" {
-            // Never held (the row's unread member is the number 8): it only exits on the EOF.
+            // Never held (the row's process unread is not it): it only exits on the EOF.
             assert!(status.success(), "{status:?}");
         } else {
             crate::test_child::assert_killed("the other member", status);
@@ -2386,12 +2568,12 @@ fn holding_a_member_again_retags_it_only_with_a_calls_token_and_keeps_a_resolved
         let killed = TreeKilled::default();
         let walk = match label {
             "tokenless, then the call's" => {
-                killed.hold(vec![id], true, None);
-                killed.hold(vec![id], true, Some(&call))
+                killed.hold(whole_listing(vec![id]), None);
+                killed.hold(whole_listing(vec![id]), Some(&call))
             }
             "the call's, then tokenless" => {
-                let walk = killed.hold(vec![id], true, Some(&call));
-                killed.hold(vec![id], true, None);
+                let walk = killed.hold(whole_listing(vec![id]), Some(&call));
+                killed.hold(whole_listing(vec![id]), None);
                 walk
             }
             _ => {
@@ -2405,7 +2587,7 @@ fn holding_a_member_again_retags_it_only_with_a_calls_token_and_keeps_a_resolved
                     )
                     .answer
                     .expect_err("a member was left");
-                killed.hold(vec![id], true, Some(&call))
+                killed.hold(whole_listing(vec![id]), Some(&call))
             }
         };
         assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]), "{label}: held once");
@@ -2459,7 +2641,7 @@ fn a_walk_on_an_unvouched_tree_holds_its_members_and_keeps_the_kind() {
     let killed = tree_that_saw_the_root_running();
     let call = WalkToken::new();
 
-    let walk = killed.hold(vec![id], true, Some(&call));
+    let walk = killed.hold(whole_listing(vec![id]), Some(&call));
 
     assert_eq!(
         standing(&killed),
@@ -2475,8 +2657,8 @@ fn a_walk_on_an_unvouched_tree_holds_its_members_and_keeps_the_kind() {
 
 /// A walk that finds live members on a killed tree has seen it run on: the tree is not killed
 /// (`is_set`) while it holds them, and only the call's own complete walk, through its sweep, vouches
-/// for it again. A walk that could not read every candidate, or a `terminate_tree` with no sweep token,
-/// held its members to be killed by identity, but its sweep answers `Unassessable`, never `Ok`.
+/// for it again. A walk from a root whose exit had begun, or a `terminate_tree` with no sweep token, held
+/// its members to be killed by identity, but its sweep answers `Unassessable`, never `Ok`.
 ///
 /// Mutants: a killed tree stays killed under held members; an incomplete walk or a tokenless hold
 /// vouches over a killed tree.
@@ -2500,7 +2682,12 @@ fn a_walk_that_finds_members_on_a_killed_tree_unvouches_it_until_its_own_complet
         assert!(killed.is_set(), "{label}");
         let call = WalkToken::new();
 
-        let walk = killed.hold(vec![id], complete, with_call.then_some(&call));
+        let listing = if complete {
+            whole_listing(vec![id])
+        } else {
+            listing_of_an_exiting_root(vec![id])
+        };
+        let walk = killed.hold(listing, with_call.then_some(&call));
 
         assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]), "{label}");
         assert!(!killed.is_set(), "{label}: a tree seen running on is not killed");
@@ -2541,7 +2728,7 @@ fn a_held_member_that_refuses_its_kill_and_then_exits_leaves_the_unvouched_kind_
     let (child, stdin) = crate::test_privilege::spawn_setuid_blocker();
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let killed = tree_that_saw_the_root_running();
-    let walk = killed.hold(vec![id], true, Some(&WalkToken::new()));
+    let walk = killed.hold(whole_listing(vec![id]), Some(&WalkToken::new()));
 
     killed
         .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk))
@@ -2575,10 +2762,10 @@ fn held_members_are_told_apart_by_identity_not_pid() {
     let reused = first.with_other_value();
     assert_eq!((first.pid(), first == reused), (reused.pid(), false));
     let killed = TreeKilled::default();
-    killed.hold(vec![first], true, None);
-    killed.hold(vec![first], true, None);
+    killed.hold(whole_listing(vec![first]), None);
+    killed.hold(whole_listing(vec![first]), None);
     assert_eq!(standing(&killed), Standing::Left(vec![first.pid()]));
-    killed.hold(vec![reused], true, None);
+    killed.hold(whole_listing(vec![reused]), None);
     assert_eq!(standing(&killed), Standing::Left(vec![first.pid(), reused.pid()]));
 }
 
@@ -2645,21 +2832,15 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
     // Held members that the settlement found gone.
     let (held_gone, _) = skipping(None);
     let id = crate::identity::ProcessId::from_parts_for_test(8, crate::identity::Key::for_test(1));
-    held_gone.hold_walked(
-        crate::containment::treewalk::Listing {
-            members: vec![id],
-            complete: true,
-        },
-        None,
-    );
+    held_gone.hold_walked(whole_listing(vec![id]), None);
     let warn = warned(&held_gone);
     assert!(warn.contains("could not be vouched for"), "{warn}");
     assert!(warn.contains("skipped the kill"), "{warn}");
     assert!(warn.contains("are gone"), "{warn}");
     assert!(!warn.contains("no longer tracked"), "{warn}");
 
-    // Something left running that no settlement knows more of: a member with no identity.
-    let (earlier, answer) = skipping(Some((left(vec![member_left(8).into()], None), true)));
+    // Something left running that no settlement knows more of: an error that names no member.
+    let (earlier, answer) = skipping(Some((left(vec![unnamed_left().into()], None), true)));
     answer.expect("settled").expect_err("a member is running");
     let warn = warned(&earlier);
     assert!(warn.contains("could not be vouched for"), "{warn}");
@@ -2667,6 +2848,16 @@ fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
     assert!(warn.contains("left something running that it could not name"), "{warn}");
     assert!(!warn.contains("earlier kill"), "{warn}");
     assert!(!warn.contains("members"), "{warn}");
+
+    // A `SIGTERM` walk that met a process it could not read: true of the tree whatever the drop did.
+    let (process_unread, _) = skipping(None);
+    process_unread.hold_walked(unread_listing(), None);
+    for _ in 0..2 {
+        let warn = warned(&process_unread);
+        assert!(warn.contains("could not be vouched for"), "{warn}");
+        assert!(warn.contains("met a process that it could not read"), "{warn}");
+        assert!(!warn.contains("skipped the kill"), "{warn}");
+    }
 
     // A walk that saw the root running and left it, whose end the call did not see: the root was seen
     // running, whatever the kind the tree had.
@@ -2747,7 +2938,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
                     .settle(
                         Some(&non_walk()),
                         TreeKillOutcome::Ran(Err(Unkilled {
-                            members: vec![member_left(8).into()],
+                            members: vec![unnamed_left().into()],
                             root: None,
                         })),
                     )

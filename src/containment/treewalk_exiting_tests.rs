@@ -108,7 +108,7 @@ fn a_terminate_of_a_root_that_has_begun_to_exit_signals_its_members_and_lists_th
     };
     assert_eq!(listing.members, [descendant]);
     assert!(
-        !listing.complete,
+        !listing.complete() && !listing.unread,
         "the exit's reparenting may have taken members out of the walk"
     );
     assert_both_signalled("terminate", child, libc::SIGTERM);
@@ -190,7 +190,7 @@ fn a_terminate_whose_exit_flag_cannot_be_read_signals_its_members_and_lists_them
         };
         assert_eq!(listing.members, [descendant]);
         assert!(
-            !listing.complete,
+            !listing.complete() && !listing.unread,
             "a listing with an unread flag cannot vouch for the tree"
         );
         assert_both_signalled("terminate", child, signo);
@@ -231,6 +231,31 @@ fn a_walk_with_no_member_whose_exit_flag_cannot_be_read_sends_nothing() {
         ),
         "nothing is sent"
     );
+    release(child);
+}
+
+/// The same over a candidate that could not be read: nothing is sent, and the listing says that the walk
+/// met a process it could not read, so a later kill through the handle, which can read the flag, does not
+/// vouch for the tree.
+///
+/// Mutant: a walk that sends nothing hands on no listing.
+#[skuld::test]
+fn a_terminate_that_sends_nothing_for_an_unread_flag_tells_of_a_process_it_could_not_read() {
+    let (child, root, descendant) = live_member_with_descendant();
+    let kernel = flag_unreadable(root).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE));
+
+    let walked = super::terminate(
+        &kernel,
+        root,
+        &super::ByIdentity::new(&kernel, root),
+        crate::containment::TreeStop::default(),
+    );
+
+    let (super::SendAnswer::NotSent(crate::error::Error::Unassessable { .. }, _), Some(listing)) = walked else {
+        panic!("nothing is sent, and what the walk met is told: {walked:?}");
+    };
+    assert_eq!(listing.members, []);
+    assert!(listing.unread && !listing.root_ran, "{listing:?}");
     release(child);
 }
 
