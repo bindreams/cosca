@@ -548,6 +548,19 @@ struct Locked {
     killing: bool,
 }
 
+/// A graceful shutdown of the tree while it walks and sweeps. However it ends, a dropped async call included,
+/// it leaves the calls whose lists name the tree ([`TreeState::listed`]).
+pub(crate) struct ShutdownCall<'a>(
+    pub(crate) &'a TreeKilled,
+    pub(crate) crate::containment::treewalk::WalkToken,
+);
+
+impl Drop for ShutdownCall<'_> {
+    fn drop(&mut self) {
+        self.0.lock().state.listed.retain(|call| *call != self.1);
+    }
+}
+
 /// How a kill of the tree may go ([`TreeKilled::claim`]).
 pub(crate) enum KillClaim<'a> {
     /// The tree is killed: the kill sends nothing.

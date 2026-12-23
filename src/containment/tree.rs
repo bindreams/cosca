@@ -2,7 +2,9 @@
 //! mechanism, with where that tree stands after the kills that settled it. Everything the child does to
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
-use crate::containment::dispatch::{Keeping, KillClaim, KillReport, Settled, TreeKillOutcome, TreeKilled, TreeStatus};
+use crate::containment::dispatch::{
+    Keeping, KillClaim, KillReport, Settled, ShutdownCall, TreeKillOutcome, TreeKilled, TreeStatus,
+};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
 use crate::containment::mechanism::Release;
@@ -432,6 +434,11 @@ impl Tree {
             self.killed.record_process_unread();
         }
         Ok(members)
+    }
+
+    /// A graceful shutdown of this tree, which its walks are held under until it drops.
+    pub(crate) fn shutdown_call(&self) -> ShutdownCall<'_> {
+        ShutdownCall(&self.killed, WalkToken::new())
     }
 
     /// Keeps what a cooperative walk of `call` saw: a listing is held ([`TreeKilled::hold`]).

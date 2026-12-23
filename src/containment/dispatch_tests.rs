@@ -2835,6 +2835,26 @@ fn two_calls_whose_walks_listed_the_same_members_both_vouch_for_the_tree() {
     assert_eq!(standing(&killed), Standing::Killed);
 }
 
+/// A graceful shutdown that ends without vouching for the tree is remembered no longer than it runs, and
+/// takes no other call with it.
+///
+/// Mutants: the end of a call leaves it in the list; it empties the list.
+#[skuld::test]
+fn a_graceful_shutdown_leaves_the_calls_that_listed_the_tree_when_it_ends() {
+    use super::{ShutdownCall, TreeKilled};
+    use crate::containment::treewalk::WalkToken;
+    let killed = TreeKilled::default();
+    let [runs, ends] = [(); 2].map(|()| ShutdownCall(&killed, WalkToken::new()));
+    for call in [&runs, &ends] {
+        killed.hold(whole_listing(Vec::new()), Some(&call.1));
+    }
+    assert_eq!(killed.lock().state.listed, [runs.1.clone(), ends.1.clone()]);
+
+    drop(ends);
+
+    assert_eq!(killed.lock().state.listed, std::slice::from_ref(&runs.1));
+}
+
 /// What a call's own walk listed stops naming the whole tree once the tree is known to have a process
 /// outside the list: the call's sweep is an error, though another kill settled every member by then.
 ///

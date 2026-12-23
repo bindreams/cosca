@@ -308,18 +308,20 @@ pub(crate) async fn shutdown_tree<W: Waits>(
     // what the sweep may say was sent before it.
     // `graced`: the signal went out (or may have), so the grace is waited; a freeze that fell short sent
     // nothing, and the sweep follows at once.
-    let walks = WalkToken::new();
-    let (term, earlier, graced) = match signal_tree_cooperatively(&*w, &walks, grace, deadline).await {
+    let shutdown = w.child().tree.shutdown_call();
+    let (term, earlier, graced) = match signal_tree_cooperatively(&*w, &shutdown.1, grace, deadline).await {
         SignalTreeCooperativelyOutcome::Sent { result, earlier } => (result, earlier, true),
         SignalTreeCooperativelyOutcome::Unfrozen(e) => (Err(e), None, false),
         SignalTreeCooperativelyOutcome::End(e) => return Err(e),
         #[cfg(target_os = "linux")]
         SignalTreeCooperativelyOutcome::RootThroughPidfd(skip, started, sig, acted) => {
+            drop(shutdown);
             let ended = root_through_pidfd(w, &skip, started, sig, grace, deadline).await;
             return Err(ended_with(w, ended, acted));
         }
         #[cfg(unix)]
         SignalTreeCooperativelyOutcome::HoldersOnly(skip, sig, acted) => {
+            drop(shutdown);
             let ended = holders_only(w, skip, sig, grace, deadline).await;
             return Err(ended_with(w, ended, acted));
         }
@@ -370,9 +372,9 @@ pub(crate) async fn shutdown_tree<W: Waits>(
         let sweep_result = match take_forced_sweep() {
             Some(failure) => Err(failure),
             None => {
-                let swept = w
-                    .child()
-                    .kill_tree_after("graceful_shutdown_tree", earlier.as_deref(), Some(&walks), seen);
+                let swept =
+                    w.child()
+                        .kill_tree_after("graceful_shutdown_tree", earlier.as_deref(), Some(&shutdown.1), seen);
                 w.sweep(swept, deadline).await
             }
         };
@@ -388,6 +390,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
             ));
         }
     }
+    drop(shutdown);
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::BeforeReap);
     // The reap waits for the root only where the grace saw it exit, or the tree's record says it ended: the drain
