@@ -81,7 +81,7 @@ fn an_already_elevated_raw_executable_is_refused() {
 fn an_elevated_search_programs_relative_cwd_is_passed_through() {
     let mut c = argv0_tool(Some("sub"));
     let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
-    assert_eq!(rw.derived.cwd(), Some(Path::new("sub")));
+    assert_eq!(rw.derived.get_current_dir(), Some(Path::new("sub")));
 }
 
 /// pkexec has no `--`, so a program starting with `-` would be read as an option: it is refused
@@ -135,8 +135,11 @@ fn pkexec_is_launched_through_the_pinned_descriptor() {
         derived_argv(&rw)
     );
     assert_eq!(
-        derived.executable_path(),
-        Some(Path::new(&format!("/proc/self/fd/{}", pin.as_raw_fd())))
+        derived.get_executable(),
+        Some(&crate::command::ExecutableSpec::Exact(PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            pin.as_raw_fd()
+        ))))
     );
     assert_eq!(derived_argv(&rw)[0], OsString::from("/usr/bin/pkexec"));
     // An exec failure is judged on the file exec'd, not on the canonical path.
@@ -222,7 +225,7 @@ fn an_elevated_argv0_program_is_passed_as_written() {
         [OsString::from("--"), "tool".into(), "-x".into()],
         "{a:?}"
     );
-    assert_eq!(rw.derived.cwd(), Some(Path::new("/work")));
+    assert_eq!(rw.derived.get_current_dir(), Some(Path::new("/work")));
 }
 
 /// An already-root caller's program runs in `current_dir`, as an unelevated one does.
@@ -232,5 +235,5 @@ fn an_elevated_argv0_program_is_passed_as_written() {
 fn an_already_elevated_program_runs_in_the_current_dir() {
     let mut c = argv0_tool(Some("/work"));
     let rw = rewrite_on(&mut c, &elevated_sudo_host()).expect("rewrite");
-    assert_eq!(rw.derived.cwd(), Some(Path::new("/work")));
+    assert_eq!(rw.derived.get_current_dir(), Some(Path::new("/work")));
 }

@@ -125,13 +125,22 @@ fn verbatim_dot_or_empty_name_is_refused() {
         r"\\?\C:\.",
         r"\\?\C:\a\.",
         r"\\?\C:\a\\b",
-        r"\\?\C:\\",
+        r"\\?\C:\\\",
+        r"\\?\C:\\\x",
+        r"\\?\C:\\.",
+        r"\\?\C:\\x\\y",
         r"\\?\.\x",
         r"\\?\..\x",
         r"\\?\.",
-        r"\\?\\x",
+        r"\\?\\\x",
         r"\\?\\",
+        r"\\?\\\",
+        r"\\?\\.\x",
         r"\\?\x\..",
+        r"\\?\Volume{0}\\\x",
+        r"\\?\Volume{0}\\a\\x",
+        r"\\?\GLOBALROOT\Device\X\\a\\x",
+        r"\\?\Volume{0}\\.\x",
         r"\\?\UNC\s\\h",
         r"\\?\UNC\s\\",
         r"\\?\UNC\s\h\..",
@@ -156,6 +165,32 @@ fn verbatim_dot_or_empty_name_is_refused() {
     }
 }
 
+/// One empty name right after the prefix, or right after a drive's root, is admitted, and in a device path
+/// one after the device name: a file opens through it at a local volume's root
+/// (`one_empty_name_at_a_verbatim_root_opens_the_file`). The one before a device name, `UNC` or a drive is
+/// dropped with the prefix; the other one stays.
+///
+/// Mutants: the parse refuses either; a device path has its one empty name only right after its first name.
+#[skuld::test]
+fn one_empty_name_at_a_verbatim_root_is_admitted() {
+    for (input, plain) in [
+        (r"\\?\C:\\", r"C:\\"),
+        (r"\\?\C:\\a\x", r"C:\\a\x"),
+        (r"\\?\\C:\a\x", r"C:\a\x"),
+        (r"\\?\\C:\\a\x", r"C:\\a\x"),
+        (r"\\?\\UNC\s\h\x", r"\\s\h\x"),
+        (r"\\?\\x", r"\\.\x"),
+        (r"\\?\Volume{0}\\a\x", r"\\.\Volume{0}\\a\x"),
+        (r"\\?\\Volume{0}\\a\x", r"\\.\Volume{0}\\a\x"),
+        (r"\\?\Volume{0}\\a\", r"\\.\Volume{0}\\a\"),
+        (r"\\?\GLOBAL\C:\\a\x", r"\\.\GLOBAL\C:\\a\x"),
+        (r"\\?\GLOBALROOT\Device\X\\a\x", r"\\.\GLOBALROOT\Device\X\\a\x"),
+    ] {
+        let parsed = PathBuf::parse(input).unwrap_or_else(|e| panic!("{input:?} refused: {e}"));
+        assert_eq!(parsed.to_str(), Some(plain), "{input:?}");
+    }
+}
+
 /// For every small rest without `/`, `\\?\` and that rest is the plain drive path it spells, the
 /// UNC path `\\` and what follows `UNC\`, or else the device path `\\.\` and that rest. A UNC
 /// server `.` or `?` is refused, and so is a plain spelling that `lexically_normal` would change:
@@ -171,6 +206,11 @@ fn verbatim_parses_like_its_plain_spelling() {
         }
         let input = format!(r"\\?\{rest}");
         let parsed = PathBuf::parse(input.as_str());
+        // One empty name is admitted right after the prefix.
+        let rest = match rest.strip_prefix('\\') {
+            Some(tail) if !tail.is_empty() && !tail.starts_with('\\') => tail.to_owned(),
+            _ => rest,
+        };
         let want = if let Some(unc) = rest.strip_prefix(r"UNC\") {
             if matches!(unc.split('\\').next(), Some("." | "?")) {
                 assert_eq!(parsed, Err(ParseError::UnspellableUncServer), "{input:?}");
@@ -186,7 +226,14 @@ fn verbatim_parses_like_its_plain_spelling() {
                 _ => p(&format!(r"\\.\{rest}")),
             }
         };
-        if want.lexically_normal().to_str() != want.to_str() {
+        // And one right after a drive's root, or in a device path after the device name.
+        let mut judged = want.to_str().unwrap().to_owned();
+        match want.anchor() {
+            Anchor::Drive { .. } => judged = judged.replacen(r":\\", r":\", 1),
+            Anchor::Device { .. } => judged = without_one_empty_name(&judged),
+            _ => {}
+        }
+        if p(&judged).lexically_normal().to_str() != Some(judged.as_str()) {
             assert_eq!(parsed, Err(ParseError::DotOrEmptyNameInVerbatim), "{input:?}");
             continue;
         }
@@ -1586,6 +1633,16 @@ fn small_paths_up_to(max_len: usize) -> Vec<String> {
 }
 
 /// Every string of up to `max_len` letters of `alphabet`.
+/// The device path `plain` without its first empty name between two others.
+fn without_one_empty_name(plain: &str) -> String {
+    let mut names: Vec<&str> = plain[4..].split('\\').collect();
+    let inner = 1..names.len().saturating_sub(1).max(1);
+    if let Some(at) = inner.into_iter().find(|&at| names[at].is_empty()) {
+        names.remove(at);
+    }
+    format!("{}{}", &plain[..4], names.join("\\"))
+}
+
 fn paths_over(alphabet: &[&str], max_len: usize) -> Vec<String> {
     let mut all = vec![String::new()];
     let mut level = vec![String::new()];

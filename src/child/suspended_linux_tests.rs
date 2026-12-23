@@ -312,6 +312,58 @@ fn a_held_spawn_whose_attach_fails_is_not_started() {
     assert_a_failed_held_spawn_is_not_started(crate::child::spawn::fault::set_force_attach_failure);
 }
 
+/// A held spawn whose attach fails while the kill of its child is refused (as a seccomp filter refuses it,
+/// with an errno of its own) is not started: its one warn names the child it leaves, and its return closes
+/// the gate, on which the child ends by itself, unrun.
+///
+/// Mutants: the failed spawn leaves the gate open; a pidfd says its kill is refused for permission alone;
+/// a refused kill of a child that never ran is asserted against.
+#[skuld::test]
+fn a_held_spawn_whose_attach_fails_and_whose_kill_is_refused_leaves_a_child_that_ends_unrun() {
+    let own_sockets = || -> Vec<(i32, String)> {
+        descriptors_of(std::process::id() as libc::pid_t)
+            .into_iter()
+            .filter(|(_, name)| name.starts_with("socket:"))
+            .collect()
+    };
+    crate::log_capture::install();
+    let (_dir, marker) = marker();
+    let sockets_before = own_sockets();
+    let mark = crate::log_capture::mark();
+    let refused = crate::signal::seams::fail_kills_with(libc::ENOSYS);
+    crate::child::spawn::fault::set_force_attach_failure(true);
+    let spawned = touch(&marker).spawn_suspended();
+    crate::child::spawn::fault::set_force_attach_failure(false);
+    drop(refused);
+
+    let err =
+        crate::child::spawn::failure::expect_not_started(spawned.expect_err("the forced failure fails the spawn"));
+    assert!(matches!(&err, Error::Containment { .. }), "the attach's error: {err:?}");
+    let Some(crate::identity::Resolved::Found(id)) = crate::child::spawn::fault::take_captured() else {
+        panic!("the seam captured no identity of the child");
+    };
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "one warn for the failed spawn: {warns:?}");
+    let errno = std::io::Error::from_raw_os_error(libc::ENOSYS).to_string();
+    assert!(
+        warns[0].contains(&id.pid().to_string()) && warns[0].contains(&errno),
+        "the warn names the child and the refusal: {warns:?}"
+    );
+    // The gate is a socket pair. Checked before the wait, which an open gate would hold for ever.
+    assert_eq!(own_sockets(), sockets_before, "the failed spawn closed the gate");
+
+    let pid = Pid::from_raw(id.pid() as i32).expect("a positive pid");
+    let ended = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED)
+        .expect("the child is left for this process to reap")
+        .expect("a blocking waitid returns an ended child");
+    assert_eq!(
+        ended.exit_status(),
+        Some(crate::child::spawn::fork_spawn::STEP_EXIT),
+        "the child ended by itself, in its hold: {ended:?}"
+    );
+    assert!(!marker.exists(), "the program never ran");
+}
+
 /// The held spawn of `touch` with the failure `force` arms forced: not started, the child reaped, and no
 /// marker.
 #[track_caller]
@@ -359,11 +411,11 @@ fn a_resumed_childs_drop_with_kill_on_drop_off_leaves_it_running() {
     waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED).expect("reap the child");
 }
 
-/// The held `Strongest` spawn of `touch` whose placement report the spawn could not read, so its attach
-/// fails: what the spawn returned.
-fn held_spawn_of_unread_placement(marker: &Path) -> Result<SuspendedChild, Error> {
+/// The held spawn of `touch`, contained by `mode`, whose placement report the spawn could not read, so its
+/// attach fails: what the spawn returned.
+fn held_spawn_of_unread_placement(marker: &Path, mode: crate::ContainMode) -> Result<SuspendedChild, Error> {
     let mut cmd = touch(marker);
-    cmd.contain_with(crate::ContainMode::Strongest);
+    cmd.contain_with(mode);
     crate::containment::cgroup::fault::set_force_unread_report(libc::EIO);
     let spawned = cmd.spawn_suspended();
     assert_eq!(
@@ -374,8 +426,9 @@ fn held_spawn_of_unread_placement(marker: &Path) -> Result<SuspendedChild, Error
     spawned
 }
 
-/// A held spawn whose attach fails and whose attach's cleanup fails too (its process group's kill is
-/// refused) is not started, and says the cleanup's failure in the spawn's one warn, not a line of its own.
+/// A held spawn whose attach fails and whose attach's cleanup fails too (its process group's kill, which
+/// only a `BestEffort` attach sends beside its leaf's, is refused) is not started, and says the cleanup's
+/// failure in the spawn's one warn, not a line of its own.
 ///
 /// Mutant: the cleanup's failures are logged one warn each, beside the spawn's.
 #[skuld::test]
@@ -384,7 +437,7 @@ fn a_held_spawn_whose_attach_cleanup_fails_says_it_in_its_one_warn(#[fixture(cgr
     let (_dir, marker) = marker();
     let mark = crate::log_capture::mark();
     let refused = crate::containment::unix::fault::refuse_group_sends();
-    let spawned = held_spawn_of_unread_placement(&marker);
+    let spawned = held_spawn_of_unread_placement(&marker, crate::ContainMode::BestEffort);
     drop(refused);
 
     crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
@@ -398,11 +451,61 @@ fn a_held_spawn_whose_attach_cleanup_fails_says_it_in_its_one_warn(#[fixture(cgr
     assert!(!marker.exists(), "the program never ran");
 }
 
+/// A held `Strongest` spawn that fails after its clone and whose leaf's `cgroup.kill` is refused is not started,
+/// and says the refusal in the spawn's one warn and in no other: the leaf's own warn is of the leaf left behind.
+/// So for a failed attach, and for an identity read that finds the child gone.
+///
+/// Mutants: the refusal is only in the leaf's warn; it is in both.
+#[skuld::test]
+fn a_held_spawn_whose_leafs_kill_is_refused_says_it_in_its_one_warn(#[fixture(cgroup)] _group: &Group) {
+    fn unread_placement(marker: &Path) -> Result<SuspendedChild, Error> {
+        held_spawn_of_unread_placement(marker, crate::ContainMode::Strongest)
+    }
+    fn vanished_identity(marker: &Path) -> Result<SuspendedChild, Error> {
+        let mut cmd = touch(marker);
+        cmd.contain_with(crate::ContainMode::Strongest);
+        crate::child::spawn::fault::set_force_identity_vanished(true);
+        let spawned = cmd.spawn_suspended();
+        crate::child::spawn::fault::set_force_identity_vanished(false);
+        spawned
+    }
+
+    crate::log_capture::install();
+    for (what, spawn) in [
+        ("a failed attach", unread_placement as fn(&Path) -> _),
+        ("a vanished identity", vanished_identity),
+    ] {
+        let (_dir, marker) = marker();
+        let mark = crate::log_capture::mark();
+        let refused = crate::containment::cgroup::fault::fail_next_kill_write();
+        let spawned = spawn(&marker);
+        drop(refused);
+        // The subject leaves it: a refused kill's leaf is left behind.
+        remove_leaves_reported_left(mark, "the kill through it failed");
+
+        crate::child::spawn::failure::expect_not_started(spawned.expect_err("the forced failure fails the spawn"));
+        let warns = crate::log_capture::warns_since(mark, "");
+        assert_eq!(warns.len(), 2, "{what}: the spawn's and the leaf's: {warns:?}");
+        let refusal = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+        let refusals: Vec<_> = warns
+            .iter()
+            .filter(|warn| warn.contains("the kernel refused the write of"))
+            .collect();
+        assert_eq!(refusals.len(), 1, "{what}: the refusal is said once: {warns:?}");
+        assert!(
+            refusals[0].contains(&refusal) && refusals[0].contains("teardown after a failed spawn"),
+            "{what}: the spawn's one warn says it: {warns:?}"
+        );
+        crate::test_child::assert_no_child_of_this_thread(what);
+        assert!(!marker.exists(), "{what}: the program never ran");
+    }
+}
+
 /// A held spawn whose attach fails after a look at the child's pidfd failed (a seccomp filter on the
 /// spawning thread refuses its polls from the placement's check on) is not started, and its teardown,
-/// whose wait on the pidfd may fail too, does not take the failed wait as a broken contract.
+/// whose wait on the pidfd fails too, does not take the failed wait as a broken contract.
 ///
-/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+/// Mutant: the teardown asserts that the wait on a pidfd does not fail.
 #[skuld::test]
 fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(cgroup)] _group: &Group) {
     // Its own process: the filter stays on the spawning thread.
@@ -412,7 +515,9 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
     ) else {
         return;
     };
+    crate::log_capture::install();
     let (_dir, marker) = marker();
+    let mark = crate::log_capture::mark();
     let _refuse = crate::containment::cgroup::fault::set_on_take_placement(|| {
         #[cfg(target_arch = "x86_64")]
         let calls = [libc::SYS_ppoll, libc::SYS_poll];
@@ -428,7 +533,7 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
             assert_eq!(unsafe { install(&program) }, Ok(()), "install the refusal of {call}");
         }
     });
-    let spawned = held_spawn_of_unread_placement(&marker);
+    let spawned = held_spawn_of_unread_placement(&marker, crate::ContainMode::Strongest);
 
     crate::child::spawn::failure::expect_not_started(spawned.expect_err("an unread placement fails the attach"));
     // The teardown may have left the killed child uncollected: it ends, killed through its leaf.
@@ -441,18 +546,20 @@ fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(c
     );
     crate::test_child::assert_no_child_of_this_thread("a held spawn whose attach failed");
     assert!(!marker.exists(), "the program never ran");
-    remove_leaves_whose_drain_wait_was_refused();
+    remove_leaves_reported_left(mark, "its drain could not be watched");
 }
 
-/// Removes this process's cgroup leaves, now empty: the filter refused the polls of their drain waits, so
-/// their drops left them.
-fn remove_leaves_whose_drain_wait_was_refused() {
+/// Removes the leaves reported left behind since `mark` for `reason`, which the test forced. One left for another
+/// reason, or with no report, is `StrayLeaves`'.
+fn remove_leaves_reported_left(mark: usize, reason: &str) {
+    let warns = crate::log_capture::warns_since(mark, reason);
     let own = crate::test_groups::cgroup_leaf::own_cgroup().expect("this process's cgroup");
-    let prefix = format!("cosca-{}-", std::process::id());
     for entry in std::fs::read_dir(&own).expect("list the own cgroup") {
-        let entry = entry.expect("list the own cgroup");
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            std::fs::remove_dir(entry.path()).expect("remove the drained leaf");
+        let leaf = entry.expect("list the own cgroup").path();
+        let report = format!("{} was not removed", leaf.display());
+        if warns.iter().any(|warn| warn.contains(&report)) {
+            // Waits without `poll` or `ppoll`, which a test's filter may refuse on this thread.
+            crate::test_groups::cgroup_leaf::drain_and_remove_leaf(&leaf);
         }
     }
 }

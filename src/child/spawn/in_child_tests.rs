@@ -243,7 +243,7 @@ fn is_empty_counts_every_step() {
         let mut cmd = crate::Command::new();
         cmd.args(["/usr/bin/true"]);
         let exec = crate::child::spawn::invocation(&cmd)
-            .and_then(|invocation| invocation.find(&[], cmd.lookup_policy()))
+            .and_then(|invocation| invocation.find(&[], cmd.get_on_lookup_error()))
             .expect("an absolute name is found without a PATH");
         let exec = super::SuspendedExec::of(&exec, &BTreeMap::new()).expect("no NUL");
         let mut steps = InChild::default();

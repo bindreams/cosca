@@ -144,10 +144,10 @@ async fn async_foreign_graceful_shutdown_escalates() {
 /// dead.
 #[cfg(feature = "tokio")]
 async fn foreign_tree_stopped_by(stop: impl AsyncFnOnce(&Process)) {
-    let (child, socks) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
+    let (child, [root, grand]) = common::spawn_tree_with("spawn-grandchild", false, |cmd| {
         cmd.env(common::ECHO_HELD_ENV, "1");
     });
-    let [root, grand]: [_; 2] = socks.try_into().expect("a root and a grandchild socket");
+    // Nothing contains the tree: a grandchild that `stop` did not end leaves when its `Member`'s socket closes.
     let (root, grand) = (
         common::Member::new(root, child.pid()),
         common::Member::new(grand, common::last_reported_grandchild().expect("the grandchild's pid")),

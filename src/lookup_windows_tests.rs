@@ -1,11 +1,7 @@
-//! A REAL Windows ACL proof for what [`search`] does at a candidate it cannot examine.
+//! A REAL Windows ACL proof for what [`find`] does at a candidate it cannot examine.
 //!
-//! `src/lookup_base_tests.rs` has Unix-side tests that simulate the Windows grammar
-//! (`windows: true`) on a Unix HOST, using a directory this process is denied read access to —
-//! useful for pinning what each [`ErrorPolicy`] does, but not a real Windows `ERROR_ACCESS_DENIED`
-//! (raw code 5) from a real Windows ACL, since they do not run on a Windows host. This file is
-//! that: it builds an actual deny ACE with the Win32 Authorization APIs and checks the policies
-//! against it.
+//! The Unix twin is `src/lookup_base_tests.rs`. This file builds an actual deny ACE with the Win32
+//! Authorization APIs and checks the policies against it.
 //!
 //! # Where the deny ACE has to sit
 //!
@@ -45,7 +41,7 @@
 //! included, this is not a CI-runner peculiarity — which skips the ACL check for that bit
 //! entirely regardless of what the DACL says. [`ImpersonationGuard`] strips the three privileges
 //! from a DUPLICATE of this process's own token and impersonates the CURRENT THREAD with it, so
-//! the DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`search`] call
+//! the DACL becomes authoritative for `FILE_TRAVERSE` too, for the probe and the [`find`] call
 //! that follow — and nothing else: the strip lives on a thread-scoped impersonation token, never
 //! this process's own, so no other thread is affected. See [`ImpersonationGuard`]'s own doc for
 //! why a process-wide strip is unsound here.
@@ -56,7 +52,9 @@
 //! host runs this test, rather than resting on the reasoning above.
 
 use super::*;
+use crate::lookup::env::env_of;
 use crate::lookup::lookup_tests::assert_unexamined;
+use crate::lookup::windows::{find_with, Host};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 
@@ -78,24 +76,25 @@ use ::windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
 };
 
+/// `program` found under `policy`, with no system directories.
+fn find_on(program: &OsStr, path_var: &OsStr, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
+    let host = Host {
+        process_cwd: &mut || panic!("the base is given"),
+        system_dirs: &|| Ok(Vec::new()),
+        is_dir: Path::is_dir,
+    };
+    let env = env_of([("PATH", path_var)]);
+    Ok(find_with(program, Some(Path::new(r"C:\")), &env, policy, host)?.map(|target| target.file))
+}
+
 /// `tool` searched in `dirs` under `policy`.
 fn search_tool(dirs: &[&Path], policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
     // `std::env::join_paths`, not a bare `";"` join: NTFS permits `;` in a directory name, and
-    // `split_path_var_windows` splits on any unquoted one, so a literal join could tear a
+    // `split_paths` splits on any unquoted one, so a literal join could tear a
     // directory whose own name contains `;` into two elements. `join_paths` quotes an entry that
     // needs it, matching how this crate's own splitter reads a quoted entry back.
     let path_var = std::env::join_paths(dirs).unwrap();
-    search(ResolveInput {
-        program: Path::new("tool"),
-        cwd: None,
-        system_dirs: &no_system_dirs,
-        path_var: Some(&path_var),
-        windows: true,
-        policy,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
+    find_on(OsStr::new("tool"), &path_var, policy)
 }
 
 /// [`OpenProcessToken`] wrapped to return the handle by value instead of through an out-param,
@@ -662,9 +661,11 @@ fn pass_over_any_then_absent() {
 }
 
 /// Under `FirstError`, a search that passed over two entries and found nothing ends with the first
-/// one's error. Both entries are under the denied directory, so neither can be traversed.
+/// one's error, which is not logged as well; the second one's, which no error holds, is logged once. Both
+/// entries are under the denied directory, so neither can be traversed.
 ///
-/// Mutants: the search answers `Ok(None)` whatever the miss; the last passed-over entry is reported.
+/// Mutants: the search answers `Ok(None)` whatever the miss; the last passed-over entry is reported; the
+/// entry in the error is logged too; the other is not logged.
 #[skuld::test]
 fn pass_over_denied_then_first_error() {
     let fixture = locked_then_open();
@@ -673,10 +674,19 @@ fn pass_over_denied_then_first_error() {
     assert_eq!(denied.raw_os_error(), Some(5), "precondition: {denied}");
     let empty = fixture.open.join("empty");
     std::fs::create_dir(&empty).unwrap();
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let got = search_tool(&[&first, &second, &empty], &ErrorPolicy::PASS_OVER_DENIED);
     let report = assert_unexamined(got, 5, &[&first, &first.join("tool.exe")]);
     assert!(report.contains("no later entry holds the program"), "{report}");
     assert!(!report.contains(&format!("{second:?}")), "{report}");
+    let records = |entry: &Path| {
+        let candidate = format!("{:?}", entry.join("tool.exe"));
+        let records = crate::log_capture::records_since_on_current_thread(mark, &candidate);
+        records.into_iter().map(|(level, _)| level).collect::<Vec<_>>()
+    };
+    assert!(records(&first).is_empty(), "the failure the error holds is logged too");
+    assert_eq!(records(&second), [log::Level::Warn], "the failure no error holds");
 }
 
 /// A code the policy does not list stops the search as the default does.
@@ -692,15 +702,5 @@ fn pass_over_unlisted_code_stops() {
 
 /// `program`, a located name, searched under `policy`.
 fn search_located(program: &Path, policy: &ErrorPolicy) -> Result<Option<PathBuf>, Error> {
-    search(ResolveInput {
-        program,
-        cwd: None,
-        system_dirs: &no_system_dirs,
-        path_var: None,
-        windows: true,
-        policy,
-        normalise: &as_written,
-        child_drive_dir: &no_drive_dir,
-        same_drive: &ascii_same_drive,
-    })
+    find_on(program.as_os_str(), OsStr::new(""), policy)
 }

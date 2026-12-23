@@ -817,7 +817,7 @@ fn cgroup_drop_after_wait_still_kills_the_tree_and_does_not_warn(#[fixture(cgrou
 
 /// A root that exited and is not reaped leaves a descendant in its leaf, and the drop's `cgroup.kill`
 /// ends it: the kill that an unwind from a failed tree helper (`tests/common`'s
-/// `spawn_tree_ending_a_failure`) leaves to the drop. Mutant: the drop's `cgroup.kill` write sends
+/// `spawn_tree`) leaves to the drop. Mutant: the drop's `cgroup.kill` write sends
 /// nothing.
 #[cfg(target_os = "linux")]
 #[skuld::test]

@@ -11,9 +11,7 @@ use std::path::PathBuf;
 use windows::core::HRESULT;
 use windows::Win32::Foundation::ERROR_NO_ASSOCIATION;
 
-use crate::harness::{
-    plant_batch, read_self_report, read_self_report_image, shell_execute_bounded, shell_execute_with, LaunchOutcome,
-};
+use crate::harness::{plant_batch, read_self_report, read_self_report_image, shell_execute, LaunchOutcome};
 use crate::windows_probe::{mark_test_passed, same_file, PROBE_MARKERS_ENV};
 
 /// The `.bat` self-reports its own path (`%~f0`) into its marker, and the extensionless copy of
@@ -21,13 +19,7 @@ use crate::windows_probe::{mark_test_passed, same_file, PROBE_MARKERS_ENV};
 /// marker file, so whichever one ran is the only one that could have written to it. No post-exit OS
 /// query is needed to corroborate which image ran.
 ///
-/// This gives `ShellExecuteExW` the same existing extensionless target as the two probes in
-/// `trailing_dot.rs`, so it is wrapped in `shell_execute_bounded` too, as a precaution — this probe
-/// itself was not observed to hang; see the module doc for what actually was. If `ShellExecuteExW`
-/// does fail to return here, that is a hard failure: this probe never infers precedence from a call
-/// that never returned.
-///
-/// `SEE_MASK_NOASYNC` is always set on this call too (see `shell_execute_in_apartment`'s doc), so a
+/// `SEE_MASK_NOASYNC` is always set on this call too (see `launch_and_wait`'s doc), so a
 /// `LaunchedNoHandle` or `ERROR_NO_ASSOCIATION` return here is a synchronous, complete fact: the
 /// shell finished this call without ever handing back a process handle. A real `tool.bat` launch
 /// always goes through `cmd.exe`, which always yields one — so no handle from THIS call already
@@ -52,14 +44,12 @@ fn does_pathext_outrank_an_existing_extensionless_file(#[fixture(shell_probes)] 
 
     // Inert if the shell instead routes to tool.bat: the planted batch ignores its arguments.
     let params = format!("--report-to \"{}\"", exe_marker.display());
-    let outcome =
-        shell_execute_bounded(move |state| shell_execute_with(&extensionless, None, Some(&params), None, state))
-            .unwrap_or_else(|e| {
-                panic!(
-                    "PROBE pathext-vs-existing-extensionless: {e} — precedence is never inferred from a call \
+    let outcome = shell_execute(&extensionless, None, Some(&params), None).unwrap_or_else(|e| {
+        panic!(
+            "PROBE pathext-vs-existing-extensionless: {e} — precedence is never inferred from a call \
              that never returned"
-                );
-            });
+        );
+    });
     let report_no_handle = |via: &str| {
         println!("PROBE pathext-vs-existing-extensionless: outcome={via}");
         println!(
@@ -131,7 +121,7 @@ fn does_pathext_outrank_an_existing_extensionless_file(#[fixture(shell_probes)] 
 /// `does_pathext_outrank_an_existing_extensionless_file` measures instead. The failure to launch
 /// measured below — a genuine negative, not a harness bug — IS the answer. Both probes hand
 /// `ShellExecuteExW` the same existing extensionless target, and both always set `SEE_MASK_NOASYNC`
-/// (see `shell_execute_in_apartment`'s doc), so a no-handle outcome from either is itself a
+/// (see `launch_and_wait`'s doc), so a no-handle outcome from either is itself a
 /// synchronous, measured fact from the API's return, not a race. That sibling probe uses the same
 /// no-handle outcome from its own call to draw a precedence conclusion (`.bat` never got a tracked
 /// process handle through it either); see its doc.
@@ -153,11 +143,9 @@ fn does_an_existing_extensionless_file_ever_launch_directly(#[fixture(shell_prob
     // Deliberately no tool.bat: nothing else in this directory could satisfy PATHEXT.
 
     let params = format!("--report-to \"{}\"", exe_marker.display());
-    let launched = extensionless.clone();
-    let outcome = shell_execute_bounded(move |state| shell_execute_with(&launched, None, Some(&params), None, state))
-        .unwrap_or_else(|e| {
-            panic!("PROBE existing-extensionless-no-bat: {e}");
-        });
+    let outcome = shell_execute(&extensionless, None, Some(&params), None).unwrap_or_else(|e| {
+        panic!("PROBE existing-extensionless-no-bat: {e}");
+    });
     match outcome {
         LaunchOutcome::NotLaunched(e) if e.code() == HRESULT::from_win32(ERROR_NO_ASSOCIATION.0) => {
             println!("PROBE existing-extensionless-no-bat: launched=false, no association ({e})");

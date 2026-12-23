@@ -13,10 +13,10 @@ use windows::Win32::System::Console::{
     FreeConsole, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject, RTL_USER_PROCESS_PARAMETERS};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::{note, Console, HostConsole, Routine, WaitOutcome, Watch, Watched, CLOSING_EVENT, OWN_COPY};
-use crate::identity::{windows_read_peb, PebField};
+use crate::ctrl_c_ignored::ignores_ctrl_c;
 use crate::stop::proxy::protocol::CtrlEvent;
 use crate::test_own_process::{own_process, test_path};
 
@@ -110,17 +110,6 @@ fn a_failed_wait_carries_its_win32_code() {
         panic!("a wait on null handles fails");
     };
     assert_eq!(e.raw_os_error(), Some(ERROR_INVALID_HANDLE.0 as i32));
-}
-
-/// Whether this process ignores Ctrl+C: bit 0 of its parameters' `ConsoleFlags`, which a child inherits. The
-/// `windows` crate leaves the field unnamed (the second of `Reserved2`).
-fn ignores_ctrl_c() -> bool {
-    // SAFETY: the pseudohandle of this process; no preconditions.
-    let block =
-        windows_read_peb(unsafe { GetCurrentProcess() }, PebField::ProcessParameters).expect("read the own PEB");
-    // SAFETY: this process's own parameters block, which lives as long as the process.
-    let flags = unsafe { (*(block as *const RTL_USER_PROCESS_PARAMETERS)).Reserved2[1] };
-    flags as usize & 1 != 0
 }
 
 /// The setting is read before and after, so a layout that is not the one read fails the first two assertions.

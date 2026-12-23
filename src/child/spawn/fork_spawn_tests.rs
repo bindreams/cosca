@@ -1121,12 +1121,10 @@ fn the_childs_sigpipe_is_the_default() {
 /// The verdict on a spawn's child is what its wait for the hold and its channel show, over every wait
 /// outcome, channel state and refused placement: an ordinary child, or one held or settled before its
 /// hold, by its records, as an ordinary spawn's has always been judged; any other held child did not
-/// start, whatever its channel says. One whose pidfd could not be looked at is torn down as one whose
-/// wait may fail.
+/// start, whatever its channel says.
 ///
 /// Mutants: a child that exited unheld with a channel still pending is started; a held child's
-/// unreadable gate or channel is taken to have started; every not-started child is torn down as
-/// `Past::Unexecuted`.
+/// unreadable gate or channel is taken to have started.
 #[skuld::test]
 fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
@@ -1134,7 +1132,6 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use super::fork_exec::{Failure, Progress};
     use super::hold::HeldOutcome;
     use super::{verdict, Verdict, DIED_BEFORE_EXEC, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
-    use crate::child::owned::teardown::Past;
     use crate::error::{first_os_code, Report};
 
     const PID: u32 = 4_000_001;
@@ -1187,26 +1184,24 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     #[derive(Debug)]
     enum Expected {
         Started,
-        /// Not started, saying this, with this errno if any, torn down with this past of its pidfd.
-        NotStarted(&'static str, Option<i32>, Past),
+        /// Not started, saying this, with this errno if any.
+        NotStarted(&'static str, Option<i32>),
     }
-    let unexecuted = |said, errno| Expected::NotStarted(said, errno, Past::Unexecuted);
     let expected = |held: Wait, channel: Channel, refused: bool| match held {
-        Wait::Truncated => unexecuted(TRUNCATED, None),
-        Wait::Unmovable => unexecuted(UNMOVABLE, Some(libc::EMFILE)),
-        Wait::Unknown => unexecuted(UNREADABLE, Some(libc::EBADF)),
-        // The failed look may have left a wait on the pidfd failing too.
-        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM), Past::WaitMayFail),
+        Wait::Truncated => Expected::NotStarted(TRUNCATED, None),
+        Wait::Unmovable => Expected::NotStarted(UNMOVABLE, Some(libc::EMFILE)),
+        Wait::Unknown => Expected::NotStarted(UNREADABLE, Some(libc::EBADF)),
+        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM)),
         Wait::ExitedUnheld => match channel {
-            Channel::Failed => unexecuted("", Some(libc::ENOENT)),
-            _ => unexecuted(DIED_BEFORE_EXEC, None),
+            Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
+            _ => Expected::NotStarted(DIED_BEFORE_EXEC, None),
         },
         Wait::Ordinary | Wait::Holding | Wait::Settled if refused => Expected::Started,
         Wait::Ordinary | Wait::Holding | Wait::Settled => match channel {
-            Channel::Failed => unexecuted("", Some(libc::ENOENT)),
-            Channel::EndedUnready => unexecuted(DIED_BEFORE_EXEC, None),
+            Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
+            Channel::EndedUnready => Expected::NotStarted(DIED_BEFORE_EXEC, None),
             // Nothing after a vfork: the child ended before its ready record.
-            Channel::Pending if matches!(held, Wait::Ordinary) => unexecuted(DIED_BEFORE_EXEC, None),
+            Channel::Pending if matches!(held, Wait::Ordinary) => Expected::NotStarted(DIED_BEFORE_EXEC, None),
             Channel::Pending | Channel::Ready | Channel::EndedReady | Channel::Garbled => Expected::Started,
         },
     };
@@ -1240,8 +1235,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 let got = verdict(PID, held.outcome(), channel.progress(), kind, refused, None);
                 match (&want, &got) {
                     (Expected::Started, Verdict::Started) => {}
-                    (Expected::NotStarted(said, errno, past), Verdict::NotStarted(cause, got_past)) => {
-                        assert_eq!(got_past, past, "{row}");
+                    (Expected::NotStarted(said, errno), Verdict::NotStarted(cause)) => {
                         let text = Report(cause).to_string();
                         assert!(text.contains(said), "{row}: {text}");
                         if let Some(errno) = errno {
@@ -1597,7 +1591,7 @@ unsafe fn clone_then_refuse_polls(kind: CloneKind) -> Result<Fork, i32> {
 /// teardown, whose wait on the pidfd fails too, leaves what it cannot collect: the child, never
 /// released, ends unrun.
 ///
-/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+/// Mutant: the teardown asserts that the wait on a pidfd does not fail.
 #[skuld::test]
 fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_the_program() {
     // Its own process: the filter stays on the spawning thread.

@@ -17,7 +17,7 @@ pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
 pub(crate) use crate::child::spawn::failure::{after_the_spawn, failed_after_teardown, Classify, SpawnFailure};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
-use crate::command::{Command, CommandInput, EnvOp};
+use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
 use crate::elevation::front::TrackedKind;
 #[cfg(target_os = "macos")]
 use crate::error::ChildFate;
@@ -82,7 +82,7 @@ fn spawn_over(
     // Once, before the routes split (elevated or not, then the backends): routes whose search reads
     // no pair would otherwise skip the check.
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     // One reading before the routes split; see `windows_raw::SpawnEnv`.
     #[cfg(windows)]
     let env = windows_raw::spawn_env(cmd).not_started()?;
@@ -94,9 +94,9 @@ fn spawn_over(
     #[cfg(unix)]
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     // Elevation runs BEFORE spawn_unelevated's std::mem::take(cmd.fds_mut()), so the
-    // effect layers see/modify cmd.fds() while it is still populated (the honest Windows
+    // effect layers see/modify cmd's descriptors while they are still there (the honest Windows
     // reject gate and the POSIX derived-command build both depend on it).
-    if cmd.elevation_request().enabled {
+    if cmd.get_elevate() {
         #[cfg(windows)]
         {
             return crate::elevation::windows::spawn_elevated(cmd, &env, kill_on_drop, policy, kernel);
@@ -171,7 +171,7 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// A `close_fds()` command routes to raw too: std's `CreateProcessW` passes every inheritable
 /// handle, and only the raw backend hands the child just the handles it lists.
 ///
-/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.fds()`; after the take the
+/// **Call it before `std::mem::take(cmd.fds_mut())`.** It reads `cmd.get_fds()`; after the take the
 /// map is empty and the fd term silently evaluates false.
 ///
 /// Pinned by `spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`,
@@ -179,15 +179,15 @@ pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Resul
 /// argv legs (an argv-only command reports the same `argv[0]` whichever backend spawned it).
 #[cfg(windows)]
 pub(crate) fn routes_to_raw_backend(cmd: &Command) -> bool {
-    refused_with_elevation(cmd) || cmd.closes_fds()
+    refused_with_elevation(cmd) || cmd.get_close_fds()
 }
 
 /// Whether `cmd` asks for what the Windows elevation refuses, so that no command with an elevation
 /// report does: `executable()` (`elevated_argv`) or a descriptor >= 3 (`reject_unsupported_config`).
-/// It reads `cmd.fds()`, as [`routes_to_raw_backend`] does: call it before the take.
+/// It reads `cmd.get_fds()`, as [`routes_to_raw_backend`] does: call it before the take.
 #[cfg(windows)]
 fn refused_with_elevation(cmd: &Command) -> bool {
-    cmd.executable_path().is_some() || cmd.fds().keys().any(|slot| slot.raw() >= 3)
+    cmd.get_executable().is_some() || cmd.get_fds().any(|(slot, _)| slot.raw() >= 3)
 }
 
 /// The non-elevated spawn core: resolve stdio, wire program/args, spawn, attach,
@@ -236,9 +236,9 @@ pub(crate) fn spawn_held<K: crate::identity::Kernel + Send + 'static>(
     kernel: K,
 ) -> Result<(Child, hold::Hold), SpawnFailure> {
     assert_spawn_lock_not_held();
-    debug_assert!(!cmd.elevation_request().enabled, "a held spawn is never elevated");
+    debug_assert!(!cmd.get_elevate(), "a held spawn is never elevated");
     ensure_child_pairs(cmd)?;
-    let kill_on_drop = cmd.kill_on_drop_flag();
+    let kill_on_drop = cmd.get_kill_on_drop();
     let elevation = cmd.elevation_report().cloned();
     spawn_reported(
         cmd,
@@ -326,6 +326,7 @@ fn spawn_reported<S: Start>(
     if let Some(report) = elevation.as_ref().filter(|_| refused_with_elevation(cmd)) {
         unreachable!("an elevated command with fd >= 3 or `executable()`, which elevation refuses ({report:?})");
     }
+    // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
     let fds = std::mem::take(cmd.fds_mut());
 
     // Windows routing. The raw `CreateProcessW` backend owns the cases std cannot
@@ -348,7 +349,7 @@ fn spawn_reported<S: Start>(
         // with nothing to tear down.
         let exec = invocation(cmd)
             .not_started()?
-            .find(&env, cmd.lookup_policy())
+            .find(&env, cmd.get_on_lookup_error())
             .not_started()?;
         if let Some(dir) = &exec.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
@@ -356,7 +357,7 @@ fn spawn_reported<S: Start>(
         exec
     };
     #[cfg(target_os = "macos")]
-    if cmd.closes_fds() {
+    if cmd.get_close_fds() {
         steps.close_inherited(in_child::FdListing::open().map_err(Error::Io).not_started()?);
     }
     #[cfg(target_os = "macos")]
@@ -432,7 +433,7 @@ fn spawn_reported<S: Start>(
     let (mut prepared, pid, owned, parent_ends, hold) = {
         // Before `prepare`, so a refused stdio fails before containment makes a cgroup leaf.
         let parent_ends = resolve_into_fork(&mut steps, &fds).not_started()?;
-        if cmd.closes_fds() {
+        if cmd.get_close_fds() {
             // Off the numbers of the fd map, which `steps` holds by now: a hold lists through this
             // `/proc` after the map.
             let listing = in_child::FdListing::open(&*kernel, &steps.mapped_fds());
@@ -482,7 +483,7 @@ fn spawn_reported<S: Start>(
     #[cfg(windows)]
     let (mut prepared, child, parent_ends) = {
         // Before `prepare`, which mutates this process.
-        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.flags_request().new_console).not_started()?;
+        let parent_ends = resolve_into_std(&mut std_cmd, &fds, cmd.get_new_console()).not_started()?;
         let prepared = crate::containment::prepare(
             &mut std_cmd,
             &cmd.contain_request(),
@@ -623,33 +624,19 @@ fn spawn_reported<S: Start>(
                     Some(failure) => failure.cause,
                     None => spawn_identity_error(other, cause),
                 };
-                drop(prepared);
-                let torn = held_teardown::tear_down_unexecuted(
-                    owned,
-                    None,
-                    held_teardown::unexecuted_past(None),
-                    policy,
-                    &mut why,
-                );
+                owe_failed_kills(prepared.tear_down_leaf().as_ref(), &mut why);
+                let torn = held_teardown::tear_down_unexecuted(owned, None, policy, &mut why);
                 return Err(failure::failed_attach(true, error, None, None, torn));
             }
             // Only Linux's verdict says so.
             #[cfg(not(target_os = "linux"))]
             let _ = never_ran;
-            // Linux, where `PIDFD_SIGNAL_PROCESS_GROUP` is not answered as a kernel without it (before 6.9,
-            // or a filter on this thread): the group the root may have left members in, whoever reaped the root.
+            // The containment goes first, whoever reaped the root: the teardown below waits for a contained
+            // front that the leaf's kill reached, and says what became of it.
             #[cfg(target_os = "linux")]
-            let group_kill_failure = if front.is_none() {
-                kill_group_before_teardown(&prepared, handle, &mut why)
-            } else {
-                None
-            };
-            // A front's containment goes first: a cgroup leaf's drop kills it, so the teardown below
-            // waits for a contained front that kill reached, and says what became of it.
+            let failed_kills = prepared.tear_down(handle);
             #[cfg(target_os = "linux")]
-            if front.is_some() {
-                drop(prepared);
-            }
+            owe_failed_kills(failed_kills.as_ref(), &mut why);
             #[cfg(target_os = "macos")]
             if front.is_none() {
                 note_group_left_running(&prepared, pid, &mut why);
@@ -677,9 +664,9 @@ fn spawn_reported<S: Start>(
                 &mut why,
             );
             let failure = SpawnFailure::started(error, child_fate, unreaped).with_detail(detail);
-            // The group's refused kill came before the teardown's failures.
+            // The containment's kills came before the teardown's.
             #[cfg(target_os = "linux")]
-            let failure = failure.with_cleanup(group_kill_failure);
+            let failure = failure.with_cleanup(failed_kills);
             return Err(failure.with_cleanup(cleanup));
         }
     };
@@ -707,13 +694,6 @@ fn spawn_reported<S: Start>(
             } else {
                 failure
             };
-            // A failed look at the pidfd may have left the wait on it failing too.
-            #[cfg(target_os = "linux")]
-            let unexecuted = if failure.pidfd_unlooked {
-                crate::child::owned::teardown::Past::WaitMayFail
-            } else {
-                held_teardown::unexecuted_past(id_read)
-            };
             // Kill + reap, since a dropped handle neither kills nor reaps. A front is the exception:
             // it is sent nothing (on Linux a failed attach has dropped the containment, a cgroup
             // leaf's drop kills it, and the front is waited for): `tear_down_held`.
@@ -726,11 +706,6 @@ fn spawn_reported<S: Start>(
                 owned,
                 id_read,
                 failure,
-                #[cfg(target_os = "linux")]
-                unexecuted,
-                // A macOS attach proves nothing of the program: it is never an unexecuted one.
-                #[cfg(target_os = "macos")]
-                crate::child::owned::teardown::Past::WaitMayFail,
                 policy,
                 &mut why,
                 |owned, why| {
@@ -779,16 +754,23 @@ fn unreleased(
     failure: crate::containment::dispatch::AttachFailure,
     why: &mut Diagnosis,
 ) -> crate::containment::dispatch::AttachFailure {
-    for failed in failure.cleanup.iter().flat_map(|failures| failures.iter()) {
-        why.add(format_args!(
-            "the attach's cleanup failed: {report}",
-            report = crate::error::Report(failed.as_ref())
-        ));
-    }
+    owe_failed_kills(failure.cleanup.as_ref(), why);
     crate::containment::dispatch::AttachFailure {
         not_started: true,
         cleanup: None,
         ..failure
+    }
+}
+
+/// Linux: owes `why`, the failed spawn's one warn, each kill of the spawn's containment that `failed`
+/// ([`Prepared::tear_down`](crate::containment::Prepared::tear_down)).
+#[cfg(target_os = "linux")]
+fn owe_failed_kills(failed: Option<&Failures>, why: &mut Diagnosis) {
+    for failure in failed.into_iter().flat_map(|failures| failures.iter()) {
+        why.add(format_args!(
+            "a kill of the spawn's tree failed, so its members may be left running: {report}",
+            report = crate::error::Report(failure.as_ref())
+        ));
     }
 }
 
@@ -1137,12 +1119,10 @@ pub(crate) fn build_std_command_with<R>(
     let invocation = invocation(cmd)?;
     // Found here, in the parent, over the `PATH` the child will have.
     #[cfg(unix)]
-    let invocation = invocation.find(env, cmd.lookup_policy())?;
+    let invocation = invocation.find(env, cmd.get_on_lookup_error())?;
     // As on the raw backend, a program refused on its shape is named before a refused directory.
     #[cfg(windows)]
-    if let Some(refused) = crate::lookup::refusal(&invocation.program, true) {
-        return Err(refused);
-    }
+    crate::lookup::windows::Name::new(&invocation.program)?;
     let cwd = cwd_for(&invocation, env)?;
     #[cfg(unix)]
     let env = child_env::one_per_name(env);
@@ -1237,15 +1217,15 @@ struct Resolved {
 fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolved, Error> {
     let as_given = |exe: Option<&std::path::Path>| Resolved {
         program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
         #[cfg(unix)]
         enter: false,
         #[cfg(unix)]
         searched: true,
     };
     #[cfg(unix)]
-    if let Some(crate::command::ExecutableSpec::Exact(p)) = cmd.executable_spec() {
-        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.cwd())?;
+    if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
+        let a = crate::lookup::exact::anchor_posix(p.as_os_str(), cmd.get_current_dir())?;
         return Ok(Resolved {
             program: a.program.into_os_string(),
             cwd: a.cwd,
@@ -1253,7 +1233,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
             searched: false,
         });
     }
-    Ok(as_given(cmd.executable_path()))
+    Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
 }
 
 // Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
@@ -1264,7 +1244,7 @@ fn resolve_program_argv<'a>(
     cmd: &'a Command,
     argv: &'a [std::ffi::OsString],
 ) -> Result<(Resolved, &'a [std::ffi::OsString]), Error> {
-    if argv.is_empty() && cmd.executable_path().is_none() {
+    if argv.is_empty() && cmd.get_executable().is_none() {
         return Err(Error::Io(std::io::Error::other("empty argv")));
     }
     let fallback = if argv.is_empty() {
@@ -1335,9 +1315,9 @@ impl Invocation {
 /// `<string-with-nul>` sentinel, so reading it back would hide the exact token the gate exists to judge
 /// (and would make this verdict differ by platform for reasons unrelated to Windows).
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
-    let invocation = match cmd.input() {
-        CommandInput::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
-        CommandInput::Argv(argv) => {
+    let invocation = match cmd.get_arguments() {
+        Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
+        Arguments::Argv(argv) => {
             let (
                 Resolved {
                     program,
@@ -1352,9 +1332,9 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
             Invocation {
                 program,
                 #[cfg(unix)]
-                arg0: cmd.executable_path().map(|exe| {
+                arg0: cmd.get_executable().map(|exe| {
                     argv.first()
-                        .map_or(exe.as_os_str(), std::ffi::OsString::as_os_str)
+                        .map_or(exe.path().as_os_str(), std::ffi::OsString::as_os_str)
                         .to_owned()
                 }),
                 args: rest.to_vec(),
@@ -1367,14 +1347,14 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 searched,
             }
         }
-        CommandInput::CommandLine(line) => invocation_of_commandline(cmd, line)?,
+        Arguments::CommandLine(line) => invocation_of_commandline(cmd, line)?,
     };
     reject_batch_path(std::path::Path::new(&invocation.program))?;
     Ok(invocation)
 }
 
 #[cfg(unix)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let words = crate::quote::posix::split(line.as_bytes())?;
@@ -1392,7 +1372,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
     } = resolve_program(cmd, argv[0].clone())?;
     // When executable() overrides the loaded file, argv[0] from the command
     // line is the user's intended name.
-    let arg0 = cmd.executable_path().map(|_| argv[0].clone());
+    let arg0 = cmd.get_executable().map(|_| argv[0].clone());
     let args = argv.split_off(1);
     Ok(Invocation {
         program,
@@ -1405,7 +1385,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
 }
 
 #[cfg(windows)]
-fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result<Invocation, Error> {
+fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<Invocation, Error> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     // Windows is command-line-native. CRITICAL: std::process always PREPENDS a
     // quoted form of the program to lpCommandLine and then appends raw_arg. So
@@ -1424,7 +1404,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsString) -> Result
         program: std::ffi::OsString::from_wide(&first),
         args: Vec::new(),
         raw_args: Some(std::ffi::OsString::from_wide(&rest)),
-        cwd: cmd.cwd().map(std::path::Path::to_path_buf),
+        cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
     })
 }
 
@@ -2113,82 +2093,6 @@ pub(crate) fn settle_before_teardown(
     )
 }
 
-/// Linux: kill the process group of a failed spawn's root before its teardown, as
-/// [`Prepared::kill_group_before_attach`](crate::containment::Prepared::kill_group_before_attach)
-/// decides. A group nothing killed (`PIDFD_SIGNAL_PROCESS_GROUP` answered as a kernel without it, one that could not
-/// be asked, a refused kill) is owed to `why`, the teardown's one warn, which says the group's
-/// members may be left running, and is a failure of the teardown, returned for the error's
-/// `cleanup`. Not for an elevation front, which is sent nothing.
-#[cfg(target_os = "linux")]
-pub(crate) fn kill_group_before_teardown(
-    prepared: &crate::containment::Prepared,
-    child: crate::containment::ChildHandle<'_>,
-    why: &mut Diagnosis,
-) -> Option<Failures> {
-    let unkilled = prepared.kill_group_before_attach(child).err()?;
-    note_refused_group_kill(Some(child.pid), unkilled, false, why);
-    refused_group_kill_failure(child.pid, unkilled)
-}
-
-/// The failure of the process group of the root `pid` that nothing killed, for `unkilled`'s reason.
-#[cfg(target_os = "linux")]
-pub(crate) fn refused_group_kill_failure(
-    pid: u32,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-) -> Option<Failures> {
-    use crate::containment::dispatch::GroupUnkilled;
-    let killing = format!("killing the process group of {}", named(Some(pid)));
-    let failure = match unkilled {
-        GroupUnkilled::NoFlag => std::sync::Arc::new(Error::Unsupported {
-            op: killing,
-            platform: "linux",
-            detail: NO_GROUP_FLAG.to_owned(),
-            source: None,
-        }),
-        GroupUnkilled::Refused(errno) => {
-            Error::io_cause(crate::error::io_context(killing, std::io::Error::from(errno)))
-        }
-    };
-    Failures::collect([failure])
-}
-
-/// Why a failed spawn's process group was killed by no one: the group send was answered as a kernel
-/// without the flag.
-#[cfg(target_os = "linux")]
-const NO_GROUP_FLAG: &str = "PIDFD_SIGNAL_PROCESS_GROUP was answered as a kernel without it (before Linux 6.9, or a \
-                             filter on this thread), so nothing was sent to the group, whose number may name \
-                             another group";
-
-/// Owes `why` the process group of `pid`'s root that nothing killed through its pidfd, for
-/// `unkilled`'s reason, which says the group's members may be left running. `reaped`: the root was
-/// already reaped, so it may never have run the program. A std-collected failed exec cannot be told
-/// from a foreign reap (tokio does not report std's failure), so both warn.
-#[cfg(target_os = "linux")]
-pub(crate) fn note_refused_group_kill(
-    pid: Option<u32>,
-    unkilled: crate::containment::dispatch::GroupUnkilled,
-    reaped: bool,
-    why: &mut Diagnosis,
-) {
-    use crate::containment::dispatch::GroupUnkilled;
-    let named = named(pid);
-    let reaped = if reaped {
-        "; the child was already reaped, so it may never have run the program"
-    } else {
-        ""
-    };
-    match unkilled {
-        GroupUnkilled::NoFlag => why.add(format!(
-            "members of the process group of {named} may be left running: {NO_GROUP_FLAG}{reaped}"
-        )),
-        GroupUnkilled::Refused(e) => why.add(format!(
-            "spawn teardown could not kill the process group of {named} through its pidfd ({}); its \
-             members may be left running{reaped}",
-            crate::error::Report(&e)
-        )),
-    }
-}
-
 /// macOS: owes `why` that a failed spawn's cleanup sends the process group of the root `pid` nothing,
 /// since macOS has no exact kill of a group, so its members may be left running. Only for a root
 /// whose group is its containment, which is not an elevation front's.
@@ -2793,3 +2697,7 @@ mod held_teardown_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn/identity_group_tests.rs"]
 pub(crate) mod identity_group_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "spawn/unread_placement_tests.rs"]
+mod unread_placement_tests;

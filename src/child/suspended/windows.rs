@@ -55,7 +55,7 @@ pub(crate) fn resolve(cmd: &Command, mode: SuspendMode) -> Result<Suspension, Er
             });
         }
     };
-    if cmd.elevation_request().enabled {
+    if cmd.get_elevate() {
         return Err(Error::Unsupported {
             op: format!("spawn_suspended_with(SuspendMode::{mode:?}) with elevate()"),
             platform: "windows",

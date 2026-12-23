@@ -98,15 +98,11 @@ inherits = "ci"
 inherits = "ci"
 
 [[profile.default.overrides]]
-# `windows_elevation_routes.rs`'s `wait_for` bounds a spawned child's exit with
-# `CHILD_EXIT_BOUND_MS`/`GRANDCHILD_EXIT_BOUND_MS` (120s).
+# `windows_elevation_routes.rs`'s `wait_for` gives each spawned child's job 120s (`CHILD_EXIT_BOUND`).
 #
 # The per-test worst case, not the single-wait bound, is what this has to clear:
-# `does_create_process_with_logon_elevate` calls `logon_one_account` once per scratch account (an
-# administrator, then a standard user), and each call makes its own `CHILD_EXIT_BOUND_MS` (120s)
-# `wait_for` call in sequence — two 120s waits back to back, 240s, before any of the account-creation
-# and token-query overhead around them (`net user`, `icacls`, `LogonUser`/`CreateProcessWithLogonW`,
-# `describe`'s token queries) is even counted. That exceeds the suite's
+# `linked_token_chain_here` makes up to four such waits in sequence (two tokens, two routes each), 480s,
+# and the account tests two, beside their account creation and token queries. That exceeds the suite's
 # 300s, so this binary gets 600s.
 filter = 'binary(windows_elevation_routes)'
 slow-timeout = { period = "60s", terminate-after = 10 }

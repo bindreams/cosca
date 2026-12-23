@@ -262,7 +262,9 @@ fn init_ns_link(kernel: &dyn Kernel, dir: &ProcDir) -> Result<Vec<u8>, ViewReadF
         Ok(ReadOutcome::Read(target)) => return Ok(target),
         Ok(ReadOutcome::Refused(refusal)) => (refusal.cause_io(), Some(refusal)),
         Ok(ReadOutcome::Exited(e)) => (io_context("pid 1 exited", e), None),
-        Ok(ReadOutcome::Hidden(e)) => (io_context("pid 1 is not shown to this process", e), None),
+        Ok(ReadOutcome::Missing(e) | ReadOutcome::Hidden(e)) => {
+            (io_context("pid 1 is not shown to this process", e), None)
+        }
         Err(unreadable) => (unreadable.into_io(), None),
     };
     Err(ViewReadFailure::Pid1 { source, refusal })

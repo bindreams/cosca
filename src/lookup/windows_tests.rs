@@ -1,8 +1,9 @@
 use super::windows_completion_tests::empty_env;
 use super::*;
 use crate::lookup::env::env_of;
-use crate::lookup::lookup_tests::assert_refused_on_shape;
-use crate::lookup::{find, no_system_dirs, ErrorPolicy, NameKind, Target};
+use crate::lookup::lookup_tests::{assert_missed, assert_refused_on_shape};
+use crate::lookup::windows::search::search_tests::no_system_dirs;
+use crate::lookup::{find, ErrorPolicy, NameKind, Target};
 use std::cell::Cell;
 
 /// `system_dirs` for a test whose name is no bare name, so no system directory is queried.
@@ -511,14 +512,56 @@ fn find_in(
     .map(|found| found.map(|t| t.file))
 }
 
+/// Win32's completion strips a last part of only dots or spaces, which leaves a directory. On a device base
+/// (`\\.\C:\d`) such a name is searched as on `C:\d`: `sub\ ` is found as `sub\ .exe`. On a verbatim base
+/// it is refused.
+///
+/// Mutant: on a device base the completed name is judged by whether it names a file.
+#[skuld::test]
+fn a_last_part_of_dots_or_spaces_is_searched_on_a_device_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let on = |prefix: &str| PathBuf::from(format!("{prefix}{}", dir.path().to_str().unwrap()));
+    let find = |name: &str, base: &Path| find_in(Path::new(name), base, &no_query, None);
+    let searched = [on(""), on(r"\\.\")];
+    for base in &searched {
+        for name in [r"sub\...", r"sub\ "] {
+            assert_missed(name, find(name, base));
+        }
+    }
+    std::fs::write(sub.join(" .exe"), b"x").unwrap();
+    for base in &searched {
+        assert_eq!(find(r"sub\ ", base).unwrap(), Some(base.join(r"sub\ .exe")), "{base:?}");
+        assert_missed(r"sub\...", find(r"sub\...", base));
+    }
+    for name in [r"sub\...", r"sub\ "] {
+        assert_refused_on_shape(name, find(name, &on(r"\\?\")));
+    }
+}
+
+/// A name that climbs off a device base and names its drive again, in the other case, is on that drive.
+///
+/// Mutant: the drives are compared by case.
+#[skuld::test]
+fn a_name_that_climbs_back_onto_its_device_base_is_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("t.exe"), b"x").unwrap();
+    let (drive, rest) = dir.path().to_str().unwrap().split_at(1);
+    let base = PathBuf::from(format!(r"\\.\{}{rest}", drive.to_ascii_uppercase()));
+    let up = r"..\".repeat(rest.matches('\\').count() + 1);
+    let name = format!(r"{up}{}{rest}\t.exe", drive.to_ascii_lowercase());
+    let got = find_in(Path::new(&name), &base, &no_query, None).unwrap();
+    assert_eq!(got, Some(base.join(&name)));
+}
+
 /// There is no "absolute and exists -> return unchanged" shortcut: an absolute path goes through
 /// the ordinary located path — one directory, the exact name tried first — and lands on the same
 /// answer by a different route.
 ///
 /// This cannot gate the located `.exe`-appending rule: `current_exe()` ends in `.exe` on Windows,
 /// so it takes the already-has-a-loadable-extension branch. The extensionless and
-/// unrelated-extension cases are gated in `crate::lookup`'s own tests, which force
-/// `windows: true` and so run on every host.
+/// unrelated-extension cases are gated in `search_tests`.
 #[skuld::test]
 fn resolve_an_absolute_path_to_an_existing_image_yields_that_path() {
     let me = std::env::current_exe().unwrap();
@@ -567,7 +610,7 @@ fn resolve_bare_name_is_not_taken_from_base_cwd() {
 #[skuld::test]
 fn resolve_bare_extensionless_name_appends_exe() {
     // Pins the `.exe`-append rule only, not which directory supplies the match: `cmd` lives in
-    // `System32`, so system-directory search (`crate::lookup::ResolveInput::system_dirs`) may
+    // `System32`, so system-directory search (`ResolveInput::system_dirs`) may
     // satisfy it before the ambient `PATH` is ever consulted.
     let p = find_inherited(std::path::Path::new("cmd"), None)
         .unwrap()
@@ -579,8 +622,8 @@ fn resolve_bare_extensionless_name_appends_exe() {
 }
 // ── The lookup's base ────────────────────────────────────────
 //
-// The lookup reads the CHILD's cwd (`Command::cwd()` when set, else the parent's — see
-// `crate::lookup::ResolveInput::cwd`'s doc), so the base must honour a `Command::cwd()`
+// The lookup reads the CHILD's cwd (`Command::get_current_dir()` when set, else the parent's — see
+// `ResolveInput::cwd`'s doc), so the base must honour a `Command::get_current_dir()`
 // override rather than being seeded from `std::env::current_dir()`. Otherwise the documented
 // escape hatch breaks: "write `./helper` to reach the current directory explicitly" would land on
 // the PARENT's ambient directory, the exact directory this crate exists to stop trusting.
@@ -610,7 +653,7 @@ fn find_falls_back_to_the_process_cwd_when_no_base_is_given() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("sp_b1_fallback.exe")).unwrap();
 
-    // A `None` base mirrors an unset `Command::cwd()` — the doc says that means "the parent's",
+    // A `None` base mirrors an unset `Command::get_current_dir()` — the doc says that means "the parent's",
     // i.e. the real process cwd, so the `None` fallback must still reach it rather than resolving
     // nothing. See `crate::lookup::lookup_tests::empty_path_elements_are_skipped`'s doc for why
     // exercising that needs a re-exec'd child.
@@ -654,7 +697,7 @@ fn resolve_skips_directory_shadow_and_finds_path_exe() {
     // searched, so planting it there would no longer exercise the `is_file` guard at all.
     //
     // Named `sp_dirtool.exe`, not extensionless `sp_dirtool`: the bare-name candidate rule (see
-    // `crate::lookup`'s `filename_candidates` doc) means the only filename ever tried for a bare
+    // `located_filenames`'s doc) means the only filename ever tried for a bare
     // `sp_dirtool` is `sp_dirtool.exe`. An extensionless shadow directory is never even looked at,
     // which would make `is_file()` -> `exists()` a silently green one-line mutation here — the
     // shadow has to be named exactly what the search will actually stat.
@@ -678,7 +721,7 @@ fn resolve_absolute_directory_is_not_returned() {
     let dir = tempfile::tempdir().unwrap();
     // An absolute path naming an existing *directory* is not a runnable program.
     //
-    // The directory itself is named `...exe` so `filename_candidates` leaves the name unchanged
+    // The directory itself is named `...exe` so `searched_filename` leaves the name unchanged
     // (its final component already ends in `.exe`) and the joined candidate is exactly this
     // existing directory. Passing `dir.path()` bare would instead produce a candidate of
     // `<tempdir-name>.exe`, which exists under NEITHER `is_file()` NOR `exists()` — making
@@ -714,8 +757,7 @@ fn path_wins_over_base_cwd_when_both_have_exe() {
 }
 // ── real Windows system directories, end to end ─────────────────────────────────────
 //
-// The core ordering policy is pinned host-independently in `crate::lookup::lookup_tests` (it takes
-// `system_dirs` as fabricated `PathBuf`s, by design, so it can run without Windows at all). These
+// The core ordering policy is pinned in `search_tests`, over fabricated `system_dirs`. These
 // tests instead exercise the REAL `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` wiring in
 // `windows_system_dirs` — the one part of this policy a cross-compile cannot validate, because
 // `cargo xwin check`/`clippy` only prove the code TYPE-CHECKS for Windows, never that it runs
@@ -883,7 +925,7 @@ fn get_system_windows_directory_via_names_its_own_api_on_failure() {
 /// separator) or an absolute path, proven by a closure that PANICS if called at all, rather than one
 /// that merely returns an error a search could recover from by falling through to the next step.
 /// This is the windows_raw mirror of `a_located_name_still_resolves_when_the_system_dirs_query_fails`
-/// in `crate::lookup::lookup_tests`, exercising the real Windows-specific plumbing
+/// in `search_tests`, exercising the real Windows-specific plumbing
 /// (`GetFullPathNameW` via `normalise_candidate`) rather than a fabricated stand-in.
 ///
 /// This does NOT prove that [`find`] and the raw backend pass `&windows_system_dirs` LAZILY, rather
@@ -1027,7 +1069,7 @@ impl PlantedInAppDir {
 }
 
 /// The app directory — the directory THIS test binary's own image loaded from — is not searched
-/// for a bare name (see `crate::lookup::ResolveInput::system_dirs`'s doc for why), even though
+/// for a bare name (see `ResolveInput::system_dirs`'s doc for why), even though
 /// `CreateProcessW`'s own NULL-`lpApplicationName` search visits it first. A copy of this very
 /// test binary is planted directly in `current_exe()`'s parent under a name that exists nowhere
 /// else — not on the `PATH` passed below, not in System32 or the Windows directory — so any

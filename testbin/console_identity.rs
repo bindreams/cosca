@@ -130,10 +130,12 @@ fn leads_a_group() -> &'static str {
 /// whitespace. `console` is three-way — `1` has one, `0` a MEASURED absence
 /// (`ERROR_INVALID_HANDLE`), `?` the probe itself failed — so a broken probe can never satisfy
 /// a test's `console=0` guard. `stdio` is the kind of each of the three std handles, `<in>,<out>,<err>`
-/// (see `std_kind`); no screen is read. `group` is whether a Ctrl+Break to this process's pid reaches a group
-/// it leads (see `leads_a_group`): `1` or `0` when this process has a console its caller is not on, `?`
-/// otherwise.
+/// (see `std_kind`); no screen is read. `ctrl_c_ignored` is whether this process ignores Ctrl+C (see
+/// `ignores_ctrl_c`). `group` is whether a Ctrl+Break to this process's pid reaches a group it leads (see
+/// `leads_a_group`): `1` or `0` when this process has a console its caller is not on, `?` otherwise. For a
+/// child given a new console, `group`, not `ctrl_c_ignored`, answers whether it leads a group.
 pub fn run(report_addr: &str, caller_pid: u32) {
+    let ctrl_c_ignored = u8::from(crate::ctrl_c_ignored::ignores_ctrl_c());
     let mut sock = crate::ack::connect_control(report_addr).expect("connect report socket");
 
     let pids = console_pids();
@@ -168,7 +170,7 @@ pub fn run(report_addr: &str, caller_pid: u32) {
 
     let argv0 = std::env::args().next().unwrap_or_default();
     let line = format!(
-        "pid={} console={console} sees_caller={sees_caller} hwnd={hwnd} visible={visible} stdio={stdio} group={group} argv0={}\n",
+        "pid={} console={console} sees_caller={sees_caller} hwnd={hwnd} visible={visible} stdio={stdio} ctrl_c_ignored={ctrl_c_ignored} group={group} argv0={}\n",
         std::process::id(),
         escape(&argv0),
     );

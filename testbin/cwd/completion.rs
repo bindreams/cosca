@@ -86,6 +86,45 @@ pub fn drive_dir(base: &str, image: &str) {
     }
 }
 
+/// `digit-drive <base> <image-child>`: maps the drive `1:` to `<d>` for the logon session
+/// (system-affecting, so its test runs on CI only), holding `bin\tool.exe` and `work`. Enters
+/// `\\?\1:\work` and reports the cwd held and the image a rooted `raw_executable()` loads there, then
+/// the image it loads from `<d>` with that directory as `current_dir`.
+pub fn digit_drive(base: &str, image: &str) {
+    let d = canonical(base);
+    for sub in ["bin", "work"] {
+        std::fs::create_dir_all(d.join(sub)).expect("create the drive's directories");
+    }
+    std::fs::copy(image, d.join(r"bin\tool.exe")).expect("copy the image child");
+    let render = Render(vec![(d.to_str().unwrap().to_owned(), "<d>")]);
+    let mut subst = match Subst::new("1:", &d) {
+        Ok(s) => s,
+        Err(e) => return outln!("subst=err {e}"),
+    };
+    let work = r"\\?\1:\work";
+    let written = std_output(&mut std::process::Command::new(r"\\?\1:\bin\tool.exe"));
+    outln!("std_written={}", spawned(written, "image=", &render));
+    let set = set_cwd(OsStr::new(work));
+    outln!("set={}", outcome(&set));
+    if set.is_ok() {
+        outln!("cwd={}", std::env::current_dir().expect("the cwd just set").display());
+        let mut rooted = cosca::Command::new();
+        rooted.raw_executable(r"\bin\tool.exe").commandline("tool");
+        outln!("raw_rooted={}", spawned(cosca_output(&mut rooted), "image=", &render));
+    }
+    set_cwd(d.as_os_str()).expect("leave the mapped drive");
+    let mut rooted = cosca::Command::new();
+    rooted
+        .raw_executable(r"\bin\tool.exe")
+        .commandline("tool")
+        .current_dir(work);
+    outln!(
+        "raw_rooted_in_dir={}",
+        spawned(cosca_output(&mut rooted), "image=", &render)
+    );
+    subst.remove().expect("remove the mapping of 1:");
+}
+
 /// Where cosca and std run a child given the rooted `current_dir(r"\x")` from this process's cwd.
 pub fn rooted_cwd(image: &str, render: &Render) {
     let mut raw = cosca::Command::new();

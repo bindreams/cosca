@@ -13,7 +13,7 @@ use super::pkexec::{Pkexec, PkexecVersion};
 use super::plan::{launches_pkexec, BackendSet, FrontState, Host, Os, PosixFront, RequestFacts, Transition};
 use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
-use crate::command::{Command, CommandInput, EnvOp};
+use crate::command::{Arguments, Command, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
 use crate::lookup::ErrorPolicy;
 use crate::stdio::{Fd, ResolvedStdio};
@@ -667,7 +667,7 @@ fn sanitized_env(cmd: &Command) -> Result<SanitizedEnv, Error> {
             map.insert(k.clone(), v.clone());
         }
     }
-    let (kept, stripped) = cmd.elevation_request().sanitizer.apply(map.into_iter().collect());
+    let (kept, stripped) = cmd.get_sanitize_env().apply(map.into_iter().collect());
     if let Some((k, _)) = kept.iter().find(|(k, _)| !valid_env_name(k)) {
         return Err(unsupported_env_name(k));
     }
@@ -676,10 +676,9 @@ fn sanitized_env(cmd: &Command) -> Result<SanitizedEnv, Error> {
 
 /// What the planner reads of `cmd`'s request, given its sanitized `.env()`.
 fn request_facts(cmd: &Command, env: &SanitizedEnv) -> RequestFacts {
-    let request = cmd.elevation_request();
     RequestFacts {
-        backend: request.backend,
-        auth: request.auth.clone(),
+        backend: cmd.get_elevation_backend(),
+        auth: cmd.elevation_auth_with_secret().clone(),
         forwards_env: env.forwards(),
     }
 }
@@ -715,7 +714,7 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
             source: None,
         });
     }
-    if cmd.fds().keys().any(|f| f.raw() >= 3) {
+    if cmd.get_fds().any(|(f, _)| f.raw() >= 3) {
         return Err(Error::Unsupported {
             op: "fd >= 3 on an elevated POSIX child".into(),
             platform: "unix",
@@ -733,7 +732,7 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
             source: None,
         });
     }
-    if matches!(auth, Auth::Stdin(_)) && cmd.fds().contains_key(&Fd::STDIN) {
+    if matches!(auth, Auth::Stdin(_)) && cmd.get_stdin().is_some() {
         return Err(Error::Unsupported {
             op: "Auth::Stdin with a caller-configured stdin".into(),
             platform: "unix",
@@ -750,7 +749,7 @@ fn posix_structural_launch(cmd: &Command, backend: Backend, auth: &Auth) -> Resu
 /// [`rewrite_with`] on this host: its OS and privilege, and the backends on `path_var`, the `PATH` of
 /// the spawn's one reading of this process's environment, under `cmd`'s lookup policy.
 pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<PosixRewrite, Error> {
-    let policy = cmd.lookup_policy().clone();
+    let policy = cmd.get_on_lookup_error().clone();
     rewrite_with(cmd, host_os(), |request| {
         Host::detect(request, path_var, &policy, is_elevated())
     })
@@ -762,18 +761,18 @@ pub(crate) fn rewrite(cmd: &mut Command, path_var: Option<&OsStr>) -> Result<Pos
 /// Keying on the resolved `Transition` instead would break it: `plan()` yields `RunAsIs` under
 /// root, so the same request would be accepted as root and rejected as a normal user.
 fn structural_launch(cmd: &Command, os: Os) -> Result<Launch, Error> {
-    let request = cmd.elevation_request();
-    if super::plan::is_macos_gui_auto(os, request.backend, &request.auth) {
+    let (backend, auth) = (cmd.get_elevation_backend(), cmd.elevation_auth_with_secret());
+    if super::plan::is_macos_gui_auto(os, backend, auth) {
         super::macos::gui_structural_launch(cmd)
     } else {
-        posix_structural_launch(cmd, request.backend, &request.auth)
+        posix_structural_launch(cmd, backend, auth)
     }
 }
 
 /// Gate, detect, plan, and build a DERIVED command. A request refused for its shape on `os` is
 /// refused before `detect` runs, so it never runs pkexec's version probe. `detect` answers the
 /// host for the sanitized request. Host state comes only from `detect`. The caller's `Command`
-/// `input`/`env_ops` are left untouched (non-destructive): the caller's fd 0-2 stdio is MOVED into
+/// `arguments`/`env_ops` are left untouched (non-destructive): the caller's fd 0-2 stdio is MOVED into
 /// the derived command (`ResolvedStdio::File` is not `Clone`).
 pub(crate) fn rewrite_with(
     cmd: &mut Command,
@@ -807,11 +806,11 @@ pub(crate) fn rewrite_with(
             // command (the ORIGINAL argv, sanitized env, fds MOVED). No backend runs, so the
             // derived command spawns as an unelevated one does.
             let env_ops: Vec<EnvOp> = kept.iter().map(|(k, v)| EnvOp::Set(k.clone(), v.clone())).collect();
-            let input = CommandInput::Argv(std::iter::once(launch.program).chain(launch.args).collect());
+            let input = Arguments::Argv(std::iter::once(launch.program).chain(launch.args).collect());
             let derived = cmd.derive_for_elevation(
-                input,
+                Some(input),
                 env_ops,
-                cmd.cwd().map(ToOwned::to_owned),
+                cmd.get_current_dir().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::AlreadyElevated,
                     stripped_env: stripped,
@@ -873,9 +872,9 @@ pub(crate) fn rewrite_with(
                 ElevatedStdio::Passthrough
             };
             let mut derived = cmd.derive_for_elevation(
-                CommandInput::Argv(argv),
+                Some(Arguments::Argv(argv)),
                 new_ops,
-                cmd.cwd().map(ToOwned::to_owned),
+                cmd.get_current_dir().map(ToOwned::to_owned),
                 ElevationReport {
                     via: ElevatedVia::Wrapped(backend),
                     stripped_env: stripped,
