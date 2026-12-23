@@ -579,7 +579,7 @@ pub(crate) struct RootHandle<'a> {
 }
 
 impl RootHandle<'_> {
-    /// One the rule saw exited (`need`) has exited, with no further look.
+    /// One whose exit was seen (`need`) has exited, with no further look.
     pub(crate) fn gated(mut self, need: crate::elevation::front::KillNeed) -> Self {
         self.exit_seen = need == crate::elevation::front::KillNeed::Exited;
         self

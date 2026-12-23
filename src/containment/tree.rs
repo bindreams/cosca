@@ -196,9 +196,9 @@ impl Tree {
     /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). A waiting kill may kill it
     /// again: see [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A
     /// kill that kills again waits for those recorded members too, besides what it reaches. `wait` says
-    /// whether the members the kill reaches are read for a wait. The wait is never for the root: its owner
-    /// waits for it when the tree's record says it ended ([`root_ended`](Self::root_ended)), which the
-    /// kill writes from the reach the mechanism reports
+    /// whether the members the kill reaches are read for a wait. The wait is never for the root, which is its owner's
+    /// to wait for. The kill writes the tree's record that the root ended ([`root_ended`](Self::root_ended)) from
+    /// the reach the mechanism reports
     /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root`
     /// at its own send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the
     /// root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.

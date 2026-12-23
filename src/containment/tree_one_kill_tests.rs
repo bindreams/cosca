@@ -223,7 +223,12 @@ fn a_walk_with_no_root_whose_root_kill_failed_leaves_the_tree_to_a_later_kill() 
     let walk = crate::containment::treewalk::WalkToken::new();
 
     child
-        .kill_tree_after("graceful_shutdown_tree", None, Some(&walk))
+        .kill_tree_after(
+            "graceful_shutdown_tree",
+            None,
+            Some(&walk),
+            crate::child::RootSeen::MayRun,
+        )
         .answer()
         .expect_err("the root's kill failed");
 
@@ -344,13 +349,12 @@ fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_del
 
 /// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
 /// zombie keeps its credentials), as `outcome` sends the kill to the root alone. The refusal is the exit's
-/// own: the root's record is written with no further look, and `kill_tree` waits for the front.
+/// own: the root's record is written, and `kill_tree` does not look for the exit again, for the refusal or to wait.
 fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment, outcome: TreeKillOutcome) {
     use crate::os_process::child::{ExitRecord, PeekOutcome};
 
     let exited = Ok(PeekOutcome::Exit(ExitRecord::Status(Default::default())));
-    // `kill_tree`'s wait.
-    let root = root_looking([Answer::Exited])
+    let root = root_looking([Answer::Err(std::io::ErrorKind::InvalidData)])
         .peeks([exited])
         .signals([Err(std::io::ErrorKind::PermissionDenied.into())]);
     let (fake, _) = FakeContains::new(containment, false);
@@ -364,12 +368,13 @@ fn kill_tree_over_an_exited_front_whose_kill_is_refused(containment: Containment
         "the root was killed through its handle"
     );
     assert!(child.tree.root_ended(), "the root's record");
-    assert_eq!(root.looks(), 1, "kill_tree waited for the front");
+    assert_eq!(root.looks(), 0, "the exit the rule saw is not looked for again");
 }
 
 /// Over a walk that found no root.
 ///
-/// Mutant: a refused kill of an exited front answers an exit that is not recorded.
+/// Mutants: a refused kill of an exited front answers an exit that is not recorded; the front joins the wait though
+/// the rule saw its exit.
 #[skuld::test]
 fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_walk_with_no_root() {
     kill_tree_over_an_exited_front_whose_kill_is_refused(
@@ -380,7 +385,7 @@ fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_walk_with_no_root()
 
 /// Over a skip that leaves the root to its own kill.
 ///
-/// Mutant: as for the walk with no root.
+/// Mutants: as for the walk with no root.
 #[cfg(unix)]
 #[skuld::test]
 fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_skip_that_kills_the_root_alone() {
@@ -397,7 +402,8 @@ fn a_refused_kill_of_an_exited_front_records_it_ended_over_a_skip_that_kills_the
 }
 
 /// The rule saw a front exited, the walk's kill of it is refused, and any further look would fail. The exit that was
-/// seen stays true: the tree's kill is `Ok`, the root is recorded ended, and the tree is vouched for.
+/// seen stays true: the root is recorded ended, and the tree's kill answers as over any exited root with no member
+/// found, `Unassessable`, with neither the refusal nor a look's failure.
 ///
 /// Mutant: the root of the tree's kill reads its exit again, though the rule saw it.
 #[cfg(unix)]
@@ -423,9 +429,12 @@ fn a_tree_kill_of_a_front_the_rule_saw_exited_does_not_look_again_when_its_kill_
     let killed = child.send_kill_tree();
 
     assert_eq!(fake.signal_calls(), [Sig::Kill], "the walk sent the root its one kill");
-    assert!(killed.is_ok(), "{killed:?}");
+    assert!(
+        matches!(&killed, Err(Error::Unassessable { detail, source: None }) if detail.contains("has exited")),
+        "{killed:?}"
+    );
     assert!(child.tree.root_ended(), "the root's record");
-    assert_eq!(child.tree.state(), TreeStatus::Killed);
+    assert_ne!(child.tree.state(), TreeStatus::Killed, "no walk vouches for the tree");
     drop(stdin);
 }
 

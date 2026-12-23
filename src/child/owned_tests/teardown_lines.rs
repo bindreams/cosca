@@ -439,7 +439,6 @@ fn say_in_a_report(caller: crate::containment::dispatch::TeardownCaller, torn: T
         caller,
         root_pid: PID,
         root: RootState::Unreaped,
-        tree_killed: false,
     };
     let mut report = crate::child::drop_report::DropReport::new(&view);
     report.fold_clause(torn);

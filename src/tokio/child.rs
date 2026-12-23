@@ -429,7 +429,8 @@ impl Child {
     /// what it reports. The [`Swept`] has the answer and the wait for what the kill reached, which the
     /// caller awaits ([`wait_async`](Swept::wait_async)). The caller has checked that the tree is contained.
     pub(crate) fn kill_tree_after(&self, op: &'static str, earlier: Option<&str>) -> Swept<'_> {
-        self.inner.kill_tree_after(op, earlier, None)
+        self.inner
+            .kill_tree_after(op, earlier, None, crate::child::RootSeen::MayRun)
     }
 
     /// Send the graceful termination signal to the contained group — `SIGTERM` via
