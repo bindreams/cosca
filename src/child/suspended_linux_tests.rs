@@ -312,6 +312,58 @@ fn a_held_spawn_whose_attach_fails_is_not_started() {
     assert_a_failed_held_spawn_is_not_started(crate::child::spawn::fault::set_force_attach_failure);
 }
 
+/// A held spawn whose attach fails while the kill of its child is refused (as a seccomp filter refuses it,
+/// with an errno of its own) is not started: its one warn names the child it leaves, and its return closes
+/// the gate, on which the child ends by itself, unrun.
+///
+/// Mutants: the failed spawn leaves the gate open; a pidfd says its kill is refused for permission alone;
+/// a refused kill of a child that never ran is asserted against.
+#[skuld::test]
+fn a_held_spawn_whose_attach_fails_and_whose_kill_is_refused_leaves_a_child_that_ends_unrun() {
+    let own_sockets = || -> Vec<(i32, String)> {
+        descriptors_of(std::process::id() as libc::pid_t)
+            .into_iter()
+            .filter(|(_, name)| name.starts_with("socket:"))
+            .collect()
+    };
+    crate::log_capture::install();
+    let (_dir, marker) = marker();
+    let sockets_before = own_sockets();
+    let mark = crate::log_capture::mark();
+    let refused = crate::signal::seams::fail_kills_with(libc::ENOSYS);
+    crate::child::spawn::fault::set_force_attach_failure(true);
+    let spawned = touch(&marker).spawn_suspended();
+    crate::child::spawn::fault::set_force_attach_failure(false);
+    drop(refused);
+
+    let err =
+        crate::child::spawn::failure::expect_not_started(spawned.expect_err("the forced failure fails the spawn"));
+    assert!(matches!(&err, Error::Containment { .. }), "the attach's error: {err:?}");
+    let Some(crate::identity::Resolved::Found(id)) = crate::child::spawn::fault::take_captured() else {
+        panic!("the seam captured no identity of the child");
+    };
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert_eq!(warns.len(), 1, "one warn for the failed spawn: {warns:?}");
+    let errno = std::io::Error::from_raw_os_error(libc::ENOSYS).to_string();
+    assert!(
+        warns[0].contains(&id.pid().to_string()) && warns[0].contains(&errno),
+        "the warn names the child and the refusal: {warns:?}"
+    );
+    // The gate is a socket pair. Checked before the wait, which an open gate would hold for ever.
+    assert_eq!(own_sockets(), sockets_before, "the failed spawn closed the gate");
+
+    let pid = Pid::from_raw(id.pid() as i32).expect("a positive pid");
+    let ended = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED)
+        .expect("the child is left for this process to reap")
+        .expect("a blocking waitid returns an ended child");
+    assert_eq!(
+        ended.exit_status(),
+        Some(crate::child::spawn::fork_spawn::STEP_EXIT),
+        "the child ended by itself, in its hold: {ended:?}"
+    );
+    assert!(!marker.exists(), "the program never ran");
+}
+
 /// The held spawn of `touch` with the failure `force` arms forced: not started, the child reaped, and no
 /// marker.
 #[track_caller]

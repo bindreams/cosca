@@ -247,7 +247,8 @@ impl<K: Kernel + Send> OsChild for WindowsProcess<K> {
     }
 
     fn wait_may_fail(&self) -> bool {
-        !self.has_synchronize()
+        debug_assert!(self.has_synchronize(), "a child's handle can be waited on");
+        false
     }
 
     fn peek(&self) -> Result<PeekOutcome, Error> {

@@ -32,8 +32,8 @@ pub(crate) trait OsChild: OsProcess {
 
     /// Whether a wait or a look on this handle may fail, as whatever built the handle knows it. `true`
     /// on Linux and macOS, where the kernel can refuse the call on a good descriptor (`poll` answers
-    /// `EINVAL` at an `RLIMIT_NOFILE` of 0); `false` for a Windows handle holding `SYNCHRONIZE`. A
-    /// teardown's contract reads it.
+    /// `EINVAL` at an `RLIMIT_NOFILE` of 0); `false` for a Windows child's handle, which holds
+    /// `SYNCHRONIZE`. A teardown's contract reads it.
     fn wait_may_fail(&self) -> bool;
 
     /// The kernel this child was built with, which every read of it asks: the one place a read by the

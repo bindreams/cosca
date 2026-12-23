@@ -479,8 +479,7 @@ pub(crate) enum RootKill {
 }
 
 /// What a teardown over a handle may come to: what the handle allows, from its constructor
-/// ([`KillRefusal`], [`OsChild::wait_may_fail`](crate::os_process::child::OsChild::wait_may_fail)). The
-/// teardown's caller states nothing.
+/// ([`KillRefusal`], [`OsChild::wait_may_fail`](crate::os_process::child::OsChild::wait_may_fail)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Expect {
     pub(crate) refusal: KillRefusal,

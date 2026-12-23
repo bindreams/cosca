@@ -534,17 +534,21 @@ fn a_uac_child_lends_the_handle_its_launch_returned() {
     assert_eq!(denied.code(), HRESULT::from_win32(ERROR_ACCESS_DENIED.0));
 }
 
-// What each handle kind allows: the contract of a kill's refusal =====
+// What each handle kind allows: the contract of a kill's refusal and of a failed wait =====
 
 /// Each kind of Windows handle states what its kill may be refused for, from how its constructor
 /// built it: a `CreateProcess` handle holds `PROCESS_TERMINATE`, so never; a UAC elevation's handle
-/// from the access it was granted.
+/// from the access it was granted. Each holds `SYNCHRONIZE`, so none says its wait may fail.
 ///
-/// Mutants: `for_uac` takes the handle for a `CreateProcess` one, or a granted right for a missing one.
+/// Mutants: `for_uac` takes the handle for a `CreateProcess` one, or a granted right for a missing one;
+/// a UAC handle says its wait may fail.
 #[skuld::test]
-fn each_windows_handle_kind_states_what_its_kill_may_be_refused_for() {
+fn each_windows_handle_kind_states_what_its_kill_may_be_refused_for_and_that_its_wait_does_not_fail() {
     let owner = Suspended::spawn();
-    let kind = |process: WindowsProcess<HostKernel>| process.kill_refusal();
+    let kind = |process: WindowsProcess<HostKernel>| {
+        assert!(!process.wait_may_fail(), "a child's handle can be waited on");
+        process.kill_refusal()
+    };
     assert_eq!(
         kind(WindowsProcess::for_child(HostKernel, owner.duplicate(), owner.pid)),
         KillRefusal::Never

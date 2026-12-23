@@ -191,14 +191,12 @@ In order:
      containment that needs one fails the attach. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
-     finds the child or cannot say, so no Windows spawn fails on it. A
-     teardown over a handle
-     is told nothing of the child by its caller. The handle's constructor alone decides both what a
-     kill may be refused for (`OsChild::kill_refusal`) and whether a wait may fail
-     (`OsChild::wait_may_fail`). On Linux and macOS a kill may be refused for any reason
-     (`KillRefusal::Any`) and a wait may fail; on Windows neither happens on a handle with the rights
-     (`PROCESS_TERMINATE`, `SYNCHRONIZE`): a `CreateProcess` handle has both, a UAC handle what it was
-     granted. Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
+     finds the child or cannot say, so no Windows spawn fails on it. For a
+     teardown over a handle, the handle's constructor decides what a kill may be refused for
+     (`OsChild::kill_refusal`) and whether a wait may fail (`OsChild::wait_may_fail`). On Linux and
+     macOS a kill may be refused for any reason (`KillRefusal::Any`) and a wait may fail; on Windows a
+     handle with `PROCESS_TERMINATE` is never refused a kill, and a wait on a child's handle does not
+     fail: a `CreateProcess` handle has that right, a UAC handle what it was granted. Together they make the `Expect` that `warn_teardown`, which logs the teardown's warn,
      asserts. No spawn starts a background reaping thread.
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a

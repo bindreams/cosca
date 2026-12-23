@@ -448,8 +448,8 @@ pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
 /// reported that its refusing placement failed, which the attach reads. `unlistable` is [`failed`]'s.
 ///
 /// A child that was held, or settled before its hold, is judged by its channel as any child is. Any
-/// other held child never ran, one whose pidfd could not be looked at included: it `execve`s only after
-/// the release, which only `resume` sends, once the spawn has returned it.
+/// other held child never ran: it `execve`s only after the release, which only `resume` sends, once the
+/// spawn has returned it.
 pub(super) fn verdict(
     pid: u32,
     held: Option<HeldOutcome>,
@@ -540,7 +540,6 @@ fn conclude(
             _ = read_records(status, on_failure.placement.as_deref_mut());
             let cause = Error::Io(io_context(UNMOVABLE_PIDFD, e));
             return Err(match gate {
-                // Another thread may have `dup2`'d over the slot: the number may name another file.
                 Some(_) => not_started(pid, pidfd, cause, kernel, on_failure),
                 None => may_have_started(pid, pidfd, cause, kernel, on_failure),
             });
