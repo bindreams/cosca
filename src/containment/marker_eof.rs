@@ -142,8 +142,7 @@ pub(crate) mod drain_test_hooks {
 /// descriptor on one shared queue would take each other's place.
 ///
 /// This process must hold no copy of the marker's write end, or the edge never fires: the spawn
-/// gives its only copy to the `std::process::Command` it drops right after spawning
-/// (`fdmarker::install`).
+/// gives its only copy to the child's steps (`fdmarker::install`), which it drops right after the fork.
 pub(crate) fn arm(read_end: BorrowedFd<'_>) -> Result<Kqueue, Error> {
     debug_assert!(
         !holds_write_end(read_end),

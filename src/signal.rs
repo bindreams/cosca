@@ -216,7 +216,7 @@ pub(crate) fn read_identity(
 }
 
 /// The error for adopting a child whose by-pid identity read failed as `failure`. Tests
-/// only: a spawn takes the child's own report.
+/// only: a spawn takes the id the child sends.
 #[cfg(all(target_os = "macos", test))]
 pub(crate) fn identity_unreadable(pid: u32, failure: crate::identity::PidinfoFailure) -> crate::error::Error {
     crate::error::Error::Unassessable {

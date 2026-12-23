@@ -1,8 +1,8 @@
 //! Moving a descriptor out of the stdio slots.
 //!
 //! With 0, 1 or 2 closed, the lowest free number is a stdio slot, and a descriptor created there is
-//! at risk twice: the application may `dup2` its stdio back over it, and std `dup2`s a child's
-//! stdio into those slots before any `pre_exec` hook runs. A descriptor this crate holds for a
+//! at risk twice: the application may `dup2` its stdio back over it, and a child
+//! `dup2`s its stdio into those slots before its later steps run. A descriptor this crate holds for a
 //! child's lifetime is therefore moved to 3 or above.
 
 use std::io;

@@ -1489,10 +1489,10 @@ fn spawn_pid_is_cleared_once_the_hook_has_run() {
 /// A bare program name no `PATH` holds.
 const MISSING_PROGRAM: &str = "cosca-no-such-program-142";
 
-/// A program that cannot be executed fails the spawn before it could start: std collected the
-/// child whose `exec` failed.
+/// A program that is nowhere fails the spawn before it could start: on Unix the search in the parent
+/// finds no file, and on Windows std's spawn fails.
 ///
-/// Mutant: a failed `std` spawn answers that the program may have started.
+/// Mutant: that failure answers that the program may have started.
 #[skuld::test]
 fn a_failed_exec_did_not_start_the_program() {
     let mut cmd = crate::test_child::command(Console::Hidden);

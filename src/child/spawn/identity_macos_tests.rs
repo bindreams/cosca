@@ -1,5 +1,5 @@
 //! The macOS spawn's identity check. macOS has no handle to pin a pid, so the identity, the unique id
-//! the child reported, is checked by `peek_verified`, which reads the pid's unique id.
+//! the child sent, is checked by `peek_verified`, which reads the pid's unique id.
 
 use std::cell::{Cell, RefCell};
 
@@ -376,8 +376,7 @@ pub(crate) fn arm_launchd_hold(pid: &Rc<Cell<u32>>, kernel: &FakeKernel<'_>, wri
 
 // The child's own unique-id read =====
 
-/// The spawn takes the child's own report and reads the unique id by pid only for the running
-/// check.
+/// The spawn takes the unique id the child sends, and reads it by pid only for the running check.
 ///
 /// Mutant: the spawn reads the unique id by pid to adopt it, which the count of the kernel's
 /// unique-id reads of the child shows.
@@ -385,7 +384,7 @@ pub(crate) fn arm_launchd_hold(pid: &Rc<Cell<u32>>, kernel: &FakeKernel<'_>, wri
 fn macos_sync_spawn_takes_the_childs_own_unique_id_and_reads_its_unique_id_by_pid_only_in_the_running_peek() {
     let (mut cmd, writer) = sync_blocker();
     let kernel = Arc::new(FakeKernel::over(&HostKernel));
-    let child = spawn_over(&mut cmd, Arc::clone(&kernel)).expect("the child's own report needs no by-pid read");
+    let child = spawn_over(&mut cmd, Arc::clone(&kernel)).expect("the id the child sends needs no by-pid read");
     assert_eq!(
         kernel.unique_info_reads(child.pid()),
         1,
@@ -395,7 +394,7 @@ fn macos_sync_spawn_takes_the_childs_own_unique_id_and_reads_its_unique_id_by_pi
     drop(child);
 }
 
-/// The identity a spawn takes is the child's report: its key is the unique id the child reported, and
+/// The identity a spawn takes is keyed by the unique id the child sent, and
 /// nothing is read by pid beyond the check that the pid still names the child (its peek).
 ///
 /// Mutant: the identity is read by pid (`ProcessId::of_with`), one record read more than the peek makes.

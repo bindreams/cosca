@@ -1,4 +1,4 @@
-//! cosca-owned fd mapping, the last step of the spawn's [`InChild`] hook: dup2's parent-process
+//! cosca-owned fd mapping, a late step of the spawn's [`InChild`]: dup2's parent-process
 //! descriptors onto child descriptor numbers, replacing the `command-fds` dependency.
 //!
 //! # Why cosca owns this now
@@ -27,38 +27,23 @@
 //!    retry is bounded by the number of `child_fd`s: `F_DUPFD_CLOEXEC` always returns a
 //!    genuinely free number, so at most one collision can occur per `child_fd`;
 //!  - relocates, in the parent before any fork, any mapping whose `parent_fd` sits below fd 3
-//!    (see [`install`]) — on Linux the stdio plan runs first among the child's steps, and its
-//!    `dup2`s onto 0 to 2 would clobber a source left there; on macOS std's OWN stdio setup
-//!    (`.stdin()`/`.stdout()`/`.stderr()`) runs its `dup2`s in the child BEFORE any `pre_exec`
-//!    hook. Either way a mapping source left at fd 0/1/2 would be silently clobbered before the
-//!    [`InChild`] steps got to it;
+//!    (see [`install`]) — the stdio plan runs earlier among the child's steps, and its `dup2`s
+//!    onto 0 to 2 would silently clobber a source left there;
 //!  - checks every post-fork syscall (raw `libc` or rustix) and turns a failure into an
 //!    `io::Error` — except the one `close` of a temporary this module exclusively owns (see
 //!    [`dup_avoiding`]), whose result is intentionally ignored: on Linux a same-process `close`
 //!    can legitimately report `EIO`/`EINTR` well after the descriptor is released (e.g. a flush
 //!    error on an NFS/FUSE-backed mapping source), so treating that as fatal would abort an
 //!    otherwise-fine spawn;
-//!  - retries a syscall interrupted by `EINTR`, with no arbitrary bound (mirrors the
-//!    codebase's other `pre_exec`/raw-syscall retry sites — see e.g.
-//!    `containment::cgroup::channel`).
+//!  - retries a syscall interrupted by `EINTR`, with no arbitrary bound.
 //!
 //! An out-of-range but syscall-representable `child_fd` (e.g. 1_000_000, or `i32::MAX`) is
 //! deliberately NOT rejected here: it is a normal spawn-time condition (bounded by the child's
 //! own `RLIMIT_NOFILE`) and is left to fail exactly the way any other post-fork syscall failure
-//! does — `dup2` returns `EBADF`, the checked closure returns that as an `io::Error`, and
-//! the spawn's child-to-parent error channel turns that into an ordinary `Err` from the spawn.
-//!
-//! On the spawn core (`child::spawn::fork_exec`: every Linux spawn, and macOS's start-suspended one)
-//! that channel is the core's, whose write end is kept off every `child_fd` (`InChild::mapped_fds`),
-//! so no mapping can replace it. On macOS's std route it is std's own error pipe, with one known
-//! exception: std allocates it itself, inside `spawn()`,
-//! AFTER this module's own dup2 plan has already been built from the caller's `child_fd`s. Nothing
-//! here steers a `child_fd` away from whatever number that pipe's write end lands on. If a caller's
-//! `child_fd` equals that number, this module's own pass 2 dup2s the caller's mapping onto it —
-//! closing std's error channel before the child ever calls `exec`. A dup2 or exec failure after
-//! that point (including the out-of-range case above) writes std's errno bytes into the caller's
-//! mapped fd instead of reaching the parent, and `spawn()` wrongly returns `Ok`. Not fixed there: a
-//! cosca-owned fork and error channel would fix it.
+//! does — `dup2` returns `EBADF`, the step returns that as an `io::Error`, and
+//! the spawn core's status channel (`child::spawn::fork_exec`) turns that into an ordinary `Err` from
+//! the spawn. The channel's write end is kept off every `child_fd` (`InChild::mapped_fds`), so no
+//! mapping can replace it.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -68,9 +53,9 @@ use crate::above_stdio::{dup_avoiding, dup_fd_cloexec_at_or_above, FIRST_ABOVE_S
 
 use super::in_child::InChild;
 
-/// Add `mappings` (child fd -> the parent fd `dup2`ed onto it) to `steps`, whose hook runs them
-/// last, after every step that may still need a descriptor they could replace (see [`InChild`]).
-/// The plan owns each parent fd, so it stays open until the spawn completes.
+/// Add `mappings` (child fd -> the parent fd `dup2`ed onto it) to `steps`, which run them
+/// after every step that may still need a descriptor they could replace (see [`InChild`]).
+/// The plan owns each parent fd, so it stays open until the fork.
 ///
 /// A no-op (adds no step) for an empty `mappings`.
 ///
@@ -80,22 +65,15 @@ use super::in_child::InChild;
 /// `EBADF`) spawn failure rather than a parent-side refusal.
 ///
 /// Before building the plan, relocates (in the parent, before any fork) any mapping whose
-/// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`. The reason differs by route: on
-/// the spawn core the stdio plan (`Plan::stdio`) is an early step of the child, and its `dup2`s onto 0
-/// to 2 would clobber a source left there before this plan ran; on macOS's std route std's own stdio
-/// `dup2`s run before any `pre_exec` hook. That relocation is the only parent-side failure mode left: an
+/// `parent_fd` sits below fd 3, via `F_DUPFD_CLOEXEC(fd, 3)`: the stdio
+/// plan (`Plan::stdio`) is an earlier step of the child, and its `dup2`s onto 0 to 2 would clobber a
+/// source left there before this plan ran. That relocation is the only parent-side failure mode left: an
 /// ordinary `Err` (e.g. `EMFILE`) if the duplicate itself cannot be made.
 ///
 /// The vacated original number is deliberately NOT freed at this point: it stays open, owned by
-/// the `Plan` (see `Plan::_retired`), until the command holding `steps`' hook drops. On macOS,
-/// freeing it any earlier would let `Command::spawn`'s own internal fd allocation — most
-/// importantly its child-to-parent CLOEXEC error-reporting pipe, which `spawn()` opens at the
-/// lowest free number — claim that exact number in the parent. Std's OWN child-side stdio dup2
-/// runs before any `pre_exec` hook (including this module's own), so if that pipe's write end
-/// landed on a freed 0/1/2 slot, std's own dup2 would close it before this module's `pre_exec`
-/// ever got a chance to run, and a post-fork failure would then have nowhere left to report to.
-/// On Linux the spawn core's channel and the clone's pidfd are moved above stdio, so the
-/// retention is not needed for them; it is the same on both platforms.
+/// the `Plan` (see `Plan::_retired`), until `steps` drops, which the spawn does right after the fork.
+/// So nothing the spawn opens in between lands on that number, where the child's stdio `dup2`s would
+/// replace it. The core's status channel does not depend on this: it is moved above stdio itself.
 pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd>) -> io::Result<()> {
     if mappings.is_empty() {
         return Ok(());
@@ -125,7 +103,7 @@ pub(crate) fn install(steps: &mut InChild, mut mappings: BTreeMap<RawFd, OwnedFd
     Ok(())
 }
 
-/// The dup2 plan, precomputed in the parent so the `pre_exec` closure does no allocation.
+/// The dup2 plan, precomputed in the parent so the child does no allocation.
 pub(crate) struct Plan {
     /// Child fd -> the parent fd `dup2`ed onto it.
     mappings: BTreeMap<RawFd, OwnedFd>,
@@ -135,9 +113,7 @@ pub(crate) struct Plan {
     child_fds: Vec<RawFd>,
     /// Original low-numbered (`< 3`) `parent_fd`s that `install` relocated before this `Plan` was
     /// built, kept open here purely so their numbers stay busy in the parent — not read by
-    /// `apply`, dropped (closing them) only when this `Plan`, and so this whole `pre_exec`
-    /// closure, drops. See `install`'s own doc comment for why closing them any earlier is
-    /// unsafe.
+    /// `apply`, dropped (closing them) only when this `Plan` drops. See `install`'s own doc comment.
     _retired: Vec<OwnedFd>,
 }
 
@@ -164,8 +140,7 @@ impl Plan {
 
     /// Async-signal-safe: no allocation, every syscall's return value is checked (module docs:
     /// except `dup_avoiding`'s own temporary-fd `close`, whose result is intentionally ignored —
-    /// see `dup_avoiding`'s own comment for why), `EINTR` is retried with no arbitrary bound
-    /// (matches the codebase's other `pre_exec`/raw-syscall retry sites).
+    /// see `dup_avoiding`'s own comment for why), `EINTR` is retried with no arbitrary bound.
     pub(super) fn apply(&mut self) -> io::Result<()> {
         if self.mappings.is_empty() {
             return Ok(());

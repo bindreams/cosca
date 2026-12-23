@@ -25,7 +25,7 @@ use crate::identity::ProcessId;
 use crate::pipe::ParentEnd;
 use crate::stdio::{Direction, Fd, ResolvedStdio};
 
-// A child-side descriptor handed to std via `Stdio::from`.
+// A child-side descriptor, which the child `dup2`s onto its number.
 #[cfg(unix)]
 pub(crate) type ChildEnd = std::os::unix::io::OwnedFd;
 #[cfg(unix)]
@@ -538,8 +538,8 @@ fn spawn_reported<S: Start>(
         prepared.watch_front(pid);
     }
     // Read the identity while the child is still unreaped, and check the read against what the spawn
-    // holds of the child: the box's pidfd on Linux; on macOS the identity is the child's reported unique
-    // id, checked against what the pid holds now (the pid alone does not say whom it names once
+    // holds of the child: the box's pidfd on Linux; on macOS the identity is the unique id the child
+    // sent, checked against what the pid holds now (the pid alone does not say whom it names once
     // something else has reaped the child); on Windows the process handle pins
     // the pid, so the read stands. The attach takes
     // this identity and does not re-read the root's, so a reap and reuse after the check cannot
@@ -727,11 +727,10 @@ enum Unidentified {
     MayHaveStarted { holders: Option<crate::containment::Tree> },
 }
 
-/// macOS: gives up the child `pid`, whose unique id never reached this process (its report is not one, or
-/// never came), so nothing shows its pid still names it and no `MacosChild` can be built: it is not
-/// signalled or waited on by pid, and is left unreaped. The holders `left` names are swept once and waited
-/// for, with `policy`'s threshold for the wait's warn. One warn, said last, names the pid and what the
-/// sweep did.
+/// macOS: gives up the child `pid`, whose unique id never reached this process, so nothing shows its pid
+/// still names it and no `MacosChild` can be built: it is not signalled or waited on by pid, and is left
+/// unreaped. The holders `left` names are swept once and waited for, with `policy`'s threshold for the wait's
+/// warn. One warn, said last, names the pid and what the sweep did.
 ///
 /// A child that never started its program fails the spawn `NotStarted` with `error`. Any other may have
 /// started it, and its fate is `Killed` only when the sweep's kill and wait succeeded with the child
@@ -1111,9 +1110,9 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
 }
 
 // Program + the trailing args (argv mode). `executable` overrides the loaded file; argv[0] is the
-// conventional program name otherwise — POSIX argv[0] preservation happens at the caller (see
-// build_std_command). On Windows a set `executable` never reaches this std path — it routes to
-// the raw `CreateProcessW` backend, which preserves argv[0] independently of the loaded image.
+// conventional program name otherwise. On POSIX `Invocation::arg0` keeps argv[0] beside an `executable`.
+// On Windows a set `executable` never reaches this std path — it routes to the raw `CreateProcessW`
+// backend, which preserves argv[0] independently of the loaded image.
 fn resolve_program_argv<'a>(
     cmd: &'a Command,
     argv: &'a [std::ffi::OsString],
@@ -1176,11 +1175,8 @@ impl Invocation {
     }
 }
 
-/// What `cmd` runs. Rejects .bat/.cmd (BatBadBut) on Windows, and an interior NUL everywhere: this is the
-/// std backend's only NUL check, and the default Windows path. Judged on the token WE resolved, not on
-/// `std_cmd.get_program()`: std's Unix constructor swaps a NUL-bearing program for a
-/// `<string-with-nul>` sentinel, so reading it back would hide the exact token the gate exists to judge
-/// (and would make this verdict differ by platform for reasons unrelated to Windows).
+/// What `cmd` runs. Rejects a program that names a .bat/.cmd (BatBadBut) on Windows, and one with an
+/// interior NUL everywhere.
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
     let invocation = match cmd.get_arguments() {
         Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
@@ -1549,7 +1545,7 @@ pub(crate) fn spawn_identity_error(
 ///   kept without an identity ([`kept_without_identity`]): the check is logged at debug, and warned
 ///   only if a failing attach's teardown folds it into its warn. On pidfs the pidfd, not the pid,
 ///   named the read, so the peek does not check it: it shows whether another party reaped the child.
-/// - **macOS:** the key is `unique`, the unique id the child reported before `exec`, which the box
+/// - **macOS:** the key is `unique`, the unique id the child sent before `exec`, which the box
 ///   carries too; nothing is read by pid for it. The peek then compares the pid's current unique id
 ///   with it: a mismatch is `Foreign`, an unreadable id is an error (`Unknown`), and `Orphaned`
 ///   (held by launchd after its tracer died) is `Gone`, as every foreign verdict is.

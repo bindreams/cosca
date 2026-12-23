@@ -252,7 +252,7 @@ fn a_dead_handle_finds_no_holders() {
 /// their `child_fd` numbers in the same forked child, closing whatever occupies them, so a
 /// marker on one of those numbers would be silently clobbered and the tree would silently
 /// lose membership. `F_DUPFD_CLOEXEC` never overwrites an open descriptor, so only `child_fd`
-/// values are hazards; std `dup2`s the stdio slots before any pre_exec hook runs, so 0-2 are too.
+/// values are hazards; an earlier step `dup2`s the child's stdio onto 0-2, so those are too.
 #[skuld::test]
 fn the_marker_fd_is_chosen_clear_of_reserved_child_fds_stdio_and_the_conventional_shell_range() {
     use super::{safe_marker_fd, HIGH_FLOOR};

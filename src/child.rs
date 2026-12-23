@@ -1277,7 +1277,7 @@ fn take_reader(pipes: &mut BTreeMap<Fd, ParentEnd>, fd: Fd) -> Option<PipeReader
 impl Command {
     /// Spawn the configured command.
     ///
-    /// # Linux
+    /// # Unix
     ///
     /// The child starts with `SIGPIPE` at its default, as std's does. A binary built with nightly
     /// `-Zon-broken-pipe=error` or `=inherit` still gets that here, where std would pass the parent's
@@ -1306,7 +1306,9 @@ impl Command {
     /// # Programs started without cosca
     ///
     /// On macOS and Windows, a program another thread starts without cosca during this call can inherit the
-    /// child's pipe ends: see [`spawn_lock`](crate::spawn_lock).
+    /// child's pipe ends. Reading such a pipe to its end, as [`output`](Command::output) does, then waits
+    /// until that program exits. Start the program through cosca or under
+    /// [`spawn_lock`](crate::spawn_lock), or not while cosca spawns with piped stdio.
     ///
     /// # Panics
     ///

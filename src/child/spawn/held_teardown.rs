@@ -2,7 +2,7 @@
 //! the identity read or the attach that follows fails (sync and async) and of the child the status
 //! channel shows never ran the program (`fork_spawn`); on Windows, the std and raw
 //! spawns' child over its process handle; on
-//! macOS, over the `MacosChild` the spawn builds right after the child's unique id is adopted.
+//! macOS, over the `MacosChild` the spawn builds from the unique id the child sends.
 
 #[cfg(unix)]
 use std::time::Duration;

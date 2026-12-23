@@ -360,11 +360,10 @@ pub enum Error {
     /// known to have gone wrong with the target — the caller was not allowed to look.
     ///
     /// **From a spawn, this variant comes inside [`Error::MayHaveStarted`] when the program may have
-    /// started.** On macOS a child whose unique-id report could not be read is left running (a
-    /// warning names its pid), so retrying may start a second instance. Otherwise the child is torn
-    /// down, unless its kill is refused, when it is handed back. A spawn returns it bare only for a
-    /// macOS child that could not read its own unique id: it is stopped before `exec`, and the
-    /// program did not start.
+    /// started.** The child is then torn down, or handed back when it cannot be. On macOS a spawn
+    /// returns it bare when a unique id could not be read, and the program did not start: this
+    /// process's own, before any child is made, or the new child's, which ends before its `exec` and is
+    /// left unreaped (a warning names its pid).
     ///
     /// Typically an unprivileged caller querying a service, or a parent that cannot open
     /// its own elevated child. Also covers the crate's own refusal to act on a target it
@@ -494,8 +493,8 @@ pub enum Error {
     /// - on Windows, a strict spawn whose root cannot be put in its Job Object and is not proved never
     ///   to have run: `source` is an [`Error::Containment`] naming the Job Object, whose own `detail`
     ///   says what the proof saw (`detail` here is `None`) and whose source is the failed assignment;
-    /// - on macOS, a child whose unique-id report was not yet written, or could not be read, when
-    ///   the spawn looked.
+    /// - on macOS, a child whose status channel did not reach this process, or could not be read to its
+    ///   end. At this process's descriptor limit, `source` names `RLIMIT_NOFILE` or carries `EMFILE`.
     ///
     /// `Command::output`, `status` and `read`, sync and tokio, return this variant for every
     /// failure after their spawn succeeded. They tear the child down then, as its drop would (see
@@ -514,20 +513,21 @@ pub enum Error {
     /// A failed spawn, sync or tokio, hands back the child when the spawn or run could not end it:
     /// on Linux, when the identity read or the attach fails after the clone (an attach failure
     /// that proves the program never ran hands nothing back: it is not this variant), on macOS,
-    /// when the identity read or the attach fails, or when the child's unique id arrived late (at
-    /// least two of this process's descriptors 0 to 2 were closed at its spawn), on every Unix,
+    /// when the identity read or the attach fails, or when the child's status channel was lost or could
+    /// not be read to its end, on every Unix,
     /// when the elevation backend's password write fails, and on Windows, when a `kill_on_drop(false)` child's job
     /// refuses the disarm and the job's kill ended it but the wait for its exit failed, or when a UAC child whose pid
     /// could not be read ([`ElevationErrorKind::Untracked`]) is refused its kill. Dropping such an error blocks until
     /// the child exits (see [`Unreaped`](crate::Unreaped)).
     ///
-    /// Two failed macOS spawns hand back no child (`unreaped` is `None`) and leave it, with a `warn`
-    /// naming its pid. A child whose unique-id report could not be read, or is malformed, cannot be
-    /// shown to be ours: it is not signalled or waited for, and may still be running (`fate`
-    /// `Running`). A child whose exit watch (its kqueue) the kernel refused is sent `SIGKILL`
-    /// through its unique id (an elevation front is sent nothing), and the holders of its fd marker,
-    /// if it has one, are killed; it is never waited for, so it stays a zombie until this process
-    /// exits.
+    /// On macOS, a spawn that fails on the child's status channel or its identity check also kills the
+    /// holders of the child's fd marker, if the child is a contained root with one. An elevation front is
+    /// sent nothing, and neither are its marker's holders.
+    ///
+    /// A macOS child whose unique id never reached this process cannot be shown to be ours. It is not
+    /// handed back (`unreaped` is `None`), nor signalled or waited for by its pid, which a `warn` names,
+    /// and cosca never collects its exit. `fate` is `Killed` when the child was killed among its own
+    /// marker's holders and all of them were seen to exit, and `Running` otherwise.
     ///
     /// On Windows, a failed `ShellExecuteEx` launch is classified by its error (see `runas_failure`).
     MayHaveStarted {
@@ -699,7 +699,7 @@ pub enum ChildFate {
     /// [`Error::MayHaveStarted`].
     ///
     /// `id` is its identity when the spawn had read one, and `None` when the failure came before
-    /// that read (an identity that could not be read, or a macOS report that never came). It is an
+    /// that read (an identity that could not be read, or a macOS child whose unique id never came). It is an
     /// identity, not a pin: the child may exit and be reaped, and its pid reused. Check it before acting on it ([`ProcessId::is_alive`]), or open it ([`Process::open`](crate::Process::open)),
     /// whose acts reach only that process; never signal its number by itself.
     ///

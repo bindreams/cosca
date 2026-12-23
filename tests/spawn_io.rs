@@ -636,11 +636,11 @@ fn unix_fd_i32_max_fails_spawn_cleanly_not_abort() {
 
 /// Through the public `Command` API: with this process' own fd 2 closed and freed,
 /// `.stderr(Stdio::from_file(...))`'s `try_clone` lands its dup'd target at 3 or above (this
-/// process' own fd 2 is still free at that point), leaving fd 2 itself free for the `fd(3,
-/// null)` mapping's null source to land on. `install()` must relocate that low-numbered source
-/// out of fd 2 before the fork — otherwise std's own child-side dup2 (which runs before any
-/// `pre_exec` hook) clobbers exactly it, and the mapping ends up reading whatever std put there
-/// instead. `sh -c 'echo LEAK >&3'` writes to the child's fd 3; the stderr file must stay empty.
+/// process' own fd 2 is still free at that point), leaving fd 2 itself free for the `fd(3, null)`
+/// mapping's null source to land on. `install()` must relocate that low-numbered source out of fd 2
+/// before the fork — otherwise the child's stdio dup2s (which run before the mappings') clobber
+/// exactly it, and the mapping ends up reading whatever they put there instead. `sh -c 'echo LEAK
+/// >&3'` writes to the child's fd 3; the stderr file must stay empty.
 #[cfg(unix)]
 #[skuld::test]
 fn a_mapped_fd_does_not_leak_into_a_stderr_pipe_when_fd2_is_closed() {
@@ -684,9 +684,8 @@ fn a_mapped_fd_does_not_leak_into_a_stderr_pipe_when_fd2_is_closed() {
 /// null)` mapping (`i32::MAX` exceeds Linux's `nr_open` ceiling, so it fails `dup2` regardless
 /// of the runner's own `ulimit -n`; the exact numeric value isn't otherwise significant here —
 /// only that it reliably fails). Relocating a low mapping source out of `install()` must not
-/// free that exact number back to the OS before `std_cmd.spawn()`'s own internal fd allocation
-/// (its child-to-parent error-reporting pipe) is done with it — see `fd_map::install`'s module
-/// docs. The spawn must fail cleanly (`Err`), and the stderr file must receive nothing (no
+/// free that exact number back to the OS while the spawn opens descriptors of its own — see
+/// `fd_map::install`'s docs. The spawn must fail cleanly (`Err`), and the stderr file must receive nothing (no
 /// leaked exec-error-pipe bytes).
 #[cfg(unix)]
 #[skuld::test]
@@ -802,7 +801,7 @@ fn linux_contain_with_fd3_delivers_the_exact_payload() {
 }
 
 /// Under a delegated cgroup, `.fd(3, ..)` must still leave the spawn in a cgroup (`CgroupV2`). The
-/// child's one `pre_exec` hook writes "0" to a pre-opened `cgroup.procs` fd, then dup2's the user's
+/// child writes "0" to a pre-opened `cgroup.procs` fd, then dup2's the user's
 /// fd onto child fd 3; if they collided, the "0" would land in the stream or the pipe would break.
 #[cfg(target_os = "linux")]
 #[skuld::test]
@@ -1750,8 +1749,8 @@ fn unified_cgroup(proc_cgroup: &str) -> &str {
 /// Closed descriptors among 0, 1 and 2 can neither capture the child's placement write nor
 /// hide its placement report.
 ///
-/// A descriptor the supervisor opens takes the lowest free number, and `std` `dup2`s the child's
-/// stdio onto 0/1/2 before any `pre_exec` runs. So with slots closed at spawn time:
+/// A descriptor the supervisor opens takes the lowest free number, and the child `dup2`s its
+/// stdio onto 0/1/2 before it places itself. So with slots closed at spawn time:
 /// - a `cgroup.procs` fd opened in a gap would be replaced by the child's stdio, and the placement
 ///   write would land in the user's file and report a placement that never happened;
 /// - with two or more closed, a status channel at the lowest free numbers would land on one of them

@@ -1,15 +1,14 @@
 //! The steps cosca runs in a POSIX child between `fork` and `exec`.
 //!
-//! Each module that needs a step adds it here instead of registering a hook of its own. The steps run
-//! in a fixed order, whatever order they were added in:
+//! Each module that needs a step adds it here. The steps run in a fixed order, whatever order they were
+//! added in:
 //!
-//! 1. macOS, on the fork-exec core: the move of the status channel, which reads the child's unique id and
+//! 1. macOS: the move of the status channel, which reads the child's unique id and
 //!    sends both over the gate (`fork_spawn`'s `MoveStep`), before any `dup2` can replace the gate. Nothing may
 //!    exec before it: until the id has come, the parent knows the child by what an exec changes;
-//! 2. on the fork-exec core: the `dup2`s of stdio (0 to 2);
-//! 3. enter the child's directory (`raw_executable()`; see `child::spawn::enter_in_child`; on the core
-//!    the directory of `current_dir` too);
-//! 4. the new process group (`setpgid`), then, on the core, `SIGPIPE` back to its default, in std's order;
+//! 2. the `dup2`s of stdio (0 to 2);
+//! 3. enter the child's directory (`child::spawn::enter_in_child`);
+//! 4. the new process group (`setpgid`), then `SIGPIPE` back to its default, in std's order;
 //! 5. `setsid` (session containment);
 //! 6. cgroup self-placement (Linux), whose `cgroup.procs` descriptor a later `dup2` could replace: the
 //!    write would then miss, silently downgrading `CgroupV2` to a process group, or put a stray "0"
@@ -23,7 +22,7 @@
 //!     descriptors the `execve` would, so it runs after every step that uses one, and waits for the
 //!     release.
 //!
-//! On the fork-exec core ([`run`](InChild::run)) the first step that fails is a record on the core's status
+//! The first step that fails ([`run`](InChild::run)) is a record on the fork-exec core's status
 //! channel, whose write end is on none of the numbers the fd map `dup2`s onto (`InChild::mapped_fds`);
 //! cgroup self-placement reports its outcome as a record on the same channel (see
 //! `containment::cgroup::placement_step`).
@@ -56,12 +55,12 @@ pub(crate) struct InChild {
     /// macOS: the move of the status channel, first.
     #[cfg(target_os = "macos")]
     moved: Option<MoveStep>,
-    /// On the core: the `dup2`s that put the child's stdio on 0 to 2.
+    /// The `dup2`s that put the child's stdio on 0 to 2.
     stdio: Option<fd_map::Plan>,
     enter: Option<CString>,
     /// `setpgid(0, 0)`.
     process_group: bool,
-    /// On the core: `SIGPIPE` back to its default.
+    /// `SIGPIPE` back to its default.
     sigpipe_default: bool,
     session: bool,
     /// Linux: the `cgroup.procs` descriptor, and whether a failed write ends the child.
@@ -127,7 +126,7 @@ impl InChild {
         self.moved = Some(step);
     }
 
-    /// On the core: put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back
+    /// Put the child's stdio on 0 to 2 by `plan` (a mapping per slot), and set `SIGPIPE` back
     /// to its default after it, as std does unless the binary was built with `-Zon-broken-pipe`.
     pub(crate) fn map_stdio(&mut self, plan: fd_map::Plan) {
         debug_assert!(self.stdio.is_none(), "a spawn has one stdio plan");

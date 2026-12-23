@@ -363,7 +363,7 @@ pub(crate) struct CgroupLeaf {
     /// the pump this watcher owns, which broadcasts each change to every wait.
     /// Boxed: its pump would make every `Mechanism` as large as a leaf.
     pub(super) watch: Box<Watcher>,
-    /// Pre-opened `cgroup.procs` fd for the `pre_exec` write. Close-on-exec: the write happens
+    /// Pre-opened `cgroup.procs` fd for the child's placement write. Close-on-exec: the write happens
     /// between `fork` and `exec`, and no program this process starts may inherit it. Numbered
     /// 3 or above, so it never shares a number with the child's stdio. `None` once the
     /// placement verdict is taken.
@@ -2133,8 +2133,8 @@ pub(crate) fn create_leaf_under(
     // and before exec, where the fd is still open.
     //
     // Then move it to fd 3 or above. `open` takes the lowest free number, so with 0, 1 or 2
-    // closed here the fd would share its number with one of the child's stdio slots, which std
-    // `dup2`s into place before any pre_exec runs: the placement write would land in the
+    // closed here the fd would share its number with one of the child's stdio slots, which the
+    // child `dup2`s into place before its placement step: the placement write would land in the
     // caller's stdio target instead, and report a placement that never happened.
     let procs_path = leaf_path.join("cgroup.procs");
     let procs_fd = dir

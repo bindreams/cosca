@@ -320,12 +320,8 @@ fn a_source_starting_below_fd_3_is_moved_before_stdio_dup2_can_clobber_it() {
 }
 
 /// A relocated low `parent_fd`'s ORIGINAL number must stay open (busy) in the parent for as long
-/// as the steps that hold it (`std_cmd`'s `pre_exec` closure on macOS) exist — not just until
-/// `install` returns. Freeing it any earlier hands that exact number back to the OS right before
-/// the spawn does its own internal fd allocation (e.g. its child-to-parent error-reporting pipe, or
-/// any piped stdio), which can then claim that same number in the parent and collide with a dup2
-/// the child makes before the fd map's step runs — so the freed number ends up serving two
-/// different purposes across the fork, corrupting whichever one loses.
+/// as the steps that hold it exist — not just until `install` returns. Freed any earlier, the number
+/// could go to a descriptor the spawn opens next, which the child's stdio `dup2`s would replace.
 #[skuld::test]
 fn a_relocated_low_parent_fd_stays_open_in_the_parent_until_its_steps_drop() {
     let Some(done) = own_process(

@@ -366,8 +366,8 @@ pub(crate) fn marker_wanted(mode: Option<ContainMode>, is_root: bool, suppressed
 }
 
 /// A descriptor number clear of everything that could overwrite the marker inside the forked
-/// child: `fd_map` `dup2`s each user mapping onto its `child_fd`, std `dup2`s the stdio
-/// slots before any `pre_exec` hook runs, AND ordinary, non-adversarial shell scripts and
+/// child: `fd_map` `dup2`s each user mapping onto its `child_fd`, an earlier step
+/// `dup2`s the child's stdio onto 0 to 2, AND ordinary, non-adversarial shell scripts and
 /// libraries conventionally claim LOW numbers for their own redirections (`exec 3>&1`,
 /// `exec 4<file`, a library's own `dup2` bookkeeping) — `dup2` silently closes whatever
 /// occupied that number first. A floor of merely "above stdio" (3) still lands the marker at
@@ -393,7 +393,7 @@ pub(crate) fn safe_marker_fd(candidate: RawFd, reserved: &[RawFd]) -> RawFd {
     candidate.max(floor)
 }
 
-/// A marker pipe created for a spawn: the write end is already owned by the `Command`.
+/// A marker pipe created for a spawn: the write end is already owned by the spawn's steps.
 pub(crate) struct PreparedMarker {
     /// The supervisor's read end. See the module docs: holding it is what keeps `handle`
     /// from being re-issued to an unrelated pipe.
@@ -413,8 +413,8 @@ pub(crate) struct PreparedMarker {
 ///
 /// The step clears `FD_CLOEXEC` on the descriptor **in the forked child only**, so the
 /// supervisor's copy stays CLOEXEC and is never inherited by a concurrent, unrelated spawn's
-/// EXEC'D process image once it is marked. `steps`, then the `Command` it is registered on, own the
-/// write end until that `Command` drops, so the CALLER must drop it promptly after `.spawn()` returns
+/// EXEC'D process image once it is marked. `steps` own the write
+/// end until they drop, so the CALLER must drop them promptly after the fork
 /// to bound the (documented, non-zero) window where a concurrent `fork()` in this process could see
 /// this fd before its own `exec`; see the module docs.
 ///
