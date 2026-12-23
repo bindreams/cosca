@@ -601,7 +601,7 @@ fn a_kill_of_a_uac_handle_granted_terminate_refused_for_permission_breaks_the_co
 /// A kill of a handle that may be refused for permission (a UAC handle) is refused only for that: any
 /// other refusal breaks the contract. A fake answers the refusal.
 ///
-/// Mutant: `warn_teardown` does not read the refusal's kind.
+/// Mutants: `warn_teardown` does not read the refusal's kind; `Past::Unknown` waives the check of it.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "refused for a reason other than permission")]
@@ -634,26 +634,6 @@ fn a_failed_look_does_not_excuse_a_refusal_of_a_handle_that_is_never_refused() {
             std::process::ExitStatus::default(),
         ))])
         .signals([Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))]);
-    let (child, _fake) = owned(fake);
-    after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
-}
-
-/// The same for a refusal for a reason other than permission, of a handle that may be refused for
-/// permission.
-///
-/// Mutant: `Past::Unknown` waives the check of a refusal's kind.
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "refused for a reason other than permission")]
-fn a_failed_look_does_not_excuse_a_refusal_for_another_reason_than_permission() {
-    crate::log_capture::install();
-    let fake = FakeProcess::new([])
-        .with_kill_refusal(KillRefusal::Permission)
-        .with_wait_may_fail(false)
-        .reaps([ReapAnswer::Exited(ExitRecord::Status(
-            std::process::ExitStatus::default(),
-        ))])
-        .signals([Err(std::io::Error::from(std::io::ErrorKind::Other))]);
     let (child, _fake) = owned(fake);
     after_a_failed_spawn(child, None, Past::Unknown, Disposition::Leave, None);
 }
