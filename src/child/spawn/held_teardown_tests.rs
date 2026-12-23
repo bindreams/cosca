@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::held_teardown::{tear_down_held, warn_of_teardown_failures, HeldTeardown};
+use super::held_teardown::{tear_down_held, tear_down_unexecuted, warn_of_teardown_failures, HeldTeardown};
 use super::policy::SpawnPolicy;
 use super::Diagnosis;
 use crate::child::owned::owned_tests::teardown::{
@@ -21,6 +21,7 @@ use crate::log_capture::warns_since;
 use crate::os_process::child::{ExitRecord, Foreign, KillRefusal};
 use crate::os_process::fake::{failed_signal, FakeProcess, ReapAnswer};
 use crate::test_child::tear_down_held_holding;
+use crate::test_own_process::{own_process, test_path};
 
 /// [`held_blocker`] whose box tracks a `sudo` front.
 fn held_front(script: impl FnOnce(FakeProcess) -> FakeProcess) -> (OwnedChild, crate::PipeWriter) {
@@ -362,7 +363,8 @@ fn a_front_with_no_pid_is_named_as_such() {
         Box::new(
             FakeProcess::new([])
                 .reaps([ReapAnswer::Running])
-                .with_kill_refusal(KillRefusal::Permission),
+                .with_kill_refusal(KillRefusal::Permission)
+                .with_wait_may_fail(true),
         ),
         crate::child::front_kill_tests::sudo_report(),
     );
@@ -382,7 +384,7 @@ fn a_front_with_no_pid_is_named_as_such() {
 }
 
 /// The teardown of the table's row `kill` and `found` over a pidfd, as a caller that leaves the child
-/// and knows `past` of the pidfd, and the clause its row says.
+/// and knows `past` of it, and the clause its row says.
 fn teardown_of(kill: teardown_lines::Kill, found: teardown_lines::Found, past: Past) -> (HandleTeardown, String) {
     let row = teardown_lines::rows()
         .into_iter()
@@ -390,34 +392,37 @@ fn teardown_of(kill: teardown_lines::Kill, found: teardown_lines::Found, past: P
         .expect("the table has the row");
     let expect = Expect {
         refusal: KillRefusal::Permission,
+        wait_may_fail: true,
         past,
     };
     let torn = HandleTeardown::new(teardown_lines::outcome(&row, Disposition::Leave), expect);
     (torn, row.leave)
 }
 
-/// The teardown whose kill was delivered and whose wait then failed: uncollected, and `Killed`, as a
-/// failed wait on a pidfd leaves it.
-fn after_a_failed_wait(past: Past) -> HandleTeardown {
-    teardown_of(Kill::Delivered, Found::WaitFailed, past).0
+/// The teardown whose kill was delivered and whose wait then failed: uncollected, and `Killed`, over a
+/// handle whose wait may fail or not, as `wait_may_fail` says.
+fn after_a_failed_wait(wait_may_fail: bool) -> HandleTeardown {
+    let (mut torn, _) = teardown_of(Kill::Delivered, Found::WaitFailed, Past::Unknown);
+    torn.expect.wait_may_fail = wait_may_fail;
+    torn
 }
 
-/// A failed wait on a pidfd no look failed on is a breach of the contract, asserted where the warn is
-/// logged, whoever the caller is.
+/// A failed wait on a handle whose wait may not fail is a breach of the contract, asserted where the
+/// warn is logged, whoever the caller is.
 ///
 /// Mutant: `warn_teardown` asserts nothing.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "a wait on a child's own handle failed")]
-fn a_failed_wait_on_a_pidfd_nothing_looked_at_breaks_the_contract() {
+fn a_failed_wait_on_a_handle_whose_wait_may_not_fail_breaks_the_contract() {
     crate::log_capture::install();
-    after_a_failed_wait(Past::Clean).say_as_failed_spawn(&mut Diagnosis::default());
+    after_a_failed_wait(false).say_as_failed_spawn(&mut Diagnosis::default());
 }
 
 /// A kill of a child that never ran the program is not refused: a child left running breaks the
 /// contract.
 ///
-/// Mutant: `Past::Unexecuted` asserts no more than `Past::Clean`.
+/// Mutant: `Past::Unexecuted` asserts no more than `Past::Unknown`.
 #[cfg(debug_assertions)]
 #[skuld::test]
 #[should_panic(expected = "never ran the program was refused")]
@@ -427,16 +432,62 @@ fn a_refused_kill_of_a_child_that_never_ran_breaks_the_contract() {
     torn.say_as_failed_spawn(&mut Diagnosis::default());
 }
 
-/// A caller that knows a look on the pidfd failed expects nothing of a wait on it: the same
-/// teardown is no breach.
+/// The same teardown over a handle whose wait may fail is no breach.
 ///
-/// Mutant: `Past::WaitMayFail` asserts like `Past::Clean`.
+/// Mutant: the assertion ignores what the handle says.
 #[skuld::test]
-fn a_failed_wait_on_a_pidfd_a_look_failed_on_is_not_a_breach() {
+fn a_failed_wait_on_a_handle_whose_wait_may_fail_is_not_a_breach() {
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
-    after_a_failed_wait(Past::WaitMayFail).say_as_failed_spawn(&mut Diagnosis::default());
+    after_a_failed_wait(true).say_as_failed_spawn(&mut Diagnosis::default());
     assert_eq!(warns_since(mark, "").len(), 1);
+}
+
+/// The kernel refuses the wait on a child that never ran (`poll` answers `EINVAL` at a descriptor limit
+/// of 0): the teardown leaves the killed child, says the wait's error in its one warn, and takes it for
+/// no broken contract.
+///
+/// Mutants: a pidfd says its wait may not fail; the assertion ignores what the handle says.
+#[skuld::test]
+fn a_refused_wait_on_an_unexecuted_childs_pidfd_is_warned_of_and_breaks_no_contract() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
+    // Its own process: the limit is process-wide.
+    let Some(_done) = own_process(
+        test_path!(a_refused_wait_on_an_unexecuted_childs_pidfd_is_warned_of_and_breaks_no_contract),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    crate::log_capture::install();
+    let (owned, stdin) = held_blocker(|f| f);
+    let blocker = ReapsBlocker::new(&owned, stdin);
+    let mark = crate::log_capture::mark();
+    let saved = getrlimit(Resource::Nofile);
+    let none = Rlimit {
+        current: Some(0),
+        ..saved
+    };
+    setrlimit(Resource::Nofile, none).expect("lower the limit");
+
+    let torn = tear_down_unexecuted(
+        owned,
+        None,
+        Past::Unexecuted,
+        SpawnPolicy::SYNC,
+        &mut Diagnosis::default(),
+    );
+
+    setrlimit(Resource::Nofile, saved).expect("restore the limit");
+    let warns = warns_since(mark, "");
+    blocker.finish();
+    assert_eq!(torn.fate, ChildFate::Killed, "the kill was sent, and the wait failed");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    let refused = io::Error::from_raw_os_error(libc::EINVAL).to_string();
+    assert!(
+        warns[0].contains("the wait failed") && warns[0].contains(&refused),
+        "the warn says the wait's error: {warns:?}"
+    );
 }
 
 /// The test's cleanup of a blocker that a teardown may leave running: it exits on its stdin's
@@ -510,7 +561,7 @@ fn after_a_pidfd_kill_refused_with(errno: i32, past: Past) -> ChildFate {
 /// Mutant: the contract refuses every refusal of a pidfd.
 #[skuld::test]
 fn a_pidfd_kill_refused_with_eperm_is_no_breach() {
-    let fate = after_a_pidfd_kill_refused_with(libc::EPERM, Past::Clean);
+    let fate = after_a_pidfd_kill_refused_with(libc::EPERM, Past::Unknown);
     assert!(matches!(fate, ChildFate::Running { .. }), "{fate:?}");
 }
 
@@ -521,7 +572,7 @@ fn a_pidfd_kill_refused_with_eperm_is_no_breach() {
 #[skuld::test]
 #[should_panic(expected = "for a reason other than permission")]
 fn a_pidfd_kill_refused_with_another_errno_breaks_the_contract() {
-    after_a_pidfd_kill_refused_with(libc::EIO, Past::Clean);
+    after_a_pidfd_kill_refused_with(libc::EIO, Past::Unknown);
 }
 
 /// A teardown that collected the child, said with a diagnosis still owed, is the event's one warn:
@@ -532,7 +583,7 @@ fn a_pidfd_kill_refused_with_another_errno_breaks_the_contract() {
 #[skuld::test]
 fn a_clean_teardown_with_a_diagnosis_owed_is_one_labelled_warn() {
     crate::log_capture::install();
-    let (torn, clause) = teardown_of(Kill::Delivered, Found::Exited, Past::Clean);
+    let (torn, clause) = teardown_of(Kill::Delivered, Found::Exited, Past::Unknown);
     let mut why = Diagnosis::default();
     why.add("the identity check failed");
     let mark = crate::log_capture::mark();

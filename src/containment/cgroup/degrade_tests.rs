@@ -122,7 +122,6 @@ fn placement_absent_renders_every_observed_fact() {
         procs: String::new(),
         report: NotEntered::WriteFailed(16),
         child_state: Some('Z'),
-        pidfd_unlooked: false,
     };
     let rendered = absent.to_string();
     for needle in [
@@ -153,7 +152,6 @@ fn placement_absent_renders_a_child_that_reported_nothing() {
         procs: String::new(),
         report: NotEntered::NotReported,
         child_state: Some('S'),
-        pidfd_unlooked: false,
     }
     .to_string();
     assert!(rendered.contains("exited before reporting"), "got {rendered:?}");
@@ -170,7 +168,6 @@ fn placement_absent_distinguishes_a_live_child() {
         procs: "99\n".into(),
         report: NotEntered::WriteFailed(16),
         child_state: Some('S'),
-        pidfd_unlooked: false,
     }
     .to_string();
     assert!(rendered.contains("99"), "the file's real contents must be quoted");
@@ -187,7 +184,6 @@ fn placement_unreadable_says_it_could_not_be_read_and_not_the_io_error() {
         path: PathBuf::from("/cg/cgroup.procs"),
         source: std::io::Error::from_raw_os_error(13),
         report: NotEntered::WriteFailed(16),
-        pidfd_unlooked: false,
     }
     .to_string();
     assert!(rendered.contains("/cg/cgroup.procs"));
@@ -207,7 +203,6 @@ fn placement_unreadable_has_the_io_error_as_its_source() {
         path: PathBuf::from("/cg/cgroup.procs"),
         source: std::io::Error::from_raw_os_error(13),
         report: NotEntered::WriteFailed(16),
-        pidfd_unlooked: false,
     };
     let source = std::error::Error::source(&unreadable).expect("an unreadable placement has a source");
     let io = source
@@ -247,7 +242,6 @@ fn the_degrade_warn_of_an_unreadable_placement_says_the_os_error() {
         path: PathBuf::from("/cg/cosca-unreadable-probe-3d9e/cgroup.procs"),
         source: std::io::Error::from_raw_os_error(13),
         report: NotEntered::WriteFailed(16),
-        pidfd_unlooked: false,
     });
     let records = crate::log_capture::records_since(mark, "cosca-unreadable-probe-3d9e");
     assert_eq!(records.len(), 1, "{records:?}");

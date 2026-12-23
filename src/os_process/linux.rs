@@ -75,6 +75,10 @@ impl<K: Kernel + Send> OsChild for LinuxProcess<K> {
         KillRefusal::Permission
     }
 
+    fn wait_may_fail(&self) -> bool {
+        true
+    }
+
     fn peek(&self) -> Result<PeekOutcome, Error> {
         exit_only::linux::peek(&self.target()).map_err(Error::Io)
     }

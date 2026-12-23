@@ -30,6 +30,12 @@ pub(crate) trait OsChild: OsProcess {
     /// A teardown's contract with its caller reads it.
     fn kill_refusal(&self) -> KillRefusal;
 
+    /// Whether a wait or a look on this handle may fail, as whatever built the handle knows it. `true`
+    /// on Linux and macOS, where the kernel can refuse the call on a good descriptor (`poll` answers
+    /// `EINVAL` at an `RLIMIT_NOFILE` of 0); `false` for a Windows handle holding `SYNCHRONIZE`. A
+    /// teardown's contract with its caller reads it.
+    fn wait_may_fail(&self) -> bool;
+
     /// The kernel this child was built with, which every read of it asks: the one place a read by the
     /// child's number (a reap and reuse of it, a cgroup read) asks too.
     fn kernel(&self) -> &dyn crate::identity::Kernel;

@@ -1773,9 +1773,6 @@ pub(crate) struct AttachFailure {
         allow(dead_code, reason = "read only by the Linux and Windows arms of the spawn")
     )]
     pub(crate) not_started: bool,
-    /// Linux: a look at the child's pidfd failed in the attach, so a wait on it may fail too.
-    #[cfg(target_os = "linux")]
-    pub(crate) pidfd_unlooked: bool,
     /// Windows: the root's initial thread, held suspended by the proof that the program never ran,
     /// until the caller has ended the process (see [`ProvenRoot`](crate::containment::windows::ProvenRoot)).
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
@@ -1815,13 +1812,11 @@ pub(crate) fn not_started_failure(
         "cgroup v2: the program did not run: {report}",
         report = crate::error::Report(&reason)
     );
-    let pidfd_unlooked = reason.pidfd_unlooked();
     let cause = Error::Containment { detail, source }.with_peers(reason.into_read_failure().map(Error::io_cause));
     Ok(AttachFailure {
         cause,
         cleanup: None,
         not_started: true,
-        pidfd_unlooked,
         #[cfg(windows)]
         proven: None,
     })
@@ -1849,7 +1844,6 @@ fn unproven_failure(
         report = crate::error::Report(&reason)
     );
     drop(leaf);
-    let pidfd_unlooked = reason.pidfd_unlooked();
     let cleanup = kill_group_through_pidfd(kernel, child.pidfd, Some(child.pid))
         .err()
         .and_then(|refusal| crate::child::spawn::refused_group_kill_failure(child.pid, refusal));
@@ -1863,7 +1857,6 @@ fn unproven_failure(
     .with_peers(reason.into_read_failure().map(Error::io_cause));
     AttachFailure {
         cleanup,
-        pidfd_unlooked,
         ..AttachFailure::from(cause)
     }
 }
@@ -1874,8 +1867,6 @@ impl From<Error> for AttachFailure {
             cause,
             cleanup: None,
             not_started: false,
-            #[cfg(target_os = "linux")]
-            pidfd_unlooked: false,
             #[cfg(windows)]
             proven: None,
         }

@@ -400,9 +400,9 @@ fn a_held_spawn_whose_attach_cleanup_fails_says_it_in_its_one_warn(#[fixture(cgr
 
 /// A held spawn whose attach fails after a look at the child's pidfd failed (a seccomp filter on the
 /// spawning thread refuses its polls from the placement's check on) is not started, and its teardown,
-/// whose wait on the pidfd may fail too, does not take the failed wait as a broken contract.
+/// whose wait on the pidfd fails too, does not take the failed wait as a broken contract.
 ///
-/// Mutant: the teardown is told nothing happened to the pidfd, and asserts that its wait failed.
+/// Mutant: the teardown asserts that the wait on a pidfd does not fail.
 #[skuld::test]
 fn a_held_spawn_whose_attach_cannot_look_at_its_pidfd_is_not_started(#[fixture(cgroup)] _group: &Group) {
     // Its own process: the filter stays on the spawning thread.

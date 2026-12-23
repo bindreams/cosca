@@ -136,7 +136,7 @@ fn sweep_and_tear_down(
     let torn = held_teardown::tear_down_failed_spawn_between(
         owned,
         id,
-        Past::WaitMayFail,
+        Past::Unknown,
         Disposition::HandBack,
         policy,
         &mut why,

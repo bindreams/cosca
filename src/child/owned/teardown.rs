@@ -463,38 +463,19 @@ impl TeardownOutcome {
     }
 }
 
-/// What already happened to a handle a teardown goes over (a Linux pidfd, a Windows process handle),
-/// which the caller knows and the handle does not. What the handle allows is its constructor's
-/// ([`KillRefusal`]); the two make an [`Expect`].
-#[cfg_attr(
-    target_os = "macos",
-    allow(
-        dead_code,
-        reason = "a macOS wait can always fail, so macOS tears down as `WaitMayFail` throughout"
-    )
-)]
+/// What the caller of a teardown over a handle (a Linux pidfd, a Windows process handle) knows of the
+/// child, which the handle does not. What the handle allows is its constructor's ([`KillRefusal`],
+/// [`OsChild::wait_may_fail`](crate::os_process::child::OsChild::wait_may_fail)); together they make an
+/// [`Expect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Past {
-    /// Nothing happened to the handle, which can be waited on (a Windows handle holding
-    /// `SYNCHRONIZE`), so a wait on it does not fail: a child left uncollected is one whose kill was
-    /// refused, and still running.
-    #[cfg_attr(
-        all(target_os = "linux", not(test)),
-        allow(
-            dead_code,
-            reason = "a Linux spawn tears down a child that never ran as `Unexecuted`, and any other as `WaitMayFail`"
-        )
-    )]
-    Clean,
-    /// An earlier look on the handle failed, or may have, so a wait on it may fail too: a child the
-    /// teardown left uncollected need not be one whose kill was refused. What the kill may be refused
-    /// for is the handle's.
-    WaitMayFail,
-    /// As [`Clean`](Past::Clean), and the child never ran the program, so nothing but its being gone
-    /// can refuse its kill, and the teardown collects it. On Linux the child has this process's
-    /// credentials (it exited in its hook before `exec`); on Windows the handle is `CreateProcess`'s
-    /// own and holds `PROCESS_TERMINATE` ([`KillRefusal::Never`]), and a refusal that says the
-    /// process is exiting is answered as an exit.
+    /// The caller can state nothing of the child or its handle: the child may have run the program, or
+    /// the handle's number may name another file by now.
+    Unknown,
+    /// The child never ran the program, so nothing but its being gone can refuse its kill. On Linux the
+    /// child has this process's credentials (it exited in its hook before `exec`, or was held there); on
+    /// Windows the handle is `CreateProcess`'s own and holds `PROCESS_TERMINATE`
+    /// ([`KillRefusal::Never`]), and a refusal that says the process is exiting is answered as an exit.
     Unexecuted,
 }
 
@@ -514,10 +495,11 @@ pub(crate) enum RootKill {
 }
 
 /// What a teardown over a handle is expected to come to: what the handle allows, from its
-/// constructor, and what already happened to it, from the caller.
+/// constructor, and what is known of the child, from the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Expect {
     pub(crate) refusal: KillRefusal,
+    pub(crate) wait_may_fail: bool,
     pub(crate) past: Past,
 }
 
@@ -526,6 +508,7 @@ impl Expect {
     pub(crate) fn of(child: &OwnedChild, past: Past) -> Expect {
         Expect {
             refusal: child.kill_refusal(),
+            wait_may_fail: child.wait_may_fail(),
             past,
         }
     }
@@ -564,12 +547,16 @@ fn warn_teardown(line: Option<&str>, remains: &Remains, expect: Expect) {
         refused,
         failures: _,
     } = *remains;
-    let Expect { refusal, past } = expect;
+    let Expect {
+        refusal,
+        wait_may_fail,
+        past,
+    } = expect;
     if let Some(line) = line {
         log::warn!("{line}");
     }
     debug_assert!(
-        !uncollected || past == Past::WaitMayFail || matches!(fate, ChildFate::Running { .. }),
+        !uncollected || wait_may_fail || matches!(fate, ChildFate::Running { .. }),
         "a wait on a child's own handle failed: {fate:?}"
     );
     debug_assert!(

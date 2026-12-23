@@ -193,10 +193,12 @@ In order:
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
      finds the child or cannot say, so no Windows spawn fails on it. A
      teardown over a handle
-     (`held_teardown::tear_down_expecting`) is told once what its caller knows became of the handle
-     (`Past`, in `child::owned::teardown`); what the handle allows is its constructor's
-     (`OsChild::kill_refusal`: a pidfd is refused for permission alone, a `CreateProcess` handle
-     never, a UAC handle by the access it was granted), and the two make the `Expect` that
+     (`held_teardown::tear_down_expecting`) is told once what its caller knows of the child (`Past`, in
+     `child::owned::teardown`: it never ran the program, or nothing is known). The handle's constructor
+     decides both what a kill may be refused for (`OsChild::kill_refusal`: a pidfd is refused for
+     permission alone, a `CreateProcess` handle never, a UAC handle by the access it was granted) and
+     whether a wait may fail (`OsChild::wait_may_fail`: on Linux and macOS it may, on a Windows handle
+     holding `SYNCHRONIZE` it does not). Together they make the `Expect` that
      `warn_teardown`, which logs the teardown's warn, asserts (the Windows spawns' teardown,
      `held_teardown::tear_down_failed_spawn`, is told the same, and logs through it too; a macOS
      kill is refused for any reason, `KillRefusal::Any`, since the identity read it is checked

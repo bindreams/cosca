@@ -280,8 +280,6 @@ pub(crate) enum NotPlaced {
         /// exited (reaped or not), and any other letter is its `/proc/<pid>` state while it had
         /// not.
         child_state: Option<char>,
-        /// A look at the child's pidfd failed while its state was read: a wait on it may fail too.
-        pidfd_unlooked: bool,
     },
     /// `cgroup.procs` could not be read.
     Unreadable {
@@ -290,8 +288,6 @@ pub(crate) enum NotPlaced {
         source: io::Error,
         /// As in [`NotPlaced::Absent`]: the leaf's report, not `pid`'s in general.
         report: NotEntered,
-        /// As in [`NotPlaced::Absent`].
-        pidfd_unlooked: bool,
     },
 }
 
@@ -304,17 +300,6 @@ impl NotPlaced {
     pub(crate) fn report(&self) -> NotEntered {
         match self {
             NotPlaced::Absent { report, .. } | NotPlaced::Unreadable { report, .. } => *report,
-        }
-    }
-
-    /// Whether a look at the child's pidfd failed while its state was read.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "read only by the linux-gated attach")
-    )]
-    pub(crate) fn pidfd_unlooked(&self) -> bool {
-        match self {
-            NotPlaced::Absent { pidfd_unlooked, .. } | NotPlaced::Unreadable { pidfd_unlooked, .. } => *pidfd_unlooked,
         }
     }
 }
@@ -343,7 +328,6 @@ impl fmt::Display for NotPlaced {
                 procs,
                 report,
                 child_state,
-                ..
             } => {
                 let listed = procs.trim();
                 let listed = if listed.is_empty() {
