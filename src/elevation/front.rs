@@ -112,12 +112,10 @@ pub(crate) enum KillNeed {
 /// What the caller's step did, for a root the rule leaves to its containment: a live front in a
 /// cgroup the containment kill reaches. That kill is then the only kill, and nothing is sent to the
 /// root after it ([`OwnedChild::kill_root`]).
-pub(crate) enum AloneStep<K, A> {
+pub(crate) enum AloneStep<A> {
     /// The containment kill completed (`Ok`) or failed (`Err`, how). The rule reads after it whether
     /// it reached the front.
-    Killed { result: Result<(), Error>, carry: K },
-    /// No containment kill completed: the rule answers that the front's cgroup was not killed.
-    NotKilled(K),
+    Killed(Result<(), Error>),
     /// The caller answered: nothing is read or sent.
     #[cfg_attr(
         target_os = "macos",
@@ -127,22 +125,22 @@ pub(crate) enum AloneStep<K, A> {
 }
 
 /// What the caller's step did, for a root the rule lets its own kill follow ([`KillNeed`]).
-pub(crate) enum RootStep<R, A> {
+pub(crate) enum RootStep<A> {
     /// The root's own kill follows.
-    ThenRoot(R),
+    ThenRoot,
     /// The caller answered, or sends the root's kill itself: nothing is sent.
     Answered(A),
 }
 
 /// What [`OwnedChild::kill_root`] came to, by which step it called.
-pub(crate) enum KillRootOutcome<K, R, A> {
+pub(crate) enum KillRootOutcome<A> {
     /// The rule refused before any step (a live front nothing reaches).
     Refused(Error),
     /// An [`AloneStep`] other than `Answered`, and the rule's read after it: `Ok` if the kill
     /// reached the front, else the refusal.
-    Contained { reached: Result<(), Error>, carry: K },
+    Contained(Result<(), Error>),
     /// A [`RootStep::ThenRoot`], and the root's own kill's answer.
-    Root { sent: Result<Sent, Error>, carry: R },
+    Root(Result<Sent, Error>),
     /// The step answered: nothing was sent to the root.
     Answered(A),
 }
@@ -169,36 +167,30 @@ impl OwnedChild {
     /// containment-only kill and a refusal, and after a containment-only kill to read whether it
     /// reached the front. At most one step is called, before anything is sent to the root: `alone`
     /// for a live front in a cgroup (given the front), `then_root` otherwise.
-    pub(crate) fn kill_root<K, R, A>(
+    pub(crate) fn kill_root<A>(
         &self,
         reach: Option<&dyn Reach>,
-        alone: impl FnOnce(Front) -> AloneStep<K, A>,
-        then_root: impl FnOnce(KillNeed) -> RootStep<R, A>,
-    ) -> KillRootOutcome<K, R, A> {
+        alone: impl FnOnce(Front) -> AloneStep<A>,
+        then_root: impl FnOnce(KillNeed) -> RootStep<A>,
+    ) -> KillRootOutcome<A> {
         let pid = self.pid();
         let placed = || reach.map_or(Ok(false), |reach| reach.would_reach(self));
         let need = match kill_gate(self.tracked_kind().front(), pid, || self.running(), placed) {
             Gate::Closed(refusal) => return KillRootOutcome::Refused(refusal),
             Gate::CgroupOnly(front) => {
-                let (killed, failed, carry) = match alone(front) {
+                let result = match alone(front) {
                     AloneStep::Answered(answer) => return KillRootOutcome::Answered(answer),
-                    AloneStep::Killed { result, carry } => (result.is_ok(), result.err(), carry),
-                    AloneStep::NotKilled(carry) => (false, None, carry),
+                    AloneStep::Killed(result) => result,
                 };
-                let reached = self
-                    .front_reached(front, reach, killed)
-                    .map_err(|unreached| unreached.into_refusal(failed));
-                return KillRootOutcome::Contained { reached, carry };
+                let reached = self.front_reached(front, reach, result.is_ok());
+                return KillRootOutcome::Contained(reached.map_err(|unreached| unreached.into_refusal(result.err())));
             }
             Gate::Open => KillNeed::ThenRoot,
             Gate::Exited => KillNeed::Exited,
         };
         match then_root(need) {
             RootStep::Answered(answer) => KillRootOutcome::Answered(answer),
-            RootStep::ThenRoot(carry) => KillRootOutcome::Root {
-                sent: self.send_kill(need == KillNeed::Exited),
-                carry,
-            },
+            RootStep::ThenRoot => KillRootOutcome::Root(self.send_kill(need == KillNeed::Exited)),
         }
     }
 
@@ -251,19 +243,19 @@ impl OwnedChild {
         let killed = self.kill_root(
             reach,
             |front| {
-                AloneStep::<std::convert::Infallible, _>::Answered(refused(
+                AloneStep::Answered(refused(
                     front,
                     pid,
                     Act::Kill,
                     Some(Reason::words("this call kills through no cgroup")),
                 ))
             },
-            |_| RootStep::ThenRoot(()),
+            |_| RootStep::ThenRoot,
         );
         match killed {
             KillRootOutcome::Refused(refusal) | KillRootOutcome::Answered(refusal) => Err(refusal),
-            KillRootOutcome::Root { sent, .. } => sent,
-            KillRootOutcome::Contained { carry, .. } => match carry {},
+            KillRootOutcome::Root(sent) => sent,
+            KillRootOutcome::Contained(_) => unreachable!("this call makes no containment kill"),
         }
     }
 

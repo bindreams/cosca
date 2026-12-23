@@ -160,6 +160,72 @@ fn a_drop_whose_tree_kill_could_not_tell_its_reach_says_so_and_does_not_wait() {
     assert!(!warns.iter().any(|warn| warn.contains("was not killed")), "{warns:?}");
 }
 
+/// A tree the teardown's kill cannot vouch for (the walk saw the root running, and killed it) may still have
+/// members: a failed run's cleanup says so, and so does a failed password write's (Unix), in one warn each.
+///
+/// Mutant: an unvouched tree adds nothing to the cleanup (its text reaches only the warn).
+#[skuld::test]
+fn an_unvouched_tree_is_in_the_cleanup() {
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+    use crate::error::{Error, Failures};
+    use crate::test_child::HandedBack;
+
+    type TearDown = fn(Child) -> (ChildFate, Option<Failures>, HandedBack<()>);
+    let rows: &[(&str, TearDown)] = &[
+        ("a failed run", |child| {
+            crate::test_child::tear_down_holding_failures(child, (), Disposition::HandBack)
+        }),
+        #[cfg(unix)]
+        ("a failed password write", |child| {
+            let (cleanup, fate, handed_back) = crate::child::front_kill_tests::failed_password_write(child, ());
+            (fate, cleanup, handed_back)
+        }),
+    ];
+    crate::log_capture::install();
+    for (row, tear_down) in rows {
+        let root = root_reaping([exited()]);
+        let seen_running = Unkilled {
+            members: Vec::new(),
+            root: Some(Box::new(Error::MemberNotKilled {
+                pid: ABSENT_PID,
+                source: std::sync::Arc::new(Error::Unassessable {
+                    detail: "seen running".into(),
+                    source: None,
+                }),
+            })),
+            resolved: Vec::new(),
+        };
+        let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+        let fake = fake
+            .answering_kills([TreeKillOutcome::Ran(Err(seen_running))])
+            .reaching_the_root();
+        let mut child = child_with(&root, fake);
+        child.kill_on_drop = true;
+        #[cfg(unix)]
+        {
+            let id = child.id().expect("the fake root's identity");
+            child.proc.number_reads_always(crate::identity::Resolved::Found(id));
+        }
+
+        let mark = crate::log_capture::mark();
+        let (fate, cleanup, handed_back) = tear_down(child);
+
+        assert!(handed_back.is_none(), "{row}: {fate:?}");
+        assert_eq!(fate, ChildFate::Reaped, "{row}");
+        let cleanup = cleanup.unwrap_or_else(|| panic!("{row}: the unvouched tree is in the cleanup"));
+        assert_eq!(cleanup.iter().len(), 1, "{row}: {cleanup:?}");
+        assert!(
+            matches!(
+                &**cleanup.first(),
+                Error::Unassessable { detail, .. } if detail.contains("could not be vouched for")
+            ),
+            "{row}: {cleanup:?}"
+        );
+        let warns = crate::log_capture::warns_since(mark, "could not be vouched for");
+        assert_eq!(warns.len(), 1, "{row}: {warns:?}");
+    }
+}
+
 /// An outcome that leaves the root to its own kill in a drop, which no walk follows: the row's name, the outcome,
 /// and the root's peek.
 #[cfg(unix)]

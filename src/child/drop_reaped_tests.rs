@@ -17,9 +17,9 @@ use crate::child::spawn::fault::{release_at_drop_kill, release_between_kill_and_
 use crate::command::Command;
 use crate::containment::treewalk::fault::record_walks;
 use crate::containment::unix::fault::record_kill_group;
-use crate::send_log::{Capture, GroupStep};
+use crate::send_log::{Capture, GroupStep, OrderedStep, Route};
 #[cfg(target_os = "linux")]
-use crate::test_groups::cgroup;
+use crate::test_groups::{cgroup, pidfd_group_signal};
 use crate::test_groups::{stray_signal, Group};
 use crate::{ContainMode, Containment, Stdio};
 
@@ -434,18 +434,19 @@ fn tearing_down_a_waited_root_a_foreign_reaper_then_took_is_gone_not_reaped(#[fi
     assert_eq!(fate, crate::error::ChildFate::Gone, "this handle reaped nothing");
 }
 
-/// A failed elevated spawn's cleanup kills the tree, then kills and reaps the root, then drops the
-/// handle: an internal path with no call order for the user to change, and a handle the caller never
-/// received. It is disarmed, so the drop says nothing at all.
+/// A failed elevated spawn's cleanup kills the tree, whose kill ends the root, reaps the root and
+/// drops the handle: an internal path with no call order for the user to change, and a handle the
+/// caller never received. Nothing was left, so it says nothing at all. `spawn` decides the route of the
+/// group's kill: it is `route`, and it is the first send. A root still dying when that kill's answer is
+/// read is sent the kill's one resend, so the sends after the first are not the same on every run.
 ///
-/// Mutant: the cleanup leaves the handle armed (the drop logs its skip).
-#[skuld::test]
-fn a_failed_elevated_spawns_cleanup_drops_its_handle_silently() {
+/// Mutant: the root gets a teardown of its own, with its own kill, after the group's.
+fn a_failed_elevated_spawns_cleanup_kills_the_tree_once_and_drops_its_handle_silently(spawn: Spawn, route: Route) {
     crate::log_capture::install();
-    let recorder = record_kill_group();
-    let (child, stdin) = session_blocker(Command::spawn);
+    let (child, stdin) = session_blocker(spawn);
     let blocker = release_between_kill_and_wait(stdin);
-    let pid = child.pid();
+    let teardowns = record_root_teardowns();
+    let sends = Capture::start();
 
     let mark = crate::log_capture::mark();
     let (err, fate) = super::spawn::finish_elevated(
@@ -465,9 +466,33 @@ fn a_failed_elevated_spawns_cleanup_drops_its_handle_silently() {
         crate::error::ChildFate::Reaped,
         "the group's kill and the root's reap"
     );
-    recorder.assert_killed_only(pid as i32);
+    let steps = sends.ordered_steps();
+    assert_eq!(
+        steps.iter().find(|step| **step != OrderedStep::Group(GroupStep::Check)),
+        Some(&OrderedStep::Group(GroupStep::Group(route, libc::SIGKILL))),
+        "the first send is the group's kill: {steps:?}"
+    );
+    assert_eq!(teardowns.count(), 0, "the root got a teardown of its own");
     blocker.assert_killed();
     assert_eq!(crate::log_capture::records_since_on_current_thread(mark, WARN), []);
+}
+
+/// By the group's number, as below Linux 6.9 and on macOS.
+#[skuld::test]
+fn a_failed_elevated_spawns_cleanup_drops_its_handle_silently() {
+    a_failed_elevated_spawns_cleanup_kills_the_tree_once_and_drops_its_handle_silently(
+        crate::test_child::spawn_without_group_signal,
+        Route::Number,
+    );
+}
+
+/// Linux 6.9+: through the root's pidfd.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_failed_elevated_spawns_cleanup_through_the_pidfd_drops_its_handle_silently(
+    #[fixture(pidfd_group_signal)] _group: &Group,
+) {
+    a_failed_elevated_spawns_cleanup_kills_the_tree_once_and_drops_its_handle_silently(Command::spawn, Route::Pidfd);
 }
 
 /// The same for a `TreeWalk` whose walk left a descendant, which is an `Err` of its own variant. Not

@@ -216,16 +216,22 @@ impl SuspendedChild {
         let torn_down = match Hop::enter(RESUME) {
             // No pool to hop to: the teardown blocks this thread, as the child's drop would, and
             // reports the fate it found.
-            Err(_) => Ok(child.inner.tear_down_refused_commit()),
+            Err(_) => Ok(child
+                .inner
+                .tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)),
             Ok(hop) => {
                 // The disarm was refused, so the job still holds the child armed, whatever the
                 // command asked for. Arm the drop too before the child moves into the hop: a hop
                 // the runtime's shutdown cancels drops its closure, and the child with it, and that
                 // drop must kill it as the teardown would.
                 child.inner.kill_on_drop = true;
-                hop.run(move || child.inner.tear_down_refused_commit())
-                    .await
-                    .map_err(dropped_instead)
+                hop.run(move || {
+                    child
+                        .inner
+                        .tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)
+                })
+                .await
+                .map_err(dropped_instead)
             }
         };
         Err(Error::from(refused_commit(refusal, behind_front, torn_down)))

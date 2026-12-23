@@ -19,6 +19,7 @@ use crate::child::owned::teardown::{LookedAt, NotKilled, Reach, TeardownOutcome}
 use crate::child::owned::unreaped::DropKind;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
+use crate::elevation::front::KillNeed;
 use crate::identity::ProcessId;
 use crate::Unreaped;
 
@@ -112,6 +113,7 @@ pub(crate) fn tear_down_leaving(
 ) -> Remains {
     let kill = Kill {
         disposition: Disposition::Leave,
+        need: KillNeed::ThenRoot,
     };
     say_teardown_of_failed_spawn(tear_down_expecting(child, id, kill, past, warn_after), why)
 }
@@ -232,7 +234,10 @@ pub(crate) fn tear_down_failed_spawn_between(
     why: &mut Diagnosis,
     between: impl FnOnce(&OwnedChild, RootKill, &mut Diagnosis) -> bool,
 ) -> Torn {
-    let kill = Kill { disposition };
+    let kill = Kill {
+        disposition,
+        need: KillNeed::ThenRoot,
+    };
     let outcome = child.tear_down_between(id, kill, policy.teardown_warn_after, |kill| {
         between(&child, kill, &mut *why)
     });

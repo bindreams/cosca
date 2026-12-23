@@ -36,12 +36,18 @@ fn reap_root(child: &crate::Child, reap: Reap) {
     }
 }
 
-/// Runs `teardown` on `child`: the error's detail for a cleanup, `None` for a drop.
-fn tear_down(child: crate::Child, teardown: Teardown) -> Option<String> {
+/// Runs `teardown` on `child`: its failures (`None`: it had none), which are the error's cleanup for a
+/// failed elevated spawn.
+fn tear_down(mut child: crate::Child, teardown: Teardown) -> Option<crate::error::Failures> {
     match teardown {
         Teardown::Drop => {
-            drop(child);
-            None
+            let torn = child.tear_down(
+                crate::containment::dispatch::TeardownCaller::Drop,
+                crate::child::owned::teardown::Disposition::Leave,
+            );
+            // Its `Drop` does this one teardown.
+            child.kill_on_drop = false;
+            torn.failures
         }
         Teardown::FinishElevated => {
             let error = crate::error::Error::from(
@@ -51,9 +57,12 @@ fn tear_down(child: crate::Child, teardown: Teardown) -> Option<String> {
                 )
                 .expect_err("the password write failed"),
             );
-            let detail = crate::test_child::detail_of(&error);
+            let crate::error::Error::MayHaveStarted { cleanup, .. } = &error else {
+                panic!("expected MayHaveStarted, got {error:?}");
+            };
+            let cleanup = cleanup.clone();
             let (_, _fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
-            Some(detail)
+            cleanup
         }
     }
 }
@@ -114,12 +123,10 @@ fn sends_nothing_to_an_empty_group_and_reports_no_skip(reap: Reap, teardown: Tea
     reap_root(&child, reap);
     let mark = crate::log_capture::mark();
     let capture = Capture::start();
-    let detail = tear_down(child, teardown);
+    let cleanup = tear_down(child, teardown);
     let steps = capture.group_steps();
     assert_eq!(steps, [], "nothing was sent");
-    if let Some(detail) = detail {
-        assert!(!detail.contains("tree was not killed"), "{detail}");
-    }
+    assert!(cleanup.is_none(), "no skipped kill: {cleanup:?}");
     let warns = crate::log_capture::warns_since(mark, "");
     assert_eq!(warns, Vec::<String>::new(), "nothing was left behind");
 }
@@ -248,24 +255,29 @@ fn an_unreadable_handle_with_a_gone_number_and_an_empty_group_is_reaped(teardown
         f.peeks([Err(std::io::Error::other("forced peek failure"))])
             .number_reads([(Resolved::Gone, crate::identity::UnknownCause::default())])
     });
-    let detail = match teardown {
+    let cleanup = match teardown {
         Teardown::Drop => {
             let torn = child.tear_down(
                 crate::containment::dispatch::TeardownCaller::FailedRun,
                 crate::child::owned::teardown::Disposition::Leave,
             );
-            assert!(torn.fate.not_running(), "{:?}", torn.fate);
+            assert!(
+                matches!(
+                    torn.fate,
+                    crate::error::ChildFate::Reaped | crate::error::ChildFate::Killed | crate::error::ChildFate::Gone
+                ),
+                "{:?}",
+                torn.fate
+            );
             assert!(child.tree.is_killed(), "an emptied group is a killed tree");
-            None
+            torn.failures
         }
         Teardown::FinishElevated => tear_down(child, teardown),
     };
     fake.assert_peeks_exhausted();
     fake.assert_number_reads_exhausted();
     assert_eq!(capture.group_steps(), [], "nothing was sent to the group");
-    if let Some(detail) = detail {
-        assert!(!detail.contains("tree was not killed"), "{detail}");
-    }
+    assert!(cleanup.is_none(), "no skipped kill: {cleanup:?}");
     let warns = crate::log_capture::warns_since(mark, "");
     assert_eq!(warns, Vec::<String>::new(), "nothing was left behind");
 }

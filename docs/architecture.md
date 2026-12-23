@@ -204,14 +204,15 @@ In order:
      `Settlement` is the one
      classification of what a wait or look answered (the fate, and a clause for every answer: a
      child left uncollected has only a warn, so no clause of one can be built at another level);
-     the teardowns,
-     `finish_elevated` and `Unreaped` all ask it. A teardown that cannot end a child, a
+     the teardowns and
+     `Unreaped` all ask it. A teardown that cannot end a child, a
      refused kill or a running elevation front, hands it back as `Unreaped`, in
-     `Error::MayHaveStarted`: the Linux and macOS spawns do, and so does `finish_elevated`; the
-     `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for
-     the async ones). The Windows `kill_on_drop(false)` disarm refusal
-     (`Child::commit_kill_on_drop`) and `SuspendedChild::resume` run it too, and hand a child back
-     only when the job's kill ended it but the wait for its exit failed.
+     `Error::MayHaveStarted`: the Linux and macOS spawns do; the
+     `Command::{status, output, read}` do through `Child::tear_down_or_hand_back` (awaited, for the
+     async ones), as does a failed password write (`finish_elevated`). The Windows
+     `kill_on_drop(false)` disarm refusal (`Child::commit_kill_on_drop`) and `SuspendedChild::resume`
+     run it too, and hand a child back only when the job's kill ended it but the wait for its exit
+     failed.
    - macOS children with no box are stated limits: one whose id was never read is left; one whose
      kqueue the kernel refused is killed through its unique id, its marker's holders swept, warned
      of and never waited on.

@@ -824,10 +824,6 @@ impl Contains for Marker {
         Ok(())
     }
 
-    fn subject(&self) -> String {
-        format!("FdMarker({self:?})")
-    }
-
     /// A signal to a marker's holders is subject to the kernel's permission check, as the child's own
     /// kill is.
     fn would_reach(&self, _pid: u32, _pidfd: Option<BorrowedFd<'_>>) -> Result<bool, crate::error::Error> {

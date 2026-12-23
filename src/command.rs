@@ -729,8 +729,7 @@ impl Command {
     /// [`kill_tree`](crate::Child::kill_tree), [`wait_tree`](crate::Child::wait_tree) and the drop
     /// each wait for it until it exits, though the kill did not reach it. Neither raises
     /// an event cosca could re-kill on: `populated` does not change, and a fork writes no file.
-    /// cosca does not probe for the fix, and writes `cgroup.kill` once per teardown (see
-    /// principle 3 for the one early exception in a failed elevation).
+    /// cosca does not probe for the fix, and writes `cgroup.kill` once per teardown.
     ///
     /// **Both handles block until the root is reaped and a cgroup leaf has drained**; only the async
     /// drop warns, once past 1 s. The async `tokio::Child` blocks on the dropping

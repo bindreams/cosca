@@ -134,10 +134,6 @@ impl Contains for Group {
         Ok(())
     }
 
-    fn subject(&self) -> String {
-        format!("ProcessGroup({})", self.pgid)
-    }
-
     /// A signal to a group is subject to the kernel's permission check, as the child's own kill is.
     fn would_reach(&self, _pid: u32, _pidfd: Option<std::os::fd::BorrowedFd<'_>>) -> Result<bool, Error> {
         Ok(false)

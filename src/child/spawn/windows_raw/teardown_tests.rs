@@ -747,6 +747,7 @@ fn a_kill_teardown_of_a_child_waits_for_the_exit_it_started() {
         Some(owner.id()),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         None,
     );
@@ -788,6 +789,7 @@ fn a_kill_teardown_never_blocks_on_a_handle_without_terminate() {
         Some(id),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         None,
     );
@@ -828,6 +830,7 @@ fn teardown_of_a_handle_without_terminate_to_an_exited_child_reaps_it() {
         Some(owner.id()),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         None,
     );
@@ -852,6 +855,7 @@ fn teardown_of_an_exiting_unsignalled_child_reaps_it() {
         Some(owner.id()),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         None,
     );
@@ -880,6 +884,7 @@ fn teardown_of_an_exiting_child_with_a_failed_wait_is_unknown() {
         Some(owner.id()),
         Kill {
             disposition: Disposition::Leave,
+            need: crate::elevation::front::KillNeed::ThenRoot,
         },
         None,
     );

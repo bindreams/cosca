@@ -464,15 +464,12 @@ fn end_the_root_after_the_term(
 
 fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     use nix::sys::signal::Signal::{SIGKILL, SIGTERM};
+    // A failed password write's cleanup is the drop's teardown, with its one kill: the same cell.
+    let op = if op == Op::FinishElevated { Op::Drop } else { op };
     let reaped = reap.reaped();
     // After a foreign reap with the pid naming nothing, the group may still have members, but once
     // none survives another process may take the number first: nothing is sent by it.
     let killpg = if mechanism.has_group() && reap.pins_its_number() {
-        Want::Yes
-    } else if cfg!(target_os = "linux") && mechanism.has_group() && reap == Reap::Unanswered && op == Op::FinishElevated
-    {
-        // The one failed peek is the cleanup's first look; its root wait then leaves a zombie that
-        // pins the number, so the early tree kill after that wait reads the root as unreaped.
         Want::Yes
     } else {
         Want::No
@@ -493,13 +490,16 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     } else if cfg!(target_os = "macos") && reap == Reap::Unanswered {
         // Through the root's handle: on macOS by pid, after a check of its unique id.
         match op {
-            // The cleanup kills the root through its handle after its tree's kill.
-            Op::FinishElevated => Want::Yes,
             // A drop's one kill skips what it would send by the root's number. A marker's holders are still killed, the
             // root among them, so only a root no holder kill reached is killed through its handle.
             Op::Drop if !mechanism.is_marker() => Want::Yes,
             _ if sweeps_an_exited_root(mechanism, reap, op) => Want::Yes,
-            Op::Kill | Op::Terminate | Op::GracefulShutdown | Op::GracefulShutdownWithGrace | Op::Drop => Want::No,
+            Op::Kill
+            | Op::Terminate
+            | Op::GracefulShutdown
+            | Op::GracefulShutdownWithGrace
+            | Op::Drop
+            | Op::FinishElevated => Want::No,
         }
     } else if reaped || !reap.pins_its_number() {
         Want::No
@@ -536,10 +536,8 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     // Whichever of the two channels the one kill goes through, there is one.
     let root_kills = if mechanism.is_marker() && reap == Reap::Unanswered {
         match op {
-            Op::Kill | Op::GracefulShutdown | Op::GracefulShutdownWithGrace | Op::Drop => Some(1),
+            Op::Kill | Op::GracefulShutdown | Op::GracefulShutdownWithGrace | Op::Drop | Op::FinishElevated => Some(1),
             Op::Terminate => Some(0),
-            // Its tree's kill, then the root's own.
-            Op::FinishElevated => None,
         }
     } else {
         None
@@ -547,8 +545,7 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
     // A root kill through the pidfd; after a reap it has nothing to reach. A root whose
     // handle cannot answer is signalled through it by every entry point: it names the root exactly.
     // A walk sends its root's `SIGTERM` and its kill through the root's handle too. A group's or a
-    // cgroup's kill reaches the root itself, so a tree call or a drop sends the root nothing after it;
-    // a failed spawn's cleanup still kills the root through its handle.
+    // cgroup's kill reaches the root itself, so a tree call or a drop sends the root nothing after it.
     let pidfd = match (cfg!(target_os = "linux"), reaped, op) {
         (false, _, _) => Want::No,
         (true, true, _) => Want::Any,
@@ -556,10 +553,16 @@ fn expected(mechanism: Mechanism, reap: Reap, op: Op) -> Expected {
         (true, false, _) if reap == Reap::Waited => Want::No,
         (true, false, _) if reap != Reap::None => Want::Yes,
         (true, false, _) if mechanism.walks() => Want::Yes,
-        (true, false, Op::FinishElevated) => Want::Yes,
-        (true, false, Op::Kill | Op::Terminate | Op::GracefulShutdown | Op::GracefulShutdownWithGrace | Op::Drop) => {
-            Want::No
-        }
+        (
+            true,
+            false,
+            Op::Kill
+            | Op::Terminate
+            | Op::GracefulShutdown
+            | Op::GracefulShutdownWithGrace
+            | Op::Drop
+            | Op::FinishElevated,
+        ) => Want::No,
     };
     // A tree's kill is its mechanism's alone: `kill_tree` sends the root nothing after it.
     let second_root_kill = if op == Op::Kill {
@@ -782,8 +785,12 @@ fn run_sync(mechanism: Mechanism, reap: Reap, op: Op, without_group_signal: bool
             return finish_teardown(reap, scripted, recorders, root, cat, stdin, stderr);
         }
         Op::FinishElevated => {
-            _ = crate::child::spawn::finish_elevated(child, failed_write());
-            return finish_teardown(reap, scripted, recorders, root, cat, stdin, stderr);
+            // A root the teardown could not show ended is handed back in the error, which is held
+            // until the root is released: its drop blocks until the root is reaped.
+            let failed = crate::child::spawn::finish_elevated(child, failed_write());
+            let sent = finish_teardown(reap, scripted, recorders, root, cat, stdin, stderr);
+            drop(failed);
+            return sent;
         }
     };
     reap.assert_script_used(scripted.as_ref());

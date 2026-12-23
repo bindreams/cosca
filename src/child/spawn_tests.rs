@@ -943,15 +943,15 @@ fn kill_on_drop_false_disarms_the_leaf_only_when_the_spawn_commits() {
 }
 
 /// A failed password write tears the tree down through the leaf, even when the leaf's own `Drop`
-/// would not: the root alone is not the tree.
+/// would not: the root alone is not the tree. The fake leaf's subtree cannot be read, so whether its
+/// kill ended the root is not known, and the root is handed back.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_failed_password_write_kills_the_contained_tree() {
-    crate::log_capture::install();
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-password-leaf");
     make_entered_leaf(&leaf_path);
-    let (mut cmd, teardown) = teardown_blocker();
+    let (mut cmd, writer) = blocker_with_held_stdin();
     cmd.kill_on_drop(false);
     let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
     put_in_leaf(&mut child, &leaf_path);
@@ -963,12 +963,8 @@ fn a_failed_password_write_kills_the_contained_tree() {
         detail: "forced password-write failure".into(),
         source: None,
     });
-    let mark = crate::log_capture::mark();
-    let (err, fate) = super::finish_elevated(child, written)
-        .expect_err("a failed write fails the spawn")
-        .expect_may_have_started_with();
-    assert_eq!(fate, ChildFate::Reaped);
-    teardown.assert_killed();
+    let error = Error::from(super::finish_elevated(child, written).expect_err("a failed write fails the spawn"));
+    let (err, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
 
     assert!(
         matches!(
@@ -985,65 +981,47 @@ fn a_failed_password_write_kills_the_contained_tree() {
         crate::containment::cgroup::KILL_PAYLOAD,
         "the failed spawn must kill its tree through the leaf"
     );
-    // A teardown that worked is not warned about.
-    assert_eq!(
-        crate::log_capture::levels_since(mark, &super::teardown_warn_marker(&leaf_path)),
-        Vec::<log::Level>::new(),
-        "a successful tree kill must not warn"
-    );
+    handed_back.wait();
 }
 
-/// Sync twin of the async `a_failed_password_write_removes_the_leaf_once_the_tree_drains`: after
-/// the failed write the handle's blocking `Drop` waits for the killed tree to drain and removes
-/// the leaf, warning of nothing. The members of the fake leaf exit when the wait is about to
-/// block, not before.
+/// After a failed password write the teardown waits for the killed tree to drain and removes the leaf,
+/// warning of no leaf left behind. The members of the fake leaf exit when the wait is about to block,
+/// not before. The fake leaf's subtree cannot be read, so the root is handed back.
 ///
-/// Mutant: the leaf's `Drop` does not wait for the drain (`wait_drained_then_warn` returns at once).
+/// Mutant: the leaf's teardown does not wait for the drain (`wait_drained_then_warn` returns at once).
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_failed_password_write_removes_the_leaf_once_the_tree_drains() {
     use crate::containment::cgroup::fault as leaf_fault;
-    use crate::containment::cgroup::test_support::{entered_leaf_at, FakeLeaf};
+    use crate::containment::cgroup::test_support::FakeLeaf;
 
     crate::log_capture::install();
-    let name = "cosca-password-drains-leaf";
-    let fake = FakeLeaf::new(name, true);
+    let fake = FakeLeaf::new("cosca-password-drains-leaf", true);
     let (path, events) = (fake.leaf.clone(), fake.events.clone());
     leaf_fault::set_rmdir_hook(move |_| FakeLeaf::rmdir(&path, &events));
     let members = fake.events.clone();
     let _exits = crate::wait::block_probe::on_drain_block(move || FakeLeaf::set_populated(&members, false));
-    let (mut cmd, teardown) = teardown_blocker();
-    cmd.kill_on_drop(false);
+    let (mut cmd, writer) = blocker_with_held_stdin();
     let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
-    child.tree = crate::containment::Tree::contained(crate::containment::Mechanism::Cgroup(entered_leaf_at(
-        fake.leaf.clone(),
-    )));
+    put_in_leaf(&mut child, &fake.leaf);
 
     let mark = crate::log_capture::mark();
-    let (err, fate) = super::finish_elevated(child, failed_write())
-        .expect_err("a failed write fails the spawn")
-        .expect_may_have_started_with();
-    assert_eq!(fate, ChildFate::Reaped);
-    teardown.assert_killed();
+    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
     leaf_fault::take_rmdir_hook();
 
-    assert!(matches!(err, Error::Elevation { .. }), "got {err:?}");
-    assert!(
-        !fake.leaf.exists(),
-        "the drained leaf must be removed by the handle's drop"
-    );
+    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
+    assert_eq!(fake.kill_written(), crate::containment::cgroup::KILL_PAYLOAD);
+    assert!(!fake.leaf.exists(), "the drained leaf must be removed");
     assert_eq!(
-        crate::log_capture::levels_since(mark, name)
-            .into_iter()
-            .filter(|level| *level <= log::Level::Warn)
-            .collect::<Vec<_>>(),
-        Vec::<log::Level>::new(),
-        "a leaf that was removed must not be warned about"
+        crate::log_capture::warns_since(mark, "was not removed"),
+        Vec::<String>::new()
     );
+    handed_back.wait();
 }
 
-/// A tree-teardown failure during a failed password write is logged at `warn`, naming the leaf
-/// and the OS reason, like other teardown-mechanism failures (e.g. `warn_leaf_left_behind`).
+/// A tree-teardown failure during a failed password write is logged at `warn` once, naming the leaf
+/// and the OS reason, like other teardown-mechanism failures (e.g. `warn_leaf_left_behind`). The root,
+/// which the failed kill did not end, is handed back.
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_failed_password_write_warns_when_the_tree_kill_fails() {
@@ -1051,7 +1029,7 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
     let leaf_path = dir.path().join("cosca-password-kill-fail-leaf");
     make_entered_leaf(&leaf_path);
-    let (mut cmd, teardown) = teardown_blocker();
+    let (mut cmd, writer) = blocker_with_held_stdin();
     cmd.kill_on_drop(false);
     let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
     put_in_leaf(&mut child, &leaf_path);
@@ -1063,11 +1041,9 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
     std::fs::remove_file(leaf_path.join("cgroup.kill")).expect("remove the fixture's cgroup.kill file");
     std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill a directory");
     let mark = crate::log_capture::mark();
-    let (err, fate) = super::finish_elevated(child, failed_write())
-        .expect_err("a failed write fails the spawn")
-        .expect_may_have_started_with();
-    assert_eq!(fate, ChildFate::Reaped);
-    teardown.assert_killed();
+    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+    let (err, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
+    assert!(matches!(fate, ChildFate::Running { .. }), "{fate:?}");
     assert!(
         matches!(
             err,
@@ -1078,210 +1054,56 @@ fn a_failed_password_write_warns_when_the_tree_kill_fails() {
         ),
         "got {err:?}"
     );
-    let marker = super::teardown_warn_marker(&leaf_path);
+    let leaf = leaf_path.display().to_string();
+    let warns: Vec<_> = crate::log_capture::warns_since(mark, "finish_elevated:")
+        .into_iter()
+        .filter(|warn| warn.contains(&leaf))
+        .collect();
     assert_eq!(
-        crate::log_capture::levels_since(mark, &marker),
-        [log::Level::Warn],
-        "a forced tree-kill failure must be logged at warn"
+        warns.len(),
+        1,
+        "a forced tree-kill failure must be logged at warn once: {warns:?}"
     );
     let errno_text = std::io::Error::from_raw_os_error(libc::EISDIR).to_string();
-    let records = crate::log_capture::records_since(mark, &marker);
     assert!(
-        records[0].contains(&errno_text),
-        "the warning must name the OS reason the write failed, got {records:?}"
+        warns[0].contains(&errno_text),
+        "the warning must name the OS reason the write failed, got {warns:?}"
     );
+    handed_back.wait();
 }
 
-/// A root that was killed but whose reap failed is not reported as terminated: the failure is
-/// logged at `warn` naming the pid, and the note says it was not reaped.
+/// A root that was killed but whose reap failed is not reported as reaped: the failed wait is the
+/// cleanup's, beside the password write's failure, which stays the cause; the root is handed back,
+/// and the one warn names its pid.
 #[cfg(unix)]
 #[skuld::test]
 fn a_failed_password_write_reports_a_failed_root_reap() {
     crate::log_capture::install();
-    let (mut cmd, teardown) = teardown_blocker();
-    let child = cmd.spawn().expect("spawn");
+    let (mut cmd, writer) = blocker_with_held_stdin();
+    let mut child = cmd.spawn().expect("spawn");
     let pid = child.pid();
-    fault::set_force_reap_failure("cosca-finish-elevated-reap-4c1e");
+    child
+        .proc
+        .script_over(|f| f.reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)]));
     let mark = crate::log_capture::mark();
     let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
-    // The failed wait is the teardown's failure, so it is in the cleanup, not in the detail.
     let cleanup = crate::test_child::cleanup_of(&error);
     assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
     assert!(
-        crate::error::said(&**cleanup.first()).contains("cosca-finish-elevated-reap-4c1e"),
-        "{cleanup:?}"
+        matches!(&**cleanup.first(), Error::Io(e) if e.kind() == std::io::ErrorKind::Other),
+        "the failed wait: {cleanup:?}"
     );
-    let detail = crate::test_child::detail_of(&error);
-    let (err, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, ());
+    let (err, fate, handed_back) = crate::test_child::expect_handed_back(error, writer);
     assert_eq!(fate, ChildFate::Killed, "killed, but not reaped");
-    // Not shown collected, so handed back. The forced failure reaps first, so settling it finds it
-    // reaped elsewhere and returns at once.
-    handed_back.unreaped();
-    drop(handed_back);
 
     // The password write's failure is the cause: its code is the error's.
     assert_eq!(crate::error::first_os_code(&err), Some(libc::EPIPE), "{err:?}");
     assert!(matches!(err, Error::Elevation { .. }), "got {err:?}");
-    assert!(
-        detail.contains(&format!("the elevated child pid {pid}: the wait failed")),
-        "the note must say the wait failed, got {detail:?}"
-    );
-    assert!(
-        !detail.contains("cosca-finish-elevated-reap-4c1e"),
-        "the failure is in the detail: {detail:?}"
-    );
-    assert!(
-        !detail.contains("was terminated"),
-        "a child that was not reaped is not reported as terminated: {detail:?}"
-    );
     assert_eq!(
-        crate::log_capture::levels_since(mark, &format!("the elevated child pid {pid}: the wait failed")),
+        crate::log_capture::levels_since(mark, &format!("child {pid}: the wait failed")),
         [log::Level::Warn]
     );
-    assert_eq!(teardown.recorded(), vec![], "a failed reap is not recorded");
-    assert!(
-        fault::take_force_reap_failure().is_none(),
-        "the teardown consumed the forced failure"
-    );
-}
-
-/// What `finish_elevated` says of a root its delivered kill reached, by how the wait for it ended: the
-/// error's note and the cleanup's warn, led by the root's name.
-///
-/// Mutants: a root reaped elsewhere is among the leftovers; a zombie launchd holds loses the root's
-/// name or is not a leftover.
-#[cfg(unix)]
-#[skuld::test]
-fn finish_elevated_words_a_root_its_delivered_kill_reached_by_how_the_wait_ended() {
-    use crate::child::lifecycle::Settlement;
-    use crate::child::owned::owned_tests::teardown_lines::said_of;
-    use crate::child::owned::ChildWaitOutcome;
-    use crate::error::ChildFate;
-    use crate::os_process::child::Foreign;
-
-    let id = crate::identity::ProcessId::from_parts_for_test(42, crate::identity::Key::for_test(1));
-    for exited_front in [false, true] {
-        let who = if exited_front {
-            "the elevated child pid 42 (it had already exited)"
-        } else {
-            "the elevated child pid 42"
-        };
-        let rows = [(
-            Ok(ChildWaitOutcome::Foreign(Foreign::Orphaned)),
-            ChildFate::Killed,
-            Some(format!(
-                "{who}: not ours to reap (launchd holds its zombie, because its tracer died)"
-            )),
-        )];
-        for (answer, fate, said) in rows {
-            let (note, torn) =
-                super::root_after_a_delivered_kill(42, Some(id), exited_front, &Settlement::new(answer, true));
-            assert_eq!(Some(&note), said.as_ref(), "{exited_front}");
-            assert_eq!(
-                said_of(&torn),
-                said.map(|said| (log::Level::Warn, said)),
-                "{exited_front}"
-            );
-            assert_eq!(torn.fate(), fate, "{exited_front}");
-            assert!(
-                !torn.uncollected(),
-                "{exited_front}: collected, or not ours: nothing to hand back"
-            );
-        }
-
-        let elsewhere = Settlement::new(Ok(ChildWaitOutcome::Foreign(Foreign::Gone)), true);
-        let (note, torn) = super::root_after_a_delivered_kill(42, Some(id), exited_front, &elsewhere);
-        assert_eq!(note, format!("{who}: reaped by someone else"));
-        assert_eq!(
-            said_of(&torn),
-            Some((log::Level::Debug, format!("{who}: reaped by someone else"))),
-            "{exited_front}: a foreign reap is not a warn"
-        );
-        assert_eq!(torn.fate(), ChildFate::Killed);
-    }
-}
-
-/// What `finish_elevated` says of a root whose kill was refused, by what the one look at it found
-/// (the outcomes `look_after_refused_kill` builds over a child 42): a root the look collected says
-/// what the look showed, "it has exited, and was reaped", and the others are worded as `Settlement`
-/// words them, after the refusal. The note is the error's: `Error::MayHaveStarted` detail.
-///
-/// Mutants: a collected root reads "reaped it" after the refusal, with no word of its having
-/// exited; it says it had already exited before the refusal, which nothing shows; a root still
-/// running is worded as one that ended.
-#[cfg(unix)]
-#[skuld::test]
-fn finish_elevated_words_a_root_whose_kill_was_refused_by_what_the_look_found() {
-    use crate::child::owned::teardown::Disposition;
-    use crate::child::owned::OwnedChild;
-    use crate::os_process::child::{ExitRecord, Foreign};
-    use crate::os_process::fake::{FakeProcess, ReapAnswer};
-
-    let refusal = || "the elevated child could not be terminated (denied)".to_owned();
-    let rows = [
-        (
-            ReapAnswer::Exited(ExitRecord::Status(Default::default())),
-            format!("{}: it has exited, and was reaped", refusal()),
-        ),
-        (
-            ReapAnswer::Foreign(Foreign::Gone),
-            format!("{}: reaped by someone else", refusal()),
-        ),
-        // Still running: the refusal alone; the caller says where the root goes.
-        (ReapAnswer::Running, refusal()),
-    ];
-    for (reap, said) in rows {
-        let child = OwnedChild::new(Box::new(FakeProcess::new([]).with_pid(42).reaps([reap])), None);
-        let denied = Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        let looked = child.look_after_refused_kill(None, denied, Disposition::HandBack);
-        assert_eq!(super::root_after_a_refused_kill(refusal(), looked.refused_look()), said);
-    }
-}
-
-/// `report_tree_teardown` (shared by both `finish_elevated` variants) reports a failed teardown in
-/// the text the cleanup's one warn carries and adds nothing to the note (the failure is the cleanup's),
-/// logs nothing itself, and reports nothing when the teardown worked or was not tried.
-#[cfg(unix)]
-#[skuld::test]
-fn report_tree_teardown_reports_only_a_failed_teardown() {
-    crate::log_capture::install();
-    let failed = || {
-        Some(Err(std::sync::Arc::new(Error::Io(std::io::Error::from_raw_os_error(
-            libc::EISDIR,
-        )))))
-    };
-    for (name, tree, reported) in [
-        ("cosca-report-failed", failed(), true),
-        (
-            "cosca-report-worked",
-            Some(Ok(crate::containment::dispatch::SettleOutcome::Killed)),
-            false,
-        ),
-        ("cosca-report-not-tried", None, false),
-    ] {
-        let mark = crate::log_capture::mark();
-        let (note, warn) = super::report_tree_teardown(tree, &name);
-        assert_eq!(
-            warn.as_deref()
-                .is_some_and(|text| text.contains(super::TREE_TEARDOWN_WARN) && text.contains(name)),
-            reported,
-            "{name}: the carried warn text, got {warn:?}"
-        );
-        // The failure is the error's cleanup, which names the kill that failed: the note says
-        // nothing of it, and the warn carries its text.
-        assert_eq!(note, "", "{name}");
-        let errno_text = std::io::Error::from_raw_os_error(libc::EISDIR).to_string();
-        assert_eq!(
-            warn.as_deref().is_some_and(|text| text.contains(&errno_text)),
-            reported,
-            "{name}: the warn carries the failure, got {warn:?}"
-        );
-        assert_eq!(
-            crate::log_capture::levels_since(mark, name),
-            Vec::<log::Level>::new(),
-            "{name}: it logs nothing itself"
-        );
-    }
+    handed_back.wait();
 }
 
 /// Whether `pid`, a child of this process, has been reaped: `waitpid` no longer knows it.
@@ -1315,7 +1137,6 @@ fn a_failed_password_write_kills_and_reaps_a_delegated_root() {
     let pid = child.pid();
 
     let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
-    let detail = crate::test_child::detail_of(&error);
     let (err, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, ChildFate::Reaped);
     teardown.assert_killed();
@@ -1326,94 +1147,10 @@ fn a_failed_password_write_kills_and_reaps_a_delegated_root() {
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
     assert!(reaped, "the root must be killed and reaped, got {err:?}");
-    assert!(detail.contains("was terminated"), "got {detail}");
-}
-
-/// A tree kill that fails does not stop the root's own kill and reap: the two are separate.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn a_failed_password_write_reaps_the_root_when_the_tree_kill_fails() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let leaf_path = dir.path().join("cosca-unkillable-leaf");
-    std::fs::create_dir(&leaf_path).expect("create the leaf");
-    // A directory: writing `cgroup.kill` fails with EISDIR, as a refused kill would.
-    std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill unwritable");
-    let (mut cmd, teardown) = teardown_blocker();
-    cmd.kill_on_drop(false);
-    let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
-    put_in_leaf(&mut child, &leaf_path);
-    let pid = child.pid();
-
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
-    // The tree's failure is the teardown's, so it is the cleanup's, with the OS's code; the detail
-    // says what was done.
-    let cleanup = crate::test_child::cleanup_of(&error);
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
-    assert_eq!(
-        crate::error::first_os_code(&**cleanup.first()),
-        Some(libc::EISDIR),
-        "{cleanup:?}"
-    );
-    let detail = crate::test_child::detail_of(&error);
-    let (err, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
-    assert_eq!(fate, ChildFate::Reaped);
-    teardown.assert_killed();
-
-    assert!(reaped(pid), "the root was killed, so it must be reaped, got {err:?}");
-    assert!(detail.contains("was terminated"), "the root was killed, got {detail}");
-    assert!(
-        !detail.contains("its contained tree could not be killed"),
-        "the tree's failure is said once, in the cleanup, got {detail}"
-    );
-    // The password write's failure is the cause.
-    assert_eq!(crate::error::first_os_code(&err), Some(libc::EPIPE), "{err:?}");
-}
-
-/// The cleanup's failures come in the order they happened: the tree's first kill, then the root's
-/// failed wait, then the tree's kill made early over a root handed back.
-///
-/// Mutants: the root's failure comes before the first tree kill's (the order `Remains::after_tree_kill`
-/// has); the early kill's failure comes before the root's.
-#[cfg(target_os = "linux")]
-#[skuld::test]
-fn a_failed_password_writes_cleanup_lists_its_failures_in_the_order_they_happened() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let leaf_path = dir.path().join("cosca-unkillable-leaf");
-    std::fs::create_dir(&leaf_path).expect("create the leaf");
-    // A directory: writing `cgroup.kill` fails with EISDIR, as a refused kill would, each time.
-    std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill unwritable");
-    let (mut cmd, teardown) = teardown_blocker();
-    cmd.kill_on_drop(false);
-    let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
-    put_in_leaf(&mut child, &leaf_path);
-    fault::set_force_reap_failure("cosca-finish-elevated-order-9b3d");
-
-    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
-    let cleanup = crate::test_child::cleanup_of(&error);
-    assert_eq!(cleanup.iter().len(), 3, "{cleanup:?}");
-    let members: Vec<_> = cleanup.iter().collect();
-    assert_eq!(
-        crate::error::first_os_code(&**members[0]),
-        Some(libc::EISDIR),
-        "the first tree kill: {cleanup:?}"
-    );
-    assert!(
-        crate::error::said(&**members[1]).contains("cosca-finish-elevated-order-9b3d"),
-        "the root's wait: {cleanup:?}"
-    );
-    assert_eq!(
-        crate::error::first_os_code(&**members[2]),
-        Some(libc::EISDIR),
-        "the tree kill made early: {cleanup:?}"
-    );
-    let (_err, _fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, ());
-    handed_back.unreaped();
-    drop(handed_back);
-    drop(teardown);
 }
 
 /// A tree kill that fails and a root whose handle cannot say whether it was reaped (`Unknown`) are
-/// one event: the cleanup warns once, naming both.
+/// one event: the cleanup warns once, naming both, and hands back the root the kill did not end.
 ///
 /// Mutant: the tree's failure is logged on its own, beside the cleanup's warn.
 #[cfg(target_os = "linux")]
@@ -1425,23 +1162,19 @@ fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
     std::fs::create_dir(&leaf_path).expect("create the leaf");
     // A directory: writing `cgroup.kill` fails with EISDIR, as a refused kill would.
     std::fs::create_dir(leaf_path.join("cgroup.kill")).expect("make cgroup.kill unwritable");
-    let (mut cmd, teardown) = teardown_blocker();
+    let (mut cmd, writer) = blocker_with_held_stdin();
     cmd.kill_on_drop(false);
     let mut child = super::spawn_uncommitted(&mut cmd, SpawnPolicy::SYNC, crate::identity::HostKernel).expect("spawn");
     put_in_leaf(&mut child, &leaf_path);
-    let pid = child.pid();
     let mark = crate::log_capture::mark();
     let unsure = child
         .proc
         .script_over(|f| f.peeks([Err(std::io::Error::other("forced peek failure 7a2e"))]));
 
-    let (err, _fate) = super::finish_elevated(child, failed_write())
-        .expect_err("a failed write fails the spawn")
-        .expect_may_have_started_with();
+    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
 
     unsure.assert_peeks_exhausted();
-    teardown.assert_killed();
-    assert!(reaped(pid), "the root was killed through its handle, got {err:?}");
+    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, writer);
     let warns: Vec<_> = crate::log_capture::records_since_on_current_thread(mark, "")
         .into_iter()
         // (The leaf's own removal failure is another resource's event.)
@@ -1449,12 +1182,10 @@ fn a_failed_tree_kill_and_an_unknown_root_share_one_warn() {
         .collect();
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert!(
-        warns[0]
-            .1
-            .contains("tree teardown after a failed password write failed")
-            && warns[0].1.contains("RootState::Unknown"),
+        warns[0].1.contains(&leaf_path.display().to_string()) && warns[0].1.contains("RootState::Unknown"),
         "the one warn names the tree's failure and the unknown root: {warns:?}"
     );
+    handed_back.wait();
 }
 
 /// macOS: a unique-id read the child itself is refused fails the spawn as `Unassessable`, naming
@@ -1557,10 +1288,10 @@ fn macos_failed_spawn_closes_our_pipe_ends(
     assert_eq!(open_fd_count(), before, "the failed spawn must close our pipe ends");
 }
 
-/// A foreign-reaped child was never signalled, so the teardown error says it could not be terminated, not that it was killed.
+/// A foreign-reaped child was never signalled, so the teardown error says it is `Gone`, not that it
+/// was killed.
 ///
-/// Mutant: `kill`'s `Ok` for a gone child is read as "killed" (the detail says "killed but could not
-/// be reaped (ECHILD)"), or the `Gone` outcome falls into the `Err` arm.
+/// Mutant: a root reaped by someone else is reported `Killed`.
 #[cfg(unix)]
 #[skuld::test]
 fn finish_elevated_after_a_foreign_reap_does_not_claim_a_kill() {
@@ -1568,38 +1299,147 @@ fn finish_elevated_after_a_foreign_reap_does_not_claim_a_kill() {
     let child = cmd.spawn().expect("spawn");
     foreign_reap(&child, writer);
 
-    let (detail, fate) = finish_elevated_detail_and_fate(child);
-    assert!(detail.contains("could not be terminated"), "{detail}");
-    assert!(detail.contains("it was already reaped"), "{detail}");
-    assert!(!detail.contains("was killed"), "{detail}");
+    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("the spawn fails"));
+    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, ChildFate::Gone, "reaped by someone else");
 }
 
-/// A process-group child that someone else reaped is never `killpg`ed by the failure teardown: its
-/// group number may name another group by now, and the error says the tree kill was skipped.
+/// A tree kill skipped because someone else reaped the root (its group's number may name another
+/// group) has not killed the tree: the error's cleanup says so, and why, for a failed password write
+/// and for a failed run (`output()`). Nothing is sent by the number.
 ///
-/// Mutant: `finish_elevated` runs `hard_kill` before it learns the root was reaped.
+/// Mutants: a skip settles as `Ok` and adds nothing to the cleanup (only the warn says it); the entry
+/// does not say why the kill was skipped; the teardown kills the tree before it learns the root was reaped.
 #[cfg(unix)]
 #[skuld::test]
-fn finish_elevated_after_a_foreign_reap_sends_no_killpg_to_a_process_group(#[fixture(stray_signal)] _stray: &Group) {
-    let recorder = crate::containment::unix::fault::record_kill_group();
+fn a_skipped_tree_kill_over_a_reaped_root_is_in_the_cleanup(#[fixture(stray_signal)] _stray: &Group) {
+    for finish_elevated in [true, false] {
+        let recorder = crate::containment::unix::fault::record_kill_group();
+        let (mut cmd, writer) = blocker_with_held_stdin();
+        cmd.contain_with(crate::containment::ContainMode::Session);
+        let child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
+        assert!(
+            child.tree.signals_a_group_for_test(),
+            "the test needs a group named by the root's pid, which ContainMode::Session makes"
+        );
+        let pid = child.pid();
+        foreign_reap(&child, writer);
+
+        let (fate, cleanup) = if finish_elevated {
+            let error =
+                Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+            let cleanup = crate::test_child::cleanup_of(&error);
+            let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, ());
+            assert!(handed_back.is_none(), "{fate:?}");
+            (fate, cleanup)
+        } else {
+            let (fate, cleanup, handed_back) = crate::test_child::tear_down_holding_failures(
+                child,
+                (),
+                crate::child::owned::teardown::Disposition::HandBack,
+            );
+            assert!(handed_back.is_none(), "{fate:?}");
+            (fate, cleanup.expect("the skipped tree kill is in the cleanup"))
+        };
+
+        assert_eq!(recorder.killed(), Vec::<i32>::new(), "{finish_elevated}: no killpg");
+        assert_eq!(fate, ChildFate::Gone, "{finish_elevated}");
+        let why = format!("the root (pid {pid}) was reaped elsewhere, so its number may name another process");
+        assert_eq!(cleanup.iter().len(), 1, "{finish_elevated}: {cleanup:?}");
+        assert!(
+            matches!(
+                &**cleanup.first(),
+                Error::Unassessable { detail, .. } if detail.contains(&why) && detail.contains("process group")
+            ),
+            "{finish_elevated}: {cleanup:?}"
+        );
+    }
+}
+
+/// The teardown of a child in a process group of its own, whose root someone else reaped after `before`
+/// settled its tree, so the group's kill is skipped: the cleanup and the teardown's warns.
+#[cfg(unix)]
+fn skipped_kill_after(before: impl FnOnce(&crate::Child)) -> (Option<crate::error::Failures>, Vec<String>) {
+    crate::log_capture::install();
     let (mut cmd, writer) = blocker_with_held_stdin();
     cmd.contain_with(crate::containment::ContainMode::Session);
     let child = crate::test_child::spawn_without_group_signal(&mut cmd).expect("spawn");
-    assert!(
-        child.tree.signals_a_group_for_test(),
-        "the test needs a group named by the root's pid, which ContainMode::Session makes"
-    );
+    before(&child);
     foreign_reap(&child, writer);
+    let recorder = crate::containment::unix::fault::record_kill_group();
+    let mark = crate::log_capture::mark();
 
-    let detail = finish_elevated_detail(child);
-    assert_eq!(
-        recorder.killed(),
-        Vec::<i32>::new(),
-        "a reaped root's group number may name another group: no killpg ({detail})"
+    let (fate, cleanup, handed_back) =
+        crate::test_child::tear_down_holding_failures(child, (), crate::child::owned::teardown::Disposition::HandBack);
+
+    assert!(handed_back.is_none(), "{fate:?}");
+    assert_eq!(recorder.killed(), Vec::<i32>::new(), "no killpg");
+    (cleanup, crate::log_capture::warns_since(mark, ""))
+}
+
+/// A tree this handle already killed needs no kill, so the teardown skips none: nothing is in the cleanup
+/// and nothing is warned of, though the root was reaped elsewhere since.
+///
+/// Mutant: the teardown kills the tree again (`TreeKilled::claim` never answers `Killed`), and that kill is
+/// skipped.
+#[cfg(unix)]
+#[skuld::test]
+fn a_tree_already_killed_leaves_no_skipped_kill_in_the_cleanup(#[fixture(stray_signal)] _stray: &Group) {
+    let (cleanup, warns) = skipped_kill_after(|child| child.kill_tree().expect("the tree is killed"));
+
+    assert!(cleanup.is_none(), "{cleanup:?}");
+    assert_eq!(warns, Vec::<String>::new());
+}
+
+/// The skipped kill comes before the tree's own failure in the cleanup: here a tree an earlier kill left
+/// unvouched.
+///
+/// Mutant: the tree's failure comes first.
+#[cfg(unix)]
+#[skuld::test]
+fn a_skipped_kill_comes_before_the_trees_failure_in_the_cleanup(#[fixture(stray_signal)] _stray: &Group) {
+    use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+    let (cleanup, _) = skipped_kill_after(|child| {
+        let left = Unkilled::from(Error::Containment {
+            detail: "a member refused the kill".into(),
+            source: None,
+        });
+        child
+            .tree
+            .settle(TreeKillOutcome::Ran(Err(left)))
+            .answer
+            .expect_err("the kill left a member");
+    });
+
+    let said: Vec<_> = cleanup
+        .iter()
+        .flat_map(|cleanup| cleanup.iter())
+        .map(|failure| crate::error::said(&**failure))
+        .collect();
+    assert!(
+        matches!(said.as_slice(), [skip, tree]
+            if skip.contains("process group") && tree.contains("could not be vouched for")),
+        "{said:?}"
     );
-    assert!(detail.contains("process group"), "{detail}");
-    assert!(detail.contains("already reaped"), "{detail}");
+}
+
+/// A failed password write ends a `kill_on_drop(false)` child too: the spawn never committed, so the
+/// caller's choice does not hold yet.
+///
+/// Mutant: the cleanup tears the child down as a failed run does, without arming it first (it is
+/// left running).
+#[cfg(unix)]
+#[skuld::test]
+fn a_failed_password_write_ends_a_kill_on_drop_false_child() {
+    let (child, writer) = crate::test_child::held_uncontained_blocker(false);
+    let pid = child.pid();
+
+    let error = Error::from(super::finish_elevated(child, failed_write()).expect_err("a failed write fails the spawn"));
+
+    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, writer);
+    assert_eq!(fate, ChildFate::Reaped, "killed and reaped");
+    assert!(handed_back.is_none());
+    assert!(!crate::test_child::is_unreaped_child(pid), "the child was reaped");
 }
 
 /// End `child` and reap it behind its handle's back, as an application that owns SIGCHLD would.
@@ -1612,64 +1452,6 @@ fn foreign_reap(child: &crate::Child, writer: crate::PipeWriter) {
     // SAFETY: `pid` is this test's own zombie child.
     let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
     assert_eq!(reaped, pid as libc::pid_t, "{}", std::io::Error::last_os_error());
-}
-
-/// Both `finish_elevated`s ask the one predicate whether a tree kill is left to try: none was made,
-/// the tree was killed, or it cannot be vouched for, and there is not; a kill that left members, or
-/// was skipped and killed nothing, and there is.
-///
-/// Mutants: an unvouched tree is retried; a skipped kill counts as settled.
-#[cfg(unix)]
-#[skuld::test]
-fn a_tree_kill_is_left_to_try_unless_none_was_made_or_it_killed_or_unvouched_the_tree() {
-    use crate::containment::dispatch::{SettleOutcome, UnvouchedKind};
-    let unsettled = || {
-        std::sync::Arc::new(Error::Containment {
-            detail: "refused".into(),
-            source: None,
-        })
-    };
-    let table = [
-        ("none made", None, false),
-        ("killed", Some(Ok(SettleOutcome::Killed)), false),
-        (
-            "unvouched",
-            Some(Ok(SettleOutcome::Unvouched {
-                kind: UnvouchedKind::RootSeenRunning,
-            })),
-            false,
-        ),
-        ("skipped", Some(Ok(SettleOutcome::Skipped { over_killed: false })), true),
-        ("left members", Some(Err(unsettled())), true),
-    ];
-    for (label, tree, want) in table {
-        assert_eq!(super::tree_needs_another_kill(&tree), want, "{label}");
-    }
-}
-
-/// The `detail` of the error `finish_elevated` returns for `child` after a failed password write.
-#[cfg(unix)]
-fn finish_elevated_detail(child: crate::Child) -> String {
-    finish_elevated_detail_and_fate(child).0
-}
-
-/// [`finish_elevated_detail`], and the fate the failure reports.
-#[cfg(unix)]
-fn finish_elevated_detail_and_fate(child: crate::Child) -> (String, ChildFate) {
-    let error = Error::from(
-        super::finish_elevated(
-            child,
-            Err(Error::Elevation {
-                kind: crate::error::ElevationErrorKind::PasswordNotDelivered,
-                detail: "forced password-write failure".into(),
-                source: None,
-            }),
-        )
-        .expect_err("the spawn fails"),
-    );
-    let detail = crate::test_child::detail_of(&error);
-    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
-    (detail, fate)
 }
 
 /// The spawn pid is readable only inside a hook: a stale one from an earlier spawn must not answer.

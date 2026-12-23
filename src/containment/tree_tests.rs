@@ -138,41 +138,6 @@ fn a_tree_reaches_only_what_its_mechanism_says_it_reaches() {
     assert!(!tree.reached(&child.proc).expect("stated"));
 }
 
-/// What names a tree in a message about its teardown is the text it always had, for each kind of
-/// tree this platform has. Only a Unix teardown words its tree.
-///
-/// Mutant: a kind words itself as its `Debug` (`Group { pgid: 123, session: false }`); a cgroup leaf
-/// words itself without its path.
-#[cfg(unix)]
-#[skuld::test]
-fn a_teardown_names_its_tree_as_it_always_did() {
-    assert_eq!(Tree::none().teardown_subject(), "None");
-    assert_eq!(Tree::delegated().teardown_subject(), "Delegated");
-    let id = crate::identity::ProcessId::current();
-    let walk = Tree::contained(Mechanism::Walk(Walker::over(id, crate::identity::HostKernel)));
-    assert_eq!(walk.teardown_subject(), format!("TreeWalk({id:?})"));
-    {
-        use crate::containment::unix::Group;
-        let group = Tree::contained(Mechanism::Group(Group::process_group(
-            123,
-            crate::identity::spawn_kernel(crate::identity::HostKernel),
-        )));
-        assert_eq!(group.teardown_subject(), "ProcessGroup(123)");
-        let session = Tree::contained(Mechanism::Group(Group::session(
-            123,
-            crate::identity::spawn_kernel(crate::identity::HostKernel),
-        )));
-        assert_eq!(session.teardown_subject(), "ProcessGroup(123)");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let leaf = crate::containment::cgroup::CgroupLeaf::placeholder_for_test();
-        let path = leaf.path().display().to_string();
-        let leaf = Tree::contained(Mechanism::Cgroup(leaf));
-        assert_eq!(leaf.teardown_subject(), format!("cgroup leaf {path}"));
-    }
-}
-
 /// A tree released keeps what its kills settled: the settle that follows a release (a drop's report,
 /// a failed spawn's cleanup) reads the handle's real state, which the release does not reset.
 ///
@@ -182,7 +147,7 @@ fn a_teardown_names_its_tree_as_it_always_did() {
 fn a_released_tree_keeps_what_its_kills_settled() {
     let (fake, _) = FakeContains::new(Containment::ProcessGroup, false);
     let mut tree = Tree::contained(Mechanism::Fake(fake));
-    tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+    tree.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a kill that left nothing");
     assert!(tree.is_killed());
@@ -216,7 +181,7 @@ fn a_released_tree_keeps_its_kind() {
     for (mut tree, kind) in trees {
         tree.release().wait();
         assert_eq!(tree.containment(), kind);
-        tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+        tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a kill that left nothing");
     }
@@ -238,12 +203,10 @@ fn a_released_tree_keeps_its_kind() {
             resolved: Vec::new(),
         }))
     };
-    walk.settle(left_running(), true)
-        .answer
-        .expect_err("a member is running");
+    walk.settle(left_running()).answer.expect_err("a member is running");
     walk.release().wait();
     assert_eq!(walk.containment(), Containment::TreeWalk);
-    walk.settle(TreeKillOutcome::Ran(Ok(())), true)
+    walk.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect_err("the walk still holds the member it left running");
 }
@@ -338,7 +301,7 @@ fn a_released_cgroup_leaf_leaves_a_tree_that_still_reports_and_settles() {
     tree.release().wait();
 
     assert_eq!(tree.containment(), Containment::CgroupV2);
-    tree.settle(TreeKillOutcome::Ran(Ok(())), true)
+    tree.settle(TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a kill that left nothing");
     #[cfg(feature = "tokio")]

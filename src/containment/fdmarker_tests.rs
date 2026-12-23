@@ -1923,11 +1923,10 @@ fn a_skipped_kill_names_the_walk_and_the_group_only_when_there_is_one() {
         let kill = crate::containment::Tree::contained(crate::containment::Mechanism::Marker(marker))
             .kill_unsettled(Some(&reaped))
             .outcome();
-        let skipped = kill
-            .skipped()
-            .expect("the reaped root's kill by its number is skipped")
-            .action
-            .clone();
+        let crate::containment::dispatch::TreeKillOutcome::Skipped(skip) = &kill else {
+            panic!("the reaped root's kill by its number is skipped");
+        };
+        let skipped = skip.action.clone();
         kill.into_result().expect("the holders-only sweep");
         skipped
     };

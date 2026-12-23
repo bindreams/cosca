@@ -46,6 +46,7 @@ use std::time::Duration;
 
 use super::OwnedChild;
 use crate::child::lifecycle::{wait_to_exit, Settlement, Wording};
+use crate::elevation::front::KillNeed;
 use crate::error::{ChildFate, Error, Failures};
 use crate::identity::ProcessId;
 use crate::os_process::child::KillRefusal;
@@ -109,6 +110,8 @@ pub(crate) fn kill_refused(refused: &impl std::fmt::Display) -> String {
 /// How [`OwnedChild::tear_down`] kills the child, then settles it as the module doc says.
 pub(crate) struct Kill {
     pub(crate) disposition: Disposition,
+    /// What the elevation rule saw of the child: a refused kill of a front it saw exited fails nothing.
+    pub(crate) need: KillNeed,
 }
 
 /// Whether a kill sent elsewhere (a cgroup leaf's `cgroup.kill`) reached a child.
@@ -270,13 +273,8 @@ impl NotKilled {
         let left = |warn: String| TeardownOutcome::new(fate, Wording::Uncollected(warn));
         let torn = match look {
             LookOutcome::Ended(settlement) => {
-                let mut torn = TeardownOutcome::new(fate, settlement.wording(&subject, None, Some(disposition)))
-                    .failing(settlement.failure());
-                // A look after a refused kill keeps what it found, for the caller that words the root.
-                if self.refusal.is_some() {
-                    torn.refused_look = Some(Box::new(settlement));
-                }
-                torn
+                TeardownOutcome::new(fate, settlement.wording(&subject, None, Some(disposition)))
+                    .failing(settlement.failure())
             }
             LookOutcome::LeftRunning => left(running),
             LookOutcome::PlaceUnreadable(e) => left(unreadable(format!(
@@ -315,8 +313,6 @@ pub(crate) struct TeardownOutcome {
     /// What the teardown said of the child; `None` for a collected child it settled nothing of
     /// (one it did not signal or wait for).
     said: Option<Wording>,
-    /// The look that ended after a refused kill ([`look_after_refused_kill`](OwnedChild::look_after_refused_kill)).
-    refused_look: Option<Box<Settlement>>,
     /// The kind of the error the kill was refused with, if it was.
     refused: Option<io::ErrorKind>,
     /// What failed in the teardown, in the order it did: a refused kill, a failed wait, a look at an
@@ -337,25 +333,10 @@ pub(crate) struct Remains {
 }
 
 impl Remains {
-    /// With `failure`, the earlier tree kill's failure, ahead of the root's own.
-    pub(crate) fn after_tree_kill(mut self, failure: Option<Error>) -> Remains {
-        self.failures = Failures::merged(Failures::collect(failure.map(Arc::new)), self.failures);
+    /// With `failures`, the earlier tree kill's, ahead of the root's own.
+    pub(crate) fn after_tree_kill(mut self, failures: impl IntoIterator<Item = Error>) -> Remains {
+        self.failures = Failures::merged(Failures::collect(failures.into_iter().map(Arc::new)), self.failures);
         self
-    }
-
-    /// The remains of a child that was collected: `fate` is not [`Running`](ChildFate::Running).
-    #[cfg(unix)]
-    pub(crate) fn collected(fate: ChildFate) -> Remains {
-        debug_assert!(
-            !matches!(fate, ChildFate::Running { .. }),
-            "a running child is not collected"
-        );
-        Remains {
-            fate,
-            uncollected: false,
-            refused: None,
-            failures: None,
-        }
     }
 }
 
@@ -371,7 +352,6 @@ impl TeardownOutcome {
         TeardownOutcome {
             fate,
             said: None,
-            refused_look: None,
             refused: None,
             failures: Vec::new(),
         }
@@ -382,7 +362,6 @@ impl TeardownOutcome {
         TeardownOutcome {
             fate,
             said: Some(said),
-            refused_look: None,
             refused: None,
             failures: Vec::new(),
         }
@@ -429,15 +408,6 @@ impl TeardownOutcome {
             refused: self.refused,
             failures: Failures::collect(self.failures.iter().cloned()),
         }
-    }
-
-    /// The look that ended after a refused kill, if one did.
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only a Unix cleanup words a refused kill's look")
-    )]
-    pub(crate) fn refused_look(&self) -> Option<&Settlement> {
-        self.refused_look.as_deref()
     }
 
     /// Takes the clause for `caller`'s one warn: a clause at warn comes back to fold into that warn,
@@ -679,10 +649,10 @@ impl OwnedChild {
         kill: Kill,
         warn_after: Option<Duration>,
     ) -> BeginOutcome<TeardownOutcome, TeardownWait> {
-        let Kill { disposition } = kill;
+        let Kill { disposition, need } = kill;
         #[cfg(test)]
         super::seams::note_root_teardown();
-        match self.signal(Sig::Kill) {
+        match self.signal_to(Sig::Kill, need == KillNeed::Exited) {
             Ok(sent) => {
                 #[cfg(test)]
                 crate::graceful_hooks::run_hook(crate::graceful_hooks::HookPoint::AfterDropKill);
@@ -729,8 +699,7 @@ impl OwnedChild {
 
     /// The one look after a kill that failed with `refused` ([`look_at_front`](Self::look_at_front),
     /// with no kill to wait on), worded as a plain child's ([`NotKilled::word`]). `id` is the child's
-    /// identity, if the caller read one. A look that ended is also
-    /// [`refused_look`](TeardownOutcome::refused_look).
+    /// identity, if the caller read one.
     pub(crate) fn look_after_refused_kill(
         &self,
         id: Option<ProcessId>,

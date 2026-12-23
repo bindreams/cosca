@@ -147,10 +147,6 @@ impl Contains for CgroupLeaf {
         Containment::CgroupV2
     }
 
-    fn subject(&self) -> String {
-        format!("cgroup leaf {}", self.path().display())
-    }
-
     /// Stops the leaf's `Drop` firing `cgroup.kill`.
     fn disarm(&self) -> std::io::Result<()> {
         CgroupLeaf::disarm(self);

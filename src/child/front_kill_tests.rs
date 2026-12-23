@@ -235,17 +235,14 @@ fn a_failed_password_write_sends_a_live_front_without_a_group_nothing() {
         let (child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
         let id = child.id().expect(crate::test_child::IDENTITY_READ);
         let pid = id.pid();
-        let (detail, cleanup, fate, handed_back) = failed_password_write_detail(child, stdin);
+        let (cleanup, fate, handed_back) = failed_password_write(child, stdin);
         assert_eq!(
             fate,
             crate::error::ChildFate::Running { id: Some(id) },
             "a live front is handed back"
         );
         assert_eq!(handed_back.unreaped().pid(), Some(pid));
-        assert!(detail.contains("could not be terminated"), "{detail}");
-        // The refusal is the cleanup's, an `Unkillable` that names the front; the detail says only
-        // what was done.
-        assert!(!detail.contains("is what sudo left"), "{detail}");
+        // The refusal is the cleanup's, an `Unkillable` that names the front.
         let cleanup = cleanup.expect("the refused kill is the cleanup");
         assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
         assert!(
@@ -261,14 +258,13 @@ fn a_failed_password_write_sends_a_live_front_without_a_group_nothing() {
     }
 }
 
-/// The `detail` of the error the sync `finish_elevated` returns for `child` after a failed
-/// password write, the `cleanup` of the error (the failures of the teardown, if any), its fate, and
-/// the child it handed back, if it did, with `release` (what lets the front exit; `()`: nothing).
-pub(crate) fn failed_password_write_detail<R>(
+/// The `cleanup` of the error the sync `finish_elevated` returns for `child` after a failed password
+/// write (the failures of the teardown, if any), its fate, and the child it handed back, if it did,
+/// with `release` (what lets the front exit; `()`: nothing).
+pub(crate) fn failed_password_write<R>(
     child: crate::Child,
     release: R,
 ) -> (
-    String,
     Option<crate::error::Failures>,
     crate::error::ChildFate,
     crate::test_child::HandedBack<R>,
@@ -288,9 +284,8 @@ pub(crate) fn failed_password_write_detail<R>(
         panic!("expected MayHaveStarted, got {error:?}");
     };
     let cleanup = cleanup.clone();
-    let detail = crate::test_child::detail_of(&error);
     let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, release);
-    (detail, cleanup, fate, handed_back)
+    (cleanup, fate, handed_back)
 }
 
 /// A front that exits on its `SIGTERM` within the grace is not escalated against: its status is
@@ -350,9 +345,9 @@ fn graceful_shutdown_of_a_front_that_exits_before_its_escalation() {
     }
 }
 
-/// A failed password write to a front someone else already reaped says the front had exited.
+/// A failed password write to a front someone else already reaped is `Gone`, and not handed back.
 #[skuld::test]
-fn a_failed_password_write_to_a_front_someone_else_reaped_says_it_had_exited() {
+fn a_failed_password_write_to_a_front_someone_else_reaped_is_gone() {
     let mut cmd = cat();
     cmd.kill_on_drop(false);
     let (child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
@@ -360,13 +355,9 @@ fn a_failed_password_write_to_a_front_someone_else_reaped_says_it_had_exited() {
     drop(stdin);
     crate::test_child::wait_until_zombie(pid);
     assert!(reap(pid).is_some(), "the test reaps the front itself");
-    let (detail, _cleanup, fate, handed_back) = failed_password_write_detail(child, ());
+    let (_cleanup, fate, handed_back) = failed_password_write(child, ());
     assert!(handed_back.is_none(), "a front someone else reaped is not handed back");
     assert_eq!(fate, crate::error::ChildFate::Gone);
-    assert!(
-        detail.contains("the elevated child had already exited, and was reaped by someone else"),
-        "{detail}"
-    );
 }
 
 /// pkexec execs the program, so the tracked process is the program: it is signalled.
@@ -489,25 +480,15 @@ fn a_failed_password_write_signals_neither_a_live_front_nor_its_group() {
     let (child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
     let id = child.id().expect(crate::test_child::IDENTITY_READ);
     let pid = id.pid();
-    let (detail, cleanup, fate, handed_back) = failed_password_write_detail(child, stdin);
+    let (cleanup, fate, handed_back) = failed_password_write(child, stdin);
     assert_eq!(
         fate,
         crate::error::ChildFate::Running { id: Some(id) },
         "a live front is handed back"
     );
     assert_eq!(handed_back.unreaped().pid(), Some(pid));
-    assert_eq!(
-        groups.killed(),
-        Vec::<i32>::new(),
-        "no group kill of a live front: {detail}"
-    );
-    assert!(detail.contains("could not be terminated"), "{detail}");
-    assert!(
-        detail.contains(crate::child::owned::owned_tests::teardown_lines::HANDED_BACK),
-        "{detail}"
-    );
-    // The refusal that says why is the cleanup's, not the detail's.
-    assert!(!detail.contains("is what sudo left"), "{detail}");
+    assert_eq!(groups.killed(), Vec::<i32>::new(), "no group kill of a live front");
+    // The refusal that says why is the cleanup's.
     let cleanup = cleanup.expect("the refused kill is the cleanup");
     assert!(
         cleanup
@@ -586,104 +567,56 @@ fn a_failed_password_write_flags_a_front_and_no_other_child() {
     }
 }
 
-/// A live front, refused its kill, that exits and is reaped by someone else before the failure's
-/// look, is not running: the look finds no child (`ECHILD`), and says `Gone`.
+/// A failed password write whose front had already exited reaps it. With direct exec the front is
+/// the root program, which refuses this process's signal even as a zombie: a scripted `EPERM` stands
+/// in for that refusal, which fails nothing.
 ///
-/// Mutant: any failed look is `Running`.
+/// Mutant: the teardown sends an exited front its kill as a running child's, so the refusal is a failure.
 #[skuld::test]
-fn a_live_front_reaped_elsewhere_after_the_refused_kill_is_gone() {
-    let (child, stdin) = spawn_as(cat(), ElevatedVia::Wrapped(Backend::Sudo));
-    let pid = child.pid();
-    let _foreign_reap = crate::child::spawn::fault::set_between_kill_and_wait(move || {
-        drop(stdin);
-        crate::test_child::wait_until_zombie(pid);
-        // This plays the application that reaps the zombie.
-        reap(pid).expect("the zombie is still there to reap");
-    });
-    let (fate, handed_back) = failed_password_write_fate(child, ());
-    assert!(handed_back.is_none(), "a front someone else reaped is not handed back");
-    assert_eq!(fate, crate::error::ChildFate::Gone);
-}
-
-/// A failed password write whose front had already exited says so, not that it terminated the
-/// front. With direct exec the front is the root program, which refuses this process's signal even
-/// as a zombie: a scripted `EPERM` stands in for that refusal, and it is the kill's alone.
-#[skuld::test]
-fn a_failed_password_write_to_a_front_that_had_exited_says_so() {
-    let mut cmd = cat();
-    // The drop, whose own teardown would send its own kill, is opted out of.
-    cmd.kill_on_drop(false);
-    let (mut child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
+fn a_failed_password_write_to_a_front_that_had_exited_reaps_it() {
+    let (mut child, stdin) = spawn_as(cat(), ElevatedVia::Wrapped(Backend::Sudo));
     drop(stdin);
     crate::test_child::wait_until_zombie(child.pid());
     let fake = child.proc.script_over(|f| f.signals([failed_signal(libc::EPERM)]));
-    let err = Error::from(
-        crate::child::spawn::finish_elevated(
-            child,
-            Err(Error::Elevation {
-                kind: ElevationErrorKind::PasswordNotDelivered,
-                detail: "forced password-write failure".into(),
-                source: None,
-            }),
-        )
-        .expect_err("a failed write fails the spawn"),
-    );
-    let detail = crate::test_child::detail_of(&err);
-    let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(err);
-    assert_eq!(
-        fate,
-        crate::error::ChildFate::Reaped,
-        "the non-blocking look reaps the exited front"
-    );
-    assert_eq!(fake.signal_calls(), [Sig::Kill], "the refusal was the kill's: {detail}");
-    assert!(detail.contains("the elevated child had already exited"), "{detail}");
-    assert!(!detail.contains("terminated"), "{detail}");
-}
 
-/// A failed password write to a front that had exited, whose reap then fails (as when someone else
-/// reaps the zombie first), says the front had exited, not that it was killed. The reap failure is
-/// forced; it still reaps first.
-#[skuld::test]
-fn a_failed_password_write_whose_exited_front_cannot_be_reaped_says_it_had_exited() {
-    let mut cmd = cat();
-    cmd.kill_on_drop(false);
-    let (mut child, stdin) = spawn_as(cmd, ElevatedVia::Wrapped(Backend::Sudo));
-    drop(stdin);
-    crate::test_child::wait_until_zombie(child.pid());
-    let fake = child.proc.script_over(|f| f.signals([failed_signal(libc::EPERM)]));
-    crate::child::spawn::fault::set_force_reap_failure("forced reap failure");
-    let error = Error::from(
-        crate::child::spawn::finish_elevated(
-            child,
-            Err(Error::Elevation {
-                kind: ElevationErrorKind::PasswordNotDelivered,
-                detail: "forced password-write failure".into(),
-                source: None,
-            }),
-        )
-        .expect_err("a failed write fails the spawn"),
-    );
-    // The failed wait is the teardown's failure, so it is the cleanup's; the detail says it failed.
-    let cleanup = crate::test_child::cleanup_of(&error);
-    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
-    assert!(
-        crate::error::said(&**cleanup.first()).contains("forced reap failure"),
-        "{cleanup:?}"
-    );
-    let detail = crate::test_child::detail_of(&error);
-    let (_, fate, handed_back) = crate::test_child::expect_may_have_started_parts(error, ());
-    assert_eq!(fate, crate::error::ChildFate::Killed, "the exit was not collected");
-    // Not shown collected, so handed back. The forced failure reaps first, so settling it finds it
-    // reaped elsewhere and returns at once.
-    handed_back.unreaped();
-    drop(handed_back);
+    let (cleanup, fate, handed_back) = failed_password_write(child, ());
+
+    assert!(handed_back.is_none(), "the exited front is reaped");
+    assert_eq!(fate, crate::error::ChildFate::Reaped, "the exited front is reaped");
+    assert!(cleanup.is_none(), "the refusal fails nothing: {cleanup:?}");
     assert_eq!(fake.signal_calls(), [Sig::Kill], "the refusal was the kill's");
-    assert!(detail.contains("(it had already exited): the wait failed"), "{detail}");
-    assert!(
-        !detail.contains("forced reap failure"),
-        "the failure is in the detail: {detail}"
-    );
-    assert!(!detail.contains("killed"), "{detail}");
+}
+
+/// A failed password write to a front that had exited, whose reap then fails: the failed wait is the
+/// cleanup's one failure, the front counts as killed, and, not collected, it is handed back. The reap
+/// failure is scripted; the zombie stays for the handed-back child's wait.
+///
+/// Mutant: the teardown sends an exited front its kill as a running child's, so the refusal is a failure
+/// and the fate is `Unknown`.
+#[skuld::test]
+fn a_failed_password_write_whose_exited_front_cannot_be_reaped_hands_it_back() {
+    let (mut child, stdin) = spawn_as(cat(), ElevatedVia::Wrapped(Backend::Sudo));
+    drop(stdin);
+    crate::test_child::wait_until_zombie(child.pid());
+    let fake = child.proc.script_over(|f| {
+        f.signals([failed_signal(libc::EPERM)])
+            .reaps([crate::os_process::fake::ReapAnswer::Err(std::io::ErrorKind::Other)])
+    });
+
+    let (cleanup, fate, handed_back) = failed_password_write(child, ());
+
+    let cleanup = cleanup.expect("the failed wait is the cleanup's");
+    let kinds: Vec<_> = cleanup
+        .iter()
+        .map(|failure| match &**failure {
+            Error::Io(e) => Some(e.kind()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [Some(std::io::ErrorKind::Other)], "{cleanup:?}");
+    assert_eq!(fate, crate::error::ChildFate::Killed);
+    assert_eq!(fake.signal_calls(), [Sig::Kill], "the refusal was the kill's");
+    handed_back.wait();
 }
 
 /// A `SIGTERM` would end osascript and orphan the program, so `terminate()` on a live osascript

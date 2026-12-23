@@ -58,9 +58,8 @@ something it killed warn once past 1 s, as the drop's does, each naming what it 
   ([`conclude`](../src/child/spawn/fork_spawn.rs)), after `spawn_lock` is released;
 - on Linux, the wait for an elevation front its leaf's kill ended, in the teardown after the handle
   exists (`tear_down_held` in [`held_teardown.rs`](../src/child/spawn/held_teardown.rs));
-- on Linux, the wait for a cgroup leaf's drain, in the leaf's `Drop`, in `finish_elevated`'s
-  cleanup, and in the leaf's abandonment (`abandon_without_child` in
-  [`leaf.rs`](../src/containment/cgroup/leaf.rs)).
+- on Linux, the wait for a cgroup leaf's drain, in the leaf's `Drop` and in the leaf's abandonment
+  (`abandon_without_child` in [`leaf.rs`](../src/containment/cgroup/leaf.rs)).
 
 Each runs through [`wait_warning`](../src/wait/teardown_warn.rs), as the armed drop's reap and
 drain do on Unix: it takes the wait as an argument and warns before it if what it waits for has not
@@ -177,13 +176,10 @@ finite trees stop early. The processes forked during the last pass may then be l
 error says so. A wait on an external event (an exit, a drain, a human) is not bounded work and stays
 forbidden where principle 2 forbids it.
 
-A teardown writes `cgroup.kill` once, and a failed write is final for it. The one place that writes
-again within a call is `finish_elevated`, when its first tree kill did not settle the tree (it
-failed or was skipped): it makes the drop's tree kill itself, early, because it hands the root back
-and disarms the handle, so the drop that would have made that kill never runs. Everywhere else a
-second write is a different teardown's (a `kill_tree()` or `send_kill_tree()`, then the drop). A
-root a drop gives up is still the handle's unreaped child: a zombie once it exits, since cosca
-starts no reaper (principle 1).
+A teardown writes `cgroup.kill` once, and a failed write is final for it. A second write is a
+different teardown's (a `kill_tree()` or `send_kill_tree()`, then the drop). A root a drop gives up
+is still the handle's unreaped child: a zombie once it exits, since cosca starts no reaper
+(principle 1).
 
 A disarmed drop (`detach()`, `kill_on_drop(false)`, a `Command::status`, `output` or `read` of such a
 command) reaps the root the same way: that consume never blocks, and a root that still runs is

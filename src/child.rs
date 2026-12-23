@@ -163,11 +163,6 @@ pub struct Child {
     /// What the spawn recorded about the child's console, which the Windows stop functions read.
     #[cfg(windows)]
     pub(crate) console: crate::containment::windows::ConsoleFacts,
-    /// What a failed-spawn cleanup already warned of, so the drop reports a repeat of it at `debug`
-    /// and anything new at `warn`
-    /// ([`DropReport::emit`](crate::child::drop_report::DropReport::emit)).
-    #[cfg(unix)]
-    pub(crate) reported: Vec<crate::child::drop_report::PartKey>,
     /// What the spawn that made this child was told about its teardowns.
     pub(crate) policy: SpawnPolicy,
 }
@@ -216,8 +211,6 @@ impl Child {
             ctrl_proxy,
             #[cfg(windows)]
             console: attachment.console,
-            #[cfg(unix)]
-            reported: Vec::new(),
             policy,
         }
     }
@@ -244,7 +237,7 @@ impl Child {
                 Err(refused_commit(
                     refusal,
                     behind_front,
-                    Ok(self.tear_down_refused_commit()),
+                    Ok(self.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FailedRun)),
                 ))
             }
         }
@@ -257,16 +250,17 @@ impl Child {
         self.tree.honor_kill_on_drop(self.kill_on_drop)
     }
 
-    /// The teardown half of [`commit_kill_on_drop`](Self::commit_kill_on_drop): the still-armed child
-    /// whose disarm was refused is torn down as a failed run's is. This waits for a child the kill
-    /// reached to be reaped.
-    pub(crate) fn tear_down_refused_commit(mut self) -> drop_teardown::Torn {
-        // Armed, whatever the caller asked for: the teardown leaves a `kill_on_drop(false)` child.
+    /// Tears down a child whose spawn did not commit (a refused disarm, see
+    /// [`commit_kill_on_drop`](Self::commit_kill_on_drop), or a failed password write) as a failed run's
+    /// is, whatever `kill_on_drop` says. `caller` leads the warn. Waits for a child the kill reached to be
+    /// reaped.
+    pub(crate) fn tear_down_refused_commit(
+        mut self,
+        caller: crate::containment::dispatch::TeardownCaller,
+    ) -> drop_teardown::Torn {
+        // The teardown leaves a `kill_on_drop(false)` child.
         self.kill_on_drop = true;
-        self.tear_down_or_hand_back(
-            crate::containment::dispatch::TeardownCaller::FailedRun,
-            crate::child::owned::teardown::Disposition::HandBack,
-        )
+        self.tear_down_or_hand_back(caller, crate::child::owned::teardown::Disposition::HandBack)
     }
 
     /// The achieved elevation state, or `None` if elevation was not requested
@@ -408,18 +402,15 @@ impl Child {
                         walk: None,
                         walk_follows: &|| true,
                     };
-                    AloneStep::<(), std::convert::Infallible>::Killed {
-                        result: self.tree.kill(None, call, KillTree::SendOnly).answer,
-                        carry: (),
-                    }
+                    AloneStep::<std::convert::Infallible>::Killed(self.tree.kill(None, call, KillTree::SendOnly).answer)
                 },
-                |_| RootStep::ThenRoot(()),
+                |_| RootStep::ThenRoot,
             );
             match killed {
                 KillRootOutcome::Refused(refused) => Err(refused),
                 KillRootOutcome::Answered(never) => match never {},
-                KillRootOutcome::Contained { reached, .. } => reached,
-                KillRootOutcome::Root { sent, .. } => sent.map(drop),
+                KillRootOutcome::Contained(reached) => reached,
+                KillRootOutcome::Root(sent) => sent.map(drop),
             }
         }
         // Returns Ok(()) for an already-exited child (std delegates to std::process::Child::kill;

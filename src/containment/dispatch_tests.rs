@@ -955,7 +955,7 @@ fn settle_answers_and_marks_by_what_ran_what_was_left_and_the_root_s_end() {
         let label = format!("{outcome:?}, root_ended {root_ended}");
         let killed = TreeKilled::default();
 
-        let got = killed.settle(Some(&walker()), outcome, root_ended);
+        let got = killed.settle_with_root(Some(&walker()), outcome, root_ended, None);
 
         let got = got.answer.map_err(|left| {
             let pids: Vec<u32> = members_of(&left).iter().map(|(pid, _)| *pid).collect();
@@ -979,7 +979,7 @@ fn settle_answers_a_walk_that_was_not_made_with_an_error_and_marks_nothing() {
         let killed = TreeKilled::default();
 
         let left = killed
-            .settle(Some(&walker()), outcome, true)
+            .settle(Some(&walker()), outcome)
             .answer
             .expect_err("nothing was killed, whatever became of the root");
 
@@ -996,12 +996,12 @@ fn settle_answers_a_gone_root_as_killed_once_the_handle_killed_the_tree() {
     use super::{SettleOutcome, TreeKillOutcome, TreeKilled};
     let killed = TreeKilled::default();
     killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), false)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("the tree is killed");
 
     let later = killed
-        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), false)
+        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
         .answer
         .expect("the tree was killed already");
 
@@ -1180,7 +1180,6 @@ fn tree_left_with(pid: u32, resolved: Vec<crate::identity::ProcessId>) -> super:
                 root: None,
                 resolved,
             })),
-            true,
         )
         .answer
         .expect_err("a member was left");
@@ -1208,7 +1207,7 @@ fn check_table(state: &str, rows: impl Fn(u32) -> [Want; 5], enter: impl Fn() ->
         let (killed, pid, after) = enter();
         let (want_answer, want_standing) = rows(pid).into_iter().nth(at).expect("a row per outcome");
 
-        let super::Settled { answer, killed_again } = killed.settle(Some(&walker()), outcome, true);
+        let super::Settled { answer, killed_again } = killed.settle(Some(&walker()), outcome);
         let got = answer.map_err(|left| left.left_members().into_iter().map(name).collect::<Vec<_>>());
 
         assert_eq!(got, want_answer, "{state} x {outcome_name}: answer");
@@ -1304,7 +1303,7 @@ fn settle_answers_each_outcome_over_a_tree_never_settled_killed_or_left_an_unrea
         || {
             let killed = TreeKilled::default();
             killed
-                .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+                .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
                 .answer
                 .expect("a complete kill");
             (killed, 0, nothing())
@@ -1366,7 +1365,7 @@ fn unvouched_tree() -> (super::TreeKilled, Box<dyn FnOnce()>) {
     let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
     let killed = tree_left_with(id.pid(), vec![id]);
     let super::Settled { answer, killed_again } =
-        killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true);
+        killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None));
     answer.expect_err("a gone root walked nothing");
     assert_kill_accepted("the unvouched tree's gone-root settlement", &blocker, &killed_again);
     assert_eq!(
@@ -1392,7 +1391,6 @@ fn tree_that_saw_the_root_running() -> super::TreeKilled {
                 root: Some(Box::new(member_left(1))),
                 resolved: Vec::new(),
             })),
-            false,
         )
         .answer
         .expect_err("the root is left");
@@ -1470,7 +1468,7 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
     use super::{TreeKillOutcome, TreeKilled, Unkilled, UnvouchedKind};
     let killed = TreeKilled::default();
     killed
-        .settle(Some(&non_walk()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&non_walk()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a complete kill");
     assert_eq!(standing(&killed), Standing::Killed);
@@ -1483,7 +1481,6 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
                 root: None,
                 resolved: Vec::new(),
             })),
-            true,
         )
         .answer
         .expect_err("a member was left");
@@ -1493,13 +1490,13 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
 
     // The same for a skipped kill whose sweep of the holders left a member.
     killed
-        .settle(Some(&non_walk()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&non_walk()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a complete kill");
     assert_eq!(standing(&killed), Standing::Killed);
     let skipped_with_a_member = || skipped_kill("walk", Some(Err(member_left(9))));
     killed
-        .settle(Some(&non_walk()), skipped_with_a_member(), true)
+        .settle(Some(&non_walk()), skipped_with_a_member())
         .answer
         .expect_err("a member was left");
     assert_eq!(standing(&killed), Standing::Unvouched(UnvouchedKind::Earlier));
@@ -1508,7 +1505,7 @@ fn a_kill_that_leaves_a_member_after_a_killed_tree_of_a_handle_that_is_not_a_wal
     // or delegated has no mechanism to ask.
     let never = TreeKilled::default();
     never
-        .settle(None, skipped_with_a_member(), true)
+        .settle(None, skipped_with_a_member())
         .answer
         .expect_err("a member was left");
     assert_eq!(standing(&never), Standing::Unvouched(UnvouchedKind::Earlier));
@@ -1573,20 +1570,20 @@ fn a_member_whose_identity_was_never_read_is_reported_again_until_a_kill_shows_i
     };
 
     let first = killed
-        .settle(Some(&walker()), left(&[7]), true)
+        .settle(Some(&walker()), left(&[7]))
         .answer
         .expect_err("a member was left");
     assert_eq!(pid_left(first_left(&first)), 7);
 
     let later = killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect_err("a walk that finds nothing does not show the member killed");
     assert_eq!(later.left_members().into_iter().map(pid_left).collect::<Vec<_>>(), [7]);
     assert!(!killed.is_set());
 
     let named_again = killed
-        .settle(Some(&walker()), left(&[7, 8]), true)
+        .settle(Some(&walker()), left(&[7, 8]))
         .answer
         .expect_err("two members are left");
     assert_eq!(
@@ -1617,13 +1614,12 @@ fn a_held_member_is_answered_first_whatever_the_next_kill_found() {
                     root: None,
                     resolved: Vec::new(),
                 })),
-                true,
             )
             .answer
             .expect_err("a member was left");
 
         let again = killed
-            .settle(Some(&walker()), outcome(), true)
+            .settle(Some(&walker()), outcome())
             .answer
             .expect_err("the member is not shown killed");
 
@@ -1640,7 +1636,7 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
     use super::{SettleOutcome, TreeKillOutcome, TreeKilled, Unkilled};
     let killed = TreeKilled::default();
     killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a complete kill");
     assert!(killed.is_set());
@@ -1652,25 +1648,24 @@ fn a_gone_root_over_a_marked_tree_still_answers_a_held_member() {
                 root: None,
                 resolved: Vec::new(),
             })),
-            true,
         )
         .answer
         .expect_err("a later kill left a member");
 
     let again = killed
-        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true)
+        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
         .answer
         .expect_err("the member is not shown killed");
     assert_eq!(pid_left(first_left(&again)), 7, "{again}");
 
     let nothing_held = TreeKilled::default();
     nothing_held
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a complete kill");
     assert!(matches!(
         nothing_held
-            .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true)
+            .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
             .answer,
         Ok(SettleOutcome::Killed)
     ));
@@ -1761,7 +1756,6 @@ fn a_member_whose_kill_was_refused_is_killed_again_by_identity_and_then_settled(
                 root: None,
                 resolved: vec![id],
             })),
-            true,
         )
         .answer
         .expect_err("the member was left");
@@ -1769,7 +1763,7 @@ fn a_member_whose_kill_was_refused_is_killed_again_by_identity_and_then_settled(
     assert!(!killed.is_set());
 
     killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("the retry killed the member by its identity");
 
@@ -1797,7 +1791,6 @@ fn gone_root_answers_over_gone_members_each_time(exits_on_its_own: bool) {
                 root: None,
                 resolved: vec![id],
             })),
-            true,
         )
         .answer
         .expect_err("the member was left");
@@ -1810,7 +1803,7 @@ fn gone_root_answers_over_gone_members_each_time(exits_on_its_own: bool) {
     let texts: Vec<String> = (0..2)
         .map(|_| {
             let left = killed
-                .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true)
+                .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
                 .answer
                 .expect_err("a gone root walked nothing");
             assert_eq!(left.left_members().len(), 1, "{left}");
@@ -1852,7 +1845,7 @@ fn members_a_cooperative_walk_reached_are_killed_by_identity_when_the_root_is_go
     killed.hold(vec![id], true, None);
     assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]));
 
-    let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true);
+    let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None));
     settled.answer.expect_err("a gone root walked nothing");
     assert_eq!(settled.killed_again, vec![id], "the held member was killed again");
     assert_eq!(
@@ -1889,7 +1882,6 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
                     root: None,
                     resolved: vec![refused_id],
                 })),
-                true,
             )
             .answer
             .expect_err("a member was left");
@@ -1901,7 +1893,7 @@ fn a_settlement_of_a_walk_not_made_kills_the_held_members() {
             let settled = killed.settle_for_kill_tree(Some(&walker()), unwalked(), false, Keeping::Nothing, None);
             (settled.answer.expect_err("a walk not made"), settled.killed_again)
         } else {
-            let settled = killed.settle(Some(&walker()), unwalked(), false);
+            let settled = killed.settle(Some(&walker()), unwalked());
             (settled.answer.expect_err("a walk not made"), settled.killed_again)
         };
 
@@ -2004,7 +1996,6 @@ fn a_kept_settlement_of_a_walk_not_made_names_the_members_an_earlier_kill_refuse
                 root: None,
                 resolved: vec![refused_id, gone_id],
             })),
-            false,
         )
         .answer
         .expect_err("the members were left");
@@ -2061,7 +2052,6 @@ fn a_kept_settlement_asks_the_walkers_kernel_whether_a_refused_member_still_runs
                 root: None,
                 resolved: vec![id],
             })),
-            false,
         )
         .answer
         .expect_err("the member was left");
@@ -2164,14 +2154,14 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let call = WalkToken::new();
     let walk = killed.hold(Vec::new(), true, Some(&call));
     killed
-        .settle(Some(&walker()), gone_root(walk), true)
+        .settle(Some(&walker()), gone_root(walk))
         .answer
         .expect("an empty walk is a listing");
     assert_eq!(standing(&killed), Standing::Killed);
     // No call: the gone root's own answer.
     let killed = TreeKilled::default();
     killed
-        .settle(Some(&walker()), gone_root(None), true)
+        .settle(Some(&walker()), gone_root(None))
         .answer
         .expect_err("no call, no walk");
     assert_eq!(standing(&killed), Standing::Never);
@@ -2181,7 +2171,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let named_id = named.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
     let walk = killed.hold(vec![named_id], true, Some(&call));
-    let settled = killed.settle(Some(&walker()), gone_root(walk), true);
+    let settled = killed.settle(Some(&walker()), gone_root(walk));
     settled.answer.expect("every member the walk reached is killed");
     assert_eq!(settled.killed_again, vec![named_id]);
     assert_eq!(standing(&killed), Standing::Killed);
@@ -2191,7 +2181,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let other_id = other.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
     killed.hold(vec![other_id], true, Some(&WalkToken::new()));
-    let settled = killed.settle(Some(&walker()), gone_root(Some(call.clone())), true);
+    let settled = killed.settle(Some(&walker()), gone_root(Some(call.clone())));
     settled.answer.expect_err("the held member is another call's");
     assert_eq!(settled.killed_again, vec![other_id]);
     assert_eq!(
@@ -2206,7 +2196,7 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     let walk = killed.hold(vec![partial_id], false, Some(&call));
     assert!(walk.is_none(), "an incomplete walk has no token to vouch with");
     assert_eq!(standing(&killed), Standing::Left(vec![partial_id.pid()]));
-    let settled = killed.settle(Some(&walker()), gone_root(walk), true);
+    let settled = killed.settle(Some(&walker()), gone_root(walk));
     settled.answer.expect_err("an incomplete walk cannot vouch");
     assert_eq!(settled.killed_again, vec![partial_id]);
 
@@ -2246,7 +2236,6 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
                         root: None,
                         resolved,
                     })),
-                    true,
                 )
                 .answer
                 .expect_err("a member was left")
@@ -2260,7 +2249,7 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
         let walk = killed.hold(vec![own_id], true, Some(&call));
         assert!(walk.is_some(), "{other}: the call's walk is complete");
 
-        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk), true);
+        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk));
 
         let answer = settled.answer.expect_err(other);
         assert!(!killed.is_set(), "{other}: the tree is not vouched for");
@@ -2343,7 +2332,6 @@ fn holding_a_member_again_retags_it_only_with_a_calls_token_and_keeps_a_resolved
                             root: None,
                             resolved: vec![id],
                         })),
-                        true,
                     )
                     .answer
                     .expect_err("a member was left");
@@ -2352,7 +2340,7 @@ fn holding_a_member_again_retags_it_only_with_a_calls_token_and_keeps_a_resolved
         };
         assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]), "{label}: held once");
 
-        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk), true);
+        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk));
 
         assert_eq!(settled.answer.is_ok(), vouched, "{label}");
         assert_eq!(killed.is_set(), vouched, "{label}");
@@ -2407,7 +2395,7 @@ fn a_walk_on_an_unvouched_tree_holds_its_members_and_keeps_the_kind() {
         standing(&killed),
         Standing::HeldOnUnvouched(vec![id.pid()], UnvouchedKind::RootSeenRunning)
     );
-    let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk), true);
+    let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk));
     settled.answer.expect_err("a walk cannot vouch for an unvouched tree");
     assert_eq!(settled.killed_again, vec![id], "the held member was killed by identity");
     assert_eq!(standing(&killed), Standing::Unvouched(UnvouchedKind::RootSeenRunning));
@@ -2436,7 +2424,7 @@ fn a_walk_that_finds_members_on_a_killed_tree_unvouches_it_until_its_own_complet
         let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
         let killed = TreeKilled::default();
         killed
-            .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+            .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a complete kill");
         assert!(killed.is_set(), "{label}");
@@ -2446,7 +2434,7 @@ fn a_walk_that_finds_members_on_a_killed_tree_unvouches_it_until_its_own_complet
 
         assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]), "{label}");
         assert!(!killed.is_set(), "{label}: a tree seen running on is not killed");
-        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk), true);
+        let settled = killed.settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk));
         assert_eq!(settled.answer.is_ok(), vouches, "{label}: {:?}", settled.answer);
         assert_eq!(
             settled.killed_again,
@@ -2486,7 +2474,7 @@ fn a_held_member_that_refuses_its_kill_and_then_exits_leaves_the_unvouched_kind_
     let walk = killed.hold(vec![id], true, Some(&WalkToken::new()));
 
     killed
-        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk), true)
+        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, walk))
         .answer
         .expect_err("the helper refused the kill");
     assert_eq!(
@@ -2500,7 +2488,7 @@ fn a_held_member_that_refuses_its_kill_and_then_exits_leaves_the_unvouched_kind_
     // The handle's end consumes the zombie, which a wait leaves and a held identity still finds.
     drop(child);
     killed
-        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true)
+        .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
         .answer
         .expect_err("the held member is gone, and nothing walked what it forked");
     assert_eq!(standing(&killed), Standing::Unvouched(UnvouchedKind::RootSeenRunning));
@@ -2547,13 +2535,10 @@ fn a_drop_over_a_tree_whose_exit_flag_was_unread_warns_of_the_exit() {
     use super::TreeKillOutcome;
     use crate::test_child::over_fake::{left_by_a_drop, tree_answering};
     let tree = tree_answering([skipped_kill("walk the process table", None)]);
-    tree.settle(
-        TreeKillOutcome::ExitUnread(crate::error::Error::Unassessable {
-            detail: "the exit flag could not be read".into(),
-            source: None,
-        }),
-        true,
-    )
+    tree.settle(TreeKillOutcome::ExitUnread(crate::error::Error::Unassessable {
+        detail: "the exit flag could not be read".into(),
+        source: None,
+    }))
     .answer
     .expect_err("the read's error is the answer");
 
@@ -2574,12 +2559,13 @@ fn a_drop_over_a_tree_whose_exit_flag_was_unread_warns_of_the_exit() {
 /// the root; a text says "no longer tracked" of members known gone.
 #[skuld::test]
 fn a_drop_over_an_unvouched_tree_warns_of_what_settle_found() {
-    use super::{TreeKillOutcome, Unkilled};
+    use super::{Keeping, TreeKillOutcome, Unkilled};
     use crate::test_child::over_fake::{left_by_a_drop, tree_answering};
     // A tree whose drops skip their kill, settled first as `settled` says.
     let skipping = |settled: Option<(TreeKillOutcome, bool)>| {
         let tree = tree_answering([1, 2].map(|_| skipped_kill("walk the process table", None)));
-        let answer = settled.map(|(outcome, root_ended)| tree.settle(outcome, root_ended).answer);
+        let answer = settled
+            .map(|(outcome, root_ended)| tree.settle_for_kill_tree(outcome, root_ended, Keeping::Nothing).answer);
         (tree, answer)
     };
     let left = |members, root| {
@@ -2683,13 +2669,13 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
             };
             if matches!(start, "killed") {
                 killed
-                    .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+                    .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
                     .answer
                     .expect("a complete kill");
             }
             if start == "root seen running" {
                 killed
-                    .settle(Some(&walker()), root_left(), false)
+                    .settle(Some(&walker()), root_left())
                     .answer
                     .expect_err("the root is left");
             }
@@ -2702,7 +2688,6 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
                             root: None,
                             resolved: Vec::new(),
                         })),
-                        true,
                     )
                     .answer
                     .expect_err("a member is running");
@@ -2716,7 +2701,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
             };
             assert_eq!(standing(&killed), want_start, "{label}: start");
 
-            let answer = killed.settle(Some(&walker()), root_left(), root_ended);
+            let answer = killed.settle_with_root(Some(&walker()), root_left(), root_ended, None);
 
             match answer.answer {
                 Ok(outcome) => {
@@ -2744,7 +2729,7 @@ fn a_walk_that_saw_the_root_running_unvouches_the_tree_whatever_ended_it_afterwa
             let mut texts = Vec::new();
             for _ in 0..2 {
                 let gone = killed
-                    .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None), true)
+                    .settle(Some(&walker()), TreeKillOutcome::NoRoot(ROOT_PID, None))
                     .answer
                     .expect_err("a gone root walked nothing");
                 let text = first_left(&gone).to_string();
@@ -2781,7 +2766,6 @@ fn a_member_that_exited_since_it_was_left_stops_failing_the_call() {
                 root: None,
                 resolved: vec![id],
             })),
-            true,
         )
         .answer
         .expect_err("the member was left");
@@ -2789,7 +2773,7 @@ fn a_member_that_exited_since_it_was_left_stops_failing_the_call() {
     blocker.wait().expect("the member exits on its own and is reaped");
 
     killed
-        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())), true)
+        .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
         .answer
         .expect("a member that is gone is not left");
 

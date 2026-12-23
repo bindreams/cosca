@@ -248,7 +248,8 @@ fn a_leaf_drain_after_a_failed_attach_warns_once_before_the_tracee_is_let_on(
 /// The cleanup of a spawn whose elevation write failed (`finish_elevated`) kills the root, then
 /// waits for it, under the policy the async spawn gave the child.
 ///
-/// Mutants: `wait_killed_elevated` waits with no warn; the cleanup's root kill sends nothing.
+/// Mutants: `Child::begin_drop_uncontained` gives the root's teardown no threshold; the root's kill sends
+/// nothing.
 #[skuld::test]
 async fn a_failed_elevation_writes_cleanup_warns_once_while_the_root_is_held(#[fixture(tracer_group)] _group: &Group) {
     // The spawn reads the warn threshold into the child's policy, so it is set, to zero as on the

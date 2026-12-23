@@ -252,7 +252,7 @@ struct Row {
     sweeps: usize,
 }
 
-const SKIPPED: &str = "the root could not be shown to be ours, so its tree did not kill its process group (pgid 7)";
+const SKIPPED: &str = "its tree did not kill its process group (pgid 7)";
 const HOLDER: &str = "a holder refused the kill";
 const HOLDERS_NOTE: &str = "its marker's holders were not all killed after its kill";
 const NOT_SWEPT_AGAIN: &str = "its tree was not killed again by its pid";

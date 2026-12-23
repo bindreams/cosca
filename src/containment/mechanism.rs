@@ -146,11 +146,6 @@ pub(crate) trait Contains: fmt::Debug {
     /// What [`Child::containment`](crate::Child::containment) reports.
     fn kind(&self) -> Containment;
 
-    /// What names the tree in a message about its teardown, which carries no kill's error to name it
-    /// (an unvouched tree): a cgroup leaf its path, every other mechanism what it is.
-    #[cfg(unix)]
-    fn subject(&self) -> String;
-
     /// Neutralize the resource's own kill on drop (`detach`, `kill_on_drop(false)`): a Job Object's
     /// `KILL_ON_JOB_CLOSE`, a cgroup leaf's `Drop` kill. `Ok` where there is none; only a Job's can
     /// fail (the OS refuses `SetInformationJobObject`), and the resource is then still armed.
@@ -395,20 +390,6 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.kind(),
             #[cfg(test)]
             Mechanism::Fake(m) => m.kind(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn subject(&self) -> String {
-        match self {
-            #[cfg(target_os = "linux")]
-            Mechanism::Cgroup(m) => m.subject(),
-            Mechanism::Group(m) => m.subject(),
-            #[cfg(target_os = "macos")]
-            Mechanism::Marker(m) => m.subject(),
-            Mechanism::Walk(m) => m.subject(),
-            #[cfg(test)]
-            Mechanism::Fake(m) => m.subject(),
         }
     }
 

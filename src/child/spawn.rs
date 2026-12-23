@@ -6,17 +6,11 @@
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "linux"))]
 use std::process::Stdio as StdStdio;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 #[cfg(unix)]
 use crate::child::drop_teardown::Torn;
-#[cfg(unix)]
-use crate::child::lifecycle::{wait_to_exit, Settlement};
-#[cfg(unix)]
-use crate::child::owned::teardown::{Disposition, Remains, TeardownOutcome};
-#[cfg(unix)]
-use crate::child::owned::ChildWaitOutcome;
 use crate::child::owned::OwnedChild;
 #[cfg(unix)]
 pub(crate) use crate::child::spawn::failure::failed_after_the_spawn;
@@ -25,7 +19,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::Child;
 use crate::command::{Command, CommandInput, EnvOp};
 use crate::elevation::front::TrackedKind;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use crate::error::ChildFate;
 use crate::error::Error;
 #[cfg(unix)]
@@ -126,8 +120,8 @@ fn spawn_over(
                 None => r?,
             };
             let written = password_write.map_or(Ok(()), |pw| pw.write_after_spawn());
-            // The child already carries the report, so a failed password write's cleanup kill()
-            // maps EPERM to `Unkillable`.
+            // The child already carries the report, so a failed password write's teardown words a
+            // front's refused kill as `Unkillable`.
             return finish_elevated(child, written);
         }
         #[cfg(not(any(unix, windows)))]
@@ -154,427 +148,20 @@ fn spawn_over(
 
 /// Finish a POSIX elevated spawn whose deferred password write returned `written`.
 ///
-/// On a failed write, do NOT orphan the running elevated child: kill its tree through its
-/// containment when it has one, so a descendant forked before the failure dies too, then kill
-/// and reap the root by its own handle, folding both outcomes into the error.
-///
-/// The reap follows the ROOT's kill alone. A tree kill can fail (a setuid member refusing the
-/// signal) while the root dies, and a killed root must be waited for, or it stays a zombie. A
-/// failed root kill (e.g. `Unkillable`) cannot be waited for, so it gets a non-blocking
-/// `try_wait`. A root that look finds running, or cannot look at, is handed back to the caller in
-/// the error (an `Unreaped`), and the note says so. A root already reaped (`Sent::Gone`) is
-/// neither waited on nor `try_wait`ed, and is reported as "could not be terminated (it was already
-/// reaped)".
-///
-/// A reaped root's number may name another process by now, so the tree kill is skipped when it
-/// would name the tree by that number (a process group, a ppid walk), and the note says so. On Linux
-/// 6.9+ the root's pidfd decides a process group instead: it is killed while it has a member. The
-/// decision is one look at the root; each send by the group's number then checks the root again, as
-/// for [`Child::kill_tree`].
-///
-/// A live front outside a cgroup (see [`Child::kill`]) is signalled by neither kill: the root's
-/// kill is the typed `Unkillable`, and the note says so. A front that had already exited is reaped,
-/// and the note says it had exited. A front in a cgroup is ended by the tree's cgroup kill alone,
-/// read after it. The front's gate is decided once, before both kills.
+/// On a failed write the child is torn down ([`Child::tear_down_refused_commit`]), a
+/// `kill_on_drop(false)` child too, since the spawn never committed. The write's failure is the error's
+/// cause.
 ///
 /// The backend has run by now, so the program may have started: a backend that needed no password
 /// runs it without reading one.
-///
-/// A root whose handle could not say whether it is reaped (`RootState::Unknown`) is killed through
-/// its handle like any other, and the tree kills named by its number are skipped, as for a reaped
-/// root. A root this process does not pin (`RootState::Unpinned`, macOS) is left alone: neither
-/// signalled nor waited on, and the error says so; its fate is `Gone`. The event
-/// warns once: the unsettled root, a failed reap and any other leftover share one record, labelled
-/// `finish_elevated`.
-///
-/// A root the cleanup did not show collected ([`TeardownOutcome::uncollected`]) is handed back in
-/// the error (an `Unreaped`) and the handle is disarmed, so its drop, which would make a tree kill
-/// the cleanup's failed one left undone, does not run. After a tree kill that did not settle the
-/// tree (it failed, or was skipped) the cleanup makes that drop's tree kill itself, early, and the
-/// warn and the error say how it went (a skipped kill is not one that worked); principle 3 in
-/// `docs/principles.md` says why that is the one early second write. The handle is also disarmed
-/// once the tree is settled: killed, not for the cleanup to kill, or deliberately left alone (a
-/// reaped or unpinned root). A tree that could not be vouched for (a walk saw the root running, and
-/// its end came after) is no failed kill: no tree kill is made early for it, the cleanup's one
-/// report says so, and the handle is disarmed. An early tree kill that itself ends unvouched is
-/// reported the same way, after the first failure. Only a failed tree kill with a root not handed
-/// back leaves the handle armed; its drop then makes its tree kill and does not warn of the event a
-/// second time.
 #[cfg(unix)]
-pub(crate) fn finish_elevated(mut child: Child, written: Result<(), Error>) -> Result<Child, SpawnFailure> {
-    use crate::containment::dispatch::{SettleOutcome, TreeKillOutcome};
-    use crate::elevation::front::{AloneStep, KillNeed, KillRootOutcome, RootStep};
-
+pub(crate) fn finish_elevated(child: Child, written: Result<(), Error>) -> Result<Child, SpawnFailure> {
     let Err(write_err) = written else {
         return Ok(child);
     };
-    // The rule's refusal answers for a live front outside a cgroup. A front in a cgroup is left to
-    // the tree's kill and read once after it: a killed front can read as neither exited nor in its
-    // cgroup between leaving the member list and becoming a zombie.
-    let read_view = || {
-        crate::containment::DropView::read(
-            crate::containment::dispatch::TeardownCaller::FinishElevated,
-            child.pid(),
-            child.id,
-            &child.proc,
-            &child.tree,
-        )
-    };
-    let kill_tree = |view: &mut crate::containment::DropView, need: KillNeed| {
-        let root_handle = child.proc.hold(child.pid()).gated(need);
-        // The cleanup sends only: its waits are the root's and the leaf's own.
-        let kill = {
-            let seen = crate::containment::Seen::new(&root_handle, view.look());
-            child.tree.send_kill(Some(&seen))
-        };
-        if let Some(skip) = kill.skipped() {
-            view.take_skip(skip);
-        }
-        kill
-    };
-    let kill_tree_once = |need: KillNeed| {
-        // One look, shared by both tree kills.
-        let mut view = read_view();
-        let mut skipped = None;
-        let tree = child.containment().can_teardown().then(|| {
-            let kill = kill_tree(&mut view, need);
-            skipped = kill.skip_note(&view);
-            kill
-        });
-        (view, tree, skipped)
-    };
-    let killed = child.proc.kill_root(
-        Some(&child.tree),
-        |_| {
-            let torn = kill_tree_once(KillNeed::ThenRoot);
-            if torn.1.as_ref().is_some_and(TreeKillOutcome::completed) {
-                AloneStep::Killed {
-                    result: Ok(()),
-                    carry: torn,
-                }
-            } else {
-                AloneStep::NotKilled(torn)
-            }
-        },
-        |need| {
-            let (view, tree, skipped) = kill_tree_once(need);
-            // A root launchd holds is sent nothing.
-            if view.unpinned_root() {
-                RootStep::Answered((view, tree, skipped))
-            } else {
-                RootStep::ThenRoot((view, tree, skipped, need == KillNeed::Exited))
-            }
-        },
-    );
-    // `root`: the root's answer; `None`: the root is one launchd holds, and nothing was sent to it.
-    let (view, tree, skipped, exited_front, root) = match killed {
-        KillRootOutcome::Refused(refusal) => (read_view(), None, None, false, Some(Err(refusal))),
-        // The cgroup kill alone ended the front, or did not.
-        KillRootOutcome::Contained {
-            reached,
-            carry: (view, tree, skipped),
-        } => (
-            view,
-            tree,
-            skipped,
-            false,
-            Some(reached.map(|()| crate::signal::Sent::Delivered)),
-        ),
-        KillRootOutcome::Root {
-            sent,
-            carry: (view, tree, skipped, exited_front),
-        } => (view, tree, skipped, exited_front, Some(sent)),
-        KillRootOutcome::Answered((view, tree, skipped)) => (view, tree, skipped, false, None),
-    };
-    let mut report = crate::child::drop_report::DropReport::new(&view);
-    let tree_failure = tree.as_ref().and_then(TreeKillOutcome::incomplete);
-    let pid = child.pid();
-    // A root launchd holds is left alone, whatever the rule answered.
-    let (root_note, torn) = if let Some(root) = root.filter(|_| !view.unpinned_root()) {
-        match root {
-            Ok(crate::signal::Sent::Gone) if exited_front => (
-                "the elevated child had already exited, and was reaped by someone else".to_string(),
-                Remains::collected(ChildFate::Gone),
-            ),
-            Ok(crate::signal::Sent::Gone) => (
-                "the elevated child could not be terminated (it was already reaped)".to_string(),
-                Remains::collected(ChildFate::Gone),
-            ),
-            Ok(crate::signal::Sent::Delivered | crate::signal::Sent::Exited) => {
-                #[cfg(test)]
-                fault::run_between_kill_and_wait();
-                let settlement = Settlement::new(wait_killed_elevated(&child), true);
-                #[cfg(test)]
-                if let Some(status) = settlement.status() {
-                    fault::record_teardown_reap(pid, status);
-                }
-                let (note, torn) = root_after_a_delivered_kill(pid, child.id(), exited_front, &settlement);
-                (note, report.fold_clause(torn))
-            }
-            Err(e) => {
-                #[cfg(test)]
-                fault::run_between_kill_and_wait();
-                // The refusal is the teardown's failure (`torn.failures`), not the note's words.
-                let note = "the elevated child could not be terminated".to_owned();
-                // The non-blocking look reaps a child that has exited by now.
-                let looked = child.proc.look_after_refused_kill(child.id(), e, Disposition::HandBack);
-                (
-                    root_after_a_refused_kill(note, looked.refused_look()),
-                    report.fold_clause(looked),
-                )
-            }
-        }
-    } else {
-        // Nothing was signalled.
-        let fate = crate::os_process::child::Foreign::Gone.fate(false);
-        (
-            format!(
-                "the elevated child was left alone, neither signalled nor waited on: {}",
-                view.why_number_untrusted()
-            ),
-            Remains::collected(fate),
-        )
-    };
-    // A root not shown collected is the caller's: it is disarmed, and handed back in the error.
-    let hands_back = Disposition::HandBack.hands_back(&torn);
-    let fate = torn.fate;
-    // What failed in the root's teardown: the refused kill, the failed wait.
-    let root_failures = torn.failures;
-    // After the root's kill, which settles a walk that left only the root.
-    let tree = tree.map(|kill| child.tree.settle(kill, fate.not_running()).answer.map_err(Arc::new));
-    // The tree is settled when no kill of it is left to try, or it was deliberately left alone because
-    // the root is reaped or unpinned.
-    let tree_settled = !tree_needs_another_kill(&tree) || (skipped.is_some() && view.leaves_root_alone());
-    let unvouched = matches!(tree, Some(Ok(SettleOutcome::Unvouched { .. })));
-    // An unvouched tree disarms the handle on the strength of the root's end (or of its being the
-    // caller's): nothing is left for the drop to kill.
-    debug_assert!(
-        !unvouched || hands_back || fate.not_running(),
-        "an unvouched tree leaves the handle disarmed only over a root that ended or went to the caller: {fate:?}"
-    );
-    let subject = child.tree.teardown_subject();
-    // What failed in the tree's teardown, as the error's cleanup: the notes say what was done.
-    let mut tree_failures: Vec<Arc<Error>> = tree
-        .iter()
-        .filter_map(|answer| answer.as_ref().err().cloned())
-        .collect();
-    // The failure of the tree kill made early, after the root's teardown.
-    let mut early_failures: Vec<Arc<Error>> = Vec::new();
-    let (mut tree_note, tree_warn) = report_tree_teardown(tree, &subject);
-    report.tree = tree_warn;
-    if let Some(note) = skipped {
-        tree_note.push_str(&format!("; its contained tree was not killed: {note}"));
-    }
-    // A handed-back root takes the drop, which makes the tree kill, with it: that kill is made here,
-    // early. The one warn and the error's note say how it went.
-    if hands_back && !tree_settled {
-        // A copy: the report is worded from the first attempt's view.
-        let need = if exited_front {
-            KillNeed::Exited
-        } else {
-            KillNeed::ThenRoot
-        };
-        let early = kill_tree(&mut view.clone(), need);
-        // What the early tree kill adds to the first attempt's report, and the outcome that report is
-        // built from.
-        let more = match child.tree.settle(early, fate.not_running()).answer.map_err(Arc::new) {
-            // A skip kills nothing: the notes of the first attempt stand.
-            Ok(SettleOutcome::Skipped { .. }) => None,
-            Ok(SettleOutcome::Killed) => {
-                tree_note.clear();
-                // The tree was killed after all: its first failure is not the error's.
-                tree_failures.clear();
-                report.tree = tree_failure.as_ref().map(|first| {
-                    format!(
-                        "tree teardown after a failed password write needed the drop's tree kill, made early \
-                         ({subject}): the cleanup's kill failed: {first}"
-                    )
-                });
-                None
-            }
-            // The early tree kill is the cleanup's last word on the tree: unvouched, it is reported
-            // as such.
-            Ok(outcome @ SettleOutcome::Unvouched { kind }) => {
-                let added = format!("; on the drop's tree kill, made early, {}", kind.unvouched_text());
-                Some((added.clone(), added, Ok(outcome)))
-            }
-            Err(again) => {
-                let added_warned = format!(
-                    "; the drop's tree kill, made early, failed too ({})",
-                    crate::error::Report(&*again)
-                );
-                // Its failure is the cleanup's entry after the first's: the note says nothing of it.
-                early_failures.push(Arc::clone(&again));
-                Some((String::new(), added_warned, Err(again)))
-            }
-        };
-        if let Some((added, added_warned, again)) = more {
-            tree_note.push_str(&added);
-            match report.tree.as_mut() {
-                Some(warn) => warn.push_str(&added_warned),
-                None => report.tree = report_tree_teardown(Some(again), &subject).1,
-            }
-        }
-    }
-    let warned = report.emit(&[]);
-    let root_note = if hands_back {
-        format!("{root_note}{}", Disposition::HandBack.suffix(true))
-    } else {
-        root_note
-    };
-    if hands_back || tree_settled {
-        child.kill_on_drop = false;
-    }
-    // The drop, armed or not, need not warn of what the cleanup warned of again.
-    child.reported = warned;
     let behind_front = child.proc.tracked_kind().front().is_some();
-    let unreaped = hands_back.then(|| child.into_unreaped());
-    // The password write's failure is the cause, with what the cleanup did in the `detail`. What failed
-    // in the cleanup is beside it, in the order it happened: the tree's first kill, the root's refused
-    // kill or failed wait, then the tree's kill made early.
-    let cleanup = Failures::merged(
-        Failures::merged(Failures::collect(tree_failures), root_failures),
-        Failures::collect(early_failures),
-    );
-    Err(failed_after_the_spawn(
-        write_err,
-        Torn {
-            fate,
-            unreaped,
-            cleanup,
-        },
-        behind_front,
-    )
-    .with_detail(Some(format!("{root_note}{tree_note}"))))
-}
-
-/// What [`finish_elevated`] says of a root its delivered kill reached, once the wait for it ended as
-/// `settlement` states: the note for the error, and the outcome, whose `clause` is the cleanup's.
-/// `exited_front`: the root had exited before the kill.
-#[cfg(unix)]
-fn root_after_a_delivered_kill(
-    pid: u32,
-    id: Option<ProcessId>,
-    exited_front: bool,
-    settlement: &Settlement,
-) -> (String, TeardownOutcome) {
-    let subject = if exited_front {
-        format!("the elevated child pid {pid} (it had already exited)")
-    } else {
-        format!("the elevated child pid {pid}")
-    };
-    // The error says it as the warn does, less where the root goes: its note says that. A root whose
-    // status was read has its own phrase.
-    let note = if settlement.status().is_some() {
-        if exited_front {
-            "the elevated child had already exited, and was reaped".to_string()
-        } else {
-            "the elevated child was terminated".to_string()
-        }
-    } else {
-        settlement.wording(&subject, None, None).text().to_owned()
-    };
-    let torn = TeardownOutcome::of_settlement(settlement, id, &subject, None, Disposition::HandBack);
-    (note, torn)
-}
-
-/// What [`finish_elevated`] says of a root whose kill was refused, which `refusal` states, once the
-/// one look at it ended as `looked` says (`None`: it did not end). A root the look found exited is said
-/// as the look showed it; another answer is worded as [`Settlement::wording`] words it,
-/// after the refusal; a root still running is the refusal alone. The note says where the root goes:
-/// the clause does not.
-#[cfg(unix)]
-fn root_after_a_refused_kill(refusal: String, looked: Option<&Settlement>) -> String {
-    match looked {
-        Some(settlement) if matches!(settlement.fate(None), ChildFate::Reaped) => {
-            format!("{refusal}: it has exited, and was reaped")
-        }
-        Some(settlement) => settlement.wording(&refusal, None, None).text().to_owned(),
-        None => refusal,
-    }
-}
-
-/// The wait for the root after its kill, which a test can force to fail. The forced failure still
-/// REAPS first, so the test that asks for it leaks nothing. It warns once past the spawn's
-/// threshold ([`SpawnPolicy::teardown_warn_after`]).
-#[cfg(unix)]
-fn wait_killed_elevated(child: &Child) -> Result<ChildWaitOutcome, Error> {
-    let waited = wait_to_exit(
-        &child.proc,
-        crate::wait::teardown_warn::Due::in_(child.policy.teardown_warn_after),
-    );
-    #[cfg(test)]
-    if let Some(marker) = fault::take_force_reap_failure() {
-        return waited.and(Err(Error::Io(std::io::Error::other(marker))));
-    }
-    waited
-}
-
-/// The head of the `warn` line [`report_tree_teardown`] logs.
-#[cfg(unix)]
-pub(crate) const TREE_TEARDOWN_WARN: &str = "tree teardown after a failed password write failed";
-
-/// The marker of the warning about `leaf_path`'s tree teardown: unique to that leaf, so a twin
-/// test running in parallel (same message text) is never miscounted.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn teardown_warn_marker(leaf_path: &std::path::Path) -> String {
-    format!("{TREE_TEARDOWN_WARN} (cgroup leaf {})", leaf_path.display())
-}
-
-/// Report a failed password write's tree teardown, for both `finish_elevated` variants: the note
-/// for the error's `detail`, and the text the cleanup's one `warn` carries (the tree and the root
-/// are one event). `subject` names the tree, because not every report carries a kill's error (see
-/// `Tree::teardown_subject`).
-///
-/// `None`: no tree kill was tried, as the containment cannot tear one down. `Some(Ok(Killed))`: the
-/// tree was killed. `Some(Ok(Skipped))`: a kill that killed nothing; its skip note says so (the
-/// caller's). None of these is reported here. `Some(Ok(Unvouched { kind }))`: reported as `kind` says.
-#[cfg(unix)]
-pub(crate) fn report_tree_teardown(
-    tree: Option<Result<crate::containment::dispatch::SettleOutcome, Arc<Error>>>,
-    subject: &dyn std::fmt::Display,
-) -> (String, Option<String>) {
-    use crate::containment::dispatch::SettleOutcome;
-
-    match tree {
-        // The failure is the error's `cleanup`, whose entry names the kill that failed: the note adds
-        // nothing, and the warn carries the failure's whole chain.
-        Some(Err(e)) => {
-            let report = crate::error::Report(&*e).to_string();
-            (String::new(), Some(tree_teardown_warn(subject, &report)))
-        }
-        Some(Ok(SettleOutcome::Unvouched { kind })) => {
-            let text = kind.unvouched_text();
-            (
-                format!("; {text} ({subject})"),
-                Some(tree_teardown_warn(subject, &text)),
-            )
-        }
-        None | Some(Ok(SettleOutcome::Killed | SettleOutcome::Skipped { .. })) => (String::new(), None),
-    }
-}
-
-/// Whether a failed spawn's cleanup, after the tree kill it tried (`None`: none was), has another to
-/// try, for both `finish_elevated` variants. Not when the tree was killed, and not when it cannot be
-/// vouched for: that is no failed kill, a kill of it again could not change it, and the cleanup says so
-/// once. A kill that left members, or was skipped and killed nothing, has another to try.
-#[cfg(unix)]
-pub(crate) fn tree_needs_another_kill(
-    tree: &Option<Result<crate::containment::dispatch::SettleOutcome, Arc<Error>>>,
-) -> bool {
-    use crate::containment::dispatch::SettleOutcome;
-
-    !matches!(
-        tree,
-        None | Some(Ok(SettleOutcome::Killed | SettleOutcome::Unvouched { .. }))
-    )
-}
-
-/// The text of the cleanup's `warn` about the tree's teardown: `said`, about `subject`, under
-/// [`TREE_TEARDOWN_WARN`].
-#[cfg(unix)]
-pub(crate) fn tree_teardown_warn(subject: &dyn std::fmt::Display, said: &dyn std::fmt::Display) -> String {
-    format!("{TREE_TEARDOWN_WARN} ({subject}): {said}")
+    let torn = child.tear_down_refused_commit(crate::containment::dispatch::TeardownCaller::FinishElevated);
+    Err(failed_after_the_spawn(write_err, torn, behind_front))
 }
 
 /// The one authority for Windows backend routing: does `cmd` go to the raw `CreateProcessW`
@@ -2647,8 +2234,6 @@ pub(crate) mod fault {
         static FORCE_VANISH: Cell<bool> = const { Cell::new(false) };
         static FORCE_UNKNOWN: Cell<bool> = const { Cell::new(false) };
         static FORCE_ATTACH_FAIL: Cell<bool> = const { Cell::new(false) };
-        #[cfg(unix)]
-        static FORCE_REAP_FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
         static CAPTURED: Cell<Option<crate::identity::Resolved<ProcessId>>> = const { Cell::new(None) };
         static BETWEEN_KILL_AND_WAIT: crate::oneshot_hook::OneShotHook = const { crate::oneshot_hook::OneShotHook::new() };
         static SPAWN_PID: Cell<Option<u32>> = const { Cell::new(None) };
@@ -2687,17 +2272,6 @@ pub(crate) mod fault {
     }
     pub(crate) fn force_attach_failure() -> bool {
         FORCE_ATTACH_FAIL.with(|f| f.get())
-    }
-    /// Make the next teardown reap on this thread fail with `marker` as its error. TAKE semantics:
-    /// the teardown consumes it, and a test that set it asserts it was consumed, so it cannot
-    /// outlive the spawn it was meant for.
-    #[cfg(unix)]
-    pub(crate) fn set_force_reap_failure(marker: &'static str) {
-        FORCE_REAP_FAIL.with(|f| f.set(Some(marker)));
-    }
-    #[cfg(unix)]
-    pub(crate) fn take_force_reap_failure() -> Option<&'static str> {
-        FORCE_REAP_FAIL.with(|f| f.take())
     }
     pub(crate) fn capture(id: crate::identity::Resolved<ProcessId>) {
         CAPTURED.with(|c| c.set(Some(id)));
@@ -3045,7 +2619,7 @@ pub(crate) mod fault {
     }
     impl TeardownBlocker {
         /// The `(pid, status)` of each reap the teardown recorded so far.
-        #[cfg(unix)]
+        #[cfg(all(target_os = "linux", feature = "tokio"))]
         pub(crate) fn recorded(&self) -> Vec<TeardownReap> {
             self.reaps.recorded()
         }

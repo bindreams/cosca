@@ -387,10 +387,9 @@ impl Tree {
     }
 
     /// [`kill_unsettled`](Self::kill_unsettled) for a caller that waits for nothing: it names no member
-    /// first, which a cgroup leaf and a Job Object otherwise do ([`Contains::send_kill`]). A tree that
-    /// is none or delegated has nothing to kill and answers `Ok`: a failed spawn's cleanup of a child
-    /// with no tree of its own sends here.
-    #[cfg(unix)]
+    /// first ([`Contains::send_kill`]). A tree that is none or delegated has nothing to kill and answers
+    /// `Ok`: a failed spawn's cleanup of a child with no tree of its own sends here.
+    #[cfg(target_os = "macos")]
     pub(crate) fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
         match &self.holder {
             Holder::None | Holder::Delegated => {
@@ -551,17 +550,6 @@ impl Tree {
         }
     }
 
-    /// What names this mechanism's tree in a message about its teardown (see [`Contains::subject`]).
-    #[cfg(unix)]
-    pub(crate) fn teardown_subject(&self) -> String {
-        match &self.holder {
-            Holder::None => "None".to_owned(),
-            _ if self.released => "None".to_owned(),
-            Holder::Delegated => "Delegated".to_owned(),
-            Holder::Contained(mechanism) => mechanism.subject(),
-        }
-    }
-
     /// Whether this handle already killed the tree completely, as the settlement left it.
     #[cfg(unix)]
     pub(crate) fn is_killed(&self) -> bool {
@@ -580,8 +568,8 @@ impl Tree {
     /// What a tree kill's `outcome` comes to once the root's own handle has had its say
     /// ([`TreeKilled::settle`]).
     #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
-    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>, root_ended: bool) -> Settled {
-        self.killed.settle(self.named_by(), outcome, root_ended)
+    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>) -> Settled {
+        self.killed.settle(self.named_by(), outcome)
     }
 
     /// [`settle`](Self::settle) for a `kill_tree` call: the error holds every member left. `keeping`:

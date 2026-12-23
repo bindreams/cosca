@@ -247,11 +247,6 @@ impl Contains for Walker {
         false
     }
 
-    #[cfg(unix)]
-    fn subject(&self) -> String {
-        format!("TreeWalk({:?})", self.root)
-    }
-
     /// A signal to a walked member is subject to the kernel's permission check, as the child's own
     /// kill is.
     #[cfg(unix)]
