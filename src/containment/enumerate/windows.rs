@@ -19,10 +19,6 @@ pub(crate) fn process_parents(kernel: &dyn Kernel) -> Result<Vec<(RawPid, RawPid
 }
 
 fn snapshot_failed(e: std::io::Error) -> Error {
-    log::warn!(
-        "enumerate::process_parents: the process list could not be read ({report}); no process snapshot",
-        report = crate::error::Report(&e)
-    );
     Error::Unassessable {
         detail: "the process snapshot could not be taken: the process list could not be read".to_owned(),
         source: Some(Error::io_cause(e)),

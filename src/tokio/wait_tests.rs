@@ -732,8 +732,49 @@ async fn wait_tree_deadline_judges_expiry_on_tokios_clock() {
     child.wait().expect("reap /bin/sh");
 }
 
+/// The error a hop's task made is warned of once when nothing reads it, whether the future was dropped before
+/// the task ran or after it ended. A value that is no failure is not.
+///
+/// Mutants: as for `the_failure_of_a_spawn_whose_future_was_dropped_is_warned_of_once`.
+#[skuld::test]
+fn a_failure_no_one_reads_is_warned_of_once() {
+    use crate::tokio::test_runtime::{drop_unread, Unread};
+
+    crate::log_capture::install();
+    for when in [Unread::BeforeTheTask, Unread::AfterTheTask] {
+        for (failed, expected) in [(true, 1), (false, 0)] {
+            let mark = crate::log_capture::mark();
+            drop_unread(when, || {
+                super::on_blocking_pool("the stated work", move || {
+                    if failed {
+                        Err(crate::error::Error::Io(std::io::Error::other("the stated failure")))
+                    } else {
+                        Ok(())
+                    }
+                })
+            });
+            let warned = crate::log_capture::records_since(mark, "the stated");
+            assert_eq!(warned.len(), expected, "{when:?}: {warned:?}");
+            assert!(
+                warned
+                    .iter()
+                    .all(|text| text.contains("the stated work") && text.contains("the stated failure")),
+                "{when:?}: {warned:?}"
+            );
+            let levels = crate::log_capture::levels_since(mark, "the stated");
+            assert!(levels.iter().all(|level| *level == log::Level::Warn), "{levels:?}");
+        }
+    }
+}
+
 /// The thread a value was dropped on, reported when it drops.
 struct DroppedOn(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+impl super::HopValue for DroppedOn {
+    fn into_failure(self) -> (Option<crate::error::Error>, impl Send + 'static) {
+        (None, self)
+    }
+}
 
 impl Drop for DroppedOn {
     fn drop(&mut self) {

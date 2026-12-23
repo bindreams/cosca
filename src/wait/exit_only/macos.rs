@@ -5,7 +5,7 @@
 
 use std::io;
 
-use crate::identity::{held_by, Held, Kernel, UniqRead, LAUNCHD};
+use crate::identity::{held_by, Held, Kernel, PidinfoFailure, LAUNCHD};
 
 use super::{exit_record_of, is_exit_record, Reap, Target};
 use crate::os_process::child::{Foreign, PeekOutcome};
@@ -35,16 +35,16 @@ enum IdCheck {
     Matches,
     Other,
     Gone,
-    /// The read failed with this errno (a MACF denial).
-    Unreadable(i32),
+    /// The read failed (a MACF denial).
+    Unreadable(PidinfoFailure),
 }
 
 fn check_unique(kernel: &dyn Kernel, pid: u32, unique: u64) -> IdCheck {
-    match kernel.unique_info(pid) {
-        UniqRead::Found(now) if now.unique_id == unique => IdCheck::Matches,
-        UniqRead::Found(_) => IdCheck::Other,
-        UniqRead::Gone => IdCheck::Gone,
-        UniqRead::Refused(errno) => IdCheck::Unreadable(errno),
+    match kernel.unique_info(pid).read() {
+        Ok(Some(now)) if now.unique_id == unique => IdCheck::Matches,
+        Ok(Some(_)) => IdCheck::Other,
+        Ok(None) => IdCheck::Gone,
+        Err(failure) => IdCheck::Unreadable(failure),
     }
 }
 
@@ -52,7 +52,8 @@ pub(super) fn peek(target: &Target<'_>) -> io::Result<PeekOutcome> {
     peek_with(target, false)
 }
 
-/// [`peek`]; with `verified`, a `Running` child whose id cannot be read is an error.
+/// [`peek`]; with `verified`, a `Running` child whose id cannot be read is an error. Without it the failed
+/// read is logged.
 pub(super) fn peek_with(target: &Target<'_>, verified: bool) -> io::Result<PeekOutcome> {
     peek_holder(target, verified).map(|(peeked, _)| peeked)
 }
@@ -73,9 +74,9 @@ pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(Pe
             // The read was refused (a MACF denial): an exit that cannot be tied to the child is not
             // consumed by a bare pid. The errno stays in the error, so `EPERM` stays
             // `PermissionDenied`.
-            IdCheck::Unreadable(errno) => Err(crate::error::io_context(
+            IdCheck::Unreadable(failure) => Err(crate::error::io_context(
                 format!("pid {pid}: its identity could not be read; its exit was not consumed"),
-                io::Error::from_raw_os_error(errno),
+                failure.into(),
             )),
         },
         // `waitid` found a child of ours that has not exited. A foreign reap followed by a reuse
@@ -86,10 +87,13 @@ pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(Pe
             // reaped in between, so nothing is left to call running.
             IdCheck::Gone => Ok((PeekOutcome::Foreign(Foreign::Gone), None)),
             IdCheck::Matches => Ok((peeked, None)),
-            IdCheck::Unreadable(_) if !verified => Ok((peeked, None)),
-            IdCheck::Unreadable(errno) => Err(crate::error::io_context(
+            IdCheck::Unreadable(failure) if !verified => {
+                failure.log_unread(pid);
+                Ok((peeked, None))
+            }
+            IdCheck::Unreadable(failure) => Err(crate::error::io_context(
                 format!("pid {pid}: its identity could not be read; it cannot be shown to be ours"),
-                io::Error::from_raw_os_error(errno),
+                failure.into(),
             )),
         },
         // `ECHILD` is not proof of a reap: while a tracer holds our child the parent's `waitid`
@@ -117,10 +121,13 @@ pub(super) fn peek_holder(target: &Target<'_>, verified: bool) -> io::Result<(Pe
             Held::Gone => Ok((peeked, None)),
             // A MACF denial: not ours to see. A caller that treats `Running` as "this is our
             // child" cannot tell a reap from a denial, so it gets the error, with the errno.
-            Held::Refused(_) if !verified => Ok((peeked, None)),
-            Held::Refused(errno) => Err(crate::error::io_context(
+            Held::Refused(failure) if !verified => {
+                failure.log_unread(pid);
+                Ok((peeked, None))
+            }
+            Held::Refused(failure) => Err(crate::error::io_context(
                 format!("pid {pid}: its identity could not be read; it cannot be shown to be reaped"),
-                io::Error::from_raw_os_error(errno),
+                failure.into(),
             )),
         },
         PeekOutcome::Foreign(Foreign::Other | Foreign::Orphaned) => Ok((peeked, None)),
@@ -142,9 +149,13 @@ pub(super) fn try_reap(target: &Target<'_>) -> io::Result<Reap> {
     // Our own zombie's unique id, read before the first reap: the first reap does not change it
     // (`proc_reparentlocked` in xnu-12377.121.6 `kern_exit.c` returns early when the parent is
     // unchanged), and the second peek checks it.
-    let second_unique = unique.or_else(|| match kernel.unique_info(pid) {
-        UniqRead::Found(now) => Some(now.unique_id),
-        UniqRead::Gone | UniqRead::Refused(_) => None,
+    let second_unique = unique.or_else(|| {
+        let read = kernel.unique_info(pid).read();
+        read.unwrap_or_else(|failure| {
+            failure.log_unread(pid);
+            None
+        })
+        .map(|now| now.unique_id)
     });
     let first = match consume(kernel, pid) {
         Ok(Some(record)) => exit_record_of(record),
@@ -201,8 +212,11 @@ pub(crate) fn second_reap(kernel: &dyn Kernel, pid: u32, unique: Option<u64>) {
             log::debug!("second reap of pid {pid}: the pid names another process now");
             return;
         }
-        IdCheck::Unreadable(_) => {
-            log::warn!("second reap of pid {pid}: its identity could not be read; a zombie may be left");
+        IdCheck::Unreadable(failure) => {
+            log::warn!(
+                "second reap of pid {pid}: its identity could not be read ({report}); a zombie may be left",
+                report = crate::error::Report(&io::Error::from(failure))
+            );
             return;
         }
     }

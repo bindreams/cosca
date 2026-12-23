@@ -675,11 +675,9 @@ pub(crate) fn classify_ctrl_event_failure(pid: u32, err: io::Error, console: io:
     use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
     let no_console = ERROR_INVALID_HANDLE.0 as i32;
     if err.raw_os_error() == Some(no_console) && matches!(console, Ok(true)) {
-        // warn, not debug: the crate's core mapping (this code <=> no console) was just
-        // contradicted. Either another thread attached a console in the confirmation gap, or
-        // the mapping does not hold on this host — both deserve to be visible, and neither
-        // may be reported as an ordinary Io passthrough without a trace.
-        log::warn!(
+        // Another thread attached a console in the confirmation gap, or this code does not mean "no
+        // console" on this host. The returned bare code cannot say that a console is attached.
+        log::debug!(
             "CTRL_BREAK to group {pid} failed with ERROR_INVALID_HANDLE, but a console is \
              attached; surfacing the raw error rather than claiming NoConsole"
         );
@@ -1857,9 +1855,8 @@ impl<'a> ConfirmWalk<'a> {
     fn answer(&mut self) -> Result<crate::containment::TreeDrain, crate::error::Error> {
         use crate::containment::TreeDrain;
 
-        let mut failures = std::mem::take(&mut self.failures).into_iter();
-        if let Some(first) = failures.next() {
-            return Err(first.with_peers(failures.map(std::sync::Arc::new)));
+        if let Some(unobserved) = joined(std::mem::take(&mut self.failures)) {
+            return Err(unobserved);
         }
         if self.remain {
             return Ok(TreeDrain::MembersRemain);
@@ -1919,6 +1916,13 @@ fn total_processes(job: HANDLE) -> io::Result<u32> {
     Ok(info.TotalProcesses)
 }
 
+/// The error of a drain with `failures`: the first, with the others as its peers; `None` without one.
+fn joined(failures: impl IntoIterator<Item = crate::error::Error>) -> Option<crate::error::Error> {
+    let mut failures = failures.into_iter();
+    let first = failures.next()?;
+    Some(first.with_peers(failures.map(std::sync::Arc::new)))
+}
+
 /// The failure of a drain that cannot establish whether the job's member `pid` has exited.
 fn member_unobserved(pid: u32, cause: crate::error::Error) -> crate::error::Error {
     crate::error::Error::Unassessable {
@@ -1936,9 +1940,10 @@ fn member_unobserved(pid: u32, cause: crate::error::Error) -> crate::error::Erro
 /// at the unproved pids it names: each is watched (proved a member now), dropped (proved not one), or
 /// `Unassessable` (still unproved, or a member that refuses the wait open). An empty settling listing
 /// is [`Round::Confirm`]; on a last round a non-empty one is `MembersRemain` and opens no wait handle.
+///
+/// The error of a round names every member that refused the wait open, and every pid the round left
+/// unproved, each with its cause.
 fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Error> {
-    use crate::error::Error;
-
     // List BEFORE consulting the deadline for a return, so an elapsed deadline (a `Duration::ZERO`
     // probe) still observes the tree's actual state and an empty listing is confirmed, as an
     // unbounded wait's is. This mirrors `Kqueue::wait` on the macOS side, which takes one look at an
@@ -1952,20 +1957,16 @@ fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Err
         job,
         last_round,
         handles: Vec::new(),
-        denied: None,
+        denied: Vec::new(),
         unproved: Vec::new(),
     };
-    looks.look(&pids, false)?;
+    looks.look(&pids, false);
 
     if looks.handles.is_empty() {
-        if let Some((pid, e)) = looks.denied.take() {
+        if !looks.denied.is_empty() {
             // A persistent, actionable open failure (not a benign exit-race): looping
             // back here without ever holding a real handle to block on would busy-spin.
-            log::warn!(
-                "wait_tree: could not open any live job member to watch for its exit ({report})",
-                report = crate::error::Report(&e)
-            );
-            return Err(member_unobserved(pid, Error::Io(e)));
+            return Err(looks.unobserved());
         }
         if looks.unproved.is_empty() {
             // Gone or reused pids say nothing of a member that joined since the listing: only a
@@ -1978,7 +1979,14 @@ fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Err
         // Looping back through `Round::List` here would spin on a live member that refuses the caller.
         match settle_unproved(job, &looks.unproved)? {
             ControlFlow::Break(()) => return Ok(Round::Confirm),
-            ControlFlow::Continue(named) => looks.look(&named, true)?,
+            ControlFlow::Continue(named) => {
+                // The settling look answers for these pids anew.
+                looks.unproved.clear();
+                looks.look(&named, true);
+            }
+        }
+        if !looks.denied.is_empty() {
+            return Err(looks.unobserved());
         }
         // This listing is the one more listing a last round takes: it names a live member or more,
         // so the tree was not seen drained by the deadline.
@@ -1990,11 +1998,11 @@ fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Err
         }
     }
     let Looks { handles, denied, .. } = looks;
-    if let Some((_, e)) = &denied {
+    for (pid, e) in &denied {
         // A sibling was openable, so the round proceeds; log the actionable open failure, which
         // would otherwise stay invisible for the tree's lifetime.
         log::debug!(
-            "wait_tree: could not open one live job member to watch for its exit, but \
+            "wait_tree: could not open live job member {pid} to watch for its exit, but \
                  other members are still trackable this round: {report}",
             report = crate::error::Report(e)
         );
@@ -2015,8 +2023,9 @@ struct Looks {
     last_round: bool,
     /// Handles on the members to watch, at most the wait set's size.
     handles: Vec<std::os::windows::io::OwnedHandle>,
-    /// The member that refused the wait open, with the refusal.
-    denied: Option<(u32, io::Error)>,
+    /// The members whose exit the round cannot observe, each with the reason: one that refused the wait
+    /// open, and, after the settling look, a pid that is still unproved.
+    denied: Vec<(u32, io::Error)>,
     /// Pids whose membership could not be established, each with the reason.
     unproved: Vec<(u32, io::Error)>,
 }
@@ -2024,13 +2033,11 @@ struct Looks {
 impl Looks {
     /// Look at each of the listed pids `pids`, unless the wait set is already full: a pid that is
     /// gone does not use up the budget a live member needs. `settling`: they are the pids the
-    /// settling listing named again ([`settle_unproved`]), so one still unproved, or a member that
-    /// refuses the wait open, is `Unassessable` naming it at once. On a last round the settling
+    /// settling listing named again ([`settle_unproved`]), so one still unproved is denied, as a
+    /// member that refuses the wait open is. On a last round the settling
     /// listing is the round's answer (`MembersRemain`), so a member's wait handle is closed, not held:
     /// it is opened only so that a refusal answers as the first look's does.
-    fn look(&mut self, pids: &[u32], settling: bool) -> Result<(), crate::error::Error> {
-        use crate::error::Error;
-
+    fn look(&mut self, pids: &[u32], settling: bool) {
         let budget = MAXIMUM_WAIT_OBJECTS - 1;
         for &pid in pids {
             if self.handles.len() == budget {
@@ -2049,14 +2056,25 @@ impl Looks {
                     _ = unsafe { CloseHandle(h) };
                 }
                 Ok(Standing::NotMember) => {}
-                Ok(Standing::Unproved(cause)) | Err(cause) if settling => {
-                    return Err(member_unobserved(pid, Error::Io(cause)))
-                }
-                Ok(Standing::Unproved(cause)) => self.unproved.push((pid, cause)),
-                Err(e) => self.denied = Some((pid, e)),
+                Ok(Standing::Unproved(cause)) if !settling => self.unproved.push((pid, cause)),
+                Ok(Standing::Unproved(cause)) | Err(cause) => self.denied.push((pid, cause)),
             }
         }
-        Ok(())
+    }
+
+    /// The error of a round that has a denied member: every one, then the pids left unproved.
+    fn unobserved(self) -> crate::error::Error {
+        use crate::error::Error;
+
+        let denied = self
+            .denied
+            .into_iter()
+            .map(|(pid, cause)| member_unobserved(pid, Error::Io(cause)));
+        let unproved = self.unproved.into_iter().map(|(pid, cause)| Error::Unassessable {
+            detail: format!("pid {pid}, which the job listed, could not be shown to be a member or not"),
+            source: Some(Error::io_cause(cause)),
+        });
+        joined(denied.chain(unproved)).expect("the caller saw a denied member")
     }
 }
 
@@ -2122,7 +2140,7 @@ pub(crate) enum SuspendCount {
 struct Walk {
     expected: SuspendCount,
     resumed: u32,
-    /// The FIRST failure: it is the root cause, and later ones are logged as they happen.
+    /// The FIRST failure: it is the root cause, and the walk's error ([`record`](Self::record)).
     last_err: Option<io::Error>,
     /// Reason for the latest stale skip, for the none-resumed error.
     last_skip: Option<String>,
@@ -2134,31 +2152,36 @@ impl Walk {
         self.last_skip = Some(reason);
     }
 
+    /// Keep `err` if it is the walk's first failure, and warn of it if not.
+    fn record(&mut self, err: io::Error) {
+        if self.last_err.is_some() {
+            log::warn!("resume_initial_threads: {report}", report = crate::error::Report(&err));
+        } else {
+            self.last_err = Some(err);
+        }
+    }
+
     /// Record that the initial thread of `process_pid` cannot be told from the threads `first` and
     /// `second`.
     fn fail_unidentified(&mut self, process_pid: u32, first: u32, second: u32) {
-        let msg = format!(
+        self.record(io::Error::other(format!(
             "the initial thread of pid {process_pid} cannot be identified: threads {first} and {second} have the same creation time"
-        );
-        log::warn!("resume_initial_threads: {msg}");
-        self.last_err.get_or_insert_with(|| io::Error::other(msg));
+        )));
     }
 
     /// Record a failure that is cosca's own finding about a thread. No OS call failed, so the error
     /// has no OS code.
     fn fail(&mut self, call: &str, tid: u32, process_pid: u32, cause: impl std::fmt::Display) -> Visit {
-        let msg = format!("{call} failed for thread {tid} of pid {process_pid}: {cause}");
-        log::warn!("resume_initial_threads: {msg}");
-        self.last_err.get_or_insert_with(|| io::Error::other(msg));
+        self.record(io::Error::other(format!(
+            "{call} failed for thread {tid} of pid {process_pid}: {cause}"
+        )));
         Visit::Failed
     }
 
     /// Record the failure of the Win32 call `call`, keeping its code as the error's source.
     fn fail_win32(&mut self, call: &str, tid: u32, process_pid: u32, cause: windows::core::Error) -> Visit {
         let context = format!("{call} failed for thread {tid} of pid {process_pid}");
-        let err = io_context(context, win32_io_error(cause));
-        log::warn!("resume_initial_threads: {report}", report = crate::error::Report(&err));
-        self.last_err.get_or_insert(err);
+        self.record(io_context(context, win32_io_error(cause)));
         Visit::Failed
     }
 }
@@ -2488,11 +2511,6 @@ fn walk_verdict(process_pid: u32, walk: Walk) -> io::Result<()> {
         ..
     } = walk;
     if let Some(e) = last_err {
-        log::warn!(
-            "resume_initial_threads: failed to resume one or more of this child's initial threads \
-             ({resumed} resumed successfully before the failure): {report}",
-            report = crate::error::Report(&e)
-        );
         return Err(e);
     }
     if resumed == 0 {

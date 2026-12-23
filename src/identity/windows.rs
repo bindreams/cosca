@@ -70,10 +70,9 @@ pub(crate) fn open_classified(pid: RawPid, mask: PROCESS_ACCESS_RIGHTS) -> Opene
     match unsafe { OpenProcess(mask, false, pid) } {
         Ok(h) => Opened::Found(h),
         Err(e) if e.code() == ERROR_INVALID_PARAMETER_HRESULT => Opened::Gone,
-        // `debug`, not `warn`: the tree-walk calls this once per pid per sweep. The event is
-        // reported at `warn` exactly once, by the call site that decided what the denial
-        // means; this line is the per-call detail — which pid, which mask — that those
-        // messages cannot carry.
+        // `debug`, not `warn`: the tree-walk calls this once per pid per sweep. A caller that returns
+        // the denial carries it in its error, and one that drops it reports it; this line adds the pid and
+        // the mask.
         Err(e) => {
             log::debug!(
                 "OpenProcess({pid}, {mask:?}) failed: {report} — reporting Unknown, not absence",

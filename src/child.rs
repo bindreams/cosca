@@ -357,8 +357,7 @@ impl Child {
 
     /// Return the exit status if the child has already exited.
     pub fn try_wait(&self) -> Result<Option<std::process::ExitStatus>, Error> {
-        // One look at the present moment. A zombie launchd holds is the caller's to report.
-        self.wait_root(Some(crate::wait::now()), lifecycle::Orphaned::Quiet)
+        self.wait_root(Some(crate::wait::now()))
     }
 
     /// Hard-kill the process. Returns `Ok(())` if already dead. Unlike
