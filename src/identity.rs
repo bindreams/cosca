@@ -432,8 +432,9 @@ impl ProcessId {
     /// [`parent`](Self::parent)'s second read of its own process.
     ///
     /// `expected`: the key of the process the caller means, when it has one. A pid whose key is read
-    /// and is another's is [`Resolved::Gone`], whatever else its read says; one whose key cannot be
-    /// read is [`Resolved::Unknown`], as its holder may be the process meant.
+    /// and is another's is [`Resolved::Gone`], whatever else its read says, and so, on Linux, is one that
+    /// changed holder during the read. One whose key cannot be read is [`Resolved::Unknown`], as its
+    /// holder may be the process meant.
     ///
     /// `parent`: the process the caller was told is this one's parent. Each backend's read carries
     /// the process's parent number from the record or handle that gives the id, and a process with

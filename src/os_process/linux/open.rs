@@ -165,10 +165,11 @@ const EXISTENCE_UNREAD: &str = "the existence query could not be read";
 /// `pidfd_open` refused `id`'s pid with `errno`. `Ok` when the process is provably gone;
 /// otherwise an error, since a live target cannot be waited on or signalled through a pidfd.
 ///
-/// - A `/proc` that is this process's own: one read of `{pid}/stat` decides. A read that fails asks
-///   `kill(pid, 0)` once: `ESRCH` is gone. A process still there is a non-leader thread, and the same
-///   `stat` says whether it runs: `Dead` (a ptraced zombie) is exited, `Alive` is
-///   [`Error::NotThreadGroupLeader`]. `Unknown` is `Unassessable`.
+/// - A `/proc` that is this process's own: one read of `{pid}/stat` decides. A `stat` with `id`'s start
+///   time is a non-leader thread's, and says whether it runs: `Dead` (a ptraced zombie) is exited, `Alive`
+///   is [`Error::NotThreadGroupLeader`]. A read that shows the pid changed holder is gone: another start
+///   time, or `ESRCH` while `kill(pid, 0)`, asked once after a read that fails, finds a task. `kill`
+///   answering `ESRCH` is gone too; a process still there after any other failure is `Unassessable`.
 /// - Any other `/proc`, or a view that could not be established: `kill(pid, 0)` answering `ESRCH` is
 ///   `Gone` whatever `/proc` shows; otherwise `Unassessable` naming the view and the `pidfd_open` errno.
 ///   A raw `Io` here would surface as a bare `NotFound` on 6.16+, which reads as "gone".

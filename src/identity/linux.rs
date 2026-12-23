@@ -347,7 +347,6 @@ fn look_at(kernel: &dyn Kernel, fd: std::os::fd::BorrowedFd<'_>) -> Look {
 pub(crate) enum HolderChange {
     /// The pidfd opened for the pid shows its target reaped.
     Reaped,
-    /// `pidfd_open` took the pid after it had refused it.
     Opened,
     /// A `PIDFD_THREAD`-only pidfd's pid opens again as another holder or none (see [`held_pidfs`]).
     ThreadReplaced,
@@ -355,9 +354,7 @@ pub(crate) enum HolderChange {
     StatReplaced,
     /// The pid opens after a `stat` read as another inode than before it, or as none ([`Proof::Lost`]).
     InodeReplaced,
-    /// Two `stat` reads show two start times.
     StartTime,
-    /// The opens before and after a `stat` read find two kinds of task.
     Kind,
 }
 
@@ -644,8 +641,8 @@ fn key_of(kernel: &dyn Kernel, pid: RawPid, look: Look) -> (Resolved<Key>, Unkno
 /// [`labelled_stat`] shows the `stat` is of, and a `Ticks` key other than `expected`, known only from
 /// that `stat`, is `Gone`.
 ///
-/// A read that saw the pid change holder is made again, whatever the kind of key, unless `expected` names
-/// the process: that one held the pid before the read, so it is `Gone`.
+/// A read that saw the pid change holder is made again, unless `expected` names the process: that one held
+/// the pid before the read, so it is `Gone`.
 pub(super) fn of_stat(
     kernel: &dyn Kernel,
     pid: RawPid,
