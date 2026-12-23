@@ -487,7 +487,11 @@ impl crate::containment::Contains for JobHandle {
             }
             unnamed.push(gap.for_send());
         }
-        Ok(Members { named, unnamed })
+        Ok(Members {
+            named,
+            unnamed,
+            unread: false,
+        })
     }
 
     /// The send the caller's stop function made: the job sends nothing and lists nothing.

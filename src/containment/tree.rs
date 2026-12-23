@@ -434,18 +434,29 @@ impl Tree {
     /// Windows: the members of the tree other than the root `root`, as its mechanism names them
     /// ([`Contains::member_ids`]). As for [`kill`](Self::kill), the caller has checked
     /// [`require_contained`](Self::require_contained): a tree with no mechanism panics in every build,
-    /// and a released tree is asserted in debug.
+    /// and a released tree is asserted in debug. A listing whose walk met a process it could not read makes
+    /// the tree [`ProcessUnread`](crate::containment::UnvouchedKind::ProcessUnread); the members named are not
+    /// held, for the walk of a later kill finds them.
     #[cfg(windows)]
     pub(crate) fn member_ids(&self, root: u32) -> Result<crate::containment::mechanism::Members, Error> {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::member_ids on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a listing of a released tree");
-        mechanism.member_ids(root)
+        let members = mechanism.member_ids(root)?;
+        if members.unread {
+            let listing = Listing {
+                members: Vec::new(),
+                unread: true,
+                root_ran: false,
+            };
+            self.hold_walked(listing, None);
+        }
+        Ok(members)
     }
 
-    /// Holds what a `SIGTERM` walk found ([`TreeKilled::hold`]) and returns `call`'s token if the listing is
-    /// [`complete`](Listing::complete).
+    /// Holds what a walk that kills nothing found ([`TreeKilled::hold`]) and returns `call`'s token if the
+    /// listing is [`complete`](Listing::complete).
     pub(crate) fn hold_walked(&self, listing: Listing, call: Option<&WalkToken>) -> Option<WalkToken> {
         self.killed.hold(listing, call)
     }

@@ -932,6 +932,32 @@ fn a_tree_whose_members_could_not_all_be_named_is_a_failure_that_names_the_first
     }
 }
 
+/// A `WM_CLOSE` to a tree whose walk met a process it could not read leaves no later kill of that tree an
+/// `Ok`, whether or not the send reached a window.
+///
+/// Mutant: the send's listing is not remembered.
+#[skuld::test]
+fn a_tree_kill_after_a_wm_close_that_met_a_process_unread_is_not_vouched() {
+    use crate::containment::{Call, KillTree};
+
+    let fake = fake_tree()
+        .unable_to_name("pid 31 could not be read")
+        .with_a_process_unread();
+    let child = child_over_a_fake_tree(false, fake);
+    assert!(matches!(sent_over(&child, true, no_window), SendAnswer::NotSent(..)));
+
+    let call = Call {
+        walk: None,
+        walk_follows: &|| false,
+    };
+    let answer = child.tree.kill(None, call, KillTree::SendOnly).answer;
+
+    assert!(
+        matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail.contains("met a process that it could not read")),
+        "{answer:?}"
+    );
+}
+
 /// A process whose pid names another process now is not the process asked: the open by identity finds
 /// nothing, and that is no failure and no window. (The listing holds a window of that pid, so the open is
 /// reached.)

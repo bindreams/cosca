@@ -364,6 +364,7 @@ impl Walk {
 #[cfg(windows)]
 fn listed_members(walk: Walk) -> Members {
     Members {
+        unread: !walk.unassessed.is_empty(),
         named: walk.members,
         unnamed: walk
             .unassessed

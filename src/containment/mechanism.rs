@@ -46,6 +46,10 @@ pub(crate) struct Members {
     pub(crate) named: Vec<ProcessId>,
     /// Each member, or pid that may be a member, it could not name, as the mechanism words it for a send.
     pub(crate) unnamed: Vec<Error>,
+    /// Whether a tree walk made the listing and met a process it could not read
+    /// ([`ProcessUnread`](crate::containment::UnvouchedKind::ProcessUnread)). A member a job could not name
+    /// is still in the job, so it is none.
+    pub(crate) unread: bool,
 }
 
 /// One way the OS names a process tree. Implemented by the mechanism types (`CgroupLeaf`, `JobHandle`,

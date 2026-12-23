@@ -326,8 +326,9 @@ fn complete_members_keeps_every_candidate_below_an_unassessable_when_the_first_i
 
 /// A walk's `member_ids` ([`super::listed_members`]) names the walk's members, and every
 /// candidate the walk could not assess as unnamed: whether or not there is a member, which the send decides.
+/// Such a candidate is a process the walk could not read, which the listing says.
 ///
-/// Mutants: an unassessed candidate is dropped, or is the walk's raw read error, not worded for a send; or a
+/// Mutants: the listing never says so; an unassessed candidate is dropped, or is the walk's raw read error, not worded for a send; or a
 /// walk that named nothing and assessed nothing is not an empty listing.
 #[cfg(windows)]
 #[skuld::test]
@@ -340,6 +341,7 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
         &no_reads(),
     );
     let listed = super::listed_members(unassessed_only);
+    assert!(listed.unread, "{listed:?}");
     assert!(listed.named.is_empty(), "{listed:?}");
     // Worded for a send, as the Job's gaps are, with the read's own error as the cause.
     let [Error::Unassessable { detail, source }] = &listed.unnamed[..] else {
@@ -371,11 +373,13 @@ fn a_walks_member_ids_name_the_members_and_each_candidate_it_could_not_assess() 
     );
     let listed = super::listed_members(with_a_member);
     assert_eq!(listed.named, [id(300, ROOT_TOKEN + 1)]);
+    assert!(listed.unread, "{listed:?}");
     assert_eq!(listed.unnamed.len(), 1, "{listed:?}");
 
     let none = descendants_with(root(), root_bound(), &[], |_, _, _| Ok(None), &no_reads());
     let listed = super::listed_members(none);
     assert!(listed.named.is_empty() && listed.unnamed.is_empty(), "{listed:?}");
+    assert!(!listed.unread, "{listed:?}");
 }
 
 /// A snapshot that lists the unreadable pid twice reads it once and counts it once.

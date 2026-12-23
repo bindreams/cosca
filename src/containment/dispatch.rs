@@ -455,8 +455,8 @@ impl RootEnded {
 /// members it holds, and [`next`] moves them by one rule. Only a walk that leaves nothing vouches for
 /// the tree; only a member seen running, or a process a walk could not read, un-vouches it.
 ///
-/// A walk of this handle that met a process it could not read, a kill's or a `SIGTERM` walk's, makes the
-/// tree [`ProcessUnread`](UnvouchedKind::ProcessUnread) from any state, and no settlement leaves that
+/// A walk of this handle that met a process it could not read, a kill's, a `SIGTERM` walk's or the one that
+/// lists the members a `WM_CLOSE` asks, makes the tree [`ProcessUnread`](UnvouchedKind::ProcessUnread) from any state, and no settlement leaves that
 /// kind: the process has no identity to look for, what it started was never listed, and the end of its
 /// parent takes it out of every later walk. Members go on being held and killed over it. Otherwise a
 /// settlement, from any state:
@@ -919,8 +919,8 @@ pub(crate) enum UnvouchedKind {
     /// ([`TreeKillOutcome::ExitUnread`]): nothing was seen running, and the children the exit may have
     /// reparented out of the walk were never looked for.
     ExitUnread,
-    /// A walk of this handle, a kill's or a `SIGTERM` walk's, met a process it could not read
-    /// ([`Unkilled::met_unread`], [`Listing::unread`](crate::containment::treewalk::Listing::unread)). No
+    /// A walk of this handle, a kill's, a `SIGTERM` walk's or a member listing's, met a process it could not
+    /// read ([`Unkilled::met_unread`], [`Listing::unread`](crate::containment::treewalk::Listing::unread)). No
     /// settlement leaves this kind ([`TreeState`]).
     ProcessUnread,
 }

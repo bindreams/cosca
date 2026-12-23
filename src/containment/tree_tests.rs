@@ -452,6 +452,41 @@ fn a_tree_lists_the_members_its_mechanism_names() {
     assert_eq!(listed.unnamed.len(), 1, "{:?}", listed.unnamed);
 }
 
+/// Windows: once a listing's walk met a process it could not read, no later kill through the tree answers
+/// `Ok`, the second one included. A member that a job could not name is still in the job, whose kill reaches
+/// it, so it leaves a later kill's answer alone.
+///
+/// Mutants: the tree keeps nothing of the listing; any member not named counts as a process unread.
+#[cfg(windows)]
+#[skuld::test]
+fn a_listing_that_met_a_process_unread_leaves_no_later_kill_an_ok() {
+    use crate::containment::Containment;
+
+    let unnamed = || {
+        FakeContains::new(Containment::TreeWalk, false)
+            .0
+            .unable_to_name("pid 13 could not be named")
+    };
+    for (what, fake, unread) in [
+        ("a walk met a process unread", unnamed().with_a_process_unread(), true),
+        ("a job could not name a member", unnamed(), false),
+    ] {
+        let tree = Tree::contained(Mechanism::Fake(fake));
+        tree.member_ids(10).expect("a stated list");
+        for kill in 1..=2 {
+            let answer = tree.settle(TreeKillOutcome::Ran(Ok(()))).answer;
+            if unread {
+                assert!(
+                    matches!(&answer, Err(Error::Unassessable { detail, .. }) if detail.contains("met a process that it could not read")),
+                    "{what}, kill {kill}: {answer:?}"
+                );
+            } else {
+                assert!(answer.is_ok(), "{what}, kill {kill}: {answer:?}");
+            }
+        }
+    }
+}
+
 /// Windows: a tree that holds no mechanism has no members to list, which the tree calls rule out before an
 /// action runs: asked anyway, it panics.
 ///

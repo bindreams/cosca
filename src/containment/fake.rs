@@ -128,6 +128,8 @@ struct StatedMembers {
     named: Vec<ProcessId>,
     /// The detail of each member it could not name.
     unnamed: Vec<String>,
+    /// Whether it states that its walk met a process it could not read.
+    unread: bool,
     /// The detail of a listing it cannot make.
     unlistable: Option<String>,
 }
@@ -290,6 +292,13 @@ impl FakeContains {
         self
     }
 
+    /// Windows: a mechanism that states its walk met a process it could not read.
+    #[cfg(windows)]
+    pub(crate) fn with_a_process_unread(mut self) -> FakeContains {
+        self.members.unread = true;
+        self
+    }
+
     /// Windows: a mechanism that states its listing cannot be made, for `detail`.
     #[cfg(windows)]
     pub(crate) fn unable_to_list(mut self, detail: &str) -> FakeContains {
@@ -396,6 +405,7 @@ impl Contains for FakeContains {
             None => Ok(Members {
                 named: self.members.named.clone(),
                 unnamed: self.members.unnamed.iter().map(unassessable).collect(),
+                unread: self.members.unread,
             }),
         }
     }
