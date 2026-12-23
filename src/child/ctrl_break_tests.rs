@@ -19,6 +19,7 @@ use crate::test_child::ctrl_break::{
     self, assert_acked, assert_in_our_console, assert_proxy_answered, kill_release_reap, Grandchild, Handler,
     STATUS_CONTROL_C_EXIT,
 };
+use crate::test_child::exiting::{uac_child, HeldExit};
 use crate::StopTarget;
 
 /// A contained [`ctrl_break`] root answering with `handler`, after its handshake.
@@ -662,4 +663,31 @@ fn a_console_less_callers_default_asks_the_proxy_and_its_direct_send_has_no_cons
         ctrl_break::console_less::ADDR_ENV,
         |cmd| _ = cmd.detached(),
     );
+}
+
+/// A child as a UAC elevation hands it over, through a handle that cannot kill it (stated here; what a real
+/// elevation grants is not), held in its exit: its kill is `Ok`, though refused, and `graceful_shutdown` waits for
+/// the exit, which finishes by itself, and answers the child's status.
+///
+/// Mutant: a refused kill looks at the handle alone (both calls answer `Unkillable`).
+#[skuld::test]
+fn a_uac_child_whose_exit_has_begun_is_waited_for_and_not_unkillable() {
+    let (mut process, _stdin) = crate::test_child::blocker().into_parts();
+    let child = uac_child(&process);
+    let held = HeldExit::of(process.id(), || process.kill().expect("kill the child"));
+    assert!(
+        !StopTarget::from(&child)
+            .wait_exit(Duration::ZERO)
+            .expect("look at the child"),
+        "the handle of a child held in its exit is not signalled"
+    );
+    child.kill().expect("a kill of a child in its exit is Ok");
+    let finish = term_fault::at_checked(term_fault::HookPoint::BeforeReap, move || drop(held));
+
+    let status = child
+        .graceful_shutdown(Duration::ZERO)
+        .expect("a child in its exit ends by itself");
+
+    finish.assert_fired();
+    assert_eq!(status.code(), Some(1), "the status of the kill that began the exit");
 }

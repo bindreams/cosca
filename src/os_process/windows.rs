@@ -209,7 +209,7 @@ impl<K: Kernel + Send> OsProcess for WindowsProcess<K> {
                         super::child_named(self.pid),
                         report = crate::error::Report(&e)
                     );
-                    Err(Error::Io(win32_io_error(e)))
+                    Err(Error::Io(e))
                 }
             },
         }

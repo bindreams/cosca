@@ -522,29 +522,58 @@ fn a_refusal_on_a_handle_without_terminate_is_failed_while_the_process_runs() {
     let super::Termination::Failed(e) = outcome else {
         panic!("a live process is not an exit");
     };
-    assert!(super::is_access_denied(&e), "{e:?}");
+    assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32), "{e:?}");
 }
 
-/// As above with the `FakeKernel`'s terminate row refusing, the process being exiting but
-/// unsignalled: a handle without the right cannot show the exit.
+/// A refusal on a handle without `PROCESS_TERMINATE`, whose process a look does not show to have exited, is the
+/// exit when the exit has begun, also on a handle without `SYNCHRONIZE`, whose look cannot answer.
 ///
-/// Mutant: the granted access is not consulted, so the row's refusal reads as the exit.
+/// Mutants: whether the exit has begun is not read, or only after a look that answered; the read's answer is not
+/// consulted.
 #[skuld::test]
-fn an_exiting_refusal_on_a_handle_without_terminate_is_failed_while_unsignalled() {
-    let child = spawn_blocked_child();
+fn a_refusal_on_a_handle_without_terminate_is_the_exit_once_the_exit_has_begun() {
+    for rights in [
+        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    ] {
+        for begun in [true, false] {
+            let child = spawn_blocked_child();
+            let limited = Limited::of(&child, rights);
+            let kernel = refusing_the_next_terminate().on_exit_begun(Ok(begun));
+            let outcome = super::terminate_held(&kernel, limited.0, limited.1);
+            drop(limited);
+            end(child);
+            assert!(kernel.all_rows_taken(), "{rights:?}, begun {begun}: the exit was read");
+            assert_eq!(
+                matches!(outcome, super::Termination::Exited),
+                begun,
+                "{rights:?}, begun {begun}"
+            );
+        }
+    }
+}
+
+/// The same on a real process held in its exit, its handle not signalled: the real refusal and the real read.
+///
+/// Mutant: whether the exit has begun is not read.
+#[skuld::test]
+fn a_real_refusal_on_a_handle_without_terminate_is_the_exit_of_a_process_held_in_its_exit() {
+    let mut child = spawn_blocked_child();
     let limited = Limited::of(&child, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION);
-    let kernel = refusing_the_next_terminate();
-    let outcome = super::terminate_held(&kernel, limited.0, limited.1);
+    let held = crate::test_child::exiting::HeldExit::of(child.id(), || child.kill().expect("end the fixture"));
+    let look = exit_look(limited.0, true);
+    let outcome = limited.terminate();
+    drop(held);
     drop(limited);
-    end(child);
+    child.wait().expect("reap the fixture");
     assert!(
-        kernel.all_rows_taken(),
-        "the kill reached TerminateProcess to be refused"
+        matches!(look, Ok(Look::Running)),
+        "the handle of a process held in its exit is not signalled"
     );
-    let super::Termination::Failed(e) = outcome else {
-        panic!("an unsignalled process is not shown to have exited");
-    };
-    assert!(super::is_access_denied(&e), "{e:?}");
+    assert!(
+        matches!(outcome, super::Termination::Exited),
+        "its kill was answered as refused"
+    );
 }
 
 /// A handle with neither `PROCESS_TERMINATE` nor `SYNCHRONIZE` to a running process: `Failed` with
@@ -561,7 +590,7 @@ fn a_refusal_on_a_handle_without_terminate_or_synchronize_is_failed() {
     let super::Termination::Failed(e) = outcome else {
         panic!("a handle that cannot be waited on shows no exit");
     };
-    assert!(super::is_access_denied(&e), "{e:?}");
+    assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32), "{e:?}");
 }
 
 /// A handle without `PROCESS_TERMINATE` to a process that has exited: its signalled state is the

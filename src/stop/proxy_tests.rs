@@ -18,6 +18,7 @@ use crate::stop::{self, StopTarget};
 use crate::test_child::ctrl_break::{
     assert_no_break_sent, assert_proxy_answered, kill_release_reap, spawn_member, Handler,
 };
+use crate::test_child::exiting::HeldExit;
 use crate::test_child::IDENTITY_READ;
 use crate::{Child, Command, ContainMode};
 
@@ -83,7 +84,12 @@ pub(crate) mod held_proxy {
 
     impl Held {
         pub(crate) fn new() -> Held {
-            let (fixture, listener) = Fixture::answering_when_told(ProxyAnswer::Sent.code());
+            Held::answering(ProxyAnswer::Sent)
+        }
+
+        /// [`new`](Self::new), for a fixture that answers `answer`.
+        pub(crate) fn answering(answer: ProxyAnswer) -> Held {
+            let (fixture, listener) = Fixture::answering_when_told(answer.code());
             let (pid_tx, pid) = oneshot::channel();
             let (go, go_rx) = mpsc::channel::<()>();
             // A thread of the test, not a task: it blocks in `accept` and in `recv`, which must not be the
@@ -327,12 +333,25 @@ impl Drop for AcceptRelease {
     }
 }
 
-/// The proxy's own program, held, while `ask` runs on this thread: a fixture that answers `answer` once told.
-/// The child is ended and its exit seen after the proxy has started and before it answers, which is the one
-/// thing cosca's look at the start of the call could not have seen. Fails by assertion if `ask` ends without
-/// having started the proxy.
+/// [`asking_while`] the child is ended and its exit seen.
 fn asking_while_the_child_exits<T>(
     child: &Child,
+    held: &(Fixture, std::net::TcpListener),
+    ask: impl FnOnce() -> T,
+) -> T {
+    let end = || {
+        child.kill().expect("kill the member");
+        child.wait().expect("see its exit, reaping nothing");
+    };
+    asking_while(end, held, ask)
+}
+
+/// The proxy's own program, held, while `ask` runs on this thread: a fixture that answers `answer` once told.
+/// `end` runs on another thread after the proxy has started and before it answers, so what it does to the child
+/// is the one thing cosca's look at the start of the call could not have seen. What `end` returns is dropped, on
+/// that thread, once `ask` has returned. Fails by assertion if `ask` ends without having started the proxy.
+fn asking_while<G, T>(
+    end: impl FnOnce() -> G + Send,
     held: &(Fixture, std::net::TcpListener),
     ask: impl FnOnce() -> T,
 ) -> T {
@@ -340,24 +359,28 @@ fn asking_while_the_child_exits<T>(
 
     let listener = &held.1;
     std::thread::scope(|scope| {
-        let ender = scope.spawn(|| {
+        let (asking, asked) = std::sync::mpsc::channel::<()>();
+        let ender = scope.spawn(move || {
             let (stream, _) = listener.accept().expect("a connection to the fixture's listener");
             let mut line = String::new();
             std::io::BufReader::new(&stream)
                 .read_line(&mut line)
                 .expect("the fixture proxy reports its pid");
             assert!(!line.is_empty(), "the call ended without having started the proxy");
-            child.kill().expect("kill the member");
-            child.wait().expect("see its exit, reaping nothing");
+            let ended = end();
             (&stream).write_all(b"x").expect("tell the fixture proxy to answer");
+            // Ends when `asking` is dropped: after `ask`, or as it unwinds.
+            _ = asked.recv();
+            drop(ended);
         });
         // A call that never started the proxy, or panicked, has left the thread above in `accept`: a
         // connection ends it, made on unwind too, which the scope's join would otherwise wait on for ever.
         let release = AcceptRelease(listener.local_addr().expect("the listener's address"));
-        let asked = ask();
+        let answer = ask();
         drop(release);
+        drop(asking);
         ender.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        asked
+        answer
     })
 }
 
@@ -1211,10 +1234,11 @@ fn an_answer_the_childs_exit_is_not_behind_makes_no_look() {
     }
 }
 
-/// A real child held in its exit, its handle not signalled: a stop whose proxy sent nothing is `Ok` on the
-/// root, and "nothing was sent" on the tree, as for an exited child.
+/// A real child whose exit begins while the proxy is asked, and which is held there, its handle not signalled: a
+/// stop whose proxy sent nothing is `Ok` on the root, and "nothing was sent" on the tree, as for an exited child.
 ///
-/// Mutant: whether the exit has begun is not read (both calls are refused, as for a running child).
+/// Mutant: whether the exit has begun is not read after the proxy's answer (both calls are refused, as for a
+/// running child).
 #[skuld::test]
 fn a_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
     for exit in [
@@ -1222,35 +1246,53 @@ fn a_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
         ProxyExit::from(ProxyAnswer::TargetHasNoConsole),
         ProxyExit::from(Cause::new(Step::OpenTarget, Some(5))),
     ] {
-        let fixture = Fixture::answering(exit.code());
-        let (child, sock) = stopping_member(&fixture, ContainMode::Strongest);
-        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
-        assert!(
-            !StopTarget::from(&child)
-                .wait_exit(std::time::Duration::ZERO)
-                .expect("look at the child"),
-            "{exit:?}: the handle of a child held in its exit is not signalled"
-        );
+        for tree in [false, true] {
+            let label = format!("{exit:?}, tree {tree}");
+            let fixture = Fixture::answering_when_told(exit.code());
+            let (child, sock) = stopping_member(&fixture.0, ContainMode::Strongest);
+            let hold = || HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
+            let stopped = asking_while(hold, &fixture, || {
+                let stopped = if tree {
+                    child.terminate_tree()
+                } else {
+                    child.terminate()
+                };
+                assert_exit_not_signalled(&child, &label);
+                stopped
+            });
+            assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, exit);
+            if tree {
+                assert_exit_begun_and_nothing_sent(&stopped.expect_err("nothing was sent to the tree"), &label);
+            } else {
+                stopped.unwrap_or_else(|e| panic!("{label}: a child in its exit is Ok: {e:?}"));
+            }
 
-        child
-            .terminate()
-            .unwrap_or_else(|e| panic!("{exit:?}: a child in its exit is Ok: {e:?}"));
-        assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, exit);
-        let stopped = child.terminate_tree().expect_err("nothing was sent to the tree");
-        assert_proxy_answered(child.pid(), CtrlEvent::CtrlC, exit);
-        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{exit:?}");
-        let Error::Unassessable { detail, .. } = stopped.error() else {
-            panic!("{exit:?}: {stopped:?}")
-        };
-        assert!(
-            detail.contains("the child's exit had begun when cosca looked"),
-            "{exit:?}: {detail}"
-        );
-
-        drop(held);
-        child.wait().expect("reap the member");
-        drop(sock);
+            child.wait().expect("reap the member");
+            drop(sock);
+        }
     }
+}
+
+/// The handle of `child`, which is held in its exit, is not signalled: a look at it alone finds the child running.
+fn assert_exit_not_signalled(child: &Child, label: &str) {
+    assert!(
+        !StopTarget::from(child)
+            .wait_exit(std::time::Duration::ZERO)
+            .expect("look at the child"),
+        "{label}: the handle of a child held in its exit is not signalled"
+    );
+}
+
+/// `stopped` says that the child's exit had begun and that nothing was sent.
+pub(crate) fn assert_exit_begun_and_nothing_sent(stopped: &crate::stop::StopError, label: &str) {
+    assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{label}");
+    let Error::Unassessable { detail, .. } = stopped.error() else {
+        panic!("{label}: {stopped:?}")
+    };
+    assert!(
+        detail.contains("the child's exit had begun when cosca looked"),
+        "{label}: {detail}"
+    );
 }
 
 /// `result_of`'s answer for the proxy's `exit`, for a child whose successive looks at its exit answer
@@ -1309,26 +1351,14 @@ fn a_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit_as_an_exited
         let fixture = Fixture::answering(ProxyAnswer::Sent.code());
         let (mut child, sock) = stopping_member(&fixture, ContainMode::Strongest);
         refuse(&mut child);
-        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
-        assert!(
-            !StopTarget::from(&child)
-                .wait_exit(std::time::Duration::ZERO)
-                .expect("look at the child"),
-            "{what}: the handle of a child held in its exit is not signalled"
-        );
+        let held = HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
+        assert_exit_not_signalled(&child, what);
 
         child
             .terminate()
             .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
         let stopped = child.terminate_tree().expect_err("nothing was sent to the tree");
-        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{what}");
-        let Error::Unassessable { detail, .. } = stopped.error() else {
-            panic!("{what}: {stopped:?}")
-        };
-        assert!(
-            detail.contains("the child's exit had begun when cosca looked"),
-            "{what}: {detail}"
-        );
+        assert_exit_begun_and_nothing_sent(&stopped, what);
         assert_no_break_sent();
         assert!(fixture.ran().is_none(), "{what}: the proxy was started");
 
@@ -1364,6 +1394,85 @@ fn an_exit_read_that_fails_leaves_the_refusal_before_the_proxy() {
             "{what}: the failed read is logged"
         );
     }
+}
+
+/// The path of a program that does not exist, to be started as the proxy.
+pub(crate) fn missing_proxy() -> PathBuf {
+    let missing = std::env::temp_dir().join("cosca-no-such-proxy-for-this-test.exe");
+    assert!(!missing.exists(), "the path must name no file");
+    missing
+}
+
+/// The ways a call can end before the proxy has started, and one in which the proxy would answer `Sent`: what, the
+/// call's timeout, and whether the proxy's program is missing. A program's own path that cannot be read
+/// (`exe_unreadable`) is not here: it cannot be made to fail.
+pub(crate) const BEFORE_THE_START: [(&str, std::time::Duration, bool); 3] = {
+    let far = std::time::Duration::from_secs(3600);
+    [
+        ("a proxy that would answer Sent", far, false),
+        ("a timeout already past", std::time::Duration::ZERO, false),
+        ("a proxy that cannot be started", far, true),
+    ]
+};
+
+/// A real child held in its exit before the call, its handle not signalled, is answered as an exited one with no
+/// proxy started, also where the start would have failed.
+///
+/// Mutant: the question before the start asks the handle alone (the calls answer the proxy's `Sent`, `TimedOut`, and
+/// the failed start's `Io`).
+#[skuld::test]
+fn a_real_child_held_in_its_exit_before_the_call_is_answered_with_no_proxy_started() {
+    for (what, timeout, missing) in BEFORE_THE_START {
+        let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+        let (mut child, sock) = stopping_member(&fixture, ContainMode::Strongest);
+        if missing {
+            child.ctrl_proxy = std::sync::Arc::new(CtrlProxy::Executable(missing_proxy()));
+        }
+        let held = HeldExit::of(child.pid(), || child.kill().expect("kill the member"));
+        assert_exit_not_signalled(&child, what);
+
+        child
+            .terminate_timeout(timeout)
+            .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
+        let stopped = child
+            .terminate_tree_timeout(timeout)
+            .expect_err("nothing was sent to the tree");
+        assert_exit_begun_and_nothing_sent(&stopped, what);
+        assert_no_break_sent();
+        assert!(fixture.ran().is_none(), "{what}: the proxy was started");
+
+        drop(held);
+        child.wait().expect("reap the member");
+        drop(sock);
+    }
+}
+
+/// A read of whether the exit has begun that fails before the proxy would start is logged, and the call goes on:
+/// the answer is that of the start, which fails here.
+///
+/// Mutants: the exit is not read before the start; the failed read is the answer; it is taken for an exit that has
+/// begun.
+#[skuld::test]
+fn an_exit_read_that_fails_before_the_proxy_starts_leaves_the_call_to_go_on() {
+    use windows::core::HRESULT;
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    crate::log_capture::install();
+    let (mut child, kernel) = running_child_reading(Err(HRESULT::from_win32(ERROR_ACCESS_DENIED)));
+    child.ctrl_proxy = std::sync::Arc::new(CtrlProxy::Executable(missing_proxy()));
+    let mark = crate::log_capture::mark();
+
+    let err = send_err(&child, CtrlEvent::CtrlBreak);
+
+    assert!(kernel.all_rows_taken(), "the exit was read");
+    let Error::Io(io) = &err else { panic!("{err:?}") };
+    assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{err:?}");
+    assert!(io.to_string().contains("could not be started"), "{err:?}");
+    assert_eq!(
+        crate::log_capture::levels_since(mark, "whether the child's exit had begun could not be read"),
+        [log::Level::Debug],
+        "the failed read is logged"
+    );
 }
 
 /// A child over a fake root whose one look finds it running, and whose exit read answers `begun`; with its
@@ -1704,8 +1813,7 @@ fn a_root_records_a_send_that_may_have_gone_out_as_made() {
 /// send. Mutants: the bare spawn error; the path or the reason is left out.
 #[skuld::test]
 fn a_proxy_that_cannot_be_started_says_so_and_names_its_path() {
-    let missing = std::env::temp_dir().join("cosca-no-such-proxy-for-this-test.exe");
-    assert!(!missing.exists(), "the path must name no file");
+    let missing = missing_proxy();
     let (child, sock, _) = spawn_member(Handler::Ignore, None, ContainMode::Strongest, |cmd| {
         cmd.no_window();
         cmd.ctrl_proxy(CtrlProxy::Executable(missing.clone()));

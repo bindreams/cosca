@@ -40,7 +40,8 @@ The identity module asks the kernel through one interface, `Kernel` (`HostKernel
 tests pass a `FakeKernel` of stated answers). The trait exists on every platform, so shared code
 takes `&dyn Kernel` with no `#[cfg]`; Linux's and macOS's have the methods, and Windows's has
 `terminate` (`TerminateProcess`), `creation_token` and `exit_begun` (`GetProcessTimes` of a handle the caller
-holds: when the process was created, and whether its exit has begun, which shows before the handle is signalled),
+holds: when the process was created, and whether its exit has begun, which shows before the handle is signalled;
+`exit_stage` in `identity/windows.rs` is the one place that asks "has it exited, or begun to?"),
 `start_state` (how far a process has got in starting, read through a handle the caller holds; see
 `identity/windows/peb.rs`) and `processes` (the system's process list, the one the tree walk and the
 Job's drain both read). A method enters with its first caller. A read that a test answers takes `&dyn Kernel`; code

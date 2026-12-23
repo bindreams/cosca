@@ -8,11 +8,15 @@ use crate::child::graceful::fault as term_fault;
 use crate::containment::Containment;
 use crate::error::Error;
 use crate::stop::proxy::protocol::{CtrlEvent, ProxyAnswer};
-use crate::stop::proxy::proxy_tests::{Fixture, REFUSALS_BEFORE_THE_PROXY};
+use crate::stop::proxy::proxy_tests::held_proxy::Held;
+use crate::stop::proxy::proxy_tests::{
+    assert_exit_begun_and_nothing_sent, missing_proxy, Fixture, BEFORE_THE_START, REFUSALS_BEFORE_THE_PROXY,
+};
 use crate::test_child::ctrl_break::{
     self, assert_acked, assert_in_our_console, assert_no_break_sent, assert_proxy_answered, console_less,
     kill_release_reap_async, Grandchild, Handler, STATUS_CONTROL_C_EXIT,
 };
+use crate::test_child::exiting::{uac_child, HeldExit};
 use crate::tokio::test_runtime::never_blocking;
 use crate::StopTarget;
 
@@ -287,28 +291,99 @@ async fn an_async_detached_contained_root_is_refused_for_having_no_console() {
 async fn an_async_stop_of_a_real_child_held_in_its_exit_answers_as_for_an_exited_one() {
     // The debugger that holds the child is this thread.
     crate::tokio::test_runtime::assert_current_thread();
-    let fixture = Fixture::answering(ProxyAnswer::AttachDenied.code());
-    let (mut child, sock) =
-        root_stopping_through(&fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
-    let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+    for tree in [false, true] {
+        let label = format!("tree {tree}");
+        let mut proxy = Held::answering(ProxyAnswer::AttachDenied);
+        let (mut child, sock) =
+            root_stopping_through(&proxy.fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
+        let stop = async {
+            if tree {
+                child.terminate_tree().await
+            } else {
+                child.terminate().await
+            }
+        };
+        let (stopped, held) = ::tokio::join!(stop, async {
+            proxy.started().await;
+            let held = HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+            proxy.release();
+            held
+        });
+        assert_exit_not_signalled(&child, &label).await;
+        assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::AttachDenied);
+        if tree {
+            assert_exit_begun_and_nothing_sent(&stopped.expect_err("nothing was sent to the tree"), &label);
+        } else {
+            stopped.unwrap_or_else(|e| panic!("{label}: a child in its exit is Ok: {e:?}"));
+        }
+
+        drop(held);
+        child.wait().await.expect("reap the root");
+        drop(sock);
+    }
+}
+
+/// Async twin of the sync `a_real_child_held_in_its_exit_before_the_call_is_answered_with_no_proxy_started`; see
+/// there.
+#[skuld::test]
+async fn an_async_real_child_held_in_its_exit_before_the_call_is_answered_with_no_proxy_started() {
+    // The debugger that holds the child is this thread.
+    crate::tokio::test_runtime::assert_current_thread();
+    for (what, timeout, missing) in BEFORE_THE_START {
+        let fixture = Fixture::answering(ProxyAnswer::Sent.code());
+        let (mut child, sock) =
+            root_stopping_through(&fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
+        if missing {
+            child.inner.ctrl_proxy = std::sync::Arc::new(crate::CtrlProxy::Executable(missing_proxy()));
+        }
+        let held = HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+        assert_exit_not_signalled(&child, what).await;
+
+        child
+            .terminate_timeout(timeout)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
+        let stopped = child
+            .terminate_tree_timeout(timeout)
+            .await
+            .expect_err("nothing was sent to the tree");
+        assert_exit_begun_and_nothing_sent(&stopped, what);
+        assert_no_break_sent();
+        assert!(fixture.ran().is_none(), "{what}: the proxy was started");
+
+        drop(held);
+        child.wait().await.expect("reap the root");
+        drop(sock);
+    }
+}
+
+/// The handle of `child`, which is held in its exit, is not signalled: a look at it alone finds the child running.
+async fn assert_exit_not_signalled(child: &crate::tokio::Child, label: &str) {
     let exited = crate::tokio::stop::wait_exit(&StopTarget::from(&child.inner), Duration::ZERO).await;
     assert!(
         !exited.expect("look at the child"),
-        "the handle of a child held in its exit is not signalled"
+        "{label}: the handle of a child held in its exit is not signalled"
     );
+}
 
-    child
-        .terminate()
+/// Async twin of the sync `a_uac_child_whose_exit_has_begun_is_waited_for_and_not_unkillable`; see there.
+#[skuld::test]
+async fn an_async_uac_child_whose_exit_has_begun_is_waited_for_and_not_unkillable() {
+    // The debugger that holds the child is this thread.
+    crate::tokio::test_runtime::assert_current_thread();
+    let (mut process, _stdin) = crate::test_child::blocker().into_parts();
+    let mut child = crate::tokio::Child::from_sync(uac_child(&process));
+    let held = HeldExit::of(process.id(), || process.kill().expect("kill the child"));
+    assert_exit_not_signalled(&child, "a UAC child").await;
+    let finish = term_fault::at_checked(term_fault::HookPoint::BeforeReap, move || drop(held));
+
+    let status = child
+        .graceful_shutdown(Duration::ZERO)
         .await
-        .unwrap_or_else(|e| panic!("a child in its exit is Ok: {e:?}"));
-    assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::AttachDenied);
-    let stopped = child.terminate_tree().await.expect_err("nothing was sent to the tree");
-    assert_proxy_answered(child.pid(), CtrlEvent::CtrlBreak, ProxyAnswer::AttachDenied);
-    assert!(matches!(stopped.error(), Error::Unassessable { .. }), "{stopped:?}");
+        .expect("a child in its exit ends by itself");
 
-    drop(held);
-    child.wait().await.expect("reap the root");
-    drop(sock);
+    finish.assert_fired();
+    assert_eq!(status.code(), Some(1), "the status of the kill that began the exit");
 }
 
 /// Async twin of the sync `a_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit_as_an_exited_one`; see
@@ -322,26 +397,15 @@ async fn an_async_refusal_before_the_proxy_answers_a_real_child_held_in_its_exit
         let (mut child, sock) =
             root_stopping_through(&fixture, crate::ContainMode::Strongest, |cmd| _ = cmd.no_window()).await;
         refuse(&mut child.inner);
-        let held = crate::test_child::exiting::HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
-        let exited = crate::tokio::stop::wait_exit(&StopTarget::from(&child.inner), Duration::ZERO).await;
-        assert!(
-            !exited.expect("look at the child"),
-            "{what}: the handle of a child held in its exit is not signalled"
-        );
+        let held = HeldExit::of(child.pid(), || child.inner.kill().expect("kill the root"));
+        assert_exit_not_signalled(&child, what).await;
 
         child
             .terminate()
             .await
             .unwrap_or_else(|e| panic!("{what}: a child in its exit is Ok: {e:?}"));
         let stopped = child.terminate_tree().await.expect_err("nothing was sent to the tree");
-        assert_eq!(stopped.outcome(), crate::stop::SendOutcome::NotSent, "{what}");
-        let Error::Unassessable { detail, .. } = stopped.error() else {
-            panic!("{what}: {stopped:?}")
-        };
-        assert!(
-            detail.contains("the child's exit had begun when cosca looked"),
-            "{what}: {detail}"
-        );
+        assert_exit_begun_and_nothing_sent(&stopped, what);
         assert_no_break_sent();
         assert!(fixture.ran().is_none(), "{what}: the proxy was started");
 

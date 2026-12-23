@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
 use super::{Key, Liveness, OrderKey, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use crate::error::win32_io_error;
 
 #[path = "windows/kernel.rs"]
 pub(crate) mod kernel;
@@ -129,8 +130,9 @@ pub(crate) enum Termination {
     /// `TerminateProcess` refused because the process is exiting or has exited: a termination under
     /// way, not a completed one.
     Exited,
-    /// `TerminateProcess` failed, or refused a handle that is not shown to be of an exited process.
-    Failed(windows::core::Error),
+    /// `TerminateProcess` failed, or refused a process that is not shown to have exited or begun to: its error,
+    /// and beside it the failure of the read that would have shown the exit, if that failed.
+    Failed(std::io::Error),
 }
 
 /// Whether `e` is `ERROR_ACCESS_DENIED`; see [`terminate_held`].
@@ -148,29 +150,63 @@ pub(crate) fn is_access_denied(e: &windows::core::Error) -> bool {
 /// - It holds the right: the refusal is the exit, [`Termination::Exited`]. The refusal is already
 ///   given while the process object is not signalled yet (measured on Windows 11 26100), so
 ///   reading the signalled state instead would miss that window.
-/// - It lacks the right: only an [`exit_look`] that finds the process exited proves an exit. The
-///   exit code is read to prove an exit, never to prove liveness, because 259 cannot be told from a
-///   live process. Anything else is [`Termination::Failed`] with the refusal.
+/// - It lacks the right: the refusal is the exit when the process has exited or its exit has begun
+///   ([`exit_stage`]). Otherwise, and when that cannot be read, it is [`Termination::Failed`] with the refusal.
 pub(crate) fn terminate_held(kernel: &dyn Kernel, handle: HANDLE, granted: PROCESS_ACCESS_RIGHTS) -> Termination {
     let refusal = match kernel.terminate(handle, TERMINATE_EXIT_CODE) {
         Ok(()) => return Termination::Terminated,
-        Err(e) if !is_access_denied(&e) => return Termination::Failed(e),
-        Err(e) => e,
+        Err(e) if !is_access_denied(&e) => return Termination::Failed(win32_io_error(e)),
+        Err(e) => win32_io_error(e),
     };
     if granted.0 & PROCESS_TERMINATE.0 != 0 {
         return Termination::Exited;
     }
-    match exit_look(handle, granted.0 & PROCESS_SYNCHRONIZE.0 != 0) {
-        Ok(Look::Exited) => Termination::Exited,
-        Ok(Look::Running) => Termination::Failed(refusal),
+    let exited = match exit_look(handle, granted.0 & PROCESS_SYNCHRONIZE.0 != 0) {
+        Ok(look) => matches!(look, Look::Exited),
+        // A look that cannot answer shows no exit; the read of whether it has begun still can.
         Err(e) => {
             log::debug!(
-                "terminate_held: a handle without PROCESS_TERMINATE could not prove an exit: {report}",
+                "terminate_held: a look through a handle without PROCESS_TERMINATE showed no exit: {report}",
                 report = crate::error::Report(&e)
             );
-            Termination::Failed(refusal)
+            false
         }
+    };
+    match exit_stage(kernel, handle, exited) {
+        Ok(Some(ExitStage::Exited | ExitStage::Begun)) => Termination::Exited,
+        Ok(None) => Termination::Failed(refusal),
+        Err(unread) => Termination::Failed(crate::error::io_context(
+            format!(
+                "the kill was refused, and whether the process's exit had begun could not be read ({})",
+                win32_io_error(unread)
+            ),
+            refusal,
+        )),
     }
+}
+
+/// How far the exit of a process has got ([`exit_stage`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExitStage {
+    /// Its handle is signalled.
+    Exited,
+    /// Its exit time is set, and its handle not signalled yet.
+    Begun,
+}
+
+/// Whether the process `handle` names has exited or begun to (`None`: neither): the one place that asks it.
+/// `exited` is what the caller's look at the handle found. The handle is signalled only after the exit has begun,
+/// so where the look found no exit, whether it has begun is read once ([`Kernel::exit_begun`]). The error is that
+/// read's; the caller decides what it means.
+pub(crate) fn exit_stage(
+    kernel: &dyn Kernel,
+    handle: HANDLE,
+    exited: bool,
+) -> windows::core::Result<Option<ExitStage>> {
+    if exited {
+        return Ok(Some(ExitStage::Exited));
+    }
+    Ok(kernel.exit_begun(handle)?.then_some(ExitStage::Begun))
 }
 
 /// What one look at a process handle found.

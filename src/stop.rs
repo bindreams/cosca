@@ -175,6 +175,8 @@ pub(crate) use waits::StopWaits;
 use crate::containment::SendAnswer;
 use crate::containment::UnsentKind;
 #[cfg(windows)]
+use crate::identity::ExitStage;
+#[cfg(windows)]
 use proxy::protocol::CtrlEvent;
 
 use crate::error::Error;
@@ -546,22 +548,12 @@ fn root_exited(cause: &str, outliving: &str) -> Error {
     }
 }
 
-/// Windows: why cosca takes a root to be gone ([`root_exit`]).
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy)]
-enum RootExit {
-    /// Its handle is signalled.
-    Exited,
-    /// Its exit time is set, and its handle not signalled yet.
-    Begun,
-}
-
-#[cfg(windows)]
-impl std::fmt::Display for RootExit {
+impl std::fmt::Display for ExitStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            RootExit::Exited => "the child had exited",
-            RootExit::Begun => "the child's exit had begun",
+            ExitStage::Exited => "the child had exited",
+            ExitStage::Begun => "the child's exit had begun",
         })
     }
 }
@@ -575,27 +567,22 @@ enum ExitUnknown {
     Read(Error),
 }
 
-/// Windows: whether the root has exited or its exit has begun (`None`: neither). One look at the child's handle,
-/// which reaps nothing, and, when the look finds the child running, one read of whether its exit has begun: the
-/// handle is signalled only after that.
+/// Windows: whether the root has exited or its exit has begun (`None`: neither): one look at the child's handle,
+/// which reaps nothing, and what [`exit_stage`](crate::identity::windows_exit_stage) makes of it.
 #[cfg(windows)]
-async fn root_exit<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> Result<Option<RootExit>, ExitUnknown> {
-    if driver
+async fn root_exit<D: StopWaits>(driver: &D, target: &StopTarget<'_>) -> Result<Option<ExitStage>, ExitUnknown> {
+    let exited = driver
         .root_exited(std::time::Duration::ZERO)
         .await
-        .map_err(ExitUnknown::Look)?
-    {
-        return Ok(Some(RootExit::Exited));
-    }
+        .map_err(ExitUnknown::Look)?;
     let child = target.child();
     let handle = windows::Win32::Foundation::HANDLE(child.process_handle());
-    match child.proc.kernel().exit_begun(handle) {
-        Ok(begun) => Ok(begun.then_some(RootExit::Begun)),
-        Err(unread) => Err(ExitUnknown::Read(Error::Io(crate::error::io_context(
+    crate::identity::windows_exit_stage(child.proc.kernel(), handle, exited).map_err(|unread| {
+        ExitUnknown::Read(Error::Io(crate::error::io_context(
             "nothing was sent, and whether the child's exit had begun could not be read",
             crate::error::win32_io_error(unread),
-        )))),
-    }
+        )))
+    })
 }
 
 /// Windows: a prepared send's refusal before it sent anything: the error, left as what the last send
@@ -800,8 +787,8 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// # A child that has exited
 ///
 /// After the check under `# Panics`, the call's first act is one look at the child through its handle,
-/// which reaps nothing. A child that has exited is answered then, before any rule above and with nothing
-/// started: nothing was sent. On a root target the answer is `Ok`, as
+/// which reaps nothing. A child that has exited, or whose exit has begun, is answered then, before any rule above
+/// and with nothing started: nothing was sent. On a root target the answer is `Ok`, as
 /// [`send_ctrl_break_to_group`] answers an exited child that leads a group. On a tree target
 /// `terminate_tree` answers an error, and `graceful_shutdown_tree` goes on to its grace, sweep and reap
 /// with no event sent: members that outlived the root are ended by the sweep without a console event,
@@ -818,9 +805,7 @@ fn conclude(target: &StopTarget<'_>, name: &'static str, sent: SendAnswer) -> Re
 /// child's console is this process's own, or the program started is no proxy of this protocol) are given
 /// without the look.
 ///
-/// Two refusals start no proxy: of a child a system elevation service created, and of a child with no identity.
-/// Before either, the first look counts a child whose exit has begun as exited too. Where it cannot be read
-/// whether the exit has begun (an elevated child's handle may not allow it), the refusal is the answer, and the
+/// Where the first look cannot read whether the exit has begun, the call goes on as for a running child, and the
 /// failed read is logged at `debug`.
 ///
 /// # Panics

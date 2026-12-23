@@ -381,6 +381,10 @@ impl Child {
     /// **macOS, a root launchd holds** (a tracer reparented it and died) is a zombie: nothing is left
     /// to kill, and this returns `Ok`.
     ///
+    /// **Windows, a child whose exit has begun** refuses the kill, and this returns `Ok`, as for a dead one;
+    /// [`wait`](Child::wait) waits for the exit to finish. Where the child's handle may not kill it and whether
+    /// its exit has begun cannot be read, the refusal is the answer and says so.
+    ///
     /// A root the handle cannot vouch for (`Unknown`: a failed peek or an unreadable unique id) is
     /// still killed through the handle on Linux: its pidfd names it whoever reaped it. On macOS
     /// every root is signalled through its audit token: the kernel refuses the send if the pid now

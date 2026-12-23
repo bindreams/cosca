@@ -31,8 +31,8 @@ use windows::Win32::Foundation::{ERROR_GEN_FAILURE, HANDLE};
 
 #[cfg(windows)]
 use super::{
-    conclude, refuse, root_exit, root_exited, unsupported, ExitUnknown, RootExit, StopTarget, StopWaits,
-    ELEVATED_REFUSAL, REMEDIES,
+    conclude, refuse, root_exit, root_exited, unsupported, ExitUnknown, StopTarget, StopWaits, ELEVATED_REFUSAL,
+    REMEDIES,
 };
 #[cfg(windows)]
 use crate::containment::{SendAnswer, UnsentKind};
@@ -170,17 +170,9 @@ pub(crate) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>, even
     if matches!(plan, Plan::StartHost(_) | Plan::StartExecutable(..)) {
         crate::child::spawn::assert_spawn_lock_not_held();
     }
-    // An exited child is answered before any refusal. A refusal here starts no proxy whose answer `settle_unsent`
-    // would settle, so it asks now whether the exit has begun as well.
-    let exit = match plan {
-        Plan::RefuseElevated | Plan::RefuseNoIdentity => root_exit(driver, target).await,
-        Plan::StartHost(_) | Plan::StartExecutable(..) => driver
-            .root_exited(Duration::ZERO)
-            .await
-            .map(|exited| exited.then_some(RootExit::Exited))
-            .map_err(ExitUnknown::Look),
-    };
-    match exit {
+    // Asked before every plan: neither a refusal nor a start that fails reaches `settle_unsent`, which settles only a
+    // proxy's answer.
+    match root_exit(driver, target).await {
         Ok(None) => {}
         Ok(Some(found)) => {
             return conclude(
@@ -202,9 +194,9 @@ pub(crate) async fn send<D: StopWaits>(driver: &D, target: &StopTarget<'_>, even
                 SendAnswer::NotSent(look_failed, UnsentKind::NotSent),
             )
         }
-        // Only a refusal reads, and it stays the answer: an elevated child's handle may not allow the read.
+        // The look found it running, so the plan goes on: a failed read answers nothing by itself.
         Err(ExitUnknown::Read(unread)) => log::debug!(
-            "console event to pid {}, which is refused: {}",
+            "console event to pid {}, taken to be running: {}",
             target.pid(),
             crate::error::Report(&unread)
         ),

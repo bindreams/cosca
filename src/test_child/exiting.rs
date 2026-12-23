@@ -57,3 +57,37 @@ fn resume(event: &DEBUG_EVENT) {
     // SAFETY: takes ids by value.
     unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE) }.expect("continue the child");
 }
+
+/// A [`Child`](crate::Child) over the running `process`, built as a UAC elevation's is, through a handle that may
+/// query it and wait on it and lacks `PROCESS_TERMINATE`: its kill is refused.
+pub(crate) fn uac_child(process: &std::process::Child) -> crate::Child {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+    use crate::elevation::{elevation_tests::report, ElevatedVia};
+    use crate::identity::HostKernel;
+    use crate::os_process::windows::WindowsProcess;
+
+    let pid = process.id();
+    // SAFETY: `process` pins the pid, so the open names it.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .expect("open the child without PROCESS_TERMINATE");
+    let id =
+        crate::identity::windows_identity_from_handle_result(&HostKernel, handle, pid).expect("the child's identity");
+    // SAFETY: a fresh handle that nothing else owns.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    crate::Child::from_parts(
+        crate::child::owned::OwnedChild::new(
+            Box::new(WindowsProcess::for_uac(HostKernel, handle, Some(pid))),
+            Some(report(ElevatedVia::WindowsUac)),
+        ),
+        Some(id),
+        std::collections::BTreeMap::new(),
+        false,
+        crate::containment::Attachment::uac_elevated(),
+        crate::child::spawn::policy::SpawnPolicy::SYNC,
+        crate::stop::StopAction::default(),
+        Default::default(),
+    )
+}

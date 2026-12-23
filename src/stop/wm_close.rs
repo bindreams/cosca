@@ -13,13 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, WM_CLOSE, WS_VISIBLE,
 };
 
-use super::{
-    conclude, root_exit, root_exited, unsupported, ExitUnknown, RootExit, Scope, StopTarget, StopWaits, REMEDIES,
-};
+use super::{conclude, root_exit, root_exited, unsupported, ExitUnknown, Scope, StopTarget, StopWaits, REMEDIES};
 use crate::containment::mechanism::Members;
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::error::{io_context, io_context_over, win32_io_error, Error};
-use crate::identity::{Kernel, ProcessId};
+use crate::identity::{ExitStage, Kernel, ProcessId};
 
 /// The stop's name, as a tree route and the sweep's error word it.
 const NAME: &str = "WM_CLOSE";
@@ -554,7 +552,7 @@ fn attempt(target: &StopTarget<'_>, list: impl Fn(&[u32]) -> io::Result<Vec<List
 }
 
 /// The answer for a root that was gone when it was looked at, and for which no window was asked.
-fn exited(target: &StopTarget<'_>, found: RootExit) -> SendAnswer {
+fn exited(target: &StopTarget<'_>, found: ExitStage) -> SendAnswer {
     SendAnswer::RootExited(root_exited(
         &format!(
             "{found} when cosca looked (pid {}), and no window of it was asked",

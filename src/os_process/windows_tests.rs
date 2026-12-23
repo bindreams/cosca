@@ -272,6 +272,48 @@ fn kill_of_a_process_that_is_exiting_but_not_signalled_is_ok() {
     result.expect("a refusal on an exiting process is not a failed kill");
 }
 
+/// A refused kill through a handle without `PROCESS_TERMINATE`, when whether the exit has begun cannot be read
+/// either, is the refusal, of its own kind and with its code, and says that the read failed and how.
+///
+/// Mutants: the failed read is taken for an exit that has begun; it is the error; it is left out.
+#[skuld::test]
+fn a_refused_kill_whose_exit_read_failed_is_the_refusal_with_the_reads_failure() {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+
+    use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+    let (child, _stdin, id) = blocker();
+    let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: `child` pins the pid, so the open names it.
+    let limited = unsafe { OpenProcess(rights, false, id.pid()) }.expect("open without PROCESS_TERMINATE");
+    // SAFETY: a fresh handle that nothing else owns.
+    let limited = unsafe { OwnedHandle::from_raw_handle(limited.0) };
+    let unread = windows::core::HRESULT::from_win32(ERROR_INVALID_HANDLE.0);
+    let kernel = std::sync::Arc::new(refusing_the_next_terminate().on_exit_begun(Err(unread)));
+    let process = super::WindowsProcess::for_uac(std::sync::Arc::clone(&kernel), limited, Some(id.pid()));
+    let result = kill(&process);
+    child.kill().expect("end the fixture");
+    child.wait().expect("reap the fixture");
+
+    assert!(kernel.all_rows_taken(), "the exit was read");
+    let Err(failed @ Error::Io(refused)) = &result else {
+        panic!("the kill was refused: {result:?}")
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused:?}");
+    assert_eq!(
+        crate::error::first_os_code(failed),
+        Some(ERROR_ACCESS_DENIED.0 as i32),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    let read = std::io::Error::from_raw_os_error(ERROR_INVALID_HANDLE.0 as i32).to_string();
+    assert!(
+        text.contains("whether the process's exit had begun could not be read") && text.contains(&read),
+        "{text}"
+    );
+}
+
 // The access rule =====
 
 /// The `Io` error of `ERROR_ACCESS_DENIED` that a refused look or kill carries.
