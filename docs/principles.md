@@ -189,9 +189,11 @@ finite trees stop early. The processes forked during the last pass may then be l
 error says so. A wait on an external event (an exit, a drain, a human) is not bounded work and stays
 forbidden where principle 2 forbids it.
 
-A teardown writes `cgroup.kill` once, and a failed write is final for it. A second write is a
-different teardown's (a `kill_tree()` or `send_kill_tree()`, then the drop). A root a drop gives up
-is still the handle's unreaped child: a zombie once it exits, since cosca starts no reaper
+A teardown writes `cgroup.kill` once, and a failed write is final for it. A second write follows
+only a failed one, which leaves the tree not killed: a later tree kill writes again. The one
+exception is an armed drop whose tree kill is refused for an elevation front: it leaves the leaf to
+its own teardown, which keeps the earlier failed answer and writes nothing. A root a drop gives up is
+still the handle's unreaped child: a zombie once it exits, since cosca starts no reaper
 (principle 1).
 
 A disarmed drop (`detach()`, `kill_on_drop(false)`, a `Command::status`, `output` or `read` of such a

@@ -8,6 +8,8 @@ new code follows this document, not the old shape.
 
 1. **One mechanism per concern.** A second copy of a mechanism, helper or seam is a defect, even
    when each copy is correct. Before adding one, find the existing one and extend it, or replace it.
+   At run time too, each decision, act and fact has one owner: nothing does the work again because
+   the first try might not have worked.
 2. **Where code branches on "which kind is this", an abstraction is missing.** The fix is a
    boundary that hides the kinds: a black box with operations and properties, which callers use
    without asking what it is. Elevation backends, containment mechanisms and per-OS process

@@ -247,10 +247,9 @@ pub fn kill_release_reap_all(pairs: Vec<(cosca::Child, TcpStream)>) {
     for child in &children {
         // A contained child by its group: a contained root reaped after a plain `kill` and then
         // dropped warns.
-        if child.containment().can_teardown() {
-            child.kill_tree().expect("kill_tree");
-        } else {
-            child.kill().expect("kill");
+        match child.kill_tree() {
+            Err(cosca::error::Error::Unsupported { .. }) => child.kill().expect("kill"),
+            killed => killed.expect("kill_tree"),
         }
     }
     drop(controls);
