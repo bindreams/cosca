@@ -4,7 +4,8 @@
 //! [`Error::Unsupported`], a transient one [`Error::Io`] prefixed `pidfd_open:`; the errno
 //! classification is documented once, on [`Error::Unsupported`]. [`open_verified_with`] keeps a
 //! failed pidfd call apart from the errors it has finished ([`OpenFailure`]), so each consumer builds
-//! its error from the call and its errno. No open logs: the caller that drops its error warns.
+//! its error from the call and its errno. A failed open logs nothing: the caller that drops its error
+//! warns. A read that [`open_pid_with`] makes again logs why at `debug`.
 //!
 //! The kernel floor, the per-syscall versions, and how a refused syscall is classified
 //! (`Unsupported` versus `Io`) are in the crate root's "Platform requirements". Without `openat2`
@@ -21,8 +22,8 @@ use rustix::process::{Pid, PidfdFlags};
 use crate::error::Error;
 use crate::identity::stat_parse::Task;
 use crate::identity::{
-    Existence, FailedCall, Kernel, Liveness, Numbering, Occupant, OfOpenedOutcome, Opened, ProcView, ProcessId, Proof,
-    RawPid, UnknownCause, ViewUnreadable,
+    log_read_again, Existence, FailedCall, HolderChange, Kernel, Liveness, Numbering, Occupant, OfOpenedOutcome,
+    Opened, ProcView, ProcessId, Proof, RawPid, UnknownCause, ViewUnreadable,
 };
 use crate::os_process::poll::{look_readable, PollFailure};
 use crate::os_process::{OpenFailure, OPEN_CONSEQUENCE};
@@ -84,19 +85,20 @@ pub(crate) fn open_pid_with(
     pid: RawPid,
 ) -> Result<Option<(ProcessId, rustix::fd::OwnedFd)>, OpenFailure> {
     loop {
-        if let Some(answer) = answer_of(pid, ProcessId::of_opened_with(kernel, pid)) {
-            return answer;
+        match answer_of(pid, ProcessId::of_opened_with(kernel, pid)) {
+            Ok(answer) => return answer,
+            Err(change) => log_read_again(pid, change),
         }
     }
 }
 
-/// What [`open_pid_with`] answers of `read`, one identity read of `pid`: `None` when the read saw the
+/// What [`open_pid_with`] answers of `read`, one identity read of `pid`: `Err` when the read saw the
 /// pid change holder ([`OfOpenedOutcome::Overtaken`]) and is made again.
 fn answer_of(
     pid: RawPid,
     read: OfOpenedOutcome<ProcessId>,
-) -> Option<Result<Option<(ProcessId, rustix::fd::OwnedFd)>, OpenFailure>> {
-    Some(match read {
+) -> Result<Result<Option<(ProcessId, rustix::fd::OwnedFd)>, OpenFailure>, HolderChange> {
+    Ok(match read {
         OfOpenedOutcome::Held { id, opened } => held(pid, opened).map(|fd| fd.map(|fd| (id, fd))),
         OfOpenedOutcome::Unopened { liveness } => leading_no_group(pid, liveness, rustix::io::Errno::INVAL)
             .map(|()| None)
@@ -106,7 +108,7 @@ fn answer_of(
             Some(call) => OpenFailure::Call(call),
             None => OpenFailure::Finished(crate::identity::unqueryable(&format!("pid {pid}"), cause)),
         }),
-        OfOpenedOutcome::Overtaken => return None,
+        OfOpenedOutcome::Overtaken(change) => return Err(change),
     })
 }
 

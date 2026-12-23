@@ -8,6 +8,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags};
 
 use super::kernel::{Kernel as _, PIDFD_THREAD};
+use super::HolderChange;
 use crate::error::Error;
 use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads, Task};
 use crate::identity::{ticks_host, FakeKernel, HostKernel, Key, Liveness, ProcessId, Resolved, UnknownCause};
@@ -151,20 +152,36 @@ fn each_on_its_own(
     ]
 }
 
+/// Since `mark`, `of_with` and `of_stat_with` each logged at `debug` that they read `PID` again
+/// because of `change`.
+fn assert_each_logged_reading_again(mark: usize, change: HolderChange) {
+    let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
+    assert_eq!(records.len(), 2, "{records:?}");
+    for (level, line) in &records {
+        assert_eq!(*level, log::Level::Debug, "{line}");
+        assert!(line.contains(&change.to_string()), "{line}");
+    }
+}
+
 /// The label of an id (a thread's or a leader's) is of the task whose `stat` its ticks are. A pid that
 /// the first open called one kind of task and the open after the `stat` read another changed hands
 /// between them, so that `stat` may be the other task's: the pid is read again from its open, and the
 /// id is of the second pair.
 ///
 /// Mutant: "the label of the open before the read is the id's, the open after is not made": the id
-/// is `ThreadTicks` for a leader's `stat` (and the reverse), after one read.
+/// is `ThreadTicks` for a leader's `stat` (and the reverse), after one read; a loop that drops what the
+/// read saw logs nothing.
 #[skuld::test]
 fn a_pid_whose_kind_changes_between_the_open_and_the_stat_read_is_read_again() {
+    crate::log_capture::install();
     for (before, after, expected) in [
         (Task::Thread, Task::GroupLeader, Key::Ticks(777)),
         (Task::GroupLeader, Task::Thread, Key::ThreadTicks(777)),
     ] {
-        for (name, kernel, got, _) in each_on_its_own(|| changing_kind_after_the_stat_read(before, after)) {
+        let mark = crate::log_capture::mark();
+        let reads = each_on_its_own(|| changing_kind_after_the_stat_read(before, after));
+        assert_each_logged_reading_again(mark, HolderChange::Kind);
+        for (name, kernel, got, _) in reads {
             match got {
                 Resolved::Found(id) => assert_eq!(id.key(), expected, "{before:?} then {after:?}, {name}"),
                 other => panic!("{before:?} then {after:?}, {name}: got {other:?}"),
@@ -191,10 +208,14 @@ fn replaced_during_the_first_stat_read() -> FakeKernel<'static> {
 /// A `stat` read that saw the pid change holder says nothing of who holds the pid now, so the pid is
 /// read again from its open, and the id is the new holder's.
 ///
-/// Mutant: `labelled_stat` answers a replaced holder as `Unknown`.
+/// Mutants: `labelled_stat` answers a replaced holder as `Unknown`; a loop drops what the read saw.
 #[skuld::test]
 fn a_pid_whose_holder_is_replaced_during_the_stat_read_is_read_again() {
-    for (name, kernel, got, _) in each_on_its_own(replaced_during_the_first_stat_read) {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let reads = each_on_its_own(replaced_during_the_first_stat_read);
+    assert_each_logged_reading_again(mark, HolderChange::StatReplaced);
+    for (name, kernel, got, _) in reads {
         match got {
             Resolved::Found(id) => assert_eq!(id.key(), Key::Ticks(778), "{name}"),
             other => panic!("{name}: got {other:?}"),

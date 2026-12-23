@@ -765,7 +765,7 @@ pub(crate) use backend::call_error;
 pub(crate) use backend::prove::{prove, Opened, Proof};
 
 #[cfg(target_os = "linux")]
-pub(crate) use backend::OfOpenedOutcome;
+pub(crate) use backend::{log_read_again, HolderChange, OfOpenedOutcome};
 
 #[cfg(target_os = "linux")]
 pub(crate) use backend::refusal::{FailedCall, Refusal};
@@ -1100,7 +1100,7 @@ impl ProcessId {
             OfOpenedOutcome::Unopened { liveness } => OfOpenedOutcome::Unopened { liveness },
             OfOpenedOutcome::Gone => OfOpenedOutcome::Gone,
             OfOpenedOutcome::Unknown(cause) => OfOpenedOutcome::Unknown(cause),
-            OfOpenedOutcome::Overtaken => OfOpenedOutcome::Overtaken,
+            OfOpenedOutcome::Overtaken(change) => OfOpenedOutcome::Overtaken(change),
         }
     }
 
