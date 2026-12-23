@@ -1202,9 +1202,9 @@ fn a_contained_child_with_no_id_is_killed_with_its_markers_holders() {
     let failure = super::leave_child_without_id(
         pid,
         no_id(),
-        true,
-        None,
-        prepared.marker_holders(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
         super::SpawnPolicy::SYNC,
     );
     let left = left_without_id(failure, pid, mark);
@@ -1238,9 +1238,9 @@ fn a_sweep_that_succeeds_without_the_child_among_its_holders_leaves_the_fate_run
     let failure = super::leave_child_without_id(
         pid,
         no_id(),
-        true,
-        None,
-        prepared.marker_holders(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
         super::SpawnPolicy::SYNC,
     );
     let left = left_without_id(failure, pid, mark);
@@ -1274,9 +1274,9 @@ fn a_failed_sweep_of_a_child_with_no_id_is_in_the_failures_cleanup() {
     let failure = super::leave_child_without_id(
         pid,
         no_id(),
-        true,
-        None,
-        prepared.marker_holders(),
+        super::Unidentified::MayHaveStarted {
+            holders: prepared.marker_holders(),
+        },
         super::SpawnPolicy::SYNC,
     );
     let left = left_without_id(failure, pid, mark);

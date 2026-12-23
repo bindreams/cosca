@@ -8,6 +8,15 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 use super::Part;
 
+/// What a [`MoveFailed`](super::MoveFailed)'s error calls the child.
+pub(super) const CHILD: &str = "held";
+
+/// What that error calls what the wait looks at for the child's exit.
+pub(super) const EXIT: &str = "pidfd";
+
+/// How that error says the kernel marked a message whose descriptor did not come.
+pub(super) const NO_DESCRIPTOR: &str = " (MSG_CTRUNC)";
+
 pub(super) const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
 
 /// A close-on-exec socket pair, this process's end first. It keeps message boundaries.

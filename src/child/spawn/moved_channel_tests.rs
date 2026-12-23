@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
-use super::{await_move, gate_pair, send_part, wake_set, ExitEdge, GateReader, MoveOutcome, Received};
+use super::{await_move, gate_pair, send_part, wake_set, ExitEdge, GateReader, MoveFailed, MoveOutcome, Received};
 use crate::child::spawn::fork_exec::{self, Failure, Progress, Status, StepFailure};
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::CloneKind;
@@ -184,7 +184,7 @@ fn a_failed_look_keeps_the_id_already_sent() {
     let mut reader = GateReader::new(gate.as_fd(), DATA.len());
     let outcome = await_move(&mut reader, &mut status, &mut FailingEdge);
     assert!(
-        matches!(&outcome, MoveOutcome::Unlooked(e) if e.raw_os_error() == Some(libc::EIO)),
+        matches!(&outcome, MoveOutcome::Failed(MoveFailed::Unlooked(e)) if e.raw_os_error() == Some(libc::EIO)),
         "{outcome:?}"
     );
     assert_eq!(reader.data(), &DATA[..ID]);
@@ -243,10 +243,118 @@ fn a_failed_block_keeps_the_id_sent_before_it() {
     // A panic may open files.
     limit(None);
     assert!(
-        matches!(&outcome, MoveOutcome::Unlooked(e) if e.raw_os_error() == Some(libc::EINVAL)),
+        matches!(&outcome, MoveOutcome::Failed(MoveFailed::Unlooked(e)) if e.raw_os_error() == Some(libc::EINVAL)),
         "{outcome:?}"
     );
     assert_eq!(reader.data(), &DATA[..ID]);
+}
+
+/// A child whose exit descriptor polls with an error: the write end of a pipe whose reader is gone reports
+/// `POLLERR` on Linux. Looked at once: a second look follows only a wait that took no notice of the error.
+#[cfg(target_os = "linux")]
+struct ErringEdge {
+    descriptor: io::PipeWriter,
+    looked: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ErringEdge {
+    fn new() -> ErringEdge {
+        let (reader, descriptor) = io::pipe().expect("a pipe");
+        drop(reader);
+        ErringEdge {
+            descriptor,
+            looked: false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ExitEdge for ErringEdge {
+    fn look(&mut self) -> io::Result<Exit<'_>> {
+        assert!(
+            !self.looked,
+            "the wait went on after its descriptor polled with an error"
+        );
+        self.looked = true;
+        Ok(Exit::Running(WaitFor::Readable(self.descriptor.as_fd())))
+    }
+}
+
+/// An error `poll` reports for the exit's descriptor ends the wait as a failed look does: `poll` answers it
+/// at once each time, so the wait would spin. Linux only: XNU answers `POLLHUP` for this descriptor.
+///
+/// Mutant: what `poll` reports of a descriptor is not read.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn an_exit_descriptor_that_polls_with_an_error_ends_the_wait_unlooked() {
+    let (gate, _peer) = gate();
+    let (mut status, _old_write) = status_channel();
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &mut ErringEdge::new());
+    assert!(
+        matches!(&outcome, MoveOutcome::Failed(MoveFailed::Unlooked(e)) if e.to_string().contains("POLLERR")),
+        "{outcome:?}"
+    );
+}
+
+/// A message that is there when the exit's descriptor polls with an error is still taken. It is sent as the
+/// wait blocks, after the round's read of the gate.
+///
+/// Mutants: the error ends the wait before the gate is read again; what `poll` reports is not read.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_message_there_when_the_exit_descriptor_errs_is_a_move() {
+    let (gate, peer) = gate();
+    let (moved, _moved_write) = io::pipe().expect("a pipe");
+    let (mut status, _old_write) = status_channel();
+    let _hook = crate::wait::block_probe::on_each_block(move |_| send_with(&peer, &moved, &DATA));
+
+    let mut reader = GateReader::new(gate.as_fd(), DATA.len());
+    let outcome = await_move(&mut reader, &mut status, &mut ErringEdge::new());
+    assert!(matches!(outcome, MoveOutcome::Moved), "{outcome:?}");
+    assert_eq!(reader.data(), DATA);
+}
+
+/// What each [`MoveFailed`] says of the platform's child, in the order of the test's rows.
+#[cfg(target_os = "linux")]
+const FAILURES_SAY: [&str; 4] = [
+    "the held child's status channel arrived without its descriptor (MSG_CTRUNC): this process is at \
+     RLIMIT_NOFILE, or a security module refused it",
+    "moving the held child's status channel above stdio",
+    "reading the held child's gate or status channel",
+    "looking at the held child's pidfd",
+];
+#[cfg(target_os = "macos")]
+const FAILURES_SAY: [&str; 4] = [
+    "the start-suspended child's status channel arrived without its descriptor: this process is at \
+     RLIMIT_NOFILE, or a security module refused it",
+    "moving the start-suspended child's status channel above stdio",
+    "reading the start-suspended child's gate or status channel",
+    "looking at the start-suspended child's exit",
+];
+
+/// Each way the wait for a move fails is an `Io` error that says what failed, with the errno if there is one.
+///
+/// Mutants: two failures share a text; the cause is dropped.
+#[skuld::test]
+fn each_failed_wait_for_a_move_says_what_failed() {
+    let os = io::Error::from_raw_os_error;
+    let rows = [
+        (MoveFailed::Truncated, None),
+        (MoveFailed::Unmovable(os(libc::EMFILE)), Some(libc::EMFILE)),
+        (MoveFailed::Unknown(os(libc::EBADF)), Some(libc::EBADF)),
+        (MoveFailed::Unlooked(os(libc::ENOMEM)), Some(libc::ENOMEM)),
+    ];
+    for ((failed, errno), says) in rows.into_iter().zip(FAILURES_SAY) {
+        let row = format!("{failed:?}");
+        let error = failed.error();
+        assert!(matches!(error, crate::error::Error::Io(_)), "{row}: {error:?}");
+        let said = crate::error::said(&error);
+        assert!(said.contains(says), "{row}: {said}");
+        assert_eq!(crate::error::first_os_code(&error), errno, "{row}: {error:?}");
+    }
 }
 
 /// A child that sent its channel in two parts and exited has moved: the second part is read before the exit

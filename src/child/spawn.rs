@@ -869,52 +869,62 @@ fn abandon_unadopted(
     let front = TrackedKind::of(elevation.as_ref()).front();
     let pid = child.id();
     let error = not_adopted.error;
-    match not_adopted.why {
-        Unadoptable::Late(unique) => late_child::abandon_late_child(child, unique, error, elevation, prepared, policy),
-        Unadoptable::DiedBeforeExec | Unadoptable::Unverified => {
-            let could_have_started = matches!(not_adopted.why, Unadoptable::Unverified);
-            // Dropping the `std` `Child` closes our pipe ends only.
-            drop(child);
-            leave_child_without_id(pid, error, could_have_started, front, None, policy)
+    let left = match (not_adopted.why, front) {
+        (Unadoptable::Late(unique), _) => {
+            return late_child::abandon_late_child(child, unique, error, elevation, prepared, policy);
         }
-    }
+        (Unadoptable::DiedBeforeExec, _) => Unidentified::NeverStarted,
+        (Unadoptable::Unverified, Some(front)) => Unidentified::BehindFront(front),
+        (Unadoptable::Unverified, None) => Unidentified::MayHaveStarted { holders: None },
+    };
+    // Dropping the `std` `Child` closes our pipe ends only.
+    drop(child);
+    leave_child_without_id(pid, error, left, policy)
 }
 
-/// macOS: gives up the child `pid`, which has no unique id (its report is not one, or never came), so
-/// nothing shows its pid still names it and no `MacosChild` can be built: it is not signalled or waited
-/// on by pid, and is left unreaped. `holders` is its marker's tree ([`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)),
-/// swept once and waited for, with `policy`'s threshold for the wait's warn; never one of a `front`
-/// or of a child that cannot have started. One warn, said last, names the pid and what the sweep did.
+/// macOS: what is known of a child that [`leave_child_without_id`] gives up.
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made once, at the end of a failed spawn, and never stored"
+)]
+enum Unidentified {
+    /// Its program did not start.
+    NeverStarted,
+    /// It is this elevation front, which is sent nothing, and may have started its program.
+    BehindFront(crate::elevation::front::Front),
+    /// It may have started its program. `holders` is its marker's tree
+    /// ([`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)), if one is to be swept.
+    MayHaveStarted { holders: Option<crate::containment::Tree> },
+}
+
+/// macOS: gives up the child `pid`, whose unique id never reached this process (its report is not one, or
+/// never came), so nothing shows its pid still names it and no `MacosChild` can be built: it is not
+/// signalled or waited on by pid, and is left unreaped. The holders `left` names are swept once and waited
+/// for, with `policy`'s threshold for the wait's warn. One warn, said last, names the pid and what the
+/// sweep did.
 ///
-/// A child that cannot have started fails the spawn `NotStarted` with `error`. Any other may have
-/// started, and its fate is `Killed` only when the sweep's kill and wait succeeded with the child
+/// A child that never started its program fails the spawn `NotStarted` with `error`. Any other may have
+/// started it, and its fate is `Killed` only when the sweep's kill and wait succeeded with the child
 /// among the holders it reached; a failure of either is in the failure's `cleanup`.
 #[cfg(target_os = "macos")]
-fn leave_child_without_id(
-    pid: u32,
-    error: Error,
-    could_have_started: bool,
-    front: Option<crate::elevation::front::Front>,
-    holders: Option<crate::containment::Tree>,
-    policy: SpawnPolicy,
-) -> SpawnFailure {
-    debug_assert!(
-        holders.is_none() || (front.is_none() && could_have_started),
-        "the marker of a front, or of a child that cannot have started, is not swept"
-    );
+fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: SpawnPolicy) -> SpawnFailure {
+    let (front, holders) = match left {
+        Unidentified::NeverStarted => {
+            log::warn!(
+                "child {pid} died before exec; nothing is signalled or waited on by pid, so its status is not \
+                 collected"
+            );
+            return SpawnFailure::NotStarted(error);
+        }
+        Unidentified::BehindFront(front) => (Some(front), None),
+        Unidentified::MayHaveStarted { holders } => (None, holders),
+    };
     #[cfg(test)]
-    if could_have_started {
-        fault::capture(ProcessId::of(pid));
-    }
+    fault::capture(ProcessId::of(pid));
     let swept = holders
         .as_ref()
         .map(|holders| sweep_marker_holders(holders, pid, policy, || ()));
-    if !could_have_started {
-        log::warn!(
-            "child {pid} died before exec; nothing is signalled or waited on by pid, so its status is not collected"
-        );
-        return SpawnFailure::NotStarted(error);
-    }
     let (fate, tree, left) = match swept {
         None => (
             ChildFate::Running { id: None },
@@ -948,8 +958,9 @@ fn leave_child_without_id(
         }
     };
     log::warn!(
-        "child {pid} cannot be shown to be ours (its identity could not be read); leaving it unreaped, with \
-         nothing signalled or waited on by pid{tree}"
+        "child {pid} cannot be shown to be ours: its unique id never reached this process ({}); leaving it \
+         unreaped, with nothing signalled or waited on by pid{tree}",
+        crate::error::Report(&error)
     );
     SpawnFailure::started(error, fate, None)
         .with_detail(FrontFate::LeftUnreaped.detail(front, Some(pid)))

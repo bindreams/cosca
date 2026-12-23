@@ -26,14 +26,14 @@ use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{
-    await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveOutcome,
+    await_move, gate_pair, send_part, ArmedEdge, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
 };
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::unique_report::refused_error;
 use crate::child::spawn::{
     leave_child_without_id, note_group_left_running, sweep_marker_holders, Diagnosis, MarkerSweep, SpawnFailure,
-    SpawnLockGuard,
+    SpawnLockGuard, Unidentified,
 };
 use crate::containment::Prepared;
 use crate::error::{io_context, Error, Failures};
@@ -202,21 +202,21 @@ pub(in crate::child::spawn) fn start_suspended_via(
         Ok(armed) => armed,
         // A broken contract of `arm`, which has asserted.
         Err(e) => {
-            return Err(leave_child_without_id(
-                pid,
-                e,
-                true,
-                None,
-                prepared.marker_holders(),
-                policy,
-            ))
+            let left = Unidentified::MayHaveStarted {
+                holders: prepared.marker_holders(),
+            };
+            return Err(leave_child_without_id(pid, e, left, policy));
         }
     };
     let mut reader = GateReader::new(gate.as_fd(), MESSAGE_LEN);
     let outcome = await_move(&mut reader, &mut status, &mut ArmedEdge { armed: &armed, own });
     debug_assert!(status.reported().is_none(), "no macOS step writes a report");
     let unique = reader.data().first_chunk().copied().map(u64::from_ne_bytes);
-    let (could_have_started, error) = match (outcome, unique) {
+    debug_assert!(
+        unique.is_some() || !matches!(outcome, MoveOutcome::Moved | MoveOutcome::Failed(MoveFailed::Truncated)),
+        "the child's id comes before its channel"
+    );
+    let why = match (outcome, unique) {
         (MoveOutcome::Moved, Some(unique)) => {
             let owned = adopt(armed, unique);
             return match crate::os_process::drive::run_until_done(&mut ExecWait::new(status, pid)) {
@@ -245,33 +245,20 @@ pub(in crate::child::spawn) fn start_suspended_via(
                 let owned = adopt(armed, unique);
                 return Err(not_started(owned, cause, policy));
             }
-            (false, cause)
+            return Err(leave_child_without_id(pid, cause, Unidentified::NeverStarted, policy));
         }
-        (outcome, Some(unique)) => {
+        (MoveOutcome::Failed(why), Some(unique)) => {
             let owned = adopt(armed, unique);
-            return Err(swept_and_torn_down(owned, pid, cause(outcome), prepared, policy));
+            return Err(swept_and_torn_down(owned, pid, why.error(), prepared, policy));
         }
-        (outcome, None) => {
-            debug_assert!(
-                !matches!(outcome, MoveOutcome::Moved | MoveOutcome::Truncated),
-                "the child's id comes before {outcome:?}"
-            );
-            (true, cause(outcome))
-        }
+        (MoveOutcome::Failed(why), None) => why,
+        // Asserted above.
+        (MoveOutcome::Moved, None) => MoveFailed::Unknown(io::Error::other("it came without the child's unique id")),
     };
-    let holders = if could_have_started {
-        prepared.marker_holders()
-    } else {
-        None
+    let left = Unidentified::MayHaveStarted {
+        holders: prepared.marker_holders(),
     };
-    Err(leave_child_without_id(
-        pid,
-        error,
-        could_have_started,
-        None,
-        holders,
-        policy,
-    ))
+    Err(leave_child_without_id(pid, why.error(), left, policy))
 }
 
 /// The box of the child `armed` watches, whose unique id is `unique`.
@@ -306,41 +293,15 @@ fn swept_and_torn_down(
     may_have_started(cause, Failures::collect(swept), torn_down)
 }
 
-/// The error of the child `pid`, which ended before its move, from what its channel says (`progress`).
-fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
+/// The error of the child `pid`, which ended before its move, from what its channel says (`progress`). A
+/// channel that cannot be read may hold why it ended, so the read's failure is the error.
+pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
     match progress {
         Ok(Progress::Failed(failure)) => failed(pid, failure, NoContext),
-        _ => died_before_exec(pid),
+        Ok(_) => died_before_exec(pid),
+        Err(e) => MoveFailed::Unknown(e).error(),
     }
 }
-
-/// Why a child whose move could not be seen through is not known to have started: the failure `outcome`
-/// names.
-fn cause(outcome: MoveOutcome) -> Error {
-    Error::Io(match outcome {
-        MoveOutcome::Truncated => io::Error::other(TRUNCATED),
-        MoveOutcome::Unmovable(e) => io_context(UNMOVABLE, e),
-        MoveOutcome::Unknown(e) => io_context(UNREADABLE, e),
-        MoveOutcome::Unlooked(e) => io_context(UNLOOKED, e),
-        MoveOutcome::Moved | MoveOutcome::Settled | MoveOutcome::ExitedUnmoved => {
-            debug_assert!(false, "{outcome:?} is no failure of the move");
-            io::Error::other(UNREADABLE)
-        }
-    })
-}
-
-/// Why a child whose gate message came without its descriptor ([`MoveOutcome::Truncated`]) failed the spawn.
-pub(super) const TRUNCATED: &str = "the start-suspended child's status channel arrived without its descriptor: this \
-                                    process is at RLIMIT_NOFILE, or a security module refused it";
-
-/// What failed for a child whose channel could not be moved above stdio ([`MoveOutcome::Unmovable`]).
-pub(super) const UNMOVABLE: &str = "moving the start-suspended child's status channel above stdio";
-
-/// What failed for a child whose gate or channel could not be read ([`MoveOutcome::Unknown`]).
-pub(super) const UNREADABLE: &str = "reading the start-suspended child's gate or status channel";
-
-/// What failed for a child whose exit could not be looked at ([`MoveOutcome::Unlooked`]).
-pub(super) const UNLOOKED: &str = "looking at the start-suspended child's exit";
 
 /// What failed for a child whose moved channel turned unreadable ([`Execed::Garbled`]).
 pub(super) const GARBLED: &str = "reading the start-suspended child's moved status channel";

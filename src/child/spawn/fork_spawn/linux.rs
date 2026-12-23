@@ -363,20 +363,6 @@ pub(super) enum Verdict {
     NotStarted(Error),
 }
 
-/// Why a held child whose gate message came without its descriptor ([`MoveOutcome::Truncated`]) did not
-/// start.
-pub(super) const TRUNCATED: &str = "the held child's status channel arrived without its descriptor (MSG_CTRUNC): \
-                                    this process is at RLIMIT_NOFILE, or a security module refused it";
-
-/// What failed for a held child whose channel could not be moved above stdio ([`MoveOutcome::Unmovable`]).
-pub(super) const UNMOVABLE: &str = "moving the held child's status channel above stdio";
-
-/// What failed for a held child whose gate or channel could not be read ([`MoveOutcome::Unknown`]).
-pub(super) const UNREADABLE: &str = "reading the held child's gate or status channel";
-
-/// What failed for a held child whose pidfd could not be looked at ([`MoveOutcome::Unlooked`]).
-pub(super) const UNLOOKED: &str = "looking at the held child's pidfd";
-
 /// What failed for a child whose pidfd could not be moved above stdio.
 pub(super) const UNMOVABLE_PIDFD: &str = "moving the child's pidfd above stdio";
 
@@ -420,10 +406,7 @@ pub(super) fn verdict(
                 died_before_exec(pid)
             }
         }),
-        Some(MoveOutcome::Truncated) => Verdict::NotStarted(Error::Io(io::Error::other(TRUNCATED))),
-        Some(MoveOutcome::Unmovable(e)) => Verdict::NotStarted(Error::Io(io_context(UNMOVABLE, e))),
-        Some(MoveOutcome::Unknown(e)) => Verdict::NotStarted(Error::Io(io_context(UNREADABLE, e))),
-        Some(MoveOutcome::Unlooked(e)) => Verdict::NotStarted(Error::Io(io_context(UNLOOKED, e))),
+        Some(MoveOutcome::Failed(why)) => Verdict::NotStarted(why.error()),
     }
 }
 

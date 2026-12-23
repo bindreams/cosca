@@ -1131,9 +1131,9 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
     use std::io;
 
     use super::fork_exec::{Failure, Progress};
-    use super::platform::{verdict, Verdict, TRUNCATED, UNLOOKED, UNMOVABLE, UNREADABLE};
+    use super::platform::{verdict, Verdict};
     use super::DIED_BEFORE_EXEC;
-    use crate::child::spawn::moved_channel::MoveOutcome;
+    use crate::child::spawn::moved_channel::{MoveFailed, MoveOutcome};
     use crate::error::{first_os_code, Report};
 
     const PID: u32 = 4_000_001;
@@ -1143,10 +1143,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Holding,
         Settled,
         ExitedUnmoved,
-        Truncated,
-        Unmovable,
-        Unknown,
-        Unlooked,
+        Failed,
     }
     impl Wait {
         fn outcome(self) -> Option<MoveOutcome> {
@@ -1155,10 +1152,9 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
                 Wait::Holding => Some(MoveOutcome::Moved),
                 Wait::Settled => Some(MoveOutcome::Settled),
                 Wait::ExitedUnmoved => Some(MoveOutcome::ExitedUnmoved),
-                Wait::Truncated => Some(MoveOutcome::Truncated),
-                Wait::Unmovable => Some(MoveOutcome::Unmovable(io::Error::from_raw_os_error(libc::EMFILE))),
-                Wait::Unknown => Some(MoveOutcome::Unknown(io::Error::from_raw_os_error(libc::EBADF))),
-                Wait::Unlooked => Some(MoveOutcome::Unlooked(io::Error::from_raw_os_error(libc::ENOMEM))),
+                Wait::Failed => Some(MoveOutcome::Failed(MoveFailed::Unknown(io::Error::from_raw_os_error(
+                    libc::EBADF,
+                )))),
             }
         }
     }
@@ -1190,10 +1186,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         NotStarted(&'static str, Option<i32>),
     }
     let expected = |held: Wait, channel: Channel, refused: bool| match held {
-        Wait::Truncated => Expected::NotStarted(TRUNCATED, None),
-        Wait::Unmovable => Expected::NotStarted(UNMOVABLE, Some(libc::EMFILE)),
-        Wait::Unknown => Expected::NotStarted(UNREADABLE, Some(libc::EBADF)),
-        Wait::Unlooked => Expected::NotStarted(UNLOOKED, Some(libc::ENOMEM)),
+        Wait::Failed => Expected::NotStarted("reading the held child's gate or status channel", Some(libc::EBADF)),
         Wait::ExitedUnmoved => match channel {
             Channel::Failed => Expected::NotStarted("", Some(libc::ENOENT)),
             _ => Expected::NotStarted(DIED_BEFORE_EXEC, None),
@@ -1212,10 +1205,7 @@ fn the_verdict_of_a_spawn_is_what_its_wait_and_channel_show() {
         Wait::Holding,
         Wait::Settled,
         Wait::ExitedUnmoved,
-        Wait::Truncated,
-        Wait::Unmovable,
-        Wait::Unknown,
-        Wait::Unlooked,
+        Wait::Failed,
     ];
     let channels = [
         Channel::Pending,
@@ -1425,7 +1415,10 @@ fn a_held_spawn_whose_gate_cannot_be_read_fails_not_started_and_leaves_no_child(
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::platform::UNREADABLE), "{said}");
+    assert!(
+        said.contains("reading the held child's gate or status channel"),
+        "{said}"
+    );
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     assert_cloned_child_reaped();
 }
@@ -1617,7 +1610,7 @@ fn a_held_spawn_that_cannot_look_at_its_pidfd_fails_not_started_and_never_runs_t
         Err(failure) => failure.expect_not_started_with_child(),
     };
     let said = crate::error::Report(&cause).to_string();
-    assert!(said.contains(super::platform::UNLOOKED), "{said}");
+    assert!(said.contains("looking at the held child's pidfd"), "{said}");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EPERM), "{cause:?}");
     reap_cloned_child();
     assert!(!marker.exists(), "the program never ran");

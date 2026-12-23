@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use super::failed;
-use super::platform::{own_id, start_suspended_via, NoContext, StartCall, Started};
-use crate::child::spawn::fork_exec::{Failure, StepFailure};
+use super::platform::{ended, own_id, start_suspended_via, NoContext, StartCall, Started};
+use crate::child::spawn::fork_exec::{Failure, Progress, StepFailure};
 use crate::child::spawn::identity_macos_tests::{is_reaped, reap_by_pid};
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::moved_channel::send_part;
@@ -584,6 +584,30 @@ fn every_start_call_is_found_by_its_kind() {
     }
 }
 
+/// The error of a child that ended before its move is what its channel says: its failure record, no record, or
+/// that the channel, which may hold one, could not be read.
+///
+/// Mutant: a channel that cannot be read is taken for one with no record.
+#[skuld::test]
+fn a_child_that_ended_before_its_move_fails_with_what_its_channel_says() {
+    let pid = 1;
+    let failed = ended(pid, Ok(Progress::Failed(Failure::Exec(libc::ENOENT))));
+    assert_eq!(crate::error::first_os_code(&failed), Some(libc::ENOENT), "{failed:?}");
+    let silent = crate::error::said(&ended(pid, Ok(Progress::Pending)));
+    assert!(silent.contains(super::DIED_BEFORE_EXEC), "{silent}");
+    let unreadable = ended(pid, Err(std::io::Error::from_raw_os_error(libc::EIO)));
+    assert_eq!(
+        crate::error::first_os_code(&unreadable),
+        Some(libc::EIO),
+        "{unreadable:?}"
+    );
+    let said = crate::error::said(&unreadable);
+    assert!(
+        said.contains("reading the start-suspended child's gate or status channel"),
+        "{said}"
+    );
+}
+
 /// A fork the kernel refuses fails the start as not started, with the fork's errno: there is no child.
 ///
 /// Mutant: a refused fork taken as may-have-started.
@@ -800,7 +824,9 @@ fn a_contained_start_with_no_id_leaves_no_live_child() {
 }
 
 /// An uncontained start whose gate cannot be read gets no id, so its child is left as it is, with one warn
-/// that names it and says nothing was sent to it by pid.
+/// that names it and says why it has no id and that nothing was sent to it by pid.
+///
+/// Mutant: the warn drops the error.
 #[skuld::test]
 fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     crate::log_capture::install();
@@ -818,11 +844,13 @@ fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
     let warns = crate::log_capture::warns_since(mark, &format!("child {pid}"));
     assert_eq!(warns.len(), 1, "{warns:?}");
-    assert!(
-        warns[0].contains("nothing signalled or waited on by pid"),
-        "{}",
-        warns[0]
-    );
+    for says in [
+        "its unique id never reached this process",
+        "reading the start-suspended child's gate or status channel",
+        "nothing signalled or waited on by pid",
+    ] {
+        assert!(warns[0].contains(says), "{says}: {}", warns[0]);
+    }
     // SAFETY: the test's own unreaped child.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
     reap_by_pid(pid);

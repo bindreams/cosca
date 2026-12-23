@@ -13,6 +13,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
@@ -20,7 +21,9 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFl
 
 use super::fork_exec::{Progress, Status};
 use crate::above_stdio::{above_stdio, above_stdio_keeping, FIRST_ABOVE_STDIO};
+use crate::error::{io_context, Error};
 use crate::os_process::drive::{Control, Ended, Looked, Next};
+use crate::os_process::poll::readable;
 use crate::os_process::{Exit, WaitFor};
 
 #[cfg(target_os = "linux")]
@@ -205,6 +208,13 @@ pub(crate) enum MoveOutcome {
     /// The child exited, and neither a message nor the channel's end came: another process holds the
     /// channel's write end. The program did not start.
     ExitedUnmoved,
+    /// The wait could not be seen through. The child may go on.
+    Failed(MoveFailed),
+}
+
+/// Why a child's move could not be seen through.
+#[derive(Debug)]
+pub(crate) enum MoveFailed {
     /// The gate's message came without its descriptor (this process is at `RLIMIT_NOFILE`, or a security
     /// module refused it). The child has moved its channel and goes on.
     Truncated,
@@ -214,9 +224,26 @@ pub(crate) enum MoveOutcome {
     /// The gate or the channel could not be read, with this error. The child may have moved its channel,
     /// or have ended.
     Unknown(io::Error),
-    /// A look at the child's exit failed with this error. The child may have moved its channel, or have
-    /// ended.
+    /// A look at the child's exit failed with this error, or the `poll` that waits for it, the channel and
+    /// the gate did. The child may have moved its channel, or have ended.
     Unlooked(io::Error),
+}
+
+impl MoveFailed {
+    /// The spawn's error for this failure.
+    pub(crate) fn error(self) -> Error {
+        use platform::{CHILD, EXIT, NO_DESCRIPTOR};
+
+        Error::Io(match self {
+            MoveFailed::Truncated => io::Error::other(format!(
+                "the {CHILD} child's status channel arrived without its descriptor{NO_DESCRIPTOR}: this process is \
+                 at RLIMIT_NOFILE, or a security module refused it"
+            )),
+            MoveFailed::Unmovable(e) => io_context(format!("moving the {CHILD} child's status channel above stdio"), e),
+            MoveFailed::Unknown(e) => io_context(format!("reading the {CHILD} child's gate or status channel"), e),
+            MoveFailed::Unlooked(e) => io_context(format!("looking at the {CHILD} child's {EXIT}"), e),
+        })
+    }
 }
 
 /// Waits, with no timeout, until the child whose exit is `child` has moved its channel, or shows it never
@@ -237,7 +264,7 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
     );
     let mut gate_open = true;
     let mut control = Control::new();
-    // A block that failed: the next round's look.
+    // A block that failed, or that an error of a descriptor ended: the next round's look.
     let mut failed_block = None;
     loop {
         control.before_look(None);
@@ -258,26 +285,26 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
                 return match above_stdio_keeping(read) {
                     Ok(read) => match status.move_to(read) {
                         Ok(()) => MoveOutcome::Moved,
-                        Err(e) => MoveOutcome::Unknown(e),
+                        Err(e) => MoveOutcome::Failed(MoveFailed::Unknown(e)),
                     },
-                    Err((e, _)) => MoveOutcome::Unmovable(e),
+                    Err((e, _)) => MoveOutcome::Failed(MoveFailed::Unmovable(e)),
                 };
             }
-            Ok(Received::Truncated) => return MoveOutcome::Truncated,
+            Ok(Received::Truncated) => return MoveOutcome::Failed(MoveFailed::Truncated),
             // The rest may be there too, and nothing else read above may settle the wait before it is read.
             Ok(Received::Nothing) if gate.arrived > arrived => continue,
             Ok(Received::Nothing) => {}
             // Every copy of the child's end is closed: its end stays readable, so it is not polled again.
             Ok(Received::End) => gate_open = false,
-            Err(e) => return MoveOutcome::Unknown(e),
+            Err(e) => return MoveOutcome::Failed(MoveFailed::Unknown(e)),
         }
         let progress = match progress {
             Ok(progress) => progress,
-            Err(e) => return MoveOutcome::Unknown(e),
+            Err(e) => return MoveOutcome::Failed(MoveFailed::Unknown(e)),
         };
         let exit = match exit {
             Ok(exit) => exit,
-            Err(e) => return MoveOutcome::Unlooked(e),
+            Err(e) => return MoveOutcome::Failed(MoveFailed::Unlooked(e)),
         };
         if let Progress::Ended { .. } = progress {
             return MoveOutcome::Settled;
@@ -297,13 +324,18 @@ pub(crate) fn await_move(gate: &mut GateReader<'_>, status: &mut Status, child: 
             next => unreachable!("{next:?} answers an unbounded wait that is not done"),
         };
         let gate = gate_open.then(|| gate.as_fd());
-        if let Err(e) = crate::wait::poll_within(&mut wake_set(exit, status.as_fd(), gate), pause) {
-            failed_block = Some(e.into());
-        }
+        failed_block = block(&mut wake_set(exit, status.as_fd(), gate), pause).err();
         if pause.is_none() {
             control.waited(Ended::NotReleased);
         }
     }
+}
+
+/// One block of [`await_move`] on `set`, for up to `pause`. An error a descriptor reports is the block's: the
+/// `poll` answers it at once each time, so a wait that went on would spin.
+fn block(set: &mut [PollFd<'_>], pause: Option<Duration>) -> io::Result<()> {
+    crate::wait::poll_within(set, pause)?;
+    set.iter().try_for_each(|polled| readable(polled.revents()))
 }
 
 /// What [`await_move`] blocks on: the child's exit, if it has a descriptor to wait on, the channel, and the

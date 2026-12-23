@@ -26,6 +26,15 @@ impl<K: Kernel + Send> ExitEdge for ArmedEdge<'_, K> {
     }
 }
 
+/// What a [`MoveFailed`](super::MoveFailed)'s error calls the child.
+pub(super) const CHILD: &str = "start-suspended";
+
+/// What that error calls what the wait looks at for the child's exit.
+pub(super) const EXIT: &str = "exit";
+
+/// How that error says the kernel marked a message whose descriptor did not come: it need not (see [`receive`]).
+pub(super) const NO_DESCRIPTOR: &str = "";
+
 /// None: the socket carries `SO_NOSIGPIPE`.
 pub(super) const SEND_FLAGS: SendFlags = SendFlags::empty();
 

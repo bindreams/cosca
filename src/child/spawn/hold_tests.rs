@@ -15,7 +15,9 @@ use crate::child::spawn::fork_exec::{
     spawn, CloneOptions, Failure, Handlers, Progress, Reporter, Spawned, StepFailure,
 };
 use crate::child::spawn::fork_spawn::{self, hold_kind, KIND_STEP, STEP_EXIT};
-use crate::child::spawn::moved_channel::{await_move, gate_pair, wake_set, ExecWait, Execed, GateReader, MoveOutcome};
+use crate::child::spawn::moved_channel::{
+    await_move, gate_pair, wake_set, ExecWait, Execed, GateReader, MoveFailed, MoveOutcome,
+};
 use crate::child::spawn::program::Program;
 use crate::child::spawn::spawn_lock;
 use crate::child::suspended::{exec_outcome, platform, ResumeFailure};
@@ -496,7 +498,10 @@ fn a_full_descriptor_table_at_the_gate_message_is_truncated() {
     let restore = crate::test_child::exhaust_fds(&done);
     let outcome = held(&gate, &mut spawned);
     drop(restore);
-    assert!(matches!(outcome, MoveOutcome::Truncated), "{outcome:?}");
+    assert!(
+        matches!(outcome, MoveOutcome::Failed(MoveFailed::Truncated)),
+        "{outcome:?}"
+    );
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
     assert!(!marker.exists(), "the program ran");
@@ -858,7 +863,10 @@ fn a_channel_with_no_number_above_stdio_is_unmovable() {
     let outcome = held(&gate, &mut spawned);
     drop(limit);
     drop(stdio);
-    assert!(matches!(outcome, MoveOutcome::Unmovable(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, MoveOutcome::Failed(MoveFailed::Unmovable(_))),
+        "{outcome:?}"
+    );
     drop(gate);
     assert_eq!(exit_status(&spawned.child), STEP_EXIT);
     assert!(!marker.exists(), "the program ran");

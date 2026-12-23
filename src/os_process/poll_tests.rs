@@ -2,7 +2,9 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::time::Duration;
 
-use super::{is_readable, poll_readable};
+use rustix::event::PollFlags;
+
+use super::{is_readable, poll_readable, readable};
 
 #[skuld::test]
 fn is_readable_follows_the_descriptor() {
@@ -19,6 +21,28 @@ fn poll_readable_returns_when_the_descriptor_is_readable() {
     let (rx, mut tx) = std::io::pipe().unwrap();
     tx.write_all(&[1]).unwrap();
     assert!(poll_readable(rx.as_fd(), None).unwrap());
+}
+
+/// `POLLERR` and `POLLNVAL` are errors, also beside a readable end, and so is a `POLLNVAL` the OS answers for a
+/// descriptor that is open: it does not panic. Any other answer, no event among them, is none.
+///
+/// Mutant: `POLLNVAL` is a debug assertion.
+#[skuld::test]
+fn only_pollerr_and_pollnval_are_errors() {
+    for fine in [
+        PollFlags::empty(),
+        PollFlags::IN,
+        PollFlags::HUP,
+        PollFlags::IN | PollFlags::HUP,
+    ] {
+        assert!(readable(fine).is_ok(), "{fine:?}");
+    }
+    for (flag, says) in [(PollFlags::ERR, "POLLERR"), (PollFlags::NVAL, "POLLNVAL")] {
+        for revents in [flag, flag | PollFlags::IN] {
+            let error = readable(revents).expect_err("an error");
+            assert!(error.to_string().contains(says), "{revents:?}: {error}");
+        }
+    }
 }
 
 /// A wait that is really armed is a block: the probe sees it.
