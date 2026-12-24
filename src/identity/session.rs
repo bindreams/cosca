@@ -40,9 +40,10 @@ pub(super) const SESSION_VERSION: u32 = 4;
 /// registry or disk was rolled back can have the same. An id of the other boot is then admitted, and names a
 /// process here only if one has both its pid and its creation time, which Windows gives in units of 100 ns.
 ///
-/// With the `serde` feature a `Session` is `Serialize` and `Deserialize`, for self-describing formats such as
-/// JSON. A field its platform does not have is written as none, `null` in JSON: leaving it out would shift
-/// the later ones in a format that writes no field names.
+/// With the `serde` feature a `Session` is `Serialize` and `Deserialize`, for formats that have field names and a
+/// none value, as JSON and RON do. A field its platform does not have is written as none. XML has no none value, and
+/// does not read it back. Compact MessagePack has no field names: it reads back a session of this release, but one of
+/// a later release can be a decode error there instead of [`UnknownVersion`](SessionErrorKind::UnknownVersion).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Session {
