@@ -872,13 +872,32 @@ fn resend_answer(errno: Option<i32>) -> super::Reached {
     reached
 }
 
-/// The send's answer is the member's: delivered, or already gone (`ESRCH`), reached it; `EPERM` is a
-/// confirmed refusal; any other errno says nothing about the member. Mutants: "`EPERM` is
-/// `Unknown`", "another errno is `No`", "`Gone` is `Unknown`".
+/// The send's answer is the member's: delivered, or already gone, reached it; `EPERM` is a confirmed
+/// refusal; any other errno says nothing about the member. `ESRCH` through a Linux pidfd is a gone
+/// member; through a macOS token, from a member that still holds its pid, it is an exit that has begun,
+/// which the kill waits for. Mutants: "`EPERM` is `Unknown`", "another errno is `No`", "`Gone` is
+/// `Unknown`", "a begun exit is `Yes`".
 #[skuld::test]
 fn a_resends_answer_is_the_members_reached() {
     assert!(matches!(resend_answer(None), super::Reached::Killed), "delivered");
+    #[cfg(target_os = "linux")]
     assert!(matches!(resend_answer(Some(libc::ESRCH)), super::Reached::Yes), "gone");
+    #[cfg(target_os = "macos")]
+    assert!(
+        matches!(resend_answer(Some(libc::ESRCH)), super::Reached::Killed),
+        "exit begun"
+    );
+    assert!(
+        matches!(super::resent(1, Ok(crate::signal::Sent::Gone)), super::Reached::Yes),
+        "gone"
+    );
+    assert!(
+        matches!(
+            super::resent(1, Ok(crate::signal::Sent::Exited)),
+            super::Reached::Killed
+        ),
+        "exited, not reaped"
+    );
     // A refusal and an anomalous answer keep the error the send answered.
     assert!(
         matches!(resend_answer(Some(libc::EPERM)), super::Reached::No(ref why) if first_os_code(why) == Some(libc::EPERM)),

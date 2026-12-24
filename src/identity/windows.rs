@@ -84,10 +84,11 @@ pub(crate) fn open_classified(pid: RawPid, mask: PROCESS_ACCESS_RIGHTS) -> Opene
 }
 
 /// `OpenProcess` for `PROCESS_QUERY_LIMITED_INFORMATION` plus as many of `optional` as the process
-/// grants, and the rights granted. Tries every subset of `optional`, the largest first and, among
-/// equals, the earlier rights first, down to the query right alone. A right is dropped only when its
-/// open fails with `ERROR_ACCESS_DENIED`; `Gone` and any other failure end the search. A final
-/// denial is [`Opened::Denied`] of the query-only attempt. The caller closes the handle.
+/// grants, and the rights the handle holds ([`handle_rights`]; none without a handle). Tries every
+/// subset of `optional`, the largest first and, among equals, the earlier rights first, down to the
+/// query right alone. A right is dropped only when its open fails with `ERROR_ACCESS_DENIED`; `Gone`
+/// and any other failure end the search. A final denial is [`Opened::Denied`] of the query-only
+/// attempt. The caller closes the handle.
 pub(crate) fn open_dropping_refused(
     pid: RawPid,
     optional: &[PROCESS_ACCESS_RIGHTS],
@@ -103,12 +104,15 @@ pub(crate) fn open_dropping_refused(
             .filter(|(i, _)| subset >> i & 1 == 1)
             .fold(PROCESS_QUERY_LIMITED_INFORMATION, |rights, (_, right)| rights | *right);
         match open_classified(pid, rights) {
-            Opened::Denied(e) if is_access_denied(&e) => denied = Some((e, rights)),
-            opened => return (opened, rights),
+            Opened::Denied(e) if is_access_denied(&e) => denied = Some(e),
+            Opened::Found(handle) => {
+                return (Opened::Found(handle), handle_rights(handle, rights));
+            }
+            opened => return (opened, PROCESS_ACCESS_RIGHTS::default()),
         }
     }
-    let (e, rights) = denied.expect("the empty subset is always tried");
-    (Opened::Denied(e), rights)
+    let e = denied.expect("the empty subset is always tried");
+    (Opened::Denied(e), PROCESS_ACCESS_RIGHTS::default())
 }
 
 pub(crate) fn close(handle: HANDLE) {
@@ -125,8 +129,7 @@ pub(crate) fn close(handle: HANDLE) {
 pub(crate) enum Termination {
     /// `TerminateProcess` accepted the request.
     Terminated,
-    /// `TerminateProcess` refused because the process is exiting or has exited: a termination under
-    /// way, not a completed one.
+    /// `TerminateProcess` refused because the process is exiting or has exited.
     Exited,
     /// `TerminateProcess` failed, or refused a handle that is not shown to be of an exited process.
     Failed(windows::core::Error),
@@ -138,8 +141,8 @@ pub(crate) fn is_access_denied(e: &windows::core::Error) -> bool {
 }
 
 /// `TerminateProcess`, asked of `kernel`, on `handle`, a live process handle the caller closes
-/// afterwards. Never blocks. `granted` is the access the handle holds, which its opener knows (it
-/// asked for it, or read it from the handle once: [`granted_access`]).
+/// afterwards. Never blocks. `granted` is the access the handle holds, which is not always what its
+/// open asked for ([`handle_rights`]).
 ///
 /// `TerminateProcess` refuses with `ERROR_ACCESS_DENIED` both a handle that lacks
 /// `PROCESS_TERMINATE` and a process that has terminated (Microsoft's `TerminateProcess` page), so
@@ -202,8 +205,7 @@ pub(crate) fn exit_look(handle: HANDLE, has_synchronize: bool) -> windows::core:
         };
     }
     let mut code = 0u32;
-    // SAFETY: the caller's live process handle; `GetExitCodeProcess` needs the query right, which
-    // every handle this crate opens holds.
+    // SAFETY: the caller's live process handle; without the query right the call fails.
     unsafe { GetExitCodeProcess(handle, &mut code) }?;
     if code != STILL_ACTIVE.0 as u32 {
         return Ok(Look::Exited);
@@ -213,9 +215,34 @@ pub(crate) fn exit_look(handle: HANDLE, has_synchronize: bool) -> windows::core:
     )))
 }
 
-/// The access `handle` was granted, from `NtQueryObject(ObjectBasicInformation)`. For a handle whose
-/// opener did not choose its access (`ShellExecuteEx`'s): read it once, where the handle is taken.
-pub(crate) fn granted_access(handle: HANDLE) -> std::io::Result<u32> {
+/// What the process handle `handle` may do: the one answer for every process handle cosca takes, asked once,
+/// where the handle is taken. `expected` is what its opener asked for or its API promises; see
+/// [`rights_of_read`].
+pub(crate) fn handle_rights(handle: HANDLE, expected: PROCESS_ACCESS_RIGHTS) -> PROCESS_ACCESS_RIGHTS {
+    rights_of_read(granted_access(handle), expected)
+}
+
+/// The rights a handle is taken to hold, from `read`, the read of its granted access. If it was read, those
+/// rights: an open that succeeds may grant less than it was asked for, since a driver's
+/// `ObRegisterCallbacks` callback can remove rights. If not, `expected` without `PROCESS_TERMINATE`, so a
+/// refused kill through the handle is reported as a failure, never read as an exit. `SYNCHRONIZE` needs no
+/// such doubt: a wait on a handle that lacks it fails, which is an error and never an exit.
+fn rights_of_read(read: std::io::Result<u32>, expected: PROCESS_ACCESS_RIGHTS) -> PROCESS_ACCESS_RIGHTS {
+    match read {
+        Ok(granted) => PROCESS_ACCESS_RIGHTS(granted),
+        Err(e) => {
+            let assumed = PROCESS_ACCESS_RIGHTS(expected.0 & !PROCESS_TERMINATE.0);
+            log::debug!(
+                "the access granted to a process handle could not be read ({report}); it is taken to be {assumed:?}",
+                report = crate::error::Report(&e)
+            );
+            assumed
+        }
+    }
+}
+
+/// The access `handle` was granted, from `NtQueryObject(ObjectBasicInformation)`.
+fn granted_access(handle: HANDLE) -> std::io::Result<u32> {
     let mut info = PUBLIC_OBJECT_BASIC_INFORMATION::default();
     // SAFETY: `handle` is live; `info` is the buffer the class describes, and its size is passed.
     let status = unsafe {

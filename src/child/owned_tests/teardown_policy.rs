@@ -173,7 +173,7 @@ mod failed_spawn {
         assert_eq!(torn.fate, ChildFate::Reaped);
 
         // A refused kill: one look, nothing pending; the blocker still runs, and the test ends it. A
-        // Windows handle is never refused (`KillRefusal::Never`), so only Linux's can say this.
+        // child's Windows handle holds every right, so its kill is never refused: only Linux's can say this.
         #[cfg(target_os = "linux")]
         {
             let (seen, torn, stdin) =

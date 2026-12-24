@@ -264,8 +264,8 @@ fn kill_of_a_terminate_denied_but_exited_process_reports_success() {
 
 const OPTIONAL: [PROCESS_ACCESS_RIGHTS; 2] = [PROCESS_SYNCHRONIZE, PROCESS_TERMINATE];
 
-/// The rights `open_dropping_refused` grants on `pid`, the handle closed. `None`: the open is
-/// denied.
+/// The rights the handle `open_dropping_refused` opens on `pid` holds, the handle closed. `None`: the
+/// open is denied.
 fn granted_on(pid: u32) -> Option<PROCESS_ACCESS_RIGHTS> {
     match open_dropping_refused(pid, &OPTIONAL) {
         (Opened::Found(handle), granted) => {
@@ -300,6 +300,68 @@ fn open_dropping_refused_drops_each_refused_right() {
     );
     let unkillable = crate::identity::windows_fixture::spawn_unkillable(&done);
     assert_eq!(granted_on(unkillable.pid()), None, "QUERY itself is refused");
+}
+
+/// The rights returned are the ones the handle holds, not the mask of the open, so a kill refused
+/// through a handle without `PROCESS_TERMINATE` is a failure while the process runs.
+/// `MAXIMUM_ALLOWED` makes the two masks differ: the open succeeds and grants what the process's
+/// DACL allows, here the query right and the two rights an object's owner always has.
+///
+/// Mutant: the rights returned are the ones asked for.
+#[skuld::test]
+fn open_dropping_refused_returns_the_rights_the_handle_holds() {
+    use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+    use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(open_dropping_refused_returns_the_rights_the_handle_holds),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let child = crate::identity::windows_fixture::spawn_query_only(&done);
+    let (Opened::Found(handle), granted) =
+        open_dropping_refused(child.pid(), &[PROCESS_ACCESS_RIGHTS(MAXIMUM_ALLOWED)])
+    else {
+        panic!("an open for MAXIMUM_ALLOWED grants the query right");
+    };
+    let outcome = super::terminate_held(&HostKernel, handle, granted);
+    super::close(handle);
+    assert_eq!(
+        granted,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_ACCESS_RIGHTS(READ_CONTROL.0 | WRITE_DAC.0)
+    );
+    let super::Termination::Failed(e) = outcome else {
+        panic!("a live process is not an exit");
+    };
+    assert!(super::is_access_denied(&e), "{e:?}");
+    assert!(child.is_running(), "nothing killed it");
+}
+
+/// The rights a handle is taken to hold: the ones read, whatever was expected; if they could not be read, the
+/// expected ones without `PROCESS_TERMINATE`.
+///
+/// Mutants: an unreadable handle is taken to hold all that was expected, so its refused kill reads as an exit;
+/// it is taken to hold nothing; the rights read are cut to the ones expected.
+#[skuld::test]
+fn a_handle_is_taken_to_hold_the_rights_read_and_never_terminate_unread() {
+    let query = PROCESS_QUERY_LIMITED_INFORMATION;
+    let all = CREATE_PROCESS_ACCESS;
+    let unreadable = || Err(std::io::Error::other("unreadable"));
+    for (read, expected, held) in [
+        (Ok(query.0), all, query),
+        (Ok(all.0), query, all),
+        (unreadable(), all, PROCESS_ACCESS_RIGHTS(all.0 & !PROCESS_TERMINATE.0)),
+        (
+            unreadable(),
+            query | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            query | PROCESS_SYNCHRONIZE,
+        ),
+        (unreadable(), PROCESS_SYNCHRONIZE, PROCESS_SYNCHRONIZE),
+    ] {
+        let case = format!("read {read:?}, expected {expected:?}");
+        assert_eq!(super::rights_of_read(read, expected), held, "{case}");
+    }
 }
 
 /// What `is_running` must say for a look: the mapping of `exit_look`'s answer.
@@ -444,7 +506,6 @@ impl Limited {
         Limited(h, rights)
     }
 
-    /// `terminate_held` on the handle, as the one that opened it with the rights it asked for.
     fn terminate(&self) -> super::Termination {
         super::terminate_held(&HostKernel, self.0, self.1)
     }
@@ -491,7 +552,7 @@ fn a_real_refusal_on_a_handle_holding_terminate_of_an_exited_process_is_the_exit
 }
 
 /// A handle without `PROCESS_TERMINATE` is refused for good, for a live process: the refusal is
-/// not the exit, whatever the caller thinks the handle holds.
+/// not the exit.
 ///
 /// Mutant: every `ERROR_ACCESS_DENIED` reads as the exit.
 #[skuld::test]

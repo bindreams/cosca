@@ -397,8 +397,8 @@ enum Reached {
     /// Not a survivor: already gone, in the caller's session after a `SIGCONT` that went to it
     /// ([`probe_member`]), or not in the group any more, which the root's check shows empty.
     Yes,
-    /// The `SIGKILL` resend was delivered to it: it is not a survivor, and the kill's wait goes on to
-    /// wait for its exit.
+    /// The `SIGKILL` resend was delivered to it, or found its exit begun: it is not a survivor, and the
+    /// kill's wait goes on to wait for its exit.
     Killed,
     /// A confirmed refusal, with the error the signal or probe answered.
     No(Error),
@@ -696,8 +696,9 @@ fn root_check_before_send(root: Option<&dyn Root>, pid: RawPid, signal: Option<S
 ///   (`pidfd_open` `EINVAL`/`ENOENT`, which a `Pidfs` id takes as lost and a `Ticks` id settles by
 ///   `id.exists()` saying `Gone`) and a ptraced zombie thread, and a macOS pid that names another
 ///   process.
-/// - `EPERM` from a member whose exit has begun (macOS `P_WEXIT`, not yet a zombie) is
-///   `Reached::Killed`; from a zombie or gone member, `Reached::Yes`; otherwise `Reached::No`.
+/// - A send that found the member's exit begun or finished, and the member not reaped
+///   ([`Sent::Exited`](crate::signal::Sent::Exited)), is `Reached::Killed`; one that found it gone,
+///   `Reached::Yes`; any other `EPERM`, `Reached::No`.
 /// - `Error::NotThreadGroupLeader` is `Reached::Unknown`, with no fallback. The kernel did answer:
 ///   this pid is a live thread, not a process. `kill(2)` on a tid signals the whole thread group
 ///   that owns it, which is not the member that was listed.
@@ -915,7 +916,7 @@ fn resent(pid: RawPid, sent: Result<crate::signal::Sent, Error>) -> Reached {
     use crate::containment::treewalk::KillOutcome;
     match KillOutcome::of(sent) {
         KillOutcome::Terminated | KillOutcome::Exited => Reached::Killed,
-        // Exited before the send.
+        // Reaped before the send, or its pid names another process.
         KillOutcome::AlreadyGone => Reached::Yes,
         KillOutcome::NotAttempted(refused) if crate::containment::root::is_refusal(&refused) => {
             log::debug!("containment::unix::group: SIGKILL to pid {pid} refused: EPERM");

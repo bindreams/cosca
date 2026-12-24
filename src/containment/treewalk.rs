@@ -291,8 +291,7 @@ pub(crate) enum KillOutcome {
 impl KillOutcome {
     /// What `sent`, the answer of the one send to a process held by identity, achieved. The one
     /// reading of a send's answer for every per-member send of a walk and of a group's resend. A
-    /// refusal is the OS's own error, as `Process::kill` gives it. Already gone (`ESRCH`, or exited
-    /// when the call came) is success.
+    /// refusal is the OS's own error, as `Process::kill` gives it. `Exited` and `Gone` are both success.
     pub(crate) fn of(sent: Result<Sent, Error>) -> KillOutcome {
         match sent {
             Ok(Sent::Delivered) => KillOutcome::Terminated,
@@ -782,8 +781,8 @@ fn kill_opened(id: ProcessId, opened: Result<Option<Box<dyn OsProcess + '_>>, Er
 
 /// Signal `id` through a handle opened by identity ([`open_by_identity`]) — never a recycled pid.
 /// The handle pins the process, so a pid reused after the open cannot be hit (macOS: by its audit
-/// token, which the kernel checks). Already gone (`Ok(None)` from the open, or the send's own answer)
-/// is success. A process that cannot be opened or proved leaves no identity, so nothing is sent:
+/// token, which the kernel checks). Already gone (`Ok(None)` from the open, or the send's own answer),
+/// or its exit begun, is success. A process that cannot be opened or proved leaves no identity, so nothing is sent:
 /// `NotAttempted`. Best-effort.
 #[cfg(unix)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId, signal: Sig) -> KillOutcome {
@@ -791,7 +790,7 @@ pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId, signal: Sig) 
 }
 
 /// Terminate `id` through a handle opened by identity ([`open_by_identity`]). Already gone
-/// (unresolvable, or exiting when the call came) is success. Best-effort.
+/// (unresolvable), or exiting when the call came, is success. Best-effort.
 #[cfg(windows)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcome {
     kill_opened(id, open_by_identity(kernel, id), Sig::Kill)

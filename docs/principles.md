@@ -210,8 +210,8 @@ as principle 7 says (principle 5).
 
 On Windows the `Drop` terminates the tree, or the root of an uncontained child, then waits for a root
 the kill reached. Where a job's kill fails, the job's close ends the child: the `Drop`, and the
-teardown after a failed run or a refused disarm, count it killed, wait for nothing and hand no child
-back.
+teardown after a failed run, a failed resume or a refused disarm, count it killed, wait for nothing
+and hand no child back.
 
 An [`Unreaped`](../src/child/owned/unreaped.rs) a tokio call hands back does not block when it is
 dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and logs one
@@ -367,7 +367,9 @@ genuinely unreachable is asserted in debug, not merely documented.
 A failure is reported once, by whoever ends its journey: one that a call returns is in that call's
 error, with the resource and the cause, and is not logged above `debug`; one that cosca drops (in a
 `Drop`, on a thread of its own, in a call that answers without it, or beside an error that has no
-place for it) is logged there, once, at the level its class has below.
+place for it) is logged there, once, at the level its class has below. An error cosca hands to a caller's
+closure is the closure's from then on. The call reports what the closure answers; an error the closure
+kept to itself is logged at most at `debug`.
 
 A future dropped before it answers returns nothing. A failure its call had met goes unsaid if it changes
 nothing the caller is left with: a refused cooperative signal, a grace or a wait that failed. What the call
