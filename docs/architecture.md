@@ -129,12 +129,12 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   plus real or tokio clock) on the `StopTarget`; only the target reads or converts it. The waits for an answer
   (`wait_proxy`, `wait_exit`) end by it; per-wait behavior is in their docs. `graceful_shutdown_timeout` /
   `graceful_shutdown_tree_timeout` are the graceful shutdowns with one `Deadline` for the whole call: the same
-  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The kill is always sent;
-  a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle. An
-  action's `Error::TimedOut` ends the call unless the deadline has cut one of the action's waits
-  (`StopTarget::timed_out`, the one maker of a deadline's `TimedOut` in an action, records the cut); after a
-  cut, any `TimedOut` the action answers goes on to the kill. Any other action error ends a lone shutdown; for a
-  tree shutdown the table of `Child::after_tree_stop` (`src/child/graceful.rs`) says whether it does. A foreign
+  `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The timeout never stops
+  the kill; a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle.
+  Once the deadline has cut one of the action's waits (`StopTarget::timed_out`, the one maker of a deadline's
+  `TimedOut` in an action, records the cut), the call goes on to the kill whatever error the action answers.
+  Without a cut, an action's error ends a lone shutdown; for a tree shutdown the table of `Child::after_tree_stop`
+  (`src/child/graceful.rs`) says whether it does. A foreign
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
@@ -279,7 +279,13 @@ In order:
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
-   edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
+   edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
+   reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
+   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
+   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
+   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
+   is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
    with `wait`). The send-only callers (the drop, `send_kill_tree`, sync or async) call
    `Contains::send_kill`, which returns the outcome alone: the same kill, and for a cgroup leaf and a

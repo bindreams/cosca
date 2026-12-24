@@ -1146,7 +1146,8 @@ impl CgroupLeaf {
     /// it is neither waited for nor, by this check, known to have been killed. One another process
     /// moved out after the kill reached it reads the same: it was sent `SIGKILL` and is not waited
     /// for (a stated limit, see [`Child::kill_tree`](crate::Child::kill_tree)). One already gone was in
-    /// the tree and has exited: it is kept, and its wait ends at once.
+    /// the tree and has exited: it is kept, and its wait ends at once. One whose number hides its holder is left to the
+    /// leaf's drain ([`Unnamed::unopened`]).
     pub(crate) fn reached_by_kill(&self, members: Vec<Listed>) -> (Vec<ProcessId>, Vec<Unnamed>) {
         let subtree = self.listing_subtree();
         let (mut reached, mut unobserved) = (Vec::new(), Vec::new());
@@ -1154,7 +1155,7 @@ impl CgroupLeaf {
             match kill_reached(&*self.kernel, &subtree, member) {
                 Ok(true) => reached.push(member.id),
                 Ok(false) => {}
-                Err(why) => unobserved.push(Unnamed::member(member.id.pid(), why)),
+                Err(failure) => unobserved.push(Unnamed::unopened(member.id, failure)),
             }
         }
         (reached, unobserved)
@@ -1310,16 +1311,15 @@ fn root_in_tree(
 
 /// Whether a `cgroup.kill` that landed reached the listed `member`: it is opened by identity and asked
 /// of [`Subtree::reached_by`] through its pidfd, with the cgroup id it had when listed. One that is
-/// gone was in the tree and has exited, so a wait finds nothing to wait on.
+/// gone was in the tree and has exited, so a wait finds nothing to wait on. A failure is the open's own; a place that
+/// cannot be read is [`OpenFailure::Finished`](crate::os_process::OpenFailure::Finished).
 fn kill_reached(
     kernel: &dyn crate::identity::Kernel,
     subtree: &Subtree,
     member: Listed,
-) -> Result<bool, crate::error::Error> {
+) -> Result<bool, crate::os_process::OpenFailure> {
     let pid = member.id.pid();
-    let Some(os) =
-        crate::os_process::open_with(kernel, member.id).map_err(crate::os_process::OpenFailure::into_open_error)?
-    else {
+    let Some(os) = crate::os_process::open_with(kernel, member.id)? else {
         return Ok(true);
     };
     let pidfd = os.os_handle();
@@ -2191,6 +2191,10 @@ mod leaf_state_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "leaf_kernel_tests.rs"]
 mod leaf_kernel_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "leaf_hidden_member_tests.rs"]
+mod leaf_hidden_member_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "leaf_drained_root_tests.rs"]

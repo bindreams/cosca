@@ -748,6 +748,7 @@ fn member_error(pid: RawPid, failure: crate::os_process::OpenFailure) -> Error {
     match failure {
         #[cfg(target_os = "linux")]
         OpenFailure::Call(call) => crate::identity::call_error(&format!("pid {pid}"), call),
+        OpenFailure::HolderHidden(error) => error,
         #[cfg(target_os = "linux")]
         OpenFailure::Finished(error @ (Error::Unassessable { .. } | Error::Unsupported { .. })) => error,
         #[cfg(target_os = "linux")]

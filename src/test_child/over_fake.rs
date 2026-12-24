@@ -1,7 +1,9 @@
 //! A [`Child`] or an [`Unreaped`] over a [`FakeProcess`]: no process exists, so every wait, look and
 //! signal the child makes is answered from the fake's stated tables.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::policy::SpawnPolicy;
@@ -12,6 +14,7 @@ use crate::identity::{Key, ProcessId};
 use crate::os_process::child::ExitRecord;
 use crate::os_process::fake::{Answer, FakeProcess, ReapAnswer};
 use crate::signal::Sent;
+use crate::wait::block_probe;
 use crate::{Child, Unreaped};
 
 /// No process has this number, so a call that went by number instead of through the fake would
@@ -234,6 +237,19 @@ pub(crate) fn live_member() -> (Child, crate::PipeWriter, ProcessId) {
     let (member, writer) = super::held_uncontained_blocker(false);
     let id = member.id().expect(super::IDENTITY_READ);
     (member, writer, id)
+}
+
+/// Ends the member `writer` holds at this thread's next block, and says whether that block came.
+pub(crate) fn ended_at_the_block(writer: crate::PipeWriter) -> (block_probe::Armed, Rc<Cell<bool>>) {
+    let blocked = Rc::new(Cell::new(false));
+    let armed = block_probe::on_blocking({
+        let blocked = blocked.clone();
+        move || {
+            blocked.set(true);
+            drop(writer);
+        }
+    });
+    (armed, blocked)
 }
 
 pub(crate) fn unreaped_over(fake: &FakeProcess, id: Option<ProcessId>) -> Unreaped {

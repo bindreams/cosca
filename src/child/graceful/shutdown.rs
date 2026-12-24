@@ -261,7 +261,7 @@ pub(crate) async fn shutdown_lone<W: Waits>(
     grace: Duration,
     deadline: Option<Deadline>,
 ) -> Result<ExitStatus, Error> {
-    let mut stop_timeout = stop_root(&*w, deadline).await?;
+    let mut stop_error = stop_root(&*w, deadline).await?;
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::AfterTerminate);
 
@@ -280,17 +280,17 @@ pub(crate) async fn shutdown_lone<W: Waits>(
         fault::run_hook(fault::HookPoint::BeforeEscalation);
         w.child().kill()
     })
-    .map_err(|killed| crate::graceful::joined(&call(), killed, stop_timeout.take()))?;
+    .map_err(|killed| crate::graceful::joined(&call(), killed, stop_error.take()))?;
     #[cfg(test)]
     fault::run_hook(fault::HookPoint::BeforeReap);
     let waited = graceful_status_of_reap(pid, id, "graceful_shutdown", seen, w.reap(deadline).await);
-    if let (Ok(_), Some(e)) = (&waited, &stop_timeout) {
+    if let (Ok(_), Some(e)) = (&waited, &stop_error) {
         log::debug!(
-            "graceful_shutdown({pid}): the root was reaped; discarding the superseded stop action timeout: {report}",
+            "graceful_shutdown({pid}): the root was reaped; discarding the superseded stop action error: {report}",
             report = crate::error::Report(e)
         );
     }
-    crate::graceful::after_reap(call, waited, stop_timeout, watch)
+    crate::graceful::after_reap(call, waited, stop_error, watch)
 }
 
 /// [`Child::graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree), for any [`Waits`]: the signal,
@@ -419,7 +419,7 @@ pub(crate) async fn shutdown_tree<W: Waits>(
             );
         } else {
             log::debug!(
-                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded terminate_tree refusal: {report}"
+                "graceful_shutdown_tree({pid}): tree confirmed clear; discarding the superseded stop action error: {report}"
             );
         }
     }
