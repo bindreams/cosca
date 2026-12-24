@@ -84,6 +84,11 @@ impl Key {
         self.0
     }
 
+    /// Whether the number depends on the time namespace it was read in: only Linux has them.
+    fn depends_on_time_ns(self) -> bool {
+        false
+    }
+
     /// This backend's default kind, for tests that run on every platform.
     #[cfg(test)]
     pub(crate) fn for_test(v: u64) -> Key {

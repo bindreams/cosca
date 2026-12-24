@@ -1,6 +1,6 @@
 //! What stored ids are relative to: [`Session`].
 
-use super::backend;
+use super::{backend, Key};
 use crate::error::{Error, SessionErrorKind};
 
 /// The format of a [`Session`] and of the ids stored with it. A new kind of key, a new meaning of one, and a new
@@ -9,21 +9,22 @@ use crate::error::{Error, SessionErrorKind};
 pub(super) const SESSION_VERSION: u32 = 4;
 
 /// What ids written on this host are relative to: the format version, the platform, the boot, and on Linux the
-/// pid namespace. Store one beside a batch of ids, read by the process that read the ids. The caller writes the
-/// file, atomically.
+/// pid and time namespaces. Store one beside a batch of ids, read by the process that read the ids. The caller
+/// writes the file, atomically.
 ///
 /// If the stored session equals [`Session::current()`], every id stored with it can be taken with
 /// [`assume_current_session`](super::UncheckedProcessId::assume_current_session). If not,
 /// [`check`](super::UncheckedProcessId::check) answers for each id.
 ///
-/// | Platform | Boot | Pid namespace |
+/// | Platform | Boot | Namespaces |
 /// |---|---|---|
-/// | Linux | `/proc/sys/kernel/random/boot_id` | the inode of `/proc/self/ns/pid` |
+/// | Linux | `/proc/sys/kernel/random/boot_id` | the inodes of `/proc/self/ns/pid` and `/proc/self/ns/time` |
 /// | macOS | the `kern.bootsessionuuid` sysctl | none |
 /// | Windows | none | none |
 ///
-/// The kernel can give a new namespace the inode number of a destroyed one, so equal numbers do not prove an
-/// equal namespace.
+/// The time namespace counts only for ids keyed by start time (before Linux 6.9), and another one refuses them
+/// even if its clocks have the same offsets. The kernel can give a new namespace the inode number of a destroyed
+/// one, so equal numbers do not prove an equal namespace.
 ///
 /// With the `serde` feature a `Session` is `Serialize` and `Deserialize`, for self-describing formats such as
 /// JSON: a field its platform does not have is left out.
@@ -38,6 +39,9 @@ pub struct Session {
     pub(super) boot: Option<String>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(super) pid_ns: Option<u64>,
+    /// `None` on a kernel without time namespaces too.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(super) time_ns: Option<u64>,
 }
 
 impl Session {
@@ -57,13 +61,14 @@ impl Session {
             platform: std::env::consts::OS.to_owned(),
             boot: None,
             pid_ns: None,
+            time_ns: None,
         }
     }
 
-    /// Whether an id stored with this session means the same in `live`. The version comes first, since another
-    /// format may give the other fields another meaning, and the platform second, since it says which fields
-    /// there are. A field that only one side has differs.
-    pub(super) fn admits(&self, live: &Session) -> Result<(), SessionErrorKind> {
+    /// Whether an id of this `key`, stored with this session, means the same in `live`. The version comes first,
+    /// since another format may give the other fields another meaning, and the platform second, since it says which
+    /// fields there are. A field that only one side has differs.
+    pub(super) fn admits(&self, live: &Session, key: Key) -> Result<(), SessionErrorKind> {
         if self.version != live.version {
             Err(SessionErrorKind::UnknownVersion)
         } else if self.platform != live.platform {
@@ -72,6 +77,8 @@ impl Session {
             Err(SessionErrorKind::ForeignBootSession)
         } else if self.pid_ns != live.pid_ns {
             Err(SessionErrorKind::ForeignPidNamespace)
+        } else if key.depends_on_time_ns() && self.time_ns != live.time_ns {
+            Err(SessionErrorKind::ForeignTimeNamespace)
         } else {
             Ok(())
         }

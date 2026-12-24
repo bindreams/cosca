@@ -2,6 +2,9 @@
 
 use super::{Session, SESSION_VERSION};
 use crate::error::SessionErrorKind;
+use crate::identity::Key;
+#[cfg(target_os = "linux")]
+use crate::test_groups::{namespaces, Group};
 
 /// A Linux session, each field of its own.
 pub(in crate::identity) fn linux_session() -> Session {
@@ -10,6 +13,7 @@ pub(in crate::identity) fn linux_session() -> Session {
         platform: "linux".into(),
         boot: Some("36c39237-f06e-4e88-a74d-ea99d42b817c".into()),
         pid_ns: Some(4_026_531_836),
+        time_ns: Some(4_026_531_834),
     }
 }
 
@@ -22,7 +26,7 @@ fn but(change: impl FnOnce(&mut Session)) -> Session {
 
 #[skuld::test]
 fn an_equal_session_is_admitted() {
-    assert_eq!(linux_session().admits(&linux_session()), Ok(()));
+    assert_eq!(linux_session().admits(&linux_session(), Key::for_test(1)), Ok(()));
 }
 
 /// Mutants: a field is not compared; a stored session that lacks a field is admitted.
@@ -48,7 +52,11 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
         (but(|s| s.pid_ns = None), SessionErrorKind::ForeignPidNamespace),
     ];
     for (stored, kind) in rows {
-        assert_eq!(stored.admits(&linux_session()), Err(kind), "{stored:?}");
+        assert_eq!(
+            stored.admits(&linux_session(), Key::for_test(1)),
+            Err(kind),
+            "{stored:?}"
+        );
     }
 }
 
@@ -56,23 +64,45 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
 ///
 /// Mutant: two of the comparisons are swapped.
 #[skuld::test]
-fn the_fields_are_compared_in_order_version_platform_boot_pid_namespace() {
+fn the_fields_are_compared_in_order_version_platform_boot_pid_namespace_time_namespace() {
     let mut stored = Session {
         version: 5,
         platform: "macos".into(),
         boot: None,
         pid_ns: None,
+        time_ns: None,
     };
     let live = linux_session();
-    assert_eq!(stored.admits(&live), Err(SessionErrorKind::UnknownVersion));
+    let key = Key::for_test(1);
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::UnknownVersion));
     stored.version = live.version;
-    assert_eq!(stored.admits(&live), Err(SessionErrorKind::ForeignPlatform));
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPlatform));
     stored.platform.clone_from(&live.platform);
-    assert_eq!(stored.admits(&live), Err(SessionErrorKind::ForeignBootSession));
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignBootSession));
     stored.boot.clone_from(&live.boot);
-    assert_eq!(stored.admits(&live), Err(SessionErrorKind::ForeignPidNamespace));
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPidNamespace));
     stored.pid_ns = live.pid_ns;
-    assert_eq!(stored.admits(&live), Ok(()));
+    #[cfg(target_os = "linux")]
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignTimeNamespace));
+    stored.time_ns = live.time_ns;
+    assert_eq!(stored.admits(&live, key), Ok(()));
+}
+
+/// A time namespace shifts the start time that `/proc` shows, and no pidfd's inode.
+///
+/// Mutants: the time namespace is not compared; it is compared for every kind of key.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn another_time_namespace_refuses_the_ids_keyed_by_start_time_only() {
+    for stored in [but(|s| s.time_ns = Some(4_026_532_500)), but(|s| s.time_ns = None)] {
+        for (key, admitted) in [
+            (Key::Ticks(7), Err(SessionErrorKind::ForeignTimeNamespace)),
+            (Key::ThreadTicks(7), Err(SessionErrorKind::ForeignTimeNamespace)),
+            (Key::Pidfs(7), Ok(())),
+        ] {
+            assert_eq!(stored.admits(&linux_session(), key), admitted, "{key:?} of {stored:?}");
+        }
+    }
 }
 
 // The current session =====
@@ -92,6 +122,9 @@ fn the_current_session_is_this_hosts() {
         assert_eq!(session.platform, "linux");
         assert_eq!(session.boot.as_deref(), Some(boot.trim()));
         assert_eq!(session.pid_ns, Some(pid_ns));
+        // Absent on a kernel without time namespaces.
+        let time_ns = std::fs::metadata("/proc/self/ns/time").ok().map(|file| file.ino());
+        assert_eq!(session.time_ns, time_ns);
     }
     #[cfg(target_os = "macos")]
     {
@@ -128,7 +161,7 @@ fn two_reads_of_the_current_session_are_equal() {
 #[skuld::test]
 fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
     use crate::error::Error;
-    use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH};
+    use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH, TIME_NS_PATH};
     use std::io::ErrorKind;
     use std::path::Path;
 
@@ -136,11 +169,18 @@ fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
     let blank = dir.path().join("blank");
     std::fs::write(&blank, "\n").expect("write");
     let missing = dir.path().join("missing");
+    let below_a_file = blank.join("time");
     let (boot_id, pid_ns) = (Path::new(BOOT_ID_PATH), Path::new(PID_NS_PATH));
+    let time_ns = Path::new(TIME_NS_PATH);
     let rows = [
-        (session_at(&missing, pid_ns), &missing, ErrorKind::NotFound),
-        (session_at(&blank, pid_ns), &blank, ErrorKind::InvalidData),
-        (session_at(boot_id, &missing), &missing, ErrorKind::NotFound),
+        (session_at(&missing, pid_ns, time_ns), &missing, ErrorKind::NotFound),
+        (session_at(&blank, pid_ns, time_ns), &blank, ErrorKind::InvalidData),
+        (session_at(boot_id, &missing, time_ns), &missing, ErrorKind::NotFound),
+        (
+            session_at(boot_id, pid_ns, &below_a_file),
+            &below_a_file,
+            ErrorKind::NotADirectory,
+        ),
     ];
     for (session, path, cause) in rows {
         let Err(Error::Session { kind, detail, source }) = &session else {
@@ -153,4 +193,85 @@ fn a_session_with_an_unreadable_file_names_the_file_and_the_cause() {
             "{path:?}: got {source:?}"
         );
     }
+}
+
+/// A kernel without time namespaces has no such file, and every clock is the same.
+///
+/// Mutant: the missing file is an error.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_session_without_a_time_namespace_file_has_none() {
+    use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session = session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), &dir.path().join("time"));
+    assert_eq!(session.expect("a session").time_ns, None);
+}
+
+/// The session of the process that started the fixture: its boot id and the two namespaces, by spaces.
+#[cfg(target_os = "linux")]
+const OUTER_SESSION: &str = "COSCA_TESTCFG_OUTER_SESSION";
+
+/// A process in a new time namespace has the boot and the pid namespace of its parent, so only the time
+/// namespace tells its session apart. The parent, which unshared the namespace for its children, stays in its
+/// own.
+///
+/// Mutant: the session reads `ns/time_for_children`.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn namespaces_a_child_in_a_new_time_namespace_has_another_session(#[fixture(namespaces)] _group: &Group) {
+    crate::test_child::namespaces::run(crate::test_child::fixture_path!(fixture_new_time_ns_outer));
+}
+
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn fixture_new_time_ns_outer() {
+    use crate::identity::backend::{session_at, BOOT_ID_PATH, PID_NS_PATH, TIME_NS_PATH};
+    use std::os::unix::fs::MetadataExt as _;
+    if !crate::test_child::namespaces::is_child() {
+        return;
+    }
+    let before = Session::current().expect("this session");
+    crate::test_child::namespaces::enter_new_time_ns_for_children();
+    let inode = |path| std::fs::metadata(path).expect("stat a namespace").ino();
+    assert_ne!(
+        inode("/proc/thread-self/ns/time"),
+        inode("/proc/thread-self/ns/time_for_children"),
+        "precondition: the children's namespace is a new one"
+    );
+    // `unshare` changed this thread, which skuld started; `/proc/self` shows the main thread.
+    let of_this_thread = TIME_NS_PATH.replace("/self/", "/thread-self/");
+    let after = session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), of_this_thread.as_ref());
+    assert_eq!(after.expect("this session"), before);
+
+    let inner = crate::test_child::fixture_path!(fixture_new_time_ns_inner);
+    let mut cmd = crate::test_child::fixture_command(inner);
+    let (boot, pid_ns, time_ns) = (before.boot.unwrap(), before.pid_ns.unwrap(), before.time_ns.unwrap());
+    cmd.env(OUTER_SESSION, format!("{boot} {pid_ns} {time_ns}"));
+    crate::test_child::run_fixture_command(inner, cmd);
+}
+
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn fixture_new_time_ns_inner() {
+    if !crate::test_child::namespaces::is_child() {
+        return;
+    }
+    let outer = std::env::var(OUTER_SESSION).expect("the outer fixture's session");
+    let [boot, pid_ns, time_ns] = outer.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("got {outer:?}");
+    };
+    let outer = Session {
+        boot: Some(boot.into()),
+        pid_ns: Some(pid_ns.parse().expect("an inode")),
+        time_ns: Some(time_ns.parse().expect("an inode")),
+        ..Session::unscoped()
+    };
+    let live = Session::current().expect("this session");
+    assert_eq!((&live.boot, live.pid_ns), (&outer.boot, outer.pid_ns));
+    assert_ne!(live.time_ns, outer.time_ns);
+    assert_eq!(
+        outer.admits(&live, Key::Ticks(7)),
+        Err(SessionErrorKind::ForeignTimeNamespace)
+    );
+    assert_eq!(outer.admits(&live, Key::Pidfs(7)), Ok(()));
 }

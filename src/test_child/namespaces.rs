@@ -56,6 +56,12 @@ pub(crate) fn enter_new_pid_ns_for_children() {
     unsafe { unshare_unsafe(UnshareFlags::NEWPID) }.expect("unshare(CLONE_NEWPID)");
 }
 
+/// The next child this thread creates is in a new time namespace.
+pub(crate) fn enter_new_time_ns_for_children() {
+    // SAFETY: `NEWTIME` leaves the fd table alone.
+    unsafe { unshare_unsafe(UnshareFlags::NEWTIME) }.expect("unshare(CLONE_NEWTIME)");
+}
+
 /// Bind `source` over `target`.
 pub(crate) fn bind_over(source: &Path, target: &Path) {
     mount_bind(source, target).unwrap_or_else(|e| panic!("bind {} over {}: {e}", source.display(), target.display()));

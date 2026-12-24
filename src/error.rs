@@ -118,6 +118,10 @@ pub enum SessionErrorKind {
     /// session names none.
     #[error("stored in another pid namespace")]
     ForeignPidNamespace,
+    /// Linux before 6.9: the ids were stored in another time namespace, where the same process has another start
+    /// time, or only one of the two sessions names one.
+    #[error("stored in another time namespace")]
+    ForeignTimeNamespace,
     /// This host's own session could not be read, which says nothing of the stored one. The file or call that
     /// failed is in the error's `detail`, and its cause is the `source`.
     #[error("the current session is unreadable")]

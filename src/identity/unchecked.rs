@@ -64,7 +64,7 @@ impl UncheckedProcessId {
     /// The id, if it means the same in the current session as in `written_with`, the session stored beside it.
     /// Each call reads the current session.
     ///
-    /// Not a liveness check.
+    /// Not a liveness check. A time namespace counts only for ids keyed by start time (before Linux 6.9).
     ///
     /// # Errors
     /// [`Error::Session`], whose [`SessionErrorKind`](crate::error::SessionErrorKind) says how the sessions differ,
@@ -75,7 +75,7 @@ impl UncheckedProcessId {
 
     fn check_against(&self, written_with: &Session, live: Result<Session, Error>) -> Result<ProcessId, Error> {
         let live = live?;
-        written_with.admits(&live).map_err(|kind| Error::Session {
+        written_with.admits(&live, self.0.key).map_err(|kind| Error::Session {
             kind,
             detail: format!("pid {} was stored with {written_with:?}, not {live:?}", self.0.pid),
             source: None,

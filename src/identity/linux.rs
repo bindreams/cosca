@@ -209,6 +209,15 @@ impl Key {
         }
     }
 
+    /// Whether the number depends on the time namespace it was read in: `/proc` shows a start time as the reader's
+    /// boot time has it.
+    pub(super) fn depends_on_time_ns(self) -> bool {
+        match self {
+            Key::Ticks(_) | Key::ThreadTicks(_) => true,
+            Key::Pidfs(_) => false,
+        }
+    }
+
     /// The `Ticks` key of `v`: this backend's default kind, for tests that run on every platform.
     #[cfg(test)]
     pub(crate) fn for_test(v: u64) -> Key {
@@ -975,17 +984,23 @@ fn boot_time_secs() -> Option<u64> {
 
 pub(super) const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 pub(super) const PID_NS_PATH: &str = "/proc/self/ns/pid";
+pub(super) const TIME_NS_PATH: &str = "/proc/self/ns/time";
 
-/// The boot, since the pidfs inodes and the clock ticks both start over with it, and the pid namespace, since a
-/// container has the host's boot id and numbers its processes itself.
+/// The boot scopes the key, since the pidfs inodes and the clock ticks both start over with it. The pid namespace
+/// scopes the pid, since a container has the host's boot id and numbers its processes itself. The time namespace
+/// scopes a start time, since the namespace shifts the boot time it is counted from.
 ///
 /// No `hidepid` mount hides a task's own `/proc` entries from it.
 pub(super) fn session() -> Result<Session, Error> {
-    session_at(std::path::Path::new(BOOT_ID_PATH), std::path::Path::new(PID_NS_PATH))
+    session_at(BOOT_ID_PATH.as_ref(), PID_NS_PATH.as_ref(), TIME_NS_PATH.as_ref())
 }
 
 /// [`session`] over the files named, so that a test can name one that does not exist.
-pub(super) fn session_at(boot_id: &std::path::Path, pid_ns: &std::path::Path) -> Result<Session, Error> {
+pub(super) fn session_at(
+    boot_id: &std::path::Path,
+    pid_ns: &std::path::Path,
+    time_ns: &std::path::Path,
+) -> Result<Session, Error> {
     use super::session::unreadable;
     use std::os::unix::fs::MetadataExt as _;
 
@@ -1000,9 +1015,16 @@ pub(super) fn session_at(boot_id: &std::path::Path, pid_ns: &std::path::Path) ->
     let pid_ns = std::fs::metadata(pid_ns)
         .map_err(|e| unreadable(pid_ns.display(), e))?
         .ino();
+    let time_ns = match std::fs::metadata(time_ns) {
+        Ok(file) => Some(file.ino()),
+        // A kernel without time namespaces (before 5.6, or built without them).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unreadable(time_ns.display(), e)),
+    };
     Ok(Session {
         boot: Some(boot.to_owned()),
         pid_ns: Some(pid_ns),
+        time_ns,
         ..Session::unscoped()
     })
 }
