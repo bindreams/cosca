@@ -1,14 +1,16 @@
-//! The kqueue registration a child's exit wait arms on macOS, and the non-blocking read of what it
+//! The kqueue registration a process's exit wait arms on macOS, and the non-blocking read of what it
 //! got: `EVFILT_PROC` (`NOTE_EXIT | NOTE_REAP | NOTE_SIGNAL`) and `EVFILT_SIGNAL` (`SIGCHLD`). The
-//! waits that block on it (`MacosChild`'s, the tokio child's) own their blocking and their
-//! verdicts, through `drive`.
+//! waits that block on it (a child's reap waiter, and `os_process::macos`'s `ExitEvents` for every
+//! exit wait) own their blocking and their verdicts, through `drive`.
 //!
-//! - `NOTE_REAP` on the wait's own knote means something else reaped the child: only a real reap
-//!   fires it (the tracer's hand-back re-sends `NOTE_EXIT` and returns before
-//!   `proc_knote(child, NOTE_REAP)`, both in `reap_child_locked`, xnu-12377.121.6 `kern_exit.c`),
-//!   and every caller reaps only after its wait returns. A traced child's `NOTE_EXIT` reaches this
-//!   process only at its tracer's hand-back; see [`TracerWatch`] for how the wait watches the
-//!   tracer chain. A signal to the child or to a tracer only makes the wait look again.
+//! - `NOTE_REAP` means the process was reaped: only a real reap fires it (the tracer's hand-back
+//!   re-sends `NOTE_EXIT` and returns before `proc_knote(child, NOTE_REAP)`, both in
+//!   `reap_child_locked`, xnu-12377.121.6 `kern_exit.c`). For a child of this process, something else
+//!   reaped it: every caller reaps only after its wait returns. For a process this program did not
+//!   start, its parent reaped it, which is the ordinary end.
+//! - A traced child's `NOTE_EXIT` reaches this process only at its tracer's hand-back; a child's reap
+//!   waiter follows the tracer chain ([`TracerWatch`]), `ExitEvents` rechecks. A signal to the process
+//!   or to a tracer only makes the wait look again.
 //! - `filt_procattach` sets `EV_CLEAR` on every `EVFILT_PROC` knote (`kern_event.c`, same tag), so
 //!   `fflags` clear on each delivery and a `NOTE_EXIT` that is not one-shot (`NOTE_REAP` requested)
 //!   does not repeat. `Kqueue::subscribe` passes the flag explicitly, for uniformity.
@@ -48,8 +50,9 @@ pub(crate) fn register_signals(kernel: &dyn Kernel, kq: &Kqueue) -> io::Result<(
     kernel.subscribe(kq, Subscription::Signal(libc::SIGCHLD))
 }
 
-/// Register on `kq` `EVFILT_PROC` for `pid`. `Ok(true)` when the receipt says `ESRCH` (the child is
-/// already past `P_REF_DEAD`), so no `NOTE_EXIT` or `NOTE_REAP` will come.
+/// Register on `kq` `EVFILT_PROC` for the watched process `pid`, a child of this process or not.
+/// `Ok(true)` when the receipt says `ESRCH` (the process is already past `P_REF_DEAD`), so no
+/// `NOTE_EXIT` or `NOTE_REAP` will come.
 pub(crate) fn register_child(kernel: &dyn Kernel, kq: &Kqueue, pid: u32) -> io::Result<bool> {
     match kernel.subscribe(kq, reap_registration(pid)) {
         Ok(()) => Ok(false),
@@ -65,8 +68,8 @@ pub(crate) fn register_exit_events(kernel: &dyn Kernel, kq: &Kqueue, pid: u32) -
     register_child(kernel, kq, pid)
 }
 
-/// `(saw NOTE_REAP, saw NOTE_EXIT)` of the child `pid` in `events`. A signal, to the child or to a
-/// tracer, and a tracer's exit are neither: they only wake the wait to look again.
+/// `(saw NOTE_REAP, saw NOTE_EXIT)` of the watched process `pid` in `events`. A signal, to the process
+/// or to a tracer, and a tracer's exit are neither: they only wake the wait to look again.
 fn scan(events: &[KEvent], pid: u32, tracer: &mut TracerWatch) -> (bool, bool) {
     let (mut reap, mut exit) = (false, false);
     for raw in events {
@@ -98,7 +101,7 @@ fn poll_round(kq: &Kqueue, events: &mut [KEvent; BATCH]) -> io::Result<usize> {
     }
 }
 
-/// Read every event pending on `kq` without blocking: whether one was the child `pid`'s
+/// Read every event pending on `kq` without blocking: whether one was the watched process `pid`'s
 /// `NOTE_REAP`, and whether one was its `NOTE_EXIT`. The events of the tracers `tracer` watches are
 /// neither.
 pub(crate) fn drain_exit_events(kq: &Kqueue, pid: u32, tracer: &mut TracerWatch) -> io::Result<(bool, bool)> {

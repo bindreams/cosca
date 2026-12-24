@@ -2,9 +2,8 @@
 //! by [`drive`].
 //!
 //! An [`OsProcess`] answers two questions about a process, "did it exit" and "signal it", and
-//! never reaps it. It owns no wait loop: when the process still runs, [`OsProcess::exited`] hands
-//! out the OS primitive a caller can block or register on ([`WaitFor`]), and the driver loops
-//! "look; if running, wait on what the look returned".
+//! never reaps it. It owns no wait loop: [`OsProcess::exit_wait`] makes what one wait for the exit
+//! loops on, and the driver loops "look; if running, wait on what the look returned" ([`WaitFor`]).
 
 use std::fmt;
 
@@ -38,20 +37,22 @@ pub(crate) trait OsProcess: Send + Sync + fmt::Debug {
     /// Send `sig`. [`Sent::Gone`] when the process is no longer the one opened.
     fn signal(&self, sig: Sig) -> Result<Sent, Error>;
 
-    /// Look at the process once, without blocking. A [`Exit::Running`] look carries what to wait
-    /// on for the next change; the wait ends on any change, so look again after it. On macOS
-    /// [`Exit::Exited`] means the process is a zombie or gone, not merely that its `NOTE_EXIT` has
-    /// fired; [`ProcessId::is_alive`] never reads `Alive` afterwards. XNU withholds `NOTE_EXIT` from
-    /// this process while a tracer holds the process, or launchd after its tracer died, so the look
-    /// reads the zombie itself.
+    /// Look at the process once, without blocking. To wait for the exit, use
+    /// [`exit_wait`](OsProcess::exit_wait): what an [`Exit::Running`] look carries can be waited on on
+    /// Linux and Windows, and must not be on macOS. On macOS [`Exit::Exited`] means the process is a
+    /// zombie or gone, not merely that its `NOTE_EXIT` has fired; [`ProcessId::is_alive`] never reads
+    /// `Alive` afterwards. XNU withholds `NOTE_EXIT` from this process while a tracer holds the process,
+    /// or launchd after its tracer died, so the look reads the zombie itself.
     fn exited(&self) -> Result<Exit<'_>, Error>;
 
     /// What one wait for the process's exit loops on ([`drive::exited_until`]): its own `Waitable`,
     /// which may own the readiness source it blocks on, since a source that is read has one reader.
-    /// The default looks with [`exited`](OsProcess::exited) and waits on what that returns. It
-    /// is made before the wait's first look, so a source it arms misses no change after it.
-    fn exit_wait(&self) -> Result<ExitWait<'_>, Error> {
-        Ok(Box::new(drive::ProcessExit(self)))
+    /// Making one arms nothing: a source is armed by a look, which then asks
+    /// [`exited`](OsProcess::exited) again. The default looks with `exited` and waits on what that
+    /// returns. On macOS that must not be waited on, so the macOS types override this, and it is the
+    /// only way to wait for an `OsProcess`'s exit there.
+    fn exit_wait(&self) -> ExitWait<'_> {
+        Box::new(drive::ProcessExit(self))
     }
 
     /// The OS object that names the process, lent to platform-only consumers (Job Objects, resume,
@@ -73,6 +74,10 @@ pub(crate) type ExitWait<'a> = Box<dyn drive::Waitable<Output = ()> + Send + 'a>
 #[derive(Debug)]
 pub(crate) enum Exit<'a> {
     Exited,
+    /// Not exited. Carries what to wait on for the next change, with one exception: on macOS, an
+    /// [`OsProcess::exited`] look carries the shared exit watch's descriptor, which must not be waited
+    /// on. It misses a tracer that attaches after the look, and an exit that only the reap reports.
+    /// Wait through [`OsProcess::exit_wait`].
     Running(WaitFor<'a>),
     /// macOS: the exit edge has fired but the process is not yet a zombie (or gone), or no edge will
     /// come (XNU withholds it while a tracer, or launchd after the tracer died, holds the process), and
@@ -100,10 +105,11 @@ impl Exit<'_> {
 /// wakes are allowed; a wake is never the answer, the next look is.
 #[derive(Debug)]
 pub(crate) enum WaitFor<'a> {
-    /// Unix: a descriptor that polls readable once the process has exited, and that nothing reads:
-    /// the pidfd on Linux, a kqueue armed for the exit on macOS. A macOS [`OsProcess::exit_wait`]
-    /// hands out another: the kqueue it owns, readable on any change it armed for (exit, signal,
-    /// reap), which only that wait reads, draining it before each look.
+    /// Unix: a descriptor that polls readable on a change. Linux: the pidfd, readable once the process
+    /// has exited; nothing reads it. macOS: a kqueue. One that a wait lends is readable on any change it
+    /// is armed for (exit, signal, reap), and only that wait reads it, draining it before each look. The
+    /// one an [`OsProcess::exited`] look lends is the shared exit watch, which nothing reads and no wait
+    /// may sleep on.
     #[cfg(unix)]
     Readable(BorrowedFd<'a>),
     /// Windows: the process handle; signalled once the process has exited.
@@ -111,22 +117,14 @@ pub(crate) enum WaitFor<'a> {
     Signalled(BorrowedHandle<'a>),
 }
 
-/// The words of what a failed look at a process leaves undone.
-#[cfg(unix)]
-macro_rules! exit_unobserved {
-    () => {
-        "its exit cannot be observed"
-    };
-}
-
 /// What is left undone when the look that arms an exit watch cannot go ahead (macOS).
 #[cfg(target_os = "macos")]
-pub(crate) const EXIT_CONSEQUENCE: &str = exit_unobserved!();
+pub(crate) const EXIT_CONSEQUENCE: &str = "its exit cannot be observed";
 
-/// What is left undone when an [`open_with`] cannot go ahead, for the errors it returns: the one open
-/// serves every act on the process.
+/// What is left undone when an [`open_with`] cannot go ahead, for the errors it returns. It says nothing of
+/// signals: the open does not know what its caller sent before.
 #[cfg(unix)]
-pub(crate) const OPEN_CONSEQUENCE: &str = concat!(exit_unobserved!(), " and no signal was sent");
+pub(crate) const OPEN_CONSEQUENCE: &str = "it was not opened";
 
 /// What a message calls a child whose pid is not known ([`OsChild::pid`](child::OsChild::pid)).
 pub(crate) const PIDLESS_CHILD: &str = "the child (pid unknown)";

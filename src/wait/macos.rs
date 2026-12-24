@@ -1,6 +1,6 @@
-//! macOS child reaping for [`crate::wait`]: `exit_events` registers and reads the kqueue a child's
-//! exit wait blocks on, and `tracer_watch` follows its tracers. The kqueue primitives they arm and
-//! block on are [`crate::os_process::macos::kqueue`].
+//! What the macOS waits for a process's exit, and for a child's reap, are built from: `exit_events`
+//! registers and reads the kqueue such a wait blocks on, and `tracer_watch` follows a child's tracers.
+//! The kqueue primitives they arm and block on are [`crate::os_process::macos::kqueue`].
 
 #[path = "macos/exit_events.rs"]
 mod exit_events;

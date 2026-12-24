@@ -160,7 +160,12 @@
 //!   sends a group's `_tree` forms make through a pidfd. A refused send is never repeated by the
 //!   process's number, so the child keeps running. A filter that answers `EPERM` gives the errno
 //!   the kernel gives for a process the caller may not signal, and cosca cannot tell the two
-//!   apart. A spawn that fails before its program runs, and whose kill of its child is refused with
+//!   apart.
+//!   The signal of a process group or a session goes through it too, so a `_tree` call that meets such a refusal
+//!   sends the group nothing and fails. A filter that answers `EINVAL` is taken for a kernel before 6.9: the group is
+//!   signalled by its number, and the call is still [`Error::Unassessable`](error::Error::Unassessable) while a member
+//!   lives, since none can be asked through its pidfd.
+//!   A spawn that fails before its program runs, and whose kill of its child is refused with
 //!   any errno, returns its error and warns with the child's pid. The child never runs the program:
 //!   a suspended spawn's ends at the latest when this process does, any other is ending already.
 //!   Once ended it can stay a zombie until this process exits. What is sent, and what a

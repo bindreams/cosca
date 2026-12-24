@@ -222,6 +222,11 @@ impl Contains for Walker {
         terminate_tree(&*self.kernel, self.root, root, how)
     }
 
+    /// On Windows the stop is sent before the tree is asked, and no walk is made.
+    fn stop_walks(&self) -> bool {
+        cfg!(unix)
+    }
+
     /// The descendants a walk from the root's identity finds: none for a root that is gone or whose pid
     /// names another process. A root that has exited but is held still anchors the walk. A candidate the
     /// walk could not assess is unnamed ([`listed_members`]).
@@ -1021,15 +1026,13 @@ pub(crate) enum Left {
     /// The walk read its identity and its kill was refused: a later kill kills it by identity again.
     Resolved(ProcessId),
     /// A `SIGTERM` walk reached it while the root ran, and nothing has refused it: a later kill, which
-    /// cannot walk to it once the root has exited, kills it by identity. `walk` names the call whose
-    /// walk listed the tree whole and reached it, if one did ([`WalkToken`]); a member of a walk that
-    /// could not read every candidate, or of a separate `terminate_tree`, has none.
-    Termed { id: ProcessId, walk: Option<WalkToken> },
+    /// cannot walk to it once the root has exited, kills it by identity.
+    Termed(ProcessId),
 }
 
-/// A call that walked a tree with `SIGTERM` and will sweep it: the tag of the members its complete
-/// walk reached ([`Left::Termed`]), which that call's own sweep asks the settlement about. One value
-/// per call, equal only to its own clones.
+/// A call that walks a tree with `SIGTERM` and will sweep it. The tree remembers what the complete walks of
+/// each such call listed, and the call's own sweep asks whether its list still stands. One value per call,
+/// equal only to its own clones.
 #[derive(Debug, Clone)]
 pub(crate) struct WalkToken(Arc<()>);
 
@@ -1049,7 +1052,7 @@ impl Left {
     /// Whether the member was refused by an earlier kill (so a later call owes it), rather than only
     /// reached by a `SIGTERM` walk.
     pub(crate) fn is_refused(&self) -> bool {
-        !matches!(self, Left::Termed { .. })
+        !matches!(self, Left::Termed(_))
     }
 
     /// Whether this member is the process `id`, by its identity.
@@ -1059,7 +1062,7 @@ impl Left {
 
     pub(crate) fn id(&self) -> ProcessId {
         match self {
-            Left::Resolved(id) | Left::Termed { id, .. } => *id,
+            Left::Resolved(id) | Left::Termed(id) => *id,
         }
     }
 }
@@ -1146,7 +1149,7 @@ pub(crate) fn refused_still(kernel: &dyn Kernel, held: &[Left]) -> Vec<Error> {
                     },
                 )
             }),
-            Left::Termed { .. } => None,
+            Left::Termed(_) => None,
         })
         .collect()
 }

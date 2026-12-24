@@ -28,17 +28,17 @@ pub(crate) fn exited_held(p: &dyn OsProcess, timeout: Option<Duration>) -> Resul
 /// [`exited_held`] against an absolute `deadline` (`None`: unbounded).
 pub(crate) fn exited_until(p: &dyn OsProcess, deadline: Option<Instant>) -> Result<bool, Error> {
     enter()?;
-    let mut wait = exit_wait(p, remaining(deadline))?;
+    let mut wait = exit_wait(p, remaining(deadline));
     Ok(matches!(run(&mut *wait, deadline)?, RunOutcome::Done(())))
 }
 
 /// The wait for `p`'s exit that a deadline with `left` to run (`None`: unbounded) loops on: the
-/// process's own ([`OsProcess::exit_wait`]), which may arm a readiness source of its own. A deadline
+/// process's own ([`OsProcess::exit_wait`]), whose first look may arm a readiness source. A deadline
 /// that has passed makes one look and no wait, so it is [`ProcessExit`], which arms nothing. Both
 /// drivers take their wait from here.
-pub(crate) fn exit_wait(p: &dyn OsProcess, left: Option<Duration>) -> Result<ExitWait<'_>, Error> {
+pub(crate) fn exit_wait(p: &dyn OsProcess, left: Option<Duration>) -> ExitWait<'_> {
     if left == Some(Duration::ZERO) {
-        return Ok(Box::new(ProcessExit(p)));
+        return Box::new(ProcessExit(p));
     }
     p.exit_wait()
 }

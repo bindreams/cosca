@@ -1574,7 +1574,7 @@ fn terminate_reads_an_already_removed_leaf_as_a_completed_teardown() {
     assert!(
         matches!(
             tree.terminate(0, None, None, crate::containment::TreeStop::default()),
-            (crate::containment::TerminateOutcome::NoneReached { result: Ok(()) }, _)
+            crate::containment::TerminateOutcome::NoneReached { result: Ok(()) }
         ),
         "terminate and hard_kill must agree about an already-gone leaf"
     );

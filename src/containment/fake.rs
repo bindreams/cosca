@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{RootEnded, TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(windows)]
 use crate::containment::mechanism::Members;
@@ -61,12 +61,22 @@ pub(crate) struct FakeContains {
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
     terminate_answers: Mutex<VecDeque<TerminateOutcome>>,
+    /// What each [`send_terminate`](Contains::send_terminate) saw of the tree, in order, once; a send past them
+    /// saw nothing.
+    sightings: Mutex<VecDeque<Sighting>>,
+    /// The members the walk of each of `kill_answers` tried, in order, once; an answer past them tried none.
+    handled: Mutex<VecDeque<Vec<ProcessId>>>,
     sends: Sends,
+    /// The root's record its [`kill_left`](Contains::kill_left) writes
+    /// ([`ending_the_root_at_kill_left`](FakeContains::ending_the_root_at_kill_left)).
+    root_ends_at_kill_left: Option<RootEnded>,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
     kernel: SpawnKernel,
-    /// Holds its first kill until the gate opens ([`held_at_first_kill`](FakeContains::held_at_first_kill)).
-    gate: Option<KillGate>,
+    /// Holds its first send of this name until the gate opens
+    /// ([`held_at_first_kill`](FakeContains::held_at_first_kill),
+    /// [`held_at_first_terminate`](FakeContains::held_at_first_terminate)).
+    gate: Option<(&'static str, SendGate)>,
     /// What it lends its drain edge from ([`with_edge`](FakeContains::with_edge)).
     edge: Option<EdgeOwner>,
 }
@@ -153,10 +163,10 @@ pub(crate) fn undrained_edge() -> (crate::Child, EdgeOwner, impl FnOnce() + 'sta
     (late, job, move || drop(writer))
 }
 
-/// Holds a [`FakeContains`]'s first kill, after it records the send, until the test or a later kill
-/// opens it. The test can wait for the first kill to be held.
+/// Holds a [`FakeContains`]'s first send of one name, after it records the send, until the test or a later
+/// send of that name opens it. The test can wait for the first send to be held.
 #[derive(Clone, Default)]
-pub(crate) struct KillGate(Arc<(Mutex<GateState>, std::sync::Condvar)>);
+pub(crate) struct SendGate(Arc<(Mutex<GateState>, std::sync::Condvar)>);
 
 #[derive(Default)]
 struct GateState {
@@ -164,18 +174,18 @@ struct GateState {
     open: bool,
 }
 
-impl KillGate {
+impl SendGate {
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.0 .0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Lets the held kill go on.
+    /// Lets the held send go on.
     pub(crate) fn open(&self) {
         self.lock().open = true;
         self.0 .1.notify_all();
     }
 
-    /// Blocks until the first kill is held.
+    /// Blocks until the first send is held.
     pub(crate) fn wait_entered(&self) {
         let mut state = self.lock();
         while !state.entered {
@@ -183,7 +193,7 @@ impl KillGate {
         }
     }
 
-    /// The first kill is held here until the gate opens; a later kill opens it.
+    /// The first send is held here until the gate opens; a later one opens it.
     fn pass(&self) {
         let mut state = self.lock();
         if state.entered {
@@ -244,6 +254,9 @@ impl FakeContains {
             left: Mutex::default(),
             placings: Mutex::default(),
             terminate_answers: Mutex::default(),
+            sightings: Mutex::default(),
+            handled: Mutex::default(),
+            root_ends_at_kill_left: None,
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
             gate: None,
@@ -252,9 +265,31 @@ impl FakeContains {
         (fake, sends)
     }
 
-    /// A mechanism whose first kill is held at `gate` ([`KillGate`]).
-    pub(crate) fn held_at_first_kill(mut self, gate: KillGate) -> FakeContains {
-        self.gate = Some(gate);
+    /// A mechanism whose first kill is held at `gate` ([`SendGate`]).
+    pub(crate) fn held_at_first_kill(mut self, gate: SendGate) -> FakeContains {
+        self.gate = Some(("kill", gate));
+        self
+    }
+
+    /// A mechanism whose first [`send_terminate`](Contains::send_terminate) is held at `gate` ([`SendGate`]).
+    pub(crate) fn held_at_first_terminate(mut self, gate: SendGate) -> FakeContains {
+        self.gate = Some(("terminate", gate));
+        self
+    }
+
+    /// A mechanism whose successive [`send_terminate`](Contains::send_terminate)s saw `sightings`, as a tree
+    /// walk's list the tree.
+    #[cfg(unix)]
+    pub(crate) fn seeing(self, sightings: impl IntoIterator<Item = Sighting>) -> FakeContains {
+        *self.sightings.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sightings.into_iter().collect();
+        self
+    }
+
+    /// A mechanism whose successive stated kills ([`answering_kills`](Self::answering_kills)) each made a walk
+    /// that tried these members ([`TreeKill::handling`]).
+    #[cfg(unix)]
+    pub(crate) fn handling(self, handled: impl IntoIterator<Item = Vec<ProcessId>>) -> FakeContains {
+        *self.handled.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = handled.into_iter().collect();
         self
     }
 
@@ -324,6 +359,12 @@ impl FakeContains {
     /// the members an earlier kill left.
     pub(crate) fn killing_again(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
         self.killed_again = members.into_iter().collect();
+        self
+    }
+
+    /// A mechanism whose root is recorded in `record` as ended while a settlement kills the held members.
+    pub(crate) fn ending_the_root_at_kill_left(mut self, record: RootEnded) -> FakeContains {
+        self.root_ends_at_kill_left = Some(record);
         self
     }
 
@@ -417,11 +458,17 @@ impl FakeContains {
         self
     }
 
+    /// Records `send`, then holds it where a row states so.
     fn record(&self, send: &'static str) {
         self.sends
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(send);
+        if let Some((held, gate)) = &self.gate {
+            if *held == send {
+                gate.pass();
+            }
+        }
     }
 }
 
@@ -438,16 +485,19 @@ impl Contains for FakeContains {
     /// members it reached.
     fn kill(&self, _root: Option<&dyn Root>) -> TreeKill<'_> {
         self.record("kill");
-        if let Some(gate) = &self.gate {
-            gate.pass();
-        }
         let stated = self
             .kill_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
         if let Some((answer, reached)) = stated {
+            let handled = self
+                .handled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
             return TreeKill::of(answer, &*self.kernel)
+                .handling(handled.unwrap_or_default())
                 .reaching(reached.unwrap_or_else(|| self.killed.clone()))
                 .root_reach(self.root_reach.unwrap_or_default());
         }
@@ -486,6 +536,9 @@ impl Contains for FakeContains {
     }
 
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
+        if let Some(record) = &self.root_ends_at_kill_left {
+            record.record();
+        }
         KillLeftOutcome {
             result,
             left: Vec::new(),
@@ -511,7 +564,16 @@ impl Contains for FakeContains {
                 earlier,
             }
         });
-        (sent, Sighting::Nothing)
+        let sighting = self
+            .sightings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        (sent, sighting.unwrap_or(Sighting::Nothing))
+    }
+
+    fn stop_walks(&self) -> bool {
+        cfg!(unix) && self.kind == Containment::TreeWalk
     }
 
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),

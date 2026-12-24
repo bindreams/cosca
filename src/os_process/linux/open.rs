@@ -132,13 +132,22 @@ pub(crate) fn open_in_group(
         Err(Errno::SRCH | Errno::INVAL | Errno::NOENT) => return Ok(None),
         Err(e) => return Err(OpenFailure::Call(FailedCall::pidfd_open(e))),
     };
-    match kernel.process_group(raw) {
-        Ok(group) if group == pgid => Ok(Some(pidfd)),
-        Ok(_) | Err(Errno::SRCH) => Ok(None),
+    match group_of_number(kernel, raw) {
+        Ok(group) if group == Some(pgid) => Ok(Some(pidfd)),
+        Ok(_) => Ok(None),
         Err(e) => Err(OpenFailure::Finished(Error::Io(crate::error::io_context(
             "getpgid",
             std::io::Error::from(e),
         )))),
+    }
+}
+
+/// The process group the number `pid` is in now ([`Kernel::process_group`]). `None`: no task holds the number.
+pub(crate) fn group_of_number(kernel: &dyn Kernel, pid: Pid) -> Result<Option<i32>, rustix::io::Errno> {
+    match kernel.process_group(pid) {
+        Ok(group) => Ok(Some(group)),
+        Err(rustix::io::Errno::SRCH) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
