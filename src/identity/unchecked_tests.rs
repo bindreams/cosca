@@ -71,13 +71,14 @@ fn check_returns_the_error_of_a_current_session_that_cannot_be_read() {
     );
 }
 
-/// Such a pid would make `kill(2)` signal a whole group, or make an open panic.
+/// Pid 0 is a process an id can name on macOS only, where it is `kernel_task`. Above `i32::MAX` a pid turns
+/// negative in a Unix C call.
 ///
-/// Mutant: the pid is not checked.
+/// Mutants: the pid is not checked; 0 is admitted on Linux or Windows; 0 is refused on macOS.
 #[skuld::test]
-fn a_pid_that_names_no_single_process_makes_no_id() {
+fn a_pid_this_platform_cannot_hold_makes_no_id() {
     let key = Key::for_test(7);
-    assert!(UncheckedProcessId::new(0, key).is_err());
+    assert_eq!(UncheckedProcessId::new(0, key).is_ok(), cfg!(target_os = "macos"));
     assert!(UncheckedProcessId::new(1, key).is_ok());
     // A Windows pid is a whole `DWORD`.
     for above in [i32::MAX as u32 + 1, u32::MAX] {

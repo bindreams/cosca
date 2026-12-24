@@ -33,21 +33,30 @@ impl TryFrom<StoredId> for UncheckedProcessId {
     }
 }
 
-/// The pid names no single process.
+/// No `ProcessId` of this platform can have the pid.
 #[cfg(any(windows, feature = "serde", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("pid {0} cannot name a single process")]
+#[error("no process here can have pid {0}")]
 pub(crate) struct InvalidPid(RawPid);
 
-/// Whether `pid` is one that `kill(2)` takes for a single process.
-#[cfg(all(unix, any(feature = "serde", test)))]
-fn names_one_process(pid: RawPid) -> bool {
+/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
+/// Linux: an open by pid takes neither 0 nor a number above `i32::MAX`.
+#[cfg(all(target_os = "linux", any(feature = "serde", test)))]
+fn can_be_held(pid: RawPid) -> bool {
     super::probe::signal_target(pid).is_some()
 }
 
-/// Whether `pid` is not 0: a Windows pid is a whole `DWORD`.
+/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
+/// macOS: 0 is `kernel_task`, and a number above `i32::MAX` turns negative in a C call.
+#[cfg(all(target_os = "macos", any(feature = "serde", test)))]
+fn can_be_held(pid: RawPid) -> bool {
+    i32::try_from(pid).is_ok()
+}
+
+/// Whether a `ProcessId` of this platform can have `pid`. Not whether it may be signalled: the send decides that.
+/// Windows: a pid is a whole `DWORD`, and no process opens as pid 0.
 #[cfg(windows)]
-fn names_one_process(pid: RawPid) -> bool {
+fn can_be_held(pid: RawPid) -> bool {
     pid != 0
 }
 
@@ -55,7 +64,7 @@ impl UncheckedProcessId {
     /// The one way in, for a decoded id and for the console-event proxy's arguments.
     #[cfg(any(windows, feature = "serde", test))]
     pub(crate) fn new(pid: RawPid, key: Key) -> Result<UncheckedProcessId, InvalidPid> {
-        if names_one_process(pid) {
+        if can_be_held(pid) {
             Ok(UncheckedProcessId(ProcessId { pid, key }))
         } else {
             Err(InvalidPid(pid))

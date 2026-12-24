@@ -44,13 +44,16 @@ fn an_id_has_its_stored_form_and_comes_back_equal_through_both_exits() {
 #[skuld::test]
 fn a_damaged_id_is_a_decode_error() {
     let key = keys()[0].1;
-    let mut damaged = vec![
-        format!(r#"{{"pid":0,"key":{key}}}"#),
+    let mut damaged: Vec<String> = vec![
         r#"{"pid":4242}"#.into(),
         r#"{"pid":4242,"key":123}"#.into(),
         // The record of 0.11 and before.
         r#"{"v":3,"platform":"windows","pid":4242,"token":"134301578477907396"}"#.into(),
     ];
+    // On macOS pid 0 is `kernel_task`.
+    if !cfg!(target_os = "macos") {
+        damaged.push(format!(r#"{{"pid":0,"key":{key}}}"#));
+    }
     if cfg!(unix) {
         damaged.push(format!(r#"{{"pid":2147483648,"key":{key}}}"#));
     }
@@ -82,13 +85,14 @@ fn a_damaged_id_is_a_decode_error() {
 }
 
 /// A file as a program keeps it: one session and many ids.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored<Id> {
+    session: Session,
+    ids: Vec<Id>,
+}
+
 #[skuld::test]
 fn a_live_batch_comes_back_from_json() {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Stored<Id> {
-        session: Session,
-        ids: Vec<Id>,
-    }
     let child = crate::test_child::blocker();
     let ids = vec![
         ProcessId::current(),
@@ -103,4 +107,29 @@ fn a_live_batch_comes_back_from_json() {
     assert_eq!(read.session, written.session);
     let checked: Result<Vec<_>, _> = read.ids.iter().map(|id| id.check(&read.session)).collect();
     assert_eq!(checked.expect("this session's ids"), ids);
+}
+
+/// `kernel_task`, pid 0, has an identity like any process, so a batch holding it comes back. Nothing is opened or
+/// signalled.
+///
+/// Mutant: the macOS pid rule is `signal_target`, so the batch does not decode.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_batch_holding_kernel_tasks_id_comes_back() {
+    let kernel_task = ProcessId::of(0).found().expect("macOS resolves pid 0");
+    let ids = vec![kernel_task, ProcessId::current()];
+    let written = Stored {
+        session: Session::current().expect("this session"),
+        ids: ids.clone(),
+    };
+    let json = serde_json::to_string(&written).expect("serialize");
+    let read: Stored<UncheckedProcessId> = serde_json::from_str(&json).expect("the batch decodes");
+    let checked: Result<Vec<_>, _> = read.ids.iter().map(|id| id.check(&read.session)).collect();
+    assert_eq!(checked.expect("this session's ids"), ids);
+    let assumed: Vec<_> = read
+        .ids
+        .iter()
+        .map(UncheckedProcessId::assume_current_session)
+        .collect();
+    assert_eq!(assumed, ids);
 }
