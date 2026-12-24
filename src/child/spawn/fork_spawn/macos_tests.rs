@@ -1,4 +1,5 @@
-//! The start-suspended spawn on the core: what each way its child can go makes of the start.
+//! The start on the core: what each way its child can go makes of it. The program is start-suspended where a
+//! test does not need it to run.
 //!
 //! The stand-ins for the fork below first fork a holder that never execs (`holder_then_fork`), after every
 //! descriptor of the spawn exists, as another thread's fork-without-exec would. Where a test says no block is
@@ -6,21 +7,26 @@
 //! is the defect: the hook records it and kills the holder, which ends a wait on the old channel or the gate.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use super::failed;
-use super::platform::{ended, own_id, start_suspended_via, NoContext, StartCall, Started};
+use super::platform::{ended, own_id, start_via, NoContext, OnFailure, StartCall, Started};
+use crate::child::front_kill_tests::sudo_report;
+use crate::child::spawn::fd_map::Plan;
 use crate::child::spawn::fork_exec::{Failure, Progress, StepFailure};
-use crate::child::spawn::identity_macos_tests::{is_reaped, reap_by_pid};
+use crate::child::spawn::identity_macos_tests::{end_unsignalled_and_reap, is_reaped, reap_by_pid};
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::moved_channel::send_part;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{spawn_lock, SpawnFailure};
 use crate::containment::{ContainMode, ContainRequest, Nesting, Prepared};
+use crate::elevation::front::TrackedKind;
+use crate::elevation::ElevationReport;
 use crate::error::{ChildFate, Error};
 use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Kernel as _, RawPid, SpawnKernel, UniqRead};
 use crate::os_process::fork::{CloneKind, Fork, ForkFn};
@@ -46,6 +52,8 @@ thread_local! {
     static FORKED: Cell<bool> = const { Cell::new(false) };
     /// The kernel of the start, for a stand-in that states rows about the child it forked.
     static STATED: RefCell<Option<Arc<FakeKernel<'static>>>> = const { RefCell::new(None) };
+    /// The read end of the pipe a child's program writes to once it runs, for [`sends_and_runs`].
+    static RUNS: Cell<RawFd> = const { Cell::new(-1) };
     /// The descriptor limit a stand-in lowered, to put back.
     static LIMIT: Cell<Option<libc::rlimit>> = const { Cell::new(None) };
 }
@@ -88,9 +96,16 @@ unsafe fn forked_alone(kind: CloneKind) -> Result<Fork, i32> {
     Ok(fork)
 }
 
-/// The start of `program` through `fork`, with a `Prepared` for `mode`.
-fn start(fork: ForkFn, program: &Program, mode: Option<ContainMode>) -> Result<(Started, Prepared), SpawnFailure> {
-    start_over(spawn_kernel(HostKernel), fork, program, mode)
+/// The start of `program` after `steps` through `fork`, with a `Prepared` for `mode`, launched as `elevation`
+/// says: an elevation front is started with no marker.
+fn start(
+    fork: ForkFn,
+    program: &Program,
+    steps: InChild,
+    mode: Option<ContainMode>,
+    elevation: Option<ElevationReport>,
+) -> Result<(Started, Prepared), SpawnFailure> {
+    start_over(spawn_kernel(HostKernel), fork, program, steps, mode, elevation)
 }
 
 /// [`start`], asking `kernel`.
@@ -98,10 +113,12 @@ fn start_over(
     kernel: SpawnKernel,
     fork: ForkFn,
     program: &Program,
+    mut steps: InChild,
     mode: Option<ContainMode>,
+    elevation: Option<ElevationReport>,
 ) -> Result<(Started, Prepared), SpawnFailure> {
     let own = own_id(&*kernel).expect("own id");
-    let mut steps = InChild::default();
+    let is_front = TrackedKind::of(elevation.as_ref()).front().is_some();
     let lock = spawn_lock();
     let prepared = crate::containment::prepare(
         &mut steps,
@@ -112,17 +129,21 @@ fn start_over(
         false,
         &crate::command::flags::FlagsRequest::default(),
         &[],
-        false,
+        is_front,
         None,
         &kernel,
     )
     .expect("prepare");
     assert_eq!(
         prepared.marker.is_some(),
-        mode.is_some(),
-        "precondition: a contained root, and only one, has a marker"
+        mode.is_some() && !is_front,
+        "precondition: a contained root that is no front, and only one, has a marker"
     );
-    start_suspended_via(fork, program, steps, prepared, kernel, own, SpawnPolicy::SYNC, lock)
+    let on_failure = OnFailure {
+        policy: SpawnPolicy::SYNC,
+        elevation,
+    };
+    start_via(fork, program, steps, prepared, kernel, own, on_failure, lock)
 }
 
 /// `path` with its own name as its argv, start-suspended.
@@ -132,9 +153,28 @@ fn suspended(path: &str) -> Program {
         .expect("the attributes")
 }
 
-/// Kills and reaps a started child through its box.
+/// `cat`, which runs until its stdin, a pipe, closes: the program, its steps, and the pipe's write end.
+fn cat() -> (Program, InChild, std::io::PipeWriter) {
+    let (stdin_read, stdin_write) = std::io::pipe().expect("a pipe");
+    let mut steps = InChild::default();
+    steps.map_stdio(Plan::stdio(BTreeMap::from([(0, OwnedFd::from(stdin_read))])));
+    (program_at("/bin/cat", &["cat"], &[]), steps, stdin_write)
+}
+
+/// Kills the unreaped child `pid` by its pid.
+fn kill_by_pid(pid: u32) {
+    // SAFETY: a plain system call; `pid` is this test's own unreaped child.
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) },
+        0,
+        "kill {pid}"
+    );
+}
+
+/// Kills a started child by its pid, since the box of an elevation front sends it nothing, and reaps it
+/// through its box.
 fn end(started: Started) {
-    _ = started.owned.signal(crate::signal::Sig::Kill);
+    kill_by_pid(started.pid);
     started.owned.wait(None).expect("reap the child");
 }
 
@@ -186,6 +226,14 @@ fn not_started(started: Result<(Started, Prepared), SpawnFailure>) -> Error {
         SpawnFailure::NotStarted(e) => e,
         other => panic!("expected `not started`, got {other:?}"),
     }
+}
+
+/// `error` says the child died before its exec, with no OS code: no call of the spawn failed.
+#[track_caller]
+fn assert_died_before_exec(error: &Error) {
+    let said = crate::error::said(error);
+    assert!(said.contains(super::DIED_BEFORE_EXEC), "{said}");
+    assert_eq!(crate::error::first_os_code(error), None, "{error:?}");
 }
 
 /// This process's sockets.
@@ -250,15 +298,22 @@ unsafe fn exits_before_sending(kind: CloneKind) -> Result<Fork, i32> {
 /// A child that exits before it sends its channel does not start, and the start returns at its exit,
 /// though a fork holds the old channel and the gate.
 ///
-/// Mutant: the wait for the move ignores the child's exit (it blocks, and the hook fails it).
+/// Mutants: the wait for the move ignores the child's exit (it blocks, and the hook fails it); the error of a
+/// child that left no record names an errno.
 #[skuld::test]
 fn a_child_that_exits_before_sending_is_not_started_at_its_exit() {
     let _holder = Holder;
     let (_hook, blocked) = no_block_allowed();
-    let started = start(exits_before_sending, &suspended("/usr/bin/true"), None);
+    let started = start(
+        exits_before_sending,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
-    not_started(started);
+    assert_died_before_exec(&not_started(started));
     reap_by_pid(child_pid());
 }
 
@@ -282,15 +337,22 @@ unsafe fn killed_before_sending(kind: CloneKind) -> Result<Fork, i32> {
 
 /// A child killed before it sends its channel does not start, and the start returns at its death.
 ///
-/// Mutant: the wait for the move ignores the child's exit.
+/// Mutants: the wait for the move ignores the child's exit; the error of a child that left no record names an
+/// errno.
 #[skuld::test]
 fn a_child_killed_before_sending_is_not_started_at_its_exit() {
     let _holder = Holder;
     let (_hook, blocked) = no_block_allowed();
-    let started = start(killed_before_sending, &suspended("/usr/bin/true"), None);
+    let started = start(
+        killed_before_sending,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
-    not_started(started);
+    assert_died_before_exec(&not_started(started));
     reap_by_pid(child_pid());
 }
 
@@ -329,7 +391,13 @@ fn a_child_that_exits_after_its_id_is_reaped() {
     };
     let _holder = Holder;
     let (hook, blocked) = no_block_allowed();
-    let started = start(sends_its_id_then_exits, &suspended("/usr/bin/true"), None);
+    let started = start(
+        sends_its_id_then_exits,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     drop(hook);
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
@@ -375,7 +443,13 @@ fn stopped_at_exec(pid: u32) {
 fn a_child_that_sends_and_execs_is_started_with_its_id() {
     let _holder = Holder;
     let (hook, blocked) = no_block_allowed();
-    let started = start(sends_and_execs, &suspended("/usr/bin/true"), None);
+    let started = start(
+        sends_and_execs,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     drop(hook);
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
@@ -387,6 +461,68 @@ fn a_child_that_sends_and_execs_is_started_with_its_id() {
     let frozen = crate::child::suspended::platform::await_frozen(&started.owned);
     end(started);
     frozen.expect("the child is stopped at the start of its program");
+}
+
+/// The fork, whose parent returns once the child's program has written to [`RUNS`]. Panics if the child ends
+/// instead.
+///
+/// # Safety
+///
+/// As [`ForkFn`]'s.
+unsafe fn sends_and_runs(kind: CloneKind) -> Result<Fork, i32> {
+    // SAFETY: the caller's contract.
+    match unsafe { forked(kind) }? {
+        Fork::Child => Ok(Fork::Child),
+        parent => {
+            // SAFETY: the test holds the pipe open.
+            let runs = unsafe { BorrowedFd::borrow_raw(RUNS.with(Cell::get)) };
+            while !crate::os_process::poll::is_readable(runs).expect("look at the program's pipe") {
+                assert!(has_not_exited(child_pid()), "the child died before its program ran");
+                std::thread::yield_now();
+            }
+            Ok(parent)
+        }
+    }
+}
+
+/// An ordinary child is started at its exec, and its program runs, though a fork holds the old channel: the
+/// start does not wait for that process to end.
+///
+/// Mutant: the wait after the move reads the old channel (the holder keeps it open: it blocks).
+#[skuld::test]
+fn an_ordinary_child_is_started_at_its_exec_though_a_fork_holds_the_old_channel() {
+    let _holder = Holder;
+    let (stdin_read, _stdin_write) = std::io::pipe().expect("a pipe");
+    let (runs_read, runs_write) = std::io::pipe().expect("a pipe");
+    RUNS.with(|runs| runs.set(runs_read.as_raw_fd()));
+    let mut steps = InChild::default();
+    steps.map_stdio(Plan::stdio(BTreeMap::from([
+        (0, OwnedFd::from(stdin_read)),
+        (1, OwnedFd::from(runs_write)),
+    ])));
+    let program = program_at("/bin/sh", &["sh", "-c", "printf r; read _ignored"], &[]);
+    let (hook, blocked) = no_block_allowed();
+    let started = start(sends_and_runs, &program, steps, None, None);
+    drop(hook);
+    assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
+    assert_holder_alive();
+    let (started, _) = started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}"));
+    let runs = has_not_exited(started.pid);
+    end(started);
+    assert!(runs, "the program had ended");
+}
+
+/// A started child's box holds the spawn's elevation report, so the child is known as a front.
+///
+/// Mutant: the box is built without the report.
+#[skuld::test]
+fn a_started_childs_box_holds_its_elevation_report() {
+    let (program, steps, _stdin) = cat();
+    let started = start(forked_alone, &program, steps, None, sudo_report());
+    let (started, _) = started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}"));
+    let front = started.owned.tracked_kind().front();
+    end(started);
+    assert!(front.is_some(), "the box does not know its child as sudo's front");
 }
 
 /// # Safety
@@ -403,21 +539,37 @@ unsafe fn sends_and_fails_its_exec(kind: CloneKind) -> Result<Fork, i32> {
     }
 }
 
+/// A program that does not exist, exactly named, so that no search refuses it before the exec.
+fn missing() -> Program {
+    let mut cmd = crate::Command::new();
+    cmd.raw_executable("/nonexistent/cosca-core").arg("cosca-core");
+    crate::test_support::program(&cmd, Vec::new())
+}
+
 /// A child that sends its channel and fails its exec does not start, with the exec's errno, and is torn down
 /// through its box.
 ///
 /// Mutants: the wait after the move reads the old channel; the child is not torn down.
 #[skuld::test]
 fn a_child_that_sends_and_fails_its_exec_is_not_started() {
+    assert_a_failed_exec_is_not_started(&missing().start_suspended().expect("the attributes"));
+}
+
+/// The same for an ordinary child, whose exec is another call.
+///
+/// Mutant: a failure record after the move is taken for a start.
+#[skuld::test]
+fn an_ordinary_child_that_fails_its_exec_is_not_started() {
+    assert_a_failed_exec_is_not_started(&missing());
+}
+
+/// The start of `program`, which is [`missing`], fails with `ENOENT` and its child reaped, without a block
+/// though a fork holds the old channel.
+#[track_caller]
+fn assert_a_failed_exec_is_not_started(program: &Program) {
     let _holder = Holder;
     let (_hook, blocked) = no_block_allowed();
-    // Exactly named, so that no search refuses it before the exec.
-    let mut cmd = crate::Command::new();
-    cmd.raw_executable("/nonexistent/cosca-core").arg("cosca-core");
-    let missing = crate::test_support::program(&cmd, Vec::new())
-        .start_suspended()
-        .expect("the attributes");
-    let started = start(sends_and_fails_its_exec, &missing, None);
+    let started = start(sends_and_fails_its_exec, program, InChild::default(), None, None);
     assert_eq!(*blocked.borrow(), Vec::<RawFd>::new(), "the start blocked");
     assert_holder_alive();
     let failure = match started {
@@ -470,7 +622,13 @@ fn a_child_that_exits_while_the_spawn_waits_is_not_started_at_its_exit() {
             }
         }
     });
-    let started = start(blocks_then_exits, &suspended("/usr/bin/true"), None);
+    let started = start(
+        blocks_then_exits,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     assert!(blocks.get() >= 1, "the start never waited for the child");
     assert_holder_alive();
     not_started(started);
@@ -507,16 +665,29 @@ unsafe fn without_sockets(kind: CloneKind) -> Result<Fork, i32> {
 }
 
 /// A child that cannot send its unique id over the gate does not start, and the error names the send. No
-/// box can be built without the id, so its zombie stays.
+/// box can be built without the id, so its zombie stays, and one warn names its pid.
 ///
-/// Mutants: `Settled` taken as may-have-started; two calls' kinds swapped.
+/// Mutants: `Settled` taken as may-have-started; two calls' kinds swapped; the warn goes.
 #[skuld::test]
 fn a_child_whose_send_of_its_id_fails_is_not_started_naming_the_call() {
-    let error = not_started(start(without_sockets, &suspended("/usr/bin/true"), None));
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let error = not_started(start(
+        without_sockets,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    ));
     reap_by_pid(child_pid());
     assert_eq!(crate::error::first_os_code(&error), Some(libc::ENOTSOCK), "{error:?}");
     let said = crate::error::said(&error);
     assert!(said.contains("sendmsg of its unique id"), "{said}");
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert!(
+        matches!(&warns[..], [warn] if warn.contains(&format!("child {} died before exec", child_pid()))),
+        "{warns:?}"
+    );
 }
 
 /// # Safety
@@ -545,7 +716,13 @@ unsafe fn without_free_descriptors(kind: CloneKind) -> Result<Fork, i32> {
 /// Mutant: the id is ignored when the channel settles the wait.
 #[skuld::test]
 fn a_child_that_cannot_make_the_moved_pipe_is_reaped_naming_the_call() {
-    let failure = failed_start(start(without_free_descriptors, &suspended("/usr/bin/true"), None));
+    let failure = failed_start(start(
+        without_free_descriptors,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    ));
     let (error, fate) = failure.expect_not_started_with_child();
     assert_eq!(fate, ChildFate::Reaped, "{error:?}");
     let pid = child_pid();
@@ -553,6 +730,28 @@ fn a_child_that_cannot_make_the_moved_pipe_is_reaped_naming_the_call() {
     assert_eq!(crate::error::first_os_code(&error), Some(libc::EMFILE), "{error:?}");
     let said = crate::error::said(&error);
     assert!(said.contains("pipe"), "{said}");
+}
+
+/// A child whose own step fails has sent its id by then: the move is its first step. So the failed start reaps
+/// it through its box.
+///
+/// Mutant: the move comes after the other steps (the failure comes with no id, and the zombie is left).
+#[skuld::test]
+fn a_child_whose_own_step_fails_has_sent_its_id_first() {
+    let Some(_done) = own_process(
+        test_path!(a_child_whose_own_step_fails_has_sent_its_id_first),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let mut steps = InChild::default();
+    steps.enter(c"/nonexistent/cosca-core".to_owned());
+    let program = program_at("/usr/bin/true", &["true"], &[]);
+    let failure = failed_start(start(forked_alone, &program, steps, None, None));
+    let (error, fate) = failure.expect_not_started_with_child();
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::ENOENT), "{error:?}");
+    assert_eq!(fate, ChildFate::Reaped, "{error:?}");
+    crate::test_child::assert_no_child_of_this_thread("the child whose step failed");
 }
 
 /// A start whose own process is refused its unique id fails before the fork: a child that shares its
@@ -592,7 +791,10 @@ fn a_process_refused_its_own_unique_id_starts_no_child() {
     }
 }
 
-/// Each call of the move is found by its kind, with its own error.
+/// Each call of the move is found by its kind, with its own error: a refused id read is unassessable, and any
+/// other call an IO error.
+///
+/// Mutant: the refused id read is an IO error with the same text.
 #[skuld::test]
 fn every_start_call_is_found_by_its_kind() {
     let rows = [
@@ -622,6 +824,13 @@ fn every_start_call_is_found_by_its_kind() {
             }),
             NoContext,
         );
+        let variant = match call {
+            StartCall::UniqueId => matches!(error, Error::Unassessable { .. }),
+            StartCall::Pipe | StartCall::Sendmsg | StartCall::Dup2 | StartCall::SendId => {
+                matches!(error, Error::Io(_))
+            }
+        };
+        assert!(variant, "{call:?}: {error:?}");
         assert_eq!(crate::error::first_os_code(&error), Some(errno), "{call:?}: {error:?}");
         let said = crate::error::said(&error);
         assert!(said.contains(text), "{call:?}: {said}");
@@ -646,10 +855,7 @@ fn a_child_that_ended_before_its_move_fails_with_what_its_channel_says() {
         "{unreadable:?}"
     );
     let said = crate::error::said(&unreadable);
-    assert!(
-        said.contains("reading the start-suspended child's gate or status channel"),
-        "{said}"
-    );
+    assert!(said.contains("reading the child's gate or status channel"), "{said}");
 }
 
 /// A fork the kernel refuses fails the start as not started, with the fork's errno: there is no child.
@@ -660,6 +866,8 @@ fn a_refused_fork_is_not_started_with_its_errno() {
     let refused = start(
         |_| crate::os_process::fork::fails_with(libc::EAGAIN),
         &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
         None,
     );
     let Err(failure) = refused else {
@@ -691,6 +899,8 @@ fn a_start_whose_box_is_refused_its_kqueue_makes_no_child() {
         spawn_kernel(Arc::clone(&kernel)),
         refused_fork,
         &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
         None,
     );
     let error = not_started(started);
@@ -770,7 +980,9 @@ fn a_start_whose_table_is_full_after_the_fork_is_torn_down_through_its_box() {
     let started = start(
         then_a_full_table,
         &suspended("/usr/bin/true"),
+        InChild::default(),
         Some(ContainMode::Strongest),
+        None,
     );
     if let Some(saved) = LIMIT.with(Cell::take) {
         // SAFETY: a valid `rlimit`.
@@ -842,13 +1054,51 @@ fn a_contained_start_that_fails_with_its_id_kills_the_markers_holders() {
     let started = start(
         sends_no_channel_then_waits,
         &suspended("/usr/bin/true"),
+        InChild::default(),
         Some(ContainMode::Strongest),
+        None,
     );
     assert_reaped_with_no_cleanup(failed_start(started));
     let holder = holder_pid().expect("a holder was forked").unsigned_abs();
     assert!(!has_not_exited(holder), "the holder {holder} is still running");
     let pid = child_pid();
     assert!(is_reaped(pid), "the child {pid} was reaped");
+}
+
+/// A contained front whose start loses its channel, with its id in hand, may have started its program. It is
+/// sent nothing and handed back. It is a tree walk's root, whose tree could be killed with no marker.
+///
+/// Mutants: the box is built without the report; a front's tree is swept.
+#[skuld::test]
+fn a_contained_front_that_lost_its_channel_is_sent_nothing_and_handed_back() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let Some(_done) = own_process(
+        test_path!(a_contained_front_that_lost_its_channel_is_sent_nothing_and_handed_back),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let _holder = Holder;
+    let started = start(
+        sends_no_channel_then_waits,
+        &program_at("/usr/bin/true", &["true"], &[]),
+        InChild::default(),
+        Some(ContainMode::TreeWalk),
+        sudo_report(),
+    );
+    let (cause, fate, front) = crate::test_child::expect_handed_back(failed_start(started).into(), ());
+    let pid = child_pid();
+    // As `end_unsignalled_and_reap`: a kill sent before this one would be the status.
+    // SAFETY: a plain system call; the front is this test's own unreaped child.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) }, 0);
+    let status = front.wait();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGUSR1),
+        "the front was signalled: {status:?}"
+    );
+    assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
 }
 
 /// # Safety
@@ -900,6 +1150,8 @@ fn a_start_that_cannot_look_at_its_child_reaps_it_by_its_id() {
         spawn_kernel(Arc::clone(&kernel)),
         sends_its_id_then_cannot_be_looked_at,
         &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
         None,
     );
     let (cause, fate) = failed_start(started).expect_may_have_started_with();
@@ -907,7 +1159,7 @@ fn a_start_that_cannot_look_at_its_child_reaps_it_by_its_id() {
     assert!(kernel.all_rows_taken(), "the wait looked twice");
     assert_eq!(crate::error::first_os_code(&cause), Some(libc::EIO), "{cause:?}");
     let said = crate::error::said(&cause);
-    assert!(said.contains("looking at the start-suspended child's exit"), "{said}");
+    assert!(said.contains("looking at the child's exit"), "{said}");
     let pid = child_pid();
     assert!(is_reaped(pid), "the child {pid} was reaped");
 }
@@ -958,7 +1210,13 @@ fn a_contained_start_with_no_id_leaves_no_live_child() {
         return;
     };
     crate::log_capture::install();
-    let started = start(then_no_gate, &suspended("/usr/bin/true"), Some(ContainMode::Strongest));
+    let started = start(
+        then_no_gate,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        Some(ContainMode::Strongest),
+        None,
+    );
     let failure = match started {
         Err(failure) => failure,
         Ok((started, _)) => {
@@ -987,7 +1245,13 @@ fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     };
     crate::log_capture::install();
     let mark = crate::log_capture::mark();
-    let started = start(then_no_gate, &suspended("/usr/bin/true"), None);
+    let started = start(
+        then_no_gate,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     let failure = match started {
         Err(failure) => failure,
         Ok((started, _)) => {
@@ -1002,15 +1266,47 @@ fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     assert_eq!(warns.len(), 1, "{warns:?}");
     for says in [
         "its unique id never reached this process",
-        "reading the start-suspended child's gate or status channel",
+        "reading the child's gate or status channel",
         "nothing signalled or waited on by pid",
     ] {
         assert!(warns[0].contains(says), "{says}: {}", warns[0]);
     }
-    // SAFETY: the test's own unreaped child.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    kill_by_pid(pid);
     reap_by_pid(pid);
     drop_kept_sockets();
+}
+
+/// A contained front whose id never came is left: nothing is sent to it, and the error names it as what `sudo`
+/// left.
+///
+/// Mutant: the arm does not ask for a front.
+#[skuld::test]
+fn a_contained_front_with_no_id_is_left_and_named() {
+    let Some(_done) = own_process(
+        test_path!(a_contained_front_with_no_id_is_left_and_named),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let (program, steps, _stdin) = cat();
+    let started = start(
+        then_no_gate,
+        &program,
+        steps,
+        Some(ContainMode::Strongest),
+        sudo_report(),
+    );
+    let error = Error::from(failed_start(started));
+    let pid = child_pid();
+    end_unsignalled_and_reap(pid);
+    drop_kept_sockets();
+    let detail = crate::test_child::detail_of(&error);
+    assert!(
+        detail.contains(&format!("pid {pid} is what sudo left")) && detail.contains("left unreaped"),
+        "{detail}"
+    );
+    let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
+    assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
 }
 
 // Other spawns, stdio, and the marker's warn =====
@@ -1094,7 +1390,13 @@ fn a_stopped_child_does_not_hold_up_another_spawn() {
             assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
         }
     });
-    let started = start(stops_before_sending, &suspended("/usr/bin/true"), None);
+    let started = start(
+        stops_before_sending,
+        &suspended("/usr/bin/true"),
+        InChild::default(),
+        None,
+        None,
+    );
     assert!(other.get(), "the other spawn did not finish");
     assert!(!CONTENDED.load(Ordering::SeqCst), "the other spawn waited for the lock");
     let (started, _) = started.unwrap_or_else(|failure| panic!("the start failed: {failure:?}"));
@@ -1106,7 +1408,7 @@ fn a_stopped_child_does_not_hold_up_another_spawn() {
 /// process-wide.
 #[skuld::test]
 fn a_start_suspended_spawn_with_stdio_closed_runs_its_program() {
-    use crate::child::spawn::late_report_tests::null_stdio;
+    use crate::test_support::marked_tree::null_stdio;
 
     let Some(done) = own_process(
         test_path!(a_start_suspended_spawn_with_stdio_closed_runs_its_program),

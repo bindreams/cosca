@@ -387,23 +387,6 @@ impl Tree {
         mechanism.kill(root)
     }
 
-    /// [`kill_unsettled`](Self::kill_unsettled) for a caller that waits for nothing: it names no member
-    /// first ([`Contains::send_kill`]). A tree that is none or delegated has nothing to kill and answers
-    /// `Ok`: a failed spawn's cleanup of a child with no tree of its own sends here.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn send_kill(&self, root: Option<&dyn Root>) -> TreeKillOutcome {
-        match &self.holder {
-            Holder::None | Holder::Delegated => {
-                debug_assert!(!self.released, "a send on a released tree");
-                TreeKillOutcome::Ran(Ok(()))
-            }
-            Holder::Contained(mechanism) => {
-                debug_assert!(!self.released, "a send on a released tree");
-                mechanism.send_kill(root).outcome()
-            }
-        }
-    }
-
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
     /// it. Returns the walk's token for `call` ([`hold_walked`](Self::hold_walked)). As for

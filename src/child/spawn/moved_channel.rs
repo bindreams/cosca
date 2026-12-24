@@ -6,8 +6,8 @@
 //!
 //! The message's data is the sender's: its length is all this module knows of it ([`GateReader`]). A sender
 //! may send it in parts: what came before the child failed or ended is the reader's to give. Linux's held
-//! child sends one byte with the descriptor. macOS's start-suspended child sends its unique id first, alone,
-//! and then the descriptor with one more byte.
+//! child sends one byte with the descriptor. macOS's child sends its unique id first, alone, and then the
+//! descriptor with one more byte.
 //!
 //! [`Reporter::move_channel`]: super::fork_exec::Reporter::move_channel
 
@@ -236,12 +236,12 @@ impl MoveFailed {
 
         Error::Io(match self {
             MoveFailed::Truncated => io::Error::other(format!(
-                "the {CHILD} child's status channel arrived without its descriptor{NO_DESCRIPTOR}: this process is \
+                "the {CHILD}'s status channel arrived without its descriptor{NO_DESCRIPTOR}: this process is \
                  at RLIMIT_NOFILE, or a security module refused it"
             )),
-            MoveFailed::Unmovable(e) => io_context(format!("moving the {CHILD} child's status channel above stdio"), e),
-            MoveFailed::Unknown(e) => io_context(format!("reading the {CHILD} child's gate or status channel"), e),
-            MoveFailed::Unlooked(e) => io_context(format!("looking at the {CHILD} child's {EXIT}"), e),
+            MoveFailed::Unmovable(e) => io_context(format!("moving the {CHILD}'s status channel above stdio"), e),
+            MoveFailed::Unknown(e) => io_context(format!("reading the {CHILD}'s gate or status channel"), e),
+            MoveFailed::Unlooked(e) => io_context(format!("looking at the {CHILD}'s {EXIT}"), e),
         })
     }
 }

@@ -54,9 +54,9 @@ fn run_tool(cmd: &mut crate::Command, inherited: Vec<(OsString, OsString)>) -> (
 /// environment, as if another thread had changed it after the read.
 ///
 /// Mutants: `prepare` decides the root from this process's environment (the child is a root, not
-/// `Delegated`); macOS lets std build the child's environment from this process's (the child prints this
-/// process's `PATH` and no marker); macOS layers the reading over this process's environment, without
-/// `env_clear` (the child prints this process's `HOME`).
+/// `Delegated`); the child gets this process's environment in place of the reading (it prints this
+/// process's `PATH` and no marker); the reading is layered over this process's environment (the child
+/// prints this process's `HOME`).
 #[skuld::test]
 fn every_decision_comes_from_the_environment_the_spawn_read() {
     assert!(

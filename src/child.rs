@@ -1277,11 +1277,17 @@ fn take_reader(pipes: &mut BTreeMap<Fd, ParentEnd>, fd: Fd) -> Option<PipeReader
 impl Command {
     /// Spawn the configured command.
     ///
-    /// # Linux
+    /// # Unix
     ///
     /// The child starts with `SIGPIPE` at its default, as std's does. A binary built with nightly
     /// `-Zon-broken-pipe=error` or `=inherit` still gets that here, where std would pass the parent's
     /// disposition.
+    ///
+    /// The call returns once the program has started or the child has ended. If a signal ends the child before
+    /// the program starts, the spawn fails with an error that says the program never ran. In the last moment
+    /// before that start it can instead succeed, and the child's wait reports the signal.
+    ///
+    /// # Linux
     ///
     /// No signal handler of this process runs in the child. A signal that reaches the child before the
     /// program starts acts as it would on the program, with two exceptions, for signals the calling thread
@@ -1291,13 +1297,18 @@ impl Command {
     ///   After a Ctrl-Z in that moment this process stops as usual, and the program starts and runs on.
     /// - `SIGPIPE` may do nothing if this process ignores it, as a Rust program does by default.
     ///
-    /// If a signal ends the child, the spawn fails with an error that says the program never ran. In the
-    /// last moment before the program starts it can instead succeed, and the child's wait reports the signal.
+    /// A child held up before the program starts, by a `SIGSTOP` or by a directory on a network mount that
+    /// does not answer, holds up this call and every other spawn of this process. The calling thread takes no
+    /// signal meanwhile. In a program with no other thread to take it, a `SIGTERM` acts only once the child
+    /// has gone on or ended; `SIGKILL` works at once.
     ///
-    /// The call returns once the program has started or the child has ended. A child held up before that, by
-    /// a `SIGSTOP` or by a directory on a network mount that does not answer, holds up this call and every
-    /// other spawn of this process. The calling thread takes no signal meanwhile. In a program with no other
-    /// thread to take it, a `SIGTERM` acts only once the child has gone on or ended; `SIGKILL` works at once.
+    /// # macOS
+    ///
+    /// Until the program starts, the child has this process's signal handlers and the calling thread's signal
+    /// mask. A signal that this process catches and the mask does not block runs that handler in the child,
+    /// and the program does not see it. A stop signal at its default stops the child. A child held up before
+    /// the program starts, by a stop or by a directory on a network mount that does not answer, holds up this
+    /// call and no other spawn.
     ///
     /// # Errors
     ///
@@ -1306,7 +1317,9 @@ impl Command {
     /// # Programs started without cosca
     ///
     /// On macOS and Windows, a program another thread starts without cosca during this call can inherit the
-    /// child's pipe ends: see [`spawn_lock`](crate::spawn_lock).
+    /// child's pipe ends. Reading such a pipe to its end, as [`output`](Command::output) does, then waits
+    /// until that program exits. Start the program through cosca or under
+    /// [`spawn_lock`](crate::spawn_lock), or not while cosca spawns with piped stdio.
     ///
     /// # Panics
     ///

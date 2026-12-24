@@ -1675,7 +1675,7 @@ pub(crate) fn is_root_spawn(marker_present: bool, mode: Option<ContainMode>) -> 
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnixSetup {
-    /// Add the `setsid` step to the spawn's in-child hook (ContainMode::Session). Must NOT be
+    /// Add the `setsid` step to the spawn's in-child steps (ContainMode::Session). Must NOT be
     /// combined with ProcessGroup on the same Command (EPERM on a session leader).
     Session,
     /// Add the process group step to the spawn's in-child steps (ContainMode::Strongest or default).
@@ -1688,7 +1688,7 @@ pub(crate) enum UnixSetup {
 
 /// Decide which Unix mechanism to apply for `mode` (root spawns only).
 /// Keeping this as a pure function makes the mutual-exclusivity invariant
-/// directly unit-testable without inspecting `std::process::Command` internals.
+/// directly unit-testable without a spawn.
 #[cfg(unix)]
 pub(crate) fn unix_setup_for(mode: Option<ContainMode>) -> UnixSetup {
     match mode {
@@ -1771,8 +1771,7 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
 
 /// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
 /// whether the spawn's one reading of this process's environment carries the nesting marker. On
-/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`, which the
-/// caller registers.
+/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
@@ -2017,7 +2016,7 @@ pub(crate) struct AttachFailure {
     pub(crate) cleanup: Option<Failures>,
     /// The program never ran, and the attach proves it: on Linux the child's own report (a
     /// `Strongest` child stopped before `exec` because its placement in its leaf was refused, or a
-    /// child in any mode sent no report, which its hook only leaves unsent by ending the child
+    /// child in any mode sent no report, which its steps only leave unsent by ending the child
     /// before `exec`); on Windows a strict root that could not be put in its Job Object and is proved not
     /// to have run (`prove_not_started`). Every other failure may have started the program.
     #[cfg_attr(
@@ -2038,7 +2037,7 @@ pub(crate) struct AttachFailure {
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
 /// `reason` back when the child may have run its program.
 ///
-/// The program never ran when the child sent no report (its hook ends it before `exec` after every
+/// The program never ran when the child sent no report (its steps end it before `exec` after every
 /// report it can send), or, under `strict`, its placement write failed (it stops before `exec`). A
 /// failed write otherwise is a child that went on in the process group. The error names the leaf;
 /// the write's errno is its source, and a failed read of `cgroup.procs` for the diagnosis a second

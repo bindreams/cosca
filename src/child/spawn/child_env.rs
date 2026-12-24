@@ -65,9 +65,7 @@ pub(super) fn child_env_over(
 }
 
 /// `env` with one entry per name, the first (`getenv`'s answer, the one [`path_of`](crate::lookup::env::path_of) reads), in name order:
-/// the environment of every macOS child. std keeps a command's environment as a map in name order and
-/// builds its envp from that, so the child std execs and the start-suspended one, both handed this, get
-/// the same envp.
+/// the environment of every macOS child.
 #[cfg(not(target_os = "linux"))]
 pub(super) fn one_per_name(env: &[(OsString, OsString)]) -> BTreeMap<&OsStr, &OsStr> {
     let mut kept = BTreeMap::new();

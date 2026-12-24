@@ -101,36 +101,43 @@ fn a_spawn_logs_nothing_while_it_holds_the_lock() {
     );
 }
 
-/// The warning of a marker that cannot be installed comes before anything is started, so a logger that
-/// panics leaves no child behind.
+/// The warning of a marker that cannot be installed comes before any child, so a logger that panics leaves
+/// none behind. The start here is refused its kqueue, which it makes before the fork: a spawn that warns only
+/// once it has a child does not warn at all.
 ///
-/// Mutant: the warning logged once the child has its `OwnedChild`, whose drop does not kill.
+/// Mutant: the warning is logged right after the start returned the child.
 #[cfg(target_os = "macos")]
 #[skuld::test]
-fn a_failed_marker_is_warned_of_before_the_child_is_adopted() {
-    use crate::child::spawn::fault::{set_at, SpawnPoint};
+fn a_failed_marker_is_warned_of_before_a_child_is_made() {
     use crate::containment::fdmarker::fault::{lock_for_log_assertion, set_fault, Fault};
-    use std::{cell::Cell, rc::Rc};
+    use crate::identity::{FakeKernel, HostKernel};
+    use crate::os_process::macos::kqueue::Subscription;
+    use crate::test_own_process::{own_process, test_path};
 
+    let Some(_done) = own_process(
+        test_path!(a_failed_marker_is_warned_of_before_a_child_is_made),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
     crate::log_capture::install();
     let _serialize = lock_for_log_assertion();
     set_fault(Some(Fault::Pipe));
     let mark = crate::log_capture::mark();
-    let warned = Rc::new(Cell::new(None));
-    let _armed = set_at(SpawnPoint::BeforeAdopt, {
-        let warned = Rc::clone(&warned);
-        move || {
-            let warning = "falling back to the pre-existing containment channel";
-            warned.set(Some(crate::log_capture::contains_since(mark, warning)));
-        }
-    });
+    let kernel = FakeKernel::over(&HostKernel).on_subscribe_refused(Subscription::Signal(libc::SIGCHLD), libc::ENOMEM);
 
     let mut cmd = crate::Command::new();
     cmd.raw_executable("/usr/bin/true").arg("true");
     cmd.contain_with(crate::ContainMode::Session);
-    cmd.spawn().expect("spawn").wait().expect("wait");
+    let refused = super::spawn_with(&mut cmd, kernel).expect_err("the start was refused its kqueue");
 
-    assert_eq!(warned.get(), Some(true), "whether the spawn had warned by the adoption");
+    let error = refused.expect_not_started();
+    assert_eq!(crate::error::first_os_code(&error), Some(libc::ENOMEM), "{error:?}");
+    crate::test_child::assert_no_child_of_this_thread("the start refused before its fork");
+    assert!(
+        crate::log_capture::contains_since(mark, "falling back to the pre-existing containment channel"),
+        "the spawn had not warned before it could have a child"
+    );
 }
 
 // `#[must_use]` lints -----

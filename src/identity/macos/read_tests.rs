@@ -330,3 +330,16 @@ fn macos_a_live_process_a_sandbox_hides_is_unknown() {
     assert_eq!(id.exists(), Existence::Unknown);
     assert_eq!(id.is_alive(), Liveness::Unknown);
 }
+
+/// The id a child reports is the one `proc_pidinfo` gives for it from outside.
+///
+/// Mutant: `own_unique_id` reads another flavor or another pid.
+#[skuld::test]
+fn own_unique_id_is_the_unique_id_of_this_process() {
+    use crate::identity::{HostKernel, Kernel as _, UniqRead};
+    let own = crate::identity::own_unique_id().expect("own id");
+    let UniqRead::Found(by_pid) = HostKernel.unique_info(std::process::id()) else {
+        panic!("this process has a unique id")
+    };
+    assert_eq!(own, by_pid.unique_id);
+}

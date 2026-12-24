@@ -1,8 +1,8 @@
 //! Moving a descriptor out of the stdio slots.
 //!
 //! With 0, 1 or 2 closed, the lowest free number is a stdio slot, and a descriptor created there is
-//! at risk twice: the application may `dup2` its stdio back over it, and std `dup2`s a child's
-//! stdio into those slots before any `pre_exec` hook runs. A descriptor this crate holds for a
+//! at risk twice: the application may `dup2` its stdio back over it, and a child
+//! `dup2`s its stdio into those slots before its later steps run. A descriptor this crate holds for a
 //! child's lifetime is therefore moved to 3 or above.
 
 use std::io;
@@ -102,9 +102,8 @@ pub(crate) fn dup_avoiding(fd: RawFd, forbidden: &[RawFd]) -> io::Result<RawFd> 
         // `close` can also report `EINTR` for the same reason (the kernel maps a restarted signal
         // to `EINTR` after the slot is already cleared). `fd_map`'s `fd` is any caller-supplied
         // `Stdio::from_file`, so it can live on either. Treating that as fatal — worse, as a
-        // `debug_assert!`ed logic bug — would panic `fd_map`'s post-fork child on a `close` that
-        // did exactly what it was asked; std aborts a panicking child silently, so `spawn()` would
-        // then wrongly return `Ok` for a child that never reached `exec`.
+        // `debug_assert!`ed logic bug — would panic `fd_map`'s post-fork child, which may not
+        // panic, on a `close` that did exactly what it was asked.
         let _ = unsafe { libc::close(tmp) };
         min = tmp
             .checked_add(1)

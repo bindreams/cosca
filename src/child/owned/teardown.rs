@@ -473,21 +473,6 @@ impl TeardownOutcome {
     }
 }
 
-/// What the root's own kill came to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootKill {
-    /// The root's kill was sent: its reap is pending, and the root may be a zombie still.
-    Sent,
-    /// The root's exit is already recorded (`exit_seen`): the zombie is consumed at drop, and nothing
-    /// was sent or is pending.
-    Reaped,
-    /// The root's kill was refused, and one look settled the root (it is still running, or gone); or
-    /// the root was sent no kill of its own because its tree's kill ended it
-    /// ([`begin_reap_after_tree_kill`](OwnedChild::begin_reap_after_tree_kill)): its reap is then
-    /// pending, and the root may be a zombie still.
-    Refused,
-}
-
 /// What a teardown over a handle may come to: what the handle allows, from its constructor
 /// ([`KillRefusal`], [`OsChild::wait_may_fail`](crate::os_process::child::OsChild::wait_may_fail)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,36 +561,9 @@ impl OwnedChild {
     /// Returns the child's fate, and what to say of how it went (the outcome's clause). It
     /// logs nothing but that slow-teardown warn.
     pub(crate) fn tear_down(&self, id: Option<ProcessId>, kill: Kill, warn_after: Option<Duration>) -> TeardownOutcome {
-        self.tear_down_between(id, kill, warn_after, |_| false)
-    }
-
-    /// [`tear_down`](Self::tear_down), running `between` once the kill is made and before the wait
-    /// for the root is settled, told what the root's kill came to ([`RootKill`]).
-    ///
-    /// `between` answers whether it waited for the root's exit itself, warning past `warn_after`;
-    /// the wait it leaves then carries no threshold, so one teardown warns once. Its wait has said so
-    /// only if it passed the threshold or saw the root reapable: a zombie a tracer holds counts as
-    /// exited there, and its reap may still be slow. The answer is read only when a wait is pending.
-    pub(crate) fn tear_down_between(
-        &self,
-        id: Option<ProcessId>,
-        kill: Kill,
-        warn_after: Option<Duration>,
-        between: impl FnOnce(RootKill) -> bool,
-    ) -> TeardownOutcome {
         match self.begin_tear_down(id, kill, warn_after) {
-            BeginOutcome::Done(torn) => {
-                between(if torn.refused.is_some() {
-                    RootKill::Refused
-                } else {
-                    RootKill::Reaped
-                });
-                torn
-            }
-            BeginOutcome::Wait(wait) => {
-                let warned = between(wait.root_kill);
-                wait.settle_unless_warned(self, warned)
-            }
+            BeginOutcome::Done(torn) => torn,
+            BeginOutcome::Wait(wait) => wait.settle(self),
         }
     }
 
@@ -634,7 +592,6 @@ impl OwnedChild {
                     id,
                     self.teardown_subject(),
                     disposition,
-                    RootKill::Sent,
                 );
                 // The exit is recorded for good: asking again answers it, and blocks on nothing.
                 if self.exit_seen() {
@@ -660,7 +617,7 @@ impl OwnedChild {
     ) -> TeardownWait {
         #[cfg(test)]
         crate::child::spawn::fault::run_between_kill_and_wait();
-        TeardownWait::new(self, warn_after, true, id, subject, disposition, RootKill::Refused)
+        TeardownWait::new(self, warn_after, true, id, subject, disposition)
     }
 
     /// What the clause of a root teardown calls a plain child.
@@ -818,9 +775,6 @@ pub(crate) struct TeardownWait {
     subject: String,
     /// As for [`Kill`].
     disposition: Disposition,
-    /// What the root's own kill came to, for [`OwnedChild::tear_down_between`]'s hook: `Sent`, or
-    /// `Refused` when only a tree kill ended the root.
-    root_kill: RootKill,
 }
 
 impl TeardownWait {
@@ -831,14 +785,12 @@ impl TeardownWait {
         id: Option<ProcessId>,
         subject: String,
         disposition: Disposition,
-        root_kill: RootKill,
     ) -> TeardownWait {
         TeardownWait {
             pending: Pending::new(child, warn_after, reached),
             id,
             subject,
             disposition,
-            root_kill,
         }
     }
 
@@ -847,15 +799,6 @@ impl TeardownWait {
     pub(crate) fn settle(self, child: &OwnedChild) -> TeardownOutcome {
         let settlement = self.pending.settle(child);
         self.outcome(child, &settlement)
-    }
-
-    /// [`settle`](Self::settle) with no threshold when `warned`: the caller's own wait has said the
-    /// root is slow.
-    fn settle_unless_warned(mut self, child: &OwnedChild, warned: bool) -> TeardownOutcome {
-        if warned {
-            self.pending.warn_after = None;
-        }
-        self.settle(child)
     }
 
     /// [`settle`](Self::settle) awaited, with no warn. By reference: a caller whose future is dropped

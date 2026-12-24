@@ -9,7 +9,7 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use super::Part;
 
 /// What a [`MoveFailed`](super::MoveFailed)'s error calls the child.
-pub(super) const CHILD: &str = "held";
+pub(super) const CHILD: &str = "held child";
 
 /// What that error calls what the wait looks at for the child's exit.
 pub(super) const EXIT: &str = "pidfd";
