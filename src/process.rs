@@ -112,10 +112,17 @@ impl Process {
     /// Returns at once for a process that has already exited. On macOS
     /// "exited" is a zombie or gone: once this returns, [`ProcessId::is_alive`] never reads `Alive`.
     /// `Err` only on a wait failure; on Windows, for a handle without `SYNCHRONIZE`, while the
-    /// process runs (`ERROR_ACCESS_DENIED`). On macOS the first look at the process (a wait, a
-    /// timed wait or [`is_alive`](Self::is_alive)) arms its exit watch, a kqueue, so a wait there
-    /// can also fail with [`Error::Io`] when the kqueue cannot be created or armed (`EMFILE`), or
-    /// [`Error::Unassessable`] when the process's unique id or state cannot be read.
+    /// process runs (`ERROR_ACCESS_DENIED`). On macOS the first look (a wait, timed wait or
+    /// [`is_alive`](Self::is_alive)) arms the process's exit watch, a kqueue; a blocking wait on a
+    /// running process holds one more until it returns. A wait can also fail with [`Error::Io`] when
+    /// either cannot be created or armed (`EMFILE`), or [`Error::Unassessable`] when the process's
+    /// unique id or state cannot be read.
+    ///
+    /// On macOS, a process that asks to be traced (`PT_TRACE_ME`, as a program launched under a
+    /// debugger does) and exits before a signal reaches it is a zombie whose exit the kernel reports
+    /// to its parent alone. A `wait` that was already blocked then returns once the parent waits for
+    /// it or exits. [`is_alive`](Self::is_alive), a new `wait` and the end of a
+    /// [`wait_timeout`](Self::wait_timeout) read the zombie themselves.
     pub fn wait(&self) -> Result<(), Error> {
         let exited = crate::os_process::drive::exited_held(&*self.os, None)?;
         debug_assert!(exited);

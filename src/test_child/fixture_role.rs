@@ -61,6 +61,8 @@ static ROLES: &[&FixtureRole] = &[
     &super::held_parent::ROLE,
     #[cfg(target_os = "linux")]
     &super::fuse_server::ROLE,
+    #[cfg(target_os = "macos")]
+    &super::traced_orphan::ROLE,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]
