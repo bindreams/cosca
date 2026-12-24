@@ -10,7 +10,9 @@ use crate::containment::dispatch::{TreeKillOutcome, TreeKilled};
 use crate::identity::{FakeKernel, HostKernel, ProcessId};
 use crate::test_child::{live_exiting_member as live_member, release_unsignalled as release, StdChild};
 
-use super::treewalk_view_tests::{assert_unassessable_naming, live_member_with_descendant};
+use super::treewalk_view_tests::{
+    assert_sent_nothing_and_names_the_unread, assert_unassessable_naming, live_member_with_descendant,
+};
 use super::treewalk_walks_tests::walks;
 
 /// The flags of a thread inside `do_exit`, as measured on Linux 6.12.113: `PF_EXITING`, and `0x8` with it.
@@ -22,7 +24,7 @@ fn exiting_root(root: ProcessId) -> FakeKernel<'static> {
 }
 
 /// `kernel`, in which `root`, whose only thread is its own, has begun to exit.
-pub(super) fn with_exiting_root(kernel: FakeKernel<'static>, root: ProcessId) -> FakeKernel<'static> {
+pub(crate) fn with_exiting_root(kernel: FakeKernel<'static>, root: ProcessId) -> FakeKernel<'static> {
     state_exiting_root(&kernel, root);
     kernel
 }
@@ -103,12 +105,12 @@ fn a_terminate_of_a_root_that_has_begun_to_exit_signals_its_members_and_lists_th
         &super::ByIdentity::new(&kernel, root),
         crate::containment::TreeStop::default(),
     );
-    let (super::SendAnswer::Sent(Ok(())), Some(listing)) = walked else {
+    let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
         panic!("the members were walked");
     };
     assert_eq!(listing.members, [descendant]);
     assert!(
-        !listing.complete,
+        !listing.complete() && !listing.unread,
         "the exit's reparenting may have taken members out of the walk"
     );
     assert_both_signalled("terminate", child, libc::SIGTERM);
@@ -135,7 +137,7 @@ fn a_root_that_has_begun_to_exit_with_no_member_is_no_root_and_nothing_is_sent()
         crate::containment::TreeStop::default(),
     );
     assert!(
-        matches!(termed, (super::SendAnswer::RootExited(_), None)),
+        matches!(termed, (super::SendAnswer::RootExited(_), super::Sighting::Nothing)),
         "nothing is sent"
     );
     // Never signalled: the member ends by its own clean exit.
@@ -209,12 +211,12 @@ fn a_terminate_whose_exit_flag_cannot_be_read_signals_its_members_and_lists_them
             &super::ByIdentity::new(&kernel, root),
             crate::containment::TreeStop::of(signal),
         );
-        let (super::SendAnswer::Sent(Ok(())), Some(listing)) = walked else {
+        let (super::SendAnswer::Sent(Ok(())), super::Sighting::Listing(listing)) = walked else {
             panic!("the members were walked");
         };
         assert_eq!(listing.members, [descendant]);
         assert!(
-            !listing.complete,
+            !listing.complete() && !listing.unread,
             "a listing with an unread flag cannot vouch for the tree"
         );
         assert_both_signalled("terminate", child, signo);
@@ -250,10 +252,42 @@ fn a_walk_with_no_member_whose_exit_flag_cannot_be_read_sends_nothing() {
             termed,
             (
                 super::SendAnswer::NotSent(crate::error::Error::Unassessable { .. }, _),
-                None
+                super::Sighting::Nothing
             )
         ),
         "nothing is sent"
+    );
+    release(child);
+}
+
+/// The same over a candidate that could not be read: nothing is sent, and the walk tells that it
+/// met a process it could not read and its answer names that process, so a later kill through the handle, which can read the flag, does not
+/// vouch for the tree.
+///
+/// Mutants: a walk that sends nothing tells of nothing; the answer drops what the walk could not read.
+#[skuld::test]
+fn a_terminate_that_sends_nothing_for_an_unread_flag_tells_of_a_process_it_could_not_read() {
+    let (child, root, descendant) = live_member_with_descendant();
+    let kernel = flag_unreadable(root).on_pidfd_open(descendant.pid(), Err(rustix::io::Errno::MFILE));
+
+    let (answer, sighting) = super::terminate(
+        &kernel,
+        root,
+        &super::ByIdentity::new(&kernel, root),
+        crate::containment::TreeStop::default(),
+    );
+
+    assert!(matches!(answer, super::SendAnswer::NotSent(..)), "{answer:?}");
+    assert!(matches!(sighting, super::Sighting::ProcessUnread), "{sighting:?}");
+    let err = assert_sent_nothing_and_names_the_unread(answer, descendant);
+    assert!(
+        err.to_string().contains("exit has begun could not be read"),
+        "the flag's own failure stays the answer: {err}"
+    );
+    assert_eq!(
+        crate::error::first_os_code(&err),
+        Some(libc::EIO),
+        "the flag's cause comes first: {err:?}"
     );
     release(child);
 }

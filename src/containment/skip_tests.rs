@@ -319,25 +319,31 @@ fn walking_tree() -> Tree {
     )))
 }
 
-/// Members an earlier kill refused, as a settlement holds them: each is a pid and its identity, if
-/// it was read.
-fn refused(tree: &Tree, members: &[(u32, Option<crate::identity::ProcessId>)]) {
+/// [`walking_tree`], and a member that no kill of it reaches.
+fn walking_tree_and_unreachable_member() -> (Tree, crate::identity::ProcessId) {
+    let (walker, id) = crate::test_child::over_fake::walker_and_unreachable_member(1);
+    (Tree::contained(walker), id)
+}
+
+/// Members an earlier kill refused, as a settlement holds them.
+fn refused(tree: &Tree, members: &[crate::identity::ProcessId]) {
     use crate::containment::dispatch::{MemberLeft, Unkilled};
     tree.settle(TreeKillOutcome::Ran(Err(Unkilled {
         members: members
             .iter()
-            .map(|&(pid, id)| MemberLeft {
+            .map(|&id| MemberLeft {
                 error: crate::error::Error::MemberNotKilled {
-                    pid,
-                    source: std::sync::Arc::new(crate::error::Error::Unassessable {
-                        detail: "its identity could not be read".into(),
+                    pid: id.pid(),
+                    source: std::sync::Arc::new(crate::error::Error::Containment {
+                        detail: "the kill was refused".into(),
                         source: None,
                     }),
                 },
-                id,
+                id: Some(id),
             })
             .collect(),
         root: None,
+        process_unread: false,
     })))
     .answer
     .expect_err("the members were left");
@@ -353,8 +359,8 @@ fn refused(tree: &Tree, members: &[(u32, Option<crate::identity::ProcessId>)]) {
 #[skuld::test]
 fn a_skipped_kill_answers_a_member_the_tree_holds_for_either_kind() {
     for (kind, why) in kinds() {
-        let tree = walking_tree();
-        refused(&tree, &[(7, None)]);
+        let (tree, left) = walking_tree_and_unreachable_member();
+        refused(&tree, &[left]);
 
         let answer = kill_call("skip_held_probe_e1")
             .answer(&tree, skip(why()), None)
@@ -365,7 +371,7 @@ fn a_skipped_kill_answers_a_member_the_tree_holds_for_either_kind() {
         assert!(
             members
                 .iter()
-                .any(|member| matches!(member, crate::error::Error::MemberNotKilled { pid: 7, .. })),
+                .any(|member| matches!(member, crate::error::Error::MemberNotKilled { pid, .. } if *pid == left.pid())),
             "{kind}: the member the tree holds is named: {answer:?}"
         );
         let said = crate::error::Report(&answer).to_string();
@@ -386,8 +392,8 @@ fn a_skipped_kill_that_left_a_member_says_what_it_skipped_and_killed() {
     for (kind, why) in kinds() {
         let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
         let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
-        let tree = walking_tree();
-        refused(&tree, &[(7, None), (id.pid(), Some(id))]);
+        let (tree, left) = walking_tree_and_unreachable_member();
+        refused(&tree, &[left, id]);
 
         let settled = kill_call("skip_left_probe_h1").answer(&tree, skip(why()), None);
 
@@ -399,7 +405,7 @@ fn a_skipped_kill_that_left_a_member_says_what_it_skipped_and_killed() {
             answer
                 .left_members()
                 .iter()
-                .any(|member| matches!(member, crate::error::Error::MemberNotKilled { pid: 7, .. })),
+                .any(|member| matches!(member, crate::error::Error::MemberNotKilled { pid, .. } if *pid == left.pid())),
             "{kind}: the member left is named: {answer:?}"
         );
         let said = crate::error::Report(&answer).to_string();
@@ -422,7 +428,7 @@ fn a_skipped_kill_that_killed_a_held_member_says_so_for_either_kind() {
         let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
         let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
         let tree = walking_tree();
-        refused(&tree, &[(id.pid(), Some(id))]);
+        refused(&tree, &[id]);
 
         let settled = kill_call("skip_held_probe_e2").answer(&tree, skip(why()), None);
 
@@ -467,7 +473,7 @@ fn a_skipped_kill_that_signalled_the_root_and_killed_a_held_member_says_both() {
             let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
             let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
             let tree = walking_tree();
-            refused(&tree, &[(id.pid(), Some(id))]);
+            refused(&tree, &[id]);
             let mark = crate::log_capture::mark();
 
             let settled = kill_call("skip_held_probe_e3").answer(&tree, skip(why()), Some(Ok(sent)));
@@ -676,12 +682,12 @@ fn a_skipped_kill_over_a_killed_tree_says_whether_a_later_call_can_look_for_the_
 fn a_skip_is_not_moot_over_a_tree_moved_off_killed() {
     let whys: [fn() -> Why; 1] = [|| Why::untrusted(&crate::signal::RootState::Unpinned)];
     for why in whys {
-        let tree = walking_tree();
+        let (tree, left) = walking_tree_and_unreachable_member();
         tree.settle(TreeKillOutcome::Ran(Ok(())))
             .answer
             .expect("a kill that left nothing");
         assert!(tree.is_killed());
-        refused(&tree, &[(7, None)]);
+        refused(&tree, &[left]);
         assert!(!tree.is_killed(), "a member left moves the tree off killed");
 
         kill_call("skip_moot_probe_g2")

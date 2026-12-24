@@ -14,7 +14,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
-use crate::containment::treewalk::{Left, Listing};
+use crate::containment::treewalk::{Left, Sighting};
 use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
 
@@ -128,6 +128,8 @@ struct StatedMembers {
     named: Vec<ProcessId>,
     /// The detail of each member it could not name.
     unnamed: Vec<String>,
+    /// Whether it states that its walk met a process it could not read.
+    unread: bool,
     /// The detail of a listing it cannot make.
     unlistable: Option<String>,
 }
@@ -289,6 +291,13 @@ impl FakeContains {
         self
     }
 
+    /// Windows: a mechanism that states its walk met a process it could not read.
+    #[cfg(windows)]
+    pub(crate) fn with_a_process_unread(mut self) -> FakeContains {
+        self.members.unread = true;
+        self
+    }
+
     /// Windows: a mechanism that states its listing cannot be made, for `detail`.
     #[cfg(windows)]
     pub(crate) fn unable_to_list(mut self, detail: &str) -> FakeContains {
@@ -356,12 +365,7 @@ impl Contains for FakeContains {
         }
     }
 
-    fn send_terminate(
-        &self,
-        _pid: u32,
-        _root: Option<&dyn Root>,
-        how: TreeStop,
-    ) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         self.record("terminate");
         let stated = self
             .terminate_answers
@@ -379,7 +383,7 @@ impl Contains for FakeContains {
                 earlier,
             }
         });
-        (sent, None)
+        (sent, Sighting::Nothing)
     }
 
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),
@@ -395,6 +399,7 @@ impl Contains for FakeContains {
             None => Ok(Members {
                 named: self.members.named.clone(),
                 unnamed: self.members.unnamed.iter().map(unassessable).collect(),
+                unread: self.members.unread,
             }),
         }
     }

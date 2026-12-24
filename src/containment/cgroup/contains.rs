@@ -10,7 +10,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::AwaitableRelease;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::tree_kill::Unnamed;
-use crate::containment::treewalk::Listing;
+use crate::containment::treewalk::Sighting;
 use crate::containment::{Containment, Root, RootReach, TerminateOutcome, TreeFreezer, TreeKill, TreeStop};
 
 // The leaf's `Debug` hides its path; `subject` names it.
@@ -120,14 +120,12 @@ impl Contains for CgroupLeaf {
         TreeKill::of(sent, &*self.kernel).root_reach(reach)
     }
 
-    fn send_terminate(
-        &self,
-        _pid: u32,
-        _root: Option<&dyn Root>,
-        how: TreeStop,
-    ) -> (TerminateOutcome, Option<Listing>) {
+    fn send_terminate(&self, _pid: u32, _root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
         let signal = how.signal();
-        (TerminateOutcome::of(self.terminate(signal), Some(how.earlier())), None)
+        (
+            TerminateOutcome::of(self.terminate(signal), Some(how.earlier())),
+            Sighting::Nothing,
+        )
     }
 
     fn drain_edge(&self) -> Option<DrainEdge<'_>> {

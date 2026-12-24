@@ -466,8 +466,8 @@ impl Child {
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
     ///
-    /// On the `TreeWalk` mechanism, an [`Error::Unassessable`] (or `Unsupported`) means the
-    /// process table could not be read or trusted, so the descendants could not be found: NOTHING
+    /// On the `TreeWalk` mechanism, a process table that could not be read or trusted is an
+    /// [`Error::Unassessable`] (or `Unsupported`): the descendants could not be found, so NOTHING
     /// was killed, the root included, and a retry can work. The members the handle holds are the
     /// exception once the handle sees the root exited: no walk reaches anything then, so they are
     /// killed by identity in that call. While it sees the root running, or cannot say, they are kept
@@ -484,12 +484,16 @@ impl Child {
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
     /// [`Error::MembersLeft`] of every member, each an [`Error::MemberNotKilled`] naming it and why:
-    /// its identity could not be read, or its kill was refused. The handle keeps the members the walk
-    /// left, and those a [`terminate_tree`](Child::terminate_tree) or
+    /// its identity could not be read, or its kill was refused. A held member the walk could not read is named
+    /// once if this call cannot kill it by identity either, and not at all if it can. The handle keeps the
+    /// members the walk left, and those a [`terminate_tree`](Child::terminate_tree) or
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) `SIGTERM` walk reached: a later
     /// `kill_tree`, or the
-    /// drop, kills those whose identity was read again, and reports the others again. That holds
-    /// whatever the later walk finds, a root that is gone included. A walk that cannot be made kills
+    /// drop, kills them again by identity. That holds whatever the later walk finds, a root that is gone
+    /// included. Once a walk of this handle, a `terminate_tree`'s or a `stop::send_wm_close`'s included,
+    /// met a process whose identity could not be read, every later `kill_tree` kills what it finds and is an error,
+    /// [`Error::Unassessable`] where nothing else is left: whether that process, or what it started, still
+    /// runs is unknown, and the drop warns. A walk that cannot be made kills
     /// nothing of its own (the root stays for a retry's walk of what is still under it), and over a
     /// root the handle sees running it keeps the members held and still answers the ones an earlier
     /// kill refused (above). Once those
@@ -872,9 +876,9 @@ impl Child {
     /// here, [`Unknown`](crate::stop::SendOutcome::Unknown) for the proxy's). A caller that only wants the tree
     /// gone calls [`kill_tree`](Child::kill_tree) after any error.
     ///
-    /// **macOS `Containment::FdMarker`:** `Err` means at least one known or suspected tree member
-    /// could not be assessed or signalled this call, whereas a `TreeWalk` signal only warns of a
-    /// refused send. The tree may still be partially alive after such an `Err`. This is a real,
+    /// **`Containment::TreeWalk`, and macOS `Containment::FdMarker`:** `Err` can mean that at least one
+    /// known or suspected tree member could not be assessed or signalled this call; every other one was
+    /// signalled all the same. The tree may still be partially alive after such an `Err`. This is a real,
     /// expected outcome on a real host (e.g. a member that `exec`s a setuid binary becomes
     /// unqueryable), not a bug to route around by ignoring the `Result`.
     ///

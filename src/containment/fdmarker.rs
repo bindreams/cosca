@@ -684,7 +684,7 @@ use crate::containment::drain_edge::DrainEdge;
 use crate::containment::mechanism::{Contains, Release};
 use crate::containment::root::NumberLook;
 use crate::containment::sweep_passes::run_passes;
-use crate::containment::treewalk::{KillOutcome, Listing};
+use crate::containment::treewalk::{KillOutcome, Sighting};
 use crate::containment::unix::KillReach;
 use crate::containment::{
     Containment, Root, RootReach, SendAnswer, Skip, TerminateOutcome, TreeKill, TreeStop, UnsentKind, Why,
@@ -738,7 +738,7 @@ impl<'k> SweepState<'k> {
     }
 
     /// Folds the outcome of a kill of `id` by identity into the sweep, for a walk member and a marker
-    /// holder alike. [`KillOutcome::NotAttempted`] means the OS refused to query or signal an identity
+    /// holder alike. `NotOpened` or `Refused` means the OS refused to query or signal an identity
     /// that was resolved: a known member left running, not a gap in discovery, so the sweep is
     /// `incomplete`, and it is not retried (see [`Marker::sweep_pass`]). Any delivered signal is
     /// `delivered`; only a `SIGKILL` that was delivered or found the exit begun adds `id` to `killed`: to
@@ -756,7 +756,7 @@ impl<'k> SweepState<'k> {
                     (false, _) => {}
                 }
             }
-            KillOutcome::NotAttempted(_) => self.incomplete = true,
+            KillOutcome::NotOpened(_) | KillOutcome::Refused(_) => self.incomplete = true,
             KillOutcome::AlreadyGone if root && signal == Sig::Kill => self.killed.found_root(RootReach::Reached, None),
             KillOutcome::AlreadyGone => {}
         }
@@ -802,8 +802,8 @@ impl Contains for Marker {
         self.kill_tree(root)
     }
 
-    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Option<Listing>) {
-        (self.terminate_tree(root, how), None)
+    fn send_terminate(&self, _pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting) {
+        (self.terminate_tree(root, how), Sighting::Nothing)
     }
 
     /// The marker pipe's EOF, advisory: see [`TreeDrain`](crate::containment::TreeDrain).
@@ -1207,12 +1207,12 @@ impl Marker {
     /// running when it could not have; `*incomplete = true` is what keeps `finish_sweep` from
     /// reporting `Ok(())` regardless. A marker-holder pid that resolves `Resolved::Unknown`
     /// (access denied), a `MarkerQuery::Denied` re-check, and a `kill_by_identity`/`kill_holder`
-    /// outcome of `KillOutcome::NotAttempted` (the OS refused to query or signal an identity
+    /// outcome of `NotOpened` or `Refused` (the OS refused to query or signal an identity
     /// that WAS resolved), are each a known member this pass could not verify or reach; the
     /// caller folds every one of them into the same `incomplete` flag, checked exactly once by
     /// `finish_sweep`.
     ///
-    /// A `NotAttempted` identity is NOT retried on a later pass — retrying would hit the same OS
+    /// Such an identity is NOT retried on a later pass — retrying would hit the same OS
     /// refusal again — but it IS already in `seen`, so it does not re-enter `new_walk`/
     /// `new_holders` either; it is simply left running, logged, and folded into `incomplete`,
     /// the same disposition `treewalk::hard_kill`'s single pass already gives it. The same
@@ -1589,7 +1589,7 @@ impl Marker {
     /// signal (almost always the credential-changing `exec` the module docs name), not the
     /// documented `close(fd)` escape. `holders()`'s own aggregate-only denial logging does not
     /// apply here for exactly that reason: this pid is not an arbitrary host process, it is a
-    /// confirmed candidate, so a denial here is a [`KillOutcome::NotAttempted`], warned of here.
+    /// confirmed candidate, so a denial here is a [`KillOutcome::NotOpened`], warned of here.
     ///
     /// Returns the outcome of the kill for the caller to fold ([`SweepState::record`]), or `None` for a
     /// confirmed non-holder (nothing to fold: not incomplete, just resolved).
@@ -1611,7 +1611,7 @@ impl Marker {
                     id.pid()
                 );
                 log::warn!("{detail} - not signalled, left running");
-                Some(KillOutcome::NotAttempted(Error::Unassessable { detail, source: None }))
+                Some(KillOutcome::NotOpened(Error::Unassessable { detail, source: None }))
             }
             MarkerQuery::Held => {
                 let outcome = crate::containment::treewalk::kill_by_identity(&*self.kernel, id, signal);

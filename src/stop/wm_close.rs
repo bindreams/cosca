@@ -509,7 +509,11 @@ enum AttemptOutcome {
 fn attempt(target: &StopTarget<'_>, list: impl Fn(&[u32]) -> io::Result<Vec<Listed>>) -> AttemptOutcome {
     let not_sent = |error| AttemptOutcome::Answered(SendAnswer::NotSent(error, UnsentKind::NotSent));
     let root = target.pid();
-    let Members { named, unnamed } = match target.scope() {
+    let Members {
+        named,
+        unnamed,
+        unread: _,
+    } = match target.scope() {
         Scope::Root => Members::default(),
         Scope::Tree(_) => match target.child().tree.member_ids(root) {
             Ok(members) => members,
