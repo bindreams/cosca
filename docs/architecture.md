@@ -279,7 +279,13 @@ In order:
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain
-   edge, where its kill landed on one); the async `kill_tree`s and the async `graceful_shutdown_tree`
+   edge, where its kill landed on one). The member wait tells whether each process the kill reached has been
+   reported exited; the edge, whether anything is left in the tree, a process forked after the listing included. A
+   `kill_tree` of a tree already killed waits for those of the same members that no wait has seen exit
+   (`ReachedMembers`, which the tree owns and each wait borrows), and for the edge where it proves the
+   tree empty. A member the kill identified whose later open shows only that some process holds its pid
+   (`OpenFailure::HolderHidden`) is left to such an edge: a drain settles it, and without one the refusal
+   is in the answer. The async `kill_tree`s and the async `graceful_shutdown_tree`
    escalations await the same wait (`KillWait::wait_async`, which shares everything but the awaited calls
    with `wait`). The send-only callers (the drop, `send_kill_tree`, sync or async) call
    `Contains::send_kill`, which returns the outcome alone: the same kill, and for a cgroup leaf and a

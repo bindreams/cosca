@@ -152,6 +152,17 @@ pub(crate) enum OpenFailure {
     /// is [`Process::open`](crate::Process::open)'s.
     #[cfg(target_os = "linux")]
     Call(crate::identity::FailedCall),
+    /// Something holds the pid, and the OS hides who: the process meant, or a stranger that took its number. The error
+    /// is in its final form. Windows: every open of it is denied, the query-only one included. Linux below 6.9: the
+    /// pid's `/proc` record is hidden (`hidepid`), whether its pidfd opened or a thread that leads no group has the pid.
+    #[cfg_attr(
+        target_os = "macos",
+        allow(
+            dead_code,
+            reason = "macOS: a refused read by pid does not tell a hidden holder from a failure"
+        )
+    )]
+    HolderHidden(Error),
     /// An error already in its final form: every other failure, on every platform.
     Finished(Error),
 }
@@ -169,7 +180,7 @@ impl OpenFailure {
         match self {
             #[cfg(target_os = "linux")]
             OpenFailure::Call(call) => linux::open::open_error(call),
-            OpenFailure::Finished(error) => error,
+            OpenFailure::HolderHidden(error) | OpenFailure::Finished(error) => error,
         }
     }
 }

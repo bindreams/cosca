@@ -822,6 +822,43 @@ fn a_pid_listed_twice_whose_membership_cannot_be_established_is_unobserved_with_
     );
 }
 
+/// A member that refuses every open from the listing on has no identity the kill read, and the listing showed that the
+/// holder of its pid is the member: `Unassessable` naming it, though the kill ends it and the job drains.
+///
+/// Mutant: a drain settles every failure of a member.
+#[skuld::test]
+fn a_member_that_refuses_every_open_from_the_listing_on_is_the_answer_though_the_job_drained() {
+    use crate::containment::Contains as _;
+
+    let Some(done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(
+            a_member_that_refuses_every_open_from_the_listing_on_is_the_answer_though_the_job_drained
+        ),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let refused = crate::identity::windows_fixture::spawn_unkillable(&done);
+    let pid = refused.pid();
+    let job = super::JobHandle::create_empty_for_test();
+    job.assign_for_test(refused.handle().0)
+        .expect("assign the refusing member to the job");
+    let (sent, wait) = job.kill(None).split();
+    sent.outcome.into_result().expect("the kill landed");
+
+    let answer = wait.wait(None);
+
+    assert!(
+        matches!(&answer, Err(crate::error::Error::Unassessable { detail, .. })
+            if detail == &format!("pid {pid} was killed, but its exit cannot be observed")),
+        "{answer:?}"
+    );
+    assert_eq!(
+        super::wait_drained_raw(&job, None).expect("the job drained"),
+        crate::containment::TreeDrain::AllMembersExited
+    );
+}
+
 /// A pid the job's list names once whose membership cannot be established, and that the next listing
 /// does not name (a deleted member's pid, reused by a process the caller may not open), is dropped, not
 /// reported.
