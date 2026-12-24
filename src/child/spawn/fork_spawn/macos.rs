@@ -307,14 +307,15 @@ pub(in crate::child::spawn) fn keep_or_tear_down(
     if matches!(outcome, Resolved::Unknown) && !prepared.tree_name().needs_identity() {
         return Ok((owned, prepared, kept_without_identity(pid, cause, why)));
     }
+    // Reaped by another party, or refused an identity the containment needs.
     let (IdentityCheckError::OfCheck(error) | IdentityCheckError::OfRead(error)) =
         identity_check_error(outcome, cause, why);
     Err(swept_and_torn_down(owned, pid, error, prepared, policy, why))
 }
 
-/// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose program may be running: the holders of
-/// its marker, if it is a contained root with one, are killed, the child is ended through its box, and then
-/// the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the failure's
+/// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose program may have started: the holders
+/// of its marker, if it is a contained root with one, are killed, the child is ended through its box, and
+/// then the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the failure's
 /// `cleanup`, before what failed of the child's teardown. `why` leads the teardown's one warn.
 ///
 /// An elevation front is sent nothing, and has no marker: `sudo` and `doas` are started with it suppressed,

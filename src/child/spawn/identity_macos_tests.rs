@@ -1269,7 +1269,7 @@ fn a_failed_sweep_of_a_child_that_failed_its_identity_check_is_one_cleanup_failu
         kernel.state_pids(Err(libc::EIO));
         kernel.state_pids(Err(libc::EIO));
     });
-    // Released whatever the blind sweep did to it.
+    // Releases the grandchild, if the blind sweep left it.
     _ = tree.grandchild_survived();
     let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
         .iter()

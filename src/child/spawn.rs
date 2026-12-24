@@ -914,14 +914,14 @@ struct MarkerSweep<R> {
     answer: Result<(), Error>,
     /// The wait's, for the holders it killed.
     waited: Result<(), Error>,
-    /// Whether the child was among the holders the kill reached. Only of an unreaped child: once it is
-    /// reaped, its pid can name another holder.
+    /// Whether the child was among the holders the kill reached. Meaningful only for an unreaped child: a
+    /// reaped one's pid can name another holder.
     among: bool,
     /// What the caller's step between the two returned.
     between: R,
 }
 
-/// macOS: kills the holders of the marker of the child `pid`, whoever reaped it (`holders`, a
+/// macOS: kills the holders of the marker of the child `pid`, reaped or not (`holders`, a
 /// [`Prepared::marker_holders`](crate::containment::Prepared::marker_holders)), runs `between`, and waits for
 /// the holders to exit, with `policy`'s threshold for the wait's warn.
 ///
@@ -2029,9 +2029,9 @@ impl Drop for Diagnosis {
 }
 
 /// The `Unknown` arm of an identity read, for every spawn that goes on without the identity: the child is
-/// kept with none, and a containment that needs one fails the attach with the returned error
-/// ([`identity_check_error`]). The keep is logged at `debug`. The failed check then warns only if a failed
-/// attach's teardown folds it in; a note added after the keep warns as usual.
+/// kept with none, and a containment that needs one fails the attach with the returned error. The keep is
+/// logged at `debug`. The failed check then warns only if a failed attach's teardown folds it in; a note
+/// added after the keep warns as usual.
 pub(crate) fn kept_without_identity(pid: u32, cause: crate::identity::UnknownCause, why: &mut Diagnosis) -> Error {
     let (error, said) = match identity_check_error(crate::identity::Resolved::Unknown, cause, why) {
         // `why` logs the check's error once; this line says only its own layer.
@@ -2058,7 +2058,7 @@ enum IdentityCheckError {
 
 /// The error of an identity check that came to `outcome`, which is not `Found`: the failed check's own when
 /// the read was `Found` and the check through the handle failed (its error is the source), else
-/// [`spawn_identity_error`]'s. The error then carries the failed check, so `why` holds it as carried.
+/// [`spawn_identity_error`]'s. In the first case the error carries the check, so `why` holds it as carried.
 fn identity_check_error(
     outcome: crate::identity::Resolved<ProcessId>,
     cause: crate::identity::UnknownCause,
