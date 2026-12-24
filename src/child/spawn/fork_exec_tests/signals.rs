@@ -87,6 +87,9 @@ fn change_mask(how: libc::c_int, signal: libc::c_int) {
     }
 }
 
+/// The exit code of a child that could not raise its signal: none that a test expects.
+const RAISE_FAILED: i32 = 119;
+
 /// A fork whose child raises `SIGNAL` as it enters the core: a signal that arrives between the fork and the
 /// reset.
 ///
