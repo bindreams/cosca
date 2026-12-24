@@ -152,18 +152,41 @@ fn a_backend_unavailable_error_has_the_failed_exec_as_its_cause() {
     assert_eq!(crate::error::first_os_code(&e), Some(OS_CODE), "{e:?}");
 }
 
+/// A backend path that goes through a file fails in the child with `NotADirectory`: the backend is to blame.
+///
+/// Mutant: `NotADirectory` is not a kind the mapper acts on.
+#[skuld::test]
+fn remap_backend_under_a_file_is_backend_unavailable() {
+    use crate::error::{ElevationErrorKind, Error};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let io = std::io::Error::from(std::io::ErrorKind::NotADirectory);
+    let e = super::remap_derived_spawn_error(Error::Io(io), &file.path().join("sudo"));
+    assert!(
+        matches!(
+            e,
+            Error::Elevation {
+                kind: ElevationErrorKind::BackendUnavailable,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
 #[skuld::test]
 fn remap_preserves_a_non_backend_io_error() {
     use crate::error::Error;
-    // The backend path exists (this test binary), so a NotFound is NOT the backend —
+    // The backend path exists (this test binary), so the error is NOT the backend's —
     // it is attributable elsewhere (e.g. a bad current_dir()). The original Io survives.
     let exe = std::env::current_exe().unwrap();
-    let io = std::io::Error::new(std::io::ErrorKind::NotFound, "cwd gone");
-    let e = super::remap_derived_spawn_error(Error::Io(io), &exe);
-    assert!(
-        matches!(e, Error::Io(_)),
-        "a non-backend NotFound must not be remapped: {e:?}"
-    );
+    for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::NotADirectory] {
+        let io = std::io::Error::new(kind, "a bad cwd");
+        let e = super::remap_derived_spawn_error(Error::Io(io), &exe);
+        assert!(
+            matches!(&e, Error::Io(io) if io.kind() == kind),
+            "a non-backend {kind:?} must not be remapped: {e:?}"
+        );
+    }
 }
 
 #[skuld::test]

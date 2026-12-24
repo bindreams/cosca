@@ -92,9 +92,11 @@
 //!
 //! The program is not searched for in the child (libc's `execvp` is not async-signal-safe: it calls
 //! `getenv`, and an older glibc's allocates past its stack cutoff, so a lock another thread held at the
-//! clone could deadlock the child): the parent finds the file, and the child `execve`s that one file,
-//! with no `/bin/sh` retry of `ENOEXEC`. Any failure of the `execve` (`ENOENT` for a file removed after
-//! the search) is the spawn's error.
+//! clone could deadlock the child): the parent finds a bare name's file, and the child `execve`s that
+//! file. A name with a `/` is `execve`d as written, and a `raw_executable()` one as anchored
+//! ([`anchor_posix`](crate::lookup::exact::anchor_posix)). Neither way retries an `ENOEXEC` through
+//! `/bin/sh`. Any failure of the `execve` (`ENOENT` for a missing file, one removed after the search
+//! among them) is the launch's error.
 //!
 //! The vfork kind's child never waits on the parent: the parent is suspended until the child's `execve`
 //! or exit, so a wait on it never ends. The kernel releases the parent when the child's address space

@@ -28,11 +28,10 @@
 //! The child's steps are [`InChild`]'s (stdio, directory, process group, then cosca's own). Neither side
 //! waits for the other: no step may wait on the parent.
 //!
-//! The program is found before the clone ([`Invocation::find`](crate::child::spawn::Invocation::find)),
-//! by cosca's own search over the child's environment ([`lookup::find`](crate::lookup::find)): the child
-//! only `execve`s the path, and the [`Program`] is made only from the
-//! [`Exec`](crate::child::spawn::program::Exec) the search made. A program that is not found is an error
-//! with no child made; a file removed after the search fails the `execve` with `ENOENT`.
+//! A searched bare name is found before the clone ([`Invocation::find`](crate::child::spawn::Invocation::find)),
+//! by cosca's own search over the child's environment ([`lookup::find`](crate::lookup::find)); one that is
+//! not found is an error with no child made. The child only `execve`s the path. The [`Program`] is made
+//! only from the [`Exec`](crate::child::spawn::program::Exec) that `Invocation::find` made.
 
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};

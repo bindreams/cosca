@@ -1,15 +1,16 @@
 //! A cosca spawn on a thread that holds the guard of `cosca::spawn_lock()` panics, naming the re-entry,
 //! before it does anything.
 //!
-//! Each command names a program that does not exist, through `executable()`, which is looked up before the
+//! Each command names, through `executable()`, a bare name no `PATH` holds, which is searched for before the
 //! lock is taken: a spawn that misses the check fails with a not-found error, and neither hangs nor starts
 //! anything.
+
+const MISSING: &str = "cosca-no-such-program-spawn-lock";
 
 /// A command whose program does not exist.
 fn missing_program() -> cosca::Command {
     let mut cmd = common::command(common::Console::Hidden);
-    let missing = format!("{}.missing", common::testbin());
-    cmd.executable(&missing).arg("cosca-missing");
+    cmd.executable(MISSING).arg("cosca-missing");
     cmd
 }
 
@@ -79,8 +80,7 @@ fn a_tokio_spawn_under_the_guard_panics_on_the_callers_thread() {
         .expect("a runtime");
     let missing_program = || {
         let mut cmd = common::tokio_command(common::Console::Hidden);
-        let missing = format!("{}.missing", common::testbin());
-        cmd.executable(&missing).arg("cosca-missing");
+        cmd.executable(MISSING).arg("cosca-missing");
         cmd
     };
     assert_all_panicked([

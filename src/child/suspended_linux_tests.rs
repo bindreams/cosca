@@ -257,6 +257,24 @@ fn resume_of_a_held_child_whose_program_was_removed_fails_not_started() {
     assert!(!marker.exists(), "the program never ran");
 }
 
+/// A held spawn does not look at a program named with a `/`: a missing one is `resume`'s error, the
+/// `execve`'s `ENOENT`, not started, and the child is reaped.
+///
+/// Mutant: the parent looks the name up, and the spawn fails.
+#[skuld::test]
+fn resume_of_a_held_child_whose_located_program_is_missing_fails_not_started() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["./missing"]).current_dir(dir.path());
+    let held = cmd.spawn_suspended().expect("the held spawn looks at no program");
+    let pidfd = pidfd_of(&held);
+
+    let err = held.resume().expect_err("a missing program does not start");
+    assert!(matches!(&err, Error::Io(_)), "{err:?}");
+    assert_eq!(crate::error::first_os_code(&err), Some(libc::ENOENT), "{err:?}");
+    assert_reaped(&pidfd);
+}
+
 /// A release this process cannot send (a seccomp filter on the resuming thread refuses its `sendto`)
 /// never reached the child, which never ran: `resume` fails not started, with the send's error, and the
 /// child is reaped. No other errno of the send is reachable: the child's end gone is the wait's answer.

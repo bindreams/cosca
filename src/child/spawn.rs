@@ -340,7 +340,7 @@ fn spawn_reported<S: Start>(
     let (env, marker_present) = child_env::child_env_of(cmd, inherited);
     #[cfg(unix)]
     let exec = {
-        // Before anything is made (stdio, a cgroup leaf), so a program that is nowhere fails the spawn
+        // Before anything is made (stdio, a cgroup leaf), so a bare name that is nowhere fails the spawn
         // with nothing to tear down.
         let exec = invocation(cmd)
             .not_started()?
@@ -1074,9 +1074,9 @@ struct Resolved {
     program: std::ffi::OsString,
     /// The directory to run it in: `current_dir()` as given. Windows completes it (`cwd_for`).
     cwd: Option<std::path::PathBuf>,
-    /// The program is a name to search for ([`Invocation::find`]); `false` for an `Exact` one.
+    /// The program is an `Exact` one, which [`Invocation::find`] leaves as it is.
     #[cfg(unix)]
-    searched: bool,
+    exact: bool,
 }
 
 // Pick the executable file to load (`executable` overrides argv[0]/first-token). On POSIX an
@@ -1087,7 +1087,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
         program: exe.map_or(fallback, |p| p.as_os_str().to_os_string()),
         cwd: cmd.get_current_dir().map(std::path::Path::to_path_buf),
         #[cfg(unix)]
-        searched: true,
+        exact: false,
     };
     #[cfg(unix)]
     if let Some(ExecutableSpec::Exact(p)) = cmd.get_executable() {
@@ -1095,7 +1095,7 @@ fn resolve_program(cmd: &Command, fallback: std::ffi::OsString) -> Result<Resolv
         return Ok(Resolved {
             program: a.program.into_os_string(),
             cwd: a.cwd,
-            searched: false,
+            exact: true,
         });
     }
     Ok(as_given(cmd.get_executable().map(ExecutableSpec::path)))
@@ -1137,10 +1137,10 @@ pub(crate) struct Invocation {
     raw_args: Option<std::ffi::OsString>,
     /// The directory to run in; see `Resolved::cwd`.
     cwd: Option<std::path::PathBuf>,
-    /// POSIX: `program` is a name for [`find`](Invocation::find) to search for; `false` for one the
-    /// caller named exactly (`raw_executable`), which is launched as it is.
+    /// POSIX: the caller named the program exactly (`raw_executable`), so
+    /// [`find`](Invocation::find) leaves it as it is.
     #[cfg(unix)]
-    searched: bool,
+    exact: bool,
 }
 
 impl Invocation {
@@ -1167,8 +1167,10 @@ impl Invocation {
     }
 }
 
-/// What `cmd` runs. Rejects a program that names a .bat/.cmd (BatBadBut) on Windows, and one with an
-/// interior NUL everywhere.
+/// What `cmd` runs. On Windows it rejects an interior NUL and then a `.bat`/`.cmd` (BatBadBut), so that a
+/// NUL is not reported as a batch file; the std backend's `lookup::windows::Name::new`, which comes after,
+/// would refuse the NUL too. On Unix `crate::lookup` refuses a NUL (`refuse_nul`): here for an `Exact`
+/// program, in [`Invocation::find`] for any other.
 pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
     let invocation = match cmd.get_arguments() {
         Arguments::Empty => return Err(Error::Io(std::io::Error::other("no program specified"))),
@@ -1178,7 +1180,7 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                     program,
                     cwd,
                     #[cfg(unix)]
-                    searched,
+                    exact,
                 },
                 rest,
             ) = resolve_program_argv(cmd, argv)?;
@@ -1195,11 +1197,12 @@ pub(crate) fn invocation(cmd: &Command) -> Result<Invocation, Error> {
                 raw_args: None,
                 cwd,
                 #[cfg(unix)]
-                searched,
+                exact,
             }
         }
         Arguments::CommandLine(line) => invocation_of_commandline(cmd, line)?,
     };
+    #[cfg(windows)]
     reject_batch_path(std::path::Path::new(&invocation.program))?;
     Ok(invocation)
 }
@@ -1215,7 +1218,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<In
     if argv.is_empty() {
         return Err(Error::Io(std::io::Error::other("empty command line")));
     }
-    let Resolved { program, cwd, searched } = resolve_program(cmd, argv[0].clone())?;
+    let Resolved { program, cwd, exact } = resolve_program(cmd, argv[0].clone())?;
     // When executable() overrides the loaded file, argv[0] from the command
     // line is the user's intended name.
     let arg0 = cmd.get_executable().map(|_| argv[0].clone());
@@ -1225,7 +1228,7 @@ fn invocation_of_commandline(cmd: &Command, line: &std::ffi::OsStr) -> Result<In
         arg0,
         args,
         cwd,
-        searched,
+        exact,
     })
 }
 
@@ -2402,9 +2405,11 @@ pub(crate) mod fault {
     }
 }
 
-// The `.bat`/`.cmd` refusal every backend runs before it spawns.
+// The `.bat`/`.cmd` refusal every Windows backend runs before it spawns.
+#[cfg(any(test, windows))]
 #[path = "spawn/batch_gate.rs"]
 mod batch_gate;
+#[cfg(windows)]
 pub(crate) use batch_gate::reject_batch_path;
 
 // cosca-owned fd mapping (replaces `command-fds` — see the module docs).
