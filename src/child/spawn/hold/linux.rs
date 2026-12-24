@@ -60,7 +60,7 @@ pub(crate) struct HoldStep {
 /// A call of [`ready`], as a failure of it is named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
-    /// Of its `/proc/self/fd`.
+    /// Of the child's `/proc/self/fd`.
     Openat2,
     Getdents64,
     Lseek,

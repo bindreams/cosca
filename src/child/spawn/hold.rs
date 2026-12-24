@@ -1,5 +1,5 @@
 //! The held spawn's hold before the `execve`, the last in-child step on the fork-exec core
-//! ([`fork_exec`](super::fork_exec), "The held spawn"), and its release. What differs by OS is in
+//! ([`fork_exec`](super::fork_exec), "The moved channel"), and its release. What differs by OS is in
 //! [`platform`].
 //!
 //! Before the clone, this process makes the gate ([`moved_channel`](super::moved_channel)). In the child,
@@ -97,9 +97,9 @@ pub(crate) struct HoldFailure {
 }
 
 /// The hold (module docs): returns once the release byte has come. `Err` is a failed call the core
-/// writes as this step's failure: [`platform::ready`]'s, or, once the child is held, a failed `poll` or a
-/// read of the gate that fails, on the moved channel. An end of this process with no release on the gate,
-/// or the end of the gate, ends the child here, with no record.
+/// writes as this step's failure: [`platform::ready`]'s, or, once the child is held, a failed `poll` or
+/// `recv`, written on the moved channel. An end of this process with no release on the gate, or the end of
+/// the gate, ends the child here, with no record.
 ///
 /// # Safety
 ///
@@ -107,7 +107,8 @@ pub(crate) struct HoldFailure {
 /// calls only). `reporter` is the core's.
 pub(crate) unsafe fn hold(step: &HoldStep, reporter: Reporter) -> Result<(), HoldFailure> {
     let gate = step.gate.as_raw_fd();
-    // SAFETY: `ready`'s contract is this function's. -1 is no descriptor's number, which `poll` skips.
+    // `poll` skips -1, which is no descriptor's number.
+    // SAFETY: `ready`'s contract is this function's.
     let this_process = unsafe { platform::ready(step, reporter) }?.unwrap_or(-1);
     // SAFETY: raw system calls and async-signal-safe wrappers on descriptors this child holds; nothing
     // allocates.
