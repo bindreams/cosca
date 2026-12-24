@@ -8,7 +8,7 @@ use rustix::process::{getpid, pidfd_open, Pid, PidfdFlags};
 
 use crate::error::Error;
 use crate::identity::stat_parse::{stat_fixture, stat_fixture_with_threads};
-use crate::identity::{FakeKernel, HostKernel, ProcessId};
+use crate::identity::{FakeKernel, HolderChange, HostKernel, ProcessId};
 use crate::os_process::OpenFailure;
 use crate::Process;
 
@@ -180,7 +180,7 @@ fn open_pid_keeps_the_thread_answer_when_the_plain_open_refuses_it_again() {
         (Errno::INVAL, false, Answer::NotLeader),
         (Errno::NOENT, false, Answer::NotLeader),
         (Errno::INVAL, true, Answer::Gone),
-        (Errno::SRCH, true, Answer::Restart),
+        (Errno::SRCH, true, Answer::Restart(HolderChange::ThreadReplaced)),
         (Errno::MFILE, false, Answer::Io),
     ];
     for (again, exited, expected) in rows {
@@ -326,6 +326,45 @@ fn open_pid_before_pidfs_through_an_unopenable_proc_of_a_pid_kill_finds_free_is_
     assert!(matches!(result, Ok(None)), "got {result:?}");
 }
 
+/// Before Linux 6.9, a read whose pidfd is shown reaped is made again for that, whatever its `stat`
+/// read found. Mutant: the observation is another change of holder.
+#[skuld::test]
+fn open_pid_before_pidfs_reads_again_because_its_pidfd_is_reaped() {
+    let pidfd = stand_in();
+    let fdinfo = format!("thread-self/fdinfo/{}", pidfd.as_raw_fd());
+    let kernel = FakeKernel::over(&HostKernel)
+        .live_without_pidfs(PID, pidfd)
+        .on_read(STAT, Ok(&stat_fixture("S", TICKS)))
+        .on_read(&fdinfo, Ok(b"Pid:\t-1\n"));
+    assert_eq!(one_read(&kernel), Answer::Restart(HolderChange::Reaped));
+}
+
+/// Each read the open makes again is one `debug` line that names the pid and what the read saw.
+/// Mutant: the loop drops the observation.
+#[skuld::test]
+fn open_pid_logs_each_read_it_makes_again() {
+    crate::log_capture::install();
+    let (thread, _thread_writer) = std::io::pipe().expect("a pipe");
+    let (leader, _leader_writer) = std::io::pipe().expect("a pipe");
+    let kernel = FakeKernel::new()
+        .on_pidfd_open_flags(PID, PidfdFlags::empty(), Err(Errno::INVAL))
+        .on_pidfd_open_flags(PID, crate::identity::PIDFD_THREAD, Ok(thread.into()))
+        .on_pidfs_ino(PID, Ok(Some(77)))
+        .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), 1, Ok(leader.into()))
+        .on_pidfs_ino_after_opens(PID, 1, Ok(Some(88)));
+    let mark = crate::log_capture::mark();
+
+    let opened = open_pid(&kernel, PID).expect("the open is not an error");
+
+    assert!(opened.is_some(), "the second read holds");
+    let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
+    let [(level, line)] = &records[..] else {
+        panic!("one read was made again: {records:?}");
+    };
+    assert_eq!(*level, log::Level::Debug);
+    assert!(line.contains(&HolderChange::ThreadReplaced.to_string()), "{line}");
+}
+
 /// What a `pidfd_open` of the pid answers in a row of the table.
 #[derive(Clone, Copy, Debug)]
 enum Open {
@@ -377,8 +416,8 @@ enum Kill {
 enum Answer {
     /// `Ok(Some(pidfd))`.
     Opened,
-    /// The read is made again.
-    Restart,
+    /// The read is made again, for this change of holder.
+    Restart(HolderChange),
     /// `Ok(None)`.
     Gone,
     /// [`Error::NotThreadGroupLeader`].
@@ -486,10 +525,10 @@ fn row_kernel(row: &Row, hidden: i32) -> FakeKernel<'static> {
 /// What `open_pid` makes of one identity read of `PID` through `kernel`.
 fn one_read(kernel: &FakeKernel<'_>) -> Answer {
     match super::answer_of(PID, ProcessId::of_opened_with(kernel, PID)) {
-        None => Answer::Restart,
-        Some(Ok(Some(_))) => Answer::Opened,
-        Some(Ok(None)) => Answer::Gone,
-        Some(Err(failure)) => match failure.into_open_error() {
+        Err(change) => Answer::Restart(change),
+        Ok(Ok(Some(_))) => Answer::Opened,
+        Ok(Ok(None)) => Answer::Gone,
+        Ok(Err(failure)) => match failure.into_open_error() {
             Error::NotThreadGroupLeader { .. } => Answer::NotLeader,
             Error::Unassessable { .. } => Answer::Unassessable,
             Error::Unsupported { .. } => Answer::Unsupported,
@@ -520,10 +559,11 @@ fn one_read(kernel: &FakeKernel<'_>) -> Answer {
 /// Mutants: "a hidden first read is the answer" restarts no row whose second open takes the pid after
 /// a cannot-tell read; "an `ENOENT` read finds no task" restarts a task then a hidden `ENOENT` read;
 /// "an `Exited` read while `kill` finds a task is no task" answers `Unassessable` for both `Exited`
-/// rows whose `kill` says held.
+/// rows whose `kill` says held; two changes of holder swapped.
 #[skuld::test]
 fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills() {
     use Answer as A;
+    use HolderChange as H;
     use Kill as K;
     use Open as O;
     use Stat as S;
@@ -537,22 +577,22 @@ fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills(
         // The first open takes the pid: one read.
         (O::Took,          Some(S::Task),     None,              None,            None,              None,              A::Opened),
         (O::Took,          Some(S::Exited),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Took,          Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart),
+        (O::Took,          Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart(H::StatReplaced)),
         (O::Took,          Some(S::Hidden),   Some(K::Released), None,            None,              None,              A::Gone),
         (O::Took,          Some(S::Hidden),   Some(K::Held),     None,            None,              None,              A::Unassessable),
         (O::Took,          Some(S::Refused),  Some(K::Released), None,            None,              None,              A::Gone),
         (O::Took,          Some(S::Refused),  Some(K::Held),     None,            None,              None,              A::Unsupported),
         (O::Took,          Some(S::Garbled),  None,              None,            None,              None,              A::Unassessable),
         // Refused, then a task.
-        (O::Einval,        Some(S::Task),     None,              Some(O::Took),   None,              None,              A::Restart),
+        (O::Einval,        Some(S::Task),     None,              Some(O::Took),   None,              None,              A::Restart(H::Opened)),
         (O::Einval,        Some(S::Task),     None,              Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Task),     None,              Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Task),     None,              A::NotLeader),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Dead),     None,              A::Gone),
         (O::Einval,        Some(S::Dead),     None,              Some(O::Einval), Some(S::Dead),     None,              A::Gone),
-        (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Other),    None,              A::Restart),
+        (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Other),    None,              A::Restart(H::StartTime)),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Exited),   Some(K::Released), A::Gone),
-        (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Exited),   Some(K::Held),     A::Restart),
+        (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Exited),   Some(K::Held),     A::Restart(H::StatReplaced)),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Hidden),   Some(K::Released), A::Gone),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Hidden),   Some(K::Held),     A::Unassessable),
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Refused),  Some(K::Released), A::Gone),
@@ -560,24 +600,24 @@ fn open_pid_before_pidfs_answers_each_combination_of_opens_stat_reads_and_kills(
         (O::Einval,        Some(S::Task),     None,              Some(O::Einval), Some(S::Garbled),  None,              A::Unassessable),
         // Refused, then no task.
         (O::Einval,        Some(S::Exited),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart),
+        (O::Einval,        Some(S::Exited),   Some(K::Held),     None,            None,              None,              A::Restart(H::StatReplaced)),
         // Refused, then a read that cannot tell.
         (O::Einval,        Some(S::Hidden),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart),
+        (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Hidden),   Some(K::Held),     Some(O::Einval), None,              None,              A::Unassessable),
         (O::Einval,        Some(S::Refused),  Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Took),   None,              None,              A::Restart),
+        (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Refused),  Some(K::Held),     Some(O::Einval), None,              None,              A::Unsupported),
-        (O::Einval,        Some(S::Garbled),  None,              Some(O::Took),   None,              None,              A::Restart),
+        (O::Einval,        Some(S::Garbled),  None,              Some(O::Took),   None,              None,              A::Restart(H::Opened)),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::Garbled),  None,              Some(O::Einval), None,              None,              A::Unassessable),
         (O::Einval,        Some(S::NoView),   Some(K::Released), None,            None,              None,              A::Gone),
-        (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart),
+        (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Took),   None,              None,              A::Restart(H::Opened)),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Esrch),  None,              None,              A::Gone),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Emfile), None,              None,              A::Io),
         (O::Einval,        Some(S::NoView),   Some(K::Held),     Some(O::Einval), None,              None,              A::Unassessable),

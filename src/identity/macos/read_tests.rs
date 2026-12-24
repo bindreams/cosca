@@ -5,7 +5,8 @@
 use std::time::{Duration, SystemTime};
 
 use crate::identity::{
-    short_info, FakeKernel, HostKernel, Liveness, ProcessId, ReadErr, Resolved, UniqInfo, UniqRead, PROC_FLAG_INEXIT,
+    short_info, Candidate, Existence, FakeKernel, GroupRead, HostKernel, Liveness, ProcessId, ReadErr, Resolved,
+    UniqInfo, UniqRead, PROC_FLAG_INEXIT,
 };
 
 /// The pid the rows are stated for. No process is asked.
@@ -83,9 +84,10 @@ fn a_pid_reused_between_the_two_unique_id_reads_is_gone_to_the_process_asked_for
 /// A read that asks for no process in particular (the identity and the parent of a pid) answers for
 /// the process that holds the pid when the read ends: a holder that changed during the first read is
 /// not "no process", the pid still has one. Each change is a new fact, so the read goes on until two
-/// unique-id reads agree.
+/// unique-id reads agree, and each read made again logs that at `debug`.
 ///
-/// Mutant: a changed holder reads as `Gone` (the first read answers `Gone`, not process 200 or 300).
+/// Mutants: a changed holder reads as `Gone` (the first read answers `Gone`, not process 200 or 300); the
+/// loop logs nothing.
 #[skuld::test]
 fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
     let reused = |kernel: FakeKernel<'static>, from: u64, to: u64| {
@@ -94,12 +96,19 @@ fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
             .on_short_bsd(PID, Ok(short_info(7, libc::SRUN)))
             .on_unique_info(PID, unique(to))
     };
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let identity = reused(reused(FakeKernel::new(), 100, 200), 200, 300).on_record(PID, 300, short_info(9, libc::SRUN));
     assert_eq!(
         ProcessId::of_with(&identity, PID).0,
         Resolved::Found(ProcessId::from_parts(PID, 300))
     );
     assert!(identity.all_rows_taken());
+    let records = crate::log_capture::records_since_on_current_thread(mark, &format!("pid {PID} changed holder"));
+    assert!(
+        matches!(&records[..], [(log::Level::Debug, _), (log::Level::Debug, _)]),
+        "{records:?}"
+    );
 
     let parent = reused(FakeKernel::new(), 100, 200).on_record(PID, 200, short_info(9, libc::SRUN));
     assert_eq!(super::ppid_of(&parent, PID).0, Resolved::Found(9));
@@ -108,6 +117,18 @@ fn a_read_for_no_process_in_particular_answers_for_the_holder_after_a_reuse() {
     let vanished = reused(FakeKernel::new(), 100, 200).on_unique_info(PID, UniqRead::Gone);
     assert_eq!(ProcessId::of_with(&vanished, PID).0, Resolved::Gone);
     assert!(vanished.all_rows_taken());
+}
+
+/// A group's member read that names its process ends at the first unique id when that is another's: `Gone`, with
+/// nothing else read of the process that holds the pid now.
+///
+/// Mutant: `group_member` passes `read_identity` no key.
+#[skuld::test]
+fn a_named_member_whose_pid_another_process_holds_is_gone_at_the_first_unique_id() {
+    let kernel = FakeKernel::new().on_unique_info(PID, unique(200));
+    let read = super::group_member(&kernel, Candidate::Process(ProcessId::from_parts(PID, 100)), 9);
+    assert!(matches!(read, GroupRead::Gone), "got {read:?}");
+    assert!(kernel.all_rows_taken());
 }
 
 /// The exit read is the flavor-13 record's: not begun while running, begun once `PROC_FLAG_INEXIT`
@@ -267,4 +288,45 @@ fn the_kernel_process_alone_is_a_system_process_in_its_flavor_13_record() {
             .unwrap_or_else(|e| panic!("pid {pid} has a flavor-13 record: {e:?}"));
         assert_eq!(info.pbsi_flags & PROC_FLAG_SYSTEM != 0, system, "pid {pid}");
     }
+}
+
+/// A live process that Seatbelt denies this one `proc_pidinfo` of (`EPERM`): the refusal is no answer about
+/// it, so it is `Unknown`, never `Gone` or `Dead`.
+///
+/// Mutant: `UniqRead::Refused` reads as `Gone`.
+#[skuld::test]
+fn macos_a_live_process_a_sandbox_hides_is_unknown() {
+    let Some(_done) = crate::test_own_process::own_process(
+        crate::test_own_process::test_path!(macos_a_live_process_a_sandbox_hides_is_unknown),
+        crate::test_spawn::spawn,
+    ) else {
+        return;
+    };
+    let child = crate::test_child::blocker();
+    let pid = child.id();
+    let id = ProcessId::of(pid).found().expect("the child has an identity");
+
+    crate::test_support::deny_process_info();
+    // SAFETY: all-zero is a valid `ProcUniqIdentifierInfo`.
+    let mut info: super::ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: proc_pidinfo writes up to the size given into `info`.
+    let wrote = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            super::PROC_PIDUNIQIDENTIFIERINFO,
+            1,
+            (&raw mut info).cast(),
+            size_of::<super::ProcUniqIdentifierInfo>() as libc::c_int,
+        )
+    };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert!(
+        wrote <= 0 && errno == Some(libc::EPERM),
+        "precondition: the sandbox refuses the child's record: {wrote}, errno {errno:?}"
+    );
+
+    let read = ProcessId::of(pid);
+    assert!(matches!(read, Resolved::Unknown), "got {read:?}");
+    assert_eq!(id.exists(), Existence::Unknown);
+    assert_eq!(id.is_alive(), Liveness::Unknown);
 }

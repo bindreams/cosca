@@ -705,6 +705,48 @@ fn second_look_tells_a_new_owner_of_the_pid_from_a_dead_member() {
     );
 }
 
+/// A member whose pid another process takes while the second look reads its `stat` is no survivor, on that read
+/// alone: every later open of the pid fails here (`EMFILE`), which would keep the refusal.
+///
+/// Mutant: `second_look` asks `group_member` about whoever holds the number.
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_member_whose_pid_is_taken_during_the_second_looks_stat_read_is_no_survivor() {
+    use super::{reconfirm_survivor, second_look, MemberOutcome};
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags};
+
+    const PID: u32 = 4242;
+    const STAT: &str = "4242/stat";
+    let id = ProcessId::from_parts_for_test(PID, crate::identity::Key::Pidfs(100));
+
+    // The read shows it in one of two ways: it fails with `ESRCH` while `kill(pid, 0)` finds a task, or the pid
+    // opens as another inode after it, whether or not it gave a `stat`. The second column counts the opens made
+    // until then.
+    let ways: [(Result<&[u8], i32>, usize); 3] = [
+        (Err(libc::ESRCH), 1),
+        (Ok(b"4242 (x) S 1 4242"), 2),
+        (Err(libc::ENOENT), 2),
+    ];
+    for (read, opens) in ways {
+        let (pidfd, _writer) = std::io::pipe().expect("a pipe");
+        let kernel = FakeKernel::over(&HostKernel)
+            .same_view()
+            .on_read(STAT, read)
+            .on_pidfd_open(PID, Ok(pidfd.into()))
+            .on_pidfs_ino(PID, Ok(Some(100)))
+            .on_pidfs_ino_after_read(PID, STAT, Ok(Some(101)))
+            .on_signal_probe(Pid::from_raw(PID as i32).expect("not zero"), Ok(()))
+            .on_pidfd_open_flags_after_opens(PID, PidfdFlags::empty(), opens, Err(Errno::MFILE));
+
+        let outcome = reconfirm_survivor(MemberOutcome::Survivor(PID, cause(libc::EPERM)), || {
+            second_look(&kernel, id, PID as i32)
+        });
+
+        assert!(matches!(outcome, MemberOutcome::NotASurvivor), "{read:?}: {outcome:?}");
+    }
+}
+
 /// A pass lists the group through the kernel it is given, and a member's identity is made by
 /// opening its pidfd: where that kernel fails the open, the member is unassessed, and nothing
 /// is sent. Mutant: "`converge` hands `HostKernel` to the listing": the open succeeds and the kill

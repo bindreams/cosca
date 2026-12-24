@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
+use super::{Candidate, GroupRead, Key, Liveness, OrderedRead, ParentRead, RawPid, Resolved, UnknownCause};
 use kernel::Kernel;
 
 #[path = "macos/descriptors.rs"]
@@ -335,7 +335,9 @@ fn read_identity(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>) -> (Re
                     UnknownCause::default(),
                 );
             }
-            Bracketed::Other if expected.is_none() => {}
+            Bracketed::Other if expected.is_none() => {
+                super::log_read_again(pid, "its two unique-id reads name two processes");
+            }
             Bracketed::Other | Bracketed::Gone => return (Resolved::Gone, UnknownCause::default()),
             Bracketed::Refused(failure) => return (Resolved::Unknown, UnknownCause::of_pidinfo(failure)),
         }
@@ -356,10 +358,12 @@ pub(crate) fn held_by(kernel: &dyn Kernel, pid: RawPid, expected: u64) -> Held {
     }
 }
 
-/// The process `pid` names, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM`
-/// from one [`read_identity`], so the membership and the key are of the same process.
-pub(crate) fn group_member(kernel: &dyn Kernel, pid: RawPid, pgid: RawPid) -> GroupRead {
-    match read_identity(kernel, pid, None) {
+/// `candidate`, if it is in process group `pgid`: its key, group and `PROC_FLAG_SYSTEM` from one
+/// [`read_identity`], so the membership and the key are of the same process. A [`Candidate::Process`]
+/// whose pid another process holds is [`GroupRead::Gone`].
+pub(crate) fn group_member(kernel: &dyn Kernel, candidate: Candidate, pgid: RawPid) -> GroupRead {
+    let pid = candidate.pid();
+    match read_identity(kernel, pid, candidate.key()) {
         (Resolved::Found((key, short)), _) if short.pgid == pgid => GroupRead::Member {
             id: super::ProcessId { pid, key },
             system: short.system,
