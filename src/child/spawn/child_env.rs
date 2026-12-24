@@ -1,6 +1,6 @@
 //! What a spawn does to the environment its child inherits. The [`Env`] is the spawn's one reading of this
-//! process's, and the program lookup searches the result, so the `PATH` that is searched is the `PATH` the
-//! child has.
+//! process's. On Unix and the raw Windows route the program lookup searches the result, so the `PATH` that
+//! is searched is the `PATH` the child has.
 
 use crate::command::EnvOp;
 #[cfg(unix)]

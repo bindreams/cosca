@@ -795,7 +795,7 @@ fn an_exec_that_fails_is_the_spawns_error_with_its_errno() {
     );
 }
 
-// The environment is `std`'s ---------------------------------------------------------------------
+// The environment against `std`'s ----------------------------------------------------------------
 
 /// The environment a program started through cosca's `Command` and through `std::process::Command` sees is
 /// the same for the same ops: none (this process's, as it is), a removal, and a clear with two variables

@@ -1,5 +1,4 @@
-//! The raw and std Windows backends hand a child the same environment block — names, values and
-//! order — for the same inherited environment and env ops.
+//! The environment block a child gets from the raw and std Windows backends.
 
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -171,39 +170,46 @@ fn block_of_a_child_of(entries: &[&str], dump_args: &str) -> Vec<OsString> {
 #[skuld::test]
 fn a_change_touches_only_the_name_it_gives() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    let root = system_root.as_str();
+    // Held, or Windows on Arm would add it in front of the entries.
+    let arch = format!(
+        "PROCESSOR_ARCHITECTURE={}",
+        std::env::var("PROCESSOR_ARCHITECTURE").expect("PROCESSOR_ARCHITECTURE")
+    );
+    let (root, arch) = (system_root.as_str(), arch.as_str());
     let marker = "__COSCA_GROUP_ROOT=1";
-    let entries = [root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
+    let entries = [root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
     for (ops, want) in [
-        ("contain", vec![root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
-        ("set:ZZ=2", vec![root, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
-        ("set:PATH=c", vec![root, "Path=c", "zz=1", marker, "ß=1"]),
-        ("remove:pATH", vec![root, "zz=1", marker, "ß=1"]),
-        ("remove:PATH set:pAth=x", vec!["pAth=x", root, "zz=1", marker, "ß=1"]),
-        ("contain remove:zz", vec![root, "Path=a", "PATH=b", marker, "ß=1"]),
+        ("contain", vec![root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
+        ("set:ZZ=2", vec![root, arch, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
+        ("set:PATH=c", vec![root, arch, "Path=c", "zz=1", marker, "ß=1"]),
+        ("remove:pATH", vec![root, arch, "zz=1", marker, "ß=1"]),
+        (
+            "remove:PATH set:pAth=x",
+            vec!["pAth=x", root, arch, "zz=1", marker, "ß=1"],
+        ),
+        ("contain remove:zz", vec![root, arch, "Path=a", "PATH=b", marker, "ß=1"]),
         (
             "set:New=1",
-            vec!["New=1", root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
+            vec!["New=1", root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
         ),
     ] {
         assert_eq!(
             block_of_a_child_of(&entries, &format!("raw {ops}")),
-            as_the_os_delivers(&want),
+            want.iter().map(OsString::from).collect::<Vec<_>>(),
             "{ops}"
         );
     }
 }
 
 #[cfg(windows)]
-/// std's `Command` holds one entry of a name, so a changed child of the std backend gets one: the first,
-/// which is the one a child of the raw backend reads. `PATH` is the exception: an uncontained child whose
-/// command makes no call for it gets the last, as std takes it from its own environment. The inherited
-/// marker makes the contained spawn nested.
+/// std's `Command` holds one entry of a name. A contained child gets the first, which a raw one reads; an
+/// uncontained one gets the last, as std reads its own environment. A name the command sets has that value.
+/// The inherited marker makes the contained spawn nested.
 ///
-/// Mutants: std is handed the calls alone; `PATH` is pinned too; a contained child gets what an uncontained
-/// one does.
+/// Mutants: an uncontained child is handed the reading's variables; a contained one is handed the calls
+/// alone.
 #[skuld::test]
-fn a_changed_std_child_has_the_value_a_raw_one_reads() {
+fn a_changed_std_child_gets_one_entry_of_a_name_held_twice() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let entries = [
         system_root.as_str(),
@@ -214,11 +220,12 @@ fn a_changed_std_child_has_the_value_a_raw_one_reads() {
         "TWICE=b",
         "__COSCA_GROUP_ROOT=1",
     ];
-    for (ops, path) in [
-        ("contain", "a"),
-        ("set:New=1", "b"),
-        ("contain set:New=1", "a"),
-        ("set:PATH=c", "c"),
+    for (ops, path, twice) in [
+        ("contain", "a", "a"),
+        ("contain set:New=1", "a", "a"),
+        ("set:New=1", "b", "b"),
+        ("set:PATH=c", "c", "b"),
+        ("set:TWICE=c", "b", "c"),
     ] {
         let block = block_of_a_child_of(&entries, &format!("std {ops}"));
         let of = |name: &str| -> Vec<OsString> {
@@ -230,7 +237,42 @@ fn a_changed_std_child_has_the_value_a_raw_one_reads() {
                 .collect()
         };
         assert_eq!(of("PATH"), [OsString::from(format!("Path={path}"))], "{ops}: {block:?}");
-        assert_eq!(of("TWICE"), [OsString::from("Twice=a")], "{ops}: {block:?}");
+        assert_eq!(
+            of("TWICE"),
+            [OsString::from(format!("Twice={twice}"))],
+            "{ops}: {block:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+/// A name removed and set again keeps its inherited spelling in an uncontained child std starts, else
+/// that of the first call that named it: std merges the calls into its own reading. Every other child gets
+/// the later spelling.
+///
+/// Mutants: an uncontained std child is handed the reading with the calls applied; a contained one is handed
+/// the calls alone.
+#[skuld::test]
+fn a_name_removed_and_set_again_is_spelled_as_the_route_merges_it() {
+    for (backend, ops, want) in [
+        ("std", "remove:PATH set:pAth=x", "Path=x"),
+        ("raw", "remove:PATH set:pAth=x", "pAth=x"),
+        ("std", "contain remove:PATH set:pAth=x", "pAth=x"),
+        ("raw", "contain remove:PATH set:pAth=x", "pAth=x"),
+        // Not inherited.
+        ("std", "remove:New set:nEw=x", "New=x"),
+        ("raw", "remove:New set:nEw=x", "nEw=x"),
+        ("std", "contain remove:New set:nEw=x", "nEw=x"),
+        ("raw", "contain remove:New set:nEw=x", "nEw=x"),
+    ] {
+        let args: Vec<String> = ops.split(' ').map(String::from).collect();
+        let block = child_block(backend, &args);
+        let prefix = format!("{}=", want.split_once('=').unwrap().0).to_ascii_uppercase();
+        let got: Vec<_> = block
+            .iter()
+            .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with(&prefix))
+            .collect();
+        assert_eq!(got, [want], "{backend} {ops}: {block:?}");
     }
 }
 

@@ -47,6 +47,8 @@ pub(crate) struct FakeKernel<'a> {
     process_groups: Vec<ProcessGroupRow>,
     process_group_asks: Mutex<Vec<Pid>>,
     pidfd_opens: Vec<PidfdOpenRow>,
+    /// The opens to refuse, each once, before `pidfd_opens` answers.
+    refused_opens: Mutex<Vec<(Pid, Errno)>>,
     pidfs_inos: Vec<PidfsRow>,
     /// The descriptors this kernel has handed out, so that `pidfs_ino` can tell whose they are.
     opened: Mutex<Vec<Opened>>,
@@ -241,6 +243,7 @@ impl<'a> FakeKernel<'a> {
             process_groups: Vec::new(),
             process_group_asks: Mutex::new(Vec::new()),
             pidfd_opens: Vec::new(),
+            refused_opens: Mutex::new(Vec::new()),
             pidfs_inos: Vec::new(),
             opened: Mutex::new(Vec::new()),
             pidfs_ino_calls: AtomicUsize::new(0),
@@ -322,9 +325,11 @@ impl<'a> FakeKernel<'a> {
         self.peeks.lock().expect("no panic holds the rows").len()
     }
 
-    /// Whether every stated peek and consume row has answered.
+    /// Whether every stated peek, consume and refused-open row has answered.
     pub(crate) fn all_rows_taken(&self) -> bool {
-        self.peeks_left() == 0 && self.consumes.lock().expect("no panic holds the rows").is_empty()
+        self.peeks_left() == 0
+            && self.refused_opens.lock().expect("no panic holds the rows").is_empty()
+            && self.consumes.lock().expect("no panic holds the rows").is_empty()
     }
 
     /// How many times the kernel has been asked for a pidfd's `pidfs_ino`: an identity read of a
@@ -651,6 +656,15 @@ impl<'a> FakeKernel<'a> {
         self.pidfd_open_row(pid, Some(flags), OpenWait::Opens(earlier_opens), answer)
     }
 
+    /// One `pidfd_open` of `pid` fails with `errno`: the next that no earlier call of this refuses. The opens after
+    /// it answer as the other rows state.
+    pub(crate) fn refuse_next_pidfd_open(&self, pid: u32, errno: Errno) {
+        self.refused_opens
+            .lock()
+            .expect("no panic holds the rows")
+            .push((Self::target(pid), errno));
+    }
+
     fn pidfd_open_row(
         mut self,
         pid: u32,
@@ -771,6 +785,12 @@ impl<'a> FakeKernel<'a> {
 
 impl Kernel for FakeKernel<'_> {
     fn pidfd_open(&self, target: Pid, flags: PidfdFlags) -> Result<OwnedFd, Errno> {
+        {
+            let mut refused = self.refused_opens.lock().expect("no panic holds the rows");
+            if let Some(at) = refused.iter().position(|(pid, _)| *pid == target) {
+                return Err(refused.remove(at).1);
+            }
+        }
         let reads = self.read_counts.lock().expect("no panic holds the counts").clone();
         let mut opens = self.opened.lock().expect("no panic holds the opens");
         let earlier_opens = opens.iter().filter(|o| o.pid == target).count();

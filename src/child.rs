@@ -92,6 +92,14 @@ mod kill_tree_timeout_tests;
 #[path = "child/reached_member_tests.rs"]
 mod reached_member_tests;
 
+#[cfg(test)]
+#[path = "child/kill_remainder_tests.rs"]
+mod kill_remainder_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "child/kill_remainder_leaf_tests.rs"]
+mod kill_remainder_leaf_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "child/root_left_group_tests.rs"]
 mod root_left_group_tests;
@@ -622,18 +630,27 @@ impl Child {
     /// once the others have been waited for. In a cgroup or a Job Object there is one exception, for a member whose
     /// identity the kill had read: a later open that shows only that some process holds its pid, and not which one (on
     /// Windows the holder refuses even a query; on Linux below 6.9 `/proc` hides it, as under `hidepid`), is an error
-    /// only when the tree is not seen to drain. The drain shows that no member is left to run. A member that hid from
-    /// the kill's listing on is named, drained or not, by the call that makes that kill. In a cgroup or a Job Object a
-    /// repeat call answers only for the members, and the root, that the earlier kill identified and showed it had
-    /// reached; for any other, the tree's drain is the answer. [`send_kill_tree`](Child::send_kill_tree) is the call
-    /// that only sends. A caller that cannot wait without a bound uses [`kill_tree_timeout`](Child::kill_tree_timeout).
+    /// only when the tree is not seen to drain. The drain shows that no member is left to run.
+    /// [`send_kill_tree`](Child::send_kill_tree) is the call that only sends. A caller that cannot wait without a bound
+    /// uses [`kill_tree_timeout`](Child::kill_tree_timeout).
+    ///
+    /// **What a kill could not observe stays with this handle**, in a cgroup or a Job Object, though the tree drains. A
+    /// member that hid from the kill's listing on, or a listing that failed, is the same error in every later
+    /// `kill_tree`: nothing is left to look for it by. In a cgroup, a member the kill listed, or the root, whose place
+    /// could not be read once the kill landed is looked for once more by each later call. One found in the cgroup is
+    /// waited for, one that has exited is settled, and one whose place still cannot be read is the error again. One
+    /// found outside the cgroup by then may have left it before the kill or after, so while it runs it is an
+    /// [`Error::Unassessable`] too, saying that whether the kill reached it is not known. For the root,
+    /// [`kill`](Child::kill) is the way out: it ends the root through its own handle, which settles it.
+    /// [`wait_tree`](Child::wait_tree) answers by the drain, whatever a kill could not observe.
     ///
     /// **After [`send_kill_tree`](Child::send_kill_tree)** in a cgroup or a Job Object, `Ok` is the drain's and the
     /// root's alone: that call named no member to wait for. In a cgroup below Linux 6.19 the drain can come before a
     /// member's exit is reported, so `is_alive` can briefly read `Alive` for that member.
     ///
     /// **A member whose pid's holder is hidden**, as above, has only the drain to show its exit, so `Ok` can come
-    /// before that exit is reported. In a cgroup this is below Linux 6.9 alone: from there a pidfd tells whose the pid
+    /// before that exit is reported, or, in a cgroup, over a member that was moved out since and may run. In a cgroup this
+    /// is below Linux 6.9 alone: from there a pidfd tells whose the pid
     /// is. In a Job Object it is a member that refuses every query after the kill's listing until its exit is over: once
     /// the Job's list is empty the call cannot see it (the limit stated at [`wait_tree`](Child::wait_tree)).
     pub fn kill_tree(&self) -> Result<(), Error> {
