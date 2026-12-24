@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsString;
 
 /// Keys longer than `i32::MAX` units are compared in pieces; small pieces must give the same
 /// answer as one whole-string call.
@@ -54,4 +55,35 @@ fn env_key_order_is_the_one_windows_places_names_in() {
             "{pair:?}"
         );
     }
+}
+
+/// The order and the merges are std's, over every non-NUL code unit as a name of its own, and names whose
+/// full case mapping is longer than one unit or lies in a surrogate pair, and unpaired surrogates.
+///
+/// Mutant: names are folded by `str::to_uppercase`.
+#[skuld::test]
+fn env_key_orders_and_merges_as_std_does() {
+    use std::collections::BTreeMap;
+    use std::os::windows::ffi::OsStringExt;
+
+    let a = u16::from(b'a');
+    let words = ["ss", "SS", "sa", "fi", "FI", "\u{10428}", "\u{10400}", "path", "PATH"];
+    let names: Vec<OsString> = (1..=u16::MAX)
+        .map(|unit| OsString::from_wide(&[unit]))
+        .chain(words.map(OsString::from))
+        .chain([[0xD800, a], [0xD800, a - 32], [0xDC00, a]].map(|units| OsString::from_wide(&units)))
+        .collect();
+    let mut std = std::process::Command::new("unused");
+    let mut ours = BTreeMap::new();
+    for (i, name) in names.iter().enumerate() {
+        std.env(name, i.to_string());
+        ours.insert(EnvKey::new(name), i.to_string());
+    }
+    let std: Vec<_> = std
+        .get_envs()
+        .map(|(_, value)| value.unwrap().to_str().unwrap())
+        .collect();
+    let ours: Vec<_> = ours.values().map(String::as_str).collect();
+    let differs = ours.iter().zip(&std).position(|(ours, std)| ours != std);
+    assert_eq!((ours.len(), differs), (std.len(), None));
 }

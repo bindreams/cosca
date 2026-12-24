@@ -5,21 +5,18 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, RawFd};
 
 use super::channel_number_tests::{assert_not_found, MISSING};
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
-use crate::child::spawn::child_env::child_env_over;
 use crate::child::spawn::fork_exec::fork_exec_tests::signals::{install, refusing};
 use crate::child::spawn::in_child::InChild;
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::SpawnFailure;
 use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
-use crate::containment::MarkerOp;
 use crate::error::Error;
 use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
 use crate::test_own_process::{child_completion, own_process, run, test_filter, test_path};
@@ -31,7 +28,7 @@ use crate::Stdio;
 pub(super) fn program_of(path: &str, argv: &[&str]) -> Program {
     let mut cmd = crate::Command::new();
     cmd.executable(path).args(argv);
-    crate::test_support::program(&cmd, Vec::new())
+    crate::test_support::program(&cmd, &crate::Env::new())
 }
 
 /// What a case of [`a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed`] closes: the slots, then how
@@ -682,7 +679,7 @@ fn the_pidfd_is_moved_above_stdio_before_the_status_channel_is_read() {
     // Exactly named, so that no search refuses it before the exec.
     let mut cmd = crate::Command::new();
     cmd.raw_executable(MISSING).arg("missing");
-    let program = crate::test_support::program(&cmd, Vec::new());
+    let program = crate::test_support::program(&cmd, &crate::Env::new());
     assert_unmovable_pidfd_ends_the_child(start_with_an_unmovable_pidfd(&done, &program, None));
 }
 
@@ -808,110 +805,10 @@ fn a_nul_in_an_argument_or_the_environment_is_invalid_input() {
 
 // The environment is `std`'s ---------------------------------------------------------------------
 
-/// This process's environment, as [`child_env_over`] builds it.
-fn child_env(ops: &[crate::command::EnvOp], marker: MarkerOp) -> Vec<(OsString, OsString)> {
-    child_env_over(std::env::vars_os(), ops, marker)
-}
-
-/// The environment is this process's, changed by the ops in order, with the nesting marker last: an
-/// `env_clear` leaves the marker, and the keys are in order, as `std` gives them.
-///
-/// Mutants: the marker is set before the ops; `Clear` is ignored.
-#[skuld::test]
-fn the_childs_environment_is_the_ops_applied_in_order_and_then_the_marker() {
-    use crate::command::EnvOp;
-
-    let marker = OsString::from(crate::containment::NESTED_ENV);
-    let ops = [
-        EnvOp::Set("B".into(), "1".into()),
-        EnvOp::Clear,
-        EnvOp::Set("Z".into(), "2".into()),
-        EnvOp::Set("A".into(), "3".into()),
-        EnvOp::Remove("Z".into()),
-    ];
-    assert_eq!(
-        child_env(&ops, MarkerOp::Set),
-        [
-            (OsString::from("A"), OsString::from("3")),
-            (marker.clone(), OsString::from("1"))
-        ]
-    );
-    assert_eq!(
-        child_env(&ops, MarkerOp::Keep),
-        [(OsString::from("A"), OsString::from("3"))]
-    );
-    // No `Clear`: this process's own variables are in it, the marker after them.
-    let inherited = child_env(
-        &[EnvOp::Set("COSCA_FORK_SPAWN_TESTS".into(), "x".into())],
-        MarkerOp::Keep,
-    );
-    assert!(inherited.contains(&(OsString::from("COSCA_FORK_SPAWN_TESTS"), OsString::from("x"))));
-    assert!(inherited.len() > 1, "this process's own environment is inherited");
-}
-
-/// With no op and no marker the child gets every `name=value` entry of this process's environment as it
-/// is, in `environ`'s order and with its duplicates, as `std` passes `environ` through (an entry with no
-/// `=` is not a variable and is dropped, as `std` drops it under any env op); with an op or the marker it
-/// is `std`'s sorted map.
-///
-/// Mutant: the environment is always rebuilt as a sorted map.
-#[skuld::test]
-fn an_environment_no_op_changes_is_passed_through_as_it_is() {
-    use crate::command::EnvOp;
-
-    let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
-    let inherited = || [pair("Z", "1"), pair("A", "2"), pair("Z", "3"), pair("M", "4")].into_iter();
-    assert_eq!(
-        child_env_over(inherited(), &[], MarkerOp::Keep),
-        [pair("Z", "1"), pair("A", "2"), pair("Z", "3"), pair("M", "4")]
-    );
-    assert_eq!(
-        child_env_over(inherited(), &[EnvOp::Remove("M".into())], MarkerOp::Keep),
-        [pair("A", "2"), pair("Z", "3")]
-    );
-    let sorted = std::collections::BTreeMap::from([
-        pair("A", "2"),
-        pair("M", "4"),
-        pair(crate::containment::NESTED_ENV, "1"),
-        pair("Z", "3"),
-    ]);
-    assert_eq!(
-        child_env_over(inherited(), &[], MarkerOp::Set),
-        sorted.into_iter().collect::<Vec<_>>()
-    );
-}
-
-/// A spawn that removes the nesting marker gives its child the inherited environment without it, whatever
-/// the ops.
-///
-/// Mutant: `MarkerOp::Remove` keeps the marker.
-#[skuld::test]
-fn a_removed_marker_is_not_in_the_childs_environment() {
-    use crate::command::EnvOp;
-
-    let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
-    let inherited = || {
-        [
-            pair("Z", "1"),
-            pair(crate::containment::NESTED_ENV, "1"),
-            pair("A", "2"),
-        ]
-        .into_iter()
-    };
-    assert_eq!(
-        child_env_over(inherited(), &[], MarkerOp::Remove),
-        [pair("A", "2"), pair("Z", "1")]
-    );
-    assert_eq!(
-        child_env_over(inherited(), &[EnvOp::Set("B".into(), "3".into())], MarkerOp::Remove),
-        [pair("A", "2"), pair("B", "3"), pair("Z", "1")]
-    );
-}
-
 /// The environment a program started through cosca's `Command` and through `std::process::Command` sees is
 /// the same for the same ops: none (this process's, as it is), a removal, and a clear with two variables
 /// set. The program prints `/proc/self/environ`; cosca's nesting marker, which std has no counterpart for,
-/// is the only entry set aside.
+/// is the only entry set aside. A changed one is compared as a set: std sorts it, cosca keeps its order.
 ///
 /// Mutants: the spawn rebuilds an unchanged environment as a sorted map; a removal or a clear is ignored.
 #[skuld::test]
@@ -951,15 +848,15 @@ fn a_childs_environment_is_the_one_std_gives_for_the_same_ops() {
         ours.iter().any(|entry| entry.starts_with(b"PATH=")),
         "the test removes a variable that is set"
     );
-    assert_eq!(
-        environ_of_cosca(&|cmd| {
-            cmd.env_remove("PATH");
-        }),
-        environ_of_std(&|cmd| {
-            cmd.env_remove("PATH");
-        }),
-        "a removal"
-    );
+    let mut removed = environ_of_cosca(&|cmd| {
+        cmd.env_remove("PATH");
+    });
+    removed.sort();
+    let mut removed_by_std = environ_of_std(&|cmd| {
+        cmd.env_remove("PATH");
+    });
+    removed_by_std.sort();
+    assert_eq!(removed, removed_by_std, "a removal");
     assert_eq!(
         environ_of_cosca(&|cmd| {
             cmd.env_clear().env("B", "2").env("A", "1");

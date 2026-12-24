@@ -7,7 +7,6 @@
 use super::*;
 use crate::command::Command;
 use crate::error::Error;
-use crate::lookup::env::env_of;
 use crate::test_child::Console;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
@@ -172,51 +171,95 @@ fn target_takes_an_executable_with_a_blank_command_line() {
     assert_eq!(got.file, exe);
 }
 
-/// The containment marker is an op after the user's, so it takes the name std gives it: after a
-/// user's `env_remove("__cosca_group_root")`, that spelling, as on the std path.
-#[skuld::test]
-fn the_containment_marker_is_named_as_std_names_it() {
-    let removed = "__cosca_group_root";
-    let mut std_cmd = std::process::Command::new("unused");
-    std_cmd.env_remove(removed).env(crate::containment::NESTED_ENV, "1");
-    let std_name: Vec<_> = std_cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
-    assert_eq!(std_name, [OsString::from(removed)], "std control");
-
-    let env = env_of([("A", "1")]);
-    let user_ops = [EnvOp::Remove(removed.into())];
-    let ops = child_ops(&user_ops, true);
-    let block = env_block::ChildEnv::capture(&env, &ops).into_block();
-    assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0__cosca_group_root=1\0\0");
+/// `cmd`'s [`SpawnEnv`] where this process's block is `entries`.
+fn env_over(cmd: &Command, entries: &[&str]) -> SpawnEnv {
+    let block = entries
+        .iter()
+        .flat_map(|e| e.encode_utf16().chain([0]))
+        .chain([0])
+        .collect();
+    spawn_env_over(cmd, block, || Ok(PathBuf::from(EXACT_CWD))).unwrap()
 }
 
-/// A contained std command carries the reading's whole environment, so std does not merge this
-/// process's environment again at `CreateProcessW`. `get_envs` lists only what was set explicitly,
-/// so the snapshot's own entry shows only when the reading's capture is what was set. The
-/// `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
+/// The entries of the block a raw spawn hands its child.
+fn block_entries(env: &SpawnEnv) -> Vec<String> {
+    let block = String::from_utf16(&env.block).unwrap();
+    block
+        .strip_suffix("\0\0")
+        .unwrap()
+        .split('\0')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A child whose environment nothing changes gets the block as it was read, an entry with no `=` included.
+///
+/// Mutant: the block is always built from the variables read.
 #[skuld::test]
-fn a_contained_std_command_carries_the_readings_environment() {
-    let block: Vec<u16> = "COSCA_ONLY_IN_READING=r\0GONE=g\0\0".encode_utf16().collect();
-    let reading = EnvReading {
-        env: Env::from_block(&block),
-        block,
-        marker_present: false,
-        is_root: true,
-        contained: true,
-        ops: vec![EnvOp::Set("A".into(), "1".into()), EnvOp::Remove("GONE".into())],
-    };
-    let mut std_cmd = std::process::Command::new("unused");
-    reading.apply_to_std(&mut std_cmd);
-    let envs: Vec<_> = std_cmd
-        .get_envs()
-        .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
-        .collect();
+fn an_unchanged_child_gets_the_block_as_it_was_read() {
+    let cmd = crate::test_child::command(Console::Hidden);
+    let entries = ["Path=a", "JUNK", "PATH=b", r"=C:=C:\x"];
+    assert_eq!(block_entries(&env_over(&cmd, &entries)), entries);
+}
+
+/// A contained root's child gets the marker, also through `env_clear`, and every other entry as it was; the
+/// `PATH` searched is the first, which the child reads.
+///
+/// Mutants: the marker goes before the calls; adding it merges a duplicated name.
+#[skuld::test]
+fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
+    let entries = ["Path=a", "zz=1", "PATH=b"];
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.contain();
+    let env = env_over(&cmd, &entries);
     assert_eq!(
-        envs,
-        [
-            (OsString::from("A"), Some(OsString::from("1"))),
-            (OsString::from("COSCA_ONLY_IN_READING"), Some(OsString::from("r"))),
-        ]
+        block_entries(&env),
+        ["Path=a", "zz=1", "PATH=b", "__COSCA_GROUP_ROOT=1"]
     );
+    assert_eq!(env.child.get("PATH"), Some(OsStr::new("a")));
+    cmd.env_clear().env("A", "1");
+    assert_eq!(
+        block_entries(&env_over(&cmd, &entries)),
+        ["A=1", "__COSCA_GROUP_ROOT=1"]
+    );
+}
+
+/// A changed or contained child of the std route is handed the whole environment of the spawn's one
+/// reading, so std does not merge this process's again at `CreateProcessW`: each name once, with its first
+/// value. `get_envs` lists only what was set explicitly. The `env_clear` has no stable getter;
+/// `tests/windows_env_block.rs` pins it through a child.
+///
+/// Mutants: std is handed the calls alone; it is handed every entry, of which it keeps the last.
+#[skuld::test]
+fn a_changed_std_command_carries_the_readings_environment() {
+    let entries = ["COSCA_ONLY_IN_READING=r", "GONE=g", "COSCA_TWICE=a", "cosca_twice=b"];
+    let handed = |configure: &dyn Fn(&mut Command)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        configure(&mut cmd);
+        let mut std_cmd = std::process::Command::new("unused");
+        env_over(&cmd, &entries).apply_to_std(&mut std_cmd);
+        let envs: Vec<_> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    k.to_str().unwrap(),
+                    v.expect("a set variable").to_str().unwrap()
+                )
+            })
+            .collect();
+        envs
+    };
+    let changed = ["A=1", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a"];
+    let marked = [
+        "COSCA_ONLY_IN_READING=r",
+        "COSCA_TWICE=a",
+        "GONE=g",
+        "__COSCA_GROUP_ROOT=1",
+    ];
+    assert_eq!(handed(&|c| _ = c.env("A", "1").env_remove("GONE")), changed);
+    assert_eq!(handed(&|c| _ = c.contain()), marked);
+    assert_eq!(handed(&|_| {}), [""; 0], "an unchanged child inherits from std");
 }
 
 // `target`: the Search/Exact distinction, at the one site that applies it ────────────

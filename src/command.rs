@@ -21,11 +21,15 @@ mod getters;
 ///
 /// # The child's environment
 ///
-/// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
-/// nothing changes the environment, the child gets every entry in this process's order, those of a name
-/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
-/// child gets it in name order, and only the last entry of such a name.
+/// A child gets this process's environment, read by the spawn, with the [`env`](Command::env) calls
+/// applied in order and then the [nesting](Command::nesting) marker, by the rules of [`Env`](crate::Env).
+/// Each changes only the name it gives: every other entry stays in its place, those of a name carried twice
+/// included, and a child that asks for such a name is given the first. On Unix an `environ` entry with no
+/// `=` after its first byte is not passed on.
+///
+/// On Windows a command with none of [`executable`](Command::executable),
+/// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) and an fd >= 3 is started
+/// by std, which sorts a changed environment and passes on only the first entry of each name.
 ///
 /// # Programs started without cosca
 ///
@@ -631,12 +635,11 @@ impl Command {
     /// done in the parent, once per spawn. A child started unelevated, or by a caller already
     /// elevated, gets the `=E:` it was completed from; one started through the consent prompt gets
     /// a fresh environment, and only the completed directory carries over. A drive-relative one on
-    /// another drive therefore gives an unelevated child started without
-    /// [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) or an fd >= 3 an
-    /// environment block rebuilt by std (sorted, one entry per name) instead of this process's
-    /// block as it is. The `=E:` rule is [`executable`](Self::executable)'s:
-    /// it stands in for Win32's own test, which opens the value as a directory, so some
-    /// hand-written values come out differently.
+    /// another drive therefore gives an unelevated child started by std an environment block
+    /// built by std (sorted, one entry per name) instead of this process's block as it is ([The
+    /// child's environment](Self#the-childs-environment)). The `=E:` rule is
+    /// [`executable`](Self::executable)'s: it stands in for Win32's own test, which opens the
+    /// value as a directory, so some hand-written values come out differently.
     ///
     /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
     /// every route.

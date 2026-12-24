@@ -327,9 +327,10 @@ In order:
    removed after the search fails with `ENOENT`). A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
-   the child there. The uncontained std route, where std reads the environment again at
-   `CreateProcessW`, is also handed a drive-relative `current_dir`'s `=X:` from that reading
-   (`SpawnEnv::apply_to_std`), so the child's `=X:` is the one its directory was completed from. The raw backend finds its program by `lookup::windows::find_in`, handed the
-   child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
-   both against that directory. A drive's `=X:` and the directory a relative program is read against
-   are the child's in both.
+   the child there. On every platform the child's environment is that reading, an `Env`, with the
+   command's calls and the nesting marker applied by `child::spawn::child_env`. The std route is handed
+   the whole of it (`SpawnEnv::apply_to_std`), except for an uncontained child whose environment
+   nothing changes and whose directory was not completed from an `=X:`, which std lets inherit. The raw
+   backend finds its program by `lookup::windows::find_in`, handed the child's environment, and
+   completes a `raw_executable()` program by `lookup::windows::exact_in`, both against that directory.
+   A drive's `=X:` and the directory a relative program is read against are the child's in both.

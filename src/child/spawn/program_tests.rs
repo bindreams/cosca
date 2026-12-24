@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::child::spawn::invocation;
+use crate::lookup::env::env_of;
 use crate::lookup::ErrorPolicy;
 use crate::test_child::Console;
 
@@ -40,7 +41,7 @@ fn a_located_file_without_the_execute_bit_is_the_program_as_written() {
             cmd.current_dir(cwd);
         }
         let exec = invocation(&cmd)
-            .and_then(|invocation| invocation.find(&[], &ErrorPolicy::STOP))
+            .and_then(|invocation| invocation.find(&crate::Env::new(), &ErrorPolicy::STOP))
             .expect("a located name that exists is found");
         PathBuf::from(&exec.program)
     };
@@ -56,7 +57,7 @@ fn a_miss_is_enoent() {
     let bin = tempfile::tempdir().expect("tempdir");
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(["tool"]);
-    let env = [("PATH".into(), bin.path().into())];
+    let env = env_of([("PATH", bin.path())]);
     match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
         Err(crate::error::Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
         Err(other) => panic!("expected a miss, got {other:?}"),
@@ -144,7 +145,7 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
     let error_of = |program: &str, path: Option<OsString>| {
         let mut cmd = crate::Command::new();
         cmd.arg(program).current_dir(root.path());
-        let env: Vec<(OsString, OsString)> = path.map(|path| ("PATH".into(), path)).into_iter().collect();
+        let env = env_of(path.map(|path| ("PATH", path)));
         match invocation(&cmd).and_then(|invocation| invocation.find(&env, &ErrorPolicy::STOP)) {
             Ok(exec) => panic!("{program:?} was found: {:?}", exec.argv()),
             Err(error) => error,

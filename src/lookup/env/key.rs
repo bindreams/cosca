@@ -1,7 +1,7 @@
 //! Environment-variable key identity, compared the way Windows and std's own `EnvKey` compare it.
 
 use std::cmp::Ordering;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN};
@@ -15,25 +15,16 @@ use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREAT
 /// This equals std for keys under 2^31 UTF-16 units. std passes longer lengths to
 /// `CompareStringOrdinal` with `as _`, which truncates them; this compares such keys in pieces and
 /// stays correct, deliberately.
-///
-/// The key keeps the name it was created with. A map insert of an equal key keeps the existing
-/// key, so a map keeps the first name it saw for each variable, as std's does.
 #[derive(Clone, Debug)]
 pub(crate) struct EnvKey {
-    name: OsString,
     wide: Vec<u16>,
 }
 
 impl EnvKey {
     pub(crate) fn new(key: &OsStr) -> Self {
         Self {
-            name: key.to_os_string(),
             wide: key.encode_wide().collect(),
         }
-    }
-
-    pub(crate) fn name(&self) -> &OsStr {
-        &self.name
     }
 }
 

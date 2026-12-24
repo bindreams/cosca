@@ -67,7 +67,7 @@ fn raw_and_std_backends_give_a_child_the_same_environment_block() {
     // it names), and inherited entries it must not.
     let cases: [(Vec<&str>, Vec<&str>, Vec<&str>); 6] = [
         (vec!["set:PATH=x"], vec!["Path=x"], vec!["Path=inh"]),
-        (vec!["remove:PATH", "set:pAth=x"], vec!["Path=x"], vec!["Path=inh"]),
+        (vec!["remove:PATH", "set:pAth=x"], vec!["pAth=x"], vec!["Path=inh"]),
         (vec!["set:ß=x"], vec!["SS=inh", "ß=x"], vec![]),
         (
             vec!["set:foo=1", "set:FOO=2", "set:New=1", "set:NEW=2"],
@@ -124,20 +124,13 @@ fn raw_and_std_backends_give_a_child_the_same_environment_block() {
 fn with_no_ops_both_backends_pass_the_parent_block_verbatim() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let entries = [system_root.as_str(), "Path=a", "zz=1", "PATH=b", "ß=1", "SS=2"];
-    let run = |backend: &str| {
-        let mut cmd = std::process::Command::new(common::testbin());
-        cmd.arg("spawn-with-env-block").arg(backend).args(entries);
-        let out = common::output_locked(&mut cmd).expect("spawn");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        parse_block(&out.stdout)
-    };
-    let std = run("std");
+    let std = block_of_a_child_of(&entries, "std");
     assert_eq!(
         std,
         as_the_os_delivers(&entries),
         "std's child is the control: it must see the parent block, plus only what the OS adds"
     );
-    assert_eq!(run("raw"), std);
+    assert_eq!(block_of_a_child_of(&entries, "raw"), std);
 }
 
 #[cfg(windows)]
@@ -155,28 +148,68 @@ fn as_the_os_delivers(entries: &[&str]) -> Vec<OsString> {
 }
 
 #[cfg(windows)]
-/// A contained spawn's environment is the snapshot its containment decision was read from, on both
-/// backends. std cannot pass a block verbatim, so both rebuild it: the duplicate `PATH` collapses to
-/// one entry, first name and last value. The inherited marker makes the spawn nested, so no marker
-/// op is added and no ops at all are recorded.
+/// The block a child gets from a process whose own block is exactly `entries`. `dump_args` is the backend
+/// and any ops, space-separated.
+fn block_of_a_child_of(entries: &[&str], dump_args: &str) -> Vec<OsString> {
+    let mut cmd = std::process::Command::new(common::testbin());
+    cmd.arg("spawn-with-env-block").arg(dump_args).args(entries);
+    let out = common::output_locked(&mut cmd).expect("spawn");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    parse_block(&out.stdout)
+}
+
+#[cfg(windows)]
+/// A child of a process whose block carries a name twice keeps both entries in their places when an op
+/// changes another name, or when the spawn is contained: it reads the first. A set name is changed where it
+/// is first, under its spelling there, and its later entries go; a removed one goes whole. The block is not
+/// sorted.
+///
+/// The inherited marker makes the contained spawn nested, so it adds none.
+///
+/// Mutants: a change merges every duplicated name; the block is sorted; a set keeps the later entries; a
+/// removal takes the first entry only.
 #[skuld::test]
-fn a_contained_child_gets_the_rebuilt_snapshot_on_both_backends() {
+fn a_change_touches_only_the_name_it_gives() {
+    let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
+    let root = system_root.as_str();
+    let marker = "__COSCA_GROUP_ROOT=1";
+    let entries = [root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
+    for (ops, want) in [
+        ("contain", vec![root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
+        ("set:ZZ=2", vec![root, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
+        ("set:PATH=c", vec![root, "Path=c", "zz=1", marker, "ß=1"]),
+        ("remove:pATH", vec![root, "zz=1", marker, "ß=1"]),
+        ("contain remove:zz", vec![root, "Path=a", "PATH=b", marker, "ß=1"]),
+        (
+            "set:New=1",
+            vec!["New=1", root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
+        ),
+    ] {
+        assert_eq!(
+            block_of_a_child_of(&entries, &format!("raw {ops}")),
+            as_the_os_delivers(&want),
+            "{ops}"
+        );
+    }
+}
+
+#[cfg(windows)]
+/// std's `Command` holds one entry of a name, so a changed child of the std backend gets one: the first,
+/// which is the one a child of the raw backend reads. Uncontained, contained, and given a new variable.
+///
+/// Mutant: std is left to merge the ops into this process's environment, which keeps the last value.
+#[skuld::test]
+fn a_changed_std_child_has_the_value_a_raw_one_reads() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let entries = [system_root.as_str(), "Path=a", "zz=1", "PATH=b", "__COSCA_GROUP_ROOT=1"];
-    let run = |dump_args: &str| {
-        let mut cmd = std::process::Command::new(common::testbin());
-        cmd.arg("spawn-with-env-block").arg(dump_args).args(entries);
-        let out = common::output_locked(&mut cmd).expect("spawn");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        parse_block(&out.stdout)
-    };
-    let std = run("std contain");
-    let paths: Vec<&OsString> = std
-        .iter()
-        .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with("PATH="))
-        .collect();
-    assert_eq!(paths, [&OsString::from("Path=b")], "{std:?}");
-    assert_eq!(run("raw contain"), std);
+    for ops in ["contain", "set:New=1", "contain set:New=1"] {
+        let block = block_of_a_child_of(&entries, &format!("std {ops}"));
+        let paths: Vec<&OsString> = block
+            .iter()
+            .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with("PATH="))
+            .collect();
+        assert_eq!(paths, [&OsString::from("Path=a")], "{ops}: {block:?}");
+    }
 }
 
 #[cfg(windows)]
