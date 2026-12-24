@@ -685,6 +685,33 @@ fn a_missing_program_is_named_and_carries_the_os_code() {
     }
 }
 
+#[cfg(windows)]
+/// A program that names a directory is there, and Windows refuses to start it.
+///
+/// Mutant: a directory is a miss, so the spawn says that nothing is there.
+#[skuld::test]
+fn a_program_that_names_a_directory_is_refused_by_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("tool");
+    std::fs::create_dir(&program).unwrap();
+    let mut argv = common::command(common::Console::Hidden);
+    argv.args([&program]);
+    let mut exe = common::command(common::Console::Hidden);
+    exe.executable(&program).args(["x"]);
+    for (what, mut c) in [("argv", argv), ("executable()", exe)] {
+        match c.spawn().map(drop) {
+            Err(cosca::error::Error::Io(e)) => {
+                assert_eq!(
+                    (e.kind(), e.raw_os_error()),
+                    (std::io::ErrorKind::PermissionDenied, Some(5)),
+                    "{what}: {e:?}"
+                );
+            }
+            other => panic!("{what}: expected an Io error, got {other:?}"),
+        }
+    }
+}
+
 /// A file removed when the test ends, however it ends.
 #[cfg(windows)]
 struct Planted(std::path::PathBuf);

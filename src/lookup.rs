@@ -88,7 +88,7 @@
 
 // Each host has its own `find` and `classify`, in `posix.rs` and `windows.rs`, over its own path
 // grammar; what they share is the walk over a bare name's candidates (`first_file`), the existence test
-// (`is_file`) and the words of a refusal. Every spawn that searches calls `find`; for a name with a `/` a
+// (`entry_kind`) and the words of a refusal. Every spawn that searches calls `find`; for a name with a `/` a
 // POSIX one calls `classify` alone. A spawn checks its
 // command's pairs once, at its entry, and `find` checks the entries of the `Env` it is handed. Each host's
 // `find` first makes the name's refusals, before it reads or completes the base, and then the ones that
@@ -181,8 +181,9 @@ pub struct Target {
 /// - A relative name is joined onto the base. On POSIX the base is read only for a relative name,
 ///   and nothing reads this process's directory. On Windows the base is completed for every name,
 ///   as a spawn completes `current_dir`, from this process's directory and `env`'s `=X:` entries.
-/// - A name with a separator is no search. On POSIX the answer is the entry at that path as this process
-///   sees it, a directory or device included, which a launch refuses. A POSIX spawn does not look: the
+/// - A name with a separator is no search. The answer is the entry at that path as this process
+///   sees it, a directory or device included, which a launch refuses. On Windows a file at `name.exe`
+///   comes before a directory at `name`. A POSIX spawn does not look: the
 ///   child starts the name itself, so a spawn's answer can differ (see the [module](self) docs).
 /// - On both hosts a relative name's base that is missing or not a directory is the base's own
 ///   error, never `None`; for a bare or absolute name such a base is left to the spawn. An empty
@@ -279,9 +280,9 @@ fn first_file<'a>(
     let mut passed_over: Vec<(PathBuf, &Path, std::io::Error)> = Vec::new();
     let found = candidates
         .into_iter()
-        .find_map(|(dir, candidate)| match is_file(&candidate, false) {
-            Ok(true) => Some(Ok(candidate)),
-            Ok(false) => None,
+        .find_map(|(dir, candidate)| match entry_kind(&candidate) {
+            Ok(Some(EntryKind::File)) => Some(Ok(candidate)),
+            Ok(Some(EntryKind::Other) | None) => None,
             Err(e) if policy.passes_over(&e) => {
                 passed_over.push((candidate, dir, e));
                 None
@@ -325,22 +326,29 @@ fn unexamined_context(candidate: &Path, dir: Option<&Path>) -> String {
     }
 }
 
-/// Whether a candidate exists as a file, on either grammar.
+/// What a path that exists names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    File,
+    /// A directory or a device. A bare name's search goes past it; for a path the caller wrote it is the match,
+    /// which a launch refuses with its own error: a miss would say the program is not there when it is.
+    Other,
+}
+
+/// What is at `path`. `None`: nothing.
 ///
-/// Existence is the whole test, on both platforms: the execute bit, and every other reason the
+/// Existence and kind are the whole test, on both platforms: the execute bit, and every other reason the
 /// file cannot be started, is the launch's own error (`EACCES`, `ENOEXEC`), reported as that and
-/// not as a miss, and no later candidate is tried in its place. A directory is not a file, so a
-/// directory of the program's name does not end a search. `named`: the caller wrote this path, so
-/// whatever is there is the match (a directory or a device too, which a launch refuses with its own
-/// error); a miss would say the program is not there when it is.
+/// not as a miss, and no later candidate is tried in its place.
 ///
 /// `Err` when the filesystem could not say whether `path` exists (a permission, I/O or network
 /// failure), as distinct from saying it does not. Only a missing file or directory, a non-directory in
 /// the path, and a name no filesystem accepts are a definite "not here".
-pub(crate) fn is_file(path: &Path, named: bool) -> std::io::Result<bool> {
+pub(crate) fn entry_kind(path: &Path) -> std::io::Result<Option<EntryKind>> {
     match std::fs::metadata(path) {
-        Ok(meta) => Ok(named || meta.is_file()),
-        Err(e) if is_absence(&e) => Ok(false),
+        Ok(meta) if meta.is_file() => Ok(Some(EntryKind::File)),
+        Ok(_) => Ok(Some(EntryKind::Other)),
+        Err(e) if is_absence(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }

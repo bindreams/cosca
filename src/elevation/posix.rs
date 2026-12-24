@@ -15,7 +15,7 @@ use super::shim::protocol::ShimArgs;
 use super::{Auth, Backend, ElevatedStdio, ElevatedVia, ElevationReport, Launch, Privilege};
 use crate::command::{Arguments, Command, EnvOp};
 use crate::error::{ElevationErrorKind, Error};
-use crate::lookup::ErrorPolicy;
+use crate::lookup::{entry_kind, EntryKind, ErrorPolicy};
 use crate::stdio::{Fd, ResolvedStdio};
 use crate::Secret;
 
@@ -365,9 +365,9 @@ fn find_front(path_var: Option<&OsStr>, program: &str, policy: &ErrorPolicy) -> 
     allow(dead_code, reason = "only the macOS detection finds a front at a fixed path")
 )]
 pub(crate) fn find_fixed_front(path: &Path) -> FrontState {
-    match crate::lookup::is_file(path, false) {
-        Ok(true) => FrontState::Found(path.to_path_buf()),
-        Ok(false) => FrontState::Absent,
+    match entry_kind(path) {
+        Ok(Some(EntryKind::File)) => FrontState::Found(path.to_path_buf()),
+        Ok(Some(EntryKind::Other) | None) => FrontState::Absent,
         Err(e) => unexamined_io(format!("could not tell whether {path:?} is a file"), e),
     }
 }

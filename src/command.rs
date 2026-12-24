@@ -274,7 +274,9 @@ impl Command {
     ///   normative, so `executable(r"C:\tools\payload.tmp")` names exactly that file.
     ///   A second `name.exe` candidate follows only when the name carries no extension at
     ///   all, so `tools\thing.bin` has exactly one candidate. Where both `bin\tool` and
-    ///   `bin\tool.exe` exist, the extensionless one wins. A name that names no file —
+    ///   `bin\tool.exe` exist, the extensionless one wins, unless it is a directory. A directory with
+    ///   no such file beside it is the program, and Windows refuses to start it
+    ///   ([`std::io::ErrorKind::PermissionDenied`], error 5). A name that names no file —
     ///   `tools\thing.bin\`, a root, a bare `\\server\share` — has none: it is refused
     ///   before any candidate is built (see the error kinds below).
     ///

@@ -11,7 +11,7 @@ use super::name::{
 };
 use super::{drive_relative, full_path_name, is_fully_qualified, is_verbatim, std_path};
 use crate::error::Error;
-use crate::lookup::{first_file, invalid_input, is_file, unexamined_context, ErrorPolicy, NameKind};
+use crate::lookup::{entry_kind, first_file, invalid_input, unexamined_context, EntryKind, ErrorPolicy, NameKind};
 
 /// Everything the search reads. Taken as parameters so the rules are testable without touching the
 /// ambient environment.
@@ -108,6 +108,7 @@ pub(super) fn rooted_on_device(name: &windows::OsStr, e: RootedOnDevice) -> Erro
 
 /// The file `input.program` names.
 ///
+/// A located name's match is the first candidate that is a file, else the first that is anything else.
 /// `None` for a miss: the name was searched, and nothing matched. The caller has checked the base
 /// ([`check_base`]) first: this reads no base.
 pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> {
@@ -119,6 +120,7 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
     if input.program.kind() == NameKind::Bare {
         return search_dirs(&input);
     }
+    let mut other = None;
     for (joined, made_verbatim) in located_candidates(&input)? {
         // Only the cwd base is a directory the caller did not spell verbatim: Win32 normalises a name
         // it completes against one.
@@ -127,9 +129,10 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
         } else {
             Ok(joined.clone())
         }
-        .and_then(|path| Ok(is_file(&path, false)?.then_some(path)));
+        .and_then(|path| Ok(entry_kind(&path)?.map(|kind| (kind, path))));
         match probed {
-            Ok(Some(path)) => return Ok(Some(path)),
+            Ok(Some((EntryKind::File, path))) => return Ok(Some(path)),
+            Ok(Some((EntryKind::Other, path))) => other = other.or(Some(path)),
             Ok(None) => {}
             // The policy is a bare name's: a located name ends at its first failed probe, so `name.exe`
             // is not tried in place of a `name` that may exist.
@@ -141,7 +144,7 @@ pub(super) fn search(input: ResolveInput<'_>) -> Result<Option<PathBuf>, Error> 
             }
         }
     }
-    Ok(None)
+    Ok(other)
 }
 
 /// A bare name's search: the system directories, then `PATH`.
