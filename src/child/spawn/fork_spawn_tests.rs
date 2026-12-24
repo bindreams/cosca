@@ -38,8 +38,10 @@ const STDIO_ENV: &str = "COSCA_TESTCFG_STDIO";
 
 /// With two of fds 0-2 closed the spawn is still an error for a failed exec, nothing
 /// reaches the child's redirected stdout or stderr, and a spawn that works still runs its program with the
-/// right stdio. `files`: the command's ends are files opened before the close (numbered above 2);
-/// `null`: they are `/dev/null` opened by the spawn itself, which takes the closed numbers.
+/// right stdio. A failed exec is tried with a program named with a `/` and with an exactly named one: a
+/// spawn looks neither up, so each reaches the exec. `files`: the command's ends are files opened before the
+/// close (numbered above 2); `null`: they are `/dev/null` opened by the spawn itself, which takes the closed
+/// numbers.
 ///
 /// Mutant: the channel's ends are not moved above stdio.
 #[skuld::test]
@@ -50,12 +52,17 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
         let null = std::env::var(STDIO_ENV).expect(STDIO_ENV) == "null";
         let slots: Vec<RawFd> = slots.split(',').map(|s| s.parse().expect("a slot")).collect();
         let dir = tempfile::tempdir().expect("tempdir");
-        for (program, what) in [(MISSING, "a failed exec"), ("/bin/sh", "a program that runs")] {
+        for (program, exact, what) in [
+            (MISSING, false, "a failed exec of a program named with a `/`"),
+            (MISSING, true, "a failed exec of an exactly named program"),
+            ("/bin/sh", false, "a program that runs"),
+        ] {
             let (out, err) = (dir.path().join("out"), dir.path().join("err"));
             let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-            if program == MISSING {
-                // Exactly named, so that no search refuses it before the exec.
+            if exact {
                 cmd.raw_executable(program).arg("missing");
+            } else if program == MISSING {
+                cmd.args([program]);
             } else {
                 cmd.args([program, "-c", "echo out; echo err >&2"]);
             }

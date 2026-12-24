@@ -1,6 +1,6 @@
 //! The POSIX program lookup, behind [`crate::lookup::find`]. It is the one search every unix spawn makes
-//! in the parent (the Linux ordinary spawn, the Linux elevation shim and the macOS spawn, through
-//! `Invocation::find`), and elevation's detection of its front.
+//! in the parent for a bare name (the Linux ordinary spawn, the Linux elevation shim and the macOS spawn,
+//! through `Invocation::find`), and elevation's detection of its front.
 //!
 //! The rules:
 //!
@@ -17,13 +17,11 @@
 //!   `PermissionDenied` even when `/usr/bin` holds the program. Only a definite absence (`ENOENT`,
 //!   `ENOTDIR`) goes on. What other policies do is [`ErrorPolicy`]'s.
 //! - A name with a `/` is not searched: it is the one entry it names, read against the child's
-//!   directory, whatever the entry is (a directory or a device is the match too, and starting it is
-//!   the launch's own error). The file found is the base joined to the name; a spawn hands the child
-//!   the name as written instead, for the child to read against that directory itself (the child
-//!   enters it first), so that no path of any directory is read: a process whose own directory has
-//!   no path (removed, outside a chroot) spawns `../tool`. A
-//!   `current_dir` that is missing or not a directory is the answer for such a name, as the
-//!   child's `chdir` would have said.
+//!   directory, whatever the entry is (a directory or a device is the match too). The file found is the
+//!   base joined to the name, and a base that is missing or not a directory is the answer.
+//!   A spawn does not look such a name up. It takes the name's kind from [`classify`] and hands the child
+//!   the name as written, and the child's `chdir` and exec answer: a process whose own directory has no
+//!   path (removed, outside a chroot) spawns `../tool`, and `/dev/fd/N` is the child's descriptor.
 //! - A name that names no file, or holds a NUL, is refused before the directory is looked at.
 
 use std::ffi::OsStr;
@@ -79,7 +77,7 @@ pub(super) fn find(
 }
 
 /// A name with a `/` is no search: whatever is at `path` is the match, and a failed probe is the OS's own
-/// error, bare, for a spawn's caller to branch on.
+/// error, bare.
 fn located(path: PathBuf) -> Result<Option<PathBuf>, Error> {
     Ok(is_file(&path, true).map_err(Error::Io)?.then_some(path))
 }

@@ -1,5 +1,6 @@
-//! How the ordinary spawn finds its program: the parent searches ([`crate::lookup::posix`]),
-//! and the child only execs what was found. One test per lookup rule.
+//! How the ordinary spawn finds its program: the parent searches for a bare name
+//! ([`crate::lookup::posix`]), and the child only execs the file found, or a name with a `/` as written.
+//! One test per lookup rule.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -152,7 +153,7 @@ fn a_located_name_is_read_against_the_childs_directory() {
 /// A located or absolute name that names an existing entry which is no file (a directory, a device)
 /// fails the spawn with the launch's own error, `EACCES`: not as a missing program.
 ///
-/// Mutant: a located name must name a regular file to be the match.
+/// Mutant: the parent looks such a name up and takes anything but a regular file for a miss (`ENOENT`).
 #[skuld::test]
 fn a_located_name_that_names_a_non_file_is_permission_denied() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -176,6 +177,29 @@ fn a_located_name_that_names_a_non_file_is_permission_denied() {
     }
 }
 
+/// A program named through a descriptor the command maps is the child's descriptor, though this process
+/// has none of that number. Linux only: `Command::executable` promises it there alone.
+///
+/// Mutant: this process looks the name up, through its own descriptors (`ENOENT`).
+#[cfg(target_os = "linux")]
+#[skuld::test]
+fn a_program_named_through_a_mapped_descriptor_is_the_childs() {
+    // Below the usual soft descriptor limit (1024), above any number open here.
+    const MAPPED: i32 = 700;
+    // SAFETY: `F_GETFD` only reads this process's descriptor table.
+    let open_here = unsafe { libc::fcntl(MAPPED, libc::F_GETFD) };
+    assert_eq!(open_here, -1, "precondition: this process has no descriptor {MAPPED}");
+    for directory in ["/proc/self/fd", "/dev/fd"] {
+        let mut cmd = command();
+        cmd.executable(format!("{directory}/{MAPPED}"))
+            .args(["sh", "-c", "exit 7"]);
+        let shell = std::fs::File::open("/bin/sh").expect("open /bin/sh");
+        cmd.fd(MAPPED, crate::Stdio::from_file(shell))
+            .expect("map the descriptor");
+        assert_eq!(exit_code(cmd), Some(7), "{directory}");
+    }
+}
+
 /// `argv[0]` is the name the caller wrote, not the path the search found. Linux only: the program reads its
 /// own `/proc/self/cmdline`.
 ///
@@ -190,7 +214,7 @@ fn argv0_is_the_written_name_not_the_found_path() {
     assert_eq!(out.stdout, b"cat\0/proc/self/cmdline\0");
 }
 
-/// A program that cannot be found fails the spawn before anything is made: a stdio setup the spawn would
+/// A bare name that cannot be found fails the spawn before anything is made: a stdio setup the spawn would
 /// refuse (a merge into a merge, which the spawn refuses before any clone) is not reached, so the error
 /// is the program's `NotFound`. The same setup with a program that exists is the stdio refusal, so
 /// the refusal is reachable. (The cgroup lane's
@@ -218,6 +242,25 @@ fn a_miss_fails_the_spawn_before_the_stdio_is_set_up() {
     assert!(
         matches!(found, Error::Unsupported { .. }),
         "the stdio setup is refused for a program that exists: {found:?}"
+    );
+}
+
+/// A name with a `/` is not looked up, so a stdio setup the spawn refuses is the error even when the program
+/// is missing.
+///
+/// Mutant: the parent looks such a name up, and its miss is reported first (`NotFound`).
+#[skuld::test]
+fn a_stdio_refusal_is_reported_before_a_missing_located_program() {
+    use crate::stdio::{Fd, Stdio};
+
+    let mut cmd = command();
+    cmd.args(["/nonexistent/tool"]);
+    cmd.stdout(Stdio::merge(Fd::STDERR)).expect("stdout");
+    cmd.stderr(Stdio::merge(Fd::STDOUT)).expect("stderr");
+    let error = spawn_error(cmd, "a missing located program");
+    assert!(
+        matches!(error, Error::Unsupported { .. }),
+        "the refused stdio setup is the error: {error:?}"
     );
 }
 
@@ -319,8 +362,8 @@ const UNLINKED_CWD_MARKER: &str = "COSCA_FIXTURE_UNLINKED_CWD";
 /// with or without a relative `current_dir`. `./tool` would name a file in the removed directory:
 /// nothing can be there.
 ///
-/// Mutant: the search reads this process's directory path (`std::env::current_dir`) to make the name
-/// absolute. Runs in a process of its own: removing the directory is process-wide.
+/// Mutant: the parent completes a relative name with this process's directory path
+/// (`std::env::current_dir`). Runs in a process of its own: removing the directory is process-wide.
 #[skuld::test]
 fn a_located_name_spawns_from_a_process_whose_directory_has_no_path() {
     let root = tempfile::tempdir().expect("tempdir");

@@ -111,7 +111,8 @@ pub(super) fn start_and_supervise(shim: &mut Shim, args: &ShimArgs, owner: &Owne
     };
     signals::reset_sigchld();
 
-    // Found before the clone, by the one search a spawn makes, so that the child's only call is `execve`.
+    // A bare name is found before the clone, by the one search a spawn makes, so that the child's only call
+    // is `execve`.
     // One read serves the lookup and the program. Left in, `role::HELPER_ENV` would make the program's
     // own `init_helpers` play the shim.
     let mut environment = Env::from_process().expect("a Unix read of the environment does not fail");

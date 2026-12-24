@@ -28,9 +28,7 @@ use super::walk::drive_prefix_len;
 /// comes from before the stream name.
 ///
 /// A verbatim (`\\?\`) path reaches here only through [`verbatim_refusal`](super::verbatim_refusal), which judges its final
-/// component by this rule as a stricter reading than std's literal one. Off Win32 nothing reaches
-/// here at all — [`reject_batch_path_on`](super::reject_batch_path_on) returns before this, because a `.bat` is an ordinary
-/// executable to every other host.
+/// component by this rule as a stricter reading than std's literal one.
 pub(super) fn is_batch_program(file_name: &str) -> bool {
     ntfs_stream_names(file_name).any(is_batch_by_shell)
 }

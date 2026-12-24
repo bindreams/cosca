@@ -1,10 +1,10 @@
-//! The program a unix launch runs, found in the parent by [`crate::lookup::find`] over the environment its
-//! caller gives, under the command's [policy](crate::Command::on_lookup_error). The child of the fork-exec core
-//! then only execs the path.
+//! The program a unix launch runs. A bare name is found in the parent by [`crate::lookup::find`] over the
+//! environment its caller gives, under the command's [policy](crate::Command::on_lookup_error); a failed
+//! search is the launch's error, before any clone or child. A name with a `/` is not looked up: the child's
+//! `chdir` and exec read it, and their error is the launch's. Either way the child of the fork-exec core only
+//! execs the path.
 //!
-//! A failed search is the launch's error, before any clone or child.
-//!
-//! [`Exec`] is an invocation whose program is that file, and the only thing a [`Program`] is made from.
+//! [`Exec`] is an invocation whose program is that path, and the only thing a [`Program`] is made from.
 //! Every launch takes one. [`Program`] is what the exec of the core's child is given, built in the parent so
 //! that the child allocates nothing;
 //! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
@@ -23,36 +23,40 @@ use crate::Env;
 mod platform;
 
 impl Invocation {
-    /// The invocation of the file [`lookup::find`] finds for a child with the environment `env` under
-    /// `policy`: the one file the child runs. A spawn passes its child's environment and its command's
-    /// policy ([`on_lookup_error`](crate::Command::on_lookup_error)). `argv[0]` stays the name the
-    /// caller wrote: `arg0` is set to it unless `executable()` set it.
+    /// The invocation whose program is the one path the child execs, by the [kind](lookup::classify) of its
+    /// name:
     ///
-    /// A bare name runs the file found. A name with a `/` stays as written, and is read after the child
-    /// enters its directory, so no path of this process's own directory is needed.
+    /// - A bare name is the file [`lookup::find`] finds for a child with the environment `env` under `policy`.
+    ///   A spawn passes its child's environment and its command's policy
+    ///   ([`on_lookup_error`](crate::Command::on_lookup_error)). `argv[0]` stays the name the caller wrote:
+    ///   `arg0` is set to it unless `executable()` set it. `ENOENT` for a miss; otherwise the search's error.
+    /// - A name with a `/` stays as written and is not looked up: the child reads it after it enters its
+    ///   directory, and it may go through that directory and the child's descriptors, which are not this
+    ///   process's.
     ///
-    /// An exactly named program is its own file. `ENOENT` for a miss; otherwise the search's error.
+    /// `InvalidInput` for a name [`lookup::classify`] refuses. An exactly named program is its own file.
     pub(crate) fn find(mut self, env: &Env, policy: &ErrorPolicy) -> Result<Exec, Error> {
-        if !self.searched {
+        if self.exact {
             return Ok(Exec(self));
         }
-        let found = lookup::find(&self.program, self.cwd.as_deref(), env, policy)?;
-        let Some(target) = found else {
-            // A spawn's caller branches on the errno.
-            return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT)));
-        };
-        let file = match target.kind {
-            NameKind::Bare => target.file.into_os_string(),
-            NameKind::Relative | NameKind::Absolute => self.program.clone(),
-        };
-        let written = std::mem::replace(&mut self.program, file);
-        self.arg0.get_or_insert(written);
+        match lookup::classify(&self.program)? {
+            NameKind::Bare => {
+                let found = lookup::find(&self.program, self.cwd.as_deref(), env, policy)?;
+                let Some(target) = found else {
+                    // A spawn's caller branches on the errno.
+                    return Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT)));
+                };
+                let written = std::mem::replace(&mut self.program, target.file.into_os_string());
+                self.arg0.get_or_insert(written);
+            }
+            NameKind::Relative | NameKind::Absolute => {}
+        }
         Ok(Exec(self))
     }
 }
 
-/// An invocation whose program is the file the one search found, over the environment its caller gave (or
-/// the exactly named file, which is not searched): made only by [`Invocation::find`].
+/// An invocation whose program is the path to exec: the file the one search found for a bare name, or the
+/// name as written. Made only by [`Invocation::find`].
 pub(crate) struct Exec(Invocation);
 
 impl Deref for Exec {
