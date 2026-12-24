@@ -789,19 +789,16 @@ jobs:
           name: elevation-linux-amd64
           path: ${{ runner.temp }}/junit/elevation.xml
 
-      # Shim on old kernels (Linux amd64) =====
+      # Old kernels (Linux amd64) =====
       #
-      # The shim uses only calls that exist by Linux 5.4 (`pidfd_open`, `clone(CLONE_PIDFD)`, `waitid(P_PIDFD)`,
-      # `SCM_CREDENTIALS`), and its owner check needs neither pidfs (Linux 6.9) nor `SO_PEERPIDFD` (6.5). The hosted
-      # runners' kernels are far newer, so these steps boot 5.6 (the project floor) and 6.1 LTS (below both) under
-      # virtme-ng on the runner's KVM and run the tests of `elevation::shim::` there, and those of the fork-exec core
-      # (`child::spawn::fork_exec`, `child::spawn::fork_spawn`: the ordinary spawn's vfork release), as the unprivileged user that
-      # built them (with a setuid-root copy of the test binary for the test that refuses one) and as root for the tests
-      # that need root. The tests of `holders::of` run there too: the kernel shows it less below 5.8, 5.14 and 6.9. The
-      # guest (.github/scripts/shim-old-kernel-guest.sh) prints `uname -r` and writes its result file only on full
-      # success. That file is the verdict, not vng's exit status: each kernel's check step fails without
-      # the exact result, so a guest that failed or never ran cannot pass the job.
-      - name: "Shim on Linux: install virtme-ng and allow KVM"
+      # The hosted runners' kernels are far newer than the project floor, so these steps boot 5.6 (the floor) and 6.1 LTS
+      # under virtme-ng on the runner's KVM and run there the tests of what an older kernel changes, unprivileged and as
+      # root: .github/scripts/shim-old-kernel-guest.sh selects them.
+      #
+      # The guest prints `uname -r` and writes its result file only on full success. That file is the verdict, not vng's
+      # exit status: each kernel's check step fails without the exact result, so a guest that failed or never ran cannot
+      # pass the job.
+      - name: "Old kernels: install virtme-ng and allow KVM"
         id: shim_vng
         if: ${{ !cancelled() && matrix.os == 'linux' && matrix.arch == 'amd64' }}
         # Installs take up to 9.5 min; bounds a hung apt or pipx.
@@ -826,7 +823,7 @@ jobs:
 
       # virtme-ng downloads each mainline kernel from kernel.ubuntu.com into this directory and skips the download
       # when it is already there. A tag's packages never change, so a cached copy keeps that host off the gate.
-      - name: "Shim on Linux: cache the old kernels"
+      - name: "Old kernels: cache the kernels"
         if: ${{ !cancelled() && steps.shim_vng.outcome == 'success' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -835,17 +832,16 @@ jobs:
             ~/.cache/virtme-ng/v6.1/amd64
           key: virtme-ng-mainline-v5.6-v6.1-amd64
 
-      # The guest runs `cargo nextest run --lib`, and `--test holders`, on this checkout, so they are built here first. The
-      # test that refuses a setuid copy of the shim runs a setuid-root copy of the test binary, which the guest makes;
-      # the binary is built here, as the user who owns the checkout.
-      - name: "Shim on Linux: build the tests and the test binary"
+      # Everything the guest runs is built here first, as the user who owns the checkout. The guest makes the setuid-root
+      # copy of the test binary.
+      - name: "Old kernels: build the tests and the test binary"
         id: shim_build
         if: ${{ !cancelled() && steps.shim_vng.outcome == 'success' }}
         shell: bash
         run: |
           set -euxo pipefail
-          cargo nextest run --locked --lib --test holders --no-run
-          testbin="$(cargo build --locked --bin cosca_testbin --message-format=json \
+          cargo nextest run --locked --features tokio --lib --test holders --test spawn_io --test tokio_control --no-run
+          testbin="$(cargo build --locked --features tokio --bin cosca_testbin --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "cosca_testbin") | .executable' \
             | grep -v '^null$' | grep . | head -n1)"
           test -x "$testbin"
@@ -855,7 +851,7 @@ jobs:
       # kills udev, so virtio-serial never appears and virtme-ng cannot run the command). The guest sees this checkout
       # and the toolchain through the host's file system. The kernel is the pre-built mainline one for the tag; the
       # guest prints `uname -r` first and checks it names the tag. `--rwdir`: where the guest writes its result.
-      - name: "Shim on Linux v5.6: run the tests"
+      - name: "Old kernel v5.6: run the tests"
         id: shim_v56_run
         if: ${{ !cancelled() && steps.shim_build.outcome == 'success' }}
         timeout-minutes: 15
@@ -872,7 +868,7 @@ jobs:
             --exec "env PATH='$PATH' HOME='$HOME' CARGO_HOME='${CARGO_HOME:-$HOME/.cargo}' RUSTUP_HOME='${RUSTUP_HOME:-$HOME/.rustup}' bash '$PWD/.github/scripts/shim-old-kernel-guest.sh' '$KERNEL' '$dir/result' '$(id -u)' '$(id -g)' '$COSCA_TESTBIN'" \
             2>&1 | tee "$dir/log" || echo "vng | tee exited $?"
 
-      - name: "Shim on Linux v5.6: check the result"
+      - name: "Old kernel v5.6: check the result"
         id: shim_v56_check
         if: ${{ !cancelled() && steps.shim_v56_run.outcome == 'success' }}
         shell: bash
@@ -883,7 +879,7 @@ jobs:
           cat "$RUNNER_TEMP/old-kernel-$KERNEL/result"
           [[ "$(<"$RUNNER_TEMP/old-kernel-$KERNEL/result")" == "ok $KERNEL "* ]]
 
-      - name: "Shim on Linux v5.6: upload the log and result"
+      - name: "Old kernel v5.6: upload the log and result"
         if: ${{ !cancelled() && steps.shim_v56_run.outcome != 'skipped' && steps.shim_v56_run.outcome != '' }}
         uses: ./.github/actions/upload-junit
         with:
@@ -896,7 +892,7 @@ jobs:
       # kills udev, so virtio-serial never appears and virtme-ng cannot run the command). The guest sees this checkout
       # and the toolchain through the host's file system. The kernel is the pre-built mainline one for the tag; the
       # guest prints `uname -r` first and checks it names the tag. `--rwdir`: where the guest writes its result.
-      - name: "Shim on Linux v6.1: run the tests"
+      - name: "Old kernel v6.1: run the tests"
         id: shim_v61_run
         if: ${{ !cancelled() && steps.shim_build.outcome == 'success' }}
         timeout-minutes: 15
@@ -913,7 +909,7 @@ jobs:
             --exec "env PATH='$PATH' HOME='$HOME' CARGO_HOME='${CARGO_HOME:-$HOME/.cargo}' RUSTUP_HOME='${RUSTUP_HOME:-$HOME/.rustup}' bash '$PWD/.github/scripts/shim-old-kernel-guest.sh' '$KERNEL' '$dir/result' '$(id -u)' '$(id -g)' '$COSCA_TESTBIN'" \
             2>&1 | tee "$dir/log" || echo "vng | tee exited $?"
 
-      - name: "Shim on Linux v6.1: check the result"
+      - name: "Old kernel v6.1: check the result"
         id: shim_v61_check
         if: ${{ !cancelled() && steps.shim_v61_run.outcome == 'success' }}
         shell: bash
@@ -924,7 +920,7 @@ jobs:
           cat "$RUNNER_TEMP/old-kernel-$KERNEL/result"
           [[ "$(<"$RUNNER_TEMP/old-kernel-$KERNEL/result")" == "ok $KERNEL "* ]]
 
-      - name: "Shim on Linux v6.1: upload the log and result"
+      - name: "Old kernel v6.1: upload the log and result"
         if: ${{ !cancelled() && steps.shim_v61_run.outcome != 'skipped' && steps.shim_v61_run.outcome != '' }}
         uses: ./.github/actions/upload-junit
         with:
