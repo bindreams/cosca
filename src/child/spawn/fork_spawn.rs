@@ -21,10 +21,11 @@ mod platform;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use platform::hold_kind;
+pub(super) use platform::keep_or_tear_down;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "macos")]
-pub(super) use platform::{own_id, start_suspended, swept_and_torn_down, MoveStep, StartCall};
+pub(super) use platform::{own_id, start_suspended, MoveStep, StartCall};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use platform::{prepare_hold, start_held_via, start_via};
 #[cfg(target_os = "linux")]

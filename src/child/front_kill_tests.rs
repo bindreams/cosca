@@ -993,9 +993,9 @@ fn macos_a_front_whose_report_read_fails_is_left_and_noted() {
     assert_unadopted_front_noted(&err, &detail, id.pid());
 }
 
-/// macOS: a contained spawn whose check of the front's identity is refused (`Unknown`) cannot attach
-/// its marker, which needs the identity, so it fails with the read's error and tears the front
-/// down as every front is: sent nothing, and looked at. The refusal is forced to last into that
+/// macOS: a tree-walk spawn whose check of the front's identity is refused (`Unknown`) fails with the
+/// read's error, as its containment needs the identity, and tears the front down as every front is:
+/// sent nothing, and looked at. The refusal is forced to last into that
 /// look too (a peek row of the spawn's kernel), which cannot say whether the front exited, so the
 /// front is handed back, its fate unknown, and the error says so. (An uncontained front is kept, with
 /// no identity.)
@@ -1005,7 +1005,10 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
     use crate::identity::{FakeKernel, HostKernel};
     let kernel = std::sync::Arc::new(FakeKernel::over(&HostKernel));
     let (err, detail, id, fate) = fail_a_front_spawn(
-        |cmd| _ = cmd.contain(),
+        |cmd| {
+            // A front is started with no marker.
+            cmd.contain_with(ContainMode::TreeWalk).suppress_fd_marker();
+        },
         || refuse_the_identity(&kernel),
         |cmd| crate::child::spawn::identity_macos_tests::spawn_over(cmd, std::sync::Arc::clone(&kernel)).map(drop),
     );
@@ -1026,22 +1029,6 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
         detail.contains("could not be waited on") && detail.contains("handed back to the caller in the error"),
         "{detail}"
     );
-}
-
-/// macOS: a front that fails its identity check keeps its marker's holders, which are what it started: a
-/// kill of them would end the elevated program. The front, sent nothing, exits by itself.
-///
-/// Mutant: the failed spawn's sweep does not ask whether the child is a front.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn a_front_that_fails_its_identity_check_keeps_its_holders() {
-    use crate::child::spawn::identity_macos_tests::{fail_a_tree_at_its_identity_check, refuse_the_check};
-    let (error, _, tree, _) = fail_a_tree_at_its_identity_check(sudo_report(), refuse_the_check);
-    // The root waits for the grandchild, so this lets both exit.
-    assert!(tree.grandchild_survived(), "a front's marker is not swept");
-    let (_, _, handed_back) = crate::test_child::expect_handed_back(error, ());
-    let status = handed_back.wait();
-    assert!(status.success(), "the front was signalled: {status:?}");
 }
 
 /// While it lives, this thread's reads of a spawned child's own unique-id report fail.

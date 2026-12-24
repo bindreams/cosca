@@ -583,9 +583,9 @@ fn a_teardown_with_no_clause_says_an_owed_diagnosis_alone_and_nothing_otherwise(
 }
 
 /// A teardown with no clause over a child kept without an identity, with nothing else owed, says no
-/// line: the kept check is already the spawn's error, and is logged once, at `debug`, by the drop.
+/// line: the carried check is already the spawn's error, and is logged once, at `debug`, by the drop.
 ///
-/// Mutant: `take_owed` takes the kept check too.
+/// Mutant: `take_owed` takes the carried check too.
 #[skuld::test]
 fn a_teardown_with_no_clause_leaves_a_kept_check_at_debug() {
     crate::log_capture::install();
@@ -600,7 +600,7 @@ fn a_teardown_with_no_clause_leaves_a_kept_check_at_debug() {
     assert_eq!(
         crate::log_capture::levels_since(mark, "check 4e2a, kept"),
         [log::Level::Debug],
-        "the kept check is logged once, at debug"
+        "the carried check is logged once, at debug"
     );
 }
 

@@ -22,6 +22,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
+use crate::child::owned::teardown::Reach;
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, MoveFailure, Progress, Reporter, SpawnError, Spawned};
 use crate::child::spawn::in_child::{InChild, Step};
@@ -32,12 +33,12 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::unique_report::refused_error;
 use crate::child::spawn::{
-    leave_child_without_id, note_group_left_running, sweep_marker_holders, Diagnosis, MarkerSweep, SpawnFailure,
-    SpawnLockGuard, Unidentified,
+    identity_check_error, kept_without_identity, leave_child_without_id, note_group_left_running, sweep_marker_holders,
+    Diagnosis, IdentityCheckError, MarkerSweep, SpawnFailure, SpawnLockGuard, Unidentified,
 };
 use crate::containment::Prepared;
 use crate::error::{io_context, Error, Failures};
-use crate::identity::{Kernel, RawPid, SpawnKernel};
+use crate::identity::{Kernel, ProcessId, RawPid, Resolved, SpawnKernel, UnknownCause};
 use crate::os_process::fork::{CloneKind, ForkFn};
 use crate::os_process::macos::child::{ArmedChild, ChildKqueues};
 use crate::os_process::macos::fork::fork_libc;
@@ -281,13 +282,44 @@ fn adopt(armed: ArmedChild<SpawnKernel>, unique: u64) -> OwnedChild {
     OwnedChild::new(Box::new(armed.adopt(unique)), None)
 }
 
+/// What becomes of the child `pid`, in `owned`, whose identity check came to `check`, not to `Found`. A
+/// child the OS refused the check of is kept without an identity, and comes back with the check's error,
+/// unless its containment needs the identity. That child, and one another party reaped, is torn down
+/// ([`swept_and_torn_down`]).
+///
+/// `reach` is `None` and `held` is false: macOS has no cgroup leaf, and no start that holds its child.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the spawn knows of the child, in one signature for both platforms"
+)]
+pub(in crate::child::spawn) fn keep_or_tear_down(
+    owned: OwnedChild,
+    pid: u32,
+    prepared: Prepared,
+    check: (Resolved<ProcessId>, UnknownCause),
+    reach: Option<&dyn Reach>,
+    held: bool,
+    policy: SpawnPolicy,
+    why: &mut Diagnosis,
+) -> Result<(OwnedChild, Prepared, Error), SpawnFailure> {
+    debug_assert!(reach.is_none() && !held, "a macOS child has no leaf and is not held");
+    let (outcome, cause) = check;
+    if matches!(outcome, Resolved::Unknown) && !prepared.tree_name().needs_identity() {
+        return Ok((owned, prepared, kept_without_identity(pid, cause, why)));
+    }
+    let (IdentityCheckError::OfCheck(error) | IdentityCheckError::OfRead(error)) =
+        identity_check_error(outcome, cause, why);
+    Err(swept_and_torn_down(owned, pid, error, prepared, policy, why))
+}
+
 /// The failed spawn, for `cause`, of the child `pid`, in `owned`, whose program may be running: the holders of
 /// its marker, if it is a contained root with one, are killed, the child is ended through its box, and then
 /// the holders are waited for ([`sweep_marker_holders`]). What failed of the sweep is in the failure's
 /// `cleanup`, before what failed of the child's teardown. `why` leads the teardown's one warn.
 ///
-/// An elevation front is sent nothing, and neither are its marker's holders, which are what it started.
-pub(in crate::child::spawn) fn swept_and_torn_down(
+/// An elevation front is sent nothing, and has no marker: `sudo` and `doas` are started with it suppressed,
+/// and a contained command is never elevated through `osascript`.
+fn swept_and_torn_down(
     owned: OwnedChild,
     pid: u32,
     cause: Error,
@@ -295,12 +327,12 @@ pub(in crate::child::spawn) fn swept_and_torn_down(
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> SpawnFailure {
-    let holders = if owned.tracked_kind().front().is_some() {
-        None
+    if owned.tracked_kind().front().is_some() {
+        debug_assert!(prepared.marker.is_none(), "an elevation front has no marker");
     } else {
         note_group_left_running(&prepared, pid, why);
-        prepared.marker_holders()
-    };
+    }
+    let holders = prepared.marker_holders();
     let end = || tear_down_started(owned, policy, why);
     let Some(holders) = holders else {
         return may_have_started(cause, None, end());

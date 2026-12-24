@@ -237,6 +237,10 @@ fn foreign_reread_warns(
     crate::log_capture::install();
     let (mut cmd, writer) = sync_blocker();
     cmd.contain_with(mode);
+    if elevation.is_some() {
+        // A front is started with no marker.
+        cmd.suppress_fd_marker();
+    }
     cmd.set_elevation_report(elevation);
     let pid = Rc::new(Cell::new(0));
     let kernel = Arc::new(FakeKernel::over(&HostKernel));
@@ -1099,17 +1103,14 @@ fn await_grandchild_before(tree: &Rc<RefCell<Option<super::late_report_tests::Tr
 
 // The identity check of a contained root with a tree =====
 
-/// Spawns a contained tree ([`tree_spawn`]), launched by `elevation` if any, that fails at its identity
-/// check: `at_check` gets the root's pid and the spawn's kernel right before the check, once the
-/// grandchild runs. Returns the spawn's error, the root's pid, the tree's ends, and the log's mark from
-/// before the spawn.
-pub(crate) fn fail_a_tree_at_its_identity_check(
-    elevation: Option<crate::elevation::ElevationReport>,
+/// Spawns a contained tree ([`tree_spawn`]) that fails at its identity check: `at_check` gets the root's
+/// pid and the spawn's kernel right before the check, once the grandchild runs. Returns the spawn's error,
+/// the root's pid, the tree's ends, and the log's mark from before the spawn.
+fn fail_a_tree_at_its_identity_check(
     at_check: impl FnOnce(u32, &FakeKernel<'static>) + 'static,
 ) -> (Error, u32, super::late_report_tests::Tree, usize) {
     crate::log_capture::install();
     let (mut cmd, tree) = tree_spawn();
-    cmd.set_elevation_report(elevation);
     let pid = Rc::new(Cell::new(0));
     let kernel = Arc::new(FakeKernel::over(&HostKernel));
     let _hook = fault::set_at(SpawnPoint::AfterIdentityRead, {
@@ -1129,7 +1130,7 @@ pub(crate) fn fail_a_tree_at_its_identity_check(
 }
 
 /// Refuses the next peek of `pid`, the identity check's.
-pub(crate) fn refuse_the_check(pid: u32, kernel: &FakeKernel<'static>) {
+fn refuse_the_check(pid: u32, kernel: &FakeKernel<'static>) {
     kernel.state_peek(pid, Err(std::io::Error::from_raw_os_error(libc::EPERM)));
 }
 
@@ -1139,7 +1140,7 @@ pub(crate) fn refuse_the_check(pid: u32, kernel: &FakeKernel<'static>) {
 /// Mutant: the arm tears the root down and sweeps nothing.
 #[skuld::test]
 fn a_contained_child_found_gone_has_its_markers_holders_killed() {
-    let (error, _, tree, _) = fail_a_tree_at_its_identity_check(None, |pid, _| {
+    let (error, _, tree, _) = fail_a_tree_at_its_identity_check(|pid, _| {
         // SAFETY: `pid` is this test's own unreaped child.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
         reap_by_pid(pid);
@@ -1157,7 +1158,7 @@ fn a_contained_child_found_gone_has_its_markers_holders_killed() {
 /// sweeps nothing; the group's note is made only for a child found gone.
 #[skuld::test]
 fn a_contained_child_whose_identity_is_refused_has_its_markers_holders_killed() {
-    let (error, pid, tree, mark) = fail_a_tree_at_its_identity_check(None, refuse_the_check);
+    let (error, pid, tree, mark) = fail_a_tree_at_its_identity_check(refuse_the_check);
     assert!(!tree.grandchild_survived(), "the marker's holders are killed");
     let (cause, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert!(matches!(cause, Error::Unassessable { .. }), "{cause:?}");
@@ -1199,7 +1200,7 @@ fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
 /// Mutants: the sweep's failure is logged and dropped; the holders are swept again after the root's end.
 #[skuld::test]
 fn a_failed_sweep_of_a_child_that_failed_its_identity_check_is_one_cleanup_failure() {
-    let (error, _, tree, mark) = fail_a_tree_at_its_identity_check(None, |pid, kernel| {
+    let (error, _, tree, mark) = fail_a_tree_at_its_identity_check(|pid, kernel| {
         refuse_the_check(pid, kernel);
         kernel.state_pids(Err(libc::EIO));
         kernel.state_pids(Err(libc::EIO));
