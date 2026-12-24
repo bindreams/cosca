@@ -23,8 +23,6 @@ pub(super) use platform::keep_or_tear_down;
 #[cfg(target_os = "macos")]
 pub(super) use platform::own_id;
 #[cfg(target_os = "linux")]
-pub(crate) use platform::warn_garbled;
-#[cfg(target_os = "linux")]
 pub(super) use platform::Held;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) use platform::Started;
@@ -118,6 +116,22 @@ fn mask_not_blocked(errno: i32) -> Error {
         "blocking the calling thread's signals while the child is made",
         io::Error::from_raw_os_error(errno),
     ))
+}
+
+/// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
+/// started, or, when it is known not to have, `started` false, that it did not.
+#[cfg(target_os = "linux")]
+pub(crate) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
+    log::warn!(
+        "{}: its status channel is unreadable ({}); {}",
+        super::named(Some(pid)),
+        crate::error::Report(e),
+        if started {
+            "taken to have started"
+        } else {
+            "it did not start"
+        }
+    );
 }
 
 /// What [`died_before_exec`]'s error says happened.

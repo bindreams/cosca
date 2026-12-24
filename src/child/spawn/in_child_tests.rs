@@ -180,7 +180,8 @@ fn a_held_child_runs_every_step_before_its_hold() {
     use std::os::fd::AsFd;
 
     use crate::child::spawn::fork_exec::{self, CloneOptions, Handlers, StepFailure};
-    use crate::child::spawn::hold::{Hold, PidfdEdge, HELD_LEN};
+    use crate::child::spawn::hold::platform::{PidfdEdge, HELD_LEN};
+    use crate::child::spawn::hold::Hold;
     use crate::child::spawn::moved_channel::{await_move, Execed, GateReader, MoveOutcome};
     use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind};
 

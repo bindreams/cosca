@@ -47,12 +47,12 @@ fn run(args: &[OsString]) -> ! {
     };
     let program = fork_exec_tests::program("/usr/bin/touch", &["touch", marker.to_str().expect("UTF-8")], &[]);
     let kernel = crate::identity::HostKernel;
-    let (gate, step) = hold::open(
+    let (gate, step) = hold::platform::open(
         &kernel,
         crate::os_process::linux::fd_walk::open_spawn_proc(&kernel, &[]).expect("move /proc"),
         &[],
         &program,
-        hold_kind(hold::Call::Dup3),
+        hold_kind(hold::Call::Ready(hold::platform::Call::Dup3)),
     )
     .expect("open the hold");
     let lock = crate::child::spawn::spawn_lock();

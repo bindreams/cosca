@@ -11,7 +11,7 @@ use crate::os_process::linux::fork::CloneKind;
 /// # Safety
 ///
 /// None to keep; callable in the child of the clone.
-pub(super) unsafe fn errno() -> i32 {
+pub(in crate::child::spawn) unsafe fn errno() -> i32 {
     // SAFETY: the calling thread's errno.
     unsafe { *libc::__errno_location() }
 }

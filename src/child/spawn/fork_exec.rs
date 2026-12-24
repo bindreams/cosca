@@ -123,6 +123,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use rustix::io::Errno;
 
 #[cfg(target_os = "linux")]
+pub(super) use platform::errno;
+#[cfg(target_os = "linux")]
 pub(crate) use platform::RefusalKind;
 use platform::{write_record, SignalPlan};
 

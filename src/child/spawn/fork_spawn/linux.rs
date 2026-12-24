@@ -37,11 +37,12 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use super::{clone_child, died_before_exec, failed, mask_not_blocked, not_started, KIND_STEP};
+use super::{clone_child, died_before_exec, failed, mask_not_blocked, not_started, warn_garbled, KIND_STEP};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
 use crate::child::spawn::held_teardown::tear_down_after_containment;
-use crate::child::spawn::hold::{self, Hold, PidfdEdge, HELD_LEN};
+use crate::child::spawn::hold::platform::{PidfdEdge, HELD_LEN};
+use crate::child::spawn::hold::{self, Hold};
 use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{await_move, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
@@ -64,13 +65,13 @@ const KIND_PLACEMENT: u8 = 2;
 /// The kind of step failure of the hold's `call`: one kind per call, after the placement's.
 pub(crate) const fn hold_kind(call: hold::Call) -> u8 {
     match call {
-        hold::Call::Openat2 => 3,
-        hold::Call::Getdents64 => 4,
-        hold::Call::Lseek => 5,
-        hold::Call::Fcntl => 6,
-        hold::Call::Pipe2 => 7,
-        hold::Call::Sendmsg => 8,
-        hold::Call::Dup3 => 9,
+        hold::Call::Ready(hold::platform::Call::Openat2) => 3,
+        hold::Call::Ready(hold::platform::Call::Getdents64) => 4,
+        hold::Call::Ready(hold::platform::Call::Lseek) => 5,
+        hold::Call::Ready(hold::platform::Call::Fcntl) => 6,
+        hold::Call::Ready(hold::platform::Call::Pipe2) => 7,
+        hold::Call::Ready(hold::platform::Call::Sendmsg) => 8,
+        hold::Call::Ready(hold::platform::Call::Dup3) => 9,
         hold::Call::Poll => 10,
         hold::Call::Recv => 11,
     }
@@ -227,7 +228,13 @@ pub(in crate::child::spawn) fn prepare_hold(
         Some(proc) => proc.clone(),
         None => open_spawn_proc(kernel, &keep_off).map_err(Error::Io)?,
     };
-    let (gate, step) = hold::open(kernel, proc, &keep_off, program, hold_kind(hold::Call::Dup3))?;
+    let (gate, step) = hold::platform::open(
+        kernel,
+        proc,
+        &keep_off,
+        program,
+        hold_kind(hold::Call::Ready(hold::platform::Call::Dup3)),
+    )?;
     steps.hold(step);
     Ok(gate)
 }
@@ -278,21 +285,6 @@ fn kernel_release() -> String {
     }
 }
 
-/// Warns that the status channel of the child `pid` is unreadable (`e`), so the child is taken to have
-/// started, or, when it is known not to have, `started` false, that it did not.
-pub(crate) fn warn_garbled(pid: u32, e: &io::Error, started: bool) {
-    log::warn!(
-        "{}: its status channel is unreadable ({}); {}",
-        named(Some(pid)),
-        crate::error::Report(e),
-        if started {
-            "taken to have started"
-        } else {
-            "it did not start"
-        }
-    );
-}
-
 /// What the Linux spawn tells [`failed`] beside the record: [`InChild::unlistable`].
 pub(in crate::child::spawn) type FailureContext<'a> = Option<&'a Arc<ViewUnreadable>>;
 
@@ -303,7 +295,7 @@ pub(super) fn failed_kind(pid: u32, kind: u8, value: u16, unlistable: FailureCon
     if let Some(call) = MarkCall::ALL.into_iter().find(|&call| mark_kind(call) == kind) {
         return Some(mark_error(call, i32::from(value), unlistable));
     }
-    if let Some(call) = hold::Call::ALL.into_iter().find(|&call| hold_kind(call) == kind) {
+    if let Some(call) = hold::Call::all().find(|&call| hold_kind(call) == kind) {
         return Some(call.error(i32::from(value)));
     }
     (kind == KIND_PLACEMENT).then(|| Error::Containment {

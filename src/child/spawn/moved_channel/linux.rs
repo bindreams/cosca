@@ -17,7 +17,7 @@ pub(super) const EXIT: &str = "pidfd";
 /// How that error says the kernel marked a message whose descriptor did not come.
 pub(super) const NO_DESCRIPTOR: &str = " (MSG_CTRUNC)";
 
-pub(super) const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
+pub(in crate::child::spawn) const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
 
 /// A close-on-exec socket pair, this process's end first. It keeps message boundaries.
 pub(super) fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
