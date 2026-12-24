@@ -27,7 +27,6 @@ fn no_extension_is_appended_and_no_existence_is_checked() {
 fn backslashes_and_drive_letters_are_ordinary_bytes() {
     let got = anchor_posix(OsStr::new(r"C:\t\tool"), Some(Path::new("/work"))).unwrap();
     assert_eq!(got.program.as_os_str(), OsStr::new(r"./C:\t\tool"));
-    assert!(got.enter);
 }
 
 #[skuld::test]
@@ -61,16 +60,14 @@ fn a_relative_program_is_anchored_to_the_childs_cwd() {
             Anchored {
                 program: PathBuf::from(want),
                 cwd: Some(PathBuf::from("sub")),
-                enter: true,
             }
         );
     }
 }
 
-/// An absolute program needs no anchoring, so std is handed the cwd.
+/// An absolute program needs no anchoring.
 #[skuld::test]
 fn an_absolute_program_is_not_anchored() {
     let got = anchor_posix(OsStr::new("/usr/bin/id"), Some(Path::new("sub"))).unwrap();
-    assert!(!got.enter);
     assert_eq!(got.program, Path::new("/usr/bin/id"));
 }

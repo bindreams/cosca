@@ -4097,7 +4097,7 @@ fn uac_elevated_attachment_has_no_in_process_route() {
 // but `Placed` is stored directly, since a successful write to anything but a real `cgroup.procs`
 // is the very false report the live cgroup lane guards against.
 
-/// What the child's `pre_exec` closure reported, if it ran at all.
+/// What the child's placement step reported, if it ran at all.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum ChildReport {

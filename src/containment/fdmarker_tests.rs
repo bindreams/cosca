@@ -16,9 +16,12 @@
 //! fork. Without it, a sibling test's `.spawn()` could fork WHILE this test's marker write end
 //! is open, transiently inheriting it; if that sibling is mid-`hard_kill()`/`holders()` at that
 //! exact moment, its sweep would find and SIGKILL the bystander child.
+//! The two tests that start their child on the spawn core hold it for the install alone, since the
+//! core's start takes it: they sweep nothing.
 //!
 //! The lock excludes every cosca spawn, and every raw spawn of this test binary takes it too.
 
+use crate::child::spawn::in_child::InChild;
 use crate::test_child::{await_member_ready, member_command};
 use crate::test_groups::{setuid, Group};
 use std::io::BufRead;
@@ -32,12 +35,15 @@ pub(crate) fn inert_root() -> crate::identity::ProcessId {
     crate::identity::ProcessId::from_parts_for_test(0x7FFF_FFF0, crate::identity::Key::for_test(1))
 }
 
-/// `install` on `cmd`, as the only step of its hook.
+/// `install` on `cmd`, as the only step of a std hook, for a test that spawns it as a holder of the marker.
 pub(crate) fn install_on(
     cmd: &mut std::process::Command,
     reserved: &[std::os::fd::RawFd],
 ) -> Result<super::PreparedMarker, crate::error::Error> {
-    crate::child::spawn::in_child::register_alone(cmd, |steps| super::install(steps, reserved, &host_kernel()))
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, reserved, &host_kernel())?;
+    crate::child::spawn::in_child::register_alone(cmd, steps);
+    Ok(prepared)
 }
 
 /// `prepared`, whose marker's sweeps read through a kernel that refuses every read of `pid`'s record,
@@ -246,7 +252,7 @@ fn a_dead_handle_finds_no_holders() {
 /// their `child_fd` numbers in the same forked child, closing whatever occupies them, so a
 /// marker on one of those numbers would be silently clobbered and the tree would silently
 /// lose membership. `F_DUPFD_CLOEXEC` never overwrites an open descriptor, so only `child_fd`
-/// values are hazards; std `dup2`s the stdio slots before any pre_exec hook runs, so 0-2 are too.
+/// values are hazards; an earlier step `dup2`s the child's stdio onto 0-2, so those are too.
 #[skuld::test]
 fn the_marker_fd_is_chosen_clear_of_reserved_child_fds_stdio_and_the_conventional_shell_range() {
     use super::{safe_marker_fd, HIGH_FLOOR};
@@ -279,7 +285,7 @@ fn the_marker_fd_is_chosen_clear_of_reserved_child_fds_stdio_and_the_conventiona
 /// The placement contract, asserted on the placed number itself: `install` must move the
 /// marker above every reserved child fd it is told about.
 ///
-/// `cmd` is never spawned here, but `install()` still opens a real, CLOEXEC'd write end in
+/// Nothing is spawned here, but `install()` still opens a real, CLOEXEC'd write end in
 /// THIS process that stays open for the rest of the test's body (module docs above) — the
 /// fork-bystander exposure the lock guards against does not depend on this specific test ever
 /// spawning, only on the write end being open while ANY sibling test forks.
@@ -287,8 +293,8 @@ fn the_marker_fd_is_chosen_clear_of_reserved_child_fds_stdio_and_the_conventiona
 fn install_places_the_marker_above_every_reserved_child_fd() {
     let _serialize = crate::spawn_lock();
     let reserved = [3, 4, 5, 6, 7, 8, 9, 10];
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &reserved).expect("install");
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &reserved, &host_kernel()).expect("install");
     assert!(
         prepared.fd > 10,
         "the marker landed on fd {}, which a user mapping would dup2 over",
@@ -300,36 +306,30 @@ fn install_places_the_marker_above_every_reserved_child_fd() {
 /// mapping on the number the marker would naturally have taken, and must still be a holder.
 #[skuld::test]
 fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
-    let _serialize = crate::spawn_lock();
     use crate::child::spawn::fd_map;
     use std::collections::BTreeMap;
 
-    let (_probe_r, probe_w) = std::io::pipe().expect("probe pipe");
-    // The number `install` would pick with nothing reserved.
-    let natural = super::safe_marker_fd(probe_w.as_fd().as_raw_fd(), &[]);
-    drop(probe_w);
-
+    let (stdin_read, stdin_write) = std::io::pipe().expect("pipe");
+    let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
     let filler = std::fs::File::open("/dev/null").expect("open /dev/null");
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg("echo $$; read _ignored")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped());
-    // Both steps in one hook, as a spawn adds them.
-    let mut steps = crate::child::spawn::in_child::InChild::default();
-    let host = host_kernel();
-    let prepared = super::install(&mut steps, &[natural], &host).expect("install");
+    let mut steps = InChild::default();
+    steps.map_stdio(fd_map::Plan::stdio(BTreeMap::from([
+        (0, stdin_read.into()),
+        (1, stdout_write.into()),
+    ])));
+    let (natural, prepared) = {
+        let _serialize = crate::spawn_lock();
+        let (_probe_r, probe_w) = std::io::pipe().expect("probe pipe");
+        // The number `install` would pick with nothing reserved.
+        let natural = super::safe_marker_fd(probe_w.as_fd().as_raw_fd(), &[]);
+        drop(probe_w);
+        let prepared = super::install(&mut steps, &[natural], &host_kernel()).expect("install");
+        (natural, prepared)
+    };
     let handle = prepared.handle;
     fd_map::install(&mut steps, BTreeMap::from([(natural, filler.into())])).expect("unique child fd");
-    steps.register(&mut cmd);
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test holds spawn_lock for its whole body via `_serialize`"
-    )]
-    let mut child = cmd.spawn().expect("spawn sh");
-    drop(cmd);
-    let mut out = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let started = crate::child::spawn::in_child::spawn_sh("echo $$; read _ignored", steps).expect("spawn sh");
+    let mut out = std::io::BufReader::new(stdout_read);
     let mut line = String::new();
     out.read_line(&mut line).expect("read pid line");
     let kid: crate::identity::RawPid = line.trim().parse().expect("child pid");
@@ -340,30 +340,33 @@ fn a_child_with_a_colliding_fd_mapping_still_holds_the_marker() {
     );
     let _keep_alive = prepared.read;
 
-    drop(child.stdin.take()); // EOF releases the child (cleanup, not an assertion)
-    _ = child.wait();
+    drop(stdin_write); // EOF releases the child (cleanup, not an assertion)
+    _ = crate::child::spawn::in_child::exit_code(&started);
 }
 
 /// A real spawn through the real installer: the child must be a holder, and the SUPERVISOR
 /// must not be — it hands the write end away, so it is never a member of its own tree.
 #[skuld::test]
 fn install_hands_the_marker_to_the_child_and_keeps_the_supervisor_out() {
-    let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg("echo $$; read _ignored")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped());
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    let handle = prepared.handle;
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test holds spawn_lock for its whole body via `_serialize`"
-    )]
-    let mut child = cmd.spawn().expect("spawn sh");
-    drop(cmd); // the Command owns the write end; dropping it closes the supervisor's copy
+    use crate::child::spawn::fd_map::Plan;
+    use std::collections::BTreeMap;
 
-    let mut out = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let (stdin_read, stdin_write) = std::io::pipe().expect("pipe");
+    let (stdout_read, stdout_write) = std::io::pipe().expect("pipe");
+    let mut steps = InChild::default();
+    steps.map_stdio(Plan::stdio(BTreeMap::from([
+        (0, stdin_read.into()),
+        (1, stdout_write.into()),
+    ])));
+    let prepared = {
+        let _serialize = crate::spawn_lock();
+        super::install(&mut steps, &[], &host_kernel()).expect("install")
+    };
+    let handle = prepared.handle;
+    // The spawn drops the steps, which own the write end: that closes the supervisor's copy.
+    let started = crate::child::spawn::in_child::spawn_sh("echo $$; read _ignored", steps).expect("spawn sh");
+
+    let mut out = std::io::BufReader::new(stdout_read);
     let mut line = String::new();
     out.read_line(&mut line).expect("read pid line");
     let kid: crate::identity::RawPid = line.trim().parse().expect("child pid");
@@ -379,8 +382,8 @@ fn install_hands_the_marker_to_the_child_and_keeps_the_supervisor_out() {
     );
     let _keep_alive = prepared.read;
 
-    drop(child.stdin.take());
-    _ = child.wait();
+    drop(stdin_write);
+    _ = crate::child::spawn::in_child::exit_code(&started);
 }
 
 /// A holder whose descriptor survives exec is NOT an imminent membership loss, so no warning
@@ -564,9 +567,8 @@ fn each_install_failure_arm_fails_and_says_which_step_failed() {
         (Fault::Place, "fd marker: could not place the marker descriptor"),
         (Fault::Handle, "fd marker: the marker pipe has no readable handle"),
     ] {
-        let mut cmd = std::process::Command::new("/usr/bin/true");
         set_fault(Some(fault));
-        let failed = install_on(&mut cmd, &[]).err();
+        let failed = super::install(&mut InChild::default(), &[], &host_kernel()).err();
         assert!(
             matches!(failed, Some(crate::error::Error::Containment { ref detail, .. }) if detail == marker),
             "a failed {fault:?} step must fail with {marker:?}, got {failed:?}"
@@ -1071,8 +1073,8 @@ fn a_cooperative_pass_over_a_holder_whose_exit_began_is_a_complete_sweep() {
 #[skuld::test]
 fn kill_holder_leaves_a_denied_pid_unsignalled_and_reports_incomplete() {
     let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
     let marker = super::Marker::new(prepared, inert_root(), None);
 
     let id = match crate::identity::ProcessId::of(1) {
@@ -1256,11 +1258,11 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
 #[skuld::test]
 fn hard_kill_reports_err_on_a_genuinely_blind_pass() {
     let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    // The write end closes with the command: pass 1 finds the root, so a second, seeing pass
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
+    // The write end closes with the steps: pass 1 finds the root, so a second, seeing pass
     // follows, and it must not find this process holding its own marker.
-    drop(cmd);
+    drop(steps);
     let kernel =
         std::sync::Arc::new(crate::identity::FakeKernel::over(&crate::identity::HostKernel).on_pids(Err(libc::EIO)));
     let marker = super::Marker::new(
@@ -1294,9 +1296,9 @@ fn hard_kill_reports_err_on_a_genuinely_blind_pass() {
 fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
     let _serialize = crate::spawn_lock();
     crate::log_capture::install();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    drop(cmd);
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
+    drop(steps);
     let root = inert_root();
     let marker = super::Marker::new(refusing_reads_of(prepared, root.pid()), root, None);
 
@@ -1338,9 +1340,9 @@ fn a_pass_whose_root_cannot_be_read_skips_the_walk_and_is_incomplete() {
 fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
     let bystander = crate::test_child::blocker();
     let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    drop(cmd);
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
+    drop(steps);
     let root = inert_root();
     let marker = super::Marker::new(refusing_reads_of(prepared, bystander.id()), root, None);
 
@@ -1369,9 +1371,9 @@ fn a_pass_whose_snapshot_is_denied_a_parent_is_incomplete() {
 fn a_holders_only_pass_is_complete_though_the_snapshot_is_denied_a_parent() {
     let bystander = crate::test_child::blocker();
     let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    drop(cmd);
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
+    drop(steps);
     let root = inert_root();
     let marker = super::Marker::new(refusing_reads_of(prepared, bystander.id()), root, None);
 
@@ -1404,9 +1406,9 @@ fn a_pass_with_a_child_that_cannot_be_read_does_not_signal_it_and_is_incomplete(
     use std::os::unix::process::ExitStatusExt as _;
 
     let _serialize = crate::spawn_lock();
-    let mut cmd = std::process::Command::new("/usr/bin/true");
-    let prepared = install_on(&mut cmd, &[]).expect("install");
-    drop(cmd);
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install");
+    drop(steps);
     // A root `sh` that has announced its pid and forked an `sh` that prints `released` at EOF of its
     // stdin, which the test holds the write end of.
     let mut root_cmd = std::process::Command::new("/bin/sh");
@@ -1719,16 +1721,16 @@ fn two_group_errors_fold_into_one_variant_with_both_below_it() {
 
 // Holders-only sweeps (a reaped root) =====
 
-/// A marker nothing was spawned under, its write end closed with the command, whose sweeps read
+/// A marker nothing was spawned under, its write end closed with the steps, whose sweeps read
 /// through `kernel`.
 pub(crate) fn marker_without_holders(
     root: crate::identity::ProcessId,
     pgid: Option<i32>,
     kernel: crate::identity::SpawnKernel,
 ) -> super::Marker {
-    let mut cmd = std::process::Command::new("true");
-    let prepared = install_on(&mut cmd, &[]).expect("install a scratch marker");
-    drop(cmd);
+    let mut steps = InChild::default();
+    let prepared = super::install(&mut steps, &[], &host_kernel()).expect("install a scratch marker");
+    drop(steps);
     super::Marker::new(super::PreparedMarker { kernel, ..prepared }, root, pgid)
 }
 

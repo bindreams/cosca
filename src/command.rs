@@ -22,17 +22,18 @@ mod getters;
 /// # The child's environment
 ///
 /// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` is not passed on. A macOS child gets one entry
-/// per name, in name order, a limit of the std spawn macOS still goes through. Of a name this process
-/// carries twice, when nothing changes the environment a Linux child gets every entry and a macOS child
-/// the first; when an `env` call or the [nesting](Command::nesting) marker changes it, the child gets the
-/// last.
+/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
+/// nothing changes the environment, the child gets every entry in this process's order, those of a name
+/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
+/// child gets it in name order, and only the last entry of such a name.
 ///
 /// # Programs started without cosca
 ///
 /// On macOS and Windows, a program this process starts without cosca while a spawn runs on another
-/// thread can inherit the child's pipe ends, and such a pipe does not reach its end while that program
-/// holds it: see [the crate's notes](crate#programs-started-without-cosca).
+/// thread can inherit the child's pipe ends. Reading such a pipe to its end, as [`output`](Command::output)
+/// does, then waits until that program exits. Start such programs through cosca or under
+/// [`spawn_lock`](crate::spawn_lock), or not while cosca spawns with piped stdio. See also
+/// [the crate's notes](crate#programs-started-without-cosca).
 #[derive(Debug)]
 pub struct Command {
     arguments: Arguments,
@@ -329,10 +330,9 @@ impl Command {
     ///   not part of the search. If it cannot be started the spawn fails with that error (`EACCES` is
     ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. That
     ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). A file that is
-    ///   no executable format and has no `#!` line fails with `ENOEXEC` on Linux, and is not handed to
-    ///   `/bin/sh`. (On macOS [`spawn`](Self::spawn) still hands it to `/bin/sh`, through std;
-    ///   [`spawn_suspended_with`](Self::spawn_suspended_with) does not.) A file removed after the
-    ///   search fails the spawn with `ENOENT`, after the child exists.
+    ///   no executable format and has no `#!` line fails with `ENOEXEC`, and is not handed to
+    ///   `/bin/sh`. A file removed after the search fails the spawn with `ENOENT`, after the child
+    ///   exists.
     /// - Under the default [`on_lookup_error`](Self::on_lookup_error), a candidate that cannot be
     ///   examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends the search with an error
     ///   that names the entry and the candidate. The top [`std::io::Error`] has no OS code of its own

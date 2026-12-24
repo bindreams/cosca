@@ -35,7 +35,6 @@ pub(crate) struct FakeKernel<'a> {
     pids: Rows<(), Result<Vec<libc::c_int>, i32>>,
     /// The same, for one process group's listing, by its number.
     group_pids: Rows<libc::pid_t, Result<Vec<libc::c_int>, i32>>,
-    peek_reads: Mutex<Vec<(RawPid, usize)>>,
     /// How many `kinfo_proc` reads each pid has had, whoever answered them.
     kinfo_reads: Mutex<Vec<(RawPid, usize)>>,
     /// How many unique-id reads each pid has had, whoever answered them.
@@ -75,7 +74,6 @@ impl<'a> FakeKernel<'a> {
             subscribes: Rows::new(),
             pids: Rows::new(),
             group_pids: Rows::new(),
-            peek_reads: Mutex::new(Vec::new()),
             kinfo_reads: Mutex::new(Vec::new()),
             unique_info_reads: Mutex::new(Vec::new()),
             short_bsd_reads: Mutex::new(Vec::new()),
@@ -281,11 +279,6 @@ impl<'a> FakeKernel<'a> {
         self
     }
 
-    /// How many peeks of `pid` the kernel has been asked for, whoever answered them.
-    pub(crate) fn peek_reads(&self, pid: u32) -> usize {
-        reads_of(&self.peek_reads, pid)
-    }
-
     /// How many `kinfo_proc` reads of `pid` the kernel has been asked for.
     pub(crate) fn kinfo_reads(&self, pid: RawPid) -> usize {
         reads_of(&self.kinfo_reads, pid)
@@ -332,7 +325,6 @@ impl<'a> FakeKernel<'a> {
 
 impl Kernel for FakeKernel<'_> {
     fn peek(&self, pid: u32) -> io::Result<Option<Record>> {
-        count_read(&self.peek_reads, pid);
         self.peeks
             .take(&pid)
             .unwrap_or_else(|| self.real(format_args!("a peek of pid {pid}")).peek(pid))

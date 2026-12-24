@@ -1179,7 +1179,7 @@ fn the_wait_over_a_leafs_listed_members_blocks_on_a_running_member(#[fixture(cgr
 }
 
 /// The parent's `cgroup.procs` fd stays close-on-exec for as long as the parent holds it. The
-/// child's `pre_exec` write needs it only between `fork` and `exec`, where a CLOEXEC fd is still
+/// child's placement write needs it only between `fork` and `exec`, where a CLOEXEC fd is still
 /// open; any other program this process starts meanwhile must not inherit a writable
 /// `cgroup.procs`, through which it could move itself into the leaf and be killed with it.
 #[cfg(target_os = "linux")]

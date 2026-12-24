@@ -2,7 +2,7 @@
 //! the identity read or the attach that follows fails (sync and async) and of the child the status
 //! channel shows never ran the program (`fork_spawn`); on Windows, the std and raw
 //! spawns' child over its process handle; on
-//! macOS, over the `MacosChild` the spawn builds right after the child's unique id is adopted.
+//! macOS, over the `MacosChild` the spawn builds from the unique id the child sends.
 
 #[cfg(unix)]
 use std::time::Duration;
@@ -11,7 +11,7 @@ use super::Diagnosis;
 #[cfg(unix)]
 use super::FrontFate;
 use crate::child::drop_teardown::Torn;
-use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Kill, Remains, RootKill, TeardownOutcome};
+use crate::child::owned::teardown::{Disposition, Expect, HandleTeardown, Kill, Remains, TeardownOutcome};
 #[cfg(unix)]
 use crate::child::owned::teardown::{LookedAt, NotKilled, Reach};
 use crate::child::owned::unreaped::DropKind;
@@ -203,26 +203,11 @@ pub(crate) fn tear_down_failed_spawn(
     policy: SpawnPolicy,
     why: &mut Diagnosis,
 ) -> Torn {
-    tear_down_failed_spawn_between(child, id, disposition, policy, why, |_, _, _| false)
-}
-
-/// [`tear_down_failed_spawn`], running `between(child, kill, why)` as [`OwnedChild::tear_down_between`]
-/// does; `between` may add to `why`, which leads the one warn.
-pub(crate) fn tear_down_failed_spawn_between(
-    child: OwnedChild,
-    id: Option<ProcessId>,
-    disposition: Disposition,
-    policy: SpawnPolicy,
-    why: &mut Diagnosis,
-    between: impl FnOnce(&OwnedChild, RootKill, &mut Diagnosis) -> bool,
-) -> Torn {
     let kill = Kill {
         disposition,
         need: KillNeed::ThenRoot,
     };
-    let outcome = child.tear_down_between(id, kill, policy.teardown_warn_after, |kill| {
-        between(&child, kill, &mut *why)
-    });
+    let outcome = child.tear_down(id, kill, policy.teardown_warn_after);
     let torn = HandleTeardown::new(outcome, Expect::of(&child));
     say_failed_spawn(child, id, torn, disposition, policy.unreaped_drop, why)
 }

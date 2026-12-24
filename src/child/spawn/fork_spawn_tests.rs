@@ -1,14 +1,15 @@
-//! The ordinary Linux spawn's status channel, through the public `Command`: a child fd on the channel's
-//! number, two of fds 0-2 closed, and what a spawn says of each way the child ends.
+//! The ordinary Linux spawn's status channel, through the public `Command`: two of fds 0-2 closed, and what a
+//! spawn says of each way the child ends.
 //!
-//! Each row runs in a process of its own: it fills the descriptor table and closes std fds.
+//! Each row that closes std fds runs in a process of its own.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 
+use super::channel_number_tests::{assert_not_found, MISSING};
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
@@ -31,97 +32,6 @@ pub(super) fn program_of(path: &str, argv: &[&str]) -> Program {
     let mut cmd = crate::Command::new();
     cmd.executable(path).args(argv);
     crate::test_support::program(&cmd, Vec::new())
-}
-
-/// A program that does not exist: the spawn's `execve` fails with `ENOENT`.
-const MISSING: &str = "/nonexistent/cosca-fork-spawn-tests";
-
-fn assert_not_found(spawned: Result<crate::Child, Error>, what: &str) {
-    match spawned {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{what}: {e:?}"),
-        Err(other) => panic!("{what}: expected the exec's ENOENT, got {other:?}"),
-        Ok(child) => panic!(
-            "{what}: the spawn of a program that does not exist succeeded (child {:?})",
-            child.pid()
-        ),
-    }
-}
-
-/// Fills every free descriptor number below the soft `RLIMIT_NOFILE` with a duplicate of fd 0, and
-/// returns them: the table is then full.
-fn fill_to_the_limit() -> Vec<OwnedFd> {
-    let stdin = rustix::stdio::stdin();
-    let mut filled = Vec::new();
-    loop {
-        match rustix::io::fcntl_dupfd_cloexec(stdin, 3) {
-            Ok(fd) => filled.push(fd),
-            Err(rustix::io::Errno::MFILE) => return filled,
-            Err(e) => panic!("dup fd 0 above stdio: {e}"),
-        }
-    }
-}
-
-/// A `child_fd` on the number the status channel took must not hide a failed exec.
-///
-/// The descriptor limit is lowered to 256 and every free number below it is filled, then a block of
-/// `BLOCK_LEN` is released: the spawn's descriptors can only take the block's numbers. The command maps a
-/// child fd onto each of a run of numbers that covers every one the spawn's channel can take after its stdio
-/// ends and its mapping sources. A channel that took one of them would be replaced by the mapping in the
-/// child, and the failed exec's record would go to the mapped file: the spawn would answer `Ok`.
-///
-/// The block is the first run of free numbers the process has, so the test needs no number to be free that
-/// the host's own descriptors might hold. A status channel made with the same descriptors open before it
-/// takes a number in the mapped run (the premise the mutant depends on).
-///
-/// Mutant: the channel's write end is not kept off the fd map's numbers.
-#[skuld::test]
-fn a_child_fd_on_the_status_channels_number_does_not_hide_a_failed_exec() {
-    const BLOCK_LEN: RawFd = 80;
-    const SOURCES: RawFd = 24;
-    const LIMIT: libc::rlim_t = 256;
-    let Some(done) = own_process(
-        test_path!(a_child_fd_on_the_status_channels_number_does_not_hide_a_failed_exec),
-        crate::test_spawn::spawn,
-    ) else {
-        return;
-    };
-    let _limit = crate::test_child::lower_fd_limit(&done, LIMIT);
-    let filled = fill_to_the_limit();
-    let free: std::collections::BTreeSet<RawFd> = filled.iter().map(AsRawFd::as_raw_fd).collect();
-    let start = free
-        .iter()
-        .copied()
-        .find(|&n| (n..n + BLOCK_LEN).all(|m| free.contains(&m)))
-        .expect("a run of free numbers below the limit for the block");
-    let block = start..start + BLOCK_LEN;
-    // The three std ends of the spawn and the mappings' sources take the first of the block; whatever the spawn
-    // opens next starts after them.
-    let first_free = block.start + 3 + SOURCES;
-    let targets = first_free..first_free + SOURCES;
-    let (_kept, holes): (Vec<_>, Vec<_>) = filled.into_iter().partition(|fd| !block.contains(&fd.as_raw_fd()));
-    assert_eq!(holes.len(), block.len(), "the block is made of free numbers");
-    drop(holes);
-
-    // The premise: with that many descriptors open, the channel's write end takes a number the command maps.
-    {
-        let stand_ins: Vec<OwnedFd> = (0..first_free - block.start)
-            .map(|_| rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 3).expect("a stand-in for a source"))
-            .collect();
-        assert_eq!(stand_ins.last().map(AsRawFd::as_raw_fd), Some(first_free - 1));
-        let (_status, write) = super::fork_exec::channel(CloneKind::Vfork, &[]).expect("a status channel");
-        assert!(
-            targets.contains(&write.as_raw_fd()),
-            "the channel's write end {} is not among the mapped numbers {targets:?}",
-            write.as_raw_fd()
-        );
-    }
-
-    let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
-    cmd.args([MISSING]);
-    for target in targets {
-        cmd.fd(target, Stdio::null()).expect("map a child fd");
-    }
-    assert_not_found(cmd.spawn(), "a child fd on every number the channels can take");
 }
 
 /// What a case of [`a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed`] closes: the slots, then how
@@ -147,7 +57,8 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
             let (out, err) = (dir.path().join("out"), dir.path().join("err"));
             let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
             if program == MISSING {
-                cmd.args([program]);
+                // Exactly named, so that no search refuses it before the exec.
+                cmd.raw_executable(program).arg("missing");
             } else {
                 cmd.args([program, "-c", "echo out; echo err >&2"]);
             }
