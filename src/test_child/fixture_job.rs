@@ -42,7 +42,7 @@ impl Drop for FixtureJob {
             // Not waited for: the job may still have members, and its close kills.
             return;
         }
-        match self.0.wait_drained(None) {
+        match crate::containment::windows::wait_drained_raw(&self.0, None) {
             Ok(drain) => debug_assert!(
                 panicking || drain == TreeDrain::AllMembersExited,
                 "the fixture's job drains: {drain:?}"

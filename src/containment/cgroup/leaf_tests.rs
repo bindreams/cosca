@@ -4,6 +4,8 @@ use std::os::fd::AsFd as _;
 use crate::containment::cgroup::test_support::{entered_leaf_at, handle_of, pidfd_of};
 #[cfg(target_os = "linux")]
 use crate::containment::cgroup::test_support::{entered_real_leaf, entered_real_leaf_of};
+#[cfg(target_os = "linux")]
+use crate::containment::cgroup::PlacedIn;
 use crate::containment::cgroup::{DrainStep, LeafError, NotEntered, NotPlaced, PlacementReport};
 #[cfg(target_os = "linux")]
 use crate::test_child::{blocker, blocker_with, StdChild};
@@ -1031,10 +1033,11 @@ fn a_member_still_in_the_leaf_is_reached_by_the_kill_and_one_that_left_is_not(#[
     gone.wait().expect("reap the member");
     leaf.kill.record(Ok(()));
 
-    let (reached, unobserved) = leaf.reached_by_kill([inside_id, outside_id, gone_id].map(listed_before).to_vec());
+    let listed = [inside_id, outside_id, gone_id].map(listed_before).to_vec();
+    let placing = leaf.reached_by_kill(listed, PlacedIn::KillsCall);
 
-    assert_eq!(reached, [inside_id, gone_id]);
-    assert!(unobserved.is_empty(), "every member could be placed: {unobserved:?}");
+    assert_eq!(placing.reached, [inside_id, gone_id]);
+    assert!(placing.unplaced.is_empty(), "every member could be placed: {placing:?}");
     for (member, who) in [
         (&mut inside, "the member in the leaf"),
         (&mut outside, "the member outside"),
@@ -1074,12 +1077,12 @@ fn a_member_of_another_uid_still_in_the_leaf_is_reached_by_the_kill(#[fixture(cg
     );
     leaf.kill.record(Ok(()));
 
-    let (reached, unplaced) = leaf.reached_by_kill(listed);
+    let placing = leaf.reached_by_kill(listed, PlacedIn::KillsCall);
 
-    assert_eq!(reached, [other_id]);
+    assert_eq!(placing.reached, [other_id]);
     assert!(
-        unobserved.is_empty() && unplaced.is_empty(),
-        "{unobserved:?} {unplaced:?}"
+        unobserved.is_empty() && placing.unplaced.is_empty(),
+        "{unobserved:?} {placing:?}"
     );
     assert_eq!(
         other.try_wait().expect("look at the member"),
@@ -1106,22 +1109,22 @@ fn a_member_whose_place_cannot_be_checked_after_the_kill_is_an_unobserved_error(
     let leaf = leaf.asking_for_test(spawn_kernel(kernel));
     leaf.kill.record(Ok(()));
 
-    let (reached, unobserved) = leaf.reached_by_kill(vec![listed_before(unplaced_id)]);
+    let placing = leaf.reached_by_kill(vec![listed_before(unplaced_id)], PlacedIn::KillsCall);
+    let unobserved = placing.unplaced;
 
     assert!(
-        reached.is_empty(),
+        placing.reached.is_empty(),
         "a member that cannot be placed is not claimed reached"
     );
     assert_eq!(unobserved.len(), 1, "it is reported: {unobserved:?}");
-    let report = crate::error::said(unobserved[0].why());
+    let report = crate::error::said(&unobserved[0].why);
     assert!(
         report.contains(&unplaced_id.pid().to_string()) && report.contains("exit cannot be observed"),
         "the error names the member and what is left undone: {report}"
     );
     assert_eq!(
-        unobserved[0].pid,
-        Some(unplaced_id.pid()),
-        "the member's pid is carried with the error: {unobserved:?}"
+        unobserved[0].member.id, unplaced_id,
+        "the member is carried with the error: {unobserved:?}"
     );
     unplaced.kill().expect("end the member");
     _ = unplaced.wait();
