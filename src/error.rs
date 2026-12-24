@@ -521,8 +521,8 @@ pub enum Error {
     /// the child exits (see [`Unreaped`](crate::Unreaped)).
     ///
     /// On macOS, a spawn that fails on the child's status channel or its identity check also kills the
-    /// holders of the child's fd marker, if the child is a contained root with one. An elevation front is
-    /// sent nothing, and neither are its marker's holders.
+    /// holders of the child's fd marker, if the child is a contained root with one, or the descendants of a
+    /// [`TreeWalk`](crate::ContainMode::TreeWalk) root with none. An elevation front is sent nothing.
     ///
     /// A macOS child whose unique id never reached this process cannot be shown to be ours. It is not
     /// handed back (`unreaped` is `None`), nor signalled or waited for by its pid, which a `warn` names,

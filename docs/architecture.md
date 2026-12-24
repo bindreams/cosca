@@ -241,10 +241,10 @@ In order:
        process cannot read the gate, or look at the child's exit, before it has the id. A refused
        kqueue leaves no such child: the kqueues are made before the fork, so it fails the spawn with
        no child.
-     - A child with no id that may have started, and is a contained root with an fd marker and no
-       elevation front, has the marker's holders swept and waited for, the child among them when it
-       held the marker. Its fate is `Killed` only if the sweep's kill and wait succeeded with the
-       child among the holders; otherwise it is `Running { id: None }`.
+     - A child with no id that may have started, and is a contained root with an fd marker, has the
+       marker's holders swept and waited for, the child among them when it held the marker. Its fate
+       is `Killed` only if the sweep's kill and wait succeeded with the child among the holders;
+       otherwise it is `Running { id: None }`.
    - Under `MacosChild` ([#877](https://github.com/bindreams/cosca/issues/877), the macOS
      kernel-view slice): macOS's `Kernel` is threaded through the spawn: the box and the fd
      marker's sweeps ask the kernel the spawn started with.

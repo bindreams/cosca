@@ -25,6 +25,7 @@ use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
 use crate::child::spawn::{spawn_lock, SpawnFailure};
 use crate::containment::{ContainMode, ContainRequest, Nesting, Prepared};
+use crate::elevation::front::TrackedKind;
 use crate::elevation::ElevationReport;
 use crate::error::{ChildFate, Error};
 use crate::identity::{spawn_kernel, FakeKernel, HostKernel, Kernel as _, RawPid, SpawnKernel, UniqRead};
@@ -96,7 +97,7 @@ unsafe fn forked_alone(kind: CloneKind) -> Result<Fork, i32> {
 }
 
 /// The start of `program` after `steps` through `fork`, with a `Prepared` for `mode`, launched as `elevation`
-/// says.
+/// says: an elevation front is started with no marker.
 fn start(
     fork: ForkFn,
     program: &Program,
@@ -117,6 +118,7 @@ fn start_over(
     elevation: Option<ElevationReport>,
 ) -> Result<(Started, Prepared), SpawnFailure> {
     let own = own_id(&*kernel).expect("own id");
+    let is_front = TrackedKind::of(elevation.as_ref()).front().is_some();
     let lock = spawn_lock();
     let prepared = crate::containment::prepare(
         &mut steps,
@@ -127,15 +129,15 @@ fn start_over(
         false,
         &crate::command::flags::FlagsRequest::default(),
         &[],
-        false,
+        is_front,
         None,
         &kernel,
     )
     .expect("prepare");
     assert_eq!(
         prepared.marker.is_some(),
-        mode.is_some(),
-        "precondition: a contained root, and only one, has a marker"
+        mode.is_some() && !is_front,
+        "precondition: a contained root that is no front, and only one, has a marker"
     );
     let on_failure = OnFailure {
         policy: SpawnPolicy::SYNC,
@@ -653,11 +655,13 @@ unsafe fn without_sockets(kind: CloneKind) -> Result<Fork, i32> {
 }
 
 /// A child that cannot send its unique id over the gate does not start, and the error names the send. No
-/// box can be built without the id, so its zombie stays.
+/// box can be built without the id, so its zombie stays, and one warn names its pid.
 ///
-/// Mutants: `Settled` taken as may-have-started; two calls' kinds swapped.
+/// Mutants: `Settled` taken as may-have-started; two calls' kinds swapped; the warn goes.
 #[skuld::test]
 fn a_child_whose_send_of_its_id_fails_is_not_started_naming_the_call() {
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
     let error = not_started(start(
         without_sockets,
         &suspended("/usr/bin/true"),
@@ -669,6 +673,11 @@ fn a_child_whose_send_of_its_id_fails_is_not_started_naming_the_call() {
     assert_eq!(crate::error::first_os_code(&error), Some(libc::ENOTSOCK), "{error:?}");
     let said = crate::error::said(&error);
     assert!(said.contains("sendmsg of its unique id"), "{said}");
+    let warns = crate::log_capture::warns_since(mark, "");
+    assert!(
+        matches!(&warns[..], [warn] if warn.contains(&format!("child {} died before exec", child_pid()))),
+        "{warns:?}"
+    );
 }
 
 /// # Safety
@@ -1037,15 +1046,15 @@ fn a_contained_start_that_fails_with_its_id_kills_the_markers_holders() {
 }
 
 /// A contained front whose start loses its channel, with its id in hand, may have started its program. It is
-/// sent nothing and handed back, and its marker's holders, which are what it started, are left too.
+/// sent nothing and handed back. It is a tree walk's root, whose tree could be killed with no marker.
 ///
-/// Mutants: the box is built without the report; a front's holders are swept.
+/// Mutants: the box is built without the report; a front's tree is swept.
 #[skuld::test]
-fn a_contained_front_that_lost_its_channel_is_left_with_its_holders() {
+fn a_contained_front_that_lost_its_channel_is_sent_nothing_and_handed_back() {
     use std::os::unix::process::ExitStatusExt as _;
 
     let Some(_done) = own_process(
-        test_path!(a_contained_front_that_lost_its_channel_is_left_with_its_holders),
+        test_path!(a_contained_front_that_lost_its_channel_is_sent_nothing_and_handed_back),
         crate::test_spawn::spawn,
     ) else {
         return;
@@ -1055,13 +1064,11 @@ fn a_contained_front_that_lost_its_channel_is_left_with_its_holders() {
         sends_no_channel_then_waits,
         &program_at("/usr/bin/true", &["true"], &[]),
         InChild::default(),
-        Some(ContainMode::Strongest),
+        Some(ContainMode::TreeWalk),
         sudo_report(),
     );
     let (cause, fate, front) = crate::test_child::expect_handed_back(failed_start(started).into(), ());
     let pid = child_pid();
-    let holder = holder_pid().expect("a holder was forked").unsigned_abs();
-    let holder_runs = has_not_exited(holder);
     // As `end_unsignalled_and_reap`: a kill sent before this one would be the status.
     // SAFETY: a plain system call; the front is this test's own unreaped child.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) }, 0);
@@ -1071,7 +1078,6 @@ fn a_contained_front_that_lost_its_channel_is_left_with_its_holders() {
         Some(libc::SIGUSR1),
         "the front was signalled: {status:?}"
     );
-    assert!(holder_runs, "the holder {holder} was ended");
     assert_eq!(fate, ChildFate::Running { id: None }, "{cause:?}");
 }
 
@@ -1250,14 +1256,14 @@ fn an_uncontained_start_with_no_id_is_left_and_says_so() {
     drop_kept_sockets();
 }
 
-/// A contained front whose id never came is left with its marker's holders, itself among them: nothing is sent
-/// to it, and the error says that it was left.
+/// A contained front whose id never came is left: nothing is sent to it, and the error names it as what `sudo`
+/// left.
 ///
-/// Mutants: the arm does not ask for a front; a front's holders are swept.
+/// Mutant: the arm does not ask for a front.
 #[skuld::test]
-fn a_contained_front_with_no_id_is_left_with_its_holders() {
+fn a_contained_front_with_no_id_is_left_and_named() {
     let Some(_done) = own_process(
-        test_path!(a_contained_front_with_no_id_is_left_with_its_holders),
+        test_path!(a_contained_front_with_no_id_is_left_and_named),
         crate::test_spawn::spawn,
     ) else {
         return;
