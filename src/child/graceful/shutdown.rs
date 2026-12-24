@@ -551,4 +551,4 @@ pub(crate) async fn holders_only<W: Waits>(
 
 #[cfg(test)]
 #[path = "shutdown_tests.rs"]
-pub(crate) mod shutdown_tests;
+mod shutdown_tests;

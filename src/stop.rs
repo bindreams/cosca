@@ -377,10 +377,9 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 ///
 /// A refused send, or one the OS refused, as [`Child::terminate`](crate::Child::terminate) answers it. On
 /// a cgroup tree, with nothing sent: a refused or failed freeze, a timeout that passed before the tree froze
-/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). On a `TreeWalk` tree, with
-/// nothing sent: a timeout that passed while another call was sending to the tree ([`Error::TimedOut`], whose
-/// `members` is empty). In `terminate_tree`, after the send, a failed thaw, below the send's own error when that
-/// failed too. A stop action that answers something else in place of this error is the only one that knew it: see
+/// ([`Error::TimedOut`]), and a shutdown's grace that did ([`Error::Containment`]). In `terminate_tree`, after
+/// the send, a failed thaw, below the send's own error when that failed too. A stop action that answers
+/// something else in place of this error is the only one that knew it: see
 /// [`Command::graceful_stop`](crate::Command::graceful_stop).
 #[cfg(unix)]
 pub fn send_signal(target: &StopTarget<'_>, signal: crate::Signal) -> Result<(), Error> {

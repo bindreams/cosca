@@ -222,6 +222,11 @@ impl Contains for Walker {
         terminate_tree(&*self.kernel, self.root, root, how)
     }
 
+    /// On Windows the stop is sent before the tree is asked, and no walk is made.
+    fn stop_walks(&self) -> bool {
+        cfg!(unix)
+    }
+
     /// The descendants a walk from the root's identity finds: none for a root that is gone or whose pid
     /// names another process. A root that has exited but is held still anchors the walk. A candidate the
     /// walk could not assess is unnamed ([`listed_members`]).

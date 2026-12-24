@@ -215,9 +215,8 @@ impl Tree {
             unreachable!("Tree::kill on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        let claimed = match self.killed.claim(wait, None) {
+        let claimed = match self.killed.claim(wait) {
             ClaimOutcome::Claimed(claimed) => claimed,
-            ClaimOutcome::DeadlinePassed => unreachable!("a tree kill's claim has no deadline"),
             ClaimOutcome::Killed => {
                 let wait = match wait {
                     // The edge only where it proves the tree empty: the earlier kill did not wait on an advisory one.
@@ -397,40 +396,40 @@ impl Tree {
     /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
     /// with no mechanism panics in every build, and a released tree is asserted in debug.
     ///
-    /// On Unix a tree walk's stop holds the tree's claim
+    /// A stop that walks the tree ([`Contains::stop_walks`]) holds the tree's claim
     /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)) from before the walk to the record of its list,
-    /// so no kill settles between the two. The wait for the claim ends by `deadline`, on the real clock (`None`: no
-    /// bound), with nothing sent ([`DeadlinePassed`](TerminateOutcome::DeadlinePassed)). A tree already killed is
-    /// sent nothing: its root was killed or is gone, so a walk would meet only members still dying, and one forked
-    /// past the kill is that kill's own limit.
+    /// so no kill settles between the two. It waits for the claim as a kill does, and no deadline cuts that wait. On
+    /// a tree already killed it sends nothing: its root was killed or is gone, so a walk would meet only members
+    /// still dying, and one forked past the kill is that kill's own limit.
     pub(crate) fn terminate(
         &self,
         pid: u32,
         root: Option<&dyn Root>,
         call: Option<&WalkToken>,
         how: TreeStop,
-        #[cfg(unix)] deadline: Option<std::time::Instant>,
     ) -> TerminateOutcome {
         let Holder::Contained(mechanism) = &self.holder else {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
-        let walks = mechanism.kind() == Containment::TreeWalk;
-        // `SendOnly`: a stop never kills a killed tree again.
-        #[cfg(unix)]
-        let _claimed = if walks {
-            match self.killed.claim(KillTree::SendOnly, deadline) {
+        let claimed = if mechanism.stop_walks() {
+            // A stop only sends: it never kills a killed tree again.
+            match self.killed.claim(KillTree::SendOnly) {
                 ClaimOutcome::Claimed(claimed) => Some(claimed),
                 ClaimOutcome::Killed => return TerminateOutcome::NoneReached { result: Ok(()) },
-                ClaimOutcome::DeadlinePassed => return TerminateOutcome::DeadlinePassed,
             }
         } else {
             None
         };
         let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
         debug_assert!(
-            walks || matches!(sighting, Sighting::Nothing),
-            "only a tree walk lists the tree"
+            claimed.is_some()
+                || match &sighting {
+                    Sighting::Nothing => true,
+                    Sighting::ProcessUnread => false,
+                    Sighting::Listing(listing) => listing.members.is_empty() && !listing.unread,
+                },
+            "only a stop that walks the tree lists it"
         );
         self.hold_walked(sighting, call);
         outcome
@@ -749,10 +748,6 @@ mod tree_tests;
 #[cfg(test)]
 #[path = "tree_one_kill_tests.rs"]
 mod tree_one_kill_tests;
-
-#[cfg(all(test, unix))]
-#[path = "tree_timed_stop_tests.rs"]
-mod tree_timed_stop_tests;
 
 #[cfg(test)]
 #[path = "tree_drop_kill_tests.rs"]

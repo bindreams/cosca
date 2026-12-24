@@ -493,7 +493,7 @@ fn an_untrusted_root_skips_the_walk_and_leaves_a_marker_its_holders() {
             matches!(&killed, TreeKillOutcome::Skipped(skip) if matches!(skip.why, Why::Untrusted { .. }) && skip.holders.is_none()),
             "{name}: {killed:?}"
         );
-        let termed = walk().terminate(1234, Some(&root), None, crate::containment::TreeStop::default(), None);
+        let termed = walk().terminate(1234, Some(&root), None, crate::containment::TreeStop::default());
         assert!(matches!(termed, TerminateOutcome::End(_)), "{name}: {termed:?}");
     }
 
@@ -529,7 +529,7 @@ fn an_untrusted_root_skips_the_walk_and_leaves_a_marker_its_holders() {
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{name}: {status:?}");
 
         let (marker, mut holder) = held();
-        let termed = marker.terminate(1234, Some(&root), None, crate::containment::TreeStop::default(), None);
+        let termed = marker.terminate(1234, Some(&root), None, crate::containment::TreeStop::default());
         assert!(
             matches!(
                 termed,
@@ -1675,8 +1675,7 @@ fn a_listing_with_a_process_unread_unvouches_the_tree_for_good() {
     }
 }
 
-/// A process unread leaves one state, whether it is recorded before a kill of the tree settles or after. After it,
-/// only a listing of the members that a `WM_CLOSE` asks records one: no `SIGTERM` walk is made on a killed tree.
+/// A process unread leaves one state, whether it is recorded before a kill of the tree settles or after.
 ///
 /// Mutant: the settlement of a complete walk writes `Killed` over a process unread.
 #[skuld::test]
@@ -3364,7 +3363,7 @@ fn a_gone_roots_error_names_the_pid_and_says_what_is_true_on_the_platform() {
 /// identity, and the tree keeps its kind: the call cannot vouch for what the earlier kill did not, so
 /// the answer is `Unassessable`, never `Ok`.
 ///
-/// Mutants: `hold` drops the members of such a tree; `hold` loses the kind; the call's token vouches
+/// Mutants: `hold` drops the members of such a tree; `hold` loses the kind; the call's list vouches
 /// for an unvouched tree.
 #[skuld::test]
 fn a_walk_on_an_unvouched_tree_holds_its_members_and_keeps_the_kind() {

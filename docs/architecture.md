@@ -127,8 +127,7 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   action and no record: its outcome is its walk's send (`SendAnswer::outcome`).
 - **A call may be given a timeout.** `terminate_timeout` / `terminate_tree_timeout` put a `Deadline` (instant
   plus real or tokio clock) on the `StopTarget`; only the target reads or converts it. The waits for an answer
-  (`wait_proxy`, `wait_exit`) end by it, and so does a Unix tree walk's stop's wait for the tree's claim
-  (`TreeKilled::claim`); per-wait behavior is in their docs. `graceful_shutdown_timeout` /
+  (`wait_proxy`, `wait_exit`) end by it; per-wait behavior is in their docs. `graceful_shutdown_timeout` /
   `graceful_shutdown_tree_timeout` are the graceful shutdowns with one `Deadline` for the whole call: the same
   `shutdown_lone` / `shutdown_tree` take it (`None`: no bound) and every wait ends by it. The timeout never stops
   the kill; a wait that runs out answers `Error::TimedOut`, and what was not seen to exit stays with the handle.
@@ -139,8 +138,8 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `Process`, which has no stop action, takes the same `Deadline` in `kill_tree_timeout` and
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
-  sweep's wait (`Swept::wait`). The send before it is not cut, including the wait for another call's kill of the
-  tree, or for a Unix tree walk's stop while it sends (`TreeKilled::claim`).
+  sweep's wait (`Swept::wait`). The sends are not cut, including the wait for another call's sends to the tree
+  (`TreeKilled::claim`).
 - **The proxy is a role, with one contract.** The console-event proxy is the host program, or the
   `cosca-ctrl-proxy` executable, started with the environment variable `__COSCA_HELPER=ctrl-proxy`. The
   variable, never the program's arguments, says a process is a helper: `cosca::init_helpers()`, first in
@@ -264,12 +263,12 @@ In order:
    caller drives through the `Contains` trait (send a kill or a terminate, its drain edge, disarm,
    would a kill reach a pid, did it reach the child, release) and never asks which it is: no code
    in `Tree` or the drop teardown asks which mechanism it holds. The members a walk
-   left stay in the settlement (`TreeKilled`, one lock), with the graceful shutdowns whose own `SIGTERM`
-   walks named every member; it asks the mechanism for the ones the call's own kill did not handle
-   (`Contains::kill_left`: a walk kills them by identity, every other mechanism hands the result back);
-   the cgroup leaf's awaitable steps go through `Contains::awaitable_release` from both the Linux
-   awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`; every mechanism
-   answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
+   left stay in the settlement (`TreeKilled`, one lock), which asks the mechanism for the ones the
+   call's own kill did not handle (`Contains::kill_left`: a walk kills them by identity, every other
+   mechanism hands the result back). It also keeps, for each running graceful shutdown, the list its
+   sweep may stand on. The cgroup leaf's awaitable steps go through `Contains::awaitable_release`
+   from both the Linux awaited drop teardown (`Tree::await_release_steps`) and `Release::wait_async`;
+   every mechanism answers it and only the leaf has steps. A mechanism's `Contains::kill` returns a `TreeKill`: its
    outcome with the members its own walk tried (`KillReport`, which the settlement takes whole, so it tries
    none of them again), and the identities of the members it reached, which `kill_tree` re-opens by identity, one
    at a time, to wait for each (then the root through its owner's handle, then the tree's own drain

@@ -715,25 +715,7 @@ impl<'a> StopTarget<'a> {
         let name = how.name();
         #[cfg(unix)]
         let sig = how.sig();
-        let outcome = child.tree.terminate(
-            child.pid(),
-            root,
-            token,
-            how,
-            #[cfg(unix)]
-            self.deadline.and_then(|deadline| deadline.at_on(ClockKind::Real)),
-        );
-        let outcome = match outcome {
-            TerminateOutcome::DeadlinePassed => {
-                let pid = child.pid();
-                let detail = format!(
-                    "pid {pid}: the call's timeout ran out while another call was sending to the tree, so this call \
-                     sent nothing"
-                );
-                TerminateOutcome::NotSent(self.timed_out(detail, Vec::new()), UnsentKind::NotSent)
-            }
-            outcome => outcome,
-        };
+        let outcome = child.tree.terminate(child.pid(), root, token, how);
         match call {
             TreeCall::SignalOnly => self.signal_only_answer(
                 outcome,
@@ -819,7 +801,6 @@ impl<'a> StopTarget<'a> {
                 self.note_tree(TreeRecord::not_sent(&not_sent, kind));
                 Err(not_sent)
             }
-            TerminateOutcome::DeadlinePassed => unreachable!("send_tree answers it as `NotSent`"),
             TerminateOutcome::RootExited(exited) => {
                 log::debug!(
                     "graceful_shutdown_tree({}): sent no {name}: {report}",

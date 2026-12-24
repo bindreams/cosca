@@ -485,8 +485,8 @@ impl Child {
     /// at its exit, so the walk says nothing of the tree. Members found are killed all the same; with
     /// none found nothing is killed, and a retry can read an unreadable flag. That holds while a
     /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) runs on another thread too: its `SIGTERM`
-    /// listing vouches for the tree in its own answer, not in this call's. A tree already vouched for (by a
-    /// graceful shutdown that answered `Ok`, or an earlier kill) stays so.
+    /// listing counts for that call's answer, not this one's. A tree already vouched for (by a graceful
+    /// shutdown that answered `Ok`, or an earlier kill) stays so.
     ///
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
@@ -964,8 +964,9 @@ impl Child {
     /// here. A Linux cgroup tree that has not frozen by then is sent nothing: the default's answer is
     /// [`Error::TimedOut`], with outcome [`NotSent`](crate::stop::SendOutcome::NotSent).
     ///
-    /// On Unix, a `TreeWalk` tree that another call is still sending to at the timeout is sent nothing either, with the
-    /// same answer. One that no other call is sending to is sent the stop whatever the timeout, zero included.
+    /// On Unix, the timeout does not cut the wait for what another call is sending to a `TreeWalk` tree. That wait
+    /// ends once those sends are made, not once anything exits. The stop is then sent whatever time is left, so the
+    /// call can outlast the timeout.
     ///
     /// # Panics
     ///

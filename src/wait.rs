@@ -533,30 +533,6 @@ pub(crate) fn clamp_block(remaining: Duration) -> Duration {
     remaining.min(MAX_BLOCK)
 }
 
-/// One `Condvar` block, under the lock: `wait` blocks on it for the time it is given (`None`: for ever), which is
-/// `remaining`, clamped. The caller decides expiry from the clock after the wake.
-pub(crate) fn block_on_condvar<G>(
-    lock: G,
-    remaining: Option<Duration>,
-    wait: impl FnOnce(G, Option<Duration>) -> G,
-) -> G {
-    let Some(remaining) = remaining else {
-        #[cfg(test)]
-        block_probe::blocking(None, block_probe::WaitObject::Condvar);
-        return wait(lock, None);
-    };
-    let armed = clamp_block(remaining);
-    debug_assert!(armed <= remaining, "a block was armed longer than the time remaining");
-    #[cfg(test)]
-    block_probe::blocking(Some(armed), block_probe::WaitObject::Condvar);
-    #[cfg(test)]
-    let started = Instant::now();
-    let lock = wait(lock, Some(armed));
-    #[cfg(test)]
-    test_clock::advance_by_elapsed_if_frozen(started.elapsed());
-    lock
-}
-
 /// The clamp [`win32_timeout_ms`] applies to a finite `remaining` (production:
 /// `WIN32_INFINITE - 1`); `wait_clamp_seam` lowers it so tests reach the re-arm path quickly.
 #[cfg_attr(
@@ -576,7 +552,7 @@ fn win32_wait_clamp() -> u32 {
 
 /// Test-only, thread-local record of the timeout each block or recheck pause was armed with on this
 /// thread (`None` = unbounded): a `poll` round, a Win32 wait, a [`crate::os_process::drive`] pause,
-/// a cgroup drain's listener, or a `Condvar` block ([`block_on_condvar`](super::block_on_condvar)).
+/// a cgroup drain's listener, or a `Condvar` block.
 /// A test proves a deadline wait armed nothing longer than the time remaining, and blocked at all,
 /// from the log.
 ///
@@ -635,7 +611,7 @@ pub(crate) mod block_probe {
         Freeze,
         /// A task awaiting a cgroup leaf's `frozen 1`: nothing blocks, as [`DrainAwait`](Self::DrainAwait).
         FreezeAwait,
-        /// What another thread does under its hold, a child's reap or the sends to a tree: nothing to look at.
+        /// Another thread's reap of a child, or its sends to a tree: nothing to look at.
         Condvar,
     }
 

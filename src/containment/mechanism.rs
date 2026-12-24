@@ -120,6 +120,12 @@ pub(crate) trait Contains: fmt::Debug {
     /// no walk, and for the macOS fd marker, which walks but keeps nothing.
     fn send_terminate(&self, pid: u32, root: Option<&dyn Root>, how: TreeStop) -> (TerminateOutcome, Sighting);
 
+    /// Whether its cooperative stop walks the tree and lists the members. The tree then holds its claim over the
+    /// walk, the sends and the record ([`Tree::terminate`](crate::containment::Tree::terminate)).
+    fn stop_walks(&self) -> bool {
+        false
+    }
+
     /// Windows: the members of the tree other than the root `root`, as the mechanism names them, for a
     /// send that must reach each member by itself (`WM_CLOSE` to its windows), and each member it could not
     /// name ([`Members`]). The root is the send's own to ask, by the handle that holds it, so it is neither
@@ -325,6 +331,22 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.send_terminate(pid, root, how),
             #[cfg(test)]
             Mechanism::Fake(m) => m.send_terminate(pid, root, how),
+        }
+    }
+
+    fn stop_walks(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.stop_walks(),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.stop_walks(),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.stop_walks(),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.stop_walks(),
+            Mechanism::Walk(m) => m.stop_walks(),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.stop_walks(),
         }
     }
 

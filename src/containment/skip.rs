@@ -169,13 +169,6 @@ pub(crate) enum TerminateOutcome {
     },
     /// Nothing was sent: the call ends with this error.
     NotSent(Error, UnsentKind),
-    /// Nothing was sent: the call's deadline passed while another call was sending to the tree. The mechanism was
-    /// not asked.
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only a Unix tree walk's stop waits for another call's sends")
-    )]
-    DeadlinePassed,
     /// Nothing was sent: the root has exited, so its children were reparented at its exit (Unix: the walk
     /// found no member), or no event can be named to a member that outlived it (Windows).
     RootExited(Error),
@@ -226,8 +219,8 @@ impl TerminateOutcome {
         }
     }
 
-    /// The outcome as the answer of a send. Not for a skip (`End`, `RootThroughPidfd`, `HoldersOnly`) or a passed
-    /// deadline, which no send answers: the caller handles those first.
+    /// The outcome as the answer of a send. Not for a skip (`End`, `RootThroughPidfd`, `HoldersOnly`), which
+    /// no send answers: the caller handles those first.
     pub(crate) fn into_answer(self) -> SendAnswer {
         match self {
             TerminateOutcome::Sent { result, .. } => SendAnswer::Sent(result),
@@ -237,9 +230,6 @@ impl TerminateOutcome {
             TerminateOutcome::NoneReached { result } => SendAnswer::NoneReached(result),
             TerminateOutcome::End(_) | TerminateOutcome::RootThroughPidfd(_) | TerminateOutcome::HoldersOnly(..) => {
                 unreachable!("a skip is no send's answer")
-            }
-            TerminateOutcome::DeadlinePassed => {
-                unreachable!("a deadline that passed before the send is no send's answer")
             }
         }
     }

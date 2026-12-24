@@ -160,12 +160,12 @@ impl Child {
     /// **What the bound covers.** The waits cosca makes for an answer: the console-event proxy's answer (the
     /// default's route for a child outside this process's console on Windows, and
     /// `stop::send_console_event_via_proxy`), [`StopTarget::wait_exit`](crate::StopTarget::wait_exit), and on a
-    /// tree target the wait for a Linux cgroup tree's freeze and, on Unix, for what another call is sending to a
-    /// `TreeWalk` tree (`stop::send_signal`). It does not cover the proxy's start, nor what an action of the
-    /// caller's own does on its own (a read of a control pipe, a call to a service): the call returns by the
-    /// timeout only when the action waits through the waits above alone. A timeout that passes between the
-    /// check that refuses one already past and the proxy's start still starts the proxy: the wait after it is one
-    /// look, so a proxy that has not answered by then answers `TimedOut` with outcome `Unknown`.
+    /// tree target the wait for a Linux cgroup tree's freeze (`stop::send_signal`). It does not cover the
+    /// proxy's start, nor, on Unix, the wait for what another call is sending to a `TreeWalk` tree, nor what an
+    /// action of the caller's own does on its own (a read of a control pipe, a call to a service): the call
+    /// returns by the timeout only when the action waits through the waits above alone. A timeout that passes
+    /// between the check that refuses one already past and the proxy's start still starts the proxy: the wait
+    /// after it is one look, so a proxy that has not answered by then answers `TimedOut` with outcome `Unknown`.
     ///
     /// **`wait_exit`** waits for the shorter of its grace and what is left of the timeout. For a root still
     /// running at the timeout it answers [`Error::TimedOut`](crate::error::Error::TimedOut) naming the root,
@@ -517,25 +517,21 @@ impl Child {
     ///
     /// **The timeout never stops the kill.** A timeout that runs out during the stop action or the grace cuts the grace
     /// short, to nothing if it has passed (the tree is looked at once), and the sweep is sent whatever is left. It then
-    /// looks once at each member, the root and the drain and waits no further. The timeout does not cut the kill's send,
-    /// including its wait for what another call is sending to this tree.
+    /// looks once at each member, the root and the drain and waits no further. The timeout does not cut the kill's send
+    /// or, on Unix, a `TreeWalk` tree's stop, including the wait of either for what another call is sending to this
+    /// tree.
     ///
-    /// **On Unix, a `TreeWalk` tree that another call is still sending to** when the timeout runs out is sent no stop,
-    /// only the kill, so this call has listed no member. A root that has exited by then, with no kill having ended the
-    /// tree, is answered [`Error::Unassessable`], as [`kill_tree`](Child::kill_tree) answers it.
-    ///
-    /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze or, on
-    /// Unix, for what another call is sending to a `TreeWalk` tree included) goes on to the sweep, whatever the
-    /// action's last prepared send was; see [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout). With no
-    /// such cut, it is answered as for `graceful_shutdown_tree`.
+    /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze included)
+    /// goes on to the sweep, whatever the action's last prepared send was; see
+    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout). With no such cut, it is answered as for
+    /// `graceful_shutdown_tree`.
     ///
     /// Pass `timeout` equal to `grace` to send the kill and return: the kill is sent when the grace is over, and the
     /// call then looks once for what it killed and answers `Ok` if it is all gone, or the [`Error::TimedOut`] below.
     ///
     /// **`Ok` promises what `graceful_shutdown_tree`'s `Ok` does:** the root's exit status, collected, with every
     /// member the call killed seen to exit (and the tree-walk row below). A root that exits within the grace on
-    /// a `TreeWalk` still answers its real status once the members the `SIGTERM` walk listed are gone: the call
-    /// stands on that walk as the untimed call does.
+    /// a `TreeWalk` still answers its real status once the members the `SIGTERM` walk listed are gone.
     ///
     /// **When the timeout runs out the answer is [`Error::TimedOut`](crate::error::Error::TimedOut)**:
     /// `members` are what the call's waits found running when the timeout ran out: the members its sweep

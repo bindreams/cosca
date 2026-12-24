@@ -48,12 +48,24 @@ impl OwnedChild {
         }
     }
 
-    /// One `Condvar` block, under the lock ([`crate::wait::block_on_condvar`]).
+    /// One `Condvar` block, under the lock: `remaining` is clamped, and the caller decides expiry
+    /// from the clock after the wake.
     fn block<'a>(&'a self, lock: Guard<'a>, remaining: Option<Duration>) -> Guard<'a> {
-        crate::wait::block_on_condvar(lock, remaining, |lock, armed| match armed {
-            None => self.cv_wait(lock),
-            Some(armed) => self.cv_wait_timeout(lock, armed),
-        })
+        let Some(remaining) = remaining else {
+            #[cfg(test)]
+            crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Condvar);
+            return self.cv_wait(lock);
+        };
+        let armed = crate::wait::clamp_block(remaining);
+        debug_assert!(armed <= remaining, "a block was armed longer than the time remaining");
+        #[cfg(test)]
+        crate::wait::block_probe::blocking(Some(armed), crate::wait::block_probe::WaitObject::Condvar);
+        #[cfg(test)]
+        let started = Instant::now();
+        let lock = self.cv_wait_timeout(lock, armed);
+        #[cfg(test)]
+        crate::wait::test_clock::advance_by_elapsed_if_frozen(started.elapsed());
+        lock
     }
 
     /// Become the holder: write `W`, run the wait loop, and settle under the lock.

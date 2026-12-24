@@ -653,8 +653,6 @@ pub(crate) enum ClaimOutcome<'a> {
     Killed,
     /// The tree is this caller's to send to, and to record what came of it; that ends when the claim drops.
     Claimed(TreeClaim<'a>),
-    /// The caller's deadline passed while another caller held the claim: the tree is not this caller's to send to.
-    DeadlinePassed,
 }
 
 /// One caller's sends to the tree and their record, which every other claim waits for.
@@ -827,32 +825,16 @@ impl TreeKilled {
     /// its list would not be judged against that list. No other mechanism's stop lists anything, so none claims. On
     /// Windows a tree walk's stop does not either: it makes no walk, and its event is sent before it could claim.
     ///
-    /// The wait ends by `deadline`, on the real clock (`None`: no bound). Only a stop has one, as a stop may be left
-    /// unsent, while a timeout never stops a tree kill. The claim is looked at before the clock: a free one is taken
-    /// whatever the deadline.
-    pub(crate) fn claim(
-        &self,
-        kind: crate::containment::KillTree,
-        deadline: Option<std::time::Instant>,
-    ) -> ClaimOutcome<'_> {
-        use std::sync::PoisonError;
-
+    /// The wait has no bound: what it waits for is another call's sends, which are finite.
+    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> ClaimOutcome<'_> {
         let mut locked = self.lock();
         while locked.claimed {
-            let remaining = crate::wait::remaining(deadline);
-            if remaining.is_some_and(|remaining| remaining.is_zero()) {
-                return ClaimOutcome::DeadlinePassed;
-            }
-            locked = crate::wait::block_on_condvar(locked, remaining, |locked, armed| match armed {
-                None => self.claim_ended.wait(locked).unwrap_or_else(PoisonError::into_inner),
-                Some(armed) => {
-                    let (locked, _) = self
-                        .claim_ended
-                        .wait_timeout(locked, armed)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    locked
-                }
-            });
+            #[cfg(test)]
+            crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Condvar);
+            locked = self
+                .claim_ended
+                .wait(locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
         let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);
@@ -957,8 +939,7 @@ impl TreeKilled {
     /// exit reparents them out of every later walk, so only their identities reach them. A member held
     /// already (the same process, by pid and start identity, in either kind) is held once, as it was. That
     /// the walk met a process it could not read is recorded first
-    /// ([`record_process_unread`](Self::record_process_unread)), with members or none. A listing of a `Killed` tree
-    /// has no member: no walk is made on one ([`Tree::terminate`](crate::containment::Tree::terminate)).
+    /// ([`record_process_unread`](Self::record_process_unread)), with members or none.
     ///
     /// `call` is the call that walked, if it will sweep. Its list joins the tree's
     /// ([`listed`](TreeState::listed)) when its listing is
@@ -1343,8 +1324,8 @@ pub(crate) struct KillReport {
     /// The members the kill's own walk tried to kill, by identity: each was killed, had exited, was gone or
     /// refused. The settlement tries none of them again.
     handled: Vec<crate::identity::ProcessId>,
-    /// The root does not run: this kill reached it, or its own kill found it ended or gone. A root that the
-    /// walk left is then not left.
+    /// The root does not run: this kill reached it, or its own kill found it ended or gone. A walk that left
+    /// the root then does not count it.
     root_ended: bool,
 }
 

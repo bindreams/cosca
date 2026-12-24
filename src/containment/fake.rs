@@ -515,6 +515,10 @@ impl Contains for FakeContains {
         (sent, sighting.unwrap_or(Sighting::Nothing))
     }
 
+    fn stop_walks(&self) -> bool {
+        cfg!(unix) && self.kind == Containment::TreeWalk
+    }
+
     /// What it states it names ([`naming`](FakeContains::naming), [`unable_to_name`](FakeContains::unable_to_name),
     /// [`unable_to_list`](FakeContains::unable_to_list)), whatever the root.
     #[cfg(windows)]
