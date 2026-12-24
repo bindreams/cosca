@@ -422,7 +422,7 @@ fn wait_drained_raw_with_an_elapsed_deadline_lists_once_more_after_a_signalled_p
             child.id(),
         )
     };
-    let super::Standing::Member(held) = super::member_to_watch(opened, job.raw) else {
+    let super::Standing::Member(held) = super::member_to_watch(&crate::identity::HostKernel, opened, job.raw) else {
         panic!("the exited member is still a member of its job while its process object is held");
     };
     // SAFETY: opened above.
@@ -585,6 +585,40 @@ fn a_failed_snapshot_of_a_dropped_drain_is_not_warned_of() {
     job.hard_kill().expect("end the member");
 }
 
+/// The async drain's rounds read membership through the job's kernel.
+///
+/// Mutant: the async drain's round asks a host kernel.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn an_awaited_drain_reads_membership_through_the_jobs_kernel() {
+    use std::sync::Arc;
+
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_GEN_FAILURE;
+
+    use crate::identity::FakeKernel;
+
+    let mut job = super::JobHandle::create_empty_for_test();
+    let pid = std::process::id();
+    let kernel = Arc::new(FakeKernel::new().on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0))));
+    job.kernel = kernel.clone();
+    let forced = super::fault::force_job_pid_lists([vec![pid], Vec::new()]);
+
+    let verdict = crate::containment::drain_edge::DrainEdge::Job(&job)
+        .wait_async(None)
+        .await;
+
+    drop(forced);
+    assert!(
+        kernel.all_rows_taken(),
+        "the round did not read through the job's kernel"
+    );
+    assert_eq!(
+        verdict.expect("an empty settling listing is a drain"),
+        crate::containment::TreeDrain::AllMembersExited
+    );
+}
+
 fn assert_the_list_was_refused(verdict: Result<crate::containment::TreeDrain, crate::error::Error>) {
     let error = verdict.expect_err("an empty listing with no snapshot is not a drain");
     assert!(
@@ -623,22 +657,29 @@ fn an_empty_listing_of_a_job_that_never_had_a_process_takes_no_snapshot() {
 /// Mutant: the count of the confirmed drain is not stored, so every empty listing scans.
 #[skuld::test]
 fn a_second_empty_listing_with_no_process_since_takes_no_snapshot() {
+    use crate::identity::{FakeKernel, HostKernel};
+
     let (child, mut job) = spawn_job_member();
-    let kernel = std::sync::Arc::new(crate::identity::FakeKernel::new().on_processes(Ok(Vec::new())));
-    job.kernel = kernel.clone();
+    // Over the host kernel: the member's console host may still run, and no row states it.
+    let stating_one_snapshot = || std::sync::Arc::new(FakeKernel::over(&HostKernel).on_processes(Ok(Vec::new())));
+    let first = stating_one_snapshot();
+    job.kernel = first.clone();
     let_member_exit(child);
     assert_eq!(
         job.wait_drained(None).expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
-    assert!(kernel.all_rows_taken(), "the first drain took its snapshot");
+    assert!(first.all_rows_taken(), "the first drain took its snapshot");
 
+    let second = stating_one_snapshot();
+    job.kernel = second.clone();
     let verdict = job.wait_drained(None);
 
     assert_eq!(
-        verdict.expect("nothing joined, so nothing is scanned"),
+        verdict.expect("the job drains"),
         crate::containment::TreeDrain::AllMembersExited
     );
+    assert!(!second.all_rows_taken(), "nothing joined, and yet a snapshot was taken");
 }
 
 /// A process that joins the job after a confirmed drain is confirmed too: the count has risen, so the
@@ -713,13 +754,16 @@ fn a_drain_that_left_a_settled_member_out_does_not_stand_for_it_later() {
     );
 }
 
-/// A snapshot pid whose membership cannot be established (here a forced `IsProcessInJob` failure on
+/// A snapshot pid whose membership cannot be established (here a stated failure of that read for
 /// the only member, which has no console host beside it) is not shown to be the job's: it is skipped,
 /// as a pid that cannot be opened is, and the drain is not failed by it.
 ///
 /// Mutant: the failure is the drain's error.
 #[skuld::test]
 fn a_snapshot_pid_whose_membership_cannot_be_established_is_skipped() {
+    use crate::identity::{FakeKernel, HostKernel};
+    use std::sync::Arc;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
     let Some(done) = crate::test_own_process::own_process(
@@ -729,16 +773,18 @@ fn a_snapshot_pid_whose_membership_cannot_be_established_is_skipped() {
         return;
     };
     let member = crate::identity::windows_fixture::spawn_query_only_without_console(&done);
-    let job = super::JobHandle::create_empty_for_test();
+    let mut job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
-    let _failed =
-        super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_ACCESS_DENIED.0, member.pid());
+    let refused = Err(HRESULT::from_win32(ERROR_ACCESS_DENIED.0));
+    let kernel = Arc::new(FakeKernel::over(&HostKernel).on_in_job(member.pid(), refused));
+    job.kernel = kernel.clone();
     let forced = super::fault::force_job_pid_list(Vec::new());
 
     let verdict = super::wait_drained_raw(&job, None);
 
     drop(forced);
+    assert!(kernel.all_rows_taken(), "the member's membership was not read");
     assert_eq!(
         verdict.expect("a pid whose membership is unknown is skipped, not an error"),
         crate::containment::TreeDrain::AllMembersExited
@@ -1384,7 +1430,7 @@ fn wait_drained_raw_answers_for_a_live_member_that_refuses_the_query_open() {
     );
 }
 
-/// A pid unproved on the first look (forced) that the second look proves a member refusing only the
+/// A pid unproved on the first look (stated) that the second look proves a member refusing only the
 /// wait: `Unassessable` naming it, with the second look's cause (`ACCESS_DENIED`), on a last round as
 /// on any other (as the first look answers it).
 ///
@@ -1392,7 +1438,10 @@ fn wait_drained_raw_answers_for_a_live_member_that_refuses_the_query_open() {
 /// look skips the wait open and answers `MembersRemain`.
 #[skuld::test]
 fn wait_drained_raw_names_a_pid_the_second_look_proves_a_member_that_refuses_the_wait() {
+    use crate::identity::FakeKernel;
     use std::error::Error as _;
+    use std::sync::Arc;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
 
     let Some(done) = crate::test_own_process::own_process(
@@ -1404,12 +1453,16 @@ fn wait_drained_raw_names_a_pid_the_second_look_proves_a_member_that_refuses_the
         return;
     };
     let member = crate::identity::windows_fixture::spawn_query_only_without_console(&done);
-    let job = super::JobHandle::create_empty_for_test();
+    let mut job = super::JobHandle::create_empty_for_test();
     job.assign_for_test(member.handle().0)
         .expect("assign the restricted member to the job");
     for deadline in [None, Some(std::time::Instant::now())] {
-        let first_look =
-            super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, member.pid());
+        let kernel = Arc::new(
+            FakeKernel::new()
+                .on_in_job(member.pid(), Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+                .on_in_job(member.pid(), Ok(true)),
+        );
+        job.kernel = kernel.clone();
         let forced = super::fault::force_job_pid_lists([vec![member.pid()], vec![member.pid()]]);
 
         let verdict = super::wait_drained_raw(&job, deadline);
@@ -1420,7 +1473,10 @@ fn wait_drained_raw_names_a_pid_the_second_look_proves_a_member_that_refuses_the
             "answered by the second look, before any further listing (deadline {deadline:?})"
         );
         drop(forced);
-        drop(first_look);
+        assert!(
+            kernel.all_rows_taken(),
+            "both looks read the membership (deadline {deadline:?})"
+        );
         let error = verdict.expect_err("a member that cannot be waited for is not a drained tree");
         assert!(
             matches!(&error, crate::error::Error::Unassessable { detail, source: Some(_) }
@@ -1435,20 +1491,24 @@ fn wait_drained_raw_names_a_pid_the_second_look_proves_a_member_that_refuses_the
     }
 }
 
-/// A pid unproved on the first look (forced) that the second look proves a member the caller may open
+/// A pid unproved on the first look (stated) that the second look proves a member the caller may open
 /// is watched by the round, not closed for a third listing.
 ///
 /// Mutant: the recheck closes a proved member and answers `Round::List`.
 #[skuld::test]
 fn drain_round_watches_a_pid_the_second_look_proves_a_member() {
+    use crate::identity::FakeKernel;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 
     let (child, job) = spawn_job_member();
     let pid = child.id();
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = FakeKernel::new()
+        .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+        .on_in_job(pid, Ok(true));
     let forced = super::fault::force_job_pid_lists([vec![pid], vec![pid]]);
 
-    let round = super::drain_round(job.raw, false);
+    let round = super::drain_round(&kernel, job.raw, false);
 
     assert_eq!(
         super::fault::job_pid_list_queries(),
@@ -1456,7 +1516,7 @@ fn drain_round_watches_a_pid_the_second_look_proves_a_member() {
         "the listing, and the one that settles it"
     );
     drop(forced);
-    drop(first_look);
+    assert!(kernel.all_rows_taken(), "both looks read the membership");
     let watched = matches!(&round, Ok(super::Round::Watch(watch)) if watch.handles.len() == 1);
     drop(round);
     job.hard_kill().expect("end the member");
@@ -1478,7 +1538,7 @@ fn a_refused_wait_open_of_a_pid_a_waitable_member_holds_now_is_that_member() {
     // The job may already hold the root's own children, and the refusal is of the root's pid only.
     let forced = super::fault::force_job_pid_list(vec![child.id()]);
 
-    let round = super::drain_round(job.raw, false);
+    let round = super::drain_round(&crate::identity::HostKernel, job.raw, false);
 
     drop(forced);
     drop(refused);
@@ -1486,6 +1546,64 @@ fn a_refused_wait_open_of_a_pid_a_waitable_member_holds_now_is_that_member() {
     drop(round);
     job.hard_kill().expect("end the member");
     assert!(watched, "a member the caller can wait on is watched");
+}
+
+/// A round holds no more handles than one wait takes (`MAXIMUM_WAIT_OBJECTS - 1`) and asks nothing of a
+/// pid past that, which a later round looks at.
+///
+/// Mutants: the budget break is dropped; it is off by one; a pid past the budget is looked at and
+/// dropped.
+#[skuld::test]
+fn a_settling_look_leaves_the_pids_past_the_wait_set_to_a_later_round() {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_GEN_FAILURE;
+
+    use crate::identity::FakeKernel;
+
+    let budget = super::MAXIMUM_WAIT_OBJECTS - 1;
+    // Two pids a round can open: this process, listed `budget` times, then `past`.
+    let past = crate::test_child::blocker();
+    let mut pids = vec![std::process::id(); budget];
+    pids.push(past.id());
+    let mut kernel = FakeKernel::new();
+    for answer in [Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)), Ok(true)] {
+        for &pid in &pids {
+            kernel = kernel.on_in_job(pid, answer);
+        }
+    }
+    let job = super::JobHandle::create_empty_for_test();
+    let looks = || super::Looks {
+        kernel: &kernel,
+        job: job.raw,
+        last_round: false,
+        handles: Vec::new(),
+        denied: Vec::new(),
+        unproved: Vec::new(),
+    };
+
+    let mut round = looks();
+    round.look(&pids, false);
+    let unproved: Vec<u32> = std::mem::take(&mut round.unproved)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
+    assert_eq!(unproved, pids, "every pid is unproved on the first look");
+    round.look(&unproved, true);
+
+    assert_eq!(round.handles.len(), budget);
+    assert!(
+        round.denied.is_empty() && round.unproved.is_empty(),
+        "denied {:?}, unproved {:?}",
+        round.denied,
+        round.unproved
+    );
+    assert!(!kernel.all_rows_taken(), "the pid past the wait set was asked about");
+
+    let mut later = looks();
+    later.look(&[past.id()], false);
+
+    assert_eq!(later.handles.len(), 1);
+    assert!(kernel.all_rows_taken());
 }
 
 /// The pids a listing left unproved, each with a refusal, for [`super::settle_unproved`].
@@ -1573,15 +1691,17 @@ fn settle_unproved_reports_a_listing_that_names_none_of_them() {
 /// Mutant: the round answers `Round::List`, which lists a third time.
 #[skuld::test]
 fn drain_round_confirms_an_empty_settling_listing() {
+    use crate::identity::FakeKernel;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 
     let job = super::JobHandle::create_empty_for_test();
     let pid = std::process::id();
     for last_round in [false, true] {
-        let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+        let kernel = FakeKernel::new().on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)));
         let forced = super::fault::force_job_pid_lists([vec![pid], Vec::new()]);
 
-        let round = super::drain_round(job.raw, last_round);
+        let round = super::drain_round(&kernel, job.raw, last_round);
 
         assert_eq!(
             super::fault::job_pid_list_queries(),
@@ -1589,7 +1709,7 @@ fn drain_round_confirms_an_empty_settling_listing() {
             "the listing, and the one that settles it (last round: {last_round})"
         );
         drop(forced);
-        drop(first_look);
+        assert!(kernel.all_rows_taken(), "the first look read the membership");
         assert!(matches!(round, Ok(super::Round::Confirm)), "last round: {last_round}");
     }
 }
@@ -1612,7 +1732,7 @@ fn drain_round_names_an_unproved_pid_the_last_rounds_settling_listing_names_agai
     let job = super::JobHandle::create_empty_for_test();
     let forced = super::fault::force_job_pid_lists([vec![refused.pid()], vec![refused.pid()]]);
 
-    let round = super::drain_round(job.raw, true);
+    let round = super::drain_round(&crate::identity::HostKernel, job.raw, true);
 
     assert_eq!(super::fault::job_pid_list_queries(), 2);
     drop(forced);
@@ -1629,17 +1749,19 @@ fn drain_round_names_an_unproved_pid_the_last_rounds_settling_listing_names_agai
 /// Mutant: the unproved pids are dropped as if the listing were empty.
 #[skuld::test]
 fn drain_round_fails_when_the_settling_listing_fails() {
+    use crate::identity::FakeKernel;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_NOT_ENOUGH_MEMORY};
 
     let job = super::JobHandle::create_empty_for_test();
     let pid = std::process::id();
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = FakeKernel::new().on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)));
     let forced = super::fault::force_job_pid_lists_then_failure([vec![pid]], ERROR_NOT_ENOUGH_MEMORY.0);
 
-    let round = super::drain_round(job.raw, false);
+    let round = super::drain_round(&kernel, job.raw, false);
 
     drop(forced);
-    drop(first_look);
+    assert!(kernel.all_rows_taken(), "the first look read the membership");
     let Err(crate::error::Error::Io(cause)) = round else {
         panic!("the failed listing fails the round");
     };
@@ -1656,18 +1778,22 @@ fn drain_round_fails_when_the_settling_listing_fails() {
 /// Mutant: the pid is an error, or the round watches it.
 #[skuld::test]
 fn drain_round_drops_a_pid_the_second_look_proves_not_a_member() {
+    use crate::identity::FakeKernel;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 
     let job = super::JobHandle::create_empty_for_test();
     let pid = std::process::id();
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = FakeKernel::new()
+        .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+        .on_in_job(pid, Ok(false));
     let forced = super::fault::force_job_pid_lists([vec![pid], vec![pid]]);
 
-    let round = super::drain_round(job.raw, false);
+    let round = super::drain_round(&kernel, job.raw, false);
 
     assert_eq!(super::fault::job_pid_list_queries(), 2);
     drop(forced);
-    drop(first_look);
+    assert!(kernel.all_rows_taken(), "both looks read the membership");
     assert!(matches!(round, Ok(super::Round::List)));
 }
 
@@ -1677,18 +1803,26 @@ fn drain_round_drops_a_pid_the_second_look_proves_not_a_member() {
 /// Mutant: the second look's member is dropped.
 #[skuld::test]
 fn list_members_names_a_pid_the_second_look_proves_a_member() {
+    use crate::identity::FakeKernel;
+    use std::sync::Arc;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 
-    let (child, job) = spawn_job_member();
+    let (child, mut job) = spawn_job_member();
     let pid = child.id();
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+            .on_in_job(pid, Ok(true)),
+    );
+    job.kernel = kernel.clone();
     let forced = super::fault::force_job_pid_lists([vec![pid], vec![pid]]);
 
     let (members, unobserved) = job.list_members(None);
 
     drop(forced);
-    drop(first_look);
     job.hard_kill().expect("end the member");
+    assert!(kernel.all_rows_taken(), "both looks read the membership");
     assert_eq!(members.iter().filter(|id| id.pid() == pid).count(), 1, "{members:?}");
     assert!(unobserved.is_empty(), "{unobserved:?}");
 }
@@ -1699,17 +1833,25 @@ fn list_members_names_a_pid_the_second_look_proves_a_member() {
 /// Mutant: it is returned as unobserved.
 #[skuld::test]
 fn list_members_drops_a_pid_the_second_look_proves_not_a_member() {
+    use crate::identity::FakeKernel;
+    use std::sync::Arc;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 
-    let job = super::JobHandle::create_empty_for_test();
+    let mut job = super::JobHandle::create_empty_for_test();
     let pid = std::process::id();
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+            .on_in_job(pid, Ok(false)),
+    );
+    job.kernel = kernel.clone();
     let forced = super::fault::force_job_pid_lists([vec![pid], vec![pid]]);
 
     let (members, unobserved) = job.list_members(None);
 
     drop(forced);
-    drop(first_look);
+    assert!(kernel.all_rows_taken(), "both looks read the membership");
     assert!(members.is_empty(), "{members:?}");
     assert!(unobserved.is_empty(), "{unobserved:?}");
 }
@@ -1720,20 +1862,28 @@ fn list_members_drops_a_pid_the_second_look_proves_not_a_member() {
 /// Mutant: the identity error of the second look is dropped.
 #[skuld::test]
 fn list_members_reports_a_member_the_second_look_cannot_identify() {
+    use crate::identity::FakeKernel;
+    use std::sync::Arc;
+    use windows::core::HRESULT;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
 
-    let (child, job) = spawn_job_member();
+    let (child, mut job) = spawn_job_member();
     let pid = child.id();
     let identity = super::fault::force_next_for_thread(super::fault::Step::Identity, ERROR_ACCESS_DENIED.0, pid);
-    let first_look = super::fault::force_next_for_thread(super::fault::Step::Membership, ERROR_GEN_FAILURE.0, pid);
+    let kernel = Arc::new(
+        FakeKernel::new()
+            .on_in_job(pid, Err(HRESULT::from_win32(ERROR_GEN_FAILURE.0)))
+            .on_in_job(pid, Ok(true)),
+    );
+    job.kernel = kernel.clone();
     let forced = super::fault::force_job_pid_lists([vec![pid], vec![pid]]);
 
     let (members, unobserved) = job.list_members(None);
 
     drop(forced);
-    drop(first_look);
     drop(identity);
     job.hard_kill().expect("end the member");
+    assert!(kernel.all_rows_taken(), "both looks read the membership");
     assert!(members.is_empty(), "{members:?}");
     assert_eq!(
         unobserved.iter().filter(|unnamed| unnamed.pid == Some(pid)).count(),
@@ -3335,7 +3485,7 @@ fn assign_failure_carries_the_win32_code() {
 /// A member check that fails (`IsProcessInJob` on a handle that is not a job) is reported with the
 /// plain Win32 code, not dropped.
 ///
-/// Mutant: the `IsProcessInJob` arm of `member_to_watch` converts with `.into()`, so the code is
+/// Mutant: the failed `in_job` arm of `member_to_watch` converts with `.into()`, so the code is
 /// `0x80070006`.
 #[skuld::test]
 fn member_check_failure_carries_the_win32_code() {
@@ -3350,7 +3500,8 @@ fn member_check_failure_carries_the_win32_code() {
             GetCurrentProcessId(),
         )
     };
-    let super::Standing::Unproved(err) = super::member_to_watch(opened, event_handle()) else {
+    let super::Standing::Unproved(err) = super::member_to_watch(&crate::identity::HostKernel, opened, event_handle())
+    else {
         panic!("an event is not a job");
     };
     assert_eq!(err.raw_os_error(), Some(ERROR_INVALID_HANDLE), "{err:?}");
@@ -3366,11 +3517,17 @@ fn denied_open_carries_the_win32_code() {
     use windows::core::HRESULT;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED as DENIED, ERROR_INVALID_PARAMETER, HANDLE};
     let refused = |code| Err(windows::core::Error::from_hresult(HRESULT::from_win32(code)));
-    let super::Standing::Unproved(err) = super::member_to_watch(refused(DENIED.0), HANDLE::default()) else {
+    let super::Standing::Unproved(err) =
+        super::member_to_watch(&crate::identity::HostKernel, refused(DENIED.0), HANDLE::default())
+    else {
         panic!("a refused open leaves membership unproved");
     };
     assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED), "{err:?}");
-    let gone = super::member_to_watch(refused(ERROR_INVALID_PARAMETER.0), HANDLE::default());
+    let gone = super::member_to_watch(
+        &crate::identity::HostKernel,
+        refused(ERROR_INVALID_PARAMETER.0),
+        HANDLE::default(),
+    );
     assert!(
         matches!(gone, super::Standing::NotMember),
         "an exited pid is not a failure: {gone:?}"

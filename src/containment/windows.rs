@@ -239,7 +239,7 @@ impl JobHandle {
         };
         let mut found = Listed::default();
         for pid in pids.into_iter().filter(|pid| Some(*pid) != root) {
-            found.look(self.raw, pid, false);
+            found.look(&*self.kernel, self.raw, pid, false);
         }
         let unproved = std::mem::take(&mut found.unproved);
         if unproved.is_empty() {
@@ -257,7 +257,7 @@ impl JobHandle {
             Ok(ControlFlow::Break(())) => {}
             Ok(ControlFlow::Continue(named)) => {
                 for pid in named {
-                    found.look(self.raw, pid, true);
+                    found.look(&*self.kernel, self.raw, pid, true);
                 }
             }
         }
@@ -277,10 +277,10 @@ struct Listed {
 impl Listed {
     /// Look at the listed pid `pid`. `settling`: the pid is one the settling listing named again
     /// ([`settle_unproved`]), so one still unproved is a gap, not left to settle.
-    fn look(&mut self, job: HANDLE, pid: u32, settling: bool) {
+    fn look(&mut self, kernel: &dyn crate::identity::Kernel, job: HANDLE, pid: u32, settling: bool) {
         use crate::error::Error;
 
-        match member_identity(job, pid, open_for_membership(pid)) {
+        match member_identity(kernel, job, pid, open_for_membership(pid)) {
             Ok(Some(id)) => self.members.push(id),
             Ok(None) => {}
             Err(NotNamed::Membership(e)) if settling => self.gaps.push(Gap::Unproved {
@@ -394,21 +394,14 @@ enum NotNamed {
 /// that is not shown to be a member, or a member that cannot be identified, is [`NotNamed`] for that
 /// reason, which a caller treats by what it knows of the pid.
 fn member_identity(
+    kernel: &dyn crate::identity::Kernel,
     job: HANDLE,
     pid: u32,
     opened: windows::core::Result<HANDLE>,
 ) -> Result<Option<ProcessId>, NotNamed> {
     use crate::error::Error;
 
-    #[cfg(test)]
-    if let Err(e) = forced(fault::Step::Membership, Some(pid)) {
-        if let Ok(handle) = opened {
-            // SAFETY: opened by the caller and kept nowhere else.
-            _ = unsafe { CloseHandle(handle) };
-        }
-        return Err(NotNamed::Membership(win32_io_error(e)));
-    }
-    let handle = match member_to_watch(opened, job) {
+    let handle = match member_to_watch(kernel, opened, job) {
         Standing::Member(handle) => handle,
         Standing::NotMember => return Ok(None),
         Standing::Unproved(e) => return Err(NotNamed::Membership(e)),
@@ -962,9 +955,6 @@ pub(crate) mod fault {
         /// The read of a root's loader state, in the proof that it never ran.
         LoaderRead,
         JobKill,
-        /// The membership check of a process by pid (`member_identity`, `member_to_watch_for_wait`),
-        /// keyed by the pid.
-        Membership,
         /// The next `open_for_wait` of a pid, keyed by the pid: refused once, as another process's
         /// hold on the number would have it.
         WaitOpen,
@@ -1368,7 +1358,7 @@ impl JobHandle {
     /// [`wait_drained_raw`].
     #[cfg(feature = "tokio")]
     pub(crate) fn drain_round(&self, last_round: bool) -> Result<Round, crate::error::Error> {
-        drain_round(HANDLE(self.handle().as_raw_handle()), last_round)
+        drain_round(&*self.kernel, HANDLE(self.handle().as_raw_handle()), last_round)
     }
 
     /// What follows a round's wait that ended on a member's handle: the answer or the confirmation of
@@ -1405,35 +1395,31 @@ enum Standing {
 
 /// The [`Standing`] of the process `OpenProcess` returned as `opened` in `job`. The handle is closed
 /// unless it is returned.
-fn member_to_watch(opened: windows::core::Result<HANDLE>, job: HANDLE) -> Standing {
+fn member_to_watch(
+    kernel: &dyn crate::identity::Kernel,
+    opened: windows::core::Result<HANDLE>,
+    job: HANDLE,
+) -> Standing {
     match opened {
         // A pid enumerated a moment ago can have exited and had its number reused by the time it
         // is opened, so membership is re-confirmed against the job rather than assumed. Waiting
         // on a bystander would either hang the drain (it outlives the tree) or, if it exits
         // first, report the tree drained while members run.
-        Ok(h) => {
-            use windows::Win32::System::JobObjects::IsProcessInJob;
-            let mut in_job = windows::core::BOOL(0);
-            // SAFETY: both handles are valid for the duration of the call.
-            let confirmed = unsafe { IsProcessInJob(h, Some(job), &mut in_job) };
-            match confirmed {
-                // A member: wait on it.
-                Ok(()) if in_job.as_bool() => Standing::Member(h),
-                // Openable but not in this job: the pid was recycled between the enumeration and
-                // the open. Filtering it out is the point.
-                Ok(()) => {
-                    // SAFETY: opened by the caller and not stored anywhere.
-                    _ = unsafe { CloseHandle(h) };
-                    Standing::NotMember
-                }
-                // Membership is unknown: the caller decides (see `Standing::Unproved`).
-                Err(e) => {
-                    // SAFETY: opened by the caller and not stored anywhere.
-                    _ = unsafe { CloseHandle(h) };
-                    Standing::Unproved(win32_io_error(e))
-                }
+        Ok(h) => match kernel.in_job(h, job) {
+            Ok(true) => Standing::Member(h),
+            // Openable but not in this job: the pid was recycled between the enumeration and the open.
+            Ok(false) => {
+                // SAFETY: opened by the caller and not stored anywhere.
+                _ = unsafe { CloseHandle(h) };
+                Standing::NotMember
             }
-        }
+            // Membership is unknown: the caller decides (see `Standing::Unproved`).
+            Err(e) => {
+                // SAFETY: opened by the caller and not stored anywhere.
+                _ = unsafe { CloseHandle(h) };
+                Standing::Unproved(win32_io_error(e))
+            }
+        },
         // ERROR_INVALID_PARAMETER: the pid no longer names a process: it exited in the race
         // between the enumeration and the open. Not a failure, and not a member either.
         Err(e) if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => Standing::NotMember,
@@ -1448,14 +1434,10 @@ fn member_to_watch(opened: windows::core::Result<HANDLE>, job: HANDLE) -> Standi
 /// if it is refused again, that is the member's refusal, the `Err` here, at once. A pid the
 /// query-only open proves not in the job is [`Standing::NotMember`]; one it cannot prove either way
 /// is [`Standing::Unproved`], with the query-only open's (or `IsProcessInJob`'s) error.
-fn member_to_watch_for_wait(pid: u32, job: HANDLE) -> io::Result<Standing> {
-    #[cfg(test)]
-    if let Err(e) = forced(fault::Step::Membership, Some(pid)) {
-        return Ok(Standing::Unproved(win32_io_error(e)));
-    }
+fn member_to_watch_for_wait(kernel: &dyn crate::identity::Kernel, pid: u32, job: HANDLE) -> io::Result<Standing> {
     match open_for_wait(pid) {
         Err(refused) if refused.code() != windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {
-            match member_to_watch(open_for_membership(pid), job) {
+            match member_to_watch(kernel, open_for_membership(pid), job) {
                 Standing::Member(proof) => {
                     let retried = open_for_wait(pid);
                     // SAFETY: `member_to_watch` handed over the handle it opened; closed once, here,
@@ -1466,7 +1448,7 @@ fn member_to_watch_for_wait(pid: u32, job: HANDLE) -> io::Result<Standing> {
                 other => Ok(other),
             }
         }
-        opened => Ok(member_to_watch(opened, job)),
+        opened => Ok(member_to_watch(kernel, opened, job)),
     }
 }
 
@@ -1581,7 +1563,7 @@ pub(crate) fn wait_drained_past(
         // A round that starts past the deadline is the last: it lists and answers, with at most one
         // more listing (`final_listing`).
         let last_round = deadline.is_some_and(|at| crate::wait::now() >= at);
-        let round = match drain_round(job, last_round)? {
+        let round = match drain_round(&*job_handle.kernel, job, last_round)? {
             Round::Watch(watch) => match watch.wait(deadline)? {
                 // `wait_until` returns a timeout only once the real deadline has passed.
                 Ended::Deadline => return Ok(TreeDrain::MembersRemain),
@@ -1874,8 +1856,8 @@ impl<'a> ConfirmWalk<'a> {
 /// `IsProcessInJob` fails (logged), is skipped: the stated limit at
 /// [`Child::wait_tree`](crate::Child::wait_tree). A member whose start time cannot be
 /// read is in the result as the pid and the cause ([`Found`]), for the walk to report unless it is
-/// settled. A failed snapshot is an error: it is not an empty job. Only the snapshot is read through
-/// `kernel`: the opens and the reads of each process ask the host.
+/// settled. A failed snapshot is an error: it is not an empty job. The snapshot and each membership
+/// check are read through `kernel`: the opens and the identity reads ask the host.
 fn unsignalled_members(kernel: &dyn crate::identity::Kernel, job: HANDLE) -> Result<Vec<Found>, crate::error::Error> {
     let mut members = Vec::new();
     for (pid, _parent) in crate::containment::enumerate::process_parents(kernel)? {
@@ -1884,7 +1866,7 @@ fn unsignalled_members(kernel: &dyn crate::identity::Kernel, job: HANDLE) -> Res
         let Ok(handle) = open_for_membership(pid) else {
             continue;
         };
-        match member_identity(job, pid, Ok(handle)) {
+        match member_identity(kernel, job, pid, Ok(handle)) {
             Ok(Some(id)) => members.push(Ok(id)),
             Ok(None) => {}
             Err(NotNamed::Membership(e)) => log::debug!(
@@ -1942,7 +1924,11 @@ fn member_unobserved(pid: u32, cause: crate::error::Error) -> crate::error::Erro
 ///
 /// The error of a round names every member that refused the wait open, and every pid the round left
 /// unproved, each with its cause.
-fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Error> {
+fn drain_round(
+    kernel: &dyn crate::identity::Kernel,
+    job: HANDLE,
+    last_round: bool,
+) -> Result<Round, crate::error::Error> {
     // List BEFORE consulting the deadline for a return, so an elapsed deadline (a `Duration::ZERO`
     // probe) still observes the tree's actual state and an empty listing is confirmed, as an
     // unbounded wait's is. This mirrors `Kqueue::wait` on the macOS side, which takes one look at an
@@ -1953,6 +1939,7 @@ fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Err
     };
 
     let mut looks = Looks {
+        kernel,
         job,
         last_round,
         handles: Vec::new(),
@@ -2016,7 +2003,8 @@ fn drain_round(job: HANDLE, last_round: bool) -> Result<Round, crate::error::Err
 }
 
 /// What a round has made of the pids it looked at ([`drain_round`]).
-struct Looks {
+struct Looks<'a> {
+    kernel: &'a dyn crate::identity::Kernel,
     job: HANDLE,
     /// The round's deadline has passed: its wait is a poll and its answer final.
     last_round: bool,
@@ -2029,7 +2017,7 @@ struct Looks {
     unproved: Vec<(u32, io::Error)>,
 }
 
-impl Looks {
+impl Looks<'_> {
     /// Look at each of the listed pids `pids`, unless the wait set is already full: a pid that is
     /// gone does not use up the budget a live member needs. `settling`: they are the pids the
     /// settling listing named again ([`settle_unproved`]), so one still unproved is denied, as a
@@ -2043,7 +2031,7 @@ impl Looks {
                 break;
             }
             let holds = !(settling && self.last_round);
-            match member_to_watch_for_wait(pid, self.job) {
+            match member_to_watch_for_wait(self.kernel, pid, self.job) {
                 Ok(Standing::Member(h)) if holds => {
                     // SAFETY: `member_to_watch` hands over the handle `OpenProcess` returned, owned
                     // nowhere else.

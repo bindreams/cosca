@@ -1670,7 +1670,7 @@ fn a_note_owed_after_a_keep_is_warned_and_the_kept_check_is_not() {
     assert_eq!(
         crate::log_capture::levels_since(mark, "check 6d1f, kept"),
         [log::Level::Debug],
-        "the kept check is logged once, at debug"
+        "the carried check is logged once, at debug"
     );
 }
 

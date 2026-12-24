@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use super::{Handlers, Record, SpawnError};
+use crate::os_process::fork::CloneKind;
 
 /// The errno of the calling thread.
 ///
@@ -25,7 +26,7 @@ pub(super) unsafe fn errno() -> i32 {
 pub(super) struct SignalPlan;
 
 impl SignalPlan {
-    pub(super) fn before_fork(handlers: Handlers) -> Result<SignalPlan, SpawnError> {
+    pub(super) fn before_fork(_kind: CloneKind, handlers: Handlers) -> Result<SignalPlan, SpawnError> {
         let Handlers::Kept = handlers;
         Ok(SignalPlan)
     }
