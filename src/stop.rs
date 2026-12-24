@@ -312,6 +312,9 @@ pub(crate) async fn default_with<D: StopWaits>(driver: &D, target: &StopTarget<'
 /// ended, and that a third party holds frozen until the sweep, is killed by the sweep and never acts on the
 /// signal.
 ///
+/// On Linux a send to a process group or session can answer `Ok` with a member that refused the signal, where the
+/// host tells this process nothing of that member: [`Child::kill_tree`](crate::Child::kill_tree) says which hosts do.
+///
 /// On a macOS [`FdMarker`](crate::Containment::FdMarker) tree that has a process group, a member can be sent
 /// the signal twice (see there). A handler that must run once per request tolerates a repeat, or the caller
 /// sends to the root target.

@@ -1009,7 +1009,7 @@ fn sweep_marker_holders<R>(
     let between = between();
     MarkerSweep {
         answer: killed.answer,
-        waited: wait_for_killed_holders(killed.wait, pid, policy),
+        waited: wait_for_killed_holders(killed.wait.without_root(), pid, policy),
         among,
         between,
     }

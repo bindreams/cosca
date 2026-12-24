@@ -173,7 +173,7 @@ fn a_held_member_only_an_earlier_kill_reached_is_killed() {
         root.id().expect(IDENTITY_READ),
         crate::identity::HostKernel,
     )));
-    tree.killed.record_reached(&[id]);
+    tree.killed.record_reached([id]);
     tree.hold_walked(
         Listing {
             members: vec![id],

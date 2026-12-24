@@ -1326,7 +1326,8 @@ fn a_sweep_wait_that_is_still_waiting_at_the_threshold_warns_once_then_finishes(
             assert_eq!(unsafe { libc::kill(holder_pid as libc::pid_t, libc::SIGKILL) }, 0);
         }
     });
-    let wait = crate::containment::KillWait::after_earlier_kill(None, vec![id], &HostKernel);
+    let mut wait = crate::containment::KillWait::none(&HostKernel);
+    wait.reaching([id]);
     super::wait_for_killed_holders(wait, pid, super::SpawnPolicy::WARNS_AT_ONCE).expect("the holder exited");
 
     let warns = at_block.borrow_mut().take().expect("the wait blocked unbounded");

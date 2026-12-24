@@ -392,7 +392,7 @@ fn a_foreign_graceful_sweep_kills_a_held_member_its_walk_cannot_find_once_and_wa
         "the reparented member is sent one SIGKILL: {killed:?}"
     );
     assert!(
-        wait.members().contains(&reparented),
+        wait.members().contains(&reparented.into()),
         "the reparented member is waited for: {:?}",
         wait.members()
     );

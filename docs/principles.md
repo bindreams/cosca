@@ -286,16 +286,25 @@ nothing, whatever the root's state. These last two `warn` once that members of t
 group may be left running. On macOS, which has no exact kill of a group, the cleanup of a group
 root whose spawn fails at its identity read warns the same.
 On Linux a member's identity is told through a pidfd on every kernel (its inode on 6.9+), so a
-member whose own `pidfd_open` fails (`EMFILE`, a refusal) is not signalled: it is reported
-unassessable, and a group whose members cannot all be opened cannot be listed. Below 6.9 and on
-macOS a reaper elsewhere in the process can reap the root between the check and a send by its
-number, which then reaches whoever holds it: a standing property of process-group and fd-marker
-containment. A program with such a reaper should use cgroup containment.
+member whose own `pidfd_open` fails (`EMFILE`) is not signalled: it is reported unassessable, and the
+other members are signalled. Where `pidfd_open` is refused, the group cannot be listed. A member
+whose `stat` `/proc` refuses (`hidepid=1`, for another user's processes, or this user's non-dumpable
+ones) is signalled through its pidfd too. Below 6.9, where the
+`stat` holds its identity, the pidfd is opened by its number and the group is asked after the open;
+the wait of the same call opens it again by its number, asks for its group and, unless the process has
+exited, then checks the root.
+From 6.9 a member whose pidfd's inode cannot be read is waited for the same way.
+The number is not kept past that call: until a call has seen the member exit, a later waiting kill
+kills the group again. Below 6.9 and on macOS a reaper elsewhere in the process can reap the root
+between the check and a send by its number, which then reaches whoever holds it: a standing property
+of process-group and fd-marker containment. A program with such a reaper should use cgroup
+containment.
 
 Where a check of a PID cannot be made atomic with its use, keep the window as small as it can be:
 check and use are two back-to-back actions. Every send by number has its own check right before it,
 never one check for several sends (a `killpg`, its resends, a walk), and no field or variable holds
-a checked PID for later use.
+a checked PID for later use. Signal 0 alone may go to a number whose check failed: it delivers
+nothing, and only its `ESRCH` is then an answer.
 
 The async `Child` reaps through the same handle as the sync one: its wait looks through the root's
 handle, and a look that finds nothing to collect, as for a zombie a foreign tracer holds, waits for

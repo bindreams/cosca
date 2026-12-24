@@ -451,12 +451,17 @@ impl Child {
     /// still run (over a running root nothing is killed to find out), and, over a root the handle sees
     /// exited, of those that survived their kill by identity, with the walk's error beside them. A tree
     /// this handle already killed, by this call or by [`send_kill_tree`](Self::send_kill_tree), is sent
-    /// nothing, and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
+    /// nothing (except on Linux, where that kill reached a member with no identity and no call has seen its exit: see
+    /// below), and the call is `Ok` once what that kill reached has exited, as that kill's own wait would
     /// have waited for it: the tree's drain where it proves the members gone (a cgroup, a Job Object),
     /// else each member the kill reached (a macOS marker, whose drain a live member can hold off, a
-    /// process group or session, a tree walk); and the root only when that kill reached it. A call that
-    /// comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
-    /// leaves the tree to this call.
+    /// process group or session, a tree walk); and the root only when that kill reached it. The exception on Linux:
+    /// where something else has reaped the root, that member can no longer be looked for (on 6.9+ the root's pidfd still
+    /// finds it: see below); where the root's handle cannot say whether it was reaped, or the pidfd's probe of the group
+    /// fails, it cannot be looked for in that call, and a later one can succeed. The tree stays killed, and each such
+    /// call is an [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no
+    /// `warn`. A call that comes while another thread's kill of the tree runs waits for that kill to settle; one that
+    /// failed leaves the tree to this call.
     ///
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
@@ -499,12 +504,15 @@ impl Child {
     /// group refused the signal — a setuid binary in the tree is the ordinary cause. The
     /// tree is still running and this process cannot bring it down.
     ///
-    /// **A `hidepid`-restricted Linux host can still return `Ok` with a live refuser left
-    /// running.** `/proc` is this mechanism's only way to confirm the group cleared, and a
-    /// `hidepid` mount option other than 0 makes a foreign-uid member's record there unreadable —
-    /// the ordinary setuid-in-a-container case. That member is then never listed, never
-    /// classified, never signaled, and the group can report cleared regardless. cosca does
-    /// not look for it. A [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it.
+    /// **On Linux a process group's or session's kill can return `Ok` with a live refuser left running, where the host
+    /// tells this process nothing of that member.** Two hosts do so: one whose `/proc` is mounted with `hidepid=2` or
+    /// `hidepid=4`, which does not list another user's processes, or this user's non-dumpable ones, and one whose
+    /// security policy (SELinux, for example) refuses this process both the member's `/proc/<pid>/stat` and its `getpgid`.
+    /// Such a member is not named, not sent the kill again and not waited for. A
+    /// [`CgroupV2`](crate::Containment::CgroupV2) kill reaches it. The root is never such a member: its own handle judges
+    /// it. Such a member is reported, as an [`Error::Unassessable`], only where the listing shows nobody, the root is not
+    /// in the group, and the group refused the kill and still refuses a signal, or whether it does cannot be told.
+    /// Under `hidepid=1` alone a member is found by its number, and is killed, waited for or reported as any other.
     ///
     /// **Kernel requirement.** Under [`CgroupV2`](crate::Containment::CgroupV2) the kill needs
     /// the `cgroup.kill` fork-race fix: see [`Command::kill_on_drop`](crate::Command::kill_on_drop).
@@ -596,8 +604,13 @@ impl Child {
     /// though it was not killed, as the drop's wait is (see
     /// [`kill_on_drop`](crate::Command::kill_on_drop)). On Linux below 6.9 a
     /// member that was killed and reaped, and whose pid was taken again within its own start tick, is
-    /// waited for in its successor's place (a documented limit of the by-identity open there). A
-    /// member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
+    /// waited for in its successor's place (a documented limit of the by-identity open there).
+    /// A member with no identity (below 6.9, one whose `/proc` record is refused, as under `hidepid=1`; from 6.9, one whose
+    /// pidfd cannot tell it) is waited for by its number in the tree's group. If another process of the group has taken the
+    /// number, the call waits for that one; a member moved to another group after the kill is not waited for; and if
+    /// something else reaped the root, the exit of a member that still runs cannot be observed. Until a call has seen
+    /// it exit, a later `kill_tree` or `kill_tree_timeout` kills the group again to find such a member.
+    /// A member whose exit cannot be observed (its identity cannot be read, or it cannot be opened or
     /// looked at) is an [`Error::Unassessable`] naming it, returned
     /// once the others have been waited for. [`send_kill_tree`](Child::send_kill_tree) is the call
     /// that only sends. A caller that cannot wait without a bound uses
@@ -621,8 +634,8 @@ impl Child {
     /// **When the timeout runs out the answer is [`Error::TimedOut`]**: `members` are the members the kill reached,
     /// and the root when the kill reached it and it has an identity, that were running at their final look. A
     /// mechanism that names no member (a cgroup's or a Job Object's drain edge) leaves it empty when only the tree's
-    /// drain was not seen, and `detail` says so; a root with no identity is named in `detail` by its pid, so it can
-    /// be empty for that too. `source` holds the kill's other failures.
+    /// drain was not seen, and `detail` says so; a member or root with no identity is named in `detail` by its pid, so
+    /// it can be empty for that too. `source` holds the kill's other failures.
     ///
     /// **What was not seen to exit stays with this handle**, as after
     /// [`graceful_shutdown_tree_timeout`](Child::graceful_shutdown_tree_timeout). A later `kill_tree` or
@@ -645,7 +658,9 @@ impl Child {
     /// uses [`kill_tree`](Self::kill_tree), or [`wait_tree`](Child::wait_tree) after a send-only
     /// kill, which waits for the tree's drain and the root's exit report (on Windows, for each job
     /// member a system process snapshot still names; the limits are stated at
-    /// [`wait_tree`](Child::wait_tree)).
+    /// [`wait_tree`](Child::wait_tree)). A tree this handle already killed is sent nothing, and the call is `Ok`, also
+    /// where a [`kill_tree`](Self::kill_tree) of it answers that a member's exit can no longer be observed, or could not
+    /// be looked for in that call.
     pub fn send_kill_tree(&self) -> Result<(), Error> {
         self.require_contained()?;
         self.send_kill_tree_after("send_kill_tree", None)
@@ -768,7 +783,7 @@ impl Child {
             // after it whether the kill may be said to have reached it.
             Gated::FrontInCgroup { killed, reached, wait } => {
                 let answer = reached.map_err(|unreached| unreached.into_refusal(killed.err()));
-                Swept::new(op, answer, wait)
+                Swept::new(op, answer, wait.in_group_of(self.proc.hold(self.pid())))
             }
             Gated::Killed(
                 need,
@@ -791,6 +806,7 @@ impl Child {
                 };
                 // Read after the sweep, which can be long: a root orphaned meanwhile is a zombie launchd holds.
                 let waited = need != KillNeed::Exited && self.tree.root_ended() && !self.root_is_unpinned();
+                let wait = wait.in_group_of(self.proc.hold(self.pid()));
                 Swept::new(
                     op,
                     answer,
@@ -875,8 +891,8 @@ impl Child {
     /// leaf and pids. A cgroup under the leaf that could not be listed makes the call an error too, as its
     /// members may have got none. [`kill_tree`](Child::kill_tree) still reaches them.
     ///
-    /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: the
-    /// process group's `hidepid` gap on Linux, a root reaped by something else, and a reap between a
+    /// See [`kill_tree`](Child::kill_tree)'s doc for three things that also apply here: a
+    /// process group's member that a Linux host tells nothing of, a root reaped by something else, and a reap between a
     /// check and its send, which may send the `SIGTERM` to a number another process holds.
     ///
     /// **macOS, a root the handle cannot vouch for.** If the root is `Unpinned` (launchd holds its

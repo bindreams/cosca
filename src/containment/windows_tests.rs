@@ -165,7 +165,7 @@ fn a_job_lists_its_members_before_it_terminates_them() {
 
     sent.outcome.into_result().expect("the job's kill");
     assert!(
-        wait.members().contains(&id),
+        wait.members().contains(&id.into()),
         "the member was named before the kill ended it: {:?}",
         wait.members()
     );

@@ -879,7 +879,11 @@ fn a_cgroup_lists_its_members_before_it_kills_them(#[fixture(cgroup)] _group: &G
     let (sent, wait) = leaf.kill(None).split();
 
     sent.outcome.into_result().expect("the leaf's kill");
-    assert_eq!(wait.members(), [id], "the member was named before the kill ended it");
+    assert_eq!(
+        wait.members(),
+        [id.into()],
+        "the member was named before the kill ended it"
+    );
 }
 
 /// A cgroup kill is waited for through the kernel the leaf holds: the member the test adds to the wait
@@ -901,7 +905,7 @@ fn a_cgroup_kill_waits_through_the_kernel_the_leaf_holds(#[fixture(cgroup)] _gro
 
     let (sent, mut wait) = leaf.kill(None).split();
     sent.outcome.into_result().expect("the leaf's kill");
-    assert_eq!(wait.members(), [id], "the leaf's own member was reached");
+    assert_eq!(wait.members(), [id.into()], "the leaf's own member was reached");
     wait.reaching([ProcessId::from_parts_for_test(STATED, Key::Pidfs(1))]);
     let err = wait.wait(None).expect_err("the stated member's open was refused");
 

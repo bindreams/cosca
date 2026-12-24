@@ -527,6 +527,46 @@ fn open_verified_is_gone_when_pidfd_open_says_esrch() {
     assert!(matches!(result, Ok(None)), "got {result:?}");
 }
 
+/// An open by number in a group answers the pidfd while the number is in the group, nothing where the number is free,
+/// held by a thread, or in another group, and an error where either call failed otherwise.
+///
+/// Mutants: the group is not asked; a failed ask is another group; an `EINVAL` or `ENOENT` open is an error.
+#[skuld::test]
+fn open_in_group_opens_a_number_only_while_it_is_in_the_group() {
+    use super::open_in_group;
+    use crate::os_process::OpenFailure;
+
+    const GROUP: i32 = 1234;
+    let open = |opened: Result<(), Errno>, group: Result<i32, Errno>| {
+        let (reader, _writer) = std::io::pipe().expect("a pipe");
+        let kernel = FakeKernel::new()
+            .on_pidfd_open(FABRICATED, opened.map(|()| reader.into()))
+            .on_process_group(FABRICATED, group);
+        open_in_group(&kernel, FABRICATED, GROUP).map_err(OpenFailure::into_open_error)
+    };
+
+    let held = open(Ok(()), Ok(GROUP));
+    assert!(matches!(held, Ok(Some(_))), "in the group: {held:?}");
+    for (opened, group) in [
+        (Err(Errno::SRCH), Ok(GROUP)),
+        (Err(Errno::INVAL), Ok(GROUP)),
+        (Err(Errno::NOENT), Ok(GROUP)),
+        (Ok(()), Ok(99)),
+        (Ok(()), Err(Errno::SRCH)),
+    ] {
+        let none = open(opened, group);
+        assert!(matches!(none, Ok(None)), "{opened:?}, {group:?}: {none:?}");
+    }
+    for (opened, group, call, code) in [
+        (Err(Errno::MFILE), Ok(GROUP), "pidfd_open", libc::EMFILE),
+        (Ok(()), Err(Errno::ACCESS), "getpgid", libc::EACCES),
+    ] {
+        let failed = open(opened, group).expect_err(call);
+        assert_eq!(crate::error::first_os_code(&failed), Some(code), "{failed:?}");
+        assert!(crate::error::said(&failed).contains(call), "{failed:?}");
+    }
+}
+
 /// The error `open_verified_with` answers when `pidfd_open` answers `errno`.
 fn refused_with(errno: Errno) -> Error {
     let id = fabricated_id();

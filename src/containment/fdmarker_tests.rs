@@ -669,11 +669,11 @@ fn hard_kill_reaches_a_setsid_double_forked_orphan_the_ppid_walk_cannot() {
         )
         .expect("hard_kill");
     assert!(
-        killed.members.contains(&orphan_id),
+        killed.members.contains(&orphan_id.into()),
         "the orphan is among the members the sweep reached, for the wait: {killed:?}"
     );
     assert!(
-        !killed.members.contains(&inert_root()),
+        !killed.members.contains(&inert_root().into()),
         "the root is not: its owner waits for it: {killed:?}"
     );
 
@@ -1241,7 +1241,7 @@ fn a_pass_counts_only_the_identities_no_earlier_pass_had_seen() {
     assert_eq!(found, 1, "cat is the only identity no earlier pass had seen");
     assert!(state.seen.contains(&cat));
     drop(state);
-    assert_eq!(reached.members, [cat], "the pass signals cat alone");
+    assert_eq!(reached.members, [cat.into()], "the pass signals cat alone");
 
     _ = sh.kill();
     _ = sh.wait();

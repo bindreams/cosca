@@ -73,7 +73,7 @@ pub(crate) fn kill_group_through_pidfd(
     use nix::errno::Errno;
     let root = crate::containment::root::RootPidfd { fd: pidfd, kernel };
     let named = crate::child::spawn::named(pid);
-    match crate::containment::unix::group_send(root, libc::SIGKILL) {
+    match crate::containment::unix::group_send(root, Some(nix::sys::signal::Signal::SIGKILL)) {
         None => return Err(GroupUnkilled::NoFlag),
         Some(Ok(())) => log::debug!("spawn teardown: sent SIGKILL to the process group of {named} through its pidfd"),
         Some(Err(Errno::ESRCH)) => log::debug!("spawn teardown: the process group of {named} has no member left"),
@@ -465,7 +465,8 @@ impl DropView {
 /// Beside the state, the record that the root ended ([`root_ended`](Self::root_ended)), which holds
 /// whatever the state: a kill can end the root and leave a member running; and the members the kills
 /// reached on a tree whose drain edge does not prove them gone, or that has none
-/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge.
+/// ([`reached`](Self::reached)), which a later kill of a `Killed` tree waits for beside the edge. A member with no
+/// identity is not among them; see [`Locked::unidentified`].
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
@@ -473,7 +474,7 @@ pub(crate) struct TreeKilled {
     kill_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
-    /// Every member a kill of this handle reached by identity, on a tree whose drain edge does not prove
+    /// Every member a kill of this handle reached and has an identity for, on a tree whose drain edge does not prove
     /// them gone ([`DrainEdge::proves_exit`](crate::containment::drain_edge::DrainEdge::proves_exit)). Written
     /// before the settlement that may make the tree `Killed` (a re-kill's under its lock), so a reader
     /// that sees `Killed` sees them. Never cleared: each was sent `SIGKILL`, so a wait for it waits for
@@ -545,17 +546,41 @@ struct TreeState {
     held: Vec<crate::containment::treewalk::Left>,
 }
 
-/// What [`TreeKilled`]'s lock guards: the settlement, and whether a kill of the tree is under way.
+/// What [`TreeKilled`]'s lock guards: the settlement, whether a kill of the tree is under way, and whether the last
+/// one left a member that only another kill finds.
 #[derive(Debug, Default)]
 struct Locked {
     state: TreeState,
     /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
     killing: bool,
+    /// The record of the last kill that ran, if it reached a member with no identity
+    /// ([`MemberName::InGroup`](crate::containment::MemberName)). The member's number is not kept, so while the
+    /// record is not [`seen`](UnidentifiedKill::seen) a kill that waits kills the tree again to find it, also over a
+    /// `Killed` tree.
+    unidentified: Option<UnidentifiedKill>,
+}
+
+/// The record that one kill reached a member with no identity. The kill makes it, and its wait
+/// ([`UnrootedWait::records_exits_in`](crate::containment::UnrootedWait::records_exits_in)) ends it. Each kill has its
+/// own, so a wait says nothing of a member that a later kill reached.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UnidentifiedKill(std::sync::Arc<std::sync::OnceLock<()>>);
+
+impl UnidentifiedKill {
+    /// Every member with no identity that the kill reached has exited, so none is left to find.
+    pub(crate) fn record_seen(&self) {
+        _ = self.0.set(());
+    }
+
+    fn seen(&self) -> bool {
+        self.0.get().is_some()
+    }
 }
 
 /// How a kill of the tree may go ([`TreeKilled::claim`]).
 pub(crate) enum KillClaim<'a> {
-    /// The tree is killed: the kill sends nothing.
+    /// The tree is killed, and the kill sends nothing: it does not wait, or every member the last kill reached has
+    /// an identity to wait by or was seen to exit.
     Killed,
     /// The kill is this caller's to send and settle; it ends when the claim drops.
     Claimed(ClaimedKill<'a>),
@@ -659,10 +684,11 @@ impl TreeKilled {
     }
 
     /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
-    /// claim, which this caller settles before it drops. While another caller's claim is held, it waits
-    /// for that kill to end and decides from what it settled: a kill that failed leaves the tree to this
-    /// caller.
-    pub(crate) fn claim(&self) -> KillClaim<'_> {
+    /// claim, which this caller settles before it drops. A kill that waits (`kind`) claims a killed tree too where
+    /// the last kill reached a member with no identity that its wait has not seen exit ([`Locked::unidentified`]).
+    /// While another caller's claim is held, it waits for that kill to end and decides from what it settled: a kill
+    /// that failed leaves the tree to this caller.
+    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> KillClaim<'_> {
         let mut locked = self.lock();
         while locked.killing {
             #[cfg(test)]
@@ -672,11 +698,19 @@ impl TreeKilled {
                 .wait(locked)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if locked.state.vouching == Vouching::Killed {
+        let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
+        let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);
+        if locked.state.vouching == Vouching::Killed && !kills_again {
             return KillClaim::Killed;
         }
         locked.killing = true;
         KillClaim::Claimed(ClaimedKill(self))
+    }
+
+    /// Records whether the kill that ran under `_claim` reached a member with no identity
+    /// ([`Locked::unidentified`]): `unidentified` is then the record its wait ends. Called before the kill's settlement.
+    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: Option<UnidentifiedKill>) {
+        self.lock().unidentified = unidentified;
     }
 
     pub(crate) fn status(&self) -> TreeStatus {
@@ -755,14 +789,11 @@ impl TreeKilled {
     /// Records `members`, which a kill of this handle reached, for a later kill of the tree once it is
     /// `Killed` ([`reached`](Self::reached)). Called only for a tree whose drain edge does not prove its
     /// members gone, before the kill's settlement.
-    pub(crate) fn record_reached(&self, members: &[crate::identity::ProcessId]) {
-        if members.is_empty() {
-            return;
-        }
+    pub(crate) fn record_reached(&self, members: impl IntoIterator<Item = crate::identity::ProcessId>) {
         self.reached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(members);
+            .extend(members);
     }
 
     /// The members the kills of this handle reached ([`record_reached`](Self::record_reached)): a kill
@@ -1460,7 +1491,7 @@ impl TreeKilled {
             killed_again.is_empty() || mechanism.is_none_or(|mechanism| mechanism.drain_edge().is_none()),
             "only a mechanism with no drain edge kills again"
         );
-        self.record_reached(&killed_again);
+        self.record_reached(killed_again.iter().copied());
         *state = after;
         Settled { answer, killed_again }
     }

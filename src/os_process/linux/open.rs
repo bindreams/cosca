@@ -110,6 +110,36 @@ fn answer_of(
     })
 }
 
+/// Open the process that holds the number `pid` while that is in process group `pgid`, through `kernel`. For a pid of
+/// a `/proc` listing, which names thread-group leaders alone. `Ok(None)`: the number is free, held by a thread that
+/// leads no group (so the process listed is gone), or in another group.
+///
+/// The group is asked after the open, so while the pidfd's process is not reaped the answer is about it: it holds the
+/// number until then. A delivered or refused send, or a pidfd that does not poll readable, shows it was not reaped.
+pub(crate) fn open_in_group(
+    kernel: &dyn Kernel,
+    pid: RawPid,
+    pgid: i32,
+) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
+    use rustix::io::Errno;
+
+    debug_assert!(pid <= i32::MAX as u32, "pid {pid} exceeds i32::MAX");
+    let raw = Pid::from_raw(pid as i32).expect("/proc lists no pid 0");
+    let pidfd = match kernel.pidfd_open(raw, PidfdFlags::empty()) {
+        Ok(pidfd) => pidfd,
+        Err(Errno::SRCH | Errno::INVAL | Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(OpenFailure::Call(FailedCall::pidfd_open(e))),
+    };
+    match kernel.process_group(raw) {
+        Ok(group) if group == pgid => Ok(Some(pidfd)),
+        Ok(_) | Err(Errno::SRCH) => Ok(None),
+        Err(e) => Err(OpenFailure::Finished(Error::Io(crate::error::io_context(
+            "getpgid",
+            std::io::Error::from(e),
+        )))),
+    }
+}
+
 /// `open_verified_with` for a `Pidfs` id: the pidfd's inode proves it, so no `/proc` is read. A
 /// process reaped after the open still has its inode, so the pidfd is returned and polls readable.
 fn open_proved(kernel: &dyn Kernel, id: ProcessId, ino: u64) -> Result<Option<rustix::fd::OwnedFd>, OpenFailure> {
