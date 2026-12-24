@@ -89,7 +89,6 @@ pub(crate) use crate::test_spawn::console_flags::Console;
 
 /// The `io::Error` of `error`. Panics, naming `what` and what came back, unless `error` is `Error::Io` of
 /// `kind`.
-#[cfg(unix)]
 #[track_caller]
 pub(crate) fn expect_io<'a>(
     error: &'a crate::error::Error,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::lookup::lookup_tests::assert_refused_on_shape;
 use crate::lookup::windows::drive_relative;
+use crate::test_child::expect_io;
 
 fn spelling(n: &str) -> windows::OsString {
     windows::OsString::from(n)
@@ -360,10 +361,8 @@ fn a_unc_shaped_name_with_no_share_is_refused() {
         "//?/UNC/t.exe",
         r"\\?/UNC\\x\t.exe",
     ] {
-        match refuse(OsStr::new(name)) {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e}"),
-            other => panic!("{name:?} must be refused, got {other:?}"),
-        }
+        let refused = refuse(OsStr::new(name)).expect_err(name);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, name);
     }
 }
 
@@ -383,13 +382,6 @@ fn a_unc_name_with_doubled_separators_and_a_share_is_admitted() {
     ] {
         let refused = refuse(OsStr::new(name));
         assert!(refused.is_ok(), "{name:?}: {refused:?}");
-    }
-}
-
-fn assert_invalid_input<T: std::fmt::Debug>(name: &str, got: Result<T, Error>) {
-    match got {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{name:?}: {e}"),
-        other => panic!("{name:?} must be refused, got {other:?}"),
     }
 }
 
@@ -413,7 +405,8 @@ fn a_verbatim_name_no_launch_loads_is_refused() {
         r"\\?\ns/a",
         r"\\?\GLOBALROOT/Device/X/tool.exe",
     ] {
-        assert_invalid_input(name, crate::lookup::classify(OsStr::new(name)));
+        let refused = crate::lookup::classify(OsStr::new(name)).expect_err(name);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, name);
     }
 }
 
@@ -432,7 +425,8 @@ fn a_device_name_that_completes_to_no_file_is_refused() {
         r"\\.\d\..\x.exe",
         r"\\s\\h\..\x.exe",
     ] {
-        assert_invalid_input(name, crate::lookup::classify(OsStr::new(name)));
+        let refused = crate::lookup::classify(OsStr::new(name)).expect_err(name);
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, name);
     }
 }
 
@@ -523,7 +517,7 @@ fn an_image_that_does_not_parse_is_refused_for_that() {
         let refused = reject_unloadable_image(Path::new(name)).unwrap_err();
         assert!(!refused.to_string().contains("PATHEXT"), "{name:?}: {refused}");
         assert!(held::<windows::ParseError>(&refused).is_some(), "{name:?}: {refused:?}");
-        assert_invalid_input(name, Err::<(), _>(refused));
+        expect_io(&refused, std::io::ErrorKind::InvalidInput, name);
     }
 }
 

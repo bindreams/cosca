@@ -1,5 +1,6 @@
 use super::{parse, PkexecVersion, KEEP_CWD_SINCE};
 use crate::error::{ElevationErrorKind, Error};
+use crate::test_child::expect_io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -171,10 +172,8 @@ fn a_pkexec_that_could_not_be_started_fails_as_its_launch_does() {
         (std::io::Error::from(std::io::ErrorKind::OutOfMemory), me.as_path()),
     ] {
         let kind = error.kind();
-        match start_failed(error, path) {
-            Some(Error::Io(e)) => assert_eq!(e.kind(), kind),
-            other => panic!("{kind:?} at {path:?}: expected the bare I/O error, got {other:?}"),
-        }
+        let failed = start_failed(error, path).expect("a failure of the start");
+        expect_io(&failed, kind, &format!("{kind:?} at {path:?}: the bare I/O error"));
     }
 }
 

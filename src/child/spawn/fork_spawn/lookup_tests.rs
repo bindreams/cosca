@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::test_child::expect_io;
 
 /// A script in `dir` called `name`, with `body` and `mode`.
 fn script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
@@ -33,13 +34,6 @@ fn spawn_error(mut cmd: crate::Command, what: &str) -> Error {
     }
 }
 
-fn assert_kind(error: &Error, kind: std::io::ErrorKind, what: &str) {
-    match error {
-        Error::Io(e) => assert_eq!(e.kind(), kind, "{what}: {e:?}"),
-        other => panic!("{what}: expected {kind:?}, got {other:?}"),
-    }
-}
-
 /// The child's own `PATH` is searched: not this process's.
 ///
 /// Mutant: the search reads this process's `PATH`.
@@ -62,7 +56,7 @@ fn an_empty_or_relative_path_element_is_not_searched() {
     for path in ["", ".", ":", "./", ":."] {
         let mut cmd = command();
         cmd.args(["tool"]).env("PATH", path).current_dir(dir.path());
-        assert_kind(
+        expect_io(
             &spawn_error(cmd, path),
             std::io::ErrorKind::NotFound,
             &format!("PATH {path:?}"),
@@ -77,11 +71,11 @@ fn an_empty_or_relative_path_element_is_not_searched() {
 fn a_child_with_no_path_searches_nothing() {
     let mut cmd = command();
     cmd.args(["sh", "-c", "exit 3"]).env_clear();
-    assert_kind(&spawn_error(cmd, "env_clear"), std::io::ErrorKind::NotFound, "no PATH");
+    expect_io(&spawn_error(cmd, "env_clear"), std::io::ErrorKind::NotFound, "no PATH");
 
     let mut removed = command();
     removed.args(["sh", "-c", "exit 3"]).env_remove("PATH");
-    assert_kind(
+    expect_io(
         &spawn_error(removed, "env_remove"),
         std::io::ErrorKind::NotFound,
         "PATH removed",
@@ -101,7 +95,7 @@ fn a_match_without_the_execute_bit_is_permission_denied_and_no_later_entry_runs(
     let path = std::env::join_paths([first.path(), second.path()]).expect("join");
     let mut cmd = command();
     cmd.args(["tool"]).env("PATH", path);
-    assert_kind(
+    expect_io(
         &spawn_error(cmd, "the first match"),
         std::io::ErrorKind::PermissionDenied,
         "a file without the execute bit",
@@ -142,7 +136,7 @@ fn a_located_name_is_read_against_the_childs_directory() {
         .args(["elsewhere/tool"])
         .env("PATH", on_path.path())
         .current_dir(dir.path());
-    assert_kind(
+    expect_io(
         &spawn_error(missing, "missing"),
         std::io::ErrorKind::NotFound,
         "a located miss",
@@ -209,7 +203,7 @@ fn a_miss_fails_the_spawn_before_the_stdio_is_set_up() {
         cmd.stderr(Stdio::merge(Fd::STDOUT)).expect("stderr");
         cmd
     };
-    assert_kind(
+    expect_io(
         &spawn_error(setup("cosca-lookup-no-such-program"), "a name on no PATH"),
         std::io::ErrorKind::NotFound,
         "a miss",

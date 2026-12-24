@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, RawFd};
 
-use super::channel_number_tests::{assert_not_found, MISSING};
+use super::channel_number_tests::MISSING;
 use super::platform::conclude;
 use super::{prepare_hold, start, start_held_via, start_via, OnFailure, Started};
 use crate::child::spawn::child_env::child_env_over;
@@ -22,6 +22,7 @@ use crate::containment::cgroup::{CgroupLeaf, NotEntered, NotPlaced};
 use crate::containment::MarkerOp;
 use crate::error::Error;
 use crate::os_process::linux::fork::{fails_with, CloneKind, Fork, ForkFn, NewChild};
+use crate::test_child::expect_io;
 use crate::test_own_process::{child_completion, own_process, run, test_filter, test_path};
 use crate::test_stdio::RestoreStdio;
 use crate::Stdio;
@@ -91,7 +92,7 @@ fn a_failed_exec_is_an_error_with_two_of_fds_0_to_2_closed() {
             }
             drop(restore);
             if program == MISSING {
-                assert_not_found(spawned, &label);
+                expect_io(&spawned.expect_err(&label), std::io::ErrorKind::NotFound, &label);
                 if !null {
                     assert_eq!(std::fs::read(&out).expect("read"), b"", "{label}: stdout");
                     assert_eq!(std::fs::read(&err).expect("read"), b"", "{label}: stderr");
@@ -769,7 +770,8 @@ fn a_failing_step_is_the_spawns_error_and_the_program_never_runs() {
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args(["/bin/sh".into(), "-c".into(), format!("touch {}", ran.display())])
         .current_dir(dir.path().join("missing"));
-    assert_not_found(cmd.spawn(), "a child that cannot enter its directory");
+    let what = "a child that cannot enter its directory";
+    expect_io(&cmd.spawn().expect_err(what), std::io::ErrorKind::NotFound, what);
     assert!(!ran.exists(), "the program ran although its step failed");
 }
 
@@ -781,13 +783,12 @@ fn an_exec_that_fails_is_the_spawns_error_with_its_errno() {
     std::fs::write(&denied, "#!/bin/sh\n").expect("write");
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     cmd.args([denied.as_os_str()]);
-    match cmd.spawn() {
-        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e:?}"),
-        other => panic!(
-            "a file that is not executable: expected EACCES, got {:?}",
-            other.map(|c| c.pid())
-        ),
-    }
+    let what = "a file that is not executable";
+    expect_io(
+        &cmd.spawn().expect_err(what),
+        std::io::ErrorKind::PermissionDenied,
+        what,
+    );
 }
 
 // The environment is `std`'s ---------------------------------------------------------------------
