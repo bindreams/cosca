@@ -1,7 +1,9 @@
 //! Windows: a creation-flag intent reaches the child through the sync and the async API.
 
 #[cfg(windows)]
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(all(windows, feature = "tokio"))]
+use std::net::TcpStream;
 #[cfg(windows)]
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
