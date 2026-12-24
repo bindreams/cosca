@@ -21,6 +21,7 @@ mod platform;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use platform::hold_kind;
+pub(super) use platform::keep_or_tear_down;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::warn_garbled;
 #[cfg(target_os = "macos")]

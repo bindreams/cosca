@@ -115,6 +115,32 @@ impl GroupUnkilled {
     }
 }
 
+/// macOS: how the attach names a child's tree ([`Prepared::tree_name`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeName {
+    /// A root with an fd marker, whatever its mode: by the marker and the root's identity, and for a
+    /// group's or a session's root by its pid too.
+    Marker,
+    /// A tree walk's root with no marker: by the root's identity.
+    Walk,
+    /// A group's or a session's root with no marker: by the root's pid.
+    Group,
+    /// The child has no tree of its own: a nested member, or an uncontained child.
+    NotItsOwn,
+}
+
+#[cfg(target_os = "macos")]
+impl TreeName {
+    /// Whether the attach cannot name the tree without the root's identity.
+    pub(crate) fn needs_identity(self) -> bool {
+        match self {
+            TreeName::Marker | TreeName::Walk => true,
+            TreeName::Group | TreeName::NotItsOwn => false,
+        }
+    }
+}
+
 impl Prepared {
     /// macOS: says at `warn`, once, that this spawn's marker could not be installed, if it could not. For
     /// the spawn to call with `spawn_lock` released and no child started.
@@ -143,6 +169,35 @@ impl Prepared {
         })
     }
 
+    /// macOS: the tree a failed spawn kills of the child `pid`, whose unique id is `unique`, before it ends
+    /// the child itself: the marker's holders if there is a marker, else a tree walk's root and its
+    /// descendants, by identity. `None` for any other child: a group has no exact kill, and a child that is no
+    /// root has no tree of its own. An elevation front is the caller's to leave out.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tree_to_kill(self, pid: u32, unique: u64) -> Option<Tree> {
+        use crate::containment::treewalk::Walker;
+
+        match self.tree_name() {
+            TreeName::Marker => self.marker_holders(),
+            TreeName::Walk => {
+                let root = crate::identity::ProcessId::from_parts(pid, unique);
+                Some(Tree::contained(Mechanism::Walk(Walker::new(root, self.kernel))))
+            }
+            TreeName::Group | TreeName::NotItsOwn => None,
+        }
+    }
+
+    /// macOS: how the attach names the child's tree.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tree_name(&self) -> TreeName {
+        match self.mode {
+            Some(_) if self.is_root && self.marker.is_some() => TreeName::Marker,
+            Some(ContainMode::TreeWalk) if self.is_root => TreeName::Walk,
+            Some(_) if self.is_root => TreeName::Group,
+            _ => TreeName::NotItsOwn,
+        }
+    }
+
     /// Linux: the cgroup leaf this spawn made, if it made one, for the spawn to record the child's
     /// placement report on.
     #[cfg(target_os = "linux")]
@@ -157,7 +212,7 @@ impl Prepared {
         self.cgroup_leaf.is_some() && self.mode.is_some_and(ContainMode::is_strict)
     }
 
-    /// End the placement verdict of a spawn that failed while the caller still holds its child:
+    /// Linux: ends the placement verdict of a spawn that failed while the caller still holds its child:
     /// take the verdict, as `attach` would, so the leaf answers only for the tree and
     /// never for the child the caller will reap. Nothing is taken without a leaf, or once the
     /// verdict is taken. A child the leaf does not hold is only logged: the leaf answers for the
@@ -166,12 +221,8 @@ impl Prepared {
     /// The verdict that says the program never ran comes back as the attach's own not-started
     /// failure ([`not_started_failure`]), so a failed spawn that finds the child's identity gone
     /// answers as the attach would have.
-    #[cfg(unix)]
-    pub(crate) fn settle_verdict(
-        &mut self,
-        #[cfg(target_os = "linux")] child: ChildHandle<'_>,
-    ) -> Option<AttachFailure> {
-        #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_verdict(&mut self, child: ChildHandle<'_>) -> Option<AttachFailure> {
         if let Some(leaf) = self.cgroup_leaf.as_mut().filter(|leaf| leaf.holds_verdict_to_take()) {
             if let Err(reason) = leaf.take_placement(child) {
                 let path = leaf.path().display().to_string();
@@ -937,6 +988,19 @@ impl Unkilled {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Unkilled {
+    /// What is left for a caller that ends the root right after the walk, and reports it if it cannot: the
+    /// members, and in place of a root the walk left, that the tree cannot be vouched for
+    /// ([`UnvouchedKind::RootSeenRunning`]).
+    pub(crate) fn beside_the_roots_end(self) -> Result<(), Error> {
+        let root = self
+            .root
+            .map(|_| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
+        Unkilled { root, ..self }.unsettled(false)
     }
 }
 
@@ -2226,54 +2290,46 @@ fn attach_tree(
         }
     }
 
-    // Non-Linux Unix: process group or session.
-    // For Session: setsid was called pre-spawn (not process_group(0)); the child
-    // is a session leader with pgid == pid. Teardown via killpg is identical —
-    // the group mechanism is reused since the pgroup == session leader's pid.
-    // For Strongest (= ProcessGroup on macOS): the child's process group step ran before exec.
-    #[cfg(all(unix, not(target_os = "linux")))]
+    // macOS. The identity is taken only where the tree's name needs it ([`TreeName::needs_identity`]).
+    #[cfg(target_os = "macos")]
     {
-        if prepared.mode.is_some() {
-            if prepared.is_root {
-                // macOS fd marker: installed for every contained root regardless of mode, so
-                // it takes priority over the mode-specific mechanism below — it is what
-                // survives setsid/reparenting/exec that the mode-specific mechanism does not.
-                #[cfg(target_os = "macos")]
-                if let Some(marker) = prepared.marker {
-                    let pgid = match prepared.mode {
-                        Some(ContainMode::TreeWalk) => None,
-                        _ => {
-                            debug_assert!(
-                                pid <= i32::MAX as u32,
-                                "pid {pid} exceeds i32::MAX; pgid cast would truncate"
-                            );
-                            Some(pid as i32)
-                        }
-                    };
-                    return Ok(Tree::contained(Mechanism::Marker(
-                        crate::containment::fdmarker::Marker::new(marker, id?, pgid),
-                    )));
-                }
-                // TreeWalk root: no process group; identity teardown.
-                if matches!(prepared.mode, Some(ContainMode::TreeWalk)) {
-                    return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
-                }
-                let raw_pid = pid;
-                debug_assert!(
-                    raw_pid <= i32::MAX as u32,
-                    "pid {raw_pid} exceeds i32::MAX; pgid cast would truncate"
-                );
-                let pgid = raw_pid as i32;
+        let raw_pgid = || {
+            debug_assert!(
+                pid <= i32::MAX as u32,
+                "pid {pid} exceeds i32::MAX; pgid cast would truncate"
+            );
+            pid as i32
+        };
+        match prepared.tree_name() {
+            // Installed for every contained root regardless of mode, so it takes priority over the
+            // mode-specific mechanism: it survives the setsid/reparenting/exec that one does not.
+            TreeName::Marker => {
+                let pgid = match prepared.mode {
+                    Some(ContainMode::TreeWalk) => None,
+                    _ => Some(raw_pgid()),
+                };
+                let marker = prepared.marker.expect("only a root with a marker is named by it");
+                return Ok(Tree::contained(Mechanism::Marker(
+                    crate::containment::fdmarker::Marker::new(marker, id?, pgid),
+                )));
+            }
+            // No process group; identity teardown.
+            TreeName::Walk => {
+                return Ok(Tree::contained(Mechanism::Walk(Walker::new(id?, prepared.kernel))));
+            }
+            // The child made itself the leader of its group or session before exec, so pgid == pid, and
+            // killpg tears either down.
+            TreeName::Group => {
                 let group = match prepared.mode {
-                    Some(ContainMode::Session) => Group::session(pgid, prepared.kernel),
-                    _ => Group::process_group(pgid, prepared.kernel),
+                    Some(ContainMode::Session) => Group::session(raw_pgid(), prepared.kernel),
+                    _ => Group::process_group(raw_pgid(), prepared.kernel),
                 };
                 return Ok(Tree::contained(Mechanism::Group(group)));
-            } else {
-                // Nested member: it joined the ancestor's process group (or the root's
-                // tree-walk) rather than creating its own, so it owns no teardown — the
-                // outermost root tears the whole tree down.
-                #[cfg(target_os = "macos")]
+            }
+            // Nested member: it joined the ancestor's process group (or the root's tree-walk) rather
+            // than creating its own, so it owns no teardown: the outermost root tears the whole tree
+            // down.
+            TreeName::NotItsOwn if prepared.mode.is_some() => {
                 if prepared.marker.is_some() {
                     log::warn!(
                         "fd marker: a nested spawn's prepare() unexpectedly produced a marker; \
@@ -2287,6 +2343,8 @@ fn attach_tree(
                 }
                 return Ok(Tree::delegated());
             }
+            // Uncontained: below.
+            TreeName::NotItsOwn => {}
         }
     }
 

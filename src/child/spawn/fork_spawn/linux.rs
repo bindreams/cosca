@@ -39,6 +39,8 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use super::{clone_child, died_before_exec, failed, may_have_started, not_started, tear_down_started, KIND_STEP};
+use crate::child::drop_teardown::Torn;
+use crate::child::owned::teardown::{Disposition, Reach};
 use crate::child::owned::OwnedChild;
 use crate::child::spawn::fork_exec::{CloneOptions, Handlers, Progress, SpawnError, Spawned, Status};
 use crate::child::spawn::hold::{self, Hold, PidfdEdge, HELD_LEN};
@@ -46,10 +48,14 @@ use crate::child::spawn::in_child::{InChild, Step};
 use crate::child::spawn::moved_channel::{await_move, GateReader, MoveOutcome};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::program::Program;
-use crate::child::spawn::{named, Diagnosis, SpawnFailure, SpawnLockGuard, Start};
+use crate::child::spawn::{
+    failure, held_teardown, kept_without_identity, named, owe_failed_kills, spawn_identity_error, Diagnosis,
+    SpawnFailure, SpawnLockGuard, Start,
+};
 use crate::containment::cgroup::{CgroupLeaf, PlacementReport};
+use crate::containment::{ChildHandle, Prepared};
 use crate::error::{io_context, Error};
-use crate::identity::{FailedCall, Kernel, SpawnKernel, ViewUnreadable};
+use crate::identity::{FailedCall, Kernel, ProcessId, Resolved, SpawnKernel, UnknownCause, ViewUnreadable};
 use crate::os_process::linux::fd_walk::{open_spawn_proc, MarkCall, WalkCall};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, ForkFn, NewChild};
 
@@ -489,4 +495,72 @@ pub(super) fn conclude(
         Verdict::Started => Ok(Started { pid, owned }),
         Verdict::NotStarted(cause) => Err(not_started(owned, cause, on_failure.policy)),
     }
+}
+
+/// What becomes of the child `pid`, in `owned`, whose identity check came to `check`, not to `Found`. A
+/// child the OS refused the check of is kept without an identity, and comes back with the check's error,
+/// which a containment that needs the identity fails the attach with. One another party reaped is torn
+/// down, its containment first.
+///
+/// `reach` is where the kill of a front's leaf goes. `held`: the child waits before its `execve`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the spawn knows of the child, as macOS's takes it, which takes its unique id too"
+)]
+pub(in crate::child::spawn) fn keep_or_tear_down(
+    owned: OwnedChild,
+    pid: u32,
+    mut prepared: Prepared,
+    check: (Resolved<ProcessId>, UnknownCause),
+    reach: Option<&dyn Reach>,
+    held: bool,
+    policy: SpawnPolicy,
+    why: &mut Diagnosis,
+) -> Result<(OwnedChild, Prepared, Error), SpawnFailure> {
+    let (outcome, cause) = check;
+    if matches!(outcome, Resolved::Unknown) {
+        return Ok((owned, prepared, kept_without_identity(pid, cause, why)));
+    }
+    // A vanish is not a refusal: the child was reaped by another party.
+    let handle = ChildHandle {
+        pid,
+        pidfd: owned.os_handle(),
+    };
+    // Settle the leaf's verdict before any kill, so the kill never races its reads.
+    let never_ran = prepared.settle_verdict(handle);
+    // A child the leaf's verdict says never ran its program (its hook ended it before
+    // `exec`) is the attach's not-started failure, whoever reaped it: its zombie is gone,
+    // but the verdict is not. So is a held child, never released.
+    if never_ran.is_some() || held {
+        let error = match never_ran {
+            Some(failure) => failure.cause,
+            None => spawn_identity_error(outcome, cause),
+        };
+        owe_failed_kills(prepared.tear_down_leaf().as_ref(), why);
+        let torn = held_teardown::tear_down_unexecuted(owned, None, policy, why);
+        return Err(failure::failed_attach(true, error, None, None, torn));
+    }
+    // The containment goes first, whoever reaped the root: the teardown below waits for a contained
+    // front that the leaf's kill reached, and says what became of it.
+    let failed_kills = prepared.tear_down(handle);
+    owe_failed_kills(failed_kills.as_ref(), why);
+    let error = spawn_identity_error(outcome, cause);
+    let how = held_teardown::HeldTeardown {
+        id: None,
+        reach,
+        disposition: Disposition::HandBack,
+        policy,
+    };
+    // A child the teardown could not end comes back in the error.
+    let (detail, torn) = held_teardown::tear_down_held(owned, how, why);
+    let Torn {
+        fate,
+        unreaped,
+        cleanup,
+    } = torn;
+    // The containment's kills came before the teardown's.
+    Err(SpawnFailure::started(error, fate, unreaped)
+        .with_detail(detail)
+        .with_cleanup(failed_kills)
+        .with_cleanup(cleanup))
 }

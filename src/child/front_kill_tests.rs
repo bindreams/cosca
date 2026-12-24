@@ -993,9 +993,9 @@ fn macos_a_front_whose_report_read_fails_is_left_and_noted() {
     assert_unadopted_front_noted(&err, &detail, id.pid());
 }
 
-/// macOS: a contained spawn whose check of the front's identity is refused (`Unknown`) cannot attach
-/// its marker, which needs the identity, so it fails the attach with the read's error and tears the
-/// front down as every front is: sent nothing, and looked at. The refusal is forced to last into that
+/// macOS: a tree-walk spawn whose check of the front's identity is refused (`Unknown`) fails with the
+/// read's error, as its containment needs the identity, and tears the front down as every front is:
+/// sent nothing, and looked at. The refusal is forced to last into that
 /// look too (a peek row of the spawn's kernel), which cannot say whether the front exited, so the
 /// front is handed back, its fate unknown, and the error says so. (An uncontained front is kept, with
 /// no identity.)
@@ -1005,7 +1005,10 @@ fn macos_a_contained_front_whose_identity_is_refused_is_handed_back_and_noted() 
     use crate::identity::{FakeKernel, HostKernel};
     let kernel = std::sync::Arc::new(FakeKernel::over(&HostKernel));
     let (err, detail, id, fate) = fail_a_front_spawn(
-        |cmd| _ = cmd.contain(),
+        |cmd| {
+            // A front is started with no marker.
+            cmd.contain_with(ContainMode::TreeWalk).suppress_fd_marker();
+        },
         || refuse_the_identity(&kernel),
         |cmd| crate::child::spawn::identity_macos_tests::spawn_over(cmd, std::sync::Arc::clone(&kernel)).map(drop),
     );

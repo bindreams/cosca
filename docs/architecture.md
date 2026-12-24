@@ -203,13 +203,17 @@ In order:
      macOS the identity and attach arms tear down through `held_teardown` as Linux's do (a refused
      kill, or a front still running, comes back as an `Unreaped`), and so does every failure of a
      start-suspended child in its box (`fork_spawn`'s `not_started` and `may_have_started`). One that
-     may have started its program first has its marker's holders killed, if it is a contained root
-     with an fd marker, and they are waited for once the child is reaped. On Windows `held_teardown::tear_down_failed_spawn`
+     may have started its program first has its tree killed, unless it is a group's or session's root
+     with no marker, and what was killed is waited for once the child is reaped; the same goes for a
+     child that fails its identity check (`fork_spawn`'s `swept_and_torn_down` for both).
+     `Prepared::tree_to_kill` chooses that tree: the marker's holders if there is a marker, else a walk
+     from the child's unique id for a tree walk's root. A front has no marker and is sent nothing.
+     On Windows `held_teardown::tear_down_failed_spawn`
      ends every failure of the std and raw spawns after their identity read; a refused kill comes back
      in the spawn's failure as an `Unreaped`, and so does a UAC child whose pid cannot be read (ended by the same
-     teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails no spawn,
-     a UAC launch's included: the child is kept with no identity, `id()` is `None`, and only a
-     containment that needs one fails the attach. A Windows spawn reads the identity of the handle
+     teardown and waited for: a `Child` has a pid). An identity read the OS refuses fails a spawn,
+     a UAC launch's included, only if its containment needs the identity; otherwise the child is kept
+     with none, and `id()` is `None`. A Windows spawn reads the identity of the handle
      its box holds, through the one `resolve_identity` and `Kernel::creation_token` (the UAC launch
      too, which a by-pid open could not read, as an elevated child's can be refused); that read
      finds the child or cannot say, so no Windows spawn fails on it. For a
