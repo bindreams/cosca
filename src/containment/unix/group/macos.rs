@@ -1,10 +1,10 @@
 //! The macOS half of a group's pass: the kernel's own listing of a group, and probes by number.
 
 use super::{
-    failed_listing, probed, resend_sigkill, root_check_before_send, second_look, unread, GroupState, Listing,
-    ListingFailure, Member, MemberOutcome, Pass, RootLook, RootPlace, SecondLook,
+    failed_listing, member_place, probed, resend_sigkill, root_check_before_send, unread, GroupState, Listing,
+    ListingFailure, Member, MemberOutcome, Pass, Place, RootLook,
 };
-use crate::containment::{unix, MemberName, Root};
+use crate::containment::{unix, Root};
 use crate::error::Error;
 use crate::identity::{Existence, Kernel, Liveness, RawPid};
 
@@ -71,14 +71,9 @@ impl Handle {
         Some(probed(pass, pid, unix::Sys::Process(target)))
     }
 
-    /// The process's group, then whether it runs.
-    pub(super) fn second_look(&self, pass: &Pass<'_>) -> SecondLook {
-        second_look(pass.kernel, self.0.id, pass.pgid)
-    }
-
-    /// The name that an outcome is recorded under.
-    pub(super) fn name(&self, _: &Pass<'_>, _: &MemberOutcome) -> Option<MemberName> {
-        Some(self.0.id.into())
+    /// Where the member is: its group, then whether it runs.
+    pub(super) fn place(&self, pass: &Pass<'_>) -> Place {
+        member_place(pass.kernel, self.0.id, pass.pgid)
     }
 }
 
@@ -140,14 +135,13 @@ pub(crate) fn members(kernel: &dyn Kernel, pgid: i32) -> Result<Listing, Listing
 
 /// [`root_place`] by the group of `root`'s pid, read with its identity in one call. Not `getpgid`, which answers
 /// `ESRCH` for a zombie on macOS.
-pub(super) fn root_group(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> RootPlace {
+pub(super) fn root_group(kernel: &dyn Kernel, pgid: i32, root: &dyn Root) -> Place {
     use crate::identity::{Candidate, GroupRead};
     let pid = root.pid();
     match crate::identity::group_member(kernel, Candidate::HolderOf(pid), pgid as RawPid) {
-        GroupRead::Member { id, .. } if id.is_alive_with(kernel) == Liveness::Dead => RootPlace::Exited,
-        GroupRead::Member { .. } => RootPlace::Inside,
-        GroupRead::Elsewhere => RootPlace::Elsewhere,
-        GroupRead::Gone => RootPlace::Exited,
-        GroupRead::Unknown(cause) => RootPlace::Unreadable(unread(pid, cause)),
+        GroupRead::Member { id, .. } => Place::of(Ok(true), || id.is_alive_with(kernel)),
+        GroupRead::Elsewhere => Place::Outside,
+        GroupRead::Gone => Place::Exited,
+        GroupRead::Unknown(cause) => Place::Unread(unread(pid, cause)),
     }
 }

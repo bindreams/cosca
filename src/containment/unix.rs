@@ -168,50 +168,78 @@ pub(crate) fn set_session(steps: &mut crate::child::spawn::in_child::InChild) {
     steps.session();
 }
 
-/// What a group's `SIGKILL` reached: the members its listing after the send found in the group, and
-/// the root.
+/// The record of one kill of a process group: what its `SIGKILL`s did.
+///
+/// The group is sent one `SIGKILL` in the whole kill, and each process of it at most one more by its identity, by
+/// whichever route finds it first: the group's listing after the send, or a macOS marker's walk or its holders. An entry
+/// is a send that was tried ([`group::send_once`]). A member listed with no identity (Linux) gets its send outside that
+/// rule: only a pass of its own finds it, and it is recorded where that send was delivered
+/// ([`record_sent`](Self::record_sent)).
 #[derive(Debug, Default)]
 pub(crate) struct KillReach {
-    /// What was found of each member, the root left out, in the order they were first reached: one entry per name,
-    /// whatever number of passes looked at it ([`MemberOutcome::update`]). A member listed with no identity (Linux)
-    /// has one only where its resend was delivered ([`group`]'s `Handle::name`).
-    outcomes: Vec<(MemberName, MemberOutcome)>,
+    /// What the group's own `SIGKILL` reached. `None`: it was not made.
+    group: Option<Reach>,
+    /// The entry of each member, the root left out, in the order they were first met. `None`: it was found outside the
+    /// tree.
+    outcomes: Vec<(MemberName, Option<MemberOutcome>)>,
     /// Where in `outcomes` each name is.
     places: std::collections::HashMap<MemberName, usize>,
-    /// The root's pid, and what was found of it: one entry too, whatever number of passes looked at it. Apart
-    /// from `outcomes`: its owner waits for it, not the kill's wait. `None`: outside the group, or not looked at.
+    /// The root's pid and its entry. Apart from `outcomes`: its owner waits for it, not the kill's wait. `None`:
+    /// outside the group, or not looked at.
     pub(crate) root: Option<(RawPid, MemberOutcome)>,
 }
 
 impl KillReach {
-    /// Takes in what one pass, or one send, found of the member `name`.
-    pub(crate) fn record(&mut self, name: MemberName, outcome: MemberOutcome) {
+    /// Sends the member `name` its one `SIGKILL` by identity with `send`, if its entry allows, and gives what the kill
+    /// knows of it then ([`group::send_once`]).
+    pub(crate) fn send_to(
+        &mut self,
+        name: MemberName,
+        exited: impl FnOnce() -> bool,
+        send: impl FnOnce() -> Option<MemberOutcome>,
+    ) -> Option<MemberOutcome> {
+        group::send_once(self.entry(name), name.pid(), exited, send)
+    }
+
+    /// [`send_to`](Self::send_to) for the root, whose pid is `pid`.
+    pub(crate) fn send_to_root(
+        &mut self,
+        pid: RawPid,
+        exited: impl FnOnce() -> bool,
+        send: impl FnOnce() -> Option<MemberOutcome>,
+    ) -> Option<MemberOutcome> {
+        let mut entry = self.root.take().map(|(_, outcome)| outcome);
+        let found = group::send_once(&mut entry, pid, exited, send);
+        self.root = entry.map(|outcome| (pid, outcome));
+        found
+    }
+
+    /// Records the `SIGKILL` delivered to a member that was listed with no identity, by the name its wait finds it by.
+    #[cfg(target_os = "linux")]
+    fn record_sent(&mut self, name: MemberName) {
+        *self.entry(name) = Some(MemberOutcome::Delivered);
+    }
+
+    fn entry(&mut self, name: MemberName) -> &mut Option<MemberOutcome> {
         let place = *self.places.entry(name).or_insert(self.outcomes.len());
-        match self.outcomes.get_mut(place) {
-            Some((_, found)) => found.update(name.pid(), outcome),
-            None => self.outcomes.push((name, outcome)),
+        if place == self.outcomes.len() {
+            self.outcomes.push((name, None));
         }
+        &mut self.outcomes[place].1
     }
 
     /// The members whose `SIGKILL` was delivered or found their exit begun: the kill's wait waits for them. Not a member
     /// that was already gone.
     pub(crate) fn members(&self) -> Vec<MemberName> {
-        let delivered = |(name, outcome): &(MemberName, MemberOutcome)| {
-            matches!(outcome, MemberOutcome::Delivered).then_some(*name)
+        let delivered = |(name, outcome): &(MemberName, Option<MemberOutcome>)| {
+            matches!(outcome, Some(MemberOutcome::Delivered)).then_some(*name)
         };
         self.outcomes.iter().filter_map(delivered).collect()
     }
 
-    /// Takes in what one look at the root `pid`, or one send to it, found.
-    pub(crate) fn record_root(&mut self, pid: RawPid, outcome: MemberOutcome) {
-        match &mut self.root {
-            Some((_, found)) => found.update(pid, outcome),
-            None => self.root = Some((pid, outcome)),
-        }
-    }
-
     /// The [`TreeKill`] of the mechanism's `outcome`, which says nothing of the root: what the kill left of the
-    /// root joins the call's error here alone. A refusal goes before any other failure.
+    /// root joins the call's error here alone, or, of a kill that skipped what the root's number names, the error of
+    /// its holders' sweep, which found the root. A refusal goes before any other failure.
     pub(crate) fn tree_kill(self, outcome: TreeKillOutcome, kernel: &dyn Kernel) -> TreeKill<'_> {
         let members = self.members();
         let (reach, root_left) = match self.root {
@@ -221,7 +249,7 @@ impl KillReach {
                 RootReach::NotReached,
                 Some(Error::of_member(pid, "refused the signal", cause, false)),
             ),
-            Some((pid, MemberOutcome::NotAssessed(cause))) => (
+            Some((pid, MemberOutcome::NotAssessed(cause) | MemberOutcome::NotTried(cause))) => (
                 RootReach::Unknown,
                 Some(Error::of_member(pid, "could not be assessed", cause, true)),
             ),
@@ -229,12 +257,13 @@ impl KillReach {
         let outcome = match outcome {
             TreeKillOutcome::Ran(ran) => {
                 let unkilled = ran.err().into_iter().flat_map(|unkilled| unkilled.members);
-                let mut left: Vec<Error> = unkilled.map(|member| member.error).chain(root_left).collect();
-                left.sort_by_key(|error| !matches!(error, Error::Containment { .. }));
-                let mut left = left.into_iter();
-                TreeKillOutcome::Ran(left.next().map_or(Ok(()), |first| {
-                    Err(Unkilled::from(first.with_peers(left.map(Arc::new))))
-                }))
+                let left = refusal_first(unkilled.map(|member| member.error).chain(root_left));
+                TreeKillOutcome::Ran(left.map_or(Ok(()), |error| Err(Unkilled::from(error))))
+            }
+            TreeKillOutcome::Skipped(mut skip) if skip.holders.is_some() => {
+                let swept = skip.holders.take().and_then(Result::err);
+                skip.holders = Some(refusal_first(swept.into_iter().chain(root_left)).map_or(Ok(()), Err));
+                TreeKillOutcome::Skipped(skip)
             }
             unsent => {
                 debug_assert!(root_left.is_none(), "a kill not made left an error of its root");
@@ -245,6 +274,15 @@ impl KillReach {
     }
 }
 
+/// The failures of one kill as one error: the first refusal, or the first failure, with the others as its peers.
+fn refusal_first(failures: impl Iterator<Item = Error>) -> Option<Error> {
+    let mut left: Vec<Error> = failures.collect();
+    left.sort_by_key(|error| !matches!(error, Error::Containment { .. }));
+    let mut left = left.into_iter();
+    let first = left.next()?;
+    Some(first.with_peers(left.map(Arc::new)))
+}
+
 /// Hard-kill the whole process group, then confirm the group actually came
 /// down. See [`signal_group`]. `Ok(())` means every member the ONE listing pass saw was
 /// either reached or already gone — not an atomic, ongoing guarantee: a member that forks a
@@ -253,11 +291,16 @@ impl KillReach {
 /// verdict. A cgroup (Linux cgroup v2, `cgroup.kill`) is fork-proof where this
 /// mechanism structurally cannot be; prefer it when that atomicity matters.
 ///
-/// `killed` gets what the kill reached ([`KillReach`]).
+/// `killed` is the kill's record ([`KillReach`]). A later pass of a kill that has sent the group its `SIGKILL` lists the
+/// group again, and sends by identity to each member that the record allows.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn kill_group(pgid: i32, root: Option<&dyn Root>, killed: &mut KillReach) -> Result<(), Error> {
-    kill_group_checked(&crate::identity::HostKernel, pgid, root, killed)
-        .unwrap_or_else(|why| Err(unchecked(pgid, Signal::SIGKILL, &why)))
+pub(crate) fn kill_group(
+    kernel: &dyn Kernel,
+    pgid: i32,
+    root: Option<&dyn Root>,
+    killed: &mut KillReach,
+) -> Result<(), Error> {
+    kill_group_checked(kernel, pgid, root, killed).unwrap_or_else(|why| Err(unchecked(pgid, Signal::SIGKILL, &why)))
 }
 
 /// [`kill_group`], with the root's check that stopped the send as the outer `Err`: nothing was sent.
@@ -268,7 +311,7 @@ fn kill_group_checked(
     killed: &mut KillReach,
 ) -> Result<Result<(), Error>, NotItsGroup> {
     #[cfg(test)]
-    if let Some(outcome) = fault::intercept_kill_group(pgid) {
+    if let Some(outcome) = fault::intercept_kill_group(pgid, &mut killed.group) {
         return Ok(outcome);
     }
     signal_group(kernel, pgid, Signal::SIGKILL, root, killed).map(SendAnswer::into_tree_result)
@@ -365,7 +408,7 @@ pub(crate) mod fault {
         GROUP_PROBE_ERRNO.with(Cell::get)
     }
 
-    /// From now on `kill_group` on THIS thread records its group and sends nothing. Only that `killpg` is
+    /// From now on `kill_group` on THIS thread records its group, once per kill, and sends nothing. Only that `killpg` is
     /// stopped, not a `term_group`, a send by pid or a walk.
     pub(crate) fn record_kill_group() -> KillGroupRecorder {
         KILLED.with(|k| *k.borrow_mut() = Some(Vec::new()));
@@ -415,15 +458,10 @@ pub(crate) mod fault {
             KILLED.with(|k| k.borrow().clone().expect("the recorder is live"))
         }
 
-        /// Asserts `pgid` was killed, and nothing else was. More than once is fine: a macOS fd
-        /// marker's sweep re-sends `killpg` on a later pass while a holder still confirms the group.
+        /// Asserts `pgid` was killed once, and nothing else was.
         #[track_caller]
         pub(crate) fn assert_killed_only(&self, pgid: i32) {
-            let killed = self.killed();
-            assert!(
-                !killed.is_empty() && killed.iter().all(|g| *g == pgid),
-                "expected only killpg({pgid}), at least once, got {killed:?}"
-            );
+            assert_eq!(self.killed(), [pgid]);
         }
     }
 
@@ -435,11 +473,20 @@ pub(crate) mod fault {
         }
     }
 
-    pub(super) fn intercept_kill_group(pgid: i32) -> Option<Result<(), crate::error::Error>> {
-        let recorded = KILLED.with(|k| k.borrow_mut().as_mut().map(|killed| killed.push(pgid)).is_some());
-        if !recorded {
-            return None;
-        }
+    /// Answers in place of a kill of the group `pgid` whose record says that `group` was sent, and records the send of
+    /// a kill that has made none.
+    pub(super) fn intercept_kill_group(
+        pgid: i32,
+        group: &mut Option<super::Reach>,
+    ) -> Option<Result<(), crate::error::Error>> {
+        KILLED.with(|k| {
+            let mut recorder = k.borrow_mut();
+            let killed = recorder.as_mut()?;
+            if group.replace(super::Reach::Group).is_none() {
+                killed.push(pgid);
+            }
+            Some(())
+        })?;
         #[cfg(target_os = "macos")]
         if FAIL.with(|f| f.get()) {
             return Some(Err(crate::error::Error::Unassessable {
@@ -583,6 +630,9 @@ pub(crate) fn term_group_tree(pgid: i32, root: Option<&dyn Root>, how: TreeStop)
 /// member, or the kernel refused it whole and the leader's fallback found nobody). Never
 /// [`RootExited`](SendAnswer::RootExited): a group's send looks at no walk.
 ///
+/// A `SIGKILL` is sent once per kill: where `killed` says that it was, the group is only listed, after the root's check,
+/// since the listing names the group by the same number.
+///
 /// **The `pgid` guard lives HERE, before any signal is sent — not only in `group::state`.**
 /// A `pgid` of `0` signals the CALLER's own process group (per POSIX); a negative one risks
 /// the broadcast/double-negation hazard this file's Background measures. A check placed after
@@ -611,10 +661,20 @@ fn signal_group(
         ));
     }
     let before = group::caller_session(signal);
-    let sent = send_to_group(pgid, Some(signal), root)?;
+    let sent = match killed.group {
+        Some(reach) => {
+            check_number(root)?;
+            Ok(reach)
+        }
+        None => send_to_group(pgid, Some(signal), root)?.map(|()| Reach::Group),
+    };
+    if signal == Signal::SIGKILL {
+        // Tried, whatever it answered.
+        killed.group = Some(sent.unwrap_or(Reach::Nobody));
+    }
     // A `SIGKILL` member's resend is not counted: it is the kill's check, and a kill's answer is not read for it.
     let reach = match sent {
-        Ok(()) => Reach::Group,
+        Ok(reach) => reach,
         // NOT trusted as "definitely empty": Linux's __kill_pgrp_info returns the LAST
         // per-member error once none succeed, so ESRCH can mean "empty" or "a departed member
         // processed after a live refuser" indistinguishably. `group::state` below re-lists and
