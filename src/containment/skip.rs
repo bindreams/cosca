@@ -482,7 +482,8 @@ mod call {
         ) -> (Settled<Result<(), Error>>, SkippedKill) {
             let swept = skip.holders.is_some();
             let went = SkipCall::went(signal, &skip.holders, skip.no_holder_reached, &root);
-            let (settled, over_killed) = SkipCall::settle_skip(tree, signal, skip.holders.take());
+            let root_ended = matches!(root, Some(Ok(_)));
+            let (settled, over_killed) = SkipCall::settle_skip(tree, signal, skip.holders.take(), root_ended);
             let skipped = SkippedKill {
                 skip,
                 swept,
@@ -574,7 +575,8 @@ mod call {
         }
 
         /// The one settlement of a skip of a call sending `signal`, whatever its kind; `holders` is the
-        /// sweep by identity of the marker holders. `Kill` settles as a drop does: the error holds every
+        /// sweep by identity of the marker holders, and `root_ended` is for a `Kill`: the root's own kill reached it,
+        /// or found it ended or gone. `Kill` settles as a drop does: the error holds every
         /// member the tree is left with (a failed holders' sweep, a member an earlier kill refused), and
         /// the members killed again by identity come back with it. `Graceful` settles nothing and answers
         /// the holders' sweep. The `bool`: the tree was already killed when settled, read under the
@@ -583,10 +585,12 @@ mod call {
             tree: &Tree,
             signal: Sig,
             holders: Option<Result<(), Error>>,
+            root_ended: bool,
         ) -> (Settled<Result<(), Error>>, bool) {
             match signal {
                 Sig::Kill => {
-                    let Settled { answer, killed_again } = tree.settle(TreeKillOutcome::SkippedHolders(holders));
+                    let report = KillReport::from(TreeKillOutcome::SkippedHolders(holders)).root_ended(root_ended);
+                    let Settled { answer, killed_again } = tree.settle(report);
                     let over_killed = matches!(answer, Ok(SettleOutcome::Skipped { over_killed: true }));
                     (
                         Settled {
@@ -754,7 +758,7 @@ mod call {
             let Settled {
                 answer: settled,
                 killed_again,
-            } = tree.settle_for_kill_tree(kill, false, Keeping::Nothing);
+            } = tree.settle_for_kill_tree(kill, Keeping::Nothing);
             let name = self.signal;
             // The warn says each failure in full; the returned `Unassessable` says only that it
             // failed, for the failure is a peer of the answer.

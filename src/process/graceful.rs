@@ -191,7 +191,8 @@ impl Process {
         let answer = match call {
             Some(Settling { tree, walks, .. }) => {
                 // A foreign handle has no retry of its own to keep anything for.
-                let settled = tree.settle_for_kill_tree(report.in_call(Some(walks)), landed, Keeping::Nothing);
+                let report = report.in_call(Some(walks)).root_ended(landed);
+                let settled = tree.settle_for_kill_tree(report, Keeping::Nothing);
                 wait.reaching(settled.killed_again);
                 settled.answer
             }

@@ -278,10 +278,13 @@ impl Tree {
             }
             _ => None,
         };
-        // A kill the root's handle delivered is the handle's to record.
+        // A kill the root's handle delivered is the handle's to record. One that found the root gone is recorded
+        // by nobody: the root was seen gone, which does not make this handle's wait for it certain to end.
         if landed || matches!(root_kill, Some((_, Ok(crate::signal::Sent::Exited)))) {
             self.killed.record_root_ended();
         }
+        // Every answer of the root's own kill but an error shows that the root does not run.
+        let report = report.root_ended(landed || matches!(root_kill, Some((_, Ok(_)))));
         let root_killed = matches!(root_kill, Some((_, Ok(crate::signal::Sent::Delivered))));
         #[cfg(unix)]
         let mut skipped = None;
@@ -306,7 +309,7 @@ impl Tree {
                     Some(Error::MemberNotKilled { pid, source })
                 });
                 self.killed
-                    .settle_for_kill_tree(self.named_by(), report, landed, keeping, root_left)
+                    .settle_for_kill_tree(self.named_by(), report, keeping, root_left)
             }
         };
         let unwalked = (unwalked && keeping == Keeping::Nothing).then(|| UnwalkedKill {
@@ -572,11 +575,11 @@ impl Tree {
         }
     }
 
-    /// What a tree kill's `outcome` comes to once the root's own handle has had its say
+    /// What a tree kill's `report` comes to once the root's own handle has had its say
     /// ([`TreeKilled::settle`]).
     #[cfg_attr(not(unix), allow(dead_code, reason = "only a Unix cleanup reads the answer itself"))]
-    pub(crate) fn settle(&self, outcome: impl Into<TreeKillOutcome>) -> Settled {
-        self.killed.settle(self.named_by(), outcome)
+    pub(crate) fn settle(&self, report: impl Into<KillReport>) -> Settled {
+        self.killed.settle(self.named_by(), report)
     }
 
     /// [`TreeKilled::settle_for_kill_tree`], for a kill this tree's own [`kill`](Self::kill) did not make: a
@@ -584,11 +587,9 @@ impl Tree {
     pub(crate) fn settle_for_kill_tree(
         &self,
         report: impl Into<KillReport>,
-        root_ended: bool,
         keeping: Keeping,
     ) -> Settled<Result<(), Error>> {
-        self.killed
-            .settle_for_kill_tree(self.named_by(), report, root_ended, keeping, None)
+        self.killed.settle_for_kill_tree(self.named_by(), report, keeping, None)
     }
 }
 

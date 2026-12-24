@@ -1237,13 +1237,16 @@ pub(crate) enum Keeping {
 
 /// What a tree kill did, for its settlement. Only
 /// [`TreeKill::handling`](crate::containment::TreeKill::handling) states what a kill handled, so a report made
-/// of an outcome alone is of a kill that made no walk.
+/// of an outcome alone is of a kill that made no walk, and that knows nothing of the root.
 #[derive(Debug)]
 pub(crate) struct KillReport {
     pub(crate) outcome: TreeKillOutcome,
     /// The members the kill's own walk tried to kill, by identity: each was killed, had exited, was gone or
     /// refused. The settlement tries none of them again.
     handled: Vec<crate::identity::ProcessId>,
+    /// The root does not run: this kill reached it, or its own kill found it ended or gone. A root that the
+    /// walk left is then not left.
+    root_ended: bool,
 }
 
 impl From<TreeKillOutcome> for KillReport {
@@ -1251,6 +1254,7 @@ impl From<TreeKillOutcome> for KillReport {
         KillReport {
             outcome,
             handled: Vec::new(),
+            root_ended: false,
         }
     }
 }
@@ -1262,6 +1266,11 @@ impl KillReport {
             handled: members,
             ..self
         }
+    }
+
+    /// This report, of a kill that knows whether the root does not run.
+    pub(crate) fn root_ended(self, root_ended: bool) -> KillReport {
+        KillReport { root_ended, ..self }
     }
 
     /// This report for the sweep of the call `call` ([`TreeKillOutcome::in_call`]).
@@ -1440,12 +1449,12 @@ fn with_root_left(answer: Result<(), Error>, root: Error) -> Error {
 }
 
 impl TreeKilled {
-    /// What a tree kill's `outcome` comes to once the root's own handle has had its say: the only place
+    /// What a tree kill's `report` comes to once the root's own handle has had its say: the only place
     /// that writes the state. The mechanism decides what a kill left held
     /// ([`Contains::kill_left`](crate::containment::Contains::kill_left)); the settlement records it.
     /// `mechanism`: what names the tree, `None` for a tree that is none or delegated, which holds
-    /// nothing. A root the walk left is left: a caller that knows the root ended settles through
-    /// [`settle_for_kill_tree`](Self::settle_for_kill_tree). `Ok` when nothing is left, else the error that
+    /// nothing. A root the walk left is left, unless the report says that it ended
+    /// ([`KillReport::root_ended`]). `Ok` when nothing is left, else the error that
     /// holds every member left ([`Unkilled::unsettled`]).
     ///
     /// It decides under the one lock of the state, by it and the outcome, and leaves the state
@@ -1480,31 +1489,24 @@ impl TreeKilled {
     ///
     /// For a skip, which is made before any walk: its kill handled no held member.
     #[cfg_attr(windows, allow(dead_code, reason = "only a Unix skip settles alone"))]
-    pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, outcome: impl Into<TreeKillOutcome>) -> Settled {
-        self.settle_with_root(mechanism, KillReport::from(outcome.into()), false, None)
+    pub(crate) fn settle(&self, mechanism: Option<&Mechanism>, report: impl Into<KillReport>) -> Settled {
+        self.settle_with_root(mechanism, report.into(), None)
     }
 
     /// [`settle`](Self::settle) of a kill that may have walked. A held member the kill handled, by its
     /// identity ([`KillReport`]), is settled by that kill: the settlement does not try it again.
-    ///
-    /// `root_ended`: the root is not running (killed, or already dead), so a
-    /// root the walk left is not left. A `Child`'s `kill_tree` reads it from the tree's own kill
-    /// ([`Tree::kill`](crate::containment::Tree::kill)), whose mechanism reached the root, and a foreign
-    /// `Process`'s sweep from its walk.
     ///
     /// `root_left`: the root's own kill through its handle, which a walk that
     /// found no root ([`TreeKillOutcome::NoRoot`]) or was not made ([`TreeKillOutcome::Unwalked`]) made,
     /// failed with this error, so the root may run. It is something left running: the tree is not vouched
     /// for, even where the call's own walk listed it, and the answer names the root beside what the walk
     /// came to.
-    fn settle_with_root(
-        &self,
-        mechanism: Option<&Mechanism>,
-        report: KillReport,
-        root_ended: bool,
-        root_left: Option<Error>,
-    ) -> Settled {
-        let KillReport { outcome, handled } = report;
+    fn settle_with_root(&self, mechanism: Option<&Mechanism>, report: KillReport, root_left: Option<Error>) -> Settled {
+        let KillReport {
+            outcome,
+            handled,
+            root_ended,
+        } = report;
         debug_assert!(
             root_left.is_none() || matches!(outcome, TreeKillOutcome::NoRoot(..) | TreeKillOutcome::Unwalked(_)),
             "only a walk with no root, or one not made, kills the root through its handle"
@@ -1530,8 +1532,9 @@ impl TreeKilled {
                 .iter()
                 .any(|list| list.call == *call && list.names_all(handled.iter().copied()))
         });
-        // Read before the held members are killed: a root that ends only later may have outlived them.
-        let root_known_ended = gone_root || self.root_ended();
+        // The walk found the root gone, this kill's answer says it ended, or an earlier kill's record does. Read
+        // before the held members are killed: a root that ends only later may have outlived them.
+        let root_known_ended = gone_root || root_ended || self.root_ended();
         let ran = matches!(
             outcome,
             TreeKillOutcome::Ran(_) | TreeKillOutcome::Answered(_) | TreeKillOutcome::ExitUnread(_)
@@ -1646,13 +1649,12 @@ impl TreeKilled {
     /// stay for the retry, which walks from the running root. The answer is its own error beside every
     /// held member an earlier kill refused and that may still run
     /// ([`refused_still`](crate::containment::treewalk::refused_still)), as a settlement would report
-    /// it. Every other outcome is settled whatever `keeping` says. `root_ended` and `root_left`: as for
+    /// it. Every other outcome is settled whatever `keeping` says. `root_left`: as for
     /// [`settle_with_root`](Self::settle_with_root).
     pub(crate) fn settle_for_kill_tree(
         &self,
         mechanism: Option<&Mechanism>,
         report: impl Into<KillReport>,
-        root_ended: bool,
         keeping: Keeping,
         root_left: Option<Error>,
     ) -> Settled<Result<(), Error>> {
@@ -1661,6 +1663,7 @@ impl TreeKilled {
                 KillReport {
                     outcome: TreeKillOutcome::Unwalked(error),
                     handled,
+                    ..
                 },
                 Keeping::ForWalkFromRunningRoot,
             ) => {
@@ -1693,7 +1696,7 @@ impl TreeKilled {
                 )
             }
             (report, _) => self
-                .settle_with_root(mechanism, report, root_ended, root_left)
+                .settle_with_root(mechanism, report, root_left)
                 .map(|answer| answer.map(drop)),
         }
     }

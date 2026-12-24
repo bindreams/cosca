@@ -346,6 +346,84 @@ fn a_skip_that_kills_the_root_alone_records_the_root_ended_when_its_kill_was_del
     }
 }
 
+/// A kill that made no walk ends a member that a graceful shutdown listed, and kills the root through its handle.
+/// Every answer of that send but an error shows that the root does not run, one that finds it gone included, so the
+/// shutdown's sweep still stands on its list. After an error the root may run, and start others.
+///
+/// Mutant, for each kill: a root found gone is not taken to have ended.
+#[skuld::test]
+fn a_kill_that_made_no_walk_keeps_a_calls_list_unless_the_roots_own_kill_failed() {
+    use crate::containment::treewalk::{Sighting, WalkToken};
+    use crate::containment::{Call, KillTree};
+    use crate::identity::{Key, ProcessId};
+    use crate::os_process::fake::SignalAnswer;
+
+    type Outcome = fn() -> TreeKillOutcome;
+    let kills: &[(&str, Outcome)] = &[
+        ("a walk not made", || {
+            TreeKillOutcome::Unwalked(Error::Unassessable {
+                detail: "the process table could not be read".into(),
+                source: None,
+            })
+        }),
+        #[cfg(unix)]
+        ("a skip that leaves the root to its handle", || {
+            use crate::containment::{Refusal, Skip, Why};
+            TreeKillOutcome::Skipped(Skip {
+                action: format!("signal its process group (pgid {ABSENT_PID})"),
+                why: Why::MayNameAnother(Refusal::Unpinned(ABSENT_PID), None),
+                root_alone: true,
+                no_holder_reached: false,
+                holders: None,
+            })
+        }),
+    ];
+    let member = ProcessId::from_parts_for_test(8, Key::for_test(1));
+    let mut wrong = Vec::new();
+    for (kill, outcome) in kills {
+        let answers: [(&str, SignalAnswer, bool); 4] = [
+            ("delivered", Ok(Sent::Delivered), true),
+            ("exit begun", Ok(Sent::Exited), true),
+            ("gone", Ok(Sent::Gone), true),
+            ("refused", Err(std::io::Error::other("refused")), false),
+        ];
+        for (answer, sent, stands) in answers {
+            let root = root_looking([]).signals([sent, Ok(Sent::Gone)]);
+            let (fake, _) = FakeContains::new(Containment::TreeWalk, false);
+            let child = child_with(
+                &root,
+                fake.answering_kills([outcome(), TreeKillOutcome::NoRoot(ABSENT_PID, None)])
+                    .killing_again([member]),
+            );
+            let shutdown = WalkToken::new();
+            let listing = crate::test_child::over_fake::whole_listing(vec![member]);
+            child.tree.hold_walked(Sighting::Listing(listing), Some(&shutdown));
+            let handle = child.proc.hold(child.pid());
+            let kill_of = |walk| {
+                let walk_follows = &|| false;
+                let killed = child
+                    .tree
+                    .kill(Some(&handle), Call { walk, walk_follows }, KillTree::SendOnly);
+                killed.answer
+            };
+
+            _ = kill_of(None);
+            let swept = kill_of(Some(&shutdown));
+
+            assert_eq!(root.signal_calls(), [Sig::Kill, Sig::Kill], "{kill}, {answer}");
+            let as_stated = match &swept {
+                Ok(()) => stands,
+                Err(Error::Unassessable { .. }) => !stands,
+                Err(_) => false,
+            };
+            if !as_stated {
+                wrong.push((*kill, answer, swept));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// `kill_tree` over an elevation front the rule found exited, whose root kill the OS refuses (a root-owned
 /// zombie keeps its credentials), as `outcome` sends the kill to the root alone. The refusal is the exit's
 /// own: the root's record is written, and `kill_tree` does not look for the exit again, for the refusal or to wait.

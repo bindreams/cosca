@@ -200,6 +200,60 @@ fn graceful_shutdown_tree_answers_the_roots_status_after_another_kill_ended_the_
     }
 }
 
+/// The same, with a kill whose walk could not be made: it ends the members the shutdown's own walk listed, and
+/// the root has exited, so the shutdown answers the root's status. Whether a `wait` collected the exit before the
+/// kill makes no difference.
+///
+/// Mutant: a root whose own kill finds it gone is not known to have ended, and the members the kill ended take
+/// the shutdown's list out.
+#[skuld::test]
+fn graceful_shutdown_tree_answers_the_roots_status_after_a_kill_that_made_no_walk_ended_the_members() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut refused = Vec::new();
+    for waited in [false, true] {
+        let row = format!("the exit collected before the kill: {waited}");
+        let kernel = Arc::new(FakeKernel::over(&HostKernel));
+        let (child, stdin, survivors) = survivor_tree_over(&kernel);
+        let child = Rc::new(child);
+        let killed = Rc::new(RefCell::new(None));
+        let hook = crate::graceful_hooks::at(crate::graceful_hooks::HookPoint::AfterTerminate, {
+            let (child, killed, kernel) = (Rc::clone(&child), Rc::clone(&killed), Arc::clone(&kernel));
+            move || {
+                wait_until_zombie(child.pid());
+                if waited {
+                    assert_sigtermed(child.wait().expect("the root has exited"));
+                }
+                kernel.state_pids(Err(libc::EIO));
+                *killed.borrow_mut() = Some(child.kill_tree());
+                // The shutdown's own sweep can walk again.
+                kernel.state_pids(Ok(&[child.pid()]));
+            }
+        });
+
+        let status = child.graceful_shutdown_tree(Duration::from_secs(30));
+
+        drop(hook);
+        let killed = killed.take().expect("the hook ran");
+        assert_no_walk_was_made(&killed.expect_err("no walk was made"));
+        for survivor in &survivors {
+            assert_eq!(survivor.is_alive(), Liveness::Dead, "{row}: {survivor:?} is killed");
+        }
+        let child = Rc::into_inner(child).expect("the hook let go of the child");
+        let warns = drop_warns(child);
+        match status {
+            Ok(status) => {
+                assert_sigtermed(status);
+                assert_eq!(warns, Vec::<String>::new(), "{row}");
+            }
+            Err(left) => refused.push((row, left)),
+        }
+        drop(stdin);
+    }
+    assert!(refused.is_empty(), "the shutdown listed the tree: {refused:?}");
+}
+
 /// A stop action that sends `SIGTERM` twice, the second time to a root that has exited: the first send's
 /// walk listed the tree while the root ran, so the call kills the members and answers the root's status.
 ///
