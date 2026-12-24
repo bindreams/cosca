@@ -918,7 +918,9 @@ fn leave_child_without_id(pid: u32, error: Error, left: Unidentified, policy: Sp
 /// macOS: what [`sweep_tree`] did.
 #[cfg(target_os = "macos")]
 struct TreeSweep<R> {
-    /// The kill's answer, which never names a walk's root as left.
+    /// The kill's answer. It never names a walk's root as left: one whose kill failed, with every other
+    /// member killed, is an [`Error::Unassessable`] for what the root may have forked since the walk listed
+    /// its tree.
     answer: Result<(), Error>,
     /// The wait's, for the members it killed.
     waited: Result<(), Error>,
@@ -943,17 +945,25 @@ fn sweep_tree<R>(
     policy: SpawnPolicy,
     between: impl FnOnce() -> R,
 ) -> TreeSweep<R> {
+    use crate::containment::dispatch::{TreeKillOutcome, UnvouchedKind};
+
     let (report, wait) = tree.kill_unsettled(None).split();
     debug_assert!(
-        !matches!(
-            report.outcome,
-            crate::containment::dispatch::TreeKillOutcome::Skipped(_)
-        ),
+        !matches!(report.outcome, TreeKillOutcome::Skipped(_)),
         "a kill given no root skips none"
     );
-    // `true` leaves out a walk's root whose kill failed: the caller's teardown of the child ends the root, or
-    // reports why it could not.
-    let answer = report.outcome.into_result().or_else(|left| left.unsettled(true));
+    let answer = report.outcome.into_result().or_else(|left| {
+        let root_left = left.root.is_some();
+        // `true` leaves out the root: the caller's teardown of the child ends it, or reports why it could not.
+        left.unsettled(true)?;
+        if root_left {
+            return Err(Error::Unassessable {
+                detail: UnvouchedKind::RootSeenRunning.unvouched_text(),
+                source: None,
+            });
+        }
+        Ok(())
+    });
     // Before `between`, which may reap the child.
     let among = wait.members().iter().any(|id| id.pid() == pid);
     let between = between();

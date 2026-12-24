@@ -1267,15 +1267,16 @@ fn a_tree_walk_root_with_no_marker_whose_identity_is_refused_is_reaped() {
 }
 
 /// The walk's own kill of the root is refused, and the box's, right after it, is not: the root is reaped, so the
-/// error does not also name it as not killed. The walk still kills the grandchild.
+/// error does not name it as not killed. The root ran on after the walk had listed its tree, so the one failure of
+/// the `cleanup` says that what it forked since was not looked for. The walk still kills the grandchild.
 ///
 /// The walk opens the root by one read of its unique id, which the test refuses. The reads before it are two
 /// for each look at the root: its row of the process table, the proof that it holds its pid, that proof again
 /// for its one child, and its exit flag.
 ///
-/// Mutant: the walk's root is settled as not ended.
+/// Mutants: the walk's root is settled as not ended; the root the walk left is not told of.
 #[skuld::test]
-fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_is_not_named_as_left() {
+fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_leaves_its_tree_unvouched() {
     use crate::send_log::Via;
 
     const READS_BEFORE_THE_KILL: usize = 4 * 2;
@@ -1303,9 +1304,15 @@ fn a_tree_walk_root_whose_kill_only_the_walk_is_refused_is_not_named_as_left() {
         "the walk sent the root nothing: {:?}",
         sent.entries()
     );
+    let cleanup: Vec<String> = crate::test_child::cleanup_of(&error)
+        .iter()
+        .map(|failure| crate::error::said(&**failure))
+        .collect();
     assert!(
-        matches!(&error, Error::MayHaveStarted { cleanup: None, .. }),
-        "the reaped root is not named as left: {error:?}"
+        cleanup.len() == 1
+            && cleanup[0]
+                .contains("the walk found the root running, and what the root forked meanwhile was never looked for"),
+        "the one failure is the tree's, and the reaped root is not named as left: {cleanup:?}"
     );
     let (_, fate) = crate::child::spawn::failure::expect_may_have_started_with(error);
     assert_eq!(fate, crate::error::ChildFate::Reaped);
