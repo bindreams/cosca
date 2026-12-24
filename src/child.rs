@@ -472,7 +472,9 @@ impl Child {
     /// in that call, and a later one can succeed. The tree stays killed, and each such call is an
     /// [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no `warn`. A
     /// call that comes while another thread's kill of the tree runs waits for that kill to settle; one that failed
-    /// leaves the tree to this call.
+    /// leaves the tree to this call. On Unix, on the `TreeWalk` mechanism, it also waits for the sends of another
+    /// thread's [`terminate_tree`](Child::terminate_tree) or
+    /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree), not for what they signalled to exit.
     ///
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
@@ -489,8 +491,10 @@ impl Child {
     /// A root whose exit has begun (a zombie, a reaped root or one that no longer holds its pid
     /// included), or whose exit flag cannot be read, is `Unassessable` too: its children are reparented
     /// at its exit, so the walk says nothing of the tree. Members found are killed all the same; with
-    /// none found nothing is killed, and a retry can read an unreadable flag. A tree vouched for before
-    /// (a graceful shutdown's own complete `SIGTERM` listing, or an earlier kill) stays so.
+    /// none found nothing is killed, and a retry can read an unreadable flag. That holds while a
+    /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree) runs on another thread too: its `SIGTERM`
+    /// listing counts for that call's answer, not this one's. A tree already vouched for (by a graceful
+    /// shutdown that answered `Ok`, or an earlier kill) stays so.
     ///
     /// On the `TreeWalk` mechanism (on macOS, only where the ppid walk runs instead of the fd
     /// marker), a walk that killed what it could and left members running is an
@@ -665,7 +669,8 @@ impl Child {
     ///
     /// **The kill is always sent.** `Duration::ZERO` sends it and looks once at each member, the root and the drain.
     /// The timeout does not cut the send, so the call can outlast it. That includes waiting for a kill of this tree
-    /// that another call is sending: that kill may fail and leave the send to this call.
+    /// that another call is sending: that kill may fail and leave the send to this call. On Unix, on the `TreeWalk`
+    /// mechanism, it includes another call's cooperative stop of the tree, while that sends.
     ///
     /// **`Ok` promises what `kill_tree`'s `Ok` does.**
     ///
@@ -710,7 +715,7 @@ impl Child {
     /// [`wait`](Swept::wait)s, and one that sends alone takes the [`answer`](Swept::answer). The caller has
     /// checked that the tree is contained ([`require_contained`](Self::require_contained)).
     ///
-    /// `call`: the `graceful_shutdown_tree` call whose complete `SIGTERM` walk the sweep may stand on
+    /// `call`: the `graceful_shutdown_tree` call this is the sweep of, whose own `SIGTERM` walks it may stand on
     /// ([`TreeKilled::settle`](crate::containment::dispatch::TreeKilled::settle)); `None` for every
     /// other caller.
     pub(crate) fn kill_tree_after(
@@ -953,7 +958,9 @@ impl Child {
     /// reparented at its exit, so the walk says nothing of the tree. A walk that finds members signals
     /// them and is `Ok`, but the handle does not take them for the whole tree. The handle holds the
     /// members the walk reached, and a later [`kill_tree`](Child::kill_tree) or the drop kills them by
-    /// identity.
+    /// identity. On Unix a tree this handle already killed is sent nothing, and the call is `Ok`, whether or not
+    /// its root has exited; a call that comes while another thread's kill or stop of the tree is sending waits
+    /// for those sends first.
     ///
     /// See [`terminate_tree_timeout`](Child::terminate_tree_timeout) to bound the waits.
     ///
@@ -973,6 +980,10 @@ impl Child {
     /// console-event proxy has not answered by then, or the timeout was past before it would be started, holds
     /// here. A Linux cgroup tree that has not frozen by then is sent nothing: the default's answer is
     /// [`Error::TimedOut`], with outcome [`NotSent`](crate::stop::SendOutcome::NotSent).
+    ///
+    /// On Unix, the timeout does not cut the wait for what another call is sending to a `TreeWalk` tree. That wait
+    /// ends once those sends are made, not once anything exits. The stop is then sent whatever time is left, so the
+    /// call can outlast the timeout.
     ///
     /// # Panics
     ///
