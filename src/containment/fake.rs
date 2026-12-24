@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
+use crate::containment::dispatch::{RootEnded, TreeKillOutcome, Unkilled};
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(windows)]
 use crate::containment::mechanism::Members;
@@ -62,6 +62,9 @@ pub(crate) struct FakeContains {
     /// The members the walk of each of `kill_answers` tried, in order, once; an answer past them tried none.
     handled: Mutex<VecDeque<Vec<ProcessId>>>,
     sends: Sends,
+    /// The root's record its [`kill_left`](Contains::kill_left) writes
+    /// ([`ending_the_root_at_kill_left`](FakeContains::ending_the_root_at_kill_left)).
+    root_ends_at_kill_left: Option<RootEnded>,
     /// The kernel its kill's wait re-opens the members through. The members it states are host
     /// processes that a test ends.
     kernel: SpawnKernel,
@@ -243,6 +246,7 @@ impl FakeContains {
             terminate_answers: Mutex::default(),
             sightings: Mutex::default(),
             handled: Mutex::default(),
+            root_ends_at_kill_left: None,
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
             gate: None,
@@ -345,6 +349,12 @@ impl FakeContains {
     /// the members an earlier kill left.
     pub(crate) fn killing_again(mut self, members: impl IntoIterator<Item = ProcessId>) -> FakeContains {
         self.killed_again = members.into_iter().collect();
+        self
+    }
+
+    /// A mechanism whose root is recorded in `record` as ended while a settlement kills the held members.
+    pub(crate) fn ending_the_root_at_kill_left(mut self, record: RootEnded) -> FakeContains {
+        self.root_ends_at_kill_left = Some(record);
         self
     }
 
@@ -482,6 +492,9 @@ impl Contains for FakeContains {
     }
 
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {
+        if let Some(record) = &self.root_ends_at_kill_left {
+            record.record();
+        }
         KillLeftOutcome {
             result,
             left: Vec::new(),

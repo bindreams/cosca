@@ -587,8 +587,9 @@ struct TreeState {
     listed: Vec<CallList>,
 }
 
-/// A running graceful shutdown, and every member that its own complete `SIGTERM` walks named. A member stays
-/// in it once a kill has ended it, so a walk that meets it again finds nothing new.
+/// A running graceful shutdown, and every member its own complete `SIGTERM` walks named or the tree already held
+/// when the first of them joined. A member stays in it once a kill has ended it, so a walk that meets it again finds
+/// nothing new.
 #[derive(Debug, Clone)]
 struct CallList {
     call: crate::containment::treewalk::WalkToken,
@@ -943,9 +944,9 @@ impl TreeKilled {
     ///
     /// `call` is the call that walked, if it will sweep. Its list joins the tree's
     /// ([`listed`](TreeState::listed)) when its listing is
-    /// [`complete`](crate::containment::treewalk::Listing::complete) and names every member held before, each
-    /// still `Termed`, and the tree is not unvouched; a later complete listing of the call adds its members to
-    /// that list. A list that misses a member of `listing` is dropped; `call`'s own can miss one only when `listing`
+    /// [`complete`](crate::containment::treewalk::Listing::complete), the tree is not unvouched and no held member
+    /// was refused a kill; it takes in the members held before. A later complete listing of the call adds its members
+    /// to that list. A list that misses a member of `listing` is dropped; `call`'s own can miss one only when `listing`
     /// is incomplete.
     pub(crate) fn hold(
         &self,
@@ -964,10 +965,12 @@ impl TreeKilled {
         }
         let mut locked = self.lock();
         let state = &mut locked.state;
-        let names_all_held = state
-            .held
-            .iter()
-            .all(|member| matches!(member, Left::Termed(id) if listing.members.contains(id)));
+        let mut held = state.held.clone();
+        for &id in &listing.members {
+            if !held.iter().any(|member| member.names(id)) {
+                held.push(Left::Termed(id));
+            }
+        }
         let mut listed = state.listed.clone();
         if let Some(call) = call {
             match listed.iter_mut().find(|list| list.call == *call) {
@@ -979,20 +982,16 @@ impl TreeKilled {
                     }
                 }
                 // A list joins only a `Never` tree; a `Killed` tree needs none.
-                None if names_all_held && state.vouching == Vouching::Never => listed.push(CallList {
-                    call: call.clone(),
-                    members: listing.members.clone(),
-                }),
+                None if state.vouching == Vouching::Never && !held.iter().any(Left::is_refused) => {
+                    listed.push(CallList {
+                        call: call.clone(),
+                        members: held.iter().map(Left::id).collect(),
+                    })
+                }
                 None => {}
             }
         }
         listed.retain(|list| list.names_all(listing.members.iter().copied()));
-        let mut held = state.held.clone();
-        for &id in &listing.members {
-            if !held.iter().any(|member| member.names(id)) {
-                held.push(Left::Termed(id));
-            }
-        }
         *state = TreeState::new(state.vouching, held, listed);
     }
 }

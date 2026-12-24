@@ -2589,13 +2589,13 @@ fn a_kept_settlement_names_a_refused_member_its_walkers_kernel_shows_running() {
 
 /// A call whose own complete `SIGTERM` walk reached the held members stands on it when the root has
 /// exited: every one gone or killed leaves the tree vouched for and the answer `Ok`; a walk that found
-/// nothing is an empty listing. A member another call's walk reached, a walk from a root whose exit had
+/// nothing is an empty listing. A tree that only another call has listed, a walk from a root whose exit had
 /// begun (it still holds and kills what it reached), and a gone root with no call do not vouch.
 ///
-/// Mutants: the token is ignored; a member held by another call is vouched; an empty walk is none; an
-/// incomplete walk vouches or does not hold its members.
+/// Mutants: the token is ignored; another call's list vouches; an empty walk is none; an incomplete walk
+/// vouches or does not hold its members.
 #[skuld::test]
-fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is_its_own() {
+fn a_gone_root_is_vouched_only_over_a_complete_walk_of_the_calls_own() {
     use super::{TreeKillOutcome, TreeKilled};
     use crate::containment::treewalk::WalkToken;
     let gone_root = |call: Option<WalkToken>| TreeKillOutcome::NoRoot(ROOT_PID, call);
@@ -2627,13 +2627,13 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     assert_eq!(settled.killed_again, vec![named_id]);
     assert_eq!(standing(&killed), Standing::Killed);
 
-    // A member another call's walk reached is killed, and the tree is not vouched for.
+    // A tree that only another call has listed: its member is killed, and the tree is not vouched for.
     let (other, other_stdin) = crate::test_child::held_uncontained_blocker(false);
     let other_id = other.id().expect(crate::test_child::IDENTITY_READ);
     let killed = TreeKilled::default();
     killed.hold(whole_listing(vec![other_id]), Some(&WalkToken::new()));
     let settled = killed.settle(Some(&walker()), gone_root(Some(call.clone())));
-    settled.answer.expect_err("the held member is another call's");
+    settled.answer.expect_err("only another call has listed the tree");
     assert_eq!(settled.killed_again, vec![other_id]);
     assert_eq!(
         standing(&killed),
@@ -2658,20 +2658,19 @@ fn a_gone_root_over_the_calls_own_walk_is_vouched_only_when_every_held_member_is
     crate::test_child::assert_killed("the incomplete walk's member", partial.wait().expect("reap the member"));
 }
 
-/// The call stands on its walk only when every held member is one that walk reached, and no walk of the
-/// handle met a process it could not read: one member of the call's own walk held beside a tokenless
-/// walk's, another call's or a refused kill's leftover (`Resolved`), or over a process unread, is not
-/// vouched. Each held member is killed by identity, and the answer is `Unassessable`.
+/// A call whose complete walk follows a kill that was refused a member (`Resolved`), or one whose walk met a
+/// process it could not read, does not vouch for the tree. Each held member is killed by identity, and the answer
+/// is `Unassessable`.
 ///
-/// Mutants: the vouching asks for any held member of the call's, not all; a `Resolved` member counts as
-/// the call's own; a process an earlier kill could not read is forgotten.
+/// Mutants: a `Resolved` member does not keep the call's list out; a process an earlier kill could not read is
+/// forgotten.
 #[skuld::test]
-fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
+fn a_call_whose_walk_follows_a_refused_kill_or_an_unread_process_does_not_vouch() {
     use super::{TreeKillOutcome, TreeKilled, Unkilled, UnvouchedKind};
     use crate::containment::treewalk::WalkToken;
     let call = WalkToken::new();
     let mut spawned = Vec::new();
-    for other in ["tokenless", "another call's", "resolved", "unread"] {
+    for other in ["resolved", "unread"] {
         let (own, own_stdin) = crate::test_child::held_uncontained_blocker(false);
         let own_id = own.id().expect(crate::test_child::IDENTITY_READ);
         let (second, second_stdin) = crate::test_child::held_uncontained_blocker(false);
@@ -2691,8 +2690,6 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
                 .expect_err("a member was left")
         };
         match other {
-            "tokenless" => killed.hold(whole_listing(vec![second_id]), None),
-            "another call's" => killed.hold(whole_listing(vec![second_id]), Some(&WalkToken::new())),
             "resolved" => _ = left(refused_member(second_id), false),
             _ => _ = left(member_left(8).into(), true),
         }
@@ -3225,6 +3222,35 @@ fn a_kill_that_made_no_walk_takes_a_call_out_only_when_it_ended_a_member_under_a
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A root that ends only while a kill that made no walk ends the held members may have started others in between:
+/// the kill's settlement does not count it as ended, and the call's list does not stand.
+///
+/// Mutant: the root's record is read after the members are killed.
+#[skuld::test]
+fn a_root_that_ends_while_a_kill_ends_the_held_members_takes_a_call_out() {
+    use super::{TreeKillOutcome, TreeKilled};
+    let listed = stated_id(8);
+    let call = crate::containment::treewalk::WalkToken::new();
+    let killed = TreeKilled::default();
+    killed.hold(whole_listing(vec![listed]), Some(&call));
+    let (fake, _) = crate::containment::fake::FakeContains::new(crate::containment::Containment::TreeWalk, false);
+    let mechanism = crate::containment::Mechanism::Fake(
+        fake.killing_again([listed])
+            .ending_the_root_at_kill_left(killed.root_ended_record()),
+    );
+
+    let settled = killed.settle(Some(&mechanism), TreeKillOutcome::SkippedHolders(None));
+
+    assert_eq!(settled.killed_again, [listed]);
+    assert!(killed.root_ended(), "the root ended during the settlement");
+    let swept = swept_by(&killed, &call).answer;
+    assert!(
+        matches!(swept, Err(crate::error::Error::Unassessable { .. })),
+        "{swept:?}"
+    );
+    assert!(!killed.is_set());
+}
+
 /// The root refused its own kill beside a member that refused too. Once both are gone, the call's list,
 /// made before, does not vouch for what the root forked since.
 ///
@@ -3336,6 +3362,51 @@ fn a_calls_walk_vouches_for_members_held_before_it_unless_one_refused_a_kill() {
         drop(stdin);
         crate::test_child::assert_killed("the held member", member.wait().expect("reap the member"));
     }
+}
+
+/// A call's complete walk need not find every member that an earlier walk left held: one that exited since, or
+/// that its parent's exit moved out from under the root, is taken into the call's list. The sweep then answers
+/// `Ok`, with the one that still runs killed by identity, whether or not another kill settled first.
+///
+/// Mutants: a held member that the walk missed keeps the call's list out; the list joins without it.
+#[skuld::test]
+fn a_calls_list_takes_in_the_members_an_earlier_walk_left_held() {
+    use super::{TreeKillOutcome, TreeKilled};
+    use crate::containment::treewalk::WalkToken;
+    let mut wrong = Vec::new();
+    for (missed_exits, another_kill) in [(true, false), (true, true), (false, false), (false, true)] {
+        let row = format!("the missed member exits: {missed_exits}, another kill settles first: {another_kill}");
+        let (missed, missed_stdin, missed_id) = crate::test_child::over_fake::live_member();
+        let (found, found_stdin, found_id) = crate::test_child::over_fake::live_member();
+        let mut missed = Some((missed, missed_stdin));
+        let call = WalkToken::new();
+        let killed = TreeKilled::default();
+        killed.hold(whole_listing(vec![missed_id, found_id]), Some(&WalkToken::new()));
+        if missed_exits {
+            let (missed, stdin) = missed.take().expect("still held");
+            drop(stdin);
+            missed.wait().expect("reap the member");
+            // On Windows an open handle keeps the pid.
+            drop(missed);
+        }
+
+        killed.hold(whole_listing(vec![found_id]), Some(&call));
+        if another_kill {
+            another_kill_settles(&killed, &walker(), TreeKillOutcome::NoRoot(ROOT_PID, None), None);
+        }
+        let swept = swept_by(&killed, &call).answer;
+
+        drop(found_stdin);
+        crate::test_child::assert_killed(&row, found.wait().expect("reap the member"));
+        if let Some((missed, stdin)) = missed {
+            drop(stdin);
+            crate::test_child::assert_killed(&row, missed.wait().expect("reap the member"));
+        }
+        if swept.is_err() || !killed.is_set() {
+            wrong.push((row, swept, standing(&killed)));
+        }
+    }
+    assert!(wrong.is_empty(), "each is `Ok` over a killed tree: {wrong:?}");
 }
 
 /// The error of a gone root is true on the platform: Unix reparents at an exit, Windows never does and
