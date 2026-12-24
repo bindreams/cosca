@@ -14,6 +14,7 @@ use crate::containment::mechanism::Release;
 use crate::containment::mechanism::{Contains, KillLeftOutcome};
 #[cfg(unix)]
 use crate::containment::tree_kill::refused_unobserved;
+use crate::containment::tree_kill::{Listed, Placing, Unnamed};
 use crate::containment::treewalk::{Left, Sighting};
 use crate::containment::{Containment, MemberName, Root, TerminateOutcome, TreeKill, TreeStop};
 use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
@@ -21,7 +22,7 @@ use crate::identity::{spawn_kernel, HostKernel, ProcessId, SpawnKernel};
 use crate::test_child::over_fake::live_member;
 
 /// The sends a [`FakeContains`] was asked for, in order: `"kill"`, `"terminate"`, `"disarm"` and
-/// `"release"`.
+/// `"release"`; and `"place"`, which sends nothing.
 pub(crate) type Sends = Arc<Mutex<Vec<&'static str>>>;
 
 /// The answers of a mechanism that names a tree no process is in.
@@ -52,6 +53,10 @@ pub(crate) struct FakeContains {
     /// What each [`send_kill`](Contains::send_kill) answers, in order, once, and the members it reached where
     /// the answer states them (else `killed`); a send past them is the kill that leaves nothing running.
     kill_answers: Mutex<VecDeque<(TreeKillOutcome, Option<Vec<MemberName>>)>>,
+    /// What its first kill states it could not observe ([`leaving`](FakeContains::leaving)).
+    left: Mutex<Vec<Unnamed>>,
+    /// What each [`place`](Contains::place) answers, in order, once ([`placing`](FakeContains::placing)).
+    placings: Mutex<VecDeque<StatedPlacing>>,
     /// What each [`send_terminate`](Contains::send_terminate) answers, in order, once; a send past them
     /// is, on Windows, the answer of the stop it is given, as a job states it, and on Unix the signal that
     /// went out and found nothing wrong.
@@ -65,6 +70,9 @@ pub(crate) struct FakeContains {
     /// What it lends its drain edge from ([`with_edge`](FakeContains::with_edge)).
     edge: Option<EdgeOwner>,
 }
+
+/// What happens while a placing is made, and what it answers.
+type StatedPlacing = (Box<dyn FnOnce() + Send>, Placing);
 
 /// What this platform's drain edge watches, and the kind of the tree that has it.
 #[cfg(target_os = "linux")]
@@ -233,6 +241,8 @@ impl FakeContains {
             #[cfg(windows)]
             close_ends_members: false,
             kill_answers: Mutex::default(),
+            left: Mutex::default(),
+            placings: Mutex::default(),
             terminate_answers: Mutex::default(),
             sends: sends.clone(),
             kernel: spawn_kernel(HostKernel),
@@ -332,6 +342,25 @@ impl FakeContains {
         self
     }
 
+    /// A mechanism whose first kill lands and states that it could not observe `unnamed`.
+    pub(crate) fn leaving(self, unnamed: Unnamed) -> FakeContains {
+        self.left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(unnamed);
+        self
+    }
+
+    /// A mechanism whose next [`place`](Contains::place) with no answer yet answers `answer`, after `meanwhile` ran:
+    /// what another call does to the tree while this one places.
+    pub(crate) fn placing(self, meanwhile: impl FnOnce() + Send + 'static, answer: Placing) -> FakeContains {
+        self.placings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((Box::new(meanwhile), answer));
+        self
+    }
+
     /// A mechanism whose kill states that its walk was not made ([`TreeKillOutcome::Unwalked`]).
     pub(crate) fn unwalked(mut self) -> FakeContains {
         self.unwalked = true;
@@ -354,7 +383,6 @@ impl FakeContains {
 
     /// A mechanism whose kill states that it cannot tell whether it reached the root, as a process
     /// group's does when its listing after the send failed.
-    #[cfg(unix)]
     pub(crate) fn unsure_of_the_root(mut self) -> FakeContains {
         self.root_reach = Some(crate::containment::RootReach::Unknown);
         self
@@ -432,13 +460,29 @@ impl Contains for FakeContains {
         }
         let kill = TreeKill::of(TreeKillOutcome::Ran(Ok(())), &*self.kernel)
             .reaching(self.killed.iter().copied())
-            .root_reach(self.root_reach.unwrap_or(crate::containment::RootReach::Reached));
+            .root_reach(self.root_reach.unwrap_or(crate::containment::RootReach::Reached))
+            .missing(std::mem::take(
+                &mut *self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            ));
         #[cfg(unix)]
         let kill = self
             .unobserved
             .iter()
             .fold(kill, |kill, &pid| kill.unobserved(refused_unobserved(pid)));
         kill
+    }
+
+    /// The next answer [`placing`](FakeContains::placing) stated, whatever it is asked to place.
+    fn place(&self, _members: Vec<Listed>, _root: Option<&dyn Root>) -> Placing {
+        self.record("place");
+        let stated = self
+            .placings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        let (meanwhile, answer) = stated.expect("the test states every placing");
+        meanwhile();
+        answer
     }
 
     fn kill_left(&self, result: Result<(), Unkilled>, _left: Vec<Left>) -> KillLeftOutcome {

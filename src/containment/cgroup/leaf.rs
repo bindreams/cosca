@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 
 use super::*;
-use crate::containment::tree_kill::Unnamed;
+use crate::containment::tree_kill::{exit_unobserved, Listed, Placing, Unnamed, UnplacedMember, UnplacedRoot};
 use crate::containment::{SendAnswer, UnsentKind};
 use crate::identity::ProcessId;
 
@@ -300,17 +300,6 @@ pub(crate) fn block_on_steps<T: LeafWaitAnswer>(
             }
         }
     }
-}
-
-/// A member [`CgroupLeaf::list_members`] found in the leaf's subtree: its identity, and the cgroup id
-/// that placed it there (`None` where `/proc` did, or the kernel gives no id), which a check made
-/// after a kill compares with the member's id then, so that a member that has not moved is not
-/// walked for.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Listed {
-    pub(crate) id: ProcessId,
-    seen: Option<u64>,
 }
 
 /// What [`CgroupLeaf::listed_pids`] read: one walk for the signal and the kill alike.
@@ -1057,45 +1046,40 @@ impl CgroupLeaf {
         let listing = match self.listed_pids() {
             Ok(listing) => listing,
             Err(e) => {
-                let why = Error::Unassessable {
-                    detail: format!(
-                        "cgroup leaf {}: its members could not be listed before the kill, so their exit cannot be observed",
-                        self.leaf_path.display()
-                    ),
-                    source: Some(Error::io_cause(e)),
-                };
-                return (Vec::new(), vec![Unnamed::nameless(why)]);
+                let detail = format!(
+                    "cgroup leaf {}: its members could not be listed before the kill, so their exit cannot be observed",
+                    self.leaf_path.display()
+                );
+                return (Vec::new(), vec![Unnamed::nameless(detail, Some(Error::io_cause(e)))]);
             }
         };
         let subtree = self.listing_subtree();
         let (mut members, mut unobserved) = (Vec::new(), Vec::new());
         if let Some(e) = listing.unlisted {
-            unobserved.push(Unnamed::nameless(Error::Unassessable {
-                detail: format!(
-                    "cgroup leaf {}: the cgroups under it could not all be listed before the kill, so the exit of \
-                     their members cannot be observed",
-                    self.leaf_path.display()
-                ),
-                source: Some(Error::io_cause(e)),
-            }));
+            let detail = format!(
+                "cgroup leaf {}: the cgroups under it could not all be listed before the kill, so the exit of \
+                 their members cannot be observed",
+                self.leaf_path.display()
+            );
+            unobserved.push(Unnamed::nameless(detail, Some(Error::io_cause(e))));
         }
         for line in listing.lines {
             match line {
-                ProcsLine::Unseen => unobserved.push(Unnamed::nameless(Error::Unassessable {
-                    detail: "a member of the leaf in a pid namespace this process cannot see was killed, but its exit \
-                             cannot be observed"
-                        .to_owned(),
-                    source: None,
-                })),
+                ProcsLine::Unseen => {
+                    let detail = "a member of the leaf in a pid namespace this process cannot see was killed, but its \
+                                  exit cannot be observed";
+                    unobserved.push(Unnamed::nameless(detail.to_owned(), None));
+                }
                 ProcsLine::Pid(pid) => match self.listed_member(pid, &subtree) {
                     Ok(Some(id)) => members.push(id),
                     Ok(None) => {}
                     Err(why) => unobserved.push(Unnamed::member(pid, why)),
                 },
-                ProcsLine::NoPid(line) => unobserved.push(Unnamed::nameless(Error::Unassessable {
-                    detail: format!("cgroup.procs line {line:?} is no pid, so that member's exit cannot be observed"),
-                    source: None,
-                })),
+                ProcsLine::NoPid(line) => {
+                    let detail =
+                        format!("cgroup.procs line {line:?} is no pid, so that member's exit cannot be observed");
+                    unobserved.push(Unnamed::nameless(detail, None));
+                }
             }
         }
         (members, unobserved)
@@ -1129,29 +1113,60 @@ impl CgroupLeaf {
     }
 
     /// Of the `members` [`list_members`](Self::list_members) named before a `cgroup.kill` that landed,
-    /// those the kill reached, which exit whatever their credentials, and the members whose place
-    /// cannot be told, as errors saying their exit cannot be observed. Each is opened by identity and
+    /// those the kill reached, which exit whatever their credentials, and those of which that cannot be told, each with
+    /// its error. Each is opened by identity and
     /// placed through its pidfd ([`Subtree::reached_by`]). One still in the leaf or under it was
-    /// reached. One found outside is taken to have left before the kill: it is no part of the tree, so
-    /// it is neither waited for nor, by this check, known to have been killed. One another process
-    /// moved out after the kill reached it reads the same: it was sent `SIGKILL` and is not waited
-    /// for (a stated limit, see [`Child::kill_tree`](crate::Child::kill_tree)). One already gone was in
+    /// reached. What one outside shows depends on the call, `placed_in`. One already gone was in
     /// the tree and has exited: it is kept, and its wait ends at once. One whose number hides its holder is left to the
-    /// leaf's drain ([`Unnamed::unopened`]).
-    pub(crate) fn reached_by_kill(&self, members: Vec<Listed>) -> (Vec<ProcessId>, Vec<Unnamed>) {
+    /// leaf's drain ([`UnplacedMember::held_back`]).
+    pub(crate) fn reached_by_kill(&self, members: Vec<Listed>, placed_in: PlacedIn) -> Placing {
         let subtree = self.listing_subtree();
-        let (mut reached, mut unobserved) = (Vec::new(), Vec::new());
+        let mut placing = Placing::default();
         for member in members {
-            match kill_reached(&*self.kernel, &subtree, member) {
-                Ok(true) => reached.push(member.id),
+            match kill_reached(&*self.kernel, &subtree, member, placed_in) {
+                Ok(true) => placing.reached.push(member.id),
                 Ok(false) => {}
-                Err(failure) => unobserved.push(Unnamed::unopened(member.id, failure)),
+                Err(unplaced) => placing.unplaced.push(*unplaced),
             }
         }
-        (reached, unobserved)
+        placing
     }
 
-    /// Whether the `cgroup.kill` that answered `sent` landed and reached the root `root`: the root is in
+    /// How far the leaf's `cgroup.kill`, which landed, reached `root`, for the kill's own call, with the root where
+    /// [`root_reached_by_kill`](Self::root_reached_by_kill) cannot tell.
+    pub(crate) fn root_reach(
+        &self,
+        root: Option<&dyn crate::containment::Root>,
+    ) -> (crate::containment::RootReach, Option<UnplacedRoot>) {
+        use crate::containment::RootReach;
+        let Some(root) = root else {
+            return (RootReach::NotReached, None);
+        };
+        match self.root_reached_by_kill(root) {
+            Ok(true) => (RootReach::Reached, None),
+            Ok(false) => (RootReach::NotReached, None),
+            Err(cause) => {
+                let pid = root.pid();
+                let why = exit_unobserved(pid, cause);
+                (RootReach::Unknown, Some(UnplacedRoot { pid, why }))
+            }
+        }
+    }
+
+    /// Whether `root` does not run, for a call after the kill's own: the kill, which landed, reached it
+    /// ([`root_reached_by_kill`](Self::root_reached_by_kill)), or it is outside the leaf and has exited
+    /// ([`exited_outside`]).
+    pub(crate) fn place_root(&self, root: &dyn crate::containment::Root) -> Result<(), UnplacedRoot> {
+        let pid = root.pid();
+        match self.root_reached_by_kill(root) {
+            Ok(true) => Ok(()),
+            Ok(false) => exited_outside(pid, root.exited()),
+            Err(cause) => Err(exit_unobserved(pid, cause)),
+        }
+        .map_err(|why| UnplacedRoot { pid, why })
+    }
+
+    /// Whether the leaf's `cgroup.kill`, which landed, reached the root `root`: the root is in
     /// the leaf or under it after the kill, placed through its own pidfd where it has one
     /// ([`Subtree::reached_by`]).
     /// This is no read of `cgroup.procs`, which drops a task whose exit has begun before the task is a
@@ -1160,19 +1175,17 @@ impl CgroupLeaf {
     /// (`kernel/cgroup/cgroup.c:6773`, matched by the `cgroup.procs` iterator at `:4950`), and only then
     /// `exit_notify` (`kernel/exit.c:959`), which makes it waitable. The task keeps its cgroup until it is
     /// freed, so a root exiting by itself in that window is placed in the leaf, and its exit, already
-    /// begun, is waited for through its handle. A root placed outside was moved out before the kill; one
+    /// begun, is waited for through its handle. A root placed outside right after the kill was moved out before it, and
+    /// in a later call it may have been moved out since ([`place_root`](Self::place_root)); one
     /// `/proc` hides was reached ([`ProcPlace::root_inside`](super::ProcPlace::root_inside)), and so was
     /// one whose place cannot be read because it was reaped. A root whose exit the call already saw
     /// ([`Root::exit_seen`](crate::containment::Root::exit_seen)) counts as reached, and its place is not read.
     /// `Err` is the error of a place that cannot otherwise be read.
     pub(crate) fn root_reached_by_kill(
         &self,
-        sent: &crate::containment::dispatch::TreeKillOutcome,
         root: &dyn crate::containment::Root,
     ) -> Result<bool, crate::error::Error> {
-        let crate::containment::dispatch::TreeKillOutcome::Ran(Ok(())) = sent else {
-            return Ok(false);
-        };
+        debug_assert!(self.kill.landed(), "a root is placed after a kill that landed");
         if root.exit_seen() {
             return Ok(true);
         }
@@ -1299,31 +1312,75 @@ fn root_in_tree(
     }
 }
 
+/// The call that places a member after a `cgroup.kill` that landed, which decides what a member outside the leaf shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlacedIn {
+    /// The kill's own, right after it. A member outside is taken to have left before the kill: it is no part of the
+    /// tree, and is neither waited for nor, by this check, known to have been killed. One another process moved out
+    /// after the kill reached it reads the same: it was sent `SIGKILL` and is not waited for (a stated limit, see
+    /// [`Child::kill_tree`](crate::Child::kill_tree)).
+    KillsCall,
+    /// A later one. A member outside may have been moved out at any time since the kill, so only its exit settles it
+    /// ([`exited_outside`]).
+    LaterCall,
+}
+
+/// `Ok` if the process `pid`, which a call after the kill's own found outside the leaf, has `exited`, reaped or not, by
+/// one look. The error of one not seen to exit does not say that it was killed, which nobody knows.
+fn exited_outside(pid: u32, exited: Result<bool, crate::error::Error>) -> Result<(), crate::error::Error> {
+    let source = match exited {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(look) => Some(std::sync::Arc::new(look)),
+    };
+    Err(crate::error::Error::Unassessable {
+        detail: format!(
+            "pid {pid} was found outside its cgroup by a call after the cgroup's kill, and was not seen to exit: \
+             whether the kill reached it is not known"
+        ),
+        source,
+    })
+}
+
 /// Whether a `cgroup.kill` that landed reached the listed `member`: it is opened by identity and asked
 /// of [`Subtree::reached_by`] through its pidfd, with the cgroup id it had when listed. One that is
-/// gone was in the tree and has exited, so a wait finds nothing to wait on. A failure is the open's own; a place that
-/// cannot be read is [`OpenFailure::Finished`](crate::os_process::OpenFailure::Finished).
+/// gone was in the tree and has exited, so a wait finds nothing to wait on. `false`: it left before the kill, which only
+/// [`PlacedIn::KillsCall`] can say.
 fn kill_reached(
     kernel: &dyn crate::identity::Kernel,
     subtree: &Subtree,
     member: Listed,
-) -> Result<bool, crate::os_process::OpenFailure> {
+    placed_in: PlacedIn,
+) -> Result<bool, Box<UnplacedMember>> {
     let pid = member.id.pid();
-    let Some(os) = crate::os_process::open_with(kernel, member.id)? else {
+    let opened = crate::os_process::open_with(kernel, member.id);
+    let Some(os) = opened.map_err(|failure| Box::new(UnplacedMember::unopened(member, failure)))? else {
         return Ok(true);
     };
     let pidfd = os.os_handle();
     let reached = subtree
         .reached_by(kernel, pid, Some(pidfd), member.seen)
         .and_then(super::ProcPlace::shown_inside);
-    match placed_or_exited(pidfd, reached)? {
-        PlacedOrExitedOutcome::Placed(false) => {
-            log::debug!(
-                "cgroup kill: pid {pid} is outside the leaf after the kill, so it is taken to have left it before, \
-                 is no part of the tree and is not waited for"
-            );
-            Ok(false)
-        }
+    let placed =
+        placed_or_exited(pidfd, reached).map_err(|why| Box::new(UnplacedMember::unopened(member, why.into())))?;
+    match placed {
+        PlacedOrExitedOutcome::Placed(false) => match placed_in {
+            PlacedIn::KillsCall => {
+                log::debug!(
+                    "cgroup kill: pid {pid} is outside the leaf after the kill, so it is taken to have left it before, \
+                     is no part of the tree and is not waited for"
+                );
+                Ok(false)
+            }
+            PlacedIn::LaterCall => match exited_outside(pid, crate::os_process::has_exited(&*os)) {
+                Ok(()) => Ok(true),
+                Err(why) => Err(Box::new(UnplacedMember {
+                    member,
+                    why,
+                    held_back: false,
+                })),
+            },
+        },
         PlacedOrExitedOutcome::Placed(true) | PlacedOrExitedOutcome::Exited(_) => Ok(true),
     }
 }
