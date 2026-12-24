@@ -308,7 +308,7 @@ fn action_refused() -> Error {
 }
 
 /// `e` as the `source` of an error of the action's own, as `Command::graceful_stop`'s doc allows.
-fn rewrapped(e: Error) -> Error {
+pub(crate) fn rewrapped(e: Error) -> Error {
     Error::Containment {
         detail: "the action's own error".into(),
         source: Some(std::sync::Arc::new(e)),

@@ -524,10 +524,10 @@ impl Child {
     /// only the kill, so this call has listed no member. A root that has exited by then, with no kill having ended the
     /// tree, is answered [`Error::Unassessable`], as [`kill_tree`](Child::kill_tree) answers it.
     ///
-    /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze included)
-    /// goes on to the sweep, whatever the action's last prepared send was; see
-    /// [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout). With no such cut, it is answered as for
-    /// `graceful_shutdown_tree`.
+    /// **An action's error** after this timeout has cut one of its waits (a send's wait for the tree's freeze or, on
+    /// Unix, for what another call is sending to a `TreeWalk` tree included) goes on to the sweep, whatever the
+    /// action's last prepared send was; see [`graceful_shutdown_timeout`](Child::graceful_shutdown_timeout). With no
+    /// such cut, it is answered as for `graceful_shutdown_tree`.
     ///
     /// Pass `timeout` equal to `grace` to send the kill and return: the kill is sent when the grace is over, and the
     /// call then looks once for what it killed and answers `Ok` if it is all gone, or the [`Error::TimedOut`] below.

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::tree_one_kill_tests::{kill_of, member, whole};
+use crate::child::graceful::shutdown::shutdown_tests::rewrapped;
 use crate::containment::dispatch::{TreeKillOutcome, Unkilled};
 use crate::containment::fake::{FakeContains, SendGate};
 use crate::containment::{Containment, Tree};
@@ -178,10 +179,10 @@ fn a_timed_terminate_tree_sends_once_the_kill_it_waited_for_has_failed() {
 }
 
 /// A timed shutdown whose time runs out in that wait sends no stop, and still sends its kill: that one waits for the
-/// other call's however long it takes.
+/// other call's however long it takes. The action wraps the cut's `TimedOut` in an error of its own.
 ///
 /// Mutants: the stop's error is not made by `StopTarget::timed_out`, so the call ends without its kill; the kill's own
-/// wait for the claim gets the deadline.
+/// wait for the claim gets the deadline; the `NotSent` record ends the call for an error that is no `TimedOut`.
 #[skuld::test]
 fn a_timed_tree_shutdown_during_a_kill_sends_no_stop_and_still_sends_its_kill() {
     let gate = SendGate::default();
@@ -189,10 +190,11 @@ fn a_timed_tree_shutdown_during_a_kill_sends_no_stop_and_still_sends_its_kill() 
     // The grace's look, and the sweep's at the root its kill reached.
     let root = root_looking([Answer::Running, Answer::Exited]).reaps([ReapAnswer::Exited(ExitRecord::Status(status))]);
     let (fake, sends) = FakeContains::new(Containment::TreeWalk, false);
-    let child = child_with(
+    let mut child = child_with(
         &root,
         fake.held_at_first_kill(gate.clone()).answering_kills([failed_kill()]),
     );
+    child.stop = crate::stop::StopAction::sync(|target| crate::stop::default(target).map_err(rewrapped));
 
     let met = during_a_held_kill(
         &child.tree,
