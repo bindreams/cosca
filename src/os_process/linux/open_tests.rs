@@ -392,17 +392,13 @@ fn open_verified_is_unassessable_when_the_pidfds_fdinfo_names_another_pid() {
 
 /// An `Unassessable` verdict ends with what the open left undone.
 ///
-/// Mutant: the consequence dropped from the message.
+/// Mutants: the consequence is dropped from the message; the open says that no signal was sent.
 #[skuld::test]
 fn an_unassessable_verdict_ends_with_what_the_open_left_undone() {
     crate::log_capture::install();
     let result = open_verified_current_with_fdinfo(Ok(&fdinfo_naming(0)));
     match result {
-        Err(e @ Error::Unassessable { .. }) => assert!(
-            e.to_string()
-                .ends_with("; its exit cannot be observed and no signal was sent"),
-            "{e}"
-        ),
+        Err(e @ Error::Unassessable { .. }) => assert!(e.to_string().ends_with("; it was not opened"), "{e}"),
         other => panic!("expected Unassessable, got {other:?}"),
     }
 }

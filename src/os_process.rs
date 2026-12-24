@@ -117,22 +117,14 @@ pub(crate) enum WaitFor<'a> {
     Signalled(BorrowedHandle<'a>),
 }
 
-/// The words of what a failed look at a process leaves undone.
-#[cfg(unix)]
-macro_rules! exit_unobserved {
-    () => {
-        "its exit cannot be observed"
-    };
-}
-
 /// What is left undone when the look that arms an exit watch cannot go ahead (macOS).
 #[cfg(target_os = "macos")]
-pub(crate) const EXIT_CONSEQUENCE: &str = exit_unobserved!();
+pub(crate) const EXIT_CONSEQUENCE: &str = "its exit cannot be observed";
 
-/// What is left undone when an [`open_with`] cannot go ahead, for the errors it returns: the one open
-/// serves every act on the process.
+/// What is left undone when an [`open_with`] cannot go ahead, for the errors it returns. It says nothing of
+/// signals: the open does not know what its caller sent before.
 #[cfg(unix)]
-pub(crate) const OPEN_CONSEQUENCE: &str = concat!(exit_unobserved!(), " and no signal was sent");
+pub(crate) const OPEN_CONSEQUENCE: &str = "it was not opened";
 
 /// What a message calls a child whose pid is not known ([`OsChild::pid`](child::OsChild::pid)).
 pub(crate) const PIDLESS_CHILD: &str = "the child (pid unknown)";

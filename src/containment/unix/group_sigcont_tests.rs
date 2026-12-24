@@ -120,7 +120,7 @@ fn assert_named_refuser(error: &Error, member: u32) {
     assert!(said.contains(&format!("pid {member}: refused the signal")), "{said}");
 }
 
-/// Mutant: `probe_member` does not compare the member's session with the caller's, so the member is
+/// Mutant: the probe does not compare the member's session with the caller's, so the member is
 /// reported as refusing.
 #[skuld::test]
 fn a_sigcont_to_a_group_in_the_callers_session_reports_no_refuser(#[fixture(setuid)] _group: &Group) {
