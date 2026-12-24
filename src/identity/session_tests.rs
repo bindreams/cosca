@@ -51,7 +51,7 @@ fn an_equal_session_is_admitted() {
 /// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted; a
 /// missing boot is `ForeignBootSession`; a missing pid namespace is `ForeignPidNamespace`; the boot is compared
 /// before completeness; a mounted boot id counts as the kernel's; only the boot id's text is compared; the pid
-/// namespace is compared before the boot.
+/// namespace is compared before the boot; a blank boot id is another boot.
 #[skuld::test]
 fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
     let rows = [
@@ -83,6 +83,19 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
             SessionErrorKind::IncomparableBootSession,
         ),
         (but(|s| s.boot = None), SessionErrorKind::Incomplete),
+        // cosca writes no blank boot id.
+        (
+            but(|s| s.boot = Some(Boot::Kernel(String::new()))),
+            SessionErrorKind::Incomplete,
+        ),
+        (
+            but(|s| s.boot = Some(Boot::Mounted(String::new()))),
+            SessionErrorKind::Incomplete,
+        ),
+        (
+            but(|s| s.boot = Some(Boot::Kernel(" \n".into()))),
+            SessionErrorKind::Incomplete,
+        ),
         (
             but(|s| s.pid_ns = Some(4_026_532_417)),
             SessionErrorKind::ForeignPidNamespace,

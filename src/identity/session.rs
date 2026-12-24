@@ -29,7 +29,6 @@ pub(super) enum Boot {
 
 impl Boot {
     /// The id itself, whoever says it.
-    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn text(&self) -> &str {
         match self {
             Boot::Kernel(id) | Boot::Mounted(id) => id,
@@ -165,9 +164,10 @@ impl Session {
     }
 
     /// Whether this session lacks the boot or the pid namespace that `live`, of the same version and platform,
-    /// has. Not asked of the time namespace: a kernel can have none.
+    /// has. A blank boot id is none. Not asked of the time namespace: a kernel can have none.
     fn lacks_a_field_of(&self, live: &Session) -> bool {
-        (self.boot.is_none() && live.boot.is_some()) || (self.pid_ns.is_none() && live.pid_ns.is_some())
+        let no_boot = self.boot.as_ref().is_none_or(|boot| boot.text().trim().is_empty());
+        (no_boot && live.boot.is_some()) || (self.pid_ns.is_none() && live.pid_ns.is_some())
     }
 }
 
