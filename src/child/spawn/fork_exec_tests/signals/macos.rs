@@ -218,7 +218,7 @@ fn spawn_in_a_storm() {
         libc::SA_RESTART | libc::SA_NODEFER,
     );
     change_mask(libc::SIG_UNBLOCK, libc::SIGUSR1);
-    let sender = start_sender();
+    let (sender, sent) = start_sender();
     let spawning = std::panic::catch_unwind(|| {
         for spawn in 0..STORM_SPAWNS {
             let spawned = started_with(reset(CloneKind::Plain), &tool(TRUE), &|_| Ok(()));
@@ -239,11 +239,28 @@ fn spawn_in_a_storm() {
     if let Err(panic) = spawning {
         std::panic::resume_unwind(panic);
     }
-    assert_ne!(ENTERED.load(Ordering::SeqCst), 0, "no signal was handled");
+    let (handled, sent) = (ENTERED.load(Ordering::SeqCst), sent.load(Ordering::SeqCst));
+    assert_ne!(handled, 0, "no signal was handled");
+    // One more may be handled than counted: the kill can come between a send and its count.
+    assert!(handled >= sent, "{sent} signals were sent and {handled} handled");
 }
 
-/// Starts a process that sends this one `SIGUSR1`, again each time [`count_and_answer`] has answered.
-fn start_sender() -> NewChild {
+/// Starts a process that sends this one `SIGUSR1`, again each time [`count_and_answer`] has answered. Returns it with
+/// its count of the signals it has sent.
+fn start_sender() -> (NewChild, &'static AtomicUsize) {
+    // SAFETY: a new mapping, shared with the child of the fork below and never unmapped. All zeros is a valid count.
+    let sent: &'static AtomicUsize = unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            size_of::<AtomicUsize>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        &*page.cast()
+    };
     let (read, write) = std::io::pipe().expect("pipe");
     let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
     // Open for the rest of the process, as `ANSWERS` needs it.
@@ -253,24 +270,29 @@ fn start_sender() -> NewChild {
     unsafe {
         let storming = libc::getpid();
         match fork_libc(CloneKind::Plain).unwrap_or_else(|errno| panic!("fork the sender: errno {errno}")) {
-            Fork::Child => send_for_each_answer(storming, read_fd, write_fd),
-            Fork::Parent(sender) => sender,
+            Fork::Child => send_for_each_answer(storming, sent, read_fd, write_fd),
+            Fork::Parent(sender) => (sender, sent),
         }
     }
 }
 
-/// The sender's life: until it is killed, or `to` has ended.
+/// The sender's life, until it is killed or `to` has ended. It counts in `sent`.
 ///
 /// # Safety
 ///
 /// Called only in the child of a fork, with the two ends of the answers' pipe.
-unsafe fn send_for_each_answer(to: libc::pid_t, answers: RawFd, write_end: RawFd) -> ! {
+unsafe fn send_for_each_answer(to: libc::pid_t, sent: &AtomicUsize, answers: RawFd, write_end: RawFd) -> ! {
     let mut answer = 0u8;
     // SAFETY: async-signal-safe calls on descriptors this child owns, and a one-byte read into a valid buffer.
     unsafe {
         // So that the end of `to` ends the read.
         libc::close(write_end);
-        while libc::kill(to, libc::SIGUSR1) == 0 && libc::read(answers, (&raw mut answer).cast(), 1) == 1 {}
+        while libc::kill(to, libc::SIGUSR1) == 0 {
+            sent.fetch_add(1, Ordering::SeqCst);
+            if libc::read(answers, (&raw mut answer).cast(), 1) != 1 {
+                break;
+            }
+        }
         libc::_exit(0)
     }
 }
