@@ -1,6 +1,5 @@
-//! The async [`Command`]'s `get_*`, each the sync command's: one `get_*` per setting, except the
-//! environment's (`env`, `envs`, `env_remove`, `env_clear`) and [`graceful_stop`](Command::graceful_stop),
-//! whose closure cannot be read back. A setting with more than one setter (`arg`/`args`/`commandline`,
+//! The async [`Command`]'s `get_*`, each the sync command's: one `get_*` per setting, except
+//! [`graceful_stop`](Command::graceful_stop), whose closure cannot be read back. A setting with more than one setter (`arg`/`args`/`commandline`,
 //! `executable`/`raw_executable`) is read as one enum.
 //!
 //! Each answers what the command holds now, as the setters recorded it, never what a spawn would make of
@@ -8,6 +7,7 @@
 //! rest. A spawn whose future is dropped after its first poll, or that panics or is cancelled by the
 //! runtime's shutdown, leaves the command as [`Command::new`] makes it: see [`spawn`](Command::spawn).
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use super::Command;
@@ -46,6 +46,11 @@ impl Command {
     /// As [`Command::get_stderr`](crate::Command::get_stderr).
     pub fn get_stderr(&self) -> Option<StdioKind> {
         self.inner.get_stderr()
+    }
+
+    /// As [`Command::get_envs`](crate::Command::get_envs).
+    pub fn get_envs(&self) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> + '_ {
+        self.inner.get_envs()
     }
 
     /// As [`Command::get_current_dir`](crate::Command::get_current_dir).

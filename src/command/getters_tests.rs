@@ -18,6 +18,32 @@ fn words<const N: usize>(words: [&str; N]) -> Vec<OsString> {
     words.map(OsString::from).into()
 }
 
+/// Mutants: a removal is left out; what came before `env_clear` is listed; the calls are listed last first.
+#[skuld::test]
+fn get_envs_lists_the_calls_since_the_last_clear() {
+    let listed = |cmd: &Command| -> Vec<(String, Option<String>)> {
+        let text = |s: &OsStr| s.to_str().unwrap().to_owned();
+        cmd.get_envs()
+            .map(|(name, value)| (text(name), value.map(text)))
+            .collect()
+    };
+    let item = |name: &str, value: Option<&str>| (name.to_owned(), value.map(str::to_owned));
+    let mut cmd = unconfigured();
+    assert_eq!(listed(&cmd), []);
+    cmd.env("Z", "1").envs([("A", "2"), ("Z", "3")]).env_remove("GONE");
+    let calls = [
+        item("Z", Some("1")),
+        item("A", Some("2")),
+        item("Z", Some("3")),
+        item("GONE", None),
+    ];
+    assert_eq!(listed(&cmd), calls);
+    cmd.env_clear();
+    assert_eq!(listed(&cmd), []);
+    cmd.env_remove("B").env("B", "4");
+    assert_eq!(listed(&cmd), [item("B", None), item("B", Some("4"))]);
+}
+
 /// Mutant: the getter answers what an earlier setter recorded, or leaves `argv[0]` out.
 #[skuld::test]
 fn get_arguments_answers_the_setter_called_last() {
