@@ -16,11 +16,7 @@ use std::ops::ControlFlow;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
-};
-use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
@@ -597,24 +593,6 @@ impl ConsoleFacts {
     }
 }
 
-/// Clear the inherit flag on the parent's std handles before spawning. Prevents
-/// the child from inheriting the test runner's console handles. Best-effort.
-pub(crate) fn clear_std_handle_inheritance() {
-    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: standard Win32 call; handle is not closed.
-        unsafe {
-            if let Ok(h) = GetStdHandle(std_handle) {
-                if !h.is_invalid() {
-                    // Clear the INHERIT flag; dwflags=0 means "clear all bits in mask".
-                    _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
-                }
-            }
-        }
-    }
-    #[cfg(test)]
-    observe::record_inheritance_cleared();
-}
-
 /// Whether THIS process is attached to a console: `Ok(true)` attached, `Ok(false)` genuinely
 /// none, `Err` the probe itself failed.
 ///
@@ -852,10 +830,6 @@ fn terminate_with(
 
 /// Test-only records of what THIS thread did, with take semantics, mirroring `fault`.
 ///
-/// - `clear_std_handle_inheritance` ran, so a test can prove a refused spawn did not mutate this
-///   process first. The real handle flags cannot serve as the observation: the mutation is
-///   process-global and permanent, so any earlier contained spawn in the same test binary would
-///   already have made it meaningless.
 /// - A console event was sent ([`CtrlSend`]): a `CTRL_BREAK` to the group `terminate` addressed, once
 ///   Windows accepted the event, or the answer the proxy gave to the one a stop asked it to send. The
 ///   event lands asynchronously, so a test asserts this before it waits for the target's own
@@ -863,7 +837,7 @@ fn terminate_with(
 ///   unbounded.
 #[cfg(test)]
 pub(crate) mod observe {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     use crate::stop::proxy::protocol::{CtrlEvent, ProxyExit};
 
@@ -881,14 +855,7 @@ pub(crate) mod observe {
     }
 
     thread_local! {
-        static INHERITANCE_CLEARED: Cell<bool> = const { Cell::new(false) };
         static CTRL_SENDS: RefCell<Vec<CtrlSend>> = const { RefCell::new(Vec::new()) };
-    }
-    pub(crate) fn record_inheritance_cleared() {
-        INHERITANCE_CLEARED.with(|f| f.set(true));
-    }
-    pub(crate) fn take_inheritance_cleared() -> bool {
-        INHERITANCE_CLEARED.with(|f| f.replace(false))
     }
     pub(crate) fn record_ctrl_send(send: CtrlSend) {
         CTRL_SENDS.with(|s| s.borrow_mut().push(send));

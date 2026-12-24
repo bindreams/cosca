@@ -1700,7 +1700,7 @@ pub(crate) fn unix_setup_for(mode: Option<ContainMode>) -> UnixSetup {
 }
 
 /// The Windows pre-spawn containment decision. Encodes ONLY the decision; the caller applies it (`creation_flags`
-/// onto the command, the root env marker, `clear_std_handle_inheritance`).
+/// onto the command, the root env marker).
 #[cfg(windows)]
 pub(crate) struct WindowsContain {
     /// Whether the root starts suspended: a Strongest root, until it is in its job (assigned in attach).

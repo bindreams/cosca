@@ -117,9 +117,6 @@ pub(crate) fn spawn_raw(
     // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
     // spawns CREATE_SUSPENDED and is job-assigned + resumed in `attach_or_fault`.
     let req = cmd.contain_request();
-    // Composed and validated, like the stdio below, BEFORE `clear_std_handle_inheritance`, which is
-    // a process-global `SetHandleInformation` on THIS process's std handles that nothing undoes: a
-    // refused spawn must not have mutated the parent.
     let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
 
     // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
@@ -154,11 +151,6 @@ pub(crate) fn spawn_raw(
     let flags = plan.creation_flags;
     // This process's console is read once, before the create.
     let console = crate::containment::windows::ConsoleFacts::at_spawn(flags);
-
-    // Nothing above is refused after this point.
-    if req.mode.is_some() {
-        crate::containment::windows::clear_std_handle_inheritance();
-    }
 
     // UNDER THE LOCK: mark the listed child ends inheritable, spawn, then CLOSE the child ends and
     // the attribute list BEFORE the guard releases on EVERY path.
