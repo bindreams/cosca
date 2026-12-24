@@ -27,13 +27,6 @@ mod getters;
 /// included, and a child that asks for such a name is given the first. On Unix an `environ` entry with no
 /// `=` after its first byte is not passed on.
 ///
-/// On Windows a command with none of [`executable`](Command::executable),
-/// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) and an fd >= 3 is started
-/// by std, which sorts a changed environment and passes on one entry of each name. Of a name this process
-/// holds twice and no call names, a [contained](Command::contain) child gets the first entry and any other
-/// child the last. Set the name with `env`, or use `executable`, to choose. Without containment, a name
-/// removed and set again keeps its inherited spelling.
-///
 /// # Programs started without cosca
 ///
 /// On macOS and Windows, a program this process starts without cosca while a spawn runs on another
@@ -177,13 +170,13 @@ impl Command {
     /// # Platform note
     ///
     /// Combining `commandline` with [`executable`](Self::executable) is supported
-    /// on both POSIX and Windows. On Windows the raw `CreateProcessW` backend sets
+    /// on both POSIX and Windows. On Windows cosca sets
     /// the loaded image (`lpApplicationName`) independently of the command line
     /// (`lpCommandLine`), so `executable` selects the file that runs while the
     /// child's `argv[0]` is the command line's first token.
     ///
     /// Without `executable`, the loaded image comes from `line`'s own first token instead (see
-    /// [`crate::quote::windows::first_token_and_rest_wide`]'s doc for exactly how that token is
+    /// [`crate::quote::windows::first_token_wide`]'s doc for exactly how that token is
     /// extracted). An UNQUOTED path containing a space fails closed with `NotFound` there rather
     /// than being found via successive whitespace-delimited prefixes the way a NULL
     /// `lpApplicationName` would be by `CreateProcessW` itself — see that doc for why (it is the
@@ -203,10 +196,8 @@ impl Command {
     /// `executable("/bin/busybox").args(["sh", "-c", "..."])` correctly loads
     /// busybox while the child sees `"sh"` as its `argv[0]`.
     ///
-    /// On Windows, a set `executable` routes through the raw
-    /// `CreateProcessW` backend, which sets `lpApplicationName` independently of
-    /// `lpCommandLine` — so `argv[0]` is preserved (it no longer degrades to the
-    /// executable path), and combining `executable` with
+    /// On Windows, `executable` sets `lpApplicationName` independently of
+    /// `lpCommandLine` — so `argv[0]` is preserved, and combining `executable` with
     /// [`commandline`](Self::commandline) is supported. A bare or relative
     /// `executable` is resolved with a deliberate rule (not full `CreateProcessW`
     /// search parity): a name containing a path separator resolves against the
@@ -232,25 +223,10 @@ impl Command {
     /// `std::env::current_exe()?.with_file_name("helper.exe")` to reach the app directory
     /// explicitly.
     ///
-    /// **The rule follows the BACKEND, not this setter.** A [`fd`](Self::fd) mapping a descriptor >= 3,
-    /// [`raw_executable`](Self::raw_executable) or [`close_fds`](Self::close_fds) also routes a
-    /// Windows spawn through the raw backend, so `Command::new().arg("sub/helper").fd(3, ..)` is
-    /// resolved by everything described here — against the CHILD's working directory
-    /// ([`current_dir`](Self::current_dir) when set) — even with no `executable` set at all. (`raw_executable` itself does not add a second bare-name search: its image is
-    /// completed rather than searched — see its own doc — so this rule has nothing to resolve for it; it
-    /// matters here only as a second way to land on the raw backend.) [`elevate`](Self::elevate)
-    /// refuses `executable` and `raw_executable` (see "Elevation" below) and cannot map fd >= 3, so a
-    /// spawn launched through UAC never reaches this rule. Where this process is already elevated,
-    /// `elevate` makes an ordinary spawn, which `close_fds` routes here.
-    ///
-    /// **A spawn that is not launched through UAC and reaches no trigger — no
-    /// `executable`/`raw_executable`, no `close_fds`, no `fd` mapping a descriptor >= 3 — stays on the
-    /// DEFAULT Windows backend, `std::process::Command`, and none of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
-    /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
-    /// above — DOES search the app directory. It searches the app directory, the system directories, then this
-    /// process's `PATH`. The child's own `PATH` comes before all of them when an env call names `PATH`, after
-    /// `env_clear`, and when the command is contained. So a contained and an uncontained spawn of one bare name
-    /// can run different programs; with `executable` both run the same one.
+    /// Every Windows spawn is looked up by these rules, whether `executable`, `argv[0]` or a
+    /// [`commandline`](Self::commandline)'s first token names the program. Two are not:
+    /// [`raw_executable`](Self::raw_executable), whose file is completed and never searched for, and a
+    /// spawn [`elevate`](Self::elevate) launches through UAC.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
@@ -375,9 +351,8 @@ impl Command {
     ///   device (`\\.\`) working directory is refused too: Win32 completes it to
     ///   `\\bin\tool.exe`, off that directory's volume (measured). So is a relative one whose
     ///   `..` Win32 completes past a verbatim share, to a share root or no share at all, or off a
-    ///   device directory's drive, share or device (`..\..\t.exe` on `\\.\C:\d`). The `std`
-    ///   backend and cosca before this rule resolved such a rooted name onto the directory's own
-    ///   volume.
+    ///   device directory's drive, share or device (`..\..\t.exe` on `\\.\C:\d`). `std`
+    ///   resolves such a rooted name onto the directory's own volume.
     /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, and nothing is there: the search
     ///   above ran and nothing matched, or, on Linux and macOS, the OS found nothing at a name with a `/`.
     ///
@@ -467,15 +442,9 @@ impl Command {
     ///
     /// It governs the search of a bare name's `PATH` (on Windows also the system directories) that
     /// cosca makes, in the spawn and in [elevation](Self::elevate)'s detection of its front (`sudo`,
-    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. These searches are not
-    /// cosca's, and ignore it too:
-    ///
-    /// - on Windows, the program of a spawn that is not launched through UAC and sets none of
-    ///   [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) and
-    ///   [`close_fds`](Self::close_fds) and maps no descriptor from 3 up: std spawns it, and searches
-    ///   by its own rules;
-    /// - the elevated program, which the front (`sudo`, `doas`, `pkexec`, `osascript`, and on Windows
-    ///   the consent launch) looks up itself.
+    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. The search for
+    /// the elevated program is not cosca's, and ignores it too: the front (`sudo`, `doas`, `pkexec`,
+    /// `osascript`, and on Windows the consent launch) looks that program up itself.
     pub fn on_lookup_error(&mut self, policy: ErrorPolicy) -> &mut Command {
         self.lookup_policy = policy;
         self
@@ -512,17 +481,13 @@ impl Command {
     ///
     /// # Platform note
     ///
-    /// A descriptor `slot >= 3` is delivered on Windows through the raw
-    /// `CreateProcessW` backend's MSVCRT `lpReserved2` fd-table, so only a child
+    /// A descriptor `slot >= 3` is delivered on Windows through
+    /// `CreateProcessW`'s MSVCRT `lpReserved2` fd-table, so only a child
     /// linked against the MSVC/UCRT runtime sees it as a numbered fd; a non-MSVCRT
     /// child (foreign or no CRT) cannot recover it — inherent to the CRT-private
     /// table, not a bug. `Stdio::inherit()` on a `slot >= 3` (no defined parent
     /// stream) and a chained merge (a merge whose target is itself a merge) remain
     /// [`Error::Unsupported`](crate::error::Error::Unsupported) on every platform.
-    ///
-    /// Routing to that backend also applies [`executable`](Self::executable)'s Windows
-    /// resolution policy — and its error kinds — to the program name, whether or not
-    /// `executable` is set.
     pub fn fd(&mut self, slot: impl Into<Fd>, target: Stdio) -> Result<&mut Command, Error> {
         let slot = slot.into();
         // Refuse a negative descriptor number explicitly, in both debug and release. A
@@ -593,11 +558,8 @@ impl Command {
     /// `exec`; none is closed in this process. Without it, every descriptor without `FD_CLOEXEC`
     /// reaches the child, as POSIX inherits them.
     ///
-    /// - **Windows:** the child gets only the handles it is handed (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`),
-    ///   which only cosca's own spawn route does, so this puts the spawn on it. cosca's search finds the
-    ///   program, with no app directory and no current directory
-    ///   ([`on_lookup_error`](Self::on_lookup_error)), and the child gets the spawn's one environment
-    ///   snapshot.
+    /// - **Windows:** nothing changes. Every child cosca starts itself gets only the handles it is
+    ///   handed (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), with or without this.
     /// - **Linux:** `close_range(CLOSE_RANGE_CLOEXEC)` (5.11), and where that is refused (an older
     ///   kernel, a seccomp filter), a walk of the child's `/proc/self/fd`. Where the host refuses both,
     ///   the spawn fails with [`Error::Unsupported`] naming both; where `/proc` cannot be used for
@@ -644,10 +606,7 @@ impl Command {
     /// left by [`env`](Self::env), `env_remove` and `env_clear`), else to the root of `E:`. It is
     /// done in the parent, once per spawn. A child started unelevated, or by a caller already
     /// elevated, gets the `=E:` it was completed from; one started through the consent prompt gets
-    /// a fresh environment, and only the completed directory carries over. A drive-relative one on
-    /// another drive therefore gives an unelevated child started by std an environment block
-    /// built by std (sorted, one entry per name) instead of this process's block as it is ([The
-    /// child's environment](Self#the-childs-environment)). The `=E:` rule is
+    /// a fresh environment, and only the completed directory carries over. The `=E:` rule is
     /// [`executable`](Self::executable)'s: it stands in for Win32's own test, which opens the
     /// value as a directory, so some hand-written values come out differently.
     ///
@@ -1139,8 +1098,8 @@ impl Command {
     /// | `CREATE_SUSPENDED` | cosca suspends and resumes a contained root itself | [`spawn_suspended`](Self::spawn_suspended) |
     /// | `CREATE_NEW_PROCESS_GROUP` | decides whether the child leads a console process group, which `CTRL_BREAK` delivery needs | [`new_process_group`](Self::new_process_group) |
     /// | `CREATE_NEW_CONSOLE` | measured: the child gets its own *visible* console window, overriding a requested window suppression | [`new_console`](Self::new_console) |
-    /// | `CREATE_UNICODE_ENVIRONMENT` | both backends supply it structurally, so a caller can neither set nor clear it meaningfully | none |
-    /// | `EXTENDED_STARTUPINFO_PRESENT` | it announces a structure only the spawn backend can supply | none |
+    /// | `CREATE_UNICODE_ENVIRONMENT` | every spawn supplies it structurally, so a caller can neither set nor clear it meaningfully | none |
+    /// | `EXTENDED_STARTUPINFO_PRESENT` | it announces a structure only the spawn itself can supply | none |
     /// | `DETACHED_PROCESS` | carries a console consequence cosca must record | [`detached`](Self::detached) |
     /// | `CREATE_NO_WINDOW` | same | [`no_window`](Self::no_window) |
     /// | `CREATE_BREAKAWAY_FROM_JOB` | same, plus the failure classification the raw bit would lose | [`breakaway_from_job`](Self::breakaway_from_job) |
@@ -1152,6 +1111,13 @@ impl Command {
         self
     }
 
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        allow(
+            dead_code,
+            reason = "read by the Windows and macOS spawns; elsewhere only the tests do"
+        )
+    )]
     pub(crate) fn flags_request(&self) -> &FlagsRequest {
         &self.flags
     }
@@ -1256,6 +1222,10 @@ impl Command {
         self.fd_marker_suppressed = true;
     }
 
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "read only by the macOS fd-marker install; dead off unix")
+    )]
     pub(crate) fn fd_marker_suppressed(&self) -> bool {
         self.fd_marker_suppressed
     }

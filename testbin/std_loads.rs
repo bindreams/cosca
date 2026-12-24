@@ -1,11 +1,8 @@
 //! M5, std's column: the `std-loads <t> <image>` and `std-loads-dup <t> <image>` modes.
 //!
-//! Each row spawns an argv-only command three ways and prints `<row>: std=… cosca=… raw_fd3=…`:
-//! `std::process::Command`; an argv-only `cosca::Command`, which `main` sends through std's
-//! route; and the same with fd 3 mapped, which `main` sends to the raw backend. A `.contain()` row
-//! gives std `main`'s `prepare` stand-in (`env_clear()`, then this process's variables) and records
-//! `stand_in_matches=`, whether std and cosca loaded the same file: when not, the stand-in is not
-//! `main`'s route.
+//! Each row spawns an argv-only command two ways and prints `<row>: std=… cosca=…`:
+//! `std::process::Command`, and an argv-only `cosca::Command`. A `.contain()` row gives std the same
+//! environment by `env_clear()` and then this process's variables.
 //!
 //! The planted programs are copies of `cosca_testbin_image`, which prints `image=` and `cwd=`.
 //! `<t>` is the probe's cwd, and `<t>\p` is first on its `PATH` (set by the test). Directories
@@ -108,28 +105,13 @@ const KEYS: &[&str] = &["image", "cwd"];
 fn measure(name: &str, row: &Row, render: &Render) {
     let std_col = std_run(&mut row.std_command(), KEYS, render);
     let cosca_col = cosca_run(&mut row.cosca_command(), KEYS, render);
-    let mut raw = row.cosca_command();
-    raw.fd(3, cosca::Stdio::null()).expect("map fd 3");
-    let raw_col = cosca_run(&mut raw, KEYS, render);
-    if row.contain {
-        println!(
-            "{name}: std={std_col} cosca={cosca_col} raw_fd3={raw_col} stand_in_matches={}",
-            std_col == cosca_col
-        );
-    } else {
-        println!("{name}: std={std_col} cosca={cosca_col} raw_fd3={raw_col}");
-    }
+    println!("{name}: std={std_col} cosca={cosca_col}");
 }
 
-/// A row with no std counterpart (cosca's own checks): cosca's two routes only.
+/// A row with no std counterpart (cosca's own checks).
 fn measure_cosca(name: &str, build: impl Fn() -> cosca::Command, render: &Render) {
     let cosca_col = cosca_run(&mut build(), KEYS, render);
-    let mut raw = build();
-    let raw_col = match raw.fd(3, cosca::Stdio::null()) {
-        Ok(_) => cosca_run(&mut raw, KEYS, render),
-        Err(e) => crate::measure::cosca_error(&e),
-    };
-    println!("{name}: std=n/a cosca={cosca_col} raw_fd3={raw_col}");
+    println!("{name}: std=n/a cosca={cosca_col}");
 }
 
 fn plant(image: &str, to: &Path) {
@@ -319,7 +301,7 @@ pub fn run(t: &str, image: &str) {
         measure(name, row, &render);
     }
 
-    // Error precedence, which only cosca's routes have.
+    // Error precedence, which only cosca has.
     measure_cosca(
         "order_nul_cwd_no_program",
         || {
@@ -389,10 +371,7 @@ pub fn run_dup(t: &str, image: &str) {
     ] {
         let std_col = path_entries(crate::measure::std_stdout(&mut row.std_command()), &render);
         let cosca_col = path_entries(crate::measure::cosca_stdout(&mut row.cosca_command()), &render);
-        let mut raw = row.cosca_command();
-        raw.fd(3, cosca::Stdio::null()).expect("map fd 3");
-        let raw_col = path_entries(crate::measure::cosca_stdout(&mut raw), &render);
-        println!("{name}: std={std_col} cosca={cosca_col} raw_fd3={raw_col}");
+        println!("{name}: std={std_col} cosca={cosca_col}");
     }
 }
 

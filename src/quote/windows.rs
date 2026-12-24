@@ -67,8 +67,7 @@ fn append_arg(cmd: &mut Vec<u16>, arg: &[u16]) {
 }
 
 /// Like [`first_token_wide`], but also returns the remainder of the command
-/// line AFTER the first token (with the separating whitespace consumed). Used
-/// to feed `raw_arg` the args-only portion (std prepends the program itself).
+/// line AFTER the first token (with the separating whitespace consumed).
 /// Returns `None` only for empty/whitespace-only input.
 ///
 /// # Behaviour change from `CreateProcessW`'s own NULL-`lpApplicationName` heuristic
@@ -126,7 +125,8 @@ pub fn first_token_and_rest_wide(cmd: &[u16]) -> Option<(Vec<u16>, Vec<u16>)> {
 /// `argv[0]`. In both cases this function returns `None`. The token shape
 /// otherwise matches: a leading `"` runs to the next `"` (or to the end if
 /// unterminated); an unquoted token runs to the next space/tab; backslashes
-/// are literal here (no escaping).
+/// are literal here (no escaping). An unquoted path with a space in it is
+/// therefore cut at that space: see [`first_token_and_rest_wide`].
 pub fn first_token_wide(cmd: &[u16]) -> Option<Vec<u16>> {
     first_token_and_rest_wide(cmd).map(|(first, _)| first)
 }

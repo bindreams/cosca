@@ -24,8 +24,8 @@ pub fn reports(backend: &str, nulled: &str) -> Vec<String> {
 
 /// Every route spawned, and its grandchild got the std handles that `set` implies (`all`, or std
 /// handle names joined by `+`, each optionally prefixed `invalid:`), saw fd 3 as expected, and
-/// inherited the stray handle only where the route listed it. The std and argv routes inherit every
-/// inheritable handle (std's behavior), so their stray state is not checked.
+/// inherited the stray handle only where the route listed it. The std route is a
+/// plain std spawn, which inherits every inheritable handle, so its stray state is not checked.
 pub fn assert_every_route(backend: &str, set: &str) {
     // `invalid:` sets `INVALID_HANDLE_VALUE` rather than null; the child must see the same.
     let nulled = set.strip_prefix("invalid:").unwrap_or(set);
@@ -56,9 +56,9 @@ pub fn assert_every_route(backend: &str, set: &str) {
         // handle for a slot: a child end that is null there (a merge from a null slot) takes its null
         // only through the flag.
         let used = nulled != "all" || matches!(route, "pipe_out" | "null_io" | "pipe_fd3");
-        // `std`'s route has no flag and inherits blanket, so the child gets this process's own
-        // values, which `invalid:` made -1. The raw backend passes no handle to inherit: null.
-        let blank = if set.starts_with("invalid:") && !used && matches!(route, "std" | "argv") {
+        // std sets no flag and inherits blanket, so its child gets this process's own values, which
+        // `invalid:` made -1. cosca passes no handle to inherit: null.
+        let blank = if set.starts_with("invalid:") && !used && route == "std" {
             "invalid"
         } else {
             "null"
@@ -94,7 +94,7 @@ pub fn assert_every_route(backend: &str, set: &str) {
             assert_eq!(nul, want_nul, "route {route} with {nulled} nulled: {line}");
         }
         match *route {
-            "std" | "argv" => {}
+            "std" => {}
             "listed" => assert_eq!(stray, "true", "route {route} with {nulled} nulled: {line}"),
             _ => assert_eq!(stray, "false", "route {route} with {nulled} nulled: {line}"),
         }

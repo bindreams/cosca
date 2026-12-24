@@ -467,15 +467,15 @@ pub(crate) fn plan_runas(cmd: &Command, env: &SpawnEnv, host: &Host) -> Result<R
     // already elevated — the exact "depends which path ran" divergence these checks exist to
     // remove.
 
-    // Judged in the raw backend's order (program, working directory, arguments), so a request wrong
-    // in several fields names the same one on either backend.
+    // Judged in the ordinary spawn's order (program, working directory, arguments), so a request wrong
+    // in several fields names the same one on either route.
     //
     // The batch gate judges the program, its NUL included. It refuses a `.bat`/`.cmd` spelled in
     // argv[0]. `ShellExecuteEx`'s `runas` resolves the `batfile` association, which routes through
     // `cmd.exe` and substitutes `lpParameters` into `%*` UNESCAPED — and `join_wide` quotes only for
     // whitespace, never for cmd metacharacters, so `args(["setup.bat", "a&calc"])` is command
-    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the raw and std backends
-    // both refuse outright.
+    // injection into an ELEVATED cmd.exe. That is CVE-2024-24576, which the ordinary spawn
+    // refuses outright too.
     let program_path = std::path::Path::new(program);
     crate::child::spawn::reject_batch_path(program_path)?;
     // Both gates are needed. The batch gate judges the name Win32 resolves the token to;

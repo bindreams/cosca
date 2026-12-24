@@ -1,5 +1,5 @@
-//! The raw and std Windows backends hand a child the same environment block — names, values and
-//! order — for the same inherited environment and env ops.
+//! The environment block a Windows child gets: names, values and order, for a stated inherited
+//! environment and env calls.
 
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -11,25 +11,24 @@ use std::os::windows::ffi::OsStringExt;
 mod common;
 
 #[cfg(windows)]
-/// The environment every intermediate process starts with, and so the one both backends inherit.
+/// The environment every intermediate process starts with, and so the one its child inherits.
 const INHERITED: [(&str, &str); 4] = [("Path", "inh"), ("SS", "inh"), ("Foo", "inh"), ("zz", "inh")];
 
 #[cfg(windows)]
-/// The block a child spawned through `backend` receives.
+/// The block a cosca child receives after `ops`.
 ///
 /// The inherited environment is controlled without touching this process's own: an intermediate
 /// `cosca_testbin` is started with exactly [`INHERITED`] plus `SystemRoot` (set on the
 /// intermediate's `Command`, so nothing here mutates this process's environment and no test can
-/// race on it). The intermediate never changes its environment, so both backends' inherited base
-/// is identical by construction; it then spawns `dump-env-block` through `backend` with `ops`.
-fn child_block(backend: &str, ops: &[String]) -> Vec<OsString> {
+/// race on it). The intermediate never changes its environment; it then spawns `dump-env-block` with
+/// `ops`.
+fn child_block(ops: &[String]) -> Vec<OsString> {
     let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
     let mut cmd = std::process::Command::new(common::testbin());
     cmd.env_clear()
         .envs(INHERITED)
         .env("SystemRoot", system_root)
         .arg("spawn-dump-env-block")
-        .arg(backend)
         .args(ops);
     let out = common::output_locked(&mut cmd).expect("spawn intermediate");
     assert!(
@@ -60,11 +59,10 @@ fn parse_block(stdout: &[u8]) -> Vec<OsString> {
 /// Uncontained and contained alike: a contained child's environment is the caller's ops over the
 /// inherited one, plus the root marker, so a removed or cleared variable stays out of it.
 #[skuld::test]
-fn raw_and_std_backends_give_a_child_the_same_environment_block() {
+fn a_child_gets_the_inherited_environment_with_the_calls_applied() {
     let system_root = std::env::var("SystemRoot").expect("SystemRoot");
     let set_root = format!("set:SystemRoot={system_root}");
-    // Each case: the ops, entries std's block must contain (a control that the case exercises what
-    // it names), and inherited entries it must not.
+    // Each case: the ops, entries the child's block must contain, and inherited entries it must not.
     let cases: [(Vec<&str>, Vec<&str>, Vec<&str>); 6] = [
         (vec!["set:PATH=x"], vec!["Path=x"], vec!["Path=inh"]),
         (vec!["remove:PATH", "set:Path=x"], vec!["Path=x"], vec!["Path=inh"]),
@@ -96,41 +94,34 @@ fn raw_and_std_backends_give_a_child_the_same_environment_block() {
                 // The intermediate's environment has no marker, so the child is a root and gets it.
                 present.push("__COSCA_GROUP_ROOT=1");
             }
-            let std = child_block("std", &ops);
+            let block = child_block(&ops);
             for entry in present {
                 assert!(
-                    std.iter().any(|e| e == entry),
-                    "{ops:?}: std block lacks {entry:?}: {std:?}"
+                    block.iter().any(|e| e == entry),
+                    "{ops:?}: the block lacks {entry:?}: {block:?}"
                 );
             }
             for entry in absent {
                 assert!(
-                    !std.iter().any(|e| e == entry),
-                    "{ops:?}: std block has {entry:?}: {std:?}"
+                    !block.iter().any(|e| e == entry),
+                    "{ops:?}: the block has {entry:?}: {block:?}"
                 );
             }
-            assert_eq!(child_block("raw", &ops), std, "{ops:?}");
         }
     }
 }
 
 #[cfg(windows)]
-/// With no ops the raw backend passes this process's block on byte for byte, as std's NULL block
-/// does: unsorted entries and an `EnvKey`-equal duplicate reach both children unchanged. The
+/// With no ops the child gets this process's block byte for byte: unsorted entries and an
+/// `EnvKey`-equal duplicate reach it unchanged. The
 /// intermediate's block is built by `spawn-with-env-block`, since std's `Command` would clean it.
 /// No `=`-less entry: `CreateProcessW` refuses one (see `create_process_block_acceptance`), so no
 /// parent can hand its child such a block.
 #[skuld::test]
-fn with_no_ops_both_backends_pass_the_parent_block_verbatim() {
+fn with_no_ops_a_child_gets_the_parent_block_verbatim() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let entries = [system_root.as_str(), "Path=a", "zz=1", "PATH=b", "ß=1", "SS=2"];
-    let std = block_of_a_child_of(&entries, "std");
-    assert_eq!(
-        std,
-        as_the_os_delivers(&entries),
-        "std's child is the control: it must see the parent block, plus only what the OS adds"
-    );
-    assert_eq!(block_of_a_child_of(&entries, "raw"), std);
+    assert_eq!(block_of_a_child_of(&entries, ""), as_the_os_delivers(&entries));
 }
 
 #[cfg(windows)]
@@ -148,11 +139,11 @@ fn as_the_os_delivers(entries: &[&str]) -> Vec<OsString> {
 }
 
 #[cfg(windows)]
-/// The block a child gets from a process whose own block is exactly `entries`. `dump_args` is the backend
-/// and any ops, space-separated.
-fn block_of_a_child_of(entries: &[&str], dump_args: &str) -> Vec<OsString> {
+/// The block a child gets from a process whose own block is exactly `entries`. `ops` are
+/// space-separated.
+fn block_of_a_child_of(entries: &[&str], ops: &str) -> Vec<OsString> {
     let mut cmd = std::process::Command::new(common::testbin());
-    cmd.arg("spawn-with-env-block").arg(dump_args).args(entries);
+    cmd.arg("spawn-with-env-block").arg(ops).args(entries);
     let out = common::output_locked(&mut cmd).expect("spawn");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     parse_block(&out.stdout)
@@ -186,55 +177,7 @@ fn a_change_touches_only_the_name_it_gives() {
             vec!["New=1", root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
         ),
     ] {
-        assert_eq!(
-            block_of_a_child_of(&entries, &format!("raw {ops}")),
-            as_the_os_delivers(&want),
-            "{ops}"
-        );
-    }
-}
-
-#[cfg(windows)]
-/// std's `Command` holds one entry of a name. A contained child gets the first, which a raw one reads; an
-/// uncontained one gets the last, as std reads its own environment. A name the command sets has that value.
-/// The inherited marker makes the contained spawn nested.
-///
-/// Mutants: an uncontained child is handed the reading's variables; a contained one is handed the calls
-/// alone.
-#[skuld::test]
-fn a_changed_std_child_gets_one_entry_of_a_name_held_twice() {
-    let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    let entries = [
-        system_root.as_str(),
-        "Path=a",
-        "Twice=a",
-        "zz=1",
-        "PATH=b",
-        "TWICE=b",
-        "__COSCA_GROUP_ROOT=1",
-    ];
-    for (ops, path, twice) in [
-        ("contain", "a", "a"),
-        ("contain set:New=1", "a", "a"),
-        ("set:New=1", "b", "b"),
-        ("set:PATH=c", "c", "b"),
-        ("set:TWICE=c", "b", "c"),
-    ] {
-        let block = block_of_a_child_of(&entries, &format!("std {ops}"));
-        let of = |name: &str| -> Vec<OsString> {
-            let prefix = format!("{name}=");
-            block
-                .iter()
-                .filter(|e| e.to_string_lossy().to_ascii_uppercase().starts_with(&prefix))
-                .cloned()
-                .collect()
-        };
-        assert_eq!(of("PATH"), [OsString::from(format!("Path={path}"))], "{ops}: {block:?}");
-        assert_eq!(
-            of("TWICE"),
-            [OsString::from(format!("Twice={twice}"))],
-            "{ops}: {block:?}"
-        );
+        assert_eq!(block_of_a_child_of(&entries, ops), as_the_os_delivers(&want), "{ops}");
     }
 }
 

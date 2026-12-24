@@ -1,8 +1,7 @@
 //! [`ChildEnd`] on Windows: a handle the child receives, or none.
 
 use std::fs::File;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::process::Stdio;
+use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 
 /// A child-side handle. It is absent when the parent's matching std handle is null (a GUI process's
 /// or a service's), when the child has a console of its own (`new_console()`) and the handle is a console
@@ -46,17 +45,5 @@ impl From<File> for ChildEnd {
 impl AsRawHandle for ChildEnd {
     fn as_raw_handle(&self) -> RawHandle {
         self.0.as_ref().map_or(std::ptr::null_mut(), AsRawHandle::as_raw_handle)
-    }
-}
-
-/// For `std::process::Command`, which takes the end and closes it. An absent end becomes the null
-/// `OwnedHandle` that `std` accepts and itself produces for a null std handle; `std` drops it.
-impl From<ChildEnd> for Stdio {
-    fn from(end: ChildEnd) -> Stdio {
-        match end.0 {
-            Some(h) => Stdio::from(h),
-            // SAFETY: a null handle owns nothing; `std` documents that `OwnedHandle` may be null.
-            None => Stdio::from(unsafe { OwnedHandle::from_raw_handle(std::ptr::null_mut()) }),
-        }
     }
 }

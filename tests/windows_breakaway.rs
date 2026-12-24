@@ -149,27 +149,11 @@ fn a_silent_breakaway_job_accepts_the_raw_flag() {
 }
 
 // ===== the same shapes through cosca =====
-//
-// The `argv` legs are the point of this section: the routing rule sends an `executable()` to the
-// raw backend, so a helper written in the existing testbin style would exercise only that one —
-// and the std path is the one most spawns take. What makes each leg's NAME true is
-// `child::spawn::spawn_tests::routes_to_raw_backend_answers_for_executables_and_high_descriptors`
-// for these exact two builder shapes; the `control-block` child reports no backend evidence of
-// its own, so no assertion here restates the routing rule.
 
 #[cfg(windows)]
 #[skuld::test]
-fn cosca_breaks_a_child_away_via_the_std_backend() {
-    let r = breakaway_report("permit", "argv");
-    assert_eq!(report_field(&r, "limits"), "breakaway-ok", "wrong job shape: {r}");
-    assert_eq!(report_field(&r, "spawn"), "Ok", "{r}");
-    assert_eq!(report_field(&r, "in_inner"), "0", "{r}");
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn cosca_breaks_a_child_away_via_the_raw_backend() {
-    let r = breakaway_report("permit", "exec");
+fn cosca_breaks_a_child_away() {
+    let r = breakaway_report("permit", "cosca");
     assert_eq!(report_field(&r, "limits"), "breakaway-ok", "wrong job shape: {r}");
     assert_eq!(report_field(&r, "spawn"), "Ok", "{r}");
     assert_eq!(report_field(&r, "in_inner"), "0", "{r}");
@@ -179,16 +163,8 @@ fn cosca_breaks_a_child_away_via_the_raw_backend() {
 /// The raw vehicle gets `Io-5` for this shape (`a_forbidding_job_denies_the_raw_flag`); cosca
 /// turns the same refusal into a typed error naming the job's limit and the remedy.
 #[skuld::test]
-fn a_forbidding_job_yields_a_typed_containment_error_via_the_std_backend() {
-    let r = breakaway_report("forbid", "argv");
-    assert_eq!(report_field(&r, "limits"), "none", "wrong job shape: {r}");
-    assert_eq!(report_field(&r, "spawn"), "Containment", "{r}");
-}
-
-#[cfg(windows)]
-#[skuld::test]
-fn a_forbidding_job_yields_a_typed_containment_error_via_the_raw_backend() {
-    let r = breakaway_report("forbid", "exec");
+fn a_forbidding_job_yields_a_typed_containment_error() {
+    let r = breakaway_report("forbid", "cosca");
     assert_eq!(report_field(&r, "limits"), "none", "wrong job shape: {r}");
     assert_eq!(report_field(&r, "spawn"), "Containment", "{r}");
 }

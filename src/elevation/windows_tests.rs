@@ -1139,8 +1139,7 @@ fn the_batch_gate_is_named_before_a_poisoned_argument() {
 /// same refusal, so they check the fields in one order and word each refusal alike: a wording
 /// difference reads to a caller as two different defects.
 ///
-/// The raw request names the program a second time, in `executable()`, to take the raw route; the
-/// elevated launch refuses that setter, so its request omits it. A clean program is this test
+/// A clean program is this test
 /// binary: the raw lookup refuses a missing one before the arguments. Every row carries a NUL, so
 /// the raw spawn is refused before `CreateProcessW`.
 #[skuld::test]
@@ -1166,7 +1165,7 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
         let mut elevated = crate::test_child::command(Console::Hidden);
         elevated.args([&program, &argument]).elevate();
         let mut raw = crate::test_child::command(Console::Hidden);
-        raw.executable(&program).args([&program, &argument]);
+        raw.args([&program, &argument]);
         if dir {
             elevated.current_dir(&poisoned_dir);
             raw.current_dir(&poisoned_dir);
@@ -1183,13 +1182,12 @@ fn every_poisoned_subset_of_the_shared_fields_gets_one_refusal_on_the_elevated_a
 }
 
 /// A program refused on its shape is named before a poisoned working directory or argument, by the
-/// elevated launch, by the std route, and by the raw backend through either setter and through
-/// neither. Every row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the
+/// elevated launch, and by the raw backend through either setter and through neither. Every row carries a NUL, so no spawn reaches `CreateProcessW` even if it admits the
 /// program.
 ///
 /// Mutants: `plan_runas` reads the directory or the arguments before `reject_elevated_program`;
 /// `exact_in` reads the directory before the program; `Name::new` admits a verbatim share-less UNC
-/// name; the std route leaves the program to std; `target` reads the directory before the program
+/// name; `target` reads the directory before the program
 /// with neither setter.
 #[skuld::test]
 fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_both_backends() {
@@ -1222,7 +1220,6 @@ fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_bo
             };
             let elevated = request(|c, _| _ = c.elevate());
             let mut argv_only = request(|_, _| {});
-            let mut closing = request(|c, _| _ = c.close_fds());
             let mut searched = request(|c, program| _ = c.executable(program));
             let mut exact = request(|c, program| _ = c.raw_executable(program));
             let raw = |c: &mut crate::Command| {
@@ -1235,8 +1232,7 @@ fn a_shape_refused_program_is_named_before_the_directory_and_the_arguments_on_bo
                         .map(|_| ())
                         .expect_err("a refused program"),
                 ),
-                ("std", raw(&mut argv_only)),
-                ("close_fds", raw(&mut closing)),
+                ("args", raw(&mut argv_only)),
                 ("executable", raw(&mut searched)),
                 ("raw_executable", raw(&mut exact)),
             ] {
@@ -1600,14 +1596,13 @@ fn an_already_elevated_spawn_leaves_the_callers_command_without_a_report() {
     assert!(child.wait().expect("the child exits").success());
 }
 
-/// An already-elevated spawn of a `close_fds()` command is an ordinary spawn on cosca's own route: its
-/// child carries the `AlreadyElevated` report, and an inheritable handle it was not handed does not reach
-/// it. The child writes a byte to that handle's value, as in `tests/raw_windows.rs`.
+/// An already-elevated spawn is an ordinary spawn: its child carries the `AlreadyElevated` report, and
+/// an inheritable handle it was not handed does not reach it. The child writes a byte to that handle's
+/// value, as in `tests/raw_windows.rs`.
 ///
-/// Mutants: the continuation panics on the raw route (an `unreachable!` for any report); the raw
-/// route drops the report; the derived command loses `close_fds()` (the byte arrives).
+/// Mutants: the spawn drops the report; the child inherits every inheritable handle (the byte arrives).
 #[skuld::test]
-fn an_already_elevated_close_fds_spawn_runs_and_reports_itself_elevated() {
+fn an_already_elevated_spawn_reports_itself_elevated_and_hands_on_no_unlisted_handle() {
     let mut cmd = crate::test_child::command(crate::test_child::Console::Hidden);
     let (mut reader, writer) = std::io::pipe().expect("create a pipe");
     let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&writer);
@@ -1622,8 +1617,7 @@ fn an_already_elevated_close_fds_spawn_runs_and_reports_itself_elevated() {
         crate::test_child::testbin("cosca_testbin").into_os_string(),
         "write-handle".into(),
     ])
-    .arg(format!("{value:x}"))
-    .close_fds();
+    .arg(format!("{value:x}"));
     let env = crate::child::spawn::windows_raw::spawn_env(&cmd).unwrap();
     let child = super::spawn_already_elevated(
         &mut cmd,

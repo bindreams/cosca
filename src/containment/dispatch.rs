@@ -285,9 +285,10 @@ impl Prepared {
         Failures::collect(self.cgroup_leaf.and_then(|leaf| leaf.tear_down_failed_spawn()))
     }
 
-    /// The spawn forked the elevation front `pid`: its process group is sent nothing by
+    /// Unix: the spawn forked the elevation front `pid`: its process group is sent nothing by
     /// [`tear_down`](Self::tear_down), and its cgroup leaf, if it has one, records its place before the
     /// leaf's removal (see `CgroupLeaf::watch_front`).
+    #[cfg(unix)]
     pub(crate) fn watch_front(&mut self, pid: u32) {
         #[cfg(target_os = "linux")]
         {
@@ -1698,8 +1699,7 @@ pub(crate) fn unix_setup_for(mode: Option<ContainMode>) -> UnixSetup {
     }
 }
 
-/// The Windows pre-spawn containment decision, shared by the std `prepare` path and the raw
-/// `CreateProcessW` backend. Encodes ONLY the decision; the caller applies it (`creation_flags`
+/// The Windows pre-spawn containment decision. Encodes ONLY the decision; the caller applies it (`creation_flags`
 /// onto the command, the root env marker, `clear_std_handle_inheritance`).
 #[cfg(windows)]
 pub(crate) struct WindowsContain {
@@ -1769,39 +1769,22 @@ pub(crate) fn child_marker_op(req: &ContainRequest, marker_present: bool) -> Mar
     }
 }
 
-/// Phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
-/// whether the spawn's one reading of this process's environment carries the nesting marker. On
-/// Unix, what the child does for itself between `fork` and `exec` goes into `steps`.
+/// Unix: phase 1 (before spawn): env-marker root detection + pre-spawn OS setup. `marker_present` is
+/// whether the spawn's one reading of this process's environment carries the nesting marker. What the
+/// child does for itself between `fork` and `exec` goes into `steps`.
 ///
 /// `teardown_warn_after` is the spawn policy's: the cgroup leaf made here warns once this long into
 /// each of its waits for its drain, whoever drops or abandons it (principle 2). The leaf owns a clone
 /// of `kernel`, the spawn's, and asks it.
 ///
-/// `reserved_fds` and `marker_suppressed` drive the macOS fd-marker install only; every
-/// other platform ignores them. `flags` is the caller's creation-flag request, which only
-/// Windows can honour.
+/// `reserved_fds` and `marker_suppressed` drive the macOS fd-marker install only; Linux ignores them.
 ///
-/// Fallible on Windows (a reserved creation-flag bit; composed first, so nothing is left to
-/// unwind, and above the uncontained early return, so an uncontained spawn carries the caller's
-/// flags too) and for a `Strongest` spawn on Linux and macOS ([`Error::Containment`], nothing
-/// forked).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each Unix platform reads its own subset of the arguments"
-)]
+/// Fallible for a `Strongest` spawn ([`Error::Containment`], nothing forked).
+#[cfg(unix)]
 pub(crate) fn prepare(
-    #[cfg(windows)] std_cmd: &mut std::process::Command,
-    #[cfg(unix)] steps: &mut crate::child::spawn::in_child::InChild,
+    steps: &mut crate::child::spawn::in_child::InChild,
     req: &ContainRequest,
     marker_present: bool,
-    #[cfg_attr(
-        not(windows),
-        allow(
-            unused_variables,
-            reason = "only Windows can honour the caller's creation-flag request"
-        )
-    )]
-    flags: &crate::command::flags::FlagsRequest,
     #[cfg_attr(
         not(target_os = "macos"),
         allow(unused_variables, reason = "drives the macOS fd-marker install only")
@@ -1822,20 +1805,6 @@ pub(crate) fn prepare(
     let mode = req.mode;
     let is_root = is_root_spawn(marker_present, mode);
 
-    #[cfg(windows)]
-    let console = {
-        use std::os::windows::process::CommandExt;
-        let spawn =
-            crate::command::flags::windows_spawn(req, *flags, is_root, crate::command::flags::SpawnBackend::Std)?;
-        std_cmd.creation_flags(spawn.creation_flags);
-        // Sound for THIS derivation and no other: `ConsoleFacts::of` reads only
-        // CREATE_NEW_PROCESS_GROUP / DETACHED_PROCESS / CREATE_NEW_CONSOLE / CREATE_NO_WINDOW,
-        // and std adds and removes none of them. The word is what cosca supplies, never what
-        // `CreateProcessW` receives — see `crate::command::flags`. This process's console is read
-        // here, once, before the create.
-        crate::containment::windows::ConsoleFacts::at_spawn(spawn.creation_flags)
-    };
-
     if mode.is_none() {
         return Ok(Prepared {
             mode: None,
@@ -1850,10 +1819,6 @@ pub(crate) fn prepare(
             marker: None,
             #[cfg(target_os = "macos")]
             marker_failure: None,
-            #[cfg(windows)]
-            console,
-            #[cfg(windows)]
-            frozen: flags.suspended.is_some(),
             kernel: std::sync::Arc::clone(kernel),
         });
     }
@@ -1949,7 +1914,7 @@ pub(crate) fn prepare(
     // Non-Linux Unix: process group or session (mutually exclusive).
     // Mechanism selection via `unix_setup_for`: Session → setsid only;
     // Strongest (= ProcessGroup on macOS) → the process group step.
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     if is_root && mode.is_some() {
         match unix_setup_for(mode) {
             UnixSetup::Session => crate::containment::unix::set_session(steps),
@@ -1973,12 +1938,6 @@ pub(crate) fn prepare(
         (None, None)
     };
 
-    // Windows: stop the child inheriting this process's std handles. Contained spawns only, and
-    // below the composition above so a refused spawn has mutated nothing. The creation-flag word
-    // itself is applied at the top, since an uncontained spawn never reaches this point.
-    #[cfg(windows)]
-    crate::containment::windows::clear_std_handle_inheritance();
-
     // On `target_os = "linux"` only, every path through the `#[cfg(target_os = "linux")]` block
     // above returns, so this expression is unreachable there — but it is the live tail expression
     // on every other target.
@@ -1999,10 +1958,6 @@ pub(crate) fn prepare(
         marker,
         #[cfg(target_os = "macos")]
         marker_failure,
-        #[cfg(windows)]
-        console,
-        #[cfg(windows)]
-        frozen: flags.suspended.is_some(),
         kernel: std::sync::Arc::clone(kernel),
     })
 }

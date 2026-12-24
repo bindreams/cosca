@@ -1,8 +1,8 @@
 //! The Windows program lookup: [`search`] with the base completed against
 //! this process's current directory and the child's environment, and the system directories queried
 //! as `CreateProcessW` would. [`find`] is [`find_with`] over the real host; tests pass a stated one. A
-//! Windows spawn completes `current_dir` by [`complete_base`] before its routes split; the raw
-//! `CreateProcessW` backend then calls [`find_in`] for a searched program, and completes a
+//! Windows spawn completes `current_dir` by [`complete_base`] before its routes split; one that is
+//! not launched through UAC then calls [`find_in`] for a searched program, and completes a
 //! `raw_executable()` program by [`exact_in`], which searches nothing, both against that directory
 //! and the child's environment.
 //!

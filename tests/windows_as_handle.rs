@@ -15,22 +15,10 @@ use windows::Win32::System::Threading::{
 };
 
 #[cfg(windows)]
-const BACKENDS: [&str; 2] = ["argv", "executable"];
-
-#[cfg(windows)]
-/// Set `$cmd`, either builder, to a `more.com` blocker on a piped stdin, spawned through `$backend`.
+/// Set `$cmd`, either builder, to a `more.com` blocker on a piped stdin.
 macro_rules! blocker {
-    ($cmd:ident, $backend:expr) => {
-        let more = common::stdin_blocker_program();
-        match $backend {
-            "argv" => {
-                $cmd.args([more]);
-            }
-            "executable" => {
-                $cmd.executable(more).args(["more"]);
-            }
-            other => panic!("unknown backend {other}"),
-        }
+    ($cmd:ident) => {
+        $cmd.args([common::stdin_blocker_program()]);
         $cmd.stdin(cosca::Stdio::pipe()).expect("pipe stdin");
         $cmd.stdout(cosca::Stdio::null()).expect("null stdout");
         $cmd.stderr(cosca::Stdio::null()).expect("null stderr");
@@ -85,14 +73,6 @@ fn end_the_job(job: cosca::Job, handle: BorrowedHandle<'_>, row: &str) {
 }
 
 #[cfg(windows)]
-/// Every backend, uncontained and contained.
-fn suspended_rows() -> impl Iterator<Item = (&'static str, bool)> {
-    BACKENDS
-        .into_iter()
-        .flat_map(|backend| [(backend, false), (backend, true)])
-}
-
-#[cfg(windows)]
 fn containment_of(contained: bool) -> cosca::Containment {
     if contained {
         cosca::Containment::JobObject
@@ -104,31 +84,29 @@ fn containment_of(contained: bool) -> cosca::Containment {
 #[cfg(windows)]
 #[skuld::test]
 fn a_childs_handle_names_it_and_can_be_waited_on() {
-    for backend in BACKENDS {
-        let mut cmd = common::command(common::Console::Hidden);
-        blocker!(cmd, backend);
-        let mut child = cmd.spawn().expect("spawn");
-        let stdin = child.stdin().expect("piped stdin");
+    let mut cmd = common::command(common::Console::Hidden);
+    blocker!(cmd);
+    let mut child = cmd.spawn().expect("spawn");
+    let stdin = child.stdin().expect("piped stdin");
 
-        let handle = child.as_handle();
-        assert_names_running(handle, child.pid(), backend);
-        assert_every_right(handle, backend);
-        drop(stdin);
-        assert_eq!(wait_on(handle, INFINITE), WAIT_OBJECT_0, "{backend}: the caller's wait");
+    let handle = child.as_handle();
+    assert_names_running(handle, child.pid(), "the child");
+    assert_every_right(handle, "the child");
+    drop(stdin);
+    assert_eq!(wait_on(handle, INFINITE), WAIT_OBJECT_0, "the caller's wait");
 
-        // The caller's wait took nothing from cosca's.
-        let status = child.wait().expect("wait");
-        assert_exited_as(child.as_handle(), status, backend);
-    }
+    // The caller's wait took nothing from cosca's.
+    let status = child.wait().expect("wait");
+    assert_exited_as(child.as_handle(), status, "the child");
 }
 
 #[cfg(windows)]
 #[skuld::test]
 fn a_suspended_childs_handle_names_it_and_a_job_takes_it() {
-    for (backend, contained) in suspended_rows() {
-        let row = format!("{backend}, contained: {contained}");
+    for contained in [false, true] {
+        let row = format!("contained: {contained}");
         let mut cmd = common::command(common::Console::Hidden);
-        blocker!(cmd, backend);
+        blocker!(cmd);
         if contained {
             cmd.contain();
         }
@@ -153,26 +131,24 @@ fn a_suspended_childs_handle_names_it_and_a_job_takes_it() {
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 async fn an_async_childs_handle_names_it_and_can_be_waited_on() {
-    for backend in BACKENDS {
-        let mut cmd = common::tokio_command(common::Console::Hidden);
-        blocker!(cmd, backend);
-        let mut child = cmd.spawn().await.expect("spawn");
+    let mut cmd = common::tokio_command(common::Console::Hidden);
+    blocker!(cmd);
+    let mut child = cmd.spawn().await.expect("spawn");
 
-        assert_names_running(child.as_handle(), child.pid(), backend);
-        assert_every_right(child.as_handle(), backend);
-        // Closes the untaken stdin, which ends the child.
-        let status = child.wait().await.expect("wait");
-        assert_exited_as(child.as_handle(), status, backend);
-    }
+    assert_names_running(child.as_handle(), child.pid(), "the child");
+    assert_every_right(child.as_handle(), "the child");
+    // Closes the untaken stdin, which ends the child.
+    let status = child.wait().await.expect("wait");
+    assert_exited_as(child.as_handle(), status, "the child");
 }
 
 #[cfg(all(windows, feature = "tokio"))]
 #[skuld::test]
 async fn an_async_suspended_childs_handle_names_it_and_a_job_takes_it() {
-    for (backend, contained) in suspended_rows() {
-        let row = format!("{backend}, contained: {contained}");
+    for contained in [false, true] {
+        let row = format!("contained: {contained}");
         let mut cmd = common::tokio_command(common::Console::Hidden);
-        blocker!(cmd, backend);
+        blocker!(cmd);
         if contained {
             cmd.contain();
         }

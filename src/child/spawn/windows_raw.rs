@@ -1,18 +1,17 @@
-//! Windows raw `CreateProcessW` spawn backend.
+//! The Windows spawn, on `CreateProcessW`.
 //!
-//! [`spawn_raw`] is the entry point: it loads an `executable()` file
-//! independently of `argv[0]` (the case std cannot express on Windows), wiring the
-//! child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+//! [`spawn_raw`] is the entry point of every spawn that is not launched through UAC. It loads an
+//! `executable()` file independently of `argv[0]`, and wires the child's std handles via `STARTUPINFOEXW` + a scoped `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 //! The process-handle + FFI primitives live in [`proc`]; the child's environment block in
 //! [`env_block`]; the MSVCRT fd-table encoder (for fd >= 3) in [`crt_fds`].
-//! The directory the child runs in is [`SpawnEnv::run_dir`], completed before the spawn's routes split;
+//! The directory the child runs in is [`SpawnEnv::run_dir`];
 //! the program comes from [`crate::lookup::windows::find_in`] over the child's environment (a
 //! `raw_executable()` one from [`crate::lookup::windows::exact_in`]), and the NUL
-//! checks of every wide string the backend builds from [`crate::lookup::env`].
+//! checks of every wide string it builds from [`crate::lookup::env`].
 //!
 //! # Why a handle list
 //!
-//! This backend gives a child exactly the handles cosca lists, and no other handle of this
+//! A child gets exactly the handles cosca lists, and no other handle of this
 //! process. That rests on Microsoft's guidance:
 //!
 //! - `bInheritHandles` TRUE with no list makes a child inherit every inheritable handle of this
@@ -30,17 +29,12 @@
 //!
 //! # What the list does not cover
 //!
-//! - The std route (a command with no `executable()`, `raw_executable()`, `close_fds()` or fd >= 3)
-//!   is `std::process::Command`: it passes `bInheritHandles` TRUE with no list, so its child inherits
-//!   every inheritable handle. That is why `spawn_lock` is held on both routes. A raw child ignores
-//!   the ends of another cosca spawn because it has a list; a std-route spawn has none, and would take
-//!   a raw spawn's ends if it ran in the window below.
-//! - The ends are inheritable between the mark and the close. Another spawner in this process
-//!   that passes `bInheritHandles` TRUE with no list (an application's or library's own
-//!   `CreateProcessW`) can take them in that window unless its caller holds
-//!   `cosca::spawn_lock` ([Raymond Chen, 2026]). His remedy, which cosca does not adopt, keeps the handles
-//!   non-inheritable here, duplicates them into a helper process, and creates the child with
-//!   that helper as its parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`).
+//! The ends are inheritable between the mark and the close. Another spawner in this process
+//! that passes `bInheritHandles` TRUE with no list (an application's or library's own
+//! `CreateProcessW`, or a `std::process::Command`) can take them in that window unless its caller holds
+//! `cosca::spawn_lock` ([Raymond Chen, 2026]). His remedy, which cosca does not adopt, keeps the handles
+//! non-inheritable here, duplicates them into a helper process, and creates the child with
+//! that helper as its parent (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`).
 //!
 //! [`CreateProcessW`]: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
 //! [Handle Inheritance]: https://learn.microsoft.com/en-us/windows/win32/sysinfo/handle-inheritance
@@ -59,8 +53,7 @@ mod proc;
 
 // The exit-status reader, which `wait::exit_only` reads a signalled handle's code through too.
 pub(crate) use proc::exit_status;
-// Also used by the std route.
-pub(crate) use proc::{spawn_std, without_error_box};
+use proc::without_error_box;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -82,11 +75,11 @@ use crate::child::spawn::{
     Classify, ResolvedStdioEnds, SpawnFailure,
 };
 use crate::child::Child;
-use crate::command::{Arguments, Command, EnvOp, ExecutableSpec};
+use crate::command::{Arguments, Command, ExecutableSpec};
 use crate::error::{win32_io_error, Error};
 use crate::lookup::env::{debug_assert_no_nul_wide, ensure_no_nul_wide, read_block, to_wide_nul, Env};
 use crate::lookup::windows::{
-    complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes, Origin,
+    complete_base, exact_in, find_in, windows_system_dirs, Completed, DriveDirs, DriveProbes,
 };
 use crate::lookup::Target;
 use crate::os_process::windows::WindowsProcess;
@@ -97,16 +90,19 @@ use crate::stdio::{Fd, ResolvedStdio};
 ///
 /// Everything up to `CreateProcessW` fails before the program could start; everything after may
 /// come after it started. The child carries `elevation`, the report of an already-elevated continuation.
-/// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the routes split.
+/// `spawn_env` is the spawn's one reading ([`spawn_env`]), made before the elevated route splits off.
 pub(crate) fn spawn_raw(
-    cmd: &Command,
+    cmd: &mut Command,
     spawn_env: &SpawnEnv,
-    fds: BTreeMap<Fd, ResolvedStdio>,
     kill_on_drop: bool,
     policy: SpawnPolicy,
     elevation: Option<crate::elevation::ElevationReport>,
     kernel: crate::identity::SpawnKernel,
 ) -> Result<Child, SpawnFailure> {
+    // Taken, not borrowed, so the caller's file closes in this process once the child has its copy.
+    let fds = std::mem::take(cmd.fds_mut());
+    let cmd = &*cmd;
+
     // .bat/.cmd rejected on the raw program token BEFORE resolution, so a bad/nonexistent batch
     // path still errors loudly (CVE-2024-24576) rather than surfacing as a spawn failure.
     reject_batch_program(cmd).not_started()?;
@@ -117,20 +113,14 @@ pub(crate) fn spawn_raw(
     cmdline.push(0);
     let app_name = to_wide_nul(target.file.as_os_str());
 
-    // Containment: mirror `prepare`'s pre-spawn decision on the raw path. An uncontained spawn keeps
+    // Containment: the pre-spawn decision. An uncontained spawn keeps
     // the defaults (`contain_flags` 0, a `mode: None`/`is_root: false` `Prepared`); a Strongest root
     // spawns CREATE_SUSPENDED and is job-assigned + resumed in `attach_or_fault`.
     let req = cmd.contain_request();
     // Composed and validated, like the stdio below, BEFORE `clear_std_handle_inheritance`, which is
     // a process-global `SetHandleInformation` on THIS process's std handles that nothing undoes: a
     // refused spawn must not have mutated the parent.
-    let plan = crate::command::flags::windows_spawn(
-        &req,
-        *cmd.flags_request(),
-        spawn_env.is_root(),
-        crate::command::flags::SpawnBackend::Raw,
-    )
-    .not_started()?;
+    let plan = crate::command::flags::windows_spawn(&req, *cmd.flags_request(), spawn_env.is_root()).not_started()?;
 
     // A Windows lookup always answers the directory it completed: a NULL `lpCurrentDirectory` would
     // have `CreateProcessW` read this process's cwd again.
@@ -160,8 +150,7 @@ pub(crate) fn spawn_raw(
     // dup made for this spawn, its 0/1/2 entries being the hStd* handles) or, when that is
     // empty, the filler. No duplicate reaches the list.
     let all_handles: Vec<HANDLE> = startup.handles(&table).to_vec();
-    // The complete word, composed above by the ONE function all three backends share — the two
-    // structural bits this backend cannot spawn without included. Nothing ORs into it here.
+    // The complete word, composed above, the two structural bits included. Nothing ORs into it here.
     let flags = plan.creation_flags;
     // This process's console is read once, before the create.
     let console = crate::containment::windows::ConsoleFacts::at_spawn(flags);
@@ -192,10 +181,10 @@ pub(crate) fn spawn_raw(
     });
     let (proc, pid) = spawned.not_started()?;
 
-    // Identity read + attach BEFORE building `Child`, with the SAME kill+reap teardown as the std
-    // path (dropping the OwnedHandle alone neither kills nor reaps on Windows). The `Prepared`
-    // carries the REAL mode + is_root computed above, so `attach_or_fault` assigns the Job Object
-    // (Strongest root) or the TreeWalk/Delegated mechanism exactly as the std path does.
+    // Identity read + attach BEFORE building `Child`, with a kill+reap teardown on failure (dropping
+    // the OwnedHandle alone neither kills nor reaps on Windows). The `Prepared` carries the REAL
+    // mode + is_root computed above, so `attach_or_fault` assigns the Job Object (Strongest root) or
+    // the TreeWalk/Delegated mechanism.
     let prepared = crate::containment::Prepared {
         mode: req.mode,
         is_root: spawn_env.is_root(),
@@ -208,6 +197,8 @@ pub(crate) fn spawn_raw(
     };
     let owned = OwnedChild::new(Box::new(WindowsProcess::for_child(kernel, proc, pid)), elevation);
     let raw_handle = owned.os_handle().as_raw_handle();
+    #[cfg(test)]
+    crate::child::spawn::fault::run_at(crate::child::spawn::fault::SpawnPoint::BeforeIdentity, pid);
     let (resolved, cause, mut why) = resolve_identity(owned.kernel(), pid, &owned);
     let id = crate::child::spawn::windows_identity_or_keep(pid, resolved, cause, &mut why);
     let id_read = id.as_ref().ok().copied();
@@ -216,6 +207,7 @@ pub(crate) fn spawn_raw(
     let attachment = match attach_or_fault(id, raw_handle, prepared) {
         Ok(v) => v,
         Err(failure) => {
+            log::debug!("attach failed: {report}", report = crate::error::Report(&failure.cause));
             return Err(tear_down_after_failed_windows_attach(
                 owned, id_read, failure, policy, &mut why,
             ));
@@ -271,18 +263,13 @@ fn build_fd_table(child_ends: &BTreeMap<Fd, ChildEnd>) -> Result<crt_fds::FdTabl
     Ok(crt_fds::encode(&entries))
 }
 
-/// What a Windows spawn reads of this process once, before its routes split: the environment, the
-/// child's environment made from it, and the directory the child runs in. Every route takes these
-/// from here, so no two steps of one spawn see different readings, with one exception: the environment of an
-/// uncontained child of the std route, which std reads itself ([`apply_to_std`](Self::apply_to_std)).
+/// What a Windows spawn reads of this process once, before its elevated route splits off: the environment,
+/// the child's environment made from it, and the directory the child runs in. Both routes take these
+/// from here, so no two steps of one spawn see different readings.
 pub(crate) struct SpawnEnv {
-    /// Whether this process's environment carries the nesting marker: this process is inside a contained
-    /// root's tree.
-    pub(crate) marker_present: bool,
     /// Whether this spawn is a containment root ([`is_root_spawn`](crate::containment::dispatch::is_root_spawn)).
     is_root: bool,
-    contained: bool,
-    /// The child's own environment, as the block a raw spawn hands it.
+    /// The child's own environment, as the block the spawn hands it.
     block: Vec<u16>,
     /// The variables of `block`. A read is the child's: the first entry of a name, as
     /// `GetEnvironmentVariableW` reads it.
@@ -294,7 +281,7 @@ pub(crate) struct SpawnEnv {
     run_dir: Result<Completed, Refusal>,
     /// Whether `current_dir` is set.
     named: bool,
-    /// What completing `run_dir` probed, so the raw route's program sees the same answers.
+    /// What completing `run_dir` probed, so the program sees the same answers.
     probed: DriveProbes,
 }
 
@@ -341,37 +328,6 @@ impl SpawnEnv {
             .as_ref()
             .map(|done| done.path.as_path())
             .map_err(Refusal::error)
-    }
-
-    /// Give the std backend's command the child's environment. A contained child gets the whole of this
-    /// reading, so std does not read this process's environment again at `CreateProcessW`. An uncontained one
-    /// gets the command's calls and the `=X:` its directory was completed from, and no other variable of this
-    /// reading: std lays what it is handed over a reading of its own, and a child given variables of both could
-    /// have an environment this process never had. It cannot be given the whole reading either: after an
-    /// `env_clear` std searches the child's `PATH` before the application's directory and `System32`, so a
-    /// call for another name would change which program runs.
-    pub(crate) fn apply_to_std(&self, calls: &[EnvOp], std_cmd: &mut std::process::Command) {
-        if self.contained {
-            std_cmd.env_clear().envs(self.child.iter());
-            return;
-        }
-        for call in calls {
-            match call {
-                EnvOp::Set(name, value) => _ = std_cmd.env(name, value),
-                EnvOp::Remove(name) => _ = std_cmd.env_remove(name),
-                EnvOp::Clear => _ = std_cmd.env_clear(),
-            }
-        }
-        if let Ok(Some(Completed {
-            origin: Origin::DriveVar { var, .. } | Origin::DriveRoot { var },
-            ..
-        })) = self.dir()
-        {
-            match self.child.get(var) {
-                Some(value) => _ = std_cmd.env(var, value),
-                None => _ = std_cmd.env_remove(var),
-            }
-        }
     }
 
     /// The `=X:` directories of the child's environment, resumed from completing `run_dir`.
@@ -422,9 +378,7 @@ fn spawn_env_over(
     let run_dir = complete_base(cmd.get_current_dir(), process_cwd, &drive_dirs).map_err(Refusal::of);
     let probed = drive_dirs.probed();
     Ok(SpawnEnv {
-        marker_present,
         is_root,
-        contained: req.mode.is_some(),
         block,
         child,
         run_dir,
@@ -464,7 +418,7 @@ fn spawn_step(
     // an access-denied from `SetHandleInformation` is not a breakaway denial.
     // `Some`, never `None`: `app` is non-optional here precisely so a NULL `lpApplicationName`
     // cannot be expressed at this layer. `proc::create_process` keeps the `Option` because it is
-    // the thin, faithful Win32 wrapper; the policy that this backend never passes NULL lives here.
+    // the thin, faithful Win32 wrapper; the policy that a spawn never passes NULL lives here.
     // See [`target`] for why NULL is a security boundary and not a convenience. `env` is
     // non-optional for the same reason: a NULL block would give the child this process's
     // environment as of NOW, not the snapshot its image was resolved against.
@@ -472,7 +426,7 @@ fn spawn_step(
         .map_err(|e| crate::command::flags::classify_spawn_syscall_error(e, request))
 }
 
-/// Which file this backend will load and where the child runs: [`Target::file`] is
+/// Which file the spawn will load and where the child runs: [`Target::file`] is
 /// `lpApplicationName` and [`Target::dir`] `lpCurrentDirectory`, [`SpawnEnv::run_dir`].
 ///
 /// A command with no program (neither setter, and no `argv[0]` or command-line first token) is
@@ -488,9 +442,8 @@ fn spawn_step(
 /// - `Exact` — from `raw_executable()`. Completed, never searched, by [`exact_in`] against the
 ///   directory the child runs in and, for a drive-relative name on another drive, the child's `=X:`
 ///   by [`DriveDirs`]' rule: no `PATH`, no `.exe`, no existence check.
-/// - neither setter — a route here never implies either was called (it can be reached purely by
-///   `fd >= 3`, see `routes_to_raw_backend`). [`program_token`] supplies `argv[0]` or the command
-///   line's first token, and THAT is looked up as `Search` is.
+/// - neither setter — [`program_token`] supplies `argv[0]` or the command line's first token, and THAT
+///   is looked up as `Search` is.
 ///
 /// No arm is batch-checked here: [`reject_batch_program`] has judged the token by the name Win32
 /// normalises it to; the lookup only adds a directory (and may append `.exe`), and Win32 normalises

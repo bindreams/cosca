@@ -1,4 +1,4 @@
-//! Unit tests for the raw `CreateProcessW` backend's pre-spawn program gate
+//! Unit tests for the Windows spawn's pre-spawn program gate
 //! ([`super::reject_batch_program`]) and command-line builder
 //! ([`super::raw_program_and_line`]), which run before resolution and decide what a malformed
 //! program token or argument is BLAMED on. Driven directly rather than through `spawn_raw`, so no
@@ -213,57 +213,6 @@ fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
         block_entries(&env_over(&cmd, &entries)),
         ["A=1", "__COSCA_GROUP_ROOT=1"]
     );
-}
-
-/// What std is handed. A contained child's command gets the whole reading. An uncontained one gets the
-/// command's calls and the `=X:` its directory was completed from: std merges them into a reading of its
-/// own, so any other variable of this one would mix the two. `get_envs` lists only what was set explicitly,
-/// a removal as a name with no value. The `env_clear` has no stable getter; `tests/windows_env_block.rs` pins
-/// it through a child.
-///
-/// Mutants: any variable of the reading is pinned; the `=Q:` the reading lacks is not removed; a `=Q:` that
-/// names no directory is removed.
-#[skuld::test]
-fn std_is_handed_the_calls_alone_or_a_contained_childs_whole_environment() {
-    let entries = [
-        "Path=p",
-        "COSCA_ONLY_IN_READING=r",
-        "GONE=g",
-        "COSCA_TWICE=a",
-        "cosca_twice=b",
-    ];
-    let handed = |configure: &dyn Fn(&mut Command)| {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        configure(&mut cmd);
-        let mut std_cmd = std::process::Command::new("unused");
-        env_over(&cmd, &entries).apply_to_std(cmd.env_ops(), &mut std_cmd);
-        let envs: Vec<_> = std_cmd
-            .get_envs()
-            .map(|(k, v)| match v {
-                Some(v) => format!("{}={}", k.to_str().unwrap(), v.to_str().unwrap()),
-                None => format!("-{}", k.to_str().unwrap()),
-            })
-            .collect();
-        envs
-    };
-    assert_eq!(handed(&|c| _ = c.env("A", "1").env_remove("GONE")), ["A=1", "-GONE"]);
-    assert_eq!(
-        handed(&|c| _ = c.contain()),
-        [
-            "COSCA_ONLY_IN_READING=r",
-            "COSCA_TWICE=a",
-            "GONE=g",
-            "Path=p",
-            "__COSCA_GROUP_ROOT=1",
-        ]
-    );
-    // The reading has no `=Q:`, so one set since must not reach the child.
-    assert_eq!(handed(&|c| _ = c.current_dir("Q:sub")), ["-=Q:"]);
-    assert_eq!(
-        handed(&|c| _ = c.env("=Q:", "nowhere").current_dir("Q:sub")),
-        ["=Q:=nowhere"]
-    );
-    assert_eq!(handed(&|_| {}), [""; 0], "an unchanged child inherits from std");
 }
 
 // `target`: the Search/Exact distinction, at the one site that applies it ────────────
@@ -482,30 +431,23 @@ fn target_falls_back_to_the_program_token_when_no_executable_is_set() {
 
 // `program_token`: which string the gate judges when `executable()` is unset =====
 
-/// A command with no `executable()` that routes to the raw backend anyway, through the
-/// `fd >= 3` arm of `routes_to_raw_backend`. On this route `program_token` alone picks the string
-/// `reject_batch_program` judges, so a wrong pick skips the gate entirely.
-fn high_fd_command() -> Command {
-    let mut c = crate::test_child::command(Console::Hidden);
-    c.fd(3, crate::stdio::Stdio::pipe_out()).expect("fd 3");
-    c
-}
+// With no `executable()`, `program_token` alone picks the string `reject_batch_program` judges, so a
+// wrong pick skips the gate entirely.
 
 /// The argv arm reads `argv.first()`. Probes put the batch name FIRST with clean names after it,
 /// and a clean name first with a batch name after it — a lone element cannot tell `first()` from
 /// `last()` or from "any".
 #[skuld::test]
 fn program_token_reads_the_first_argv_element() {
-    let mut refused = high_fd_command();
+    let mut refused = crate::test_child::command(Console::Hidden);
     refused.args(["x.bat", "ordinary.exe", "tail.exe"]);
-    assert!(crate::child::spawn::routes_to_raw_backend(&refused));
     assert_eq!(program_token(&refused), Some(PathBuf::from("x.bat")));
     assert!(
         matches!(reject_batch_program(&refused), Err(Error::Unsupported { .. })),
         "argv[0] is a batch file"
     );
 
-    let mut allowed = high_fd_command();
+    let mut allowed = crate::test_child::command(Console::Hidden);
     allowed.args(["ordinary.exe", "x.bat", "y.cmd"]);
     assert_eq!(program_token(&allowed), Some(PathBuf::from("ordinary.exe")));
     reject_batch_program(&allowed).expect("only argv[0] is the program");
@@ -521,9 +463,8 @@ fn program_token_reads_the_first_command_line_token() {
         (r#""C:\dir with space\x.bat" --flag"#, r"C:\dir with space\x.bat"),
         (r"\\srv\x.bat\.. & calc", r"\\srv\x.bat\.."),
     ] {
-        let mut c = high_fd_command();
+        let mut c = crate::test_child::command(Console::Hidden);
         c.commandline(line);
-        assert!(crate::child::spawn::routes_to_raw_backend(&c));
         assert_eq!(program_token(&c), Some(PathBuf::from(token)), "{line:?}");
         assert!(
             matches!(reject_batch_program(&c), Err(Error::Unsupported { .. })),
@@ -531,18 +472,18 @@ fn program_token_reads_the_first_command_line_token() {
         );
     }
 
-    let mut allowed = high_fd_command();
+    let mut allowed = crate::test_child::command(Console::Hidden);
     allowed.commandline(r#"ordinary.exe x.bat "y.cmd""#);
     assert_eq!(program_token(&allowed), Some(PathBuf::from("ordinary.exe")));
     reject_batch_program(&allowed).expect("only the first token is the program");
 }
 
-/// End to end on the same route: `spawn()` must refuse before any child exists.
+/// End to end: `spawn()` must refuse before any child exists.
 #[skuld::test]
-fn a_high_fd_spawn_without_an_executable_is_gated_on_its_program_token() {
-    let mut by_argv = high_fd_command();
+fn a_spawn_without_an_executable_is_gated_on_its_program_token() {
+    let mut by_argv = crate::test_child::command(Console::Hidden);
     by_argv.args(["x.bat", "--flag"]);
-    let mut by_line = high_fd_command();
+    let mut by_line = crate::test_child::command(Console::Hidden);
     by_line.commandline("x.bat --flag");
     for (via, mut c) in [("argv", by_argv), ("commandline", by_line)] {
         let err = crate::child::spawn::failure::expect_not_started(
@@ -670,7 +611,7 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
     let argv = [OsStr::new("cmd"), OsStr::new("/d"), OsStr::new("/c"), OsStr::new(&line)];
     // What a route or a row does to the command.
     type Build<'f> = &'f dyn Fn(&mut Command);
-    let std_argv: Build = &|c| {
+    let only_argv: Build = &|c| {
         c.args([shell.as_os_str()]).args(&argv[1..]);
     };
     let executable: Build = &|c| {
@@ -680,19 +621,19 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
         c.raw_executable(&shell).args(argv);
     };
     let contained: Build = &|c| {
-        std_argv(c);
+        only_argv(c);
         c.contain();
     };
     #[cfg_attr(not(feature = "tokio"), allow(unused_mut, reason = "only tokio adds a route"))]
     let mut routes: Vec<(&str, Build, Run)> = vec![
-        ("std", std_argv, Run::Output),
+        ("argv", only_argv, Run::Output),
         ("executable()", executable, Run::Output),
         ("raw_executable()", raw_executable, Run::Output),
         ("contained", contained, Run::Output),
-        ("suspended", std_argv, Run::Suspended),
+        ("suspended", only_argv, Run::Suspended),
     ];
     #[cfg(feature = "tokio")]
-    routes.push(("tokio", std_argv, Run::Tokio));
+    routes.push(("tokio", only_argv, Run::Tokio));
     let root = format!("{drive}\\");
     assert!(
         !Path::new(&root).exists(),
@@ -740,11 +681,6 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
                 build(cmd);
                 cmd.current_dir(format!("{drive}sub"));
                 ops(cmd);
-                assert_eq!(
-                    crate::child::spawn::routes_to_raw_backend(cmd),
-                    route.contains("executable"),
-                    "{how}, {route}: the route"
-                );
             };
             let got: Outcome = match run.output(prepare) {
                 Ok(out) => {
@@ -758,129 +694,6 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
             assert_eq!(&got, want, "{how}, {route}");
         }
     }
-}
-
-/// Without containment, an env call for another name, or a `current_dir` completed from an `=X:`, leaves
-/// the program an argv-only spawn finds: std searches a `PATH` it is handed before the system directories,
-/// so it is handed none the command does not name. The re-executed fixture's `PATH` begins with a directory
-/// whose `whoami.exe` is no program; the control shows that a spawn which names `PATH` finds that file.
-///
-/// Mutants: an uncontained command is handed the reading's `PATH`; an `env_clear` and the whole reading are
-/// handed to it.
-#[skuld::test]
-fn an_env_call_for_another_name_leaves_the_program_std_finds() {
-    let (dir, _, drive) = tool_in_a_directory();
-    std::fs::write(dir.path().join("whoami.exe"), b"").unwrap();
-    std::fs::create_dir(dir.path().join("sub")).unwrap();
-    let mut path = dir.path().as_os_str().to_owned();
-    path.push(";");
-    path.push(std::env::var_os("PATH").expect("PATH"));
-    let fixture = crate::test_child::fixture_path!(fixture_an_env_call_for_another_name_leaves_the_program_std_finds);
-    let mut cmd = crate::test_child::fixture_command(fixture);
-    cmd.env(FIXTURE_PLANTED_MARKER, dir.path())
-        .env(FIXTURE_PLANTED_DRIVE, drive)
-        .env(format!("={drive}"), dir.path())
-        .env("PATH", path)
-        .current_dir(dir.path());
-    crate::test_child::run_fixture_command(fixture, cmd);
-}
-
-const FIXTURE_PLANTED_MARKER: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED";
-const FIXTURE_PLANTED_DRIVE: &str = "COSCA_FIXTURE_STD_ROUTE_PLANTED_DRIVE";
-
-/// The child half of [`an_env_call_for_another_name_leaves_the_program_std_finds`].
-#[skuld::test]
-fn fixture_an_env_call_for_another_name_leaves_the_program_std_finds() {
-    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_PLANTED_MARKER) else {
-        return; // picked up by an ordinary suite run: deliberately inert
-    };
-    let drive = std::env::var(FIXTURE_PLANTED_DRIVE).unwrap();
-    // Whether the bare `whoami` ran to success, or why it did not spawn.
-    let whoami = |configure: &dyn Fn(&mut Command)| {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.args(["whoami"]);
-        configure(&mut cmd);
-        assert!(
-            !crate::child::spawn::routes_to_raw_backend(&cmd),
-            "precondition: the std route"
-        );
-        cmd.output()
-            .map(|out| out.status.success())
-            .map_err(|e| format!("{e:?}"))
-    };
-    assert_eq!(
-        whoami(&|c| _ = c.env("COSCA_UNRELATED", "1")),
-        Ok(true),
-        "an env call for another name"
-    );
-    assert_eq!(
-        whoami(&|c| _ = c.current_dir(format!("{drive}sub"))),
-        Ok(true),
-        "a drive-relative current_dir and no call"
-    );
-    let named = whoami(&|c| _ = c.env("PATH", &dir));
-    assert!(named.is_err(), "control: a named PATH goes first: {named:?}");
-}
-
-/// The uncontained std route, which std hands this process's environment as of `CreateProcessW`, is
-/// handed the `=X:` a drive-relative `current_dir` was completed from, as the spawn's one reading has
-/// it; a `current_dir` completed against this process's cwd pins nothing. It runs in a re-executed
-/// copy of this binary whose own `=Q:` names a directory.
-///
-/// Mutants: the pin is dropped; a drive-relative `current_dir` on this process's own drive pins its
-/// `=X:`.
-#[skuld::test]
-fn the_std_route_is_handed_the_drive_variable_its_directory_came_from() {
-    let (dir, _, drive) = tool_in_a_directory();
-    let fixture =
-        crate::test_child::fixture_path!(fixture_the_std_route_is_handed_the_drive_variable_its_directory_came_from);
-    let mut cmd = crate::test_child::fixture_command(fixture);
-    cmd.env(FIXTURE_PIN_MARKER, dir.path())
-        .env(FIXTURE_PIN_DRIVE, drive)
-        .env(format!("={drive}"), dir.path())
-        .current_dir(dir.path());
-    crate::test_child::run_fixture_command(fixture, cmd);
-}
-
-const FIXTURE_PIN_MARKER: &str = "COSCA_FIXTURE_STD_ROUTE_DRIVE_PIN";
-const FIXTURE_PIN_DRIVE: &str = "COSCA_FIXTURE_STD_ROUTE_DRIVE_PIN_DRIVE";
-
-/// The child half of [`the_std_route_is_handed_the_drive_variable_its_directory_came_from`].
-#[skuld::test]
-fn fixture_the_std_route_is_handed_the_drive_variable_its_directory_came_from() {
-    let Some(dir) = crate::test_child::expected_cwd(FIXTURE_PIN_MARKER) else {
-        return; // picked up by an ordinary suite run: deliberately inert
-    };
-    let drive = std::env::var(FIXTURE_PIN_DRIVE).unwrap();
-    let var = OsString::from(format!("={drive}"));
-    assert_eq!(
-        Env::from_process().unwrap().get(&var),
-        Some(dir.as_os_str()),
-        "precondition: the parent set {var:?}"
-    );
-    let own = &dir.to_str().unwrap()[..2];
-    let own_var = OsString::from(format!("={own}"));
-    // What std is handed for a variable: `None` when the command leaves it to this process's
-    // environment, `Some(None)` when it removes it.
-    let handed = |current_dir: &str, name: &OsStr| {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.args(["cmd"]).current_dir(current_dir);
-        let std_cmd = crate::child::spawn::build_std_command(&cmd, &spawn_env(&cmd).unwrap()).unwrap();
-        std_cmd
-            .get_envs()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.map(OsStr::to_os_string))
-    };
-    assert_eq!(
-        handed(&format!("{drive}sub"), &var),
-        Some(Some(dir.clone().into_os_string())),
-        "another drive: its =X: as the reading had it"
-    );
-    assert_eq!(
-        handed(&format!("{own}sub"), &own_var),
-        None,
-        "this process's drive: no pin"
-    );
 }
 
 /// How a route of [`fixture_a_drive_relative_current_dir_is_one_directory_on_every_route`] runs its
@@ -1038,24 +851,26 @@ fn target_refuses_a_misshapen_exact_program_before_its_current_dir() {
     }
 }
 
-/// The std route names a program refused on its shape before a refused `current_dir` too.
+/// A searched program refused on its shape is named before a refused `current_dir` too, set by
+/// `executable()` or as `argv[0]`.
 ///
-/// Mutant: the std route leaves the program's shape unchecked.
+/// Mutant: the directory is read before the program is judged.
 #[skuld::test]
-fn the_std_route_refuses_a_misshapen_program_before_its_current_dir() {
+fn target_refuses_a_misshapen_searched_program_before_its_current_dir() {
     for (program, said) in [
         (r"C:\t\", "names no file"),
         (r"\\?\C:\t\.\x.exe", "cannot be read as a Windows path"),
     ] {
-        let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.executable(program).args(["tool"]).current_dir("");
-        let env = spawn_env_with(&cmd, || panic!("{program:?}: must not read the cwd")).unwrap();
-        match crate::child::spawn::build_std_command(&cmd, &env) {
-            Err(Error::Io(e)) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{program:?}: {e}");
-                assert!(e.to_string().contains(said), "{program:?}: {e}");
-            }
-            other => panic!("{program:?}: expected Io(InvalidInput), got {other:?}"),
+        let mut executable = crate::test_child::command(Console::Hidden);
+        executable.executable(program).args(["tool"]);
+        let mut argv = crate::test_child::command(Console::Hidden);
+        argv.args([program]);
+        for mut cmd in [executable, argv] {
+            cmd.current_dir("");
+            let env = spawn_env_with(&cmd, || panic!("{program:?}: must not read the cwd")).unwrap();
+            let refused = target(&cmd, &env).expect_err(program);
+            let e = expect_io(&refused, std::io::ErrorKind::InvalidInput, program);
+            assert!(e.to_string().contains(said), "{program:?}: {e}");
         }
     }
 }
@@ -1449,13 +1264,14 @@ fn add_handle_list_failure_carries_the_win32_code() {
     assert_eq!(code, Some(24), "ERROR_BAD_LENGTH (24) expected");
 }
 
-/// A raw spawn searches under the command's lookup policy: a `PATH` entry a real ACL denies stops the
-/// default search, naming the entry, and `PASS_OVER_DENIED` passes over it to the `tool.exe` after it,
-/// which runs.
+/// A spawn searches under the command's lookup policy, with `executable()` or without: a `PATH` entry a
+/// real ACL denies stops the default search, naming the entry, and `PASS_OVER_DENIED` passes over it to the
+/// `tool.exe` after it, which runs.
 ///
-/// Mutant: the raw spawn searches under `STOP`, whatever the command says.
+/// Mutants: the spawn searches under `STOP`, whatever the command says; a command with no `executable()` is
+/// handed to `std::process::Command`, which passes over the entry.
 #[skuld::test]
-fn a_raw_spawn_searches_under_the_commands_lookup_policy() {
+fn a_spawn_searches_under_the_commands_lookup_policy() {
     use crate::lookup::ErrorPolicy;
     const CODE: i32 = 42;
     let fixture = crate::lookup::lookup_windows_tests::locked_then_open();
@@ -1465,26 +1281,32 @@ fn a_raw_spawn_searches_under_the_commands_lookup_policy() {
     )
     .expect("copy the testbin");
     let path = std::env::join_paths([&fixture.locked, &fixture.open]).expect("join");
-    let spawn = |policy: ErrorPolicy| {
+    let spawn = |by_executable: bool, policy: ErrorPolicy| {
         let mut cmd = crate::test_child::command(Console::Hidden);
-        cmd.executable("tool.exe")
-            .args(["tool", "exit", &CODE.to_string()])
+        if by_executable {
+            cmd.executable("tool.exe");
+        }
+        cmd.args(["tool", "exit", &CODE.to_string()])
             .env("PATH", &path)
             .on_lookup_error(policy);
         cmd.spawn()
     };
 
-    let stopped = match spawn(ErrorPolicy::STOP) {
-        Ok(child) => panic!("the default search ran a program (child {:?})", child.pid()),
-        Err(error) => error,
-    };
-    assert_eq!(crate::error::first_os_code(&stopped), Some(5), "{stopped:?}");
-    let report = crate::error::Report(&stopped).to_string();
-    assert!(
-        report.contains(&format!("{:?}", fixture.locked)),
-        "the entry is not named: {report}"
-    );
+    for by_executable in [true, false] {
+        let what = format!("executable(): {by_executable}");
+        let stopped = match spawn(by_executable, ErrorPolicy::STOP) {
+            Ok(child) => panic!("{what}: the default search ran a program (child {:?})", child.pid()),
+            Err(error) => error,
+        };
+        assert_eq!(crate::error::first_os_code(&stopped), Some(5), "{what}: {stopped:?}");
+        let report = crate::error::Report(&stopped).to_string();
+        assert!(
+            report.contains(&format!("{:?}", fixture.locked)),
+            "{what}: the entry is not named: {report}"
+        );
 
-    let passed = spawn(ErrorPolicy::PASS_OVER_DENIED).expect("the entry after the denied one runs");
-    assert_eq!(passed.wait().expect("wait").code(), Some(CODE));
+        let passed = spawn(by_executable, ErrorPolicy::PASS_OVER_DENIED)
+            .unwrap_or_else(|e| panic!("{what}: the entry after the denied one runs: {e}"));
+        assert_eq!(passed.wait().expect("wait").code(), Some(CODE), "{what}");
+    }
 }

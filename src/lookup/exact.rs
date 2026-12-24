@@ -23,13 +23,9 @@ use crate::lookup::posix_name;
 /// Refused with `InvalidInput` before anything else: an interior NUL, which no exec argument can
 /// carry, and a name that names no file — empty, `/`-terminated, or a
 /// final `.`/`..`. POSIX grammar, byte-level, on every host.
-// Off unix the std spawn never has an `Exact` program: it routes to the raw backend.
 #[cfg_attr(
     not(unix),
-    allow(
-        dead_code,
-        reason = "off-unix the std spawn never has an Exact program - it routes to the raw backend"
-    )
+    allow(dead_code, reason = "called by the POSIX spawn alone; off unix only the tests do")
 )]
 pub(crate) fn anchor_posix(program: &OsStr, child_cwd: Option<&Path>) -> Result<Anchored, Error> {
     let name = posix_name(program)?;
@@ -55,10 +51,7 @@ pub(crate) fn anchor_posix(program: &OsStr, child_cwd: Option<&Path>) -> Result<
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(unix),
-    allow(
-        dead_code,
-        reason = "off-unix the std spawn never has an Exact program - it routes to the raw backend"
-    )
+    allow(dead_code, reason = "called by the POSIX spawn alone; off unix only the tests do")
 )]
 pub(crate) struct Anchored {
     pub(crate) program: PathBuf,

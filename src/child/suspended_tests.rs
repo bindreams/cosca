@@ -355,26 +355,19 @@ mod on_windows {
 
     const ERROR_ACCESS_DENIED: u32 = 5;
 
-    /// A windowless blocker that exits 0 once its stdin closes; `raw` routes it to the raw
-    /// `CreateProcessW` backend by giving it an `executable()`.
-    fn blocker(raw: bool) -> crate::Command {
+    /// A windowless blocker that exits 0 once its stdin closes.
+    fn blocker() -> crate::Command {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-        if raw {
-            cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
-        }
         cmd.stdin(crate::Stdio::pipe()).expect("stdin pipe");
         cmd.stdout(crate::Stdio::null()).expect("stdout null");
         cmd.stderr(crate::Stdio::null()).expect("stderr null");
         cmd
     }
 
-    /// Both spawn backends, so a backend that drops the hold fails its own leg.
-    const BACKENDS: [bool; 2] = [false, true];
-
     /// [`blocker`] with a stdin whose write end the test holds, for a frozen child the test drops.
-    fn held_blocker(raw: bool) -> (crate::Command, crate::PipeWriter) {
-        let mut cmd = blocker(raw);
+    fn held_blocker() -> (crate::Command, crate::PipeWriter) {
+        let mut cmd = blocker();
         let (stdin, writer) = crate::test_child::held_writer_stdin();
         cmd.stdin(stdin).expect("stdin");
         (cmd, writer)
@@ -420,7 +413,7 @@ mod on_windows {
 
     #[skuld::test]
     fn spawn_suspended_with_elevate_is_unsupported_and_takes_nothing_from_the_command() {
-        let mut cmd = blocker(false);
+        let mut cmd = blocker();
         cmd.elevate();
 
         let err = cmd.spawn_suspended().expect_err("a frozen spawn cannot be elevated");
@@ -437,7 +430,7 @@ mod on_windows {
 
     #[skuld::test]
     fn spawn_suspended_with_breakaway_and_contain_is_unsupported() {
-        let mut cmd = blocker(false);
+        let mut cmd = blocker();
         cmd.contain().breakaway_from_job();
 
         let err = cmd.spawn_suspended().expect_err("breakaway and contain are refused");
@@ -450,7 +443,7 @@ mod on_windows {
 
     #[skuld::test]
     fn windows_hold_before_exec_is_unsupported_before_the_command_is_touched() {
-        let mut cmd = blocker(false);
+        let mut cmd = blocker();
         cmd.kill_on_drop(false);
 
         let err = cmd
@@ -474,7 +467,7 @@ mod on_windows {
     #[skuld::test]
     fn windows_portable_and_start_suspended_report_start_suspended() {
         for mode in [crate::SuspendMode::Portable, crate::SuspendMode::StartSuspended] {
-            let frozen = blocker(false).spawn_suspended_with(mode).expect("spawn suspended");
+            let frozen = blocker().spawn_suspended_with(mode).expect("spawn suspended");
             let thread = InitialThread::of(frozen.pid());
             assert_eq!(frozen.suspension(), crate::Suspension::StartSuspended, "{mode:?}");
             assert_eq!(thread.suspend_count(), 1, "{mode:?}: frozen until resumed");
@@ -489,16 +482,14 @@ mod on_windows {
     /// Suspend count 1 is the kernel's statement that the initial thread has run nothing.
     #[skuld::test]
     fn frozen_child_has_executed_no_instruction_before_resume() {
-        for raw in BACKENDS {
-            let frozen = blocker(raw).spawn_suspended().expect("spawn suspended");
-            let thread = InitialThread::of(frozen.pid());
-            assert_eq!(thread.suspend_count(), 1, "raw={raw}: frozen until resumed");
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
+        let thread = InitialThread::of(frozen.pid());
+        assert_eq!(thread.suspend_count(), 1, "frozen until resumed");
 
-            let child = frozen.resume().expect("resume");
+        let child = frozen.resume().expect("resume");
 
-            assert_eq!(thread.suspend_count(), 0, "raw={raw}: running after resume");
-            end(child);
-        }
+        assert_eq!(thread.suspend_count(), 0, "running after resume");
+        end(child);
     }
 
     /// A frozen child has not run: the read of its start-up state finds `Ldr` null (`NotBegun`), and its
@@ -546,7 +537,7 @@ mod on_windows {
                 "the action on the tree, as the shutdown runs it",
             ] {
                 let fixture = Fixture::answering(exit.code());
-                let mut cmd = blocker(false);
+                let mut cmd = blocker();
                 cmd.contain().ctrl_proxy(fixture.setting());
                 let frozen = cmd.spawn_suspended().expect("spawn suspended");
                 let read = HostKernel
@@ -642,7 +633,7 @@ mod on_windows {
         use crate::stop::proxy::protocol::CtrlEvent;
         use crate::stop::SendOutcome;
 
-        let mut cmd = blocker(false);
+        let mut cmd = blocker();
         cmd.contain();
         cmd.graceful_stop(|target| crate::stop::send_console_event_via_proxy(target, CtrlEvent::CtrlBreak));
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
@@ -661,91 +652,78 @@ mod on_windows {
     /// initial thread is still frozen exactly once, so the resume goes through, contained or not.
     #[skuld::test]
     fn resume_succeeds_when_another_party_started_a_running_thread_in_the_frozen_child() {
-        for raw in BACKENDS {
-            for contain in [false, true] {
-                let mut cmd = blocker(raw);
-                if contain {
-                    cmd.contain();
-                }
-                let frozen = cmd.spawn_suspended().expect("spawn suspended");
-                let _injected = crate::test_frozen::inject_running_thread_into_pid(frozen.pid());
-
-                let child = frozen.resume().unwrap_or_else(|e| {
-                    panic!("raw={raw} contain={contain}: a running second thread failed the resume: {e:?}")
-                });
-
-                end(child);
+        for contain in [false, true] {
+            let mut cmd = blocker();
+            if contain {
+                cmd.contain();
             }
+            let frozen = cmd.spawn_suspended().expect("spawn suspended");
+            let _injected = crate::test_frozen::inject_running_thread_into_pid(frozen.pid());
+
+            let child = frozen
+                .resume()
+                .unwrap_or_else(|e| panic!("contain={contain}: a running second thread failed the resume: {e:?}"));
+
+            end(child);
         }
     }
 
     #[skuld::test]
     fn id_recorded_while_frozen_equals_the_resumed_childs_id() {
-        for raw in BACKENDS {
-            let frozen = blocker(raw).spawn_suspended().expect("spawn suspended");
-            let recorded = frozen.id().expect(crate::test_child::IDENTITY_READ);
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
+        let recorded = frozen.id().expect(crate::test_child::IDENTITY_READ);
 
-            let child = frozen.resume().expect("resume");
+        let child = frozen.resume().expect("resume");
 
-            assert_eq!(child.id(), Some(recorded), "raw={raw}");
-            end(child);
-        }
+        assert_eq!(child.id(), Some(recorded));
+        end(child);
     }
 
     #[skuld::test]
     fn contained_frozen_child_is_inside_its_job_before_resume() {
-        for raw in BACKENDS {
-            let mut cmd = blocker(raw);
-            cmd.contain();
-            let frozen = cmd.spawn_suspended().expect("spawn suspended");
-            assert!(
-                frozen.test_job_handle_contains_self(),
-                "raw={raw}: in its job while frozen"
-            );
+        let mut cmd = blocker();
+        cmd.contain();
+        let frozen = cmd.spawn_suspended().expect("spawn suspended");
+        assert!(frozen.test_job_handle_contains_self(), "in its job while frozen");
 
-            let child = frozen.resume().expect("resume");
+        let child = frozen.resume().expect("resume");
 
-            assert_eq!(child.containment(), Containment::JobObject, "raw={raw}");
-            assert!(child.test_job_handle_contains_self(), "raw={raw}");
-            end(child);
-        }
+        assert_eq!(child.containment(), Containment::JobObject);
+        assert!(child.test_job_handle_contains_self());
+        end(child);
     }
 
     #[skuld::test]
     fn uncontained_frozen_child_has_no_cosca_job_and_reports_containment_none() {
-        for raw in BACKENDS {
-            let frozen = blocker(raw).spawn_suspended().expect("spawn suspended");
-            assert!(!frozen.test_job_handle_contains_self(), "raw={raw}: no containment job");
-            assert_eq!(frozen.containment(), Containment::None, "raw={raw}");
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
+        assert!(!frozen.test_job_handle_contains_self(), "no containment job");
+        assert_eq!(frozen.containment(), Containment::None);
 
-            let child = frozen.resume().expect("resume");
+        let child = frozen.resume().expect("resume");
 
-            assert_eq!(child.containment(), Containment::None, "raw={raw}");
-            end(child);
-        }
+        assert_eq!(child.containment(), Containment::None);
+        end(child);
     }
 
     #[skuld::test]
     fn suspended_child_reports_the_containment_it_keeps() {
-        for raw in BACKENDS {
-            let mut cmd = blocker(raw);
-            cmd.contain();
-            let frozen = cmd.spawn_suspended().expect("spawn suspended");
-            let reported = frozen.containment();
+        let mut cmd = blocker();
+        cmd.contain();
+        let frozen = cmd.spawn_suspended().expect("spawn suspended");
+        let reported = frozen.containment();
 
-            let child = frozen.resume().expect("resume");
+        let child = frozen.resume().expect("resume");
 
-            assert_eq!(reported, Containment::JobObject, "raw={raw}");
-            assert_eq!(child.containment(), reported, "raw={raw}");
-            end(child);
-        }
+        assert_eq!(reported, Containment::JobObject);
+        assert_eq!(child.containment(), reported);
+        end(child);
     }
 
     /// The resumed child is armed as a `spawn()` child is, or not, as the command said.
     #[skuld::test]
     fn resumed_child_takes_the_commands_kill_on_drop() {
         for kill_on_drop in [true, false] {
-            let mut cmd = blocker(false);
+            let mut cmd = blocker();
             cmd.contain().kill_on_drop(kill_on_drop);
 
             let child = cmd
@@ -780,7 +758,7 @@ mod on_windows {
             ("strongest", Some(crate::ContainMode::Strongest)),
         ] {
             for kill_on_drop in [true, false] {
-                let mut cmd = blocker(false);
+                let mut cmd = blocker();
                 if let Some(mode) = contain {
                     cmd.contain_with(mode);
                 }
@@ -825,22 +803,17 @@ mod on_windows {
     /// is as it was: the borrowed `kill_on_drop` and suspended request are put back.
     #[skuld::test]
     fn spawn_suspended_of_a_nonexistent_program_returns_the_plain_error_and_leaves_the_command_as_it_was() {
-        for raw in BACKENDS {
-            for kill_on_drop in [true, false] {
-                let mut cmd = crate::test_child::command(Console::Hidden);
-                cmd.args(["cosca-49-no-such-program.exe"]);
-                if raw {
-                    cmd.executable("cosca-49-no-such-program.exe");
-                }
-                cmd.kill_on_drop(kill_on_drop);
+        for kill_on_drop in [true, false] {
+            let mut cmd = crate::test_child::command(Console::Hidden);
+            cmd.args(["cosca-49-no-such-program.exe"]);
+            cmd.kill_on_drop(kill_on_drop);
 
-                let err = cmd.spawn_suspended().expect_err("there is no such program");
+            let err = cmd.spawn_suspended().expect_err("there is no such program");
 
-                assert!(err.fate().is_none(), "raw={raw}: nothing started, got {err:?}");
-                assert!(matches!(err, Error::Io(_)), "raw={raw}: got {err:?}");
-                assert_eq!(cmd.get_kill_on_drop(), kill_on_drop, "raw={raw}");
-                assert!(cmd.flags_request().suspended.is_none(), "raw={raw}");
-            }
+            assert!(err.fate().is_none(), "nothing started, got {err:?}");
+            assert!(matches!(err, Error::Io(_)), "got {err:?}");
+            assert_eq!(cmd.get_kill_on_drop(), kill_on_drop);
+            assert!(cmd.flags_request().suspended.is_none());
         }
     }
 
@@ -860,7 +833,7 @@ mod on_windows {
             ("strongest", Some(crate::ContainMode::Strongest)),
         ] {
             for kill_on_drop in [false, true] {
-                let (mut cmd, writer) = held_blocker(false);
+                let (mut cmd, writer) = held_blocker();
                 if let Some(mode) = contain {
                     cmd.contain_with(mode);
                 }
@@ -885,26 +858,24 @@ mod on_windows {
     /// alive.
     #[skuld::test]
     fn death_watch_dropping_a_frozen_child_with_piped_stdio_kills_it_without_hanging() {
-        for raw in BACKENDS {
-            let (mut cmd, writer) = held_blocker(raw);
-            cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
-            let frozen = cmd.spawn_suspended().expect("spawn suspended");
-            // Released and resumed after the drop's kill.
-            let teardown = release_at_teardown_kill(&frozen, writer);
-            let remote = Remote::open(frozen.pid());
+        let (mut cmd, writer) = held_blocker();
+        cmd.stdout(crate::Stdio::pipe()).expect("stdout pipe");
+        let frozen = cmd.spawn_suspended().expect("spawn suspended");
+        // Released and resumed after the drop's kill.
+        let teardown = release_at_teardown_kill(&frozen, writer);
+        let remote = Remote::open(frozen.pid());
 
-            drop(frozen);
+        drop(frozen);
 
-            remote.wait_for_death();
-            teardown.assert_reaps_killed();
-        }
+        remote.wait_for_death();
+        teardown.assert_reaps_killed();
     }
 
     // Failure =====
 
     #[skuld::test]
     fn a_failed_thread_resume_kills_the_child_and_reports_its_fate() {
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
         let id = frozen.id().expect(crate::test_child::IDENTITY_READ);
         let teardown = release_at_teardown_kill(&frozen, writer);
@@ -931,7 +902,7 @@ mod on_windows {
     fn a_failed_resume_of_a_child_without_a_front_sets_no_wrapper_flag() {
         use crate::elevation::elevation_tests::{report, VIAS_WITHOUT_A_FRONT};
         for via in VIAS_WITHOUT_A_FRONT {
-            let (mut cmd, writer) = held_blocker(false);
+            let (mut cmd, writer) = held_blocker();
             cmd.set_elevation_report(Some(report(via.clone())));
             let frozen = cmd.spawn_suspended().expect("spawn suspended");
             let teardown = release_at_teardown_kill(&frozen, writer);
@@ -961,7 +932,7 @@ mod on_windows {
     #[skuld::test]
     fn a_failed_resume_of_a_child_whose_kill_is_refused_leaves_it() {
         crate::log_capture::install();
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let mut frozen = cmd.spawn_suspended().expect("spawn suspended");
         let id = frozen.id().expect(crate::test_child::IDENTITY_READ);
         let remote = Remote::open(id.pid());
@@ -990,7 +961,7 @@ mod on_windows {
     /// A frozen child that wants `kill_on_drop(false)` and whose job refuses the disarm, with the
     /// write end of its stdin.
     fn frozen_with_a_refusing_job() -> (crate::child::SuspendedChild, crate::PipeWriter) {
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let mut frozen = cmd.spawn_suspended().expect("spawn suspended");
         // The job holds its root, as every job a spawn makes does.
         let job = crate::containment::windows::JobHandle::create_without_set_access_for_test(&[frozen
@@ -1080,7 +1051,7 @@ mod on_windows {
     /// and no hang.
     #[skuld::test]
     fn resume_after_an_external_kill_is_may_have_started_with_a_fate() {
-        let frozen = blocker(false).spawn_suspended().expect("spawn suspended");
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
         // Opened while `frozen` holds the process, so the pid cannot name anything else.
         // SAFETY: plain Win32 calls; the handle is closed below.
         let victim: HANDLE = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, frozen.pid()) }
@@ -1108,7 +1079,7 @@ mod on_windows {
     /// frozen, so `resume` must not return `Ok`.
     #[skuld::test]
     fn resume_when_the_initial_thread_was_suspended_twice_kills_the_child_instead_of_returning_ok() {
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
         let id = frozen.id().expect(crate::test_child::IDENTITY_READ);
         let teardown = release_at_teardown_kill(&frozen, writer);
@@ -1127,7 +1098,7 @@ mod on_windows {
     #[skuld::test]
     fn spawn_suspended_leaves_kill_on_drop_and_flags_as_they_were() {
         for kill_on_drop in [true, false] {
-            let (mut cmd, writer) = held_blocker(false);
+            let (mut cmd, writer) = held_blocker();
             cmd.kill_on_drop(kill_on_drop);
             let frozen = cmd.spawn_suspended().expect("spawn suspended");
             let teardown = release_at_teardown_kill(&frozen, writer);
@@ -1143,7 +1114,7 @@ mod on_windows {
     /// A command used for `spawn_suspended` and then for `spawn` yields a running child.
     #[skuld::test]
     fn the_command_spawns_an_ordinary_child_after_a_frozen_one() {
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
         let teardown = release_at_teardown_kill(&frozen, writer);
         drop(frozen);
@@ -1172,8 +1143,8 @@ mod on_windows {
     #[skuld::test]
     fn two_frozen_children_can_be_held_at_once_and_resumed_in_either_order() {
         for in_spawn_order in [true, false] {
-            let a = blocker(false).spawn_suspended().expect("first");
-            let b = blocker(false).spawn_suspended().expect("second");
+            let a = blocker().spawn_suspended().expect("first");
+            let b = blocker().spawn_suspended().expect("second");
             let (x, y) = if in_spawn_order { (a, b) } else { (b, a) };
             let (cx, cy) = (x.resume().expect("resume x"), y.resume().expect("resume y"));
             end_all(vec![cx, cy]);
@@ -1183,10 +1154,10 @@ mod on_windows {
     /// No lock is held across the window: an ordinary spawn completes while another child is frozen.
     #[skuld::test]
     fn spawning_while_another_child_is_frozen_does_not_block() {
-        let (mut cmd, writer) = held_blocker(false);
+        let (mut cmd, writer) = held_blocker();
         let frozen = cmd.spawn_suspended().expect("spawn suspended");
         let teardown = release_at_teardown_kill(&frozen, writer);
-        let other = blocker(false).spawn().expect("an ordinary spawn while one is frozen");
+        let other = blocker().spawn().expect("an ordinary spawn while one is frozen");
         end(other);
         drop(frozen);
         teardown.assert_reaps_killed();
@@ -1194,7 +1165,7 @@ mod on_windows {
 
     #[skuld::test]
     fn a_suspended_child_resumes_on_another_thread() {
-        let frozen = blocker(false).spawn_suspended().expect("spawn suspended");
+        let frozen = blocker().spawn_suspended().expect("spawn suspended");
         let child = std::thread::spawn(move || frozen.resume().expect("resume on another thread"))
             .join()
             .expect("the resuming thread");

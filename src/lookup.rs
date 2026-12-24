@@ -81,6 +81,10 @@
 //! is the spawn's. `find` looks at such a name from this process, before any spawn, so the two can differ:
 //! for a file that appears or goes in between, and for a name that goes through the child's own descriptors
 //! (`/dev/fd/N`).
+//!
+//! On Windows every spawn that is not launched through UAC finds its program with `find`'s rules, over
+//! the child's environment and the directory the child runs in, and starts [`Target::file`]. A
+//! [`raw_executable`](crate::Command::raw_executable) program is completed and not searched for.
 
 // Each host has its own `find` and `classify`, in `posix.rs` and `windows.rs`, over its own path
 // grammar; what they share is the walk over a bare name's candidates (`first_file`), the existence test
@@ -239,7 +243,7 @@ pub(crate) fn refuse_nul(program: &OsStr) -> Result<(), Error> {
 /// for a searched program and a `raw_executable()` one.
 #[cfg_attr(
     not(unix),
-    allow(dead_code, reason = "off-unix the std spawn never has an Exact program")
+    allow(dead_code, reason = "called by the POSIX spawn alone; off unix only the tests do")
 )]
 fn posix_name(program: &OsStr) -> Result<&cosca_path::posix::Path, Error> {
     refuse_nul(program)?;

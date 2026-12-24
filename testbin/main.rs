@@ -1,7 +1,7 @@
 //! Test-only helper spawned by the crate's integration tests. std-only, with
 //! exceptions that use the `cosca` crate: the `report-nested-kill-tree` mode, to exercise
 //! the real nested-member `kill_tree` path, `spawn-dump-env-block` and `spawn-with-null-std`, to
-//! spawn through each Windows backend, the frozen-spawn modes of `frozen.rs`, and the measurement
+//! see what a Windows child is handed, the frozen-spawn modes of `frozen.rs`, and the measurement
 //! modes (`handles-probe`, `std-loads`, `std-loads-dup`). Behavior is selected by [`TESTBIN_MODE_ENV`]
 //! when set, else by argv[1]; the variable keeps the mode when a test shifts argv (`dump-argv`).
 
@@ -1021,8 +1021,7 @@ fn main() {
         "report-bare-argv0-cwd-spawn" => {
             // Set OUR OWN cwd to the decoy directory given as argv[2], then attempt — from
             // inside this fully isolated process — the exact vulnerable/fixed spawn shape B2
-            // covers: a bare argv[0] with no `.executable()`/`.current_dir()`, routed to the raw
-            // backend purely via an fd >= 3. `CreateProcessW`'s own NULL-`lpApplicationName` search
+            // covers: a bare argv[0] with no `.executable()`/`.current_dir()`. `CreateProcessW`'s own NULL-`lpApplicationName` search
             // visits, at step 2 of its documented order, the CALLING process's own cwd (this process,
             // right here), never the child's `lpCurrentDirectory`.
             //
@@ -1067,9 +1066,7 @@ fn main() {
             // including why argv[3] (the bare program name to attempt) must be a fabricated
             // decoy-only name rather than the literal "cosca_testbin" (which can legitimately
             // resolve via the real `PATH` on a build runner, proving nothing either way).
-            // Exercises the ASYNC raw backend (`src/tokio/spawn/windows_raw.rs`) specifically,
-            // since it derives its own `program_token` fallback independently of the sync
-            // backend. `Command::spawn` needs an IO-enabled Tokio runtime (its own docs), so this
+            // `Command::spawn` needs an IO-enabled Tokio runtime (its own docs), so this
             // process builds one just for this probe.
             let dir = &args[2];
             let program = args[3].clone();
@@ -1105,7 +1102,7 @@ fn main() {
         #[cfg(windows)]
         "dump-env-block" => env_block::dump(),
         #[cfg(windows)]
-        "spawn-dump-env-block" => env_block::spawn(&args[2], &args[3..]),
+        "spawn-dump-env-block" => env_block::spawn(&args[2..]),
         #[cfg(windows)]
         "spawn-with-env-block" => env_block::spawn_with_block(&args[2], &args[3..]),
         #[cfg(windows)]
@@ -1121,18 +1118,18 @@ fn main() {
         #[cfg(windows)]
         "full-path" => full_path::run(&args[2]),
         #[cfg(windows)]
-        "spawn-frozen-report" => frozen::spawn_frozen_report(&args[2], &args[3]),
+        "spawn-frozen-report" => frozen::spawn_frozen_report(&args[2]),
         #[cfg(all(windows, feature = "tokio"))]
-        "spawn-frozen-report-async" => frozen::spawn_frozen_report_async(&args[2], &args[3]),
+        "spawn-frozen-report-async" => frozen::spawn_frozen_report_async(&args[2]),
         #[cfg(windows)]
         "spawn-breakaway-report" => frozen::spawn_breakaway_report(&args[2]),
         #[cfg(windows)]
         "spawn-breakaway-child" => {
-            frozen::spawn_breakaway_child(&args[2], &args[3], &args[4], &args[5], &args[6]);
+            frozen::spawn_breakaway_child(&args[2], &args[3], &args[4], &args[5]);
         }
         #[cfg(windows)]
         "spawn-measured-child" => {
-            frozen::spawn_measured_child(&args[2], &args[3], &args[4], &args[5], &args[6]);
+            frozen::spawn_measured_child(&args[2], &args[3], &args[4], &args[5]);
         }
         #[cfg(windows)]
         "spawn-report-pid" => frozen::spawn_report_pid(&args[2]),

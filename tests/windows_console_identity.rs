@@ -252,9 +252,7 @@ fn ctrl_break_reports_success_for_a_child_outside_our_console() {
 }
 
 #[cfg(windows)]
-/// Only the raw `CreateProcessW` backend can give a child an `argv[0]` that differs from the
-/// image it loaded, so the escaping of `argv[0]` is how later tasks prove which backend ran.
-/// Pinned here, at the mode that emits it: a plain std spawn's `argv[0]` IS the image path.
+/// `argv[0]` is escaped in the report, here for a std spawn, whose `argv[0]` is the image path.
 #[skuld::test]
 fn the_report_escapes_argv0_so_a_spaced_path_cannot_split_the_record() {
     let exe = env!("CARGO_BIN_EXE_cosca_testbin");
@@ -276,10 +274,7 @@ fn the_report_escapes_argv0_so_a_spaced_path_cannot_split_the_record() {
 // ===== cosca's own spawn paths =====
 
 #[cfg(windows)]
-/// A running cosca-spawned `report-console-identity` child plus its report line. Argv-only, so
-/// it routes to the **std** backend: an `executable()` or any fd >= 3 would route to the raw
-/// `CreateProcessW` one instead, and the existing testbin idiom uses `executable()` — so a test
-/// written in the house style would silently leave the std path unproven.
+/// A running cosca-spawned `report-console-identity` child plus its report line.
 struct CoscaProbe {
     // Before `child`, so a failed assertion closes it first: the child's drop then ends it whatever
     // its kill does, instead of waiting on a child still blocked on this socket.
@@ -324,9 +319,9 @@ fn probe_cosca(configure: impl FnOnce(&mut cosca::Command)) -> CoscaProbe {
 }
 
 #[cfg(windows)]
-/// `no_window()` reaches the child on the std backend — the path most spawns take.
+/// `no_window()` reaches a contained child.
 #[skuld::test]
-fn cosca_no_window_child_gets_its_own_console_on_the_std_path() {
+fn a_contained_cosca_no_window_child_gets_its_own_console() {
     let p = probe_cosca(|c| {
         c.contain().no_window();
     });
@@ -341,9 +336,7 @@ fn cosca_no_window_child_gets_its_own_console_on_the_std_path() {
 }
 
 #[cfg(windows)]
-/// The same on an UNCONTAINED spawn, which is the branch `prepare` returns from before it ever
-/// reaches its Windows work — so a composition placed inside the containment branch drops the
-/// caller's word here and nowhere else.
+/// The same on an UNCONTAINED spawn.
 #[skuld::test]
 fn cosca_uncontained_raw_flags_reach_the_child() {
     let p = probe_cosca(|c| {

@@ -433,21 +433,21 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
     #[cfg(target_os = "macos")]
     let kernel = Arc::new(FakeKernel::over(&HostKernel).on_peek(STATED, Ok(None)));
 
-    // On Windows both backends: std's and the raw `CreateProcessW`'s, which an `executable()` routes to.
+    // On Windows with an `executable()` and without.
     #[cfg(unix)]
-    let backends = [false];
+    let by_executable = [false];
     #[cfg(windows)]
-    let backends = [false, true];
+    let by_executable = [false, true];
     #[cfg(windows)]
     let mut held = Vec::new();
-    for raw in backends {
+    for executable in by_executable {
         let mut c = crate::test_child::command(Console::Hidden);
         #[cfg(unix)]
         c.args(["true"]);
         #[cfg(windows)]
         c.args(["cmd", "/C", "exit 0"]);
         #[cfg(windows)]
-        if raw {
+        if executable {
             c.executable("cmd");
         }
         {
@@ -472,7 +472,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                     .expect_err("the stated row refuses")
                     .code(),
                 stated,
-                "the child's box asks the spawn's kernel (raw backend: {raw})"
+                "the child's box asks the spawn's kernel (executable(): {executable})"
             );
             // The identity check of the spawn, which no row can state: its pid is the child's.
             #[cfg(target_os = "linux")]
@@ -488,8 +488,11 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
             #[cfg(windows)]
             assert_eq!(
                 child.id().map(|id| (id.pid(), id.key())),
-                Some((child.pid(), crate::identity::Key::from_raw(if raw { 2 } else { 1 }))),
-                "the identity is the stated row's, read through the spawn's kernel (raw backend: {raw})"
+                Some((
+                    child.pid(),
+                    crate::identity::Key::from_raw(if executable { 2 } else { 1 })
+                )),
+                "the identity is the stated row's, read through the spawn's kernel (executable(): {executable})"
             );
             #[cfg(windows)]
             {
@@ -499,7 +502,7 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
                 assert_eq!(
                     kernel.creation_token_handles(),
                     held,
-                    "the identity is read from the handle the box holds, once (raw backend: {raw})"
+                    "the identity is read from the handle the box holds, once (executable(): {executable})"
                 );
             }
             assert!(child.wait().expect("wait").success());
@@ -507,12 +510,12 @@ fn a_spawn_hands_its_kernel_to_the_boxes_it_makes_and_keeps_nothing_after() {
         assert_eq!(
             Arc::strong_count(&kernel),
             1,
-            "no box or leaf of the spawn outlives its child (raw backend: {raw})"
+            "no box or leaf of the spawn outlives its child (executable(): {executable})"
         );
     }
     // Every row answered: a spawn that read through a host kernel leaves its `creation_token` row.
     #[cfg(windows)]
-    assert!(kernel.all_rows_taken(), "each backend's spawn consumed its stated rows");
+    assert!(kernel.all_rows_taken(), "each spawn consumed its stated rows");
 }
 
 /// A tree-walk spawn's tree walks through the kernel the spawn was started with: its `kill_tree` asks
@@ -559,7 +562,6 @@ fn a_windows_raw_tree_walk_spawn_walks_through_the_kernel_the_spawn_was_started_
     let (stdin, writer) = crate::test_child::held_writer_stdin();
     let mut cmd = crate::test_child::command(Console::Hidden);
     cmd.args(crate::test_child::BLOCKER_ARGV.iter().copied());
-    // The raw backend: `CreateProcessW`, not std's spawn.
     cmd.executable(crate::test_child::BLOCKER_ARGV[0]);
     cmd.stdin(stdin).expect("set stdin");
     cmd.contain_with(crate::ContainMode::TreeWalk);
@@ -641,8 +643,7 @@ fn elevated_pipe_is_rejected_deterministically_regardless_of_privilege() {
 }
 
 /// `spawn()` refuses an elevated `executable()` or `raw_executable()` itself, on the gate in
-/// `elevation_argv`, before any launch. The raw backend's routing (`routes_to_raw_backend`) relies
-/// on that: it asserts no elevated request reaches it. The argv[0] is extensionless, so with the
+/// `elevation_argv`, before any launch. The argv[0] is extensionless, so with the
 /// gate gone a later check refuses it as `InvalidInput`: still no launch, and the test fails on the
 /// error kind instead of raising a consent prompt.
 ///
@@ -666,67 +667,6 @@ fn an_elevated_executable_or_raw_executable_is_refused_by_spawn() {
             other => panic!("{setter}: expected Unsupported, got {:?}", other.map(|_| "a child")),
         }
     }
-}
-
-// ===== Windows backend routing =====
-
-/// The rule both Windows routers read, in both directions and for all four shapes.
-///
-/// `tests/windows_creation_flags.rs` names a backend in every test name; its `executable()` legs
-/// carry their own behavioural proof (the child's `argv[0]`), but its argv legs have none — an
-/// argv-only command would report the same `argv[0]` whichever backend spawned it. Their
-/// std-path claim rests on this rule, which is now one function rather than two copies.
-///
-/// The **high-descriptor-only** shape is the branch with no coverage anywhere today: every
-/// shipped Windows high-descriptor test also sets an explicit `executable()`, which
-/// short-circuits the rule before the fd term is ever evaluated.
-#[cfg(windows)]
-#[skuld::test]
-fn routes_to_raw_backend_answers_for_executables_and_high_descriptors() {
-    use crate::stdio::Stdio;
-
-    let mut argv_only = crate::test_child::command(Console::Hidden);
-    argv_only.args(["cmd", "/C", "exit 0"]);
-    assert!(
-        !super::routes_to_raw_backend(&argv_only),
-        "an argv-only command stays on the std path"
-    );
-
-    let mut exe_only = crate::test_child::command(Console::Hidden);
-    exe_only.executable("cmd").args(["cmd", "/C", "exit 0"]);
-    assert!(super::routes_to_raw_backend(&exe_only), "an executable() routes to raw");
-
-    // BOTH setters must route here. The rule asks only whether `get_executable()` is set, whatever
-    // the variant, so this holds today — the case exists to stop it being "tightened" to
-    // `Search` only. That would send `raw_executable()` down the std path, where std resolves a
-    // bare name itself, breaking the no-resolution contract at the one backend that honours it.
-    let mut raw_exe_only = crate::test_child::command(Console::Hidden);
-    raw_exe_only.raw_executable("cmd").args(["cmd", "/C", "exit 0"]);
-    assert!(
-        super::routes_to_raw_backend(&raw_exe_only),
-        "a raw_executable() routes to raw too"
-    );
-
-    let mut high_fd_only = crate::test_child::command(Console::Hidden);
-    high_fd_only.args(["cmd", "/C", "exit 0"]);
-    high_fd_only.fd(3, Stdio::pipe_out()).unwrap();
-    assert!(
-        super::routes_to_raw_backend(&high_fd_only),
-        "a descriptor >= 3 routes to raw even with no executable(): std cannot carry it, and the \
-         std path's fd >= 3 collection is unix-only, so it would be dropped in silence"
-    );
-
-    let mut both = crate::test_child::command(Console::Hidden);
-    both.executable("cmd").args(["cmd", "/C", "exit 0"]);
-    both.fd(3, Stdio::pipe_out()).unwrap();
-    assert!(super::routes_to_raw_backend(&both));
-
-    let mut close_fds_only = crate::test_child::command(Console::Hidden);
-    close_fds_only.args(["cmd", "/C", "exit 0"]).close_fds();
-    assert!(
-        super::routes_to_raw_backend(&close_fds_only),
-        "close_fds() routes to raw: std's CreateProcessW passes every inheritable handle"
-    );
 }
 
 /// A spawn whose identity check fails takes the leaf's placement verdict before it kills the child:
@@ -876,10 +816,6 @@ fn a_refused_std_spawn_does_not_clear_our_handle_inheritance() {
         .args(["cmd", "/C", "exit 0"])
         .contain()
         .creation_flags(windows::Win32::System::Threading::CREATE_SUSPENDED.0);
-    assert!(
-        !crate::child::spawn::routes_to_raw_backend(&refused),
-        "this leg is only a std-path proof while the command stays off the raw backend"
-    );
     observe::take_inheritance_cleared();
     let err = expect_not_started(refused.spawn().expect_err("a reserved bit must be refused"));
     assert!(matches!(err, Error::Unsupported { .. }), "got {err:?}");
@@ -1489,8 +1425,8 @@ fn spawn_pid_is_cleared_once_the_hook_has_run() {
 /// A bare program name no `PATH` holds.
 const MISSING_PROGRAM: &str = "cosca-no-such-program-142";
 
-/// A program that is nowhere fails the spawn before it could start: on Unix the search in the parent
-/// finds no file, and on Windows std's spawn fails.
+/// A program that is nowhere fails the spawn before it could start: the search in the parent finds no
+/// file.
 ///
 /// Mutant: that failure answers that the program may have started.
 #[skuld::test]
@@ -2332,11 +2268,11 @@ fn a_posix_argv_starts_with_the_name_executable_keeps_else_the_program() {
     }
 }
 
-/// A pair no child can be given is the spawn's `InvalidInput`, before any child exists, on the
-/// routes whose program search reads no pair: `raw_executable` on Unix, and both Windows backends
-/// (the raw one searches the block it built, the std one leaves the search to std).
+/// A pair no child can be given is the spawn's `InvalidInput`, before any child exists, where no
+/// program search reads the pair: `raw_executable`, and on Windows any program, which is searched in the
+/// block the spawn built.
 ///
-/// Mutant: the spawn does not check its command's pairs before its backends split.
+/// Mutant: the spawn does not check its command's pairs.
 #[skuld::test]
 fn a_spawn_refuses_a_pair_no_child_can_be_given() {
     let routes = || -> Vec<(&str, Command)> {
@@ -2348,13 +2284,11 @@ fn a_spawn_refuses_a_pair_no_child_can_be_given() {
         }
         #[cfg(windows)]
         {
-            let mut raw = crate::test_child::command(Console::Hidden);
-            raw.executable("cmd").args(["cmd", "/C", "exit 0"]);
-            assert!(super::routes_to_raw_backend(&raw));
-            let mut std = crate::test_child::command(Console::Hidden);
-            std.args(["cmd", "/C", "exit 0"]);
-            assert!(!super::routes_to_raw_backend(&std));
-            vec![("raw backend", raw), ("std backend", std)]
+            let mut executable = crate::test_child::command(Console::Hidden);
+            executable.executable("cmd").args(["cmd", "/C", "exit 0"]);
+            let mut argv = crate::test_child::command(Console::Hidden);
+            argv.args(["cmd", "/C", "exit 0"]);
+            vec![("executable()", executable), ("argv", argv)]
         }
     };
     for (key, value) in [("PATH=/x", "y"), ("", "y")] {
