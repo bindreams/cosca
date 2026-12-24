@@ -3,9 +3,8 @@
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 
-use super::{caught_action, set_ignore_in_child, CaughtAction, Handlers, Record, SpawnError};
+use super::{reset_handlers, Handlers, Record, SpawnError};
 use crate::os_process::linux::fork::CloneKind;
-use crate::signal::STOPS;
 
 /// The errno of the calling thread.
 ///
@@ -202,52 +201,35 @@ pub(super) unsafe fn write_record(fd: RawFd, record: Record) -> Result<(), i32> 
 }
 
 /// The highest signal number of the kernel's sets.
-const KERNEL_SIGNALS: libc::c_int = KernelSigSet::BITS as libc::c_int;
+pub(super) const LAST_SIGNAL: libc::c_int = KernelSigSet::BITS as libc::c_int;
 
 /// The kernel's `struct sigaction`, as `rt_sigaction` reads and writes it: the handler first, then the
 /// flags, the restorer where the architecture has one, and the mask. At most 32 bytes on every
 /// architecture the raw clone supports; all zeros is `SIG_DFL` with no flags and an empty mask.
 pub(super) type KernelSigAction = [u64; 4];
 
-/// Gives each caught signal its [`caught_action`]. An ignored signal stays ignored, and one at `SIG_DFL` stays
-/// there, except one in [`STOPS`] in a [`CloneKind::Vfork`] child, which gets the child's own handler: a stopped
-/// vfork child holds the parent in a wait that cannot stop, with `spawn_lock`, until something continues the
-/// child. The parent of a plain child stops and continues with it.
-///
-/// Reads and `SIG_DFL` are raw `rt_sigaction`s, which reach the signals libc's `sigaction` refuses
-/// (glibc's 32 and 33). Runs with every signal blocked. `Err` is the errno of the first call that failed
-/// (one a seccomp filter refuses), with the actions after it left as they were.
+/// The handler of `signal`: a function, `SIG_DFL` or `SIG_IGN`. By a raw `rt_sigaction`, as is [`set_default`]: it
+/// reaches the signals libc's `sigaction` refuses (glibc's 32 and 33). `Err` is the errno: one a seccomp filter
+/// refuses the call with.
 ///
 /// # Safety
 ///
-/// Called only in the child of a clone of `kind`.
-unsafe fn reset_handlers(kind: CloneKind) -> Result<(), i32> {
-    for signal in 1..=KERNEL_SIGNALS {
-        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
-            continue;
-        }
-        let mut action: KernelSigAction = [0; 4];
-        // SAFETY: a record of the kernel's size, or larger.
-        unsafe { kernel_sigaction(signal, std::ptr::null(), &mut action) }?;
-        let handler = action[0] as libc::sighandler_t;
-        if handler == libc::SIG_IGN {
-            continue;
-        }
-        if handler == libc::SIG_DFL {
-            if kind == CloneKind::Vfork && STOPS.contains(&signal) {
-                // SAFETY: the caller's contract, with a signal libc accepts.
-                unsafe { set_ignore_in_child(signal) }?;
-            }
-            continue;
-        }
-        match caught_action(signal) {
-            // SAFETY: the caller's contract, with a signal libc accepts.
-            CaughtAction::DoNothing => unsafe { set_ignore_in_child(signal) }?,
-            // SAFETY: an all-zero record is `SIG_DFL`, which needs no restorer.
-            CaughtAction::Default => unsafe { kernel_sigaction(signal, &[0; 4], std::ptr::null_mut()) }?,
-        }
-    }
-    Ok(())
+/// None to keep; callable in the child of the clone.
+pub(super) unsafe fn handler_of(signal: libc::c_int) -> Result<libc::sighandler_t, i32> {
+    let mut action: KernelSigAction = [0; 4];
+    // SAFETY: a record of the kernel's size, or larger.
+    unsafe { kernel_sigaction(signal, std::ptr::null(), &mut action) }?;
+    Ok(action[0] as libc::sighandler_t)
+}
+
+/// Sets `signal`'s action to `SIG_DFL`. `Err` is the errno, as [`handler_of`]'s.
+///
+/// # Safety
+///
+/// Called only in the child of the clone.
+pub(super) unsafe fn set_default(signal: libc::c_int) -> Result<(), i32> {
+    // SAFETY: an all-zero record is `SIG_DFL`, which needs no restorer.
+    unsafe { kernel_sigaction(signal, &[0; 4], std::ptr::null_mut()) }
 }
 
 /// One raw `rt_sigaction`. `Err` is the errno.
