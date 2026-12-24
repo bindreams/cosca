@@ -946,7 +946,7 @@ fn sweep_tree<R>(
 ) -> TreeSweep<R> {
     use crate::containment::dispatch::TreeKillOutcome;
 
-    let (report, wait) = tree.kill_unsettled(None).split();
+    let (report, wait) = tree.kill_unsettled(None).split_unrooted();
     debug_assert!(
         !matches!(report.outcome, TreeKillOutcome::Skipped(_)),
         "a kill given no root skips none"
@@ -958,7 +958,7 @@ fn sweep_tree<R>(
     let between = between();
     TreeSweep {
         answer,
-        waited: wait_for_killed_members(wait, pid, policy),
+        waited: wait_for_killed_members(wait.without_root(), pid, policy),
         among,
         between,
     }

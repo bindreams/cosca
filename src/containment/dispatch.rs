@@ -997,12 +997,9 @@ impl Unkilled {
     /// members, and in place of a root the walk left, that the tree cannot be vouched for
     /// ([`UnvouchedKind::RootSeenRunning`]).
     pub(crate) fn beside_the_roots_end(self) -> Result<(), Error> {
-        let root = self.root.map(|_| {
-            Box::new(Error::Unassessable {
-                detail: UnvouchedKind::RootSeenRunning.unvouched_text(),
-                source: None,
-            })
-        });
+        let root = self
+            .root
+            .map(|_| Box::new(UnvouchedKind::RootSeenRunning.unvouched_error()));
         Unkilled { root, ..self }.unsettled(false)
     }
 }

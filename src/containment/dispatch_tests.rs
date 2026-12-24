@@ -150,6 +150,7 @@ fn a_root_its_caller_ends_leaves_the_tree_unvouched_beside_the_members_left() {
         Unkilled {
             members: members.iter().map(|&pid| left_by(pid, CODES[0]).into()).collect(),
             root: root.then(|| Box::new(left_by(1, CODES[1]))),
+            process_unread: false,
         }
         .beside_the_roots_end()
     };
