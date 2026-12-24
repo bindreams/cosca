@@ -487,8 +487,8 @@ fn backend_unusable(backend_path: &std::path::Path) -> bool {
 
 /// Remap a DERIVED-backend spawn error honestly. The derived command's program IS the
 /// elevation backend, but for `sudo`, `doas` and `pkexec` it also carries the caller's
-/// `current_dir()`, and a bad one yields the same `NotFound`/`PermissionDenied` kinds
-/// (osascript's carries none: root enters it, in the script). So only remap to
+/// `current_dir()`, and a bad one yields the same `NotFound`/`NotADirectory`/`PermissionDenied`
+/// kinds (osascript's carries none: root enters it, in the script). So only remap to
 /// `BackendUnavailable` when the backend path itself is unusable (missing, or on unix
 /// present-but-not-executable); otherwise the original `Io` survives. The remapped error names the
 /// backend path, and the underlying `io::Error` is its `source`.
@@ -510,7 +510,7 @@ pub(crate) fn remap_derived_spawn_error(
         Error::Io(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::PermissionDenied
             ) && backend_unusable(backend_path) =>
         {
             Error::Elevation {
