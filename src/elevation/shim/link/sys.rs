@@ -184,13 +184,21 @@ pub(super) fn accept(probe: &Probe, listener: &UnixListener) -> io::Result<Optio
     }
 }
 
-/// Makes an accepted connection nonblocking.
+/// Makes an accepted connection nonblocking. On macOS it already is ([`accept`]).
 pub(super) fn prepare_conn(conn: &UnixStream) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    debug_assert!(
-        matches!(rustix::net::sockopt::socket_nosigpipe(conn.as_fd()), Ok(true)),
-        "an accepted connection inherits SO_NOSIGPIPE from the listener"
-    );
+    {
+        debug_assert!(
+            matches!(rustix::net::sockopt::socket_nosigpipe(conn.as_fd()), Ok(true)),
+            "an accepted connection inherits SO_NOSIGPIPE from the listener"
+        );
+        debug_assert!(
+            matches!(rustix::fs::fcntl_getfl(conn), Ok(flags) if flags.contains(rustix::fs::OFlags::NONBLOCK)),
+            "an accepted connection inherits O_NONBLOCK from the listener"
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     conn.set_nonblocking(true)
 }
 
