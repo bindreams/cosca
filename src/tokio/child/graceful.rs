@@ -278,6 +278,9 @@ impl Child {
     /// sync [`graceful_shutdown_tree`](crate::Child::graceful_shutdown_tree) says why a composition of
     /// `terminate_tree`, `wait_tree_timeout` and `send_kill_tree` is not a replacement.
     ///
+    /// Its stop and its kill block the thread as [`terminate_tree`](Child::terminate_tree)'s and
+    /// [`kill_tree`](Child::kill_tree)'s do.
+    ///
     /// # Panics
     ///
     /// On Windows: see [`stop::default`](crate::stop::default#panics).
@@ -289,6 +292,7 @@ impl Child {
 
     /// As [`Child::graceful_shutdown_tree_timeout`](crate::Child::graceful_shutdown_tree_timeout), awaited;
     /// `timeout` is counted on tokio's clock. Everything it says of the bound, the answer and the handle holds.
+    /// Its stop and its kill block the thread as [`graceful_shutdown_tree`](Child::graceful_shutdown_tree)'s do.
     ///
     /// # Runtime
     ///
