@@ -549,8 +549,7 @@ pub(super) fn is_running(kernel: &dyn super::Kernel, pid: RawPid, start: Key) ->
 #[path = "windows_tests.rs"]
 mod windows_tests;
 
-/// Windows creation `FILETIME` is an absolute count of 100 ns ticks since 1601-01-01 UTC:
-/// recorded once, at creation, and unchanged by a reboot. There is nothing to scope it by.
-pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::ScopeReadError> {
-    Ok(super::persist::Scope::none())
+/// Only the version and the platform: the key, a creation `FILETIME`, counts from 1601 and not from the boot.
+pub(super) fn session() -> Result<super::Session, crate::error::Error> {
+    Ok(super::Session::unscoped())
 }

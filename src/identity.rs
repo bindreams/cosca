@@ -14,8 +14,8 @@
 //! allowed to drift and never used for identity. Only on Windows is anything ordered (the tree
 //! walk's PID-reuse guard): not by the key but by an `OrderKey`, the process sequence number.
 //!
-//! The key is not portable across a reboot on every platform — see [`ProcessIdRecord`]
-//! for the persist/restore round trip and what it refuses.
+//! A key means the same process only within one boot on Linux and macOS, so an id is stored beside the
+//! [`Session`] it was read in, and comes back as an [`UncheckedProcessId`].
 
 pub(crate) mod probe;
 pub(crate) mod stat_parse;
@@ -24,9 +24,17 @@ pub(crate) mod stat_parse;
 mod state;
 pub use state::{Existence, Liveness, Resolved};
 
-#[path = "identity/persist.rs"]
-mod persist;
-pub use persist::{Platform, ProcessIdRecord, TokenKind, RECORD_VERSION};
+#[path = "identity/session.rs"]
+mod session;
+pub use session::Session;
+
+#[path = "identity/unchecked.rs"]
+mod unchecked;
+pub use unchecked::UncheckedProcessId;
+
+#[cfg(feature = "serde")]
+#[path = "identity/decimal.rs"]
+mod decimal;
 
 #[path = "identity/tree.rs"]
 mod tree;
@@ -63,7 +71,8 @@ pub type RawPid = u32;
 /// `created_at`. Linux has two kinds, [`backend::Key`]; Windows and macOS one.
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Key(u64);
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Key(#[cfg_attr(feature = "serde", serde(with = "decimal"))] u64);
 
 #[cfg(not(target_os = "linux"))]
 impl Key {
@@ -71,19 +80,8 @@ impl Key {
         Key(v)
     }
 
-    fn raw(self) -> u64 {
+    pub(crate) fn raw(self) -> u64 {
         self.0
-    }
-
-    /// A key restored from a record's `token`. The kind is ignored: only Linux keys have one, and
-    /// the record's platform has been checked first.
-    fn restored(token: u64, _kind: Option<&TokenKind>) -> Key {
-        Key(token)
-    }
-
-    /// The kind a record names for this key: none, off Linux.
-    fn wire_kind(self) -> Option<TokenKind> {
-        None
     }
 
     /// This backend's default kind, for tests that run on every platform.
@@ -349,7 +347,11 @@ fn read_ordered(kernel: &dyn Kernel, pid: RawPid, expected: Option<Key>, ask_par
 ///
 /// An id only names a process: to act on one, open a [`Process`](crate::Process) from it; for a
 /// process you spawn, use a [`Child`](crate::Child).
+///
+/// To keep one past this process, store it beside a [`Session`]: with the `serde` feature it is `Serialize`. It is
+/// read back as an [`UncheckedProcessId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ProcessId {
     pid: RawPid,
     key: Key,
@@ -366,9 +368,9 @@ impl ProcessId {
         self.pid
     }
 
-    /// The key, for tests that compare it with a stated one. Production code orders by
-    /// [`OrderKey`] and never reads the key.
-    #[cfg(test)]
+    /// The key, for the arguments of the Windows console-event proxy and for tests that compare it with a
+    /// stated one. Nothing orders by it: that is [`OrderKey`]'s.
+    #[cfg(any(windows, test))]
     pub(crate) fn key(&self) -> Key {
         self.key
     }

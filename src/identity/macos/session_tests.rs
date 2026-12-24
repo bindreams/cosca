@@ -3,7 +3,7 @@
 use super::boot_id_of;
 
 /// The id is the text before the first NUL. A value with no NUL, an empty one (which would match
-/// every boot's records) and one that is not UTF-8 are refused, each saying why.
+/// every boot's session) and one that is not UTF-8 are refused, each saying why.
 ///
 /// Mutants: the empty guard is dropped; the text runs past the NUL; a value with no NUL is taken
 /// whole.

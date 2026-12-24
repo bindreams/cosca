@@ -345,12 +345,12 @@ fn first_os_code_walks_the_chain_of_any_variant() {
         Some(code),
         "NotThreadGroupLeader, under io_context"
     );
-    let record = Error::IdentityRecord {
-        kind: crate::error::RecordErrorKind::ScopeUnreadable,
+    let session = Error::Session {
+        kind: crate::error::SessionErrorKind::Unreadable,
         detail: "d".into(),
         source: Some(os()),
     };
-    assert_eq!(first_os_code(&record), Some(code), "IdentityRecord");
+    assert_eq!(first_os_code(&session), Some(code), "Session");
     let containment = Error::Containment {
         detail: "d".into(),
         source: Some(os()),
@@ -540,7 +540,7 @@ fn io_errors_of_any_variant_lists_the_io_errors_of_its_chain() {
 #[cfg(unix)]
 #[skuld::test]
 fn with_note_keeps_each_variant_and_appends() {
-    use crate::error::{ElevationErrorKind, RecordErrorKind};
+    use crate::error::{ElevationErrorKind, SessionErrorKind};
     let os = || std::io::Error::from_raw_os_error(libc::EACCES);
     let cause = || Arc::new(Error::Io(os()));
     let note = "left running";
@@ -603,15 +603,15 @@ fn with_note_keeps_each_variant_and_appends() {
     .with_note(note);
     assert!(matches!(&e, Error::NotThreadGroupLeader { pid: 7, detail, .. } if detail == "d; left running"));
     assert_eq!(first_os_code(&e), Some(libc::EACCES));
-    let e = Error::IdentityRecord {
-        kind: RecordErrorKind::ForeignPlatform,
+    let e = Error::Session {
+        kind: SessionErrorKind::ForeignPlatform,
         detail: "d".into(),
         source: Some(cause()),
     }
     .with_note(note);
     assert!(matches!(
         &e,
-        Error::IdentityRecord { kind: RecordErrorKind::ForeignPlatform, detail, .. } if detail == "d; left running"
+        Error::Session { kind: SessionErrorKind::ForeignPlatform, detail, .. } if detail == "d; left running"
     ));
     assert_eq!(first_os_code(&e), Some(libc::EACCES));
 }

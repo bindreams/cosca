@@ -13,7 +13,7 @@ use cosca::identity::ProcessId;
 // would be unused imports with the feature off. The body above reaches `Liveness` through
 // fully-qualified paths, which does not count as a use of an import.
 #[cfg(feature = "serde")]
-use cosca::identity::{Existence, Liveness, ProcessIdRecord};
+use cosca::identity::{Existence, Liveness, Session, UncheckedProcessId};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -216,32 +216,43 @@ fn identity_survives_the_alive_to_zombie_transition() {
 // Both consts are used only by the two serde-gated tests below; ungated they would be
 // dead with the feature off.
 #[cfg(feature = "serde")]
-const RECORD_VAR: &str = "COSCA_IDENTITY_TEST_RECORD_PATH";
-/// Printed by the helper on stdout once its record file is complete.
+const STORED_VAR: &str = "COSCA_IDENTITY_TEST_STORED_PATH";
+/// Printed by the helper on stdout once its file is complete.
 #[cfg(feature = "serde")]
-const RECORD_READY: &str = "COSCA_RECORD_WRITTEN";
+const STORED_READY: &str = "COSCA_IDENTITY_STORED";
 
-/// Re-exec helper: when `RECORD_VAR` names a path, write this process's own identity
-/// record there, announce it on stdout, then block on stdin so the parent controls the
-/// exit. The record is produced by a genuinely different process — a real cross-process
+/// What the helper writes with `Id = ProcessId`, and the parent reads with `Id = UncheckedProcessId`.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored<Id> {
+    session: Session,
+    id: Id,
+}
+
+/// Re-exec helper: when `STORED_VAR` names a path, write this process's own identity and
+/// session there, announce it on stdout, then block on stdin so the parent controls the
+/// exit. The file is written by a genuinely different process — a real cross-process
 /// restart, not a round trip inside one test. Inert in a normal run, like
 /// `helper_block_on_stdin` above.
 #[skuld::test]
 #[cfg(feature = "serde")]
-fn helper_write_own_record() {
-    let Some(path) = std::env::var_os(RECORD_VAR) else {
+fn helper_write_own_id() {
+    let Some(path) = std::env::var_os(STORED_VAR) else {
         return;
     };
     let path = std::path::PathBuf::from(path);
-    let record = ProcessId::current().to_record().expect("to_record");
-    let json = serde_json::to_string(&record).expect("serialize");
+    let stored = Stored {
+        session: Session::current().expect("this session"),
+        id: ProcessId::current(),
+    };
+    let json = serde_json::to_string(&stored).expect("serialize");
     // Write-then-rename: the parent must never observe a half-written file. Rename over an
     // existing name is atomic on all three platforms.
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, json).expect("write record");
-    std::fs::rename(&tmp, &path).expect("rename record into place");
+    std::fs::write(&tmp, json).expect("write the file");
+    std::fs::rename(&tmp, &path).expect("rename the file into place");
     // The handshake proper: a byte on the pipe, not an elapsed interval.
-    println!("{RECORD_READY}");
+    println!("{STORED_READY}");
     use std::io::Write;
     std::io::stdout().flush().expect("flush");
     let mut buf = Vec::new();
@@ -251,20 +262,20 @@ fn helper_write_own_record() {
 #[cfg(feature = "serde")]
 #[skuld::test]
 fn the_marker_is_found_after_other_output_on_the_same_line() {
-    let stream = format!("first line\nother output {RECORD_READY}\n");
-    assert!(common::marker_seen(stream.as_bytes(), RECORD_READY));
+    let stream = format!("first line\nother output {STORED_READY}\n");
+    assert!(common::marker_seen(stream.as_bytes(), STORED_READY));
 }
 
 #[cfg(feature = "serde")]
 #[skuld::test]
 fn a_stream_without_the_marker_is_not_ready() {
     let stream = "first line\nother output\n";
-    assert!(!common::marker_seen(stream.as_bytes(), RECORD_READY));
+    assert!(!common::marker_seen(stream.as_bytes(), STORED_READY));
 }
 
 #[skuld::test]
 #[cfg(feature = "serde")]
-fn an_identity_written_by_another_process_restores_and_names_that_process() {
+fn an_identity_written_by_another_process_checks_and_names_that_process() {
     use cosca::Process;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -278,12 +289,12 @@ fn an_identity_written_by_another_process_restores_and_names_that_process() {
             // `--nocapture` lets the helper's marker reach our pipe; one test thread keeps the
             // test banner ahead of it on every host.
             .args([
-                "helper_write_own_record",
+                "helper_write_own_id",
                 "--exact",
                 common::test_reexec::NOCAPTURE,
                 "--test-threads=1",
             ])
-            .env(RECORD_VAR, &path)
+            .env(STORED_VAR, &path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit()),
@@ -294,31 +305,31 @@ fn an_identity_written_by_another_process_restores_and_names_that_process() {
     // Borrowed, so the pipe stays open: the helper's runner reports after the body and fails if
     // stdout is closed.
     let mut out = HelperOut::new(child.stdout.take().expect("piped stdout"));
-    let ready = out.wait_for(RECORD_READY);
-    assert!(ready, "the helper exited without writing its record");
+    let ready = out.wait_for(STORED_READY);
+    assert!(ready, "the helper exited without writing its file");
 
-    let json = std::fs::read_to_string(&path).expect("the record file is complete by now");
-    let record: ProcessIdRecord = serde_json::from_str(&json).expect("deserialize");
-    let restored = ProcessId::try_from(&record).expect("a record from this boot must restore");
+    let json = std::fs::read_to_string(&path).expect("the file is complete by now");
+    let stored: Stored<UncheckedProcessId> = serde_json::from_str(&json).expect("deserialize");
+    let checked = stored.id.check(&stored.session).expect("an id of this session");
 
-    // Derived independently of the record: the parent's own view of the child's identity.
+    // Derived independently of the file: the parent's own view of the child's identity.
     let live = ProcessId::of(child.id()).found().expect("the live child resolves");
-    assert_eq!(restored, live, "the restored identity must be the child's identity");
-    assert_eq!(restored.pid(), child.id());
-    // The restored identity opens, and querying through that handle finds the live child.
-    assert_eq!(restored.exists(), Existence::Present);
-    let restored_handle = Process::open(restored)
-        .expect("the restored identity opens")
-        .expect("the restored identity names the live child");
-    assert_eq!(restored_handle.is_alive(), Liveness::Alive);
+    assert_eq!(checked, live, "the checked identity must be the child's identity");
+    assert_eq!(checked.pid(), child.id());
+    // The checked identity opens, and querying through that handle finds the live child.
+    assert_eq!(checked.exists(), Existence::Present);
+    let handle = Process::open(checked)
+        .expect("the checked identity opens")
+        .expect("the checked identity names the live child");
+    assert_eq!(handle.is_alive(), Liveness::Alive);
 
-    // End it, and the same restored identity now reports the process is not running.
+    // End it, and the same checked identity now reports the process is not running.
     // `is_alive`, not `exists`: `child` still holds the handle, which on Windows keeps the
     // process object resolvable after exit.
     drop(child.stdin.take());
     let status = child.wait().expect("wait");
     assert!(status.success(), "the helper failed: {status}");
-    assert_eq!(restored.is_alive(), Liveness::Dead);
+    assert_eq!(checked.is_alive(), Liveness::Dead);
     common::test_reexec::suite_passed_exactly_one(&out.finish(status)).expect("the helper ran and passed");
 }
 

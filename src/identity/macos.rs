@@ -626,12 +626,10 @@ pub(super) fn created_at(kernel: &dyn Kernel, pid: RawPid, key: Key) -> Option<S
 /// The boot the key is counted in, named by `kern.bootsessionuuid`, a UUID that `launchd` sets once
 /// per boot: the unique-id counter restarts at every boot (`forkproc` in `kern_fork.c` increments
 /// `nextuniqueid`).
-pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::ScopeReadError> {
+pub(super) fn session() -> Result<super::Session, crate::error::Error> {
     const BOOT_SESSION_SYSCTL: &std::ffi::CStr = c"kern.bootsessionuuid";
-    let failed = |source| super::persist::ScopeReadError {
-        path: format!("sysctl {}", BOOT_SESSION_SYSCTL.to_string_lossy()),
-        source,
-    };
+    let failed =
+        |source| super::session::unreadable(format_args!("sysctl {}", BOOT_SESSION_SYSCTL.to_string_lossy()), source);
     // A UUID's 36 characters and the NUL, with room; a longer value is `ENOMEM`, reported as such.
     let mut buf = [0u8; 64];
     let mut len = buf.len();
@@ -650,9 +648,9 @@ pub(super) fn session_scope() -> Result<super::persist::Scope, super::persist::S
     }
     let boot_id = boot_id_of(&buf[..len.min(buf.len())])
         .map_err(|what| failed(std::io::Error::new(std::io::ErrorKind::InvalidData, what)))?;
-    Ok(super::persist::Scope {
-        boot_id: Some(boot_id.to_owned()),
-        pid_ns: None,
+    Ok(super::Session {
+        boot: Some(boot_id.to_owned()),
+        ..super::Session::unscoped()
     })
 }
 
@@ -663,7 +661,7 @@ fn boot_id_of(written: &[u8]) -> Result<&str, &'static str> {
         .map_err(|_| "the value is not NUL-terminated")?
         .to_str()
         .map_err(|_| "the value is not UTF-8")?;
-    // An empty id would make every record of every boot match, the aliasing the scope exists to prevent.
+    // An empty id would equal every other boot's.
     if value.is_empty() {
         return Err("the value is empty");
     }

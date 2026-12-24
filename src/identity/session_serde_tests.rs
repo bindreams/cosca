@@ -1,0 +1,71 @@
+//! The stored form of a session. The literals are the format, written by hand: a file written by an earlier
+//! release holds them.
+
+use super::session_tests::linux_session;
+use super::Session;
+use crate::error::SessionErrorKind;
+
+/// Every platform's form, on every host.
+///
+/// Mutants: a field is renamed; a namespace is written as a string; an absent field is written as `null`.
+#[skuld::test]
+fn each_platforms_session_has_its_stored_form() {
+    let macos = Session {
+        platform: "macos".into(),
+        boot: Some("8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93".into()),
+        pid_ns: None,
+        ..linux_session()
+    };
+    let windows = Session {
+        platform: "windows".into(),
+        boot: None,
+        pid_ns: None,
+        ..linux_session()
+    };
+    let rows = [
+        (
+            linux_session(),
+            r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836}"#,
+        ),
+        (
+            macos,
+            r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
+        ),
+        (windows, r#"{"v":4,"platform":"windows"}"#),
+    ];
+    for (session, stored) in rows {
+        assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);
+        assert_eq!(serde_json::from_str::<Session>(stored).expect("deserialize"), session);
+    }
+}
+
+/// A record of 0.11 and before, which held an id and its session in one, is refused by its version, whichever
+/// platform wrote it.
+///
+/// Mutant: the version is not compared.
+#[skuld::test]
+fn a_record_of_an_earlier_release_is_a_session_of_an_unknown_version() {
+    let records = [
+        r#"{"v":3,"platform":"linux","pid":4242,"token":"162431157","boot_id":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"token_kind":"pidfs"}"#,
+        r#"{"v":3,"platform":"macos","pid":4242,"token":"1830442","boot_id":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
+        r#"{"v":3,"platform":"windows","pid":4242,"token":"134301578477907396"}"#,
+        r#"{"v":1,"platform":"linux","pid":4242,"token":"162431157","boot_id":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836}"#,
+    ];
+    for record in records {
+        let stored: Session = serde_json::from_str(record).expect("a record decodes as a session");
+        let live = Session {
+            platform: stored.platform.clone(),
+            ..linux_session()
+        };
+        assert_eq!(stored.admits(&live), Err(SessionErrorKind::UnknownVersion), "{record}");
+    }
+}
+
+/// What a later release may add decodes, so that the comparison refuses it by name.
+///
+/// Mutants: an unknown platform, or an unknown field, is a decode error.
+#[skuld::test]
+fn an_unknown_platform_and_an_unknown_field_decode() {
+    let stored: Session = serde_json::from_str(r#"{"v":4,"platform":"freebsd","jail":7}"#).expect("decodes");
+    assert_eq!(stored.admits(&linux_session()), Err(SessionErrorKind::ForeignPlatform));
+}
