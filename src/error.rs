@@ -111,12 +111,15 @@ pub enum SessionErrorKind {
     /// The ids were stored on another OS, whose keys are other numbers.
     #[error("stored on another platform")]
     ForeignPlatform,
-    /// The ids were stored in another boot, or the stored session names none. A key of that boot can be
-    /// another process's in this one.
+    /// The stored session has this version and platform but lacks its boot, or on Linux its pid namespace. cosca
+    /// always writes both, so the file was damaged, edited or written by another program. The error's `detail`
+    /// shows the session.
+    #[error("the stored session is incomplete")]
+    Incomplete,
+    /// The ids were stored in another boot. A key of that boot can be another process's in this one.
     #[error("stored in another boot")]
     ForeignBootSession,
-    /// Linux: the ids were stored in another pid namespace, where a pid names another process, or the stored
-    /// session names none.
+    /// Linux: the ids were stored in another pid namespace, where a pid names another process.
     #[error("stored in another pid namespace")]
     ForeignPidNamespace,
     /// Linux before 6.9: the ids were stored in another time namespace, where the same process has another start

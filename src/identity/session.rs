@@ -109,13 +109,16 @@ impl Session {
     }
 
     /// The comparisons that hold for an id of any key. The version comes first, since another format may give the
-    /// other fields another meaning, and the platform second, since it says which fields there are. A field that
-    /// only one side has differs.
+    /// other fields another meaning, and the platform second, since it says which fields there are. A session that
+    /// lacks one of them is refused before any other field is compared: only a whole session can say that its boot
+    /// is another.
     pub(super) fn admits_any(&self, live: &Session) -> Result<(), SessionErrorKind> {
         if self.version != live.version {
             Err(SessionErrorKind::UnknownVersion)
         } else if self.platform != live.platform {
             Err(SessionErrorKind::ForeignPlatform)
+        } else if self.lacks_a_field_of(live) {
+            Err(SessionErrorKind::Incomplete)
         } else if self.boot != live.boot {
             Err(SessionErrorKind::ForeignBootSession)
         } else if self.pid_ns != live.pid_ns {
@@ -123,6 +126,12 @@ impl Session {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether this session lacks the boot or the pid namespace that `live`, of the same version and platform,
+    /// has. Not asked of the time namespace: a kernel can have none.
+    fn lacks_a_field_of(&self, live: &Session) -> bool {
+        (self.boot.is_none() && live.boot.is_some()) || (self.pid_ns.is_none() && live.pid_ns.is_some())
     }
 }
 

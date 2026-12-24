@@ -45,7 +45,9 @@ fn an_equal_session_is_admitted() {
     assert_eq!(linux_session().admits(&linux_session(), Key::for_test(1)), Ok(()));
 }
 
-/// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted.
+/// Mutants: `admits` or `check` does not compare a field; a stored session that lacks a field is admitted; a
+/// missing boot is `ForeignBootSession`; a missing pid namespace is `ForeignPidNamespace`; the boot is compared
+/// before completeness.
 #[skuld::test]
 fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
     let rows = [
@@ -60,12 +62,20 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
             but(|s| s.boot = Some("00000000-0000-0000-0000-000000000000".into())),
             SessionErrorKind::ForeignBootSession,
         ),
-        (but(|s| s.boot = None), SessionErrorKind::ForeignBootSession),
+        (but(|s| s.boot = None), SessionErrorKind::Incomplete),
         (
             but(|s| s.pid_ns = Some(4_026_532_417)),
             SessionErrorKind::ForeignPidNamespace,
         ),
-        (but(|s| s.pid_ns = None), SessionErrorKind::ForeignPidNamespace),
+        (but(|s| s.pid_ns = None), SessionErrorKind::Incomplete),
+        // An incomplete session cannot say that its boot is another.
+        (
+            but(|s| {
+                s.boot = Some("00000000-0000-0000-0000-000000000000".into());
+                s.pid_ns = None;
+            }),
+            SessionErrorKind::Incomplete,
+        ),
     ];
     for (stored, kind) in rows {
         assert_eq!(
@@ -79,7 +89,7 @@ fn a_session_that_differs_in_one_field_or_lacks_it_is_refused_for_that_field() {
 
 /// A time namespace shifts only start times, so it is each id's `check` that compares it.
 ///
-/// Mutant: `Session::check` compares the time namespace.
+/// Mutants: `Session::check` compares the time namespace; a missing time namespace is `Incomplete`.
 #[skuld::test]
 fn a_session_of_another_time_namespace_passes_check() {
     for stored in [but(|s| s.time_ns = Some(4_026_532_500)), but(|s| s.time_ns = None)] {
@@ -106,7 +116,7 @@ fn check_returns_why_the_current_session_cannot_be_read() {
 ///
 /// Mutant: two of the comparisons are swapped.
 #[skuld::test]
-fn the_fields_are_compared_in_order_version_platform_boot_pid_namespace_time_namespace() {
+fn the_comparisons_go_in_order_version_platform_completeness_boot_pid_namespace_time_namespace() {
     let mut stored = Session {
         version: 5,
         platform: "macos".into(),
@@ -120,6 +130,9 @@ fn the_fields_are_compared_in_order_version_platform_boot_pid_namespace_time_nam
     stored.version = live.version;
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPlatform));
     stored.platform.clone_from(&live.platform);
+    assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::Incomplete));
+    stored.boot = Some("00000000-0000-0000-0000-000000000000".into());
+    stored.pid_ns = Some(4_026_532_417);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignBootSession));
     stored.boot.clone_from(&live.boot);
     assert_eq!(stored.admits(&live, key), Err(SessionErrorKind::ForeignPidNamespace));
@@ -190,7 +203,7 @@ fn the_current_session_is_this_hosts() {
     }
 }
 
-/// Mutant: `check` always refuses.
+/// Mutants: `check` always refuses; the pid namespace is required on every platform.
 #[skuld::test]
 fn the_current_session_passes_its_own_check() {
     let session = Session::current().expect("this session");
