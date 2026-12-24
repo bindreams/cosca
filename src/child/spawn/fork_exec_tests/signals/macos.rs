@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use super::super::platform::{accept_until, errno, LAST_SIGNAL};
 use super::super::test_support::{reset, start_with, started_with};
 use super::super::SpawnError;
-use super::{block, change_mask, set_action, set_action_with};
+use super::{block, change_mask, set_action, set_action_with, RAISE_FAILED};
 use crate::child::spawn::spawn_lock;
 use crate::os_process::fork::Fork;
 use crate::os_process::macos::fork::{fork_libc, CloneKind, NewChild};
@@ -23,12 +23,14 @@ pub(super) const KINDS: &[CloneKind] = &[CloneKind::Plain];
 /// A program that does nothing and exits 0.
 pub(super) const TRUE: &str = "/usr/bin/true";
 
-/// Raises `signal` in the calling process, which the child of a fork, with its one thread, may call. The signal is
-/// posted before the call returns.
+/// Raises `signal` in the calling process, which is the child of a fork and has one thread. The signal is posted before
+/// the call returns; a refused one ends the child with [`RAISE_FAILED`].
 pub(super) fn raise(signal: libc::c_int) {
     // SAFETY: async-signal-safe system calls.
     unsafe {
-        libc::kill(libc::getpid(), signal);
+        if libc::kill(libc::getpid(), signal) != 0 {
+            libc::_exit(RAISE_FAILED);
+        }
     }
 }
 

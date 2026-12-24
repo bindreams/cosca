@@ -8,7 +8,7 @@ use super::super::fork_exec_tests::report_failed;
 use super::super::platform::{kernel_sigaction, set_thread_mask, KernelSigAction};
 use super::super::test_support::{held_until_released, reset, start_with, started_with, STEP_EXIT};
 use super::super::{CloneOptions, Failure, Handlers, Progress, SpawnError};
-use super::{block, catch, fork_raising, ran_in_a_child, set_action, write_own_pid, CAUGHT};
+use super::{block, catch, fork_raising, ran_in_a_child, set_action, write_own_pid, CAUGHT, RAISE_FAILED};
 use crate::os_process::linux::fork::{fork_with_pidfd, CloneKind, Fork, NewChild};
 use crate::test_child::signal_state::{bit, signal_mask, thread_mask};
 use crate::test_own_process::{own_process, test_path};
@@ -20,13 +20,16 @@ pub(super) const KINDS: &[CloneKind] = &[CloneKind::Vfork, CloneKind::Plain];
 /// A program that does nothing and exits 0.
 pub(super) const TRUE: &str = "/bin/true";
 
-/// Raises `signal` on the calling thread, by a raw `tgkill`, which the child of a clone may call.
+/// Raises `signal` on the calling thread, by a raw `tgkill`, which the child of a clone may call. A refused one ends the
+/// child with [`RAISE_FAILED`].
 pub(super) fn raise(signal: libc::c_int) {
     // SAFETY: raw system calls.
     unsafe {
         let pid = libc::syscall(libc::SYS_getpid);
         let tid = libc::syscall(libc::SYS_gettid);
-        libc::syscall(libc::SYS_tgkill, pid, tid, signal);
+        if libc::syscall(libc::SYS_tgkill, pid, tid, signal) != 0 {
+            libc::_exit(RAISE_FAILED);
+        }
     }
 }
 
