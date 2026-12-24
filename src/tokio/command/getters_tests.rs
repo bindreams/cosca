@@ -51,6 +51,13 @@ fn setting_getters_answer_what_was_set() {
     assert!(!cmd.get_close_fds());
     assert!(cmd.get_kill_on_drop());
     assert!(!cmd.get_no_window());
+    assert_eq!(cmd.get_envs().count(), 0);
+    cmd.env("A", "1").env_remove("B");
+    let envs: Vec<_> = cmd.get_envs().collect();
+    let want = [(OsStr::new("A"), Some(OsStr::new("1"))), (OsStr::new("B"), None)];
+    assert_eq!(envs, want);
+    cmd.env_clear();
+    assert!(cmd.get_env_clear());
     cmd.current_dir("dir")
         .close_fds()
         .kill_on_drop(false)

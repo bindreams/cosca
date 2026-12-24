@@ -251,6 +251,25 @@ mod rewrite_tests {
         assert_eq!(c.env_ops().len(), 2, "caller env ops must be intact");
     }
 
+    /// A name set twice is forwarded once, with its last value.
+    ///
+    /// Mutant: the first value is kept.
+    #[skuld::test]
+    fn a_name_set_twice_is_forwarded_with_its_last_value() {
+        let mut c = crate::test_child::command(Console::Hidden);
+        c.args(["id"])
+            .env("FOO", "first")
+            .env("BAR", "1")
+            .env("FOO", "last")
+            .elevation_backend(Backend::Sudo)
+            .elevation_auth(Auth::NonInteractive);
+        let rw = rewrite_on(&mut c, &sudo_host()).expect("rewrite");
+        assert!(derived_argv(&rw).contains(&OsString::from("--preserve-env=BAR,FOO")));
+        let envs: Vec<_> = rw.derived.get_envs().collect();
+        let want = [("BAR", "1"), ("FOO", "last")].map(|(k, v)| (k.as_ref(), Some(v.as_ref())));
+        assert_eq!(envs, want);
+    }
+
     #[skuld::test]
     fn rewrite_twice_yields_identical_derived_argv() {
         let mut c = crate::test_child::command(Console::Hidden);

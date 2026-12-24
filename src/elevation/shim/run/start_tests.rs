@@ -1,12 +1,9 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 
 use super::search_env;
+use crate::lookup::env::env_of;
 
 type Pairs<'a> = &'a [(&'a str, &'a str)];
-
-fn vars(pairs: Pairs) -> Vec<(OsString, OsString)> {
-    pairs.iter().map(|&(name, value)| (name.into(), value.into())).collect()
-}
 
 /// The program is looked up on the `PATH` cosca sent, else on the first `PATH` of the environment
 /// the program gets, and on none where that has none: this process's environment is not read again.
@@ -24,8 +21,8 @@ fn the_lookup_reads_the_sent_path_else_the_programs_own() {
     ];
     for (sent, environment, expected) in cases {
         assert_eq!(
-            search_env(sent.map(OsStr::new), &vars(environment)),
-            vars(expected),
+            search_env(sent.map(OsStr::new), &env_of(environment.iter().copied())).raw(),
+            env_of(expected.iter().copied()).raw(),
             "sent {sent:?}, environment {environment:?}"
         );
     }

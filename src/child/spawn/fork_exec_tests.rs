@@ -199,7 +199,7 @@ fn an_exec_that_fails_gives_its_errno_record() {
     // Exactly named, so that no search refuses it before the exec.
     let mut cmd = Command::new();
     cmd.raw_executable("/nonexistent/cosca-b5-core").arg("cosca-b5-core");
-    let missing = crate::test_support::program(&cmd, Vec::new());
+    let missing = crate::test_support::program(&cmd, &crate::Env::new());
     for kind in [CloneKind::Vfork, CloneKind::Plain] {
         let mut spawned = started(kind, &missing, &|| Ok(()));
         let progress = if kind == CloneKind::Vfork {

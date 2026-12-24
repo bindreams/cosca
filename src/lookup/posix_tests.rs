@@ -160,7 +160,7 @@ fn an_unexaminable_entry_stops_the_search_with_an_error_naming_it() {
 }
 
 /// A located name whose file cannot be examined has no `PATH` entry to name: the OS's own error
-/// stops it, bare, with the code on the error and no cause below it, for a spawn's caller to branch on.
+/// stops it, bare, with the code on the error and no cause below it.
 ///
 /// Mutant: a located name's error is wrapped as a searched name's is (no code on the error).
 #[skuld::test]

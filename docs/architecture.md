@@ -312,10 +312,11 @@ In order:
    start-suspended program `posix_spawn(POSIX_SPAWN_SETEXEC | POSIX_SPAWN_START_SUSPENDED)`. Program
    lookup is the public `cosca::lookup`: `lookup::posix` and `lookup::windows` each hold their host's
    rules, read paths through the `cosca-path` crate, the one path grammar, and share one walk over the
-   candidates (`first_file`). Every unix spawn finds its program in the parent with the public
-   `lookup::find`, called by `Invocation::find` (the child's `PATH` only, the first file that exists, an
-   entry that cannot be examined handled by the command's `Command::on_lookup_error`), and hands the
-   child the file found for a bare name and a located name as written, by the found target's kind. A
+   candidates (`first_file`). Every unix spawn reads its program's name in `Invocation::find`, by the kind
+   the public `lookup::classify` gives. A bare name is found in the parent with the public `lookup::find`
+   (the child's `PATH` only, the first file that exists, an entry that cannot be examined handled by the
+   command's `Command::on_lookup_error`), and the child gets the file found. A name with a `/` goes to the
+   child as written, and nothing looks it up: the child's `chdir` and exec give the error. A
    spawn checks its command's environment pairs once, at its entry, and `find` checks the entries of the
    `Env` it is handed, the public environment type, which also says what a read, a set and a removal of a
    duplicated name do. Elevation's detection
@@ -327,9 +328,11 @@ In order:
    removed after the search fails with `ENOENT`). A Windows
    spawn reads this process's environment once, before its routes split, and completes
    `current_dir` in the child's (`windows_raw::SpawnEnv`); every route, std, raw and elevated, runs
-   the child there. The uncontained std route, where std reads the environment again at
-   `CreateProcessW`, is also handed a drive-relative `current_dir`'s `=X:` from that reading
-   (`SpawnEnv::apply_to_std`), so the child's `=X:` is the one its directory was completed from. The raw backend finds its program by `lookup::windows::find_in`, handed the
-   child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
-   both against that directory. A drive's `=X:` and the directory a relative program is read against
-   are the child's in both.
+   the child there. On every platform the child's environment is that reading, an `Env`, with the
+   command's calls and the nesting marker applied by `child::spawn::child_env`. The std route is handed
+   the whole of it for a contained child. An uncontained one is handed the calls and every variable but
+   `PATH`, which would change std's program search; one that nothing changes inherits
+   (`SpawnEnv::apply_to_std`). The raw backend finds its program by `lookup::windows::find_in`, handed
+   the child's environment, and completes a `raw_executable()` program by `lookup::windows::exact_in`,
+   both against that directory.
+   A drive's `=X:` and the directory a relative program is read against are the child's in both.

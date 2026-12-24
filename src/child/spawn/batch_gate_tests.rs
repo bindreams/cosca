@@ -42,11 +42,9 @@ fn the_stream_reading_subsumes_the_shell_reading() {
     );
 }
 
-/// END TO END WITH THE PLATFORM FORCED — the whole Windows composition
-/// (`win32_effective_file_name` -> `is_batch_program`) on every lane, not just the two Windows
-/// ones.
+/// The whole composition: `win32_effective_file_name` -> `is_batch_program`.
 #[skuld::test]
-fn reject_batch_path_on_windows_refuses_every_spelling_that_reaches_a_batch_file() {
+fn reject_batch_path_refuses_every_spelling_that_reaches_a_batch_file() {
     use std::path::Path;
     for probe in [
         "x.bat",
@@ -123,7 +121,7 @@ fn reject_batch_path_on_windows_refuses_every_spelling_that_reaches_a_batch_file
         r"\\?/C:\..",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} reaches a batch file on Windows"
         );
     }
@@ -168,7 +166,7 @@ fn reject_batch_path_on_windows_refuses_every_spelling_that_reaches_a_batch_file
         "//?/C:/dir/tool.exe",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_ok(),
+            super::reject_batch_path(Path::new(probe)).is_ok(),
             "{probe:?} names no batch file and must stay spawnable"
         );
     }
@@ -190,7 +188,7 @@ fn reject_batch_path_on_windows_refuses_every_spelling_that_reaches_a_batch_file
 /// every named component popped away, what is left to resolve is a directory (the current one, an
 /// ancestor, a drive's current directory, a root), and a directory is never a loadable image.
 #[skuld::test]
-fn reject_batch_path_on_windows_refuses_a_path_that_names_no_file_of_its_own() {
+fn reject_batch_path_refuses_a_path_that_names_no_file_of_its_own() {
     use std::path::Path;
     for probe in [
         // Pops back to the current directory, whose name the gate cannot see.
@@ -218,7 +216,7 @@ fn reject_batch_path_on_windows_refuses_a_path_that_names_no_file_of_its_own() {
         r"C:\",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} names no file of its own and resolves to a directory Windows picks"
         );
     }
@@ -232,7 +230,7 @@ fn reject_batch_path_on_windows_refuses_a_path_that_names_no_file_of_its_own() {
 #[skuld::test]
 fn the_refusal_advises_the_fix_for_the_reason_it_refused() {
     use std::path::Path;
-    let detail = |probe: &str| match super::reject_batch_path_on(Path::new(probe), true) {
+    let detail = |probe: &str| match super::reject_batch_path(Path::new(probe)) {
         Err(Error::Unsupported { detail, .. }) => detail,
         other => panic!("{probe:?} must be refused, got {other:?}"),
     };
@@ -252,7 +250,7 @@ fn the_refusal_advises_the_fix_for_the_reason_it_refused() {
     // A name that names no file is refused on its shape, before any search: `InvalidInput`, as
     // `crate::lookup` refuses one.
     let invalid = |probe: &str| {
-        let refused = super::reject_batch_path_on(Path::new(probe), true).expect_err(probe);
+        let refused = super::reject_batch_path(Path::new(probe)).expect_err(probe);
         expect_io(&refused, std::io::ErrorKind::InvalidInput, probe).to_string()
     };
     // `\\.\x.bat\..` resolves to the bare `\\.\`: no file, and no batch file either.
@@ -284,21 +282,21 @@ fn a_drive_prefix_is_one_only_at_the_front_of_the_path() {
     // gate cannot see.
     for probe in ["C:", "c:", "a:", r"C:\", "x:."] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} is a bare drive prefix and names no file"
         );
     }
     // Anywhere else it is an ordinary name with an unnamed stream.
     for probe in [r"C:\bin\a:", r"bin\a:", r"bin\C:", "x.exe:", r"\a:"] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_ok(),
+            super::reject_batch_path(Path::new(probe)).is_ok(),
             "{probe:?} names a file and must stay spawnable"
         );
     }
     // The relaxation must not reach a batch name hiding in that position.
     for probe in [r"C:\bin\a.bat:", r"C:\bin\x.exe:p.bat"] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} still reaches a batch file"
         );
     }
@@ -329,13 +327,13 @@ fn any_one_utf16_unit_before_a_colon_is_a_drive_prefix() {
         "\u{FFFD}:..",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} is drive-relative and names no file"
         );
     }
     for probe in ["é:x.bat", r"1:\x.bat", "1:x.bat:s", r"\\.\é:\..\x.bat"] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} reaches a batch file"
         );
     }
@@ -349,7 +347,7 @@ fn any_one_utf16_unit_before_a_colon_is_a_drive_prefix() {
         r"é:\tool.exe",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_ok(),
+            super::reject_batch_path(Path::new(probe)).is_ok(),
             "{probe:?} names a file that is no batch file"
         );
     }
@@ -368,7 +366,7 @@ fn a_lone_surrogate_before_a_colon_is_a_drive_prefix() {
     let wide: Vec<u16> = [0xD800].into_iter().chain(":..".encode_utf16()).collect();
     let probe = std::ffi::OsString::from_wide(&wide);
     assert!(
-        super::reject_batch_path_on(std::path::Path::new(&probe), true).is_err(),
+        super::reject_batch_path(std::path::Path::new(&probe)).is_err(),
         "a lone surrogate is one unit, so this is drive-relative and names no file"
     );
 }
@@ -403,14 +401,14 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
         r"\\?\UNC\server\share\x.bat",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} is what std hands to cmd.exe"
         );
     }
     // Nothing is collapsed here, so `..` stays literal — and no file may be called that.
     for probe in [r"\\?\C:\dir\..", r"\\?\C:\.."] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} names no file even verbatim"
         );
     }
@@ -418,7 +416,7 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
     // as the stricter verdict (see `a_normalised_batch_path_is_refused_by_suffix_on_every_stream_piece`).
     for probe in [r"\\?\C:\x.bat.", r"\\?\C:\x.bat "] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_err(),
+            super::reject_batch_path(Path::new(probe)).is_err(),
             "{probe:?} trims to a batch name"
         );
     }
@@ -437,7 +435,7 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
         r"\\?\C:\dir\",
     ] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_ok(),
+            super::reject_batch_path(Path::new(probe)).is_ok(),
             "{probe:?} is a loadable image on a measured Windows runner"
         );
     }
@@ -445,7 +443,7 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
     // and space off these and reaches the batch file.
     for plain in [r"C:\x.bat.", r"C:\x.bat "] {
         assert!(
-            super::reject_batch_path_on(Path::new(plain), true).is_err(),
+            super::reject_batch_path(Path::new(plain)).is_err(),
             "{plain:?} still resolves to the batch file"
         );
     }
@@ -461,7 +459,7 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
     ] {
         for probe in [stream.to_string(), format!(r"\\?\{stream}")] {
             assert!(
-                super::reject_batch_path_on(Path::new(&probe), true).is_err(),
+                super::reject_batch_path(Path::new(&probe)).is_err(),
                 "{probe:?} is refused until kernelbase is measured"
             );
         }
@@ -469,45 +467,8 @@ fn a_verbatim_path_is_judged_the_way_std_judges_one() {
     // A stream of a file that is no batch file stays accepted.
     for probe in [r"\\?\C:\x.exe:s", r"\\?\C:\dir\x.exe::$DATA"] {
         assert!(
-            super::reject_batch_path_on(Path::new(probe), true).is_ok(),
+            super::reject_batch_path(Path::new(probe)).is_ok(),
             "{probe:?} is a stream of no batch file"
-        );
-    }
-}
-
-/// The POSIX half of the same gate, also with the platform forced: past the NUL check it refuses
-/// NOTHING. Every spelling the Win32 half above refuses is listed here accepted, so a `win32`
-/// argument dropped on the floor — or a Win32 rule that leaked out of its branch — fails here
-/// rather than only on a Linux or macOS lane at spawn time.
-#[skuld::test]
-fn reject_batch_path_on_posix_refuses_nothing_but_a_nul() {
-    use std::path::Path;
-    for probe in [
-        // Plain batch names: an ordinary executable to this host, which `a_posix_host_runs_
-        // its_own_executable_named_bat` proves by running one.
-        "x.bat",
-        "x.CMD",
-        "dir/x.bat",
-        "x.exe:payload.bat",
-        // `\\` is an ordinary filename character off Win32, so none of the Win32 collapses,
-        // prefixes or stream splits describe anything here.
-        r"x.bat\y\..",
-        r"C:\dir\x.bat",
-        r"\\?\C:\x.bat",
-        r"\\srv\x.bat\..",
-        "report.cmd:archived",
-        "x.bat ",
-        "backup.cmd.",
-        ".bat",
-        // Names no file — POSIX resolves nothing further, so it simply fails to spawn.
-        "",
-        "/",
-        ".",
-        "x/..",
-    ] {
-        assert!(
-            super::reject_batch_path_on(Path::new(probe), false).is_ok(),
-            "{probe:?} is a legal POSIX program token and must stay spawnable"
         );
     }
 }
@@ -515,11 +476,11 @@ fn reject_batch_path_on_posix_refuses_nothing_but_a_nul() {
 /// The refusal's advice must name a route that EXISTS. `.commandline()` on its own is not one:
 /// its first token becomes the program and lands straight back in this gate.
 ///
-/// Asked of the Win32 verdict as data, so the wording is pinned from every host; the production
-/// leg below shows the loop is real on the host that has it.
+/// The wording is pinned from every host; the production leg below shows the loop is real on the host
+/// that has it.
 #[skuld::test]
 fn the_refusal_advises_a_route_that_is_not_itself_refused() {
-    let err = super::reject_batch_path_on(std::path::Path::new("x.bat"), true)
+    let err = super::reject_batch_path(std::path::Path::new("x.bat"))
         .expect_err("the first token of `commandline(\"x.bat --flag\")` is refused");
     let Error::Unsupported { detail, .. } = &err else {
         panic!("got {err:?}")
@@ -530,7 +491,7 @@ fn the_refusal_advises_a_route_that_is_not_itself_refused() {
     );
     // What it advises instead: cmd.exe as the loaded image, with a line the caller escaped for
     // cmd.exe itself. The program token is `cmd.exe` on both routes, and that is not a batch file.
-    super::reject_batch_path_on(std::path::Path::new("cmd.exe"), true).expect("the advised route must not be refused");
+    super::reject_batch_path(std::path::Path::new("cmd.exe")).expect("the advised route must not be refused");
 
     #[cfg(windows)]
     {
@@ -570,7 +531,7 @@ fn with_interior_nul(prefix: &str, suffix: &str) -> std::ffi::OsString {
     }
 }
 
-/// `Path::extension()` of `token` — the value [`super::reject_batch_path_on`] must NOT key on.
+/// `Path::extension()` of `token` — the value [`super::reject_batch_path`] must NOT key on.
 fn extension_of(token: &std::ffi::OsStr) -> Option<String> {
     std::path::Path::new(token)
         .extension()
@@ -585,26 +546,16 @@ fn unsupported_op<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
     }
 }
 
-/// The gate under a Win32 verdict, spelled as a value so this host can ask for it.
-fn on_win32(token: &std::ffi::OsStr) -> Result<(), Error> {
-    super::reject_batch_path_on(std::path::Path::new(token), true)
-}
-
-/// The gate under a POSIX verdict, ditto.
-fn on_posix(token: &std::ffi::OsStr) -> Result<(), Error> {
-    super::reject_batch_path_on(std::path::Path::new(token), false)
-}
-
-/// The Win32 verdict refuses an interior NUL too, on BOTH NUL/batch shapes — the derivation is in
-/// [`super::reject_batch_path_on`]'s doc. Neither may come back as the batch refusal: on
+/// An interior NUL is refused, on BOTH NUL/batch shapes — the derivation is in
+/// [`super::reject_batch_path`]'s doc. Neither may come back as the batch refusal: on
 /// `setup` + NUL + `.bat` Win32 loads `setup`, which carries no batch vector at all, and on
 /// `setup.bat` + NUL + `junk` the caller's defect is the NUL that made a `.bat`-suffixed token
 /// load a batch file.
 ///
-/// Pinned on the gate itself because the gate is the std backend's ONLY NUL check: an `Ok` here is
-/// a token the crate hands to `std::process` for its internals to catch or not.
+/// Pinned on the gate itself because for a `raw_executable()` program and for the elevated launch it is
+/// the only refusal in a release build.
 #[skuld::test]
-fn an_interior_nul_is_refused_on_the_win32_verdict_too() {
+fn an_interior_nul_is_refused_as_a_nul() {
     let nul_then_bat = with_interior_nul("setup", ".bat");
     let bat_then_nul = with_interior_nul("setup.bat", "junk");
 
@@ -614,7 +565,7 @@ fn an_interior_nul_is_refused_on_the_win32_verdict_too() {
 
     for token in [&nul_then_bat, &bat_then_nul] {
         // An `Ok`, or the `Unsupported` batch refusal, fails here.
-        let refused = on_win32(token).expect_err("a NUL in the program");
+        let refused = super::reject_batch_path(std::path::Path::new(token)).expect_err("a NUL in the program");
         let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "a NUL in the program").to_string();
         assert!(msg.contains("NUL"), "the refusal must name the NUL: {msg}");
         assert!(
@@ -624,87 +575,9 @@ fn an_interior_nul_is_refused_on_the_win32_verdict_too() {
     }
 }
 
-/// The truncation is a WIN32 fact, so it decides nothing off Win32. On POSIX `x.bat` + NUL +
-/// `junk` names no file at all — there is nothing to truncate, no cmd.exe, and no CVE-2024-24576
-/// to audit — so the honest verdict is the NUL, and blaming batch escaping is the very
-/// misattribution the prefix rule exists to remove, one platform over.
-#[skuld::test]
-fn a_nul_bearing_program_is_diagnosed_as_a_nul_off_win32() {
-    for token in [
-        with_interior_nul("x.bat", "junk"),
-        with_interior_nul("x", ".bat"),
-        with_interior_nul("/usr/bin/ls", "junk"),
-    ] {
-        let refused = on_posix(&token).expect_err("a NUL in the program");
-        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "a NUL in the program").to_string();
-        for wrong in ["cmd.exe", "CVE-2024-24576", "windows", "Win32"] {
-            assert!(
-                !msg.contains(wrong),
-                "a POSIX refusal must not mention {wrong:?}: {msg}"
-            );
-        }
-        assert!(msg.contains("NUL"), "the refusal must name the NUL: {msg}");
-        assert!(
-            !msg.contains('\0'),
-            "the refusal must not carry a raw NUL into logs: {msg:?}"
-        );
-    }
-}
-
-/// The same token, the two platform verdicts, from one host: `win32` is data rather than a `cfg!`
-/// precisely so both are reachable here. Both refuse the NUL, but each names its own reason — off
-/// Win32 nothing truncates, so citing the truncation would send a Linux caller to audit a platform
-/// they are not on.
-#[skuld::test]
-fn each_verdict_gives_the_nul_refusal_its_own_reason() {
-    let bat_then_nul = with_interior_nul("x.bat", "junk");
-    let win32 = on_win32(&bat_then_nul).expect_err("a NUL under the Win32 verdict");
-    let posix = on_posix(&bat_then_nul).expect_err("a NUL under the POSIX verdict");
-    let win32 = expect_io(&win32, std::io::ErrorKind::InvalidInput, "the Win32 verdict");
-    let posix = expect_io(&posix, std::io::ErrorKind::InvalidInput, "the POSIX verdict");
-    assert!(win32.to_string().contains("truncate"));
-    assert!(!posix.to_string().contains("truncate"));
-}
-
-/// The WRAPPER, which none of the tests above reach: they spell `win32` out as data, so pinning
-/// [`super::reject_batch_path`]'s `cfg!(windows)` argument to `true` leaves every one of them
-/// green while POSIX callers get the Win32 diagnosis back.
-#[skuld::test]
-fn the_gate_wrapper_asks_for_this_hosts_verdict() {
-    let bat_then_nul = with_interior_nul("setup.bat", "junk");
-    let nul_then_bat = with_interior_nul("setup", ".bat");
-    let via_host = |t: &std::ffi::OsStr| super::reject_batch_path(std::path::Path::new(t));
-
-    let clean_bat = std::ffi::OsString::from(r"C:\tools\setup.bat");
-
-    if cfg!(windows) {
-        assert!(unsupported_op(via_host(&clean_bat)).contains("setup.bat"));
-    } else {
-        assert!(via_host(&clean_bat).is_ok(), "no cmd.exe here to blame");
-    }
-    // The NUL verdict is the same either way; the clean `.bat` above is what the argument decides.
-    for token in [&bat_then_nul, &nul_then_bat] {
-        let refused = via_host(token).expect_err("a NUL in the program");
-        let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "a NUL in the program").to_string();
-        assert!(msg.contains("NUL"), "the refusal must name the NUL: {msg}");
-    }
-}
-
-/// The batch rule is a WIN32 verdict — why, in [`super::reject_batch_path_on`]'s doc. Both legs
-/// matter: the NUL arm above must not have swallowed the rule where it does apply, and the rule
-/// must not reach a host with no cmd.exe to blame.
-#[skuld::test]
-fn a_clean_batch_program_is_a_win32_verdict_only() {
-    let token = std::ffi::OsString::from(r"C:\tools\setup.bat");
-    assert!(unsupported_op(on_win32(&token)).contains("setup.bat"));
-    assert!(
-        on_posix(&token).is_ok(),
-        "off Win32 a .bat is judged by the host that will actually run it"
-    );
-}
-
-/// What makes that POSIX arm a correction rather than a preference: here `.bat` is an ordinary
-/// suffix, and the gate refused a command this host executes.
+/// Off Windows `.bat` is an ordinary suffix, and no spawn asks the gate.
+///
+/// Mutant: `invocation` asks it on every host.
 #[cfg(unix)]
 #[skuld::test]
 fn a_posix_host_runs_its_own_executable_named_bat() {
@@ -736,13 +609,11 @@ fn a_posix_host_runs_its_own_executable_named_bat() {
 
 /// The std backend is the DEFAULT Windows path: `args([..])` with no `executable()` and no
 /// fd >= 3 is false for `routes_to_raw_backend`, so it reaches the gate through
-/// [`crate::child::spawn::invocation`] (which `build_std_command` asks) with no NUL check of its own.
+/// [`crate::child::spawn::invocation`] (which `build_std_command` asks), before any other NUL check.
 ///
-/// Host-independent on purpose: what it pins is that the gate judges the token the CALLER named.
-///
-/// The KIND is asserted on every host, not just off Win32: this token's extension is the one the
-/// batch rule could plausibly claim, so an `.expect_err` alone would be satisfied on a Windows run
-/// by the very misattribution the gate exists to prevent.
+/// The KIND is asserted: this token's extension is the one the batch rule could plausibly claim, so an
+/// `.expect_err` alone would be satisfied by the very misattribution the gate exists to prevent.
+#[cfg(windows)]
 #[skuld::test]
 fn the_std_backend_judges_the_program_token_the_caller_named() {
     let mut c = crate::test_child::command(Console::Hidden);
@@ -762,9 +633,8 @@ fn the_std_backend_judges_the_program_token_the_caller_named() {
 /// no batch vector at all.
 ///
 /// Asserted as an `Io(InvalidInput)` and not merely as "not `Unsupported`": an `Ok` satisfies the
-/// negative form, which cannot tell "refused for the right reason" from "not refused at all" —
-/// and what follows an `Ok` here is `std::process`, whose own NUL check is an internal of another
-/// crate for this one to be leaning on.
+/// negative form, which cannot tell "refused for the right reason" from "not refused at all".
+#[cfg(windows)]
 #[skuld::test]
 fn the_std_backend_does_not_blame_the_batch_vector_for_a_truncated_prefix() {
     let mut c = crate::test_child::command(Console::Hidden);
@@ -772,40 +642,6 @@ fn the_std_backend_does_not_blame_the_batch_vector_for_a_truncated_prefix() {
     let what = "a NUL before a batch extension";
     let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
     expect_io(&refused, std::io::ErrorKind::InvalidInput, what);
-}
-
-/// THE PLATFORM WIRING, on the spellings only the Win32 branch reaches.
-/// [`the_gate_wrapper_asks_for_this_hosts_verdict`] pins the same argument on a clean `.bat`;
-/// these two discriminate the rest of the rule, which a wrapper hard-coded to either constant
-/// would take with it.
-///
-/// `x.bat ` is the sharper of the pair: Win32 strips the trailing space and reaches the batch
-/// file, so Windows must refuse it — while on POSIX it is an ordinary filename that must stay
-/// spawnable. A single expectation cannot satisfy both, so this kills both mutants.
-#[skuld::test]
-fn the_gate_wrapper_carries_the_hosts_verdict_into_the_win32_only_spellings() {
-    use std::path::Path;
-    let trailing_space = super::reject_batch_path(Path::new("x.bat "));
-    let leading_dot_only = super::reject_batch_path(Path::new(".bat"));
-    if cfg!(windows) {
-        assert!(
-            trailing_space.is_err(),
-            "Windows must refuse `x.bat ` — NTFS reaches x.bat"
-        );
-        assert!(
-            leading_dot_only.is_err(),
-            "Windows must refuse `.bat` — PathFindExtension reads .bat"
-        );
-    } else {
-        assert!(
-            trailing_space.is_ok(),
-            "POSIX must keep `x.bat ` spawnable — a legal filename"
-        );
-        assert!(
-            leading_dot_only.is_ok(),
-            "POSIX must keep `.bat` spawnable — no extension there"
-        );
-    }
 }
 
 /// The alphabet that can spell the hazard: `x.bat`, `x.cmd`, both separators, the stream
@@ -875,34 +711,23 @@ pub(super) fn verbatim_extension_rule_this_replaced(text: &str) -> bool {
 ///
 /// 1. No REGRESSION: nothing the old rule refused may be newly accepted. Widening a security gate
 ///    must never narrow it somewhere else.
-/// 2. Nothing refused on POSIX: `main` made the batch rule a Win32 verdict, and every probe here
-///    is NUL-free, so the POSIX verdict has nothing left to say about any of them.
-/// 3. No batch suffix accepted on Windows: the property the whole gate exists for.
+/// 2. No batch suffix accepted: the property the whole gate exists for.
 #[skuld::test]
 fn the_gate_never_accepts_what_the_rule_it_replaced_refused() {
     let mut newly_accepted = Vec::new();
-    let mut posix_refused = Vec::new();
     let mut batch_accepted = Vec::new();
     for_every_string(5, |probe| {
         let path = std::path::Path::new(probe);
         let replaced = the_extension_rule_this_replaced(path);
-        let windows = super::reject_batch_path_on(path, true).is_err();
-        if replaced && !windows {
+        let refused = super::reject_batch_path(path).is_err();
+        if replaced && !refused {
             newly_accepted.push(probe.to_string());
         }
-        if super::reject_batch_path_on(path, false).is_err() {
-            posix_refused.push(probe.to_string());
-        }
-        if (probe.ends_with(".bat") || probe.ends_with(".cmd")) && !windows {
+        if (probe.ends_with(".bat") || probe.ends_with(".cmd")) && !refused {
             batch_accepted.push(probe.to_string());
         }
     });
     assert_eq!(newly_accepted, Vec::<String>::new(), "refused before, accepted now");
-    assert_eq!(
-        posix_refused,
-        Vec::<String>::new(),
-        "the POSIX verdict refuses nothing but a NUL"
-    );
     assert_eq!(
         batch_accepted,
         Vec::<String>::new(),
@@ -932,7 +757,7 @@ fn a_normalised_batch_path_is_refused_by_suffix_on_every_stream_piece() {
     ] {
         for probe in [p.to_string(), format!(r"\\?\{p}")] {
             assert_eq!(
-                unsupported_op(super::reject_batch_path_on(std::path::Path::new(&probe), true)),
+                unsupported_op(super::reject_batch_path(std::path::Path::new(&probe))),
                 format!("running {probe}")
             );
         }
@@ -945,7 +770,7 @@ fn a_normalised_batch_path_is_refused_by_suffix_on_every_stream_piece() {
     ] {
         for probe in [p.to_string(), format!(r"\\?\{p}")] {
             assert!(
-                super::reject_batch_path_on(std::path::Path::new(&probe), true).is_ok(),
+                super::reject_batch_path(std::path::Path::new(&probe)).is_ok(),
                 "{probe}"
             );
         }

@@ -21,11 +21,19 @@ mod getters;
 ///
 /// # The child's environment
 ///
-/// A Unix child gets this process's environment, read once by the spawn, with the [`env`](Command::env)
-/// calls applied in order. An `environ` entry with no `=` after its first byte is not passed on. When
-/// nothing changes the environment, the child gets every entry in this process's order, those of a name
-/// carried twice included. When an `env` call or the [nesting](Command::nesting) marker changes it, the
-/// child gets it in name order, and only the last entry of such a name.
+/// A child gets this process's environment, read by the spawn, with the [`env`](Command::env) calls
+/// applied in order and then the [nesting](Command::nesting) marker, by the rules of [`Env`](crate::Env).
+/// Each changes only the name it gives: every other entry stays in its place, those of a name carried twice
+/// included, and a child that asks for such a name is given the first. On Unix an `environ` entry with no
+/// `=` after its first byte is not passed on.
+///
+/// On Windows a command with none of [`executable`](Command::executable),
+/// [`raw_executable`](Command::raw_executable), [`close_fds`](Command::close_fds) and an fd >= 3 is started
+/// by std, which sorts a changed environment and passes on one entry of each name, the first. `PATH` is the
+/// exception: when this process holds it twice, a child that is not contained and whose command makes no
+/// call for `PATH` gets the last, because std searches a `PATH` it is handed before the system directories.
+/// Set `PATH` with `env`, or use `executable`, to choose. Without containment, a name removed and set again
+/// keeps its inherited spelling.
 ///
 /// # Programs started without cosca
 ///
@@ -69,7 +77,9 @@ pub struct Command {
 /// [`Command::raw_executable`] replace each other: the last call wins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutableSpec {
-    /// From [`Command::executable`]: cosca resolves it (`PATH`, `.exe`) before the OS sees it.
+    /// From [`Command::executable`]: cosca searches for a bare name (in `PATH`; on Windows also in the
+    /// system directories, with `.exe`). Windows resolves any other name too (completes it, may add `.exe`);
+    /// Linux and macOS hand a name with a `/` to the child as written.
     Search(PathBuf),
     /// From [`Command::raw_executable`]: never searched — at most anchored (`./tool`) or
     /// completed to an absolute path, where a sink would otherwise search a relative one.
@@ -238,7 +248,10 @@ impl Command {
     /// `executable`/`raw_executable`, no `close_fds`, no `fd` mapping a descriptor >= 3 — stays on the
     /// DEFAULT Windows backend, `std::process::Command`, and none of this applies.** `Command::new().arg("helper").spawn()` alone does not route through the
     /// raw backend, so it is resolved by `std::process::Command` itself, which — unlike the rule
-    /// above — DOES search the app directory.
+    /// above — DOES search the app directory. It searches the app directory, the system directories, then this
+    /// process's `PATH`. The child's own `PATH` comes before all of them when an env call names `PATH`, after
+    /// `env_clear`, and when the command is contained. So a contained and an uncontained spawn of one bare name
+    /// can run different programs; with `executable` both run the same one.
     ///
     /// A relative or empty `PATH` element is skipped, as is, with a `warn` in the log, one whose spelling
     /// holds no program: see [`lookup`](crate::lookup).
@@ -315,34 +328,36 @@ impl Command {
     ///
     /// # Lookup on Linux and macOS
     ///
-    /// The program of every spawn, `executable` or `argv[0]`, is found by cosca in the parent before
-    /// the child exists, by these rules (they differ from `execvp`'s):
+    /// Every spawn resolves its program, `executable` or `argv[0]`, by these rules (they differ from
+    /// `execvp`'s):
     ///
-    /// - A name with a `/` is not searched: it is the entry it names, read against the child's working
-    ///   directory ([`current_dir`](Self::current_dir) when set), whether or not this process's own
-    ///   directory has a path. An entry that exists but is no file (a directory, a device) fails the spawn
-    ///   with the launch's own error, `EACCES`. A `current_dir` that cannot be entered is the spawn's
-    ///   error for such a name, with the directory's own errno (`ENOENT`, `ENOTDIR`, `EACCES`).
-    /// - A bare name is searched in the child's `PATH` (after [`env`](Self::env) and
-    ///   [`env_clear`](Self::env_clear)) and nowhere else. A child with no `PATH` searches nothing: there
-    ///   is no system default path. An empty or relative element is skipped, never the working directory.
+    /// - A name with a `/` is neither searched for nor looked at before the child exists: the child enters
+    ///   its working directory ([`current_dir`](Self::current_dir) when set) and starts the entry the name
+    ///   names there, whether or not this process's own directory has a path. On Linux `/dev/fd/N` is the
+    ///   child's own descriptor, the one [`fd`](Self::fd) maps to `N`. The spawn's error is the OS's, with
+    ///   its code: `ENOENT` for a missing file, `ENOTDIR` for a name that goes through a file
+    ///   (`file/tool`), `EACCES` for a directory, a device or a file without the execute bit, and the
+    ///   directory's own errno (`ENOENT`, `ENOTDIR`, `EACCES`) for a `current_dir` that cannot be entered.
+    ///   What a spawn refuses before it makes a child, such as a stdio setup, is reported first.
+    /// - A bare name is searched for in the parent, before the child exists, in the child's `PATH` (after
+    ///   [`env`](Self::env) and [`env_clear`](Self::env_clear)) and nowhere else. A child with no `PATH`
+    ///   searches nothing: there is no system default path. An empty or relative element is skipped, never
+    ///   the working directory. A name that is not found is `ENOENT` ([`std::io::ErrorKind::NotFound`]).
     /// - The first candidate that exists as a file is the program, whatever its mode: the execute bit is
     ///   not part of the search. If it cannot be started the spawn fails with that error (`EACCES` is
-    ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. That
-    ///   holds for a script whose interpreter is missing (`ENOENT`: the script exists). A file that is
-    ///   no executable format and has no `#!` line fails with `ENOEXEC`, and is not handed to
-    ///   `/bin/sh`. A file removed after the search fails the spawn with `ENOENT`, after the child
-    ///   exists.
+    ///   [`std::io::ErrorKind::PermissionDenied`]), and no later candidate is tried in its place. A file
+    ///   removed after the search fails the spawn with `ENOENT`, after the child exists.
+    /// - A script whose interpreter is missing fails with `ENOENT`, though the script exists. A file that
+    ///   is no executable format and has no `#!` line fails with `ENOEXEC`, and is not handed to
+    ///   `/bin/sh`.
     /// - Under the default [`on_lookup_error`](Self::on_lookup_error), a candidate that cannot be
     ///   examined (`EACCES` on a `PATH` directory, `ELOOP`, an I/O error) ends the search with an error
     ///   that names the entry and the candidate. The top [`std::io::Error`] has no OS code of its own
     ///   ([`first_os_code`](crate::error::first_os_code) finds the cause's) and takes its
     ///   [`kind`](std::io::Error::kind) from the cause. Only a definite absence, `ENOENT` or `ENOTDIR`,
-    ///   goes on. A name given with a path has no `PATH` entry to name, so its error is the OS's own,
-    ///   with the code on the error.
-    /// - A program that is not found is `ENOENT` ([`std::io::ErrorKind::NotFound`]); a name that names no
-    ///   file (`""`, `.`, `..`, one ending in `/`) or holds a NUL is [`std::io::ErrorKind::InvalidInput`].
-    ///   Either is the spawn's error before any child exists.
+    ///   goes on.
+    /// - A name that names no file (`""`, `.`, `..`, one ending in `/`) or holds a NUL is
+    ///   [`std::io::ErrorKind::InvalidInput`], before any child exists.
     ///
     /// # Error kinds
     ///
@@ -364,8 +379,8 @@ impl Command {
     ///   device directory's drive, share or device (`..\..\t.exe` on `\\.\C:\d`). The `std`
     ///   backend and cosca before this rule resolved such a rooted name onto the directory's own
     ///   volume.
-    /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, the search above ran,
-    ///   and nothing matched.
+    /// - [`std::io::ErrorKind::NotFound`] — the name was acceptable, and nothing is there: the search
+    ///   above ran and nothing matched, or, on Linux and macOS, the OS found nothing at a name with a `/`.
     ///
     /// The dividing line is whether a different filesystem could make the name succeed: if
     /// no disk ever could, the refusal is a property of the string, and it is `InvalidInput`.
@@ -453,8 +468,8 @@ impl Command {
     ///
     /// It governs the search of a bare name's `PATH` (on Windows also the system directories) that
     /// cosca makes, in the spawn and in [elevation](Self::elevate)'s detection of its front (`sudo`,
-    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. These searches are
-    /// not cosca's, and ignore it too:
+    /// `doas`, `pkexec`). A name with a separator is no search, and ignores it. These searches are not
+    /// cosca's, and ignore it too:
     ///
     /// - on Windows, the program of a spawn that is not launched through UAC and sets none of
     ///   [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) and
@@ -631,12 +646,11 @@ impl Command {
     /// done in the parent, once per spawn. A child started unelevated, or by a caller already
     /// elevated, gets the `=E:` it was completed from; one started through the consent prompt gets
     /// a fresh environment, and only the completed directory carries over. A drive-relative one on
-    /// another drive therefore gives an unelevated child started without
-    /// [`executable`](Self::executable), [`raw_executable`](Self::raw_executable) or an fd >= 3 an
-    /// environment block rebuilt by std (sorted, one entry per name) instead of this process's
-    /// block as it is. The `=E:` rule is [`executable`](Self::executable)'s:
-    /// it stands in for Win32's own test, which opens the value as a directory, so some
-    /// hand-written values come out differently.
+    /// another drive therefore gives an unelevated child started by std an environment block
+    /// built by std (sorted, one entry per name) instead of this process's block as it is ([The
+    /// child's environment](Self#the-childs-environment)). The `=E:` rule is
+    /// [`executable`](Self::executable)'s: it stands in for Win32's own test, which opens the
+    /// value as a directory, so some hand-written values come out differently.
     ///
     /// On Windows an empty value is refused at spawn as [`std::io::ErrorKind::InvalidFilename`], on
     /// every route.
