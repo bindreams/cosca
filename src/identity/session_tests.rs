@@ -140,7 +140,10 @@ fn the_current_session_is_this_hosts() {
     #[cfg(windows)]
     {
         assert_eq!(session.platform, "windows");
-        assert_eq!(session.boot, None);
+        // `KUSER_SHARED_DATA.BootId`: the kernel's own copy, in the page it maps into every process.
+        // SAFETY: the page is mapped at this address in every process, readable, and the field is a `u32`.
+        let boot = unsafe { std::ptr::read_volatile((0x7FFE_0000_usize + 0x2C4) as *const u32) };
+        assert_eq!(session.boot, Some(boot.to_string()));
         assert_eq!(session.pid_ns, None);
     }
 }

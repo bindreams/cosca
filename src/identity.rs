@@ -14,8 +14,8 @@
 //! allowed to drift and never used for identity. Only on Windows is anything ordered (the tree
 //! walk's PID-reuse guard): not by the key but by an `OrderKey`, the process sequence number.
 //!
-//! A key means the same process only within one boot on Linux and macOS, so an id is stored beside the
-//! [`Session`] it was read in, and comes back as an [`UncheckedProcessId`].
+//! An id means the same process only within one boot, so it is stored beside the [`Session`] it was read in, and
+//! comes back as an [`UncheckedProcessId`].
 
 pub(crate) mod probe;
 pub(crate) mod stat_parse;

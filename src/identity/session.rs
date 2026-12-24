@@ -20,11 +20,15 @@ pub(super) const SESSION_VERSION: u32 = 4;
 /// |---|---|---|
 /// | Linux | `/proc/sys/kernel/random/boot_id` | the inodes of `/proc/self/ns/pid` and `/proc/self/ns/time` |
 /// | macOS | the `kern.bootsessionuuid` sysctl | none |
-/// | Windows | none | none |
+/// | Windows | the system's `BootId` | none |
 ///
 /// The time namespace counts only for ids keyed by start time (before Linux 6.9), and another one refuses them
 /// even if its clocks have the same offsets. The kernel can give a new namespace the inode number of a destroyed
 /// one, so equal numbers do not prove an equal namespace.
+///
+/// A Windows `BootId` counts the boots of one installation, so two hosts, clones of one image, and one host whose
+/// registry or disk was rolled back can have the same. An id of the other boot is then admitted, and names a
+/// process here only if one has both its pid and its creation time, which Windows gives in units of 100 ns.
 ///
 /// With the `serde` feature a `Session` is `Serialize` and `Deserialize`, for self-describing formats such as
 /// JSON: a field its platform does not have is left out.
@@ -86,10 +90,6 @@ impl Session {
 }
 
 /// The error of a current session whose `what`, a file or a call, could not be read.
-#[cfg_attr(
-    all(windows, not(test)),
-    expect(dead_code, reason = "the Windows session reads nothing")
-)]
 pub(super) fn unreadable(what: impl std::fmt::Display, source: std::io::Error) -> Error {
     Error::Session {
         kind: SessionErrorKind::Unreadable,

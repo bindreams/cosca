@@ -20,7 +20,7 @@ fn each_platforms_session_has_its_stored_form() {
     };
     let windows = Session {
         platform: "windows".into(),
-        boot: None,
+        boot: Some("17".into()),
         pid_ns: None,
         time_ns: None,
         ..linux_session()
@@ -34,7 +34,7 @@ fn each_platforms_session_has_its_stored_form() {
             macos,
             r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
         ),
-        (windows, r#"{"v":4,"platform":"windows"}"#),
+        (windows, r#"{"v":4,"platform":"windows","boot":"17"}"#),
     ];
     for (session, stored) in rows {
         assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);
