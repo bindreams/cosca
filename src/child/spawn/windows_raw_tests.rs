@@ -224,14 +224,16 @@ fn a_contained_roots_child_gets_the_marker_after_the_calls_and_every_entry() {
     );
 }
 
-/// What the std route is handed from the spawn's one reading. A contained child gets all of it, `PATH`
-/// included; an uncontained one gets the command's calls and every variable but `PATH`, each name once
-/// with its first value. `get_envs` lists only what was set explicitly, a removal as a name with no value.
-/// The `env_clear` has no stable getter; `tests/windows_env_block.rs` pins it through a child.
+/// What std is handed. A contained child's command gets the whole reading. An uncontained one gets the
+/// command's calls and the `=X:` its directory was completed from: std merges them into a reading of its
+/// own, so any other variable of this one would mix the two. `get_envs` lists only what was set explicitly,
+/// a removal as a name with no value. The `env_clear` has no stable getter; `tests/windows_env_block.rs` pins
+/// it through a child.
 ///
-/// Mutants: std is handed the calls alone; `PATH` is pinned too; the `=X:` the reading lacks is not removed.
+/// Mutants: any variable of the reading is pinned; the `=Q:` the reading lacks is not removed; a `=Q:` that
+/// names no directory is removed.
 #[skuld::test]
-fn a_changed_std_command_carries_the_readings_environment() {
+fn std_is_handed_the_calls_alone_or_a_contained_childs_whole_environment() {
     let entries = [
         "Path=p",
         "COSCA_ONLY_IN_READING=r",
@@ -253,10 +255,7 @@ fn a_changed_std_command_carries_the_readings_environment() {
             .collect();
         envs
     };
-    assert_eq!(
-        handed(&|c| _ = c.env("A", "1").env_remove("GONE")),
-        ["A=1", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a", "-GONE"]
-    );
+    assert_eq!(handed(&|c| _ = c.env("A", "1").env_remove("GONE")), ["A=1", "-GONE"]);
     assert_eq!(
         handed(&|c| _ = c.contain()),
         [
@@ -268,9 +267,10 @@ fn a_changed_std_command_carries_the_readings_environment() {
         ]
     );
     // The reading has no `=Q:`, so one set since must not reach the child.
+    assert_eq!(handed(&|c| _ = c.current_dir("Q:sub")), ["-=Q:"]);
     assert_eq!(
-        handed(&|c| _ = c.current_dir("Q:sub")),
-        ["-=Q:", "COSCA_ONLY_IN_READING=r", "COSCA_TWICE=a", "GONE=g"]
+        handed(&|c| _ = c.env("=Q:", "nowhere").current_dir("Q:sub")),
+        ["=Q:=nowhere"]
     );
     assert_eq!(handed(&|_| {}), [""; 0], "an unchanged child inherits from std");
 }
@@ -782,8 +782,8 @@ fn fixture_a_drive_relative_current_dir_is_one_directory_on_every_route() {
 /// so it is handed none the command does not name. The re-executed fixture's `PATH` begins with a directory
 /// whose `whoami.exe` is no program; the control shows that a spawn which names `PATH` finds that file.
 ///
-/// Mutants: `PATH` is pinned with the other variables; an `env_clear` follows the calls, which also drops the
-/// `PATH` they name.
+/// Mutants: an uncontained command is handed the reading's `PATH`; an `env_clear` and the whole reading are
+/// handed to it.
 #[skuld::test]
 fn an_env_call_for_another_name_leaves_the_program_std_finds() {
     let (dir, _, drive) = tool_in_a_directory();

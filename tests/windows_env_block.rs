@@ -195,15 +195,14 @@ fn a_change_touches_only_the_name_it_gives() {
 }
 
 #[cfg(windows)]
-/// std's `Command` holds one entry of a name, so a changed child of the std backend gets one: the first,
-/// which is the one a child of the raw backend reads. `PATH` is the exception: an uncontained child whose
-/// command makes no call for it gets the last, as std takes it from its own environment. The inherited
-/// marker makes the contained spawn nested.
+/// std's `Command` holds one entry of a name. A contained child gets the first, which a raw one reads; an
+/// uncontained one gets the last, as std reads its own environment. A name the command sets has that value.
+/// The inherited marker makes the contained spawn nested.
 ///
-/// Mutants: std is handed the calls alone; `PATH` is pinned too; a contained child gets what an uncontained
-/// one does.
+/// Mutants: an uncontained child is handed the reading's variables; a contained one is handed the calls
+/// alone.
 #[skuld::test]
-fn a_changed_std_child_has_the_value_a_raw_one_reads() {
+fn a_changed_std_child_gets_one_entry_of_a_name_held_twice() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
     let entries = [
         system_root.as_str(),
@@ -214,11 +213,12 @@ fn a_changed_std_child_has_the_value_a_raw_one_reads() {
         "TWICE=b",
         "__COSCA_GROUP_ROOT=1",
     ];
-    for (ops, path) in [
-        ("contain", "a"),
-        ("set:New=1", "b"),
-        ("contain set:New=1", "a"),
-        ("set:PATH=c", "c"),
+    for (ops, path, twice) in [
+        ("contain", "a", "a"),
+        ("contain set:New=1", "a", "a"),
+        ("set:New=1", "b", "b"),
+        ("set:PATH=c", "c", "b"),
+        ("set:TWICE=c", "b", "c"),
     ] {
         let block = block_of_a_child_of(&entries, &format!("std {ops}"));
         let of = |name: &str| -> Vec<OsString> {
@@ -230,7 +230,11 @@ fn a_changed_std_child_has_the_value_a_raw_one_reads() {
                 .collect()
         };
         assert_eq!(of("PATH"), [OsString::from(format!("Path={path}"))], "{ops}: {block:?}");
-        assert_eq!(of("TWICE"), [OsString::from("Twice=a")], "{ops}: {block:?}");
+        assert_eq!(
+            of("TWICE"),
+            [OsString::from(format!("Twice={twice}"))],
+            "{ops}: {block:?}"
+        );
     }
 }
 

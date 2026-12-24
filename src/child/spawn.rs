@@ -1007,9 +1007,8 @@ pub(crate) fn spawn_lock_held_by_this_thread() -> bool {
     SPAWN_LOCK_HELD_BY_THIS_THREAD.with(|f| f.get())
 }
 
-/// Windows: the `std::process::Command` of `cmd`. `env` is the spawn's one reading of this process's
-/// environment, which gives the command the child's (`SpawnEnv::apply_to_std`) and its directory,
-/// `current_dir` completed.
+/// Windows: the `std::process::Command` of `cmd`. From `env`, the spawn's one reading of this process, it
+/// takes what `SpawnEnv::apply_to_std` says and the completed `current_dir`.
 #[cfg(windows)]
 pub(crate) fn build_std_command(cmd: &Command, env: &windows_raw::SpawnEnv) -> Result<std::process::Command, Error> {
     let invocation = invocation(cmd)?;
