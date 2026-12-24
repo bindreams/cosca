@@ -1340,7 +1340,8 @@ impl Command {
     ///
     /// While the child is forked, a signal that no thread but the calling one accepts runs its handler on a
     /// short-lived thread of cosca's, which has ended when this call returns. If the calling thread is the main one,
-    /// the handler runs there, after the fork.
+    /// the handler runs there, after the fork. If it is a worker of Grand Central Dispatch, such a signal can be lost
+    /// when it comes as the short-lived thread ends: let another thread accept it too.
     ///
     /// # Errors
     ///
