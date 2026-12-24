@@ -1906,6 +1906,9 @@ pub(crate) struct AttachFailure {
     /// Boxed so that a `Result` of an `AttachFailure` stays small (`clippy::result_large_err`).
     #[cfg(windows)]
     pub(crate) proven: Option<Box<crate::containment::windows::ProvenRoot>>,
+    /// Windows: what the root's job did to it, which says what the caller still owes it.
+    #[cfg(windows)]
+    pub(crate) job_end: crate::containment::windows::JobEnd,
 }
 
 /// The not-started failure of a child that is not in its leaf (`reason`, in the leaf at `path`), or
@@ -1995,6 +1998,8 @@ impl From<Error> for AttachFailure {
             not_started: false,
             #[cfg(windows)]
             proven: None,
+            #[cfg(windows)]
+            job_end: crate::containment::windows::JobEnd::NoJob,
         }
     }
 }

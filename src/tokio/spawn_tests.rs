@@ -261,7 +261,7 @@ fn the_warn_of_a_dropped_spawn_names_its_teardowns_failure_beside_its_cause() {
             "the program may have started",
             "(os error 5)",
             "; cleanup: [(1) ",
-            "terminating the job: ",
+            " by its job failed: ",
             "(os error 6)",
         ] {
             assert!(warned[0].contains(part), "{when:?}: no {part:?} in {:?}", warned[0]);

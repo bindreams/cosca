@@ -23,7 +23,8 @@ use crate::child::lifecycle::Wording;
 use crate::child::owned::owned_tests::teardown_lines::{HANDED_BACK, LEFT};
 use crate::child::owned::teardown::{Disposition, Kill};
 use crate::child::owned::{ChildWaitOutcome, OwnedChild};
-use crate::child::spawn::held_teardown::tear_down_failed_spawn;
+use crate::child::spawn::failure::SpawnFailure;
+use crate::child::spawn::held_teardown::{tear_down_after_failed_windows_attach, tear_down_failed_spawn};
 use crate::child::spawn::policy::SpawnPolicy;
 use crate::child::spawn::Diagnosis;
 use crate::elevation::elevation_tests::report;
@@ -720,6 +721,62 @@ fn a_failed_spawn_teardown_with_a_failed_wait_reports_the_wait_as_its_cleanup() 
         "{cleanup:?}"
     );
     drop(unreaped);
+}
+
+/// A failed resume whose job's kill landed, and whose wait for the child then fails (which the fake
+/// states), hands back the child, killed and uncollected. Its handle sent it nothing, the failed wait is
+/// the `cleanup`, and the wait warned once past the policy's threshold.
+///
+/// Mutants: the child is left and not handed back; the threshold is dropped; the root is killed through
+/// its handle too.
+#[skuld::test]
+fn a_failed_resume_whose_job_kill_landed_and_whose_wait_fails_hands_the_child_back() {
+    use crate::containment::windows::fault::{force_next, Step};
+
+    let owner = Suspended::spawn();
+    let (child, fake) = owned(
+        real(owner.duplicate(), owner.pid)
+            .reaps([ReapAnswer::Running, ReapAnswer::Err(KIND)])
+            .with_wait_may_fail(true),
+    );
+    crate::log_capture::install();
+    let mark = crate::log_capture::mark();
+    let _resume = force_next(Step::Resume, ERROR_ACCESS_DENIED.0);
+    let failure =
+        crate::containment::windows::attach_job(owner.handle().0, true, crate::identity::spawn_kernel(HostKernel))
+            .expect_err("the resume failed");
+
+    let failed = tear_down_after_failed_windows_attach(
+        child,
+        None,
+        failure,
+        SpawnPolicy {
+            teardown_warn_after: Some(Duration::ZERO),
+            ..SpawnPolicy::SYNC
+        },
+        &mut Diagnosis::default(),
+    );
+
+    assert_eq!(fake.signal_calls(), [], "the job's kill is the one kill");
+    let SpawnFailure::MayHaveStarted {
+        fate,
+        unreaped,
+        cleanup,
+        ..
+    } = failed
+    else {
+        panic!("expected MayHaveStarted: {failed:?}");
+    };
+    assert_eq!(fate, ChildFate::Killed);
+    assert!(unreaped.is_some(), "an uncollected child is handed back");
+    let cleanup = cleanup.expect("the failed wait is the cleanup");
+    assert_eq!(cleanup.iter().len(), 1, "{cleanup:?}");
+    assert!(
+        matches!(&**cleanup.first(), crate::error::Error::Io(e) if e.kind() == KIND),
+        "{cleanup:?}"
+    );
+    let slow = crate::log_capture::warns_since(mark, "still waiting");
+    assert_eq!(slow.len(), 1, "one warn past the threshold: {slow:?}");
 }
 
 /// A teardown that ended the child with no failure has no `cleanup`.

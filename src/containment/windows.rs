@@ -2571,6 +2571,17 @@ pub(crate) fn resume_initial_threads(
     walk_verdict(process_pid, walk)
 }
 
+/// What a failed attach's Job Object did to the root. The job is closed by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobEnd {
+    /// The root was in no job: nothing was sent to it.
+    NoJob,
+    /// The job's kill ended the root, whose exit follows.
+    Killed,
+    /// The job refused the kill, and its close (`KILL_ON_JOB_CLOSE`) ended the root.
+    Closed,
+}
+
 /// Assign the process at `proc_handle` to a `KILL_ON_JOB_CLOSE` job and resume its
 /// initial threads. `strict`: the request accepts no weaker mechanism than the job.
 ///
@@ -2589,31 +2600,33 @@ pub(crate) fn resume_initial_threads(
 /// have run, or whose state cannot be read, fails as one that may have started: what the proof saw is
 /// in the error's detail, and the failed assignment stays its source, with a failed read and a failed
 /// undo of the proof's suspend beside it.
-/// Returns `Err` when resume fails — a frozen child is unacceptable; the
-/// child+job are killed and the failure propagates to fail the spawn. The resume failure is its
-/// cause; a failure of the job's kill after it is its cleanup (a teardown failure of the failed
-/// spawn), which cannot change the outcome.
+/// Returns `Err` when resume fails: a frozen child is unacceptable. The resume failure is the
+/// cause, with a failed assignment (not `strict`) as its peer. The job, if there is one, is killed and
+/// closed; a refused kill is the `cleanup`. The caller sends the root nothing unless there was no job
+/// ([`JobEnd`]).
 pub(crate) fn attach_job(
     proc_handle: std::os::windows::io::RawHandle,
     strict: bool,
     kernel: SpawnKernel,
 ) -> Result<Option<JobHandle>, crate::containment::dispatch::AttachFailure> {
+    use crate::containment::RootReach;
+    const UNASSIGNED: &str = "the child could not be put in its Job Object";
     let job_result = match assign_held(proc_handle, kernel) {
         Err(e) if strict => {
-            let detail = "the child could not be put in its Job Object";
             let source = crate::error::Error::io_cause(e);
             return Err(match not_started::prove_not_started(proc_handle) {
                 Ok(proven) => crate::containment::dispatch::AttachFailure {
                     cause: crate::error::Error::Containment {
-                        detail: format!("{detail}, so the program did not run"),
+                        detail: format!("{UNASSIGNED}, so the program did not run"),
                         source: Some(source),
                     },
                     cleanup: None,
                     not_started: true,
                     proven: Some(Box::new(proven)),
+                    job_end: JobEnd::NoJob,
                 },
                 Err(not_proved) => {
-                    crate::containment::dispatch::AttachFailure::from(not_proved.into_error(detail, source))
+                    crate::containment::dispatch::AttachFailure::from(not_proved.into_error(UNASSIGNED, source))
                 }
             });
         }
@@ -2622,30 +2635,41 @@ pub(crate) fn attach_job(
 
     // Resume REGARDLESS of job assignment result. A frozen child cannot be left running.
     if let Err(resume_err) = resume_initial_threads(proc_handle, SuspendCount::Any) {
-        let cleanup = match job_result {
-            // Kill via the job first (catches any threads the walk may have missed).
-            Ok(job) => job
-                .hard_kill()
-                .err()
-                .map(|e| crate::error::Error::io_cause(crate::error::io_context("terminating the job", e))),
-            Err(_) => None,
+        let (unassigned, cleanup, job_end) = match job_result {
+            // The job closes at the end of this arm.
+            Ok(job) => {
+                let sent = job.bare_kill();
+                let job_end = match root_reach(&sent) {
+                    RootReach::Reached => JobEnd::Killed,
+                    RootReach::NotReached | RootReach::Unknown => JobEnd::Closed,
+                };
+                let refused = sent.into_result().err().map(|unkilled| {
+                    let child = crate::os_process::child_named(process_pid_of(HANDLE(proc_handle.cast())).ok());
+                    std::sync::Arc::new(crate::error::Error::Containment {
+                        detail: format!("the kill of {child} by its job failed"),
+                        source: Some(std::sync::Arc::new(unkilled.into_error())),
+                    })
+                });
+                (None, refused, job_end)
+            }
+            Err(e) => {
+                let unassigned = crate::error::Error::Containment {
+                    detail: UNASSIGNED.to_owned(),
+                    source: Some(crate::error::Error::io_cause(e)),
+                };
+                (Some(std::sync::Arc::new(unassigned)), None, JobEnd::NoJob)
+            }
         };
-        // Both the warn and the `cleanup` are deliberate: a failed kill logs at warn naming the
-        // resource (principle 7), and the error carries it too.
-        if let Some(failure) = &cleanup {
-            log::warn!(
-                "job kill after a failed resume also failed ({report}); the tree may still be running",
-                report = crate::error::Report(&**failure)
-            );
-        }
         return Err(crate::containment::dispatch::AttachFailure {
             cause: crate::error::Error::Containment {
                 detail: "the child's initial threads could not be resumed".to_owned(),
                 source: Some(crate::error::Error::io_cause(resume_err)),
-            },
+            }
+            .with_peers(unassigned),
             cleanup: crate::error::Failures::collect(cleanup),
             not_started: false,
             proven: None,
+            job_end,
         });
     }
 

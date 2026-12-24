@@ -222,16 +222,8 @@ impl Child {
                 });
             }
             let torn = if self.tree.close_ends_members() {
-                // The tree's kill failed, and its close (a job's) ends the child. The tree drops with the handle,
-                // before the caller has this answer. Nothing is left to look at, wait for or hand back.
-                let said = format!(
-                    "the job's close ends {}",
-                    crate::os_process::child_named(Some(self.pid()))
-                );
-                TeardownOutcome::new(
-                    crate::error::ChildFate::Killed,
-                    crate::child::lifecycle::Wording::Collected(log::Level::Warn, said),
-                )
+                // The tree drops with the handle, before the caller has this answer.
+                TeardownOutcome::ended_by_job_close(Some(self.pid()))
             } else {
                 let look = self.proc.look_at_front(self.id, Ok(None), None);
                 NotKilled::in_words("the tree's kill did not end it".to_owned()).word(

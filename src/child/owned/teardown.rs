@@ -367,6 +367,16 @@ impl TeardownOutcome {
         }
     }
 
+    /// The outcome of the child `pid`, whose job's kill was refused: the job's close ends it, so nothing
+    /// is left to look at, wait for or hand back. The refusal is the caller's to report.
+    #[cfg(not(unix))]
+    pub(crate) fn ended_by_job_close(pid: Option<u32>) -> TeardownOutcome {
+        TeardownOutcome::new(
+            ChildFate::Killed,
+            Wording::Collected(log::Level::Warn, format!("the job's close ends {}", child_named(pid))),
+        )
+    }
+
     /// This outcome, with `failures` among what failed in the teardown.
     pub(crate) fn failing(mut self, failures: impl IntoIterator<Item = Arc<Error>>) -> TeardownOutcome {
         self.failures.extend(failures);

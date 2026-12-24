@@ -210,8 +210,8 @@ as principle 7 says (principle 5).
 
 On Windows the `Drop` terminates the tree, or the root of an uncontained child, then waits for a root
 the kill reached. Where a job's kill fails, the job's close ends the child: the `Drop`, and the
-teardown after a failed run or a refused disarm, count it killed, wait for nothing and hand no child
-back.
+teardown after a failed run, a failed resume or a refused disarm, count it killed, wait for nothing
+and hand no child back.
 
 An [`Unreaped`](../src/child/owned/unreaped.rs) a tokio call hands back does not block when it is
 dropped: it sends no kill, looks once without waiting, reaps the child if it exited, and logs one
