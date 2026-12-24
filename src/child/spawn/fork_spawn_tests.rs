@@ -790,22 +790,6 @@ fn an_exec_that_fails_is_the_spawns_error_with_its_errno() {
     }
 }
 
-/// An interior NUL in an argument or in the environment is `InvalidInput`, as `std` says, and no
-/// child is made.
-#[skuld::test]
-fn a_nul_in_an_argument_or_the_environment_is_invalid_input() {
-    let mut in_argument = crate::test_child::command(crate::test_child::Console::Hidden);
-    in_argument.args(["/bin/true", "a\0b"]);
-    let mut in_environment = crate::test_child::command(crate::test_child::Console::Hidden);
-    in_environment.args(["/bin/true"]).env("COSCA_NUL", "a\0b");
-    for (mut cmd, what) in [(in_argument, "argument"), (in_environment, "environment")] {
-        match cmd.spawn() {
-            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e:?}"),
-            other => panic!("{what}: expected InvalidInput, got {:?}", other.map(|c| c.pid())),
-        }
-    }
-}
-
 // The environment is `std`'s ---------------------------------------------------------------------
 
 /// This process's environment, as [`child_env_over`] builds it.

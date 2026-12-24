@@ -342,14 +342,12 @@ fn spawn_reported<S: Start>(
     let exec = {
         // Before anything is made (stdio, a cgroup leaf), so a program that is nowhere fails the spawn
         // with nothing to tear down.
-        let exec = invocation(cmd)
-            .not_started()?
-            .find(&env, cmd.get_on_lookup_error())
-            .not_started()?;
-        if let Some(dir) = &exec.cwd {
+        let invocation = invocation(cmd).not_started()?;
+        // Before the search, which reads the directory for a relative program.
+        if let Some(dir) = &invocation.cwd {
             enter_in_child(&mut steps, dir).not_started()?;
         }
-        exec
+        invocation.find(&env, cmd.get_on_lookup_error()).not_started()?
     };
     #[cfg(target_os = "macos")]
     if cmd.get_close_fds() {
@@ -1058,14 +1056,7 @@ fn cwd_for<'a>(invocation: &Invocation, env: &'a windows_raw::SpawnEnv) -> Resul
 /// `crate::lookup::exact::anchor_posix`).
 #[cfg(unix)]
 fn enter_in_child(steps: &mut in_child::InChild, dir: &std::path::Path) -> Result<(), Error> {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "current_dir() contains an embedded NUL",
-        ))
-    })?;
-    steps.enter(dir);
+    steps.enter(program::current_dir(dir)?);
     Ok(())
 }
 

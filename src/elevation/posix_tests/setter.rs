@@ -13,7 +13,7 @@ use crate::Secret;
 use crate::Stdio;
 
 /// Each backend a host can plan, as `(name, backend, auth, host, the words it refuses in)`.
-fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static ArgvRefusals)> {
+pub(super) fn backends(elevated: bool) -> Vec<(&'static str, Backend, Auth, Host, &'static ArgvRefusals)> {
     // A root caller launches no pkexec, so detection leaves it absent.
     let cli = || {
         let mut host = Host {

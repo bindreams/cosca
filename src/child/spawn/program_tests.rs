@@ -4,8 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::child::spawn::invocation;
+use crate::child::spawn::program::Program;
+use crate::error::Error;
 use crate::lookup::ErrorPolicy;
-use crate::test_child::Console;
+use crate::test_child::{expect_io, Console};
 
 /// A script in `dir` called `name` that prints `says`.
 fn script(dir: &Path, name: &str, says: &str) -> PathBuf {
@@ -162,4 +164,201 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
     ] {
         assert_eq!(crate::lookup::posix::errno_of(error), errno, "{what}: {error:?}");
     }
+}
+
+// A NUL in what a caller writes ----------------------------------------------------------------------
+
+/// Where a NUL is, what puts it there, and the words that name the place.
+type Field = (&'static str, fn(&mut crate::Command), &'static str);
+
+const PROGRAM: &str = "the program path contains an embedded NUL, so it names no file";
+const CWD: &str = "current_dir() contains an embedded NUL";
+
+/// The places of a command every spawn takes, an elevated one too.
+const ARGV_FIELDS: &[Field] = &[
+    (
+        "the program",
+        |c| {
+            c.args(["/bin/tr\0ue"]);
+        },
+        PROGRAM,
+    ),
+    (
+        "argument 1",
+        |c| {
+            c.args(["/bin/true", "a\0b"]);
+        },
+        "argument 1 contains an embedded NUL",
+    ),
+    (
+        "argument 2",
+        |c| {
+            c.args(["/bin/true", "x", "a\0b"]);
+        },
+        "argument 2 contains an embedded NUL",
+    ),
+    (
+        "an environment name",
+        |c| {
+            c.args(["/bin/true"]).env("A\0B", "v");
+        },
+        "the environment key contains a NUL",
+    ),
+    (
+        "an environment value",
+        |c| {
+            c.args(["/bin/true"]).env("COSCA_NUL", "a\0b");
+        },
+        "the environment value contains a NUL",
+    ),
+    (
+        "current_dir",
+        |c| {
+            c.args(["/bin/true"]).current_dir("/a\0b");
+        },
+        CWD,
+    ),
+    // A relative program is looked for in the directory, so the search reads it.
+    (
+        "current_dir of a relative program",
+        |c| {
+            c.args(["./true"]).current_dir("/a\0b");
+        },
+        CWD,
+    ),
+];
+
+/// The places set through what an elevated spawn refuses.
+const UNELEVATED_FIELDS: &[Field] = &[
+    (
+        "argv[0] beside executable()",
+        |c| {
+            c.executable("/bin/true").args(["a\0b"]);
+        },
+        "argument 0 contains an embedded NUL",
+    ),
+    (
+        "executable()",
+        |c| {
+            c.executable("/bin/tr\0ue").args(["true"]);
+        },
+        PROGRAM,
+    ),
+    (
+        "raw_executable()",
+        |c| {
+            c.raw_executable("/bin/tr\0ue").args(["true"]);
+        },
+        PROGRAM,
+    ),
+    (
+        "a commandline() word",
+        |c| {
+            c.commandline("/bin/true a\0b");
+        },
+        "argument 1 contains an embedded NUL",
+    ),
+    (
+        "current_dir of a raw_executable()",
+        |c| {
+            c.raw_executable("true").args(["true"]).current_dir("/a\0b");
+        },
+        CWD,
+    ),
+];
+
+#[cfg(target_os = "linux")]
+const SUSPEND: crate::SuspendMode = crate::SuspendMode::HoldBeforeExec;
+#[cfg(target_os = "macos")]
+const SUSPEND: crate::SuspendMode = crate::SuspendMode::StartSuspended;
+
+/// The rows of `fields`, each as a command of its own.
+fn commands(fields: &'static [Field]) -> impl Iterator<Item = (&'static str, crate::Command, &'static str)> {
+    fields.iter().map(|(what, set, words)| {
+        let mut cmd = crate::test_child::command(Console::Hidden);
+        set(&mut cmd);
+        (*what, cmd, *words)
+    })
+}
+
+#[track_caller]
+fn assert_named(spawned: Result<(), Error>, words: &str, what: &str) {
+    let error = spawned.expect_err(what);
+    let io = expect_io(&error, std::io::ErrorKind::InvalidInput, what);
+    assert_eq!(io.to_string(), words, "{what}");
+}
+
+/// A NUL in the program, an argument, an environment pair or `current_dir` is `InvalidInput` naming the
+/// place, whether the spawn is ordinary or suspended.
+///
+/// Mutants: std's words for an argument; an argument's index is off by one; `current_dir` is checked after
+/// the search.
+#[skuld::test]
+fn a_nul_is_named_by_the_spawns() {
+    for (what, mut cmd, words) in commands(ARGV_FIELDS).chain(commands(UNELEVATED_FIELDS)) {
+        assert_named(cmd.spawn().map(drop), words, &format!("{what}: spawn"));
+    }
+    for (what, mut cmd, words) in commands(ARGV_FIELDS).chain(commands(UNELEVATED_FIELDS)) {
+        let spawned = cmd.spawn_suspended_with(SUSPEND);
+        assert_named(spawned.map(drop), words, &format!("{what}: spawn_suspended"));
+    }
+}
+
+/// As above for an elevated spawn, which names the caller's own argument and not the one in the tool's
+/// command line.
+///
+/// Mutant: the tool's command line is built before the caller's words are checked.
+#[skuld::test]
+fn a_nul_is_named_by_the_elevated_spawn() {
+    for (what, mut cmd, words) in commands(ARGV_FIELDS) {
+        assert_named(
+            cmd.elevate().spawn().map(drop),
+            words,
+            &format!("{what}: elevated spawn"),
+        );
+    }
+}
+
+/// As the two above, for the tokio spawns.
+#[cfg(feature = "tokio")]
+#[skuld::test]
+async fn a_nul_is_named_by_the_tokio_spawns() {
+    let tokio_commands = |fields: &'static [Field]| {
+        fields.iter().map(|(what, set, words)| {
+            let mut cmd = crate::test_child::tokio_command(Console::Hidden);
+            set(cmd.as_sync_mut());
+            (*what, cmd, *words)
+        })
+    };
+    for (what, mut cmd, words) in tokio_commands(ARGV_FIELDS).chain(tokio_commands(UNELEVATED_FIELDS)) {
+        let spawned = cmd.spawn().await;
+        assert_named(spawned.map(drop), words, &format!("{what}: tokio spawn"));
+    }
+    for (what, mut cmd, words) in tokio_commands(ARGV_FIELDS).chain(tokio_commands(UNELEVATED_FIELDS)) {
+        let spawned = cmd.spawn_suspended_with(SUSPEND).await;
+        assert_named(spawned.map(drop), words, &format!("{what}: tokio spawn_suspended"));
+    }
+    for (what, mut cmd, words) in tokio_commands(ARGV_FIELDS) {
+        let spawned = cmd.elevate().spawn().await;
+        assert_named(spawned.map(drop), words, &format!("{what}: tokio elevated spawn"));
+    }
+}
+
+/// An entry of the exec's environment that no caller wrote as a pair, such as `sudo`'s `SUDO_ASKPASS`, is
+/// named by its name.
+///
+/// Mutant: std's words for an environment entry.
+#[skuld::test]
+fn a_nul_in_an_entry_of_the_execs_environment_names_the_entry() {
+    let mut cmd = crate::test_child::command(Console::Hidden);
+    cmd.args(["/bin/true"]);
+    let exec = invocation(&cmd)
+        .and_then(|invocation| invocation.find(&[], &ErrorPolicy::STOP))
+        .expect("/bin/true is there");
+    let made = Program::of(&exec, [("SUDO_ASKPASS".into(), "/a\0b".into())]);
+    assert_named(
+        made.map(drop),
+        "the environment entry \"SUDO_ASKPASS\" contains an embedded NUL",
+        "an entry",
+    );
 }

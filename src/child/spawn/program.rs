@@ -9,9 +9,10 @@
 //! that the child allocates nothing;
 //! `Program::exec` is the exec, in `program/{linux,macos}.rs`. Neither retries an `ENOEXEC` through `/bin/sh`.
 
-use std::ffi::{CString, NulError, OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use super::Invocation;
 use crate::error::Error;
@@ -86,10 +87,10 @@ unsafe impl Send for Program {}
 unsafe impl Sync for Program {}
 
 impl Program {
-    /// The exec of `exec`'s file, with its argv and exactly the environment `env` names. `InvalidInput` if
-    /// any of them holds a NUL.
+    /// The exec of `exec`'s file, with its argv and exactly the environment `env` names. `InvalidInput`
+    /// naming the path, the argument or the environment entry that holds a NUL.
     pub(crate) fn of(exec: &Exec, env: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Program, Error> {
-        Program::new(&exec.program, &exec.argv(), env.into_iter()).map_err(nul)
+        Program::new(&exec.program, &exec.argv(), env.into_iter())
     }
 
     /// The file the child execs.
@@ -102,12 +103,8 @@ impl Program {
     /// The file `path`, which the child execs (a name with no `/` is read against the child's directory,
     /// not searched for), `argv` (its first element is `argv[0]`), and exactly the environment `env`
     /// names. `Err` if any of them holds a NUL.
-    fn new(
-        path: &OsStr,
-        argv: &[&OsStr],
-        env: impl Iterator<Item = (OsString, OsString)>,
-    ) -> Result<Program, NulError> {
-        let path = cstring(path)?;
+    fn new(path: &OsStr, argv: &[&OsStr], env: impl Iterator<Item = (OsString, OsString)>) -> Result<Program, Error> {
+        let path = cstring(path, "the program path")?;
         let (argv, env) = argv_and_env(argv, env)?;
         let argv_ptrs = null_terminated(&argv.iter().collect::<Vec<_>>());
         let envp = null_terminated(&env.iter().collect::<Vec<_>>());
@@ -126,28 +123,43 @@ impl Program {
     }
 }
 
-fn nul(_: NulError) -> Error {
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "nul byte found in provided data",
-    ))
+/// `s` as the C string an exec or a `chdir` is given. `InvalidInput` saying that `what` holds a NUL if
+/// `s` does.
+fn cstring(s: &OsStr, what: impl std::fmt::Display) -> Result<CString, Error> {
+    CString::new(s.as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} contains an embedded NUL"),
+        ))
+    })
 }
 
-fn cstring(s: &OsStr) -> Result<CString, NulError> {
-    CString::new(s.as_bytes())
+/// `argv[index]` as the C string an exec is given.
+pub(crate) fn argument(index: usize, s: &OsStr) -> Result<CString, Error> {
+    cstring(s, format_args!("argument {index}"))
+}
+
+/// `current_dir()` as the C string the child's `chdir` is given.
+pub(crate) fn current_dir(dir: &Path) -> Result<CString, Error> {
+    cstring(dir.as_os_str(), "current_dir()")
 }
 
 /// `argv` and the `KEY=value` strings of `env`, as C strings.
 fn argv_and_env(
     argv: &[&OsStr],
     env: impl Iterator<Item = (OsString, OsString)>,
-) -> Result<(Vec<CString>, Vec<CString>), NulError> {
-    let argv = argv.iter().map(|a| cstring(a)).collect::<Result<Vec<_>, _>>()?;
+) -> Result<(Vec<CString>, Vec<CString>), Error> {
+    let argv = argv
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| argument(index, arg))
+        .collect::<Result<Vec<_>, _>>()?;
     let env = env
-        .map(|(mut k, v)| {
-            k.push("=");
-            k.push(v);
-            cstring(&k)
+        .map(|(name, value)| {
+            let mut entry = name.clone();
+            entry.push("=");
+            entry.push(value);
+            cstring(&entry, format_args!("the environment entry {name:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((argv, env))
