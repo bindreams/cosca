@@ -170,24 +170,32 @@ fn block_of_a_child_of(entries: &[&str], dump_args: &str) -> Vec<OsString> {
 #[skuld::test]
 fn a_change_touches_only_the_name_it_gives() {
     let system_root = format!("SystemRoot={}", std::env::var("SystemRoot").expect("SystemRoot"));
-    let root = system_root.as_str();
+    // Held, or Windows on Arm would add it in front of the entries.
+    let arch = format!(
+        "PROCESSOR_ARCHITECTURE={}",
+        std::env::var("PROCESSOR_ARCHITECTURE").expect("PROCESSOR_ARCHITECTURE")
+    );
+    let (root, arch) = (system_root.as_str(), arch.as_str());
     let marker = "__COSCA_GROUP_ROOT=1";
-    let entries = [root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
+    let entries = [root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"];
     for (ops, want) in [
-        ("contain", vec![root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
-        ("set:ZZ=2", vec![root, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
-        ("set:PATH=c", vec![root, "Path=c", "zz=1", marker, "ß=1"]),
-        ("remove:pATH", vec![root, "zz=1", marker, "ß=1"]),
-        ("remove:PATH set:pAth=x", vec!["pAth=x", root, "zz=1", marker, "ß=1"]),
-        ("contain remove:zz", vec![root, "Path=a", "PATH=b", marker, "ß=1"]),
+        ("contain", vec![root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"]),
+        ("set:ZZ=2", vec![root, arch, "Path=a", "zz=2", "PATH=b", marker, "ß=1"]),
+        ("set:PATH=c", vec![root, arch, "Path=c", "zz=1", marker, "ß=1"]),
+        ("remove:pATH", vec![root, arch, "zz=1", marker, "ß=1"]),
+        (
+            "remove:PATH set:pAth=x",
+            vec!["pAth=x", root, arch, "zz=1", marker, "ß=1"],
+        ),
+        ("contain remove:zz", vec![root, arch, "Path=a", "PATH=b", marker, "ß=1"]),
         (
             "set:New=1",
-            vec!["New=1", root, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
+            vec!["New=1", root, arch, "Path=a", "zz=1", "PATH=b", marker, "ß=1"],
         ),
     ] {
         assert_eq!(
             block_of_a_child_of(&entries, &format!("raw {ops}")),
-            as_the_os_delivers(&want),
+            want.iter().map(OsString::from).collect::<Vec<_>>(),
             "{ops}"
         );
     }
