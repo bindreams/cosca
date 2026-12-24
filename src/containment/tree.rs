@@ -3,7 +3,7 @@
 //! its tree goes through [`Tree`], which asks its mechanism only through [`Contains`].
 
 use crate::containment::dispatch::{
-    Keeping, KillClaim, KillReport, Settled, ShutdownCall, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
+    ClaimOutcome, Keeping, KillReport, Settled, ShutdownCall, TreeKillOutcome, TreeKilled, TreeStatus, UnidentifiedKill,
 };
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(unix)]
@@ -190,18 +190,18 @@ impl Tree {
     }
 
     /// The one kill of this tree: the mechanism's, as it decides it from `root`, sent once and settled
-    /// into the tree's state in the same call. A caller that comes while another's kill runs waits for it
-    /// to settle. A tree already killed is sent nothing and answers `Ok`; its wait is for what the earlier
-    /// kills reached: the drain edge where it proves them gone ([`DrainEdge::proves_exit`]), else the
-    /// members recorded ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). A waiting kill may kill it
-    /// again: see [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A
-    /// kill that kills again waits for those recorded members too, besides what it reaches. `wait` says
-    /// whether the members the kill reaches are read for a wait. The wait is never for the root, which is its owner's
-    /// to wait for. The kill writes the tree's record that the root ended ([`root_ended`](Self::root_ended)) from
-    /// the reach the mechanism reports
-    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root`
-    /// at its own send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the
-    /// root's through `root` included, leaves the tree not `Killed`, so a later kill kills again.
+    /// into the tree's state in the same call. A caller that comes while another's kill runs, or a tree walk's
+    /// stop ([`terminate`](Self::terminate)), waits for it to end. A tree already killed is sent nothing and
+    /// answers `Ok`; its wait is for what the earlier kills reached: the drain edge where it proves them gone
+    /// ([`DrainEdge::proves_exit`]), else the members recorded
+    /// ([`TreeKilled::reached`](crate::containment::TreeKilled::reached)). A waiting kill may kill it again: see
+    /// [`TreeKilled::claim`](crate::containment::TreeKilled::claim). A kill that kills again waits for those
+    /// recorded members too, besides what it reaches. `wait` says whether the members the kill reaches are read
+    /// for a wait. The wait is never for the root, which is its owner's to wait for. The kill writes the tree's
+    /// record that the root ended ([`root_ended`](Self::root_ended)) from the reach the mechanism reports
+    /// ([`TreeKill::root_reach`](crate::containment::TreeKill::root_reach)), and a kill through `root` at its own
+    /// send ([`RootEnded`](crate::containment::dispatch::RootEnded)). A kill that failed, the root's through
+    /// `root` included, leaves the tree not `Killed`, so a later kill kills again.
     ///
     /// The root is killed through `root` where the mechanism names it by nothing else: a walk that found
     /// no root, a walk not made in a call no walk follows ([`Call::walk_follows`]), a skip that leaves
@@ -216,8 +216,8 @@ impl Tree {
         };
         debug_assert!(!self.released, "a send on a released tree");
         let claimed = match self.killed.claim(wait) {
-            KillClaim::Claimed(claimed) => claimed,
-            KillClaim::Killed => {
+            ClaimOutcome::Claimed(claimed) => claimed,
+            ClaimOutcome::Killed => {
                 let wait = match wait {
                     // The edge only where it proves the members gone: the earlier kill did not wait on an
                     // advisory one, and its members are recorded instead.
@@ -411,7 +411,10 @@ impl Tree {
 
     /// Send the cooperative stop `how` to the tree (signal-only), as [`kill`](Self::kill) decides it
     /// from `root`: the outcome says what went out, or what was skipped and what the caller does about
-    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)). As for
+    /// it. What its walk found is held for `call` ([`hold_walked`](Self::hold_walked)), under the tree's claim
+    /// ([`TreeKilled::claim`](crate::containment::TreeKilled::claim)) from before the walk, so no kill settles
+    /// between the two. On Unix a tree walk's tree already killed is sent nothing: its root was killed or is gone,
+    /// so a walk would meet only members still dying, and one forked past the kill is that kill's own limit. As for
     /// [`kill`](Self::kill), the caller has checked [`require_contained`](Self::require_contained): a tree
     /// with no mechanism panics in every build, and a released tree is asserted in debug.
     pub(crate) fn terminate(
@@ -425,6 +428,20 @@ impl Tree {
             unreachable!("Tree::terminate on a tree that is not contained: the tree calls check require_contained at their public entry");
         };
         debug_assert!(!self.released, "a send on a released tree");
+        if mechanism.kind() != Containment::TreeWalk {
+            let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
+            debug_assert!(matches!(sighting, Sighting::Nothing), "only a tree walk lists the tree");
+            return outcome;
+        }
+        // `SendOnly`: a stop never kills a killed tree again.
+        let _claimed = match self.killed.claim(KillTree::SendOnly) {
+            ClaimOutcome::Claimed(claimed) => Some(claimed),
+            #[cfg(unix)]
+            ClaimOutcome::Killed => return TerminateOutcome::NoneReached { result: Ok(()) },
+            // The stop function has already sent, and `how` holds its answer.
+            #[cfg(windows)]
+            ClaimOutcome::Killed => None,
+        };
         let (outcome, sighting) = mechanism.send_terminate(pid, root, how);
         self.hold_walked(sighting, call);
         outcome

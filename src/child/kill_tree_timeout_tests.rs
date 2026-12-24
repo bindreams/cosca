@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::containment::fake::{FakeContains, KillGate};
+use crate::containment::fake::{FakeContains, SendGate};
 use crate::containment::Containment;
 use crate::error::Error;
 use crate::identity::Liveness;
@@ -142,7 +142,7 @@ fn a_kill_tree_timeout_counts_the_sweep_against_the_timeout() {
     let (member, writer, id) = live_member();
     let root = root_looking([Answer::Running, Answer::Exited]);
     let (fake, _) = FakeContains::new(Containment::Session, false);
-    let gate = KillGate::default();
+    let gate = SendGate::default();
     let child = child_with(&root, fake.reaching([id]).held_at_first_kill(gate.clone()));
 
     std::thread::scope(|scope| {
@@ -507,7 +507,7 @@ async fn a_tokio_kill_tree_timeout_counts_the_sweep_against_the_timeout() {
     let (member, writer, id) = live_member();
     let root = root_looking([Answer::Running]);
     let (fake, _) = FakeContains::new(Containment::Session, false);
-    let gate = KillGate::default();
+    let gate = SendGate::default();
     let child = tokio_child_with(&root, fake.reaching([id]).held_at_first_kill(gate.clone()));
 
     std::thread::scope(|scope| {

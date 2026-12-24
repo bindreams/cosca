@@ -470,8 +470,8 @@ impl DropView {
 #[derive(Debug, Default)]
 pub(crate) struct TreeKilled {
     state: std::sync::Mutex<Locked>,
-    /// Notified when a claimed kill ends ([`claim`](Self::claim)).
-    kill_ended: std::sync::Condvar,
+    /// Notified when a claim ends ([`claim`](Self::claim)).
+    claim_ended: std::sync::Condvar,
     /// Set once the root is known not to run, and never cleared: an ended root does not run again.
     root_ended: RootEnded,
     /// Every member a kill of this handle reached and has an identity for, on a tree whose drain edge does not prove
@@ -537,8 +537,8 @@ impl RootEnded {
 ///
 /// A settlement with no new fact keeps the stored kind, held members included.
 ///
-/// A `Killed` tree holds no members: a `SIGTERM` walk that finds live ones on it has seen it run on,
-/// and only the call's own complete walk can vouch for it again.
+/// A `Killed` tree holds no members, and no `SIGTERM` walk is made on it: what the walk would find is still
+/// dying from the kill ([`Tree::terminate`](crate::containment::Tree::terminate)).
 ///
 /// Beside the vouching the tree remembers whose lists still stand for it ([`listed`](Self::listed)). A
 /// `SIGTERM` walk writes them ([`TreeKilled::hold`]), and a settlement keeps or drops them ([`listed_after`]).
@@ -571,13 +571,13 @@ impl CallList {
     }
 }
 
-/// What [`TreeKilled`]'s lock guards: the settlement, whether a kill of the tree is under way, and whether the last
-/// one left a member that only another kill finds.
+/// What [`TreeKilled`]'s lock guards: the settlement, whether the tree is claimed, and whether the last kill left a
+/// member that only another kill finds.
 #[derive(Debug, Default)]
 struct Locked {
     state: TreeState,
-    /// A kill claimed the tree and has not ended ([`TreeKilled::claim`]).
-    killing: bool,
+    /// A kill, or a tree walk's stop, claimed the tree and has not ended ([`TreeKilled::claim`]).
+    claimed: bool,
     /// The record of the last kill that ran, if it reached a member with no identity
     /// ([`MemberName::InGroup`](crate::containment::MemberName)). The member's number is not kept, so while the
     /// record is not [`seen`](UnidentifiedKill::seen) a kill that waits kills the tree again to find it, also over a
@@ -615,22 +615,22 @@ impl Drop for ShutdownCall<'_> {
     }
 }
 
-/// How a kill of the tree may go ([`TreeKilled::claim`]).
-pub(crate) enum KillClaim<'a> {
-    /// The tree is killed, and the kill sends nothing: it does not wait, or every member the last kill reached has
-    /// an identity to wait by or was seen to exit.
+/// Whether a caller may act on the tree ([`TreeKilled::claim`]).
+pub(crate) enum ClaimOutcome<'a> {
+    /// The tree is killed and there is nothing to send: a kill does not wait, or every member the last kill reached
+    /// has an identity to wait by or was seen to exit.
     Killed,
-    /// The kill is this caller's to send and settle; it ends when the claim drops.
-    Claimed(ClaimedKill<'a>),
+    /// The tree is this caller's to send to, and to record what came of it; that ends when the claim drops.
+    Claimed(TreeClaim<'a>),
 }
 
-/// A kill of the tree that one caller sends and settles while every other kill waits for it.
-pub(crate) struct ClaimedKill<'a>(&'a TreeKilled);
+/// One caller's sends to the tree and their record, which every other claim waits for.
+pub(crate) struct TreeClaim<'a>(&'a TreeKilled);
 
-impl Drop for ClaimedKill<'_> {
+impl Drop for TreeClaim<'_> {
     fn drop(&mut self) {
-        self.0.lock().killing = false;
-        self.0.kill_ended.notify_all();
+        self.0.lock().claimed = false;
+        self.0.claim_ended.notify_all();
     }
 }
 
@@ -784,33 +784,36 @@ impl TreeKilled {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Claims the tree's one kill: [`Killed`](KillClaim::Killed) for a tree already killed, else the
-    /// claim, which this caller settles before it drops. A kill that waits (`kind`) claims a killed tree too where
-    /// the last kill reached a member with no identity that its wait has not seen exit ([`Locked::unidentified`]).
-    /// While another caller's claim is held, it waits for that kill to end and decides from what it settled: a kill
-    /// that failed leaves the tree to this caller.
-    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> KillClaim<'_> {
+    /// Claims the tree for one kill, or for one cooperative stop of a tree walk: [`Killed`](ClaimOutcome::Killed)
+    /// for a tree already killed, else the claim, which this caller holds until it has recorded what its sends came
+    /// to. A kill that waits (`kind`) claims a killed tree too where the last kill reached a member with no identity
+    /// that its wait has not seen exit ([`Locked::unidentified`]). While another caller's claim is held, it waits for
+    /// that one to end and decides from what it recorded: a kill that failed leaves the tree to this caller.
+    ///
+    /// A tree walk's stop claims because it lists the tree: a kill that settled between the walk and the record of
+    /// its list would not be judged against that list. No other mechanism's stop lists anything, so none claims.
+    pub(crate) fn claim(&self, kind: crate::containment::KillTree) -> ClaimOutcome<'_> {
         let mut locked = self.lock();
-        while locked.killing {
+        while locked.claimed {
             #[cfg(test)]
             crate::wait::block_probe::blocking(None, crate::wait::block_probe::WaitObject::Condvar);
             locked = self
-                .kill_ended
+                .claim_ended
                 .wait(locked)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let unseen = locked.unidentified.as_ref().is_some_and(|kill| !kill.seen());
         let kills_again = unseen && matches!(kind, crate::containment::KillTree::Waiting);
         if locked.state.vouching == Vouching::Killed && !kills_again {
-            return KillClaim::Killed;
+            return ClaimOutcome::Killed;
         }
-        locked.killing = true;
-        KillClaim::Claimed(ClaimedKill(self))
+        locked.claimed = true;
+        ClaimOutcome::Claimed(TreeClaim(self))
     }
 
     /// Records whether the kill that ran under `_claim` reached a member with no identity
     /// ([`Locked::unidentified`]): `unidentified` is then the record its wait ends. Called before the kill's settlement.
-    pub(crate) fn record_unidentified(&self, _claim: &ClaimedKill<'_>, unidentified: Option<UnidentifiedKill>) {
+    pub(crate) fn record_unidentified(&self, _claim: &TreeClaim<'_>, unidentified: Option<UnidentifiedKill>) {
         self.lock().unidentified = unidentified;
     }
 
@@ -916,14 +919,15 @@ impl TreeKilled {
     /// exit reparents them out of every later walk, so only their identities reach them. A member held
     /// already (the same process, by pid and start identity, in either kind) is held once, as it was. That
     /// the walk met a process it could not read is recorded first
-    /// ([`record_process_unread`](Self::record_process_unread)), with members or none; held members then move
-    /// the vouching by [`Vouching::under_held`].
+    /// ([`record_process_unread`](Self::record_process_unread)), with members or none. A listing of a `Killed` tree
+    /// has no member: no walk is made on one ([`Tree::terminate`](crate::containment::Tree::terminate)).
     ///
     /// `call` is the call that walked, if it will sweep. Its list joins the tree's
     /// ([`listed`](TreeState::listed)) when its listing is
     /// [`complete`](crate::containment::treewalk::Listing::complete) and names every member held before, each
     /// still `Termed`, and the tree is not unvouched; a later complete listing of the call adds its members to
-    /// that list. A list that does not name every member of `listing` leaves, `call`'s own included.
+    /// that list. A list that misses a member of `listing` is dropped; `call`'s own can miss one only when `listing`
+    /// is incomplete.
     pub(crate) fn hold(
         &self,
         listing: crate::containment::treewalk::Listing,
@@ -931,6 +935,10 @@ impl TreeKilled {
     ) {
         use crate::containment::treewalk::Left;
 
+        debug_assert!(
+            listing.members.is_empty() || self.status() != TreeStatus::Killed,
+            "a walk listed members of a killed tree"
+        );
         let call = call.filter(|_| listing.complete());
         if listing.unread {
             self.record_process_unread();
@@ -942,11 +950,21 @@ impl TreeKilled {
             .iter()
             .all(|member| matches!(member, Left::Termed(id) if listing.members.contains(id)));
         let mut listed = state.listed.clone();
-        if let Some(own) = listed.iter_mut().find(|list| Some(&list.call) == call) {
-            for &id in &listing.members {
-                if !own.names_all([id]) {
-                    own.members.push(id);
+        if let Some(call) = call {
+            match listed.iter_mut().find(|list| list.call == *call) {
+                Some(own) => {
+                    for &id in &listing.members {
+                        if !own.names_all([id]) {
+                            own.members.push(id);
+                        }
+                    }
                 }
+                // A list joins only a `Never` tree; a `Killed` tree needs none.
+                None if names_all_held && state.vouching == Vouching::Never => listed.push(CallList {
+                    call: call.clone(),
+                    members: listing.members.clone(),
+                }),
+                None => {}
             }
         }
         listed.retain(|list| list.names_all(listing.members.iter().copied()));
@@ -956,22 +974,7 @@ impl TreeKilled {
                 held.push(Left::Termed(id));
             }
         }
-        let vouching = if held.is_empty() {
-            state.vouching
-        } else {
-            // A `SIGTERM` walk is no kill's settlement: it names no root seen running.
-            state.vouching.under_held(false)
-        };
-        // `Never` is the one state a list can vouch for: a `Killed` tree with nothing held needs none.
-        if let Some(call) = call.filter(|call| names_all_held && !listed.iter().any(|list| list.call == **call)) {
-            if vouching == Vouching::Never {
-                listed.push(CallList {
-                    call: call.clone(),
-                    members: listing.members,
-                });
-            }
-        }
-        *state = TreeState::new(vouching, held, listed);
+        *state = TreeState::new(state.vouching, held, listed);
     }
 }
 
@@ -1226,9 +1229,8 @@ pub(crate) enum TreeKillOutcome {
     /// walk from, and this kill killed nothing. It is [`Error::Unassessable`]:
     /// [`no_root_error`](Self::no_root_error) over a tree never settled,
     /// [`no_root_after_kills_error`](Self::no_root_after_kills_error) over an unvouched one, worded by
-    /// what the settlement knows of it ([`UnvouchedKind`]). The token, if there is one, is the call
-    /// whose own complete `SIGTERM` walk listed the tree ([`in_call`](Self::in_call)): its sweep may
-    /// stand on that listing.
+    /// what the settlement knows of it ([`UnvouchedKind`]). The token, if there is one, is the call this
+    /// is the sweep of ([`in_call`](Self::in_call)), which may stand on its own listing.
     NoRoot(u32, Option<crate::containment::treewalk::WalkToken>),
     /// A `TreeWalk` walk found the root's exit begun, as the kernel's exit flag shows, and killed every
     /// member it found: the exit may have moved other children out of its reach, so the walk is no proof
@@ -1314,7 +1316,7 @@ impl KillReport {
         }
     }
 
-    /// This report, of a kill that knows whether the root does not run.
+    /// This report with [`root_ended`](Self::root_ended) set.
     pub(crate) fn root_ended(self, root_ended: bool) -> KillReport {
         KillReport { root_ended, ..self }
     }
@@ -1519,15 +1521,12 @@ impl TreeKilled {
     /// keeps them over a walk not made, for the retry's walk from that root.
     ///
     /// A gone root whose outcome names a call ([`TreeKillOutcome::in_call`]) is that call's sweep, and
-    /// it may stand on the call's own `SIGTERM` walks, which were a kill's walk before the root exited:
-    /// while their list stands ([`listed`](TreeState::listed)) and names every process this sweep's own walk
-    /// handled, and each held member is gone or killed by identity and waited for, the tree is vouched for,
-    /// `Killed`, and the answer `Ok`; a walk that found nothing is an empty listing. The list stands after
-    /// another kill that did not leave the root running, that ended members only of a root known to have
-    /// ended, and that read every process it met, each one in the list ([`listed_after`]). That other kill's own
-    /// answer stays an error: it listed nothing while the root ran. The limit is `kill_tree`'s: a process
-    /// forked after the listing that no walk meets is not seen. Over a list that does not stand, the answer is
-    /// the held members' own.
+    /// it may stand on the call's own `SIGTERM` walks: while their list stands
+    /// ([`listed`](TreeState::listed)) and names every process this sweep's own walk handled, and each held member
+    /// is gone or killed by identity and waited for, the tree is vouched for, `Killed`, and the answer `Ok`; a
+    /// walk that found nothing is an empty listing. Another kill keeps or drops the list by the rules on
+    /// [`listed_after`]. The limit is `kill_tree`'s: a process forked after the listing that no walk meets is not
+    /// seen. Over a list that does not stand, the answer is the held members' own.
     ///
     /// Over a tree whose walk met a process it could not read
     /// ([`ProcessUnread`](UnvouchedKind::ProcessUnread)) no kill that ran answers `Ok`: one that left nothing

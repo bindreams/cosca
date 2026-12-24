@@ -461,7 +461,9 @@ impl Child {
     /// fails, it cannot be looked for in that call, and a later one can succeed. The tree stays killed, and each such
     /// call is an [`Error::Unassessable`] saying that the member's exit was not seen and which of the two holds, with no
     /// `warn`. A call that comes while another thread's kill of the tree runs waits for that kill to settle; one that
-    /// failed leaves the tree to this call.
+    /// failed leaves the tree to this call. On the `TreeWalk` mechanism it also waits for the sends of another
+    /// thread's [`terminate_tree`](Child::terminate_tree) or
+    /// [`graceful_shutdown_tree`](Child::graceful_shutdown_tree), not for what they signalled to exit.
     ///
     /// On the `TreeWalk` mechanism `Ok` says nothing of a process the walk does not reach
     /// ([`Containment::TreeWalk`] lists them), unless the handle holds it from an earlier walk.
@@ -633,7 +635,8 @@ impl Child {
     ///
     /// **The kill is always sent.** `Duration::ZERO` sends it and looks once at each member, the root and the drain.
     /// The timeout does not cut the send, so the call can outlast it. That includes waiting for a kill of this tree
-    /// that another call is sending: that kill may fail and leave the send to this call.
+    /// that another call is sending: that kill may fail and leave the send to this call. On the `TreeWalk` mechanism
+    /// it includes another call's cooperative stop of the tree, while that sends.
     ///
     /// **`Ok` promises what `kill_tree`'s `Ok` does.**
     ///
@@ -921,7 +924,9 @@ impl Child {
     /// reparented at its exit, so the walk says nothing of the tree. A walk that finds members signals
     /// them and is `Ok`, but the handle does not take them for the whole tree. The handle holds the
     /// members the walk reached, and a later [`kill_tree`](Child::kill_tree) or the drop kills them by
-    /// identity.
+    /// identity. On Unix a tree this handle already killed is sent nothing, and the call is `Ok`, whether or not
+    /// its root has exited; a call that comes while another thread's kill of the tree runs waits for that kill to
+    /// settle first.
     ///
     /// See [`terminate_tree_timeout`](Child::terminate_tree_timeout) to bound the waits.
     ///

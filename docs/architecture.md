@@ -138,7 +138,7 @@ What a child's cooperative stop sends is an action it stores, not a rule inside 
   `graceful_shutdown_tree_timeout`: the untimed call's code with a deadline, the kill always sent, `TimedOut` at
   expiry, and nothing kept by the handle. `Child::kill_tree_timeout` is `kill_tree` with that `Deadline` on its
   sweep's wait (`Swept::wait`). The send before it is not cut, including the wait for another call's kill of the
-  tree (`TreeKilled::claim`).
+  tree, or for a tree walk's stop while it sends (`TreeKilled::claim`).
 - **The proxy is a role, with one contract.** The console-event proxy is the host program, or the
   `cosca-ctrl-proxy` executable, started with the environment variable `__COSCA_HELPER=ctrl-proxy`. The
   variable, never the program's arguments, says a process is a helper: `cosca::init_helpers()`, first in

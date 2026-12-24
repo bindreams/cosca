@@ -238,11 +238,10 @@ struct TreeSends {
 /// What the last prepared send of a call on the tree did, for the call to go on from.
 pub(crate) enum TreeRecord {
     /// A send to the tree was made, whoever it reached, or found nothing to send: the grace, the sweep and
-    /// the reap follow. `earlier` names what the sweep's error says was sent before it. What the send's walk
-    /// listed is the tree's to remember, not the record's. `outcome` is how the send went: `Sent`, or
-    /// `Unknown`, or `NotSent` when the call goes on though nothing went out (the send reached no process:
-    /// an empty group or leaf, every member gone or refusing it; the root had exited; the tree was already
-    /// killed; or its freeze fell short after an earlier send of the call went out).
+    /// the reap follow. `earlier` names what the sweep's error says was sent before it. `outcome` is how the
+    /// send went: `Sent`, or `Unknown`, or `NotSent` when the call goes on though nothing went out (the send
+    /// reached no process: an empty group or leaf, every member gone or refusing it; the root had exited; the tree
+    /// was already killed; or its freeze fell short after an earlier send of the call went out).
     Sent {
         earlier: Option<String>,
         outcome: SendOutcome,

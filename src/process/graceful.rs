@@ -319,6 +319,7 @@ impl Process {
         };
         let tree = Tree::contained(Mechanism::Walk(Walker::new(self.id, Arc::clone(kernel))));
         let walks = WalkToken::new();
+        // Held with no claim: the tree is made after its walk, and no other thread has it.
         tree.hold_walked(sighting, Some(&walks));
         Ok(Settling {
             tree,

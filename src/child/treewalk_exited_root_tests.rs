@@ -387,9 +387,9 @@ fn a_retry_kills_a_member_whose_kill_an_earlier_call_was_refused_once() {
     child.wait().expect("reap the root");
 }
 
-/// The timed call keeps the walk's token as the untimed one does: the root ends on the `SIGTERM`, the sweep kills
-/// the members the call's own walk found by identity and waits for them within the timeout, and the call answers the
-/// root's real status once they are gone. The drop afterwards has nothing to warn of.
+/// The timed call stands on its own `SIGTERM` walk as the untimed one does: the root ends on the `SIGTERM`, the
+/// sweep kills the members the call's own walk found by identity and waits for them within the timeout, and the
+/// call answers the root's real status once they are gone. The drop afterwards has nothing to warn of.
 ///
 /// Mutants: the timed call runs its stop as a bare signal that keeps no walk (the call answers `Unassessable`); the
 /// held members are not waited for with the deadline's time left (the call answers `TimedOut`).

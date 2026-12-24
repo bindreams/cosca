@@ -439,26 +439,21 @@ impl Child {
     /// still running by their identities and waits for them, and the call returns the root's real
     /// status when every one is gone or killed. A root with no descendants is an empty listing. The
     /// limit is [`kill_tree`](Child::kill_tree)'s: a process forked after the listing, here the
-    /// `SIGTERM` walk, is not seen. Where a kill does meet one under a root whose exit has begun, this call's
-    /// own sweep or a [`kill_tree`](Child::kill_tree) from another thread, this call is
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable): what else was forked since the listing may
-    /// still run. A [`kill_tree`](Child::kill_tree) from another thread after the root's
-    /// exit ends the members before the grace is over, and is itself
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable): it listed nothing while the root ran. This
-    /// call did, and its answer is the tree's: the root's status once every member is gone. One that ends members
-    /// while the root may still run makes this call
-    /// [`Error::Unassessable`](crate::error::Error::Unassessable) too: that root may start others. After a walk that
-    /// met a process it could not read, the members are still killed by identity, but the call is never `Ok`:
-    /// it is the sweep's own error, or [`Error::Unassessable`](crate::error::Error::Unassessable) when the
-    /// sweep left nothing else, with the `SIGTERM`'s error naming that process below it. A root already
-    /// exited before the call sends nothing and answers as `kill_tree` does. A root that outlives the grace is
-    /// walked and killed as usual, and the members reparented meanwhile are killed by identity too. A sweep
-    /// whose walk cannot be made (the process table cannot be read) kills nothing of its own, the root
-    /// included: the call is that walk's error. While the handle sees the root running, the members the
-    /// `SIGTERM` walk listed, and any other it holds, are kept for the retry (a later `kill_tree`, or
-    /// the drop), whose walk from the root reaches them and what they forked since, or whose kill by
-    /// identity reaches the ones reparented meanwhile. Once the handle sees the root exited no walk
-    /// reaches anything: the call kills them by identity and waits for them.
+    /// `SIGTERM` walk, is not seen. The call is [`Error::Unassessable`](crate::error::Error::Unassessable) if its
+    /// sweep, or a [`kill_tree`](Child::kill_tree) from another thread, meets such a process under a root whose
+    /// exit has begun, or if that `kill_tree` ends members while the root may still run: others may be running. A
+    /// `kill_tree` after the root's exit is itself `Unassessable`, having listed nothing while the root ran, but
+    /// does not change this call's answer. After a walk that met a process it could not read, the members are
+    /// still killed by identity, but the call is never `Ok`: it is the sweep's own error, or
+    /// [`Error::Unassessable`](crate::error::Error::Unassessable) when the sweep left nothing else, with the
+    /// `SIGTERM`'s error naming that process below it. A root already exited before the call sends nothing and
+    /// answers as `kill_tree` does. A root that outlives the grace is walked and killed as usual, and the members
+    /// reparented meanwhile are killed by identity too. A sweep whose walk cannot be made (the process table
+    /// cannot be read) kills nothing of its own, the root included: the call is that walk's error. While the
+    /// handle sees the root running, the members the `SIGTERM` walk listed, and any other it holds, are kept for
+    /// the retry (a later `kill_tree`, or the drop), whose walk from the root reaches them and what they forked
+    /// since, or whose kill by identity reaches the ones reparented meanwhile. Once the handle sees the root
+    /// exited no walk reaches anything: the call kills them by identity and waits for them.
     ///
     /// **macOS, a root the handle cannot vouch for** is signalled as for
     /// [`terminate_tree`](Child::terminate_tree) and swept as for [`kill_tree`](Child::kill_tree). A

@@ -1635,8 +1635,8 @@ fn a_listing_with_a_process_unread_unvouches_the_tree_for_good() {
     }
 }
 
-/// A `SIGTERM` walk that overlaps a kill of the tree may record what it met before or after the kill
-/// settles: the state is the same.
+/// A process unread leaves one state, whether it is recorded before a kill of the tree settles or after. After it,
+/// only a listing of the members that a `WM_CLOSE` asks records one: no `SIGTERM` walk is made on a killed tree.
 ///
 /// Mutant: the settlement of a complete walk writes `Killed` over a process unread.
 #[skuld::test]
@@ -1651,7 +1651,7 @@ fn a_listing_with_a_process_unread_leaves_one_state_before_or_after_a_kill_settl
         let answer = killed.settle(Some(&walker()), TreeKillOutcome::Ran(Ok(()))).answer;
         assert_eq!(answer.is_err(), held_first, "{answer:?}");
         if !held_first {
-            killed.hold(unread_listing(), None);
+            killed.record_process_unread();
         }
         standing(&killed)
     });
@@ -2706,7 +2706,7 @@ fn a_gone_root_over_the_calls_own_member_beside_another_kind_is_not_vouched() {
 }
 
 /// A `kill_tree` from another thread that settles as `report` while a graceful shutdown waits. The root's own
-/// kill through its handle failed as `root_left`. An error: it cannot vouch for the tree.
+/// kill through its handle failed as `root_left`. Returns the kill's error, and panics if it answered `Ok`.
 fn another_kill_settles(
     killed: &super::TreeKilled,
     mechanism: &crate::containment::mechanism::Mechanism,
@@ -3349,65 +3349,37 @@ fn a_walk_on_an_unvouched_tree_holds_its_members_and_keeps_the_kind() {
     crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
 }
 
-/// A walk that finds live members on a killed tree has seen it run on: the tree is not killed
-/// (`is_set`) while it holds them, and only the call's own complete walk, through its sweep, vouches
-/// for it again. A walk from a root whose exit had begun, or a `terminate_tree` with no sweep token, held
-/// its members to be killed by identity, but its sweep answers `Unassessable`, never `Ok`.
+/// A graceful shutdown whose `SIGTERM` walk comes after a kill that could not vouch for the tree does not vouch for
+/// it either, though it lists the tree whole: what the kill did not see is not in that list.
 ///
-/// Mutants: a killed tree stays killed under held members; an incomplete walk or a tokenless hold
-/// vouches over a killed tree.
+/// Mutant: a list joins a tree that a kill left unvouched.
 #[skuld::test]
-fn a_walk_that_finds_members_on_a_killed_tree_unvouches_it_until_its_own_complete_walk_vouches() {
+fn a_calls_walk_after_a_kill_left_the_tree_unvouched_does_not_vouch_for_it() {
     use super::{TreeKillOutcome, TreeKilled, UnvouchedKind};
-    use crate::containment::treewalk::WalkToken;
-    // (complete walk, sweep token handed back to the call, the sweep vouches)
-    for (label, complete, with_call, vouches) in [
-        ("complete walk with its token", true, true, true),
-        ("incomplete walk", false, true, false),
-        ("terminate_tree, no sweep token", true, false, false),
-    ] {
-        let (blocker, stdin) = crate::test_child::held_uncontained_blocker(false);
-        let id = blocker.id().expect(crate::test_child::IDENTITY_READ);
+    let mut wrong = Vec::new();
+    for kind in [UnvouchedKind::ExitUnread, UnvouchedKind::HeldMembersGone] {
+        let (member, stdin, id) = crate::test_child::over_fake::live_member();
         let killed = TreeKilled::default();
-        killed
-            .settle(Some(&walker()), TreeKillOutcome::Ran(Ok(())))
-            .answer
-            .expect("a complete kill");
-        assert!(killed.is_set(), "{label}");
-        let call = WalkToken::new();
-
-        let listing = if complete {
-            whole_listing(vec![id])
+        let outcome = if kind == UnvouchedKind::ExitUnread {
+            TreeKillOutcome::ExitUnread(unnamed_left())
         } else {
-            listing_of_an_exiting_root(vec![id])
+            killed.hold(whole_listing(vec![id]), None);
+            TreeKillOutcome::NoRoot(ROOT_PID, None)
         };
-        killed.hold(listing, with_call.then_some(&call));
+        another_kill_settles(&killed, &walker(), outcome, None);
+        assert_eq!(standing(&killed), Standing::Unvouched(kind));
+        let call = crate::containment::treewalk::WalkToken::new();
 
-        assert_eq!(standing(&killed), Standing::Left(vec![id.pid()]), "{label}");
-        assert!(!killed.is_set(), "{label}: a tree seen running on is not killed");
-        let settled = killed.settle(
-            Some(&walker()),
-            TreeKillOutcome::NoRoot(ROOT_PID, with_call.then_some(call)),
-        );
-        assert_eq!(settled.answer.is_ok(), vouches, "{label}: {:?}", settled.answer);
-        assert_eq!(
-            settled.killed_again,
-            vec![id],
-            "{label}: the held member was killed by identity"
-        );
-        assert_eq!(killed.is_set(), vouches, "{label}");
-        assert_eq!(
-            standing(&killed),
-            if vouches {
-                Standing::Killed
-            } else {
-                Standing::Unvouched(UnvouchedKind::HeldMembersGone)
-            },
-            "{label}"
-        );
+        killed.hold(whole_listing(Vec::new()), Some(&call));
+        let swept = swept_by(&killed, &call).answer;
+
         drop(stdin);
-        crate::test_child::assert_killed("the held member", blocker.wait().expect("reap the member"));
+        member.wait().expect("reap the member");
+        if !matches!(swept, Err(crate::error::Error::Unassessable { .. })) || killed.is_set() {
+            wrong.push((kind, swept));
+        }
     }
+    assert!(wrong.is_empty(), "each is `Unassessable`: {wrong:?}");
 }
 
 /// The kind of an unvouched tree survives a held member whose kill by identity is refused and that then

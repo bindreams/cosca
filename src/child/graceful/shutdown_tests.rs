@@ -737,9 +737,9 @@ fn a_tree_shutdown_whose_sweep_did_not_reach_the_root_answers_by_one_look_at_it(
 }
 
 /// A tree shutdown after a send-only kill that reached the root reaps the root: the send recorded it, so the call
-/// does not answer that the kill missed it.
+/// does not answer that the kill missed it. On Unix it makes no `SIGTERM` walk of the killed tree.
 ///
-/// Mutant: the send-only kill drops the mechanism's word that it reached the root.
+/// Mutants: the send-only kill drops the mechanism's word that it reached the root; a killed tree is walked.
 #[skuld::test]
 fn a_tree_shutdown_after_a_send_only_kill_that_reached_the_root_reaps_it() {
     use crate::containment::fake::FakeContains;
@@ -759,9 +759,14 @@ fn a_tree_shutdown_after_a_send_only_kill_that_reached_the_root_reaps_it() {
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
 
         assert_eq!(status, std::process::ExitStatus::default(), "{kind:?}");
+        let sent: &[&str] = if cfg!(unix) && kind == Containment::TreeWalk {
+            &["kill"]
+        } else {
+            &["kill", "terminate"]
+        };
         assert_eq!(
             *sends.lock().unwrap(),
-            ["kill", "terminate"],
+            sent,
             "{kind:?}: the shutdown sent no second kill"
         );
     }
