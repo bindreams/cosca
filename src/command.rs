@@ -774,8 +774,8 @@ impl Command {
     /// action's last prepared send went out, in which case a `graceful_shutdown_tree` goes on to its
     /// grace and sweep and keeps the error as its cooperative error. When the last prepared send met a
     /// cgroup tree's freeze that fell short, and none went out (see `stop::send_signal`), a
-    /// `graceful_shutdown_tree` goes straight to its sweep, which kills the tree. A timed shutdown goes on to
-    /// its kill after the deadline's `TimedOut` too; see
+    /// `graceful_shutdown_tree` goes straight to its sweep, which kills the tree. A timed shutdown whose timeout
+    /// has cut one of the action's waits goes on to its kill whatever the action answers; see
     /// [`graceful_shutdown_timeout`](crate::Child::graceful_shutdown_timeout).
     ///
     /// An action that answers `Ok`, or an error of its own, in place of a prepared function's error is the

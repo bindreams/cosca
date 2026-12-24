@@ -307,11 +307,19 @@ fn action_refused() -> Error {
     }
 }
 
+/// `e` as the `source` of an error of the action's own, as `Command::graceful_stop`'s doc allows.
+fn rewrapped(e: Error) -> Error {
+    Error::Containment {
+        detail: "the action's own error".into(),
+        source: Some(std::sync::Arc::new(e)),
+    }
+}
+
 /// A stop action whose `wait_exit` the call's deadline cut goes on to the kill, as a grace that is over does: the
 /// call reaps the root and answers its status. The deadline is 10 s ahead when the action runs, on a frozen clock,
 /// and the wait reaches it only through its own block (the hook moves the clock on by what the block is armed for),
-/// so only the wait's own record says the deadline cut it. Any other error of the action ends the call as it does
-/// without a timeout: that error, nothing killed.
+/// so only the wait's own record says the deadline cut it. With no cut wait, an error of the action ends the call as
+/// it does without a timeout: that error, nothing killed.
 ///
 /// Mutants: the deadline is read before the action runs; `exit_answer` does not record the cut; the recorded
 /// `TimedOut` ends the call; any error of the action goes on to the kill.
@@ -392,14 +400,13 @@ fn a_lone_shutdown_ends_with_an_action_timeout_the_deadline_did_not_cut() {
     assert_eq!(root.signal_calls(), [], "nothing was killed");
 }
 
-/// The record is the rule: once the deadline has cut one of the action's waits, any `TimedOut` the action answers
-/// goes on to the kill, one of the action's own making included. The action swallows a `wait_exit` the deadline cut
-/// and then answers a `TimedOut` of its own: the call goes on to the kill and answers the root's status.
+/// Once the deadline has cut one of the action's waits, an error that only wraps the cut's `TimedOut` goes on to the
+/// kill too, as does one of the action's own that drops the cut.
 ///
-/// Mutant: `ran_into_deadline` ignores the record for an error the target did not make (the call ends with the
-/// action's error, nothing killed).
+/// Mutants: `after_root_stop` asks for a `TimedOut` besides the record, as the error itself or anywhere in its source
+/// chain (the call ends with the action's error, nothing killed).
 #[skuld::test]
-fn a_lone_shutdown_goes_on_to_the_kill_after_an_own_timeout_that_follows_a_wait_the_deadline_cut() {
+fn a_lone_shutdown_goes_on_to_the_kill_after_any_error_that_follows_a_wait_the_deadline_cut() {
     use crate::wait::block_probe::on_each_block;
     use crate::wait::test_clock::{advance, FrozenClockGuard};
 
@@ -409,25 +416,27 @@ fn a_lone_shutdown_goes_on_to_the_kill_after_an_own_timeout_that_follows_a_wait_
             advance(armed);
         }
     });
-    let root = root_looking([Answer::Running, Answer::Running, Answer::Running, Answer::Running])
-        .signals([Ok(Sent::Delivered)])
-        .reaps([exited()]);
-    let mut child = child_over(&root);
-    child.stop = crate::stop::StopAction::sync(|target| {
-        let cut = target.wait_exit(Duration::from_secs(3600));
-        assert!(
-            matches!(cut, Err(Error::TimedOut { .. })),
-            "the deadline cut the wait: {cut:?}"
-        );
-        Err(action_timed_out())
-    });
+    let answers: [fn(Error) -> Error; 2] = [rewrapped, |_cut| action_refused()];
+    for answer in answers {
+        let root = root_looking([Answer::Running, Answer::Running, Answer::Running, Answer::Running])
+            .signals([Ok(Sent::Delivered)])
+            .reaps([exited()]);
+        let mut child = child_over(&root);
+        child.stop = crate::stop::StopAction::sync(move |target| {
+            let cut = target
+                .wait_exit(Duration::from_secs(3600))
+                .expect_err("the deadline cut the wait");
+            assert!(matches!(cut, Error::TimedOut { .. }), "{cut:?}");
+            Err(answer(cut))
+        });
 
-    let status = child
-        .graceful_shutdown_timeout(Duration::ZERO, Duration::from_secs(10))
-        .expect("the deadline cut a wait of the action, so its next TimedOut went on to the kill");
+        let status = child
+            .graceful_shutdown_timeout(Duration::ZERO, Duration::from_secs(10))
+            .expect("the deadline cut a wait of the action, so its error went on to the kill");
 
-    assert_eq!(status, std::process::ExitStatus::default());
-    assert_eq!(root.signal_calls(), [Sig::Kill], "the kill went out");
+        assert_eq!(status, std::process::ExitStatus::default());
+        assert_eq!(root.signal_calls(), [Sig::Kill], "the kill went out");
+    }
 }
 
 /// A tree shutdown whose timeout has passed when its grace would start still sends the sweep: the member the kill
@@ -603,12 +612,14 @@ fn a_timed_tree_shutdown_with_time_left_waits_for_the_members_and_answers_the_ro
     _ = member.wait();
 }
 
-/// The tree twin of the lone row: an action of a tree shutdown whose `wait_exit` the call's deadline cut, and that
-/// sent nothing, goes on to the sweep, as a grace that is over does. Any other error of such an action ends the
-/// call with that error and no sweep.
+/// The tree twin of the lone row: an action of a tree shutdown whose `wait_exit` the call's deadline cut, that sent
+/// nothing and that answers an error of its own, wrapping the cut or dropping it, goes on to the sweep, as a grace
+/// that is over does. With no cut wait, the error of an action that sent nothing ends the call with that error and no
+/// sweep.
 ///
 /// Mutants: the deadline is read before the action runs; `exit_answer` does not record the cut; the recorded
-/// `TimedOut` ends the call; any error of the action goes on to the sweep.
+/// cut ends the call; `after_tree_stop` asks for a `TimedOut` besides the record, as the error itself or anywhere in
+/// its source chain; any error of the action goes on to the sweep.
 #[skuld::test]
 fn a_tree_shutdown_goes_on_to_the_sweep_after_an_action_whose_wait_the_deadline_cut_and_ends_after_any_other_error() {
     use crate::containment::fake::FakeContains;
@@ -623,17 +634,22 @@ fn a_tree_shutdown_goes_on_to_the_sweep_after_an_action_whose_wait_the_deadline_
             advance(armed);
         }
     });
-    let (fake, sends) = FakeContains::new(Containment::Session, false);
-    let root = root_looking([Answer::Running, Answer::Running, Answer::Running, Answer::Exited]).reaps([exited()]);
-    let mut child = child_with(&root, fake);
-    child.stop = crate::stop::StopAction::sync(|target| target.wait_exit(Duration::from_secs(3600)).map(|_| ()));
+    let answers: [fn(Error) -> Error; 2] = [rewrapped, |_cut| action_refused()];
+    for answer in answers {
+        let (fake, sends) = FakeContains::new(Containment::Session, false);
+        let root = root_looking([Answer::Running, Answer::Running, Answer::Running, Answer::Exited]).reaps([exited()]);
+        let mut child = child_with(&root, fake);
+        child.stop = crate::stop::StopAction::sync(move |target| {
+            target.wait_exit(Duration::from_secs(3600)).map(|_| ()).map_err(answer)
+        });
 
-    let status = child
-        .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::from_secs(10))
-        .expect("the deadline cut the action's wait, and the sweep followed");
+        let status = child
+            .graceful_shutdown_tree_timeout(Duration::ZERO, Duration::from_secs(10))
+            .expect("the deadline cut the action's wait, and the sweep followed");
 
-    assert_eq!(status, std::process::ExitStatus::default());
-    assert!(sends.lock().unwrap().contains(&"kill"), "the sweep was sent");
+        assert_eq!(status, std::process::ExitStatus::default());
+        assert!(sends.lock().unwrap().contains(&"kill"), "the sweep was sent");
+    }
 
     let (fake, sends) = FakeContains::new(Containment::Session, false);
     let root = root_looking([]);
