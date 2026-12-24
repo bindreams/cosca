@@ -1,8 +1,7 @@
 //! The steps cosca runs in a POSIX child between `fork` and `exec`.
 //!
-//! Each module that needs a step adds it here. The steps run once the core has reset the child's signals
-//! (`fork_exec`, "Before the steps"), which on macOS follows the move of the status channel (`fork_spawn`'s
-//! `MoveStep`), so a `dup2` may replace the gate. They run in a fixed order, whatever order they were added in:
+//! Each module that needs a step adds it here. The steps run after the core has reset the child's signals
+//! (`fork_exec`, "Before the steps"), in a fixed order, whatever order they were added in:
 //!
 //! 1. the `dup2`s of stdio (0 to 2);
 //! 2. enter the child's directory (`child::spawn::enter_in_child`);
@@ -208,7 +207,7 @@ impl InChild {
         )
     }
 
-    /// [`run`](Self::run), without the reporter where no step reports.
+    /// Every step, in the module's order. The reporter is Linux's: no step reports elsewhere.
     fn steps(&mut self, #[cfg(target_os = "linux")] reporter: Reporter) -> Result<(), StepError> {
         if let Some(plan) = &mut self.stdio {
             plan.apply().map_err(|error| Step::Stdio.failed(error))?;

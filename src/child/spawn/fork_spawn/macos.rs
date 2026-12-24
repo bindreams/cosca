@@ -115,11 +115,10 @@ fn refused_error(errno: i32) -> Error {
 }
 
 /// The child's first step: it reads its own unique id and sends it over the gate, then moves its status channel and
-/// sends the new read end with one more byte. The id goes first, so the parent has it whichever later call fails, or
-/// signal ends the child once its signals are reset. Nothing may exec before this step: until the id has come, the
-/// parent tells the child from a stranger with its pid by the id of the process that forked it, which an exec takes
-/// again. Owns the child's end of the gate, which is close-on-exec: no later step uses its number, so the fd map may
-/// take it.
+/// sends the new read end with one more byte. The id goes first, so the parent has it even if a later call fails or,
+/// after the reset, a signal ends the child. Nothing may exec before this step: until the id has come, the parent
+/// tells the child from a stranger with its pid by the id of the process that forked it, which an exec takes again.
+/// Owns the child's end of the gate, which is close-on-exec: no later step uses its number, so the fd map may take it.
 pub(crate) struct MoveStep {
     gate: OwnedFd,
 }
@@ -396,8 +395,7 @@ pub(super) fn ended(pid: u32, progress: io::Result<Progress>) -> Error {
 /// What failed for a child whose moved channel turned unreadable ([`Execed::Garbled`]).
 pub(super) const GARBLED: &str = "reading the child's moved status channel";
 
-/// The kind of the failure record of a failed `step`, one for all of them. [`MoveStep`] is not among them: each of
-/// its calls has a kind of its own ([`StartCall::kind`]).
+/// The kind of the failure record of a failed `step`, the same for every step.
 pub(super) fn step_kind(_step: Step) -> u8 {
     KIND_STEP
 }

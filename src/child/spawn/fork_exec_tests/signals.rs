@@ -24,7 +24,7 @@ static CAUGHT: AtomicI32 = AtomicI32::new(-1);
 /// This process's handler: the pid of the process it runs in, to [`CAUGHT`], so that a run of it in a
 /// child shows in the pipe apart from a run in this process.
 extern "C" fn write_own_pid(_: libc::c_int) {
-    // SAFETY: `getpid`, which glibc has not cached since 2.25, and a `write` of a local, both async-signal-safe.
+    // SAFETY: `getpid`, uncached (so right in a raw-cloned child), and a `write` of a local, both async-signal-safe.
     unsafe {
         let pid = libc::getpid();
         libc::write(CAUGHT.load(Ordering::Relaxed), (&raw const pid).cast(), 4);

@@ -11,9 +11,7 @@ mod public;
 #[cfg(unix)]
 pub use public::Signal;
 
-/// The signals whose default action neither terminates nor stops: ignore, or continue (`SIGCONT`). Both kernels
-/// discard a pending one, `SIGCONT` included, when its action is set to `SIG_DFL`, and keep a blocked one pending
-/// across an exec.
+/// The signals whose default action neither terminates nor stops: ignore, or continue (`SIGCONT`).
 #[cfg(unix)]
 pub(crate) const NOT_TERMINATING: &[libc::c_int] = &[
     libc::SIGCHLD,
