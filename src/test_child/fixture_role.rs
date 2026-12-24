@@ -69,6 +69,10 @@ static ROLES: &[&FixtureRole] = &[
     &crate::child::spawn::fork_exec::signal_tests::platform::BESIDE_MAIN,
     #[cfg(target_os = "macos")]
     &crate::child::spawn::fork_exec::signal_tests::platform::ON_MAIN,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::STORM,
+    #[cfg(target_os = "macos")]
+    &crate::child::spawn::fork_exec::signal_tests::platform::NO_THREADS,
     #[cfg(windows)]
     &super::wm_close_gui::ROLE,
     #[cfg(windows)]

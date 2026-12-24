@@ -42,10 +42,15 @@ pub(crate) fn catch(signal: libc::c_int) -> std::io::PipeReader {
 
 /// Sets `signal`'s action in this process to `handler` (a function, `SIG_DFL` or `SIG_IGN`), by libc.
 pub(crate) fn set_action(signal: libc::c_int, handler: libc::sighandler_t) {
+    set_action_with(signal, handler, libc::SA_RESTART);
+}
+
+/// [`set_action`] with the flags `flags`.
+fn set_action_with(signal: libc::c_int, handler: libc::sighandler_t, flags: libc::c_int) {
     // SAFETY: an all-zero `sigaction` is valid.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handler;
-    action.sa_flags = libc::SA_RESTART;
+    action.sa_flags = flags;
     // SAFETY: `action` is valid for the call.
     let set = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
     assert_eq!(set, 0, "sigaction({signal}): {}", std::io::Error::last_os_error());
