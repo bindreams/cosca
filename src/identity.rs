@@ -710,7 +710,7 @@ impl ProcessId {
 pub(crate) use backend::peb::{read_peb as windows_read_peb, PebField, StartupRead};
 #[cfg(windows)]
 pub(crate) use backend::{
-    exit_look as windows_exit_look, granted_access as windows_granted_access,
+    exit_look as windows_exit_look, handle_rights as windows_handle_rights,
     open_dropping_refused as windows_open_dropping_refused, terminate_held as windows_terminate_held, Look, Opened,
     Termination,
 };

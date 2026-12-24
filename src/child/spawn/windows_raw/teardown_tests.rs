@@ -3,8 +3,8 @@
 //! spawn's ([`tear_down_failed_spawn`]) and the drop's ([`OwnedChild::tear_down`]).
 //!
 //! A "UAC handle" is one a UAC elevation returned, opened without `PROCESS_TERMINATE`, so its
-//! `TerminateProcess` is denied. A `CreateProcess` handle is never refused and never fails a wait,
-//! so a row where "a fake answers" needs an answer no real handle gives.
+//! `TerminateProcess` is denied. A handle with every right, as `CreateProcess` returns, is never refused
+//! and never fails a wait, so a row where "a fake answers" needs an answer no real handle gives.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
@@ -537,11 +537,11 @@ fn a_uac_child_lends_the_handle_its_launch_returned() {
 
 // What each handle kind allows: the contract of a kill's refusal and of a failed wait =====
 
-/// Each kind of Windows handle states what its kill may be refused for, from how its constructor
-/// built it: a `CreateProcess` handle holds `PROCESS_TERMINATE`, so never; a UAC elevation's handle
-/// from the access it was granted. Each holds `SYNCHRONIZE`, so none says its wait may fail.
+/// Each kind of Windows handle states what its kill may be refused for from the access it was granted:
+/// nothing with `PROCESS_TERMINATE`, want of permission without it. Each holds `SYNCHRONIZE`, so none
+/// says its wait may fail.
 ///
-/// Mutants: `for_uac` takes the handle for a `CreateProcess` one, or a granted right for a missing one;
+/// Mutants: a constructor takes its handle to hold every right, or a granted right for a missing one;
 /// a UAC handle says its wait may fail.
 #[skuld::test]
 fn each_windows_handle_kind_states_what_its_kill_may_be_refused_for_and_that_its_wait_does_not_fail() {
@@ -555,6 +555,15 @@ fn each_windows_handle_kind_states_what_its_kill_may_be_refused_for_and_that_its
         KillRefusal::Never
     );
     assert_eq!(
+        kind(WindowsProcess::for_child(
+            HostKernel,
+            owner.without_terminate_right(),
+            owner.pid
+        )),
+        KillRefusal::Permission,
+        "a child's handle without PROCESS_TERMINATE"
+    );
+    assert_eq!(
         kind(uac_process(owner.duplicate(), owner.pid)),
         KillRefusal::Never,
         "a UAC handle granted PROCESS_TERMINATE"
@@ -566,7 +575,27 @@ fn each_windows_handle_kind_states_what_its_kill_may_be_refused_for_and_that_its
     );
 }
 
-/// A `CreateProcess` handle holds `PROCESS_TERMINATE`, so its kill is never refused: a refusal for
+/// A kill refused because the child's handle lacks `PROCESS_TERMINATE` is an error, and the child still runs.
+///
+/// Mutant: `for_child` takes its handle to hold every right, so the refusal reads as the child's exit.
+#[skuld::test]
+fn a_kill_refused_to_a_childs_handle_without_terminate_is_an_error_and_the_child_runs() {
+    use crate::os_process::child::PeekOutcome;
+    use crate::os_process::OsProcess as _;
+
+    let owner = Suspended::spawn();
+    let child = WindowsProcess::for_child(HostKernel, owner.without_terminate_right(), owner.pid);
+
+    let killed = child.signal(crate::signal::Sig::Kill);
+
+    let Err(crate::error::Error::Io(e)) = &killed else {
+        panic!("the refused kill of a running child is an error: {killed:?}");
+    };
+    assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32), "{e:?}");
+    assert!(matches!(child.peek(), Ok(PeekOutcome::Running)), "nothing killed it");
+}
+
+/// The kill of a `CreateProcess` handle that holds `PROCESS_TERMINATE` is never refused: a refusal for
 /// want of permission breaks the contract too. A fake answers the refusal.
 ///
 /// Mutant: `for_child` allows a refusal of permission.
@@ -937,13 +966,13 @@ fn teardown_of_an_exiting_unsignalled_child_reaps_it() {
     );
 }
 
-/// The kill delivered nothing (the exit was under way), so, as on every OS, a failed wait shows
-/// nothing of what became of the child: `Unknown`. One scripted
-/// answer, so a second wait would be the real one and fail the count.
+/// The kill found the exit under way, so a failed wait still reads `Killed`, as after a delivered kill. One
+/// scripted answer, so a second wait would be the real one and fail the count.
 ///
-/// Mutants: a failed wait is `Killed` whatever the kill did; the teardown skips its kill.
+/// Mutants: a kill that found the exit begun counts as one that reached nothing (`Unknown`); the teardown skips
+/// its kill.
 #[skuld::test]
-fn teardown_of_an_exiting_child_with_a_failed_wait_is_unknown() {
+fn teardown_of_an_exiting_child_with_a_failed_wait_is_killed() {
     let owner = Suspended::spawn();
     let kernel = Arc::new(refusing_the_next_terminate());
     let (handle, fake) = handle_over(&owner, Arc::clone(&kernel), |fake| fake.reaps([ReapAnswer::Err(KIND)]));
@@ -959,6 +988,6 @@ fn teardown_of_an_exiting_child_with_a_failed_wait_is_unknown() {
         kernel.all_rows_taken(),
         "the kill reached TerminateProcess to be refused"
     );
-    assert_eq!(torn.fate(), ChildFate::Unknown, "{torn:?}");
+    assert_eq!(torn.fate(), ChildFate::Killed, "{torn:?}");
     assert_eq!(fake.looks(), 1, "the teardown made the wait that failed");
 }

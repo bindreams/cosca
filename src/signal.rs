@@ -66,7 +66,8 @@ pub(crate) enum Sent {
     Delivered,
     /// Nothing was delivered: the process's exit has begun or finished and it is not reaped, so its pid still
     /// names it (macOS: a signal answered `ESRCH`, which begins before the process is a zombie, or `EPERM` with
-    /// `P_WEXIT` set; every platform: the refused kill of an elevation front found exited). A kill waits for its
+    /// `P_WEXIT` set; Windows: a `TerminateProcess` refused because the process is exiting or has exited, whose
+    /// handle still names it; every platform: the refused kill of an elevation front found exited). A kill waits for its
     /// exit as after a delivered one.
     Exited,
     /// Nothing was delivered because the child is gone: reaped, or its pid no longer names it; logged at

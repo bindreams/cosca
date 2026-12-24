@@ -790,7 +790,7 @@ pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId, signal: Sig) 
 }
 
 /// Terminate `id` through a handle opened by identity ([`open_by_identity`]). Already gone
-/// (unresolvable, or exiting when the call came) is success. Best-effort.
+/// (unresolvable), or exiting when the call came, is success. Best-effort.
 #[cfg(windows)]
 pub(crate) fn kill_by_identity(kernel: &dyn Kernel, id: ProcessId) -> KillOutcome {
     kill_opened(id, open_by_identity(kernel, id), Sig::Kill)
