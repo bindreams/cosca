@@ -7,7 +7,8 @@ use crate::error::SessionErrorKind;
 
 /// Every platform's form, on every host.
 ///
-/// Mutants: a field is renamed; a namespace is written as a string; an absent field is written as `null`.
+/// Mutants: a field is renamed; the two boot fields are swapped; the boot is not flattened; a namespace is written as a
+/// string; an absent field is written as `null`.
 #[skuld::test]
 fn each_platforms_session_has_its_stored_form() {
     let macos = Session {
@@ -27,20 +28,20 @@ fn each_platforms_session_has_its_stored_form() {
     let rows = [
         (
             linux_session(),
-            r#"{"v":4,"platform":"linux","boot":{"kernel":"36c39237-f06e-4e88-a74d-ea99d42b817c"},"pid_ns":4026531836,"time_ns":4026531834}"#,
+            r#"{"v":4,"platform":"linux","boot":"36c39237-f06e-4e88-a74d-ea99d42b817c","pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
             Session {
                 boot: Some(Boot::Mounted("6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51".into())),
                 ..linux_session()
             },
-            r#"{"v":4,"platform":"linux","boot":{"mounted":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51"},"pid_ns":4026531836,"time_ns":4026531834}"#,
+            r#"{"v":4,"platform":"linux","mounted_boot":"6edd7c2b-1b9f-4c1a-8a0e-0d3f7a2c9b51","pid_ns":4026531836,"time_ns":4026531834}"#,
         ),
         (
             macos,
-            r#"{"v":4,"platform":"macos","boot":{"kernel":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}}"#,
+            r#"{"v":4,"platform":"macos","boot":"8C4F2A51-3E0B-4D6A-9F27-6B1E0C5D7A93"}"#,
         ),
-        (windows, r#"{"v":4,"platform":"windows","boot":{"kernel":"17"}}"#),
+        (windows, r#"{"v":4,"platform":"windows","boot":"17"}"#),
     ];
     for (session, stored) in rows {
         assert_eq!(serde_json::to_string(&session).expect("serialize"), stored);
@@ -76,12 +77,34 @@ fn a_record_of_an_earlier_release_is_a_session_of_an_unknown_version() {
 
 /// What a later release may add decodes, so that the comparison refuses it by name.
 ///
-/// Mutants: an unknown platform, or an unknown field, is a decode error.
+/// Mutants: the boot is an enum inside one field, so a new kind of it is a decode error; a boot of an unknown kind is
+/// taken for the kernel's; an unknown platform, or an unknown field, is a decode error.
 #[skuld::test]
-fn an_unknown_platform_and_an_unknown_field_decode() {
-    let stored: Session = serde_json::from_str(r#"{"v":4,"platform":"freebsd","jail":7}"#).expect("decodes");
-    assert_eq!(
-        refused_kind(&stored, &linux_session()),
-        SessionErrorKind::ForeignPlatform
-    );
+fn what_a_later_release_adds_decodes_and_is_refused_by_name() {
+    let rows = [
+        (
+            r#"{"v":4,"platform":"freebsd","jail":7}"#,
+            SessionErrorKind::ForeignPlatform,
+        ),
+        (
+            r#"{"v":5,"platform":"linux","boot":{"container":"x"}}"#,
+            SessionErrorKind::UnknownVersion,
+        ),
+        (
+            r#"{"v":5,"platform":"linux","container_boot":"x"}"#,
+            SessionErrorKind::UnknownVersion,
+        ),
+        (
+            r#"{"v":4,"platform":"linux","container_boot":"x","pid_ns":4026531836}"#,
+            SessionErrorKind::Incomplete,
+        ),
+        (
+            r#"{"v":4,"platform":"linux","boot":17,"pid_ns":4026531836}"#,
+            SessionErrorKind::Incomplete,
+        ),
+    ];
+    for (json, kind) in rows {
+        let stored: Session = serde_json::from_str(json).expect(json);
+        assert_eq!(refused_kind(&stored, &linux_session()), kind, "{json}");
+    }
 }

@@ -115,7 +115,8 @@ pub enum SessionErrorKind {
     /// pid namespace. cosca always writes both, so the file was damaged, edited or written by another program.
     #[error("the stored session is incomplete")]
     Incomplete,
-    /// The ids were stored in another boot. A key of that boot can be another process's in this one.
+    /// The ids were stored in another boot. A key of that boot can be another process's in this one. A file shared
+    /// with another machine, a virtual one included, can name processes that still run there.
     #[error("stored in another boot")]
     ForeignBootSession,
     /// Linux: the boot ids differ, but at least one is not the kernel's own: a container runtime (systemd-nspawn,

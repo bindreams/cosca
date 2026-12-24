@@ -6,17 +6,18 @@ use crate::error::{Error, SessionErrorKind};
 /// The format of a [`Session`] and of the ids stored with it. A new kind of key, a new meaning of one, and a new
 /// field that decides whether an id is admitted each need another version: a reader ignores a field it does not
 /// know. 1 to 3 are taken by the older one-id records.
+///
+/// This release decodes the whole session before it compares the version, so every later format keeps `v` and
+/// `platform` and the JSON type of `pid_ns` and `time_ns`. What needs another type gets another name.
 pub(super) const SESSION_VERSION: u32 = 4;
 
-/// Which boot, and whose word that is.
+/// Which boot, and whose word that is. Each variant is a field of the stored session: a kind this build does not
+/// know reads as no boot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(rename_all = "kebab-case")
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) enum Boot {
     /// The kernel's own id: two that differ are two boots.
+    #[cfg_attr(feature = "serde", serde(rename = "boot"))]
     Kernel(String),
     /// Linux: the id in a file mounted over the kernel's, as systemd-nspawn and LXC do. It names one start of a
     /// container, so two that differ can be of one boot.
@@ -24,6 +25,7 @@ pub(super) enum Boot {
         not(target_os = "linux"),
         allow(dead_code, reason = "only the Linux backend builds it")
     )]
+    #[cfg_attr(feature = "serde", serde(rename = "mounted_boot"))]
     Mounted(String),
 }
 
@@ -71,7 +73,7 @@ pub struct Session {
     pub(super) version: u32,
     /// The writer's [`std::env::consts::OS`].
     pub(super) platform: String,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(feature = "serde", serde(flatten))]
     pub(super) boot: Option<Boot>,
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub(super) pid_ns: Option<u64>,
