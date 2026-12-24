@@ -448,14 +448,12 @@ fn pid1_uid() -> u32 {
 #[cfg(target_os = "linux")]
 #[skuld::test]
 fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
-    use crate::containment::cgroup::test_support::{block_on, fork_running};
     use crate::send_log::Capture;
 
     crate::log_capture::install();
-    let (gate_r, gate_w) = std::io::pipe().expect("pipe");
-    let gate_r_fd = std::os::fd::AsRawFd::as_raw_fd(&gate_r);
-    let child = fork_running(&[gate_r_fd], || block_on(gate_r_fd));
-    let id = ProcessId::of(child.pid()).found().expect("the live child resolves");
+    let mut child = StdChild::spawn(&mut member_command(0));
+    await_member_ready(&mut child);
+    let id = ProcessId::of(child.id()).found().expect("the live child resolves");
 
     for (errno, text) in [
         (
@@ -466,7 +464,7 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
         (rustix::io::Errno::MFILE, "pidfd_open: Too many open files"),
     ] {
         let mark = crate::log_capture::mark();
-        let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(child.pid(), Err(errno));
+        let kernel = FakeKernel::over(&HostKernel).on_pidfd_open(child.id(), Err(errno));
         let capture = Capture::start();
         let reached = super::resend_sigkill(
             &kernel,
@@ -486,7 +484,6 @@ fn a_member_whose_pidfd_cannot_be_opened_is_unassessable_and_nothing_is_sent() {
         assert_eq!(lines[0].0, log::Level::Warn);
         assert!(lines[0].1.contains(text), "{errno}: {lines:?}");
     }
-    drop(gate_w);
 }
 
 /// A pass reads each member through the kernel it is given. On the `/proc` path (below Linux 6.9)

@@ -6,7 +6,20 @@
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 
 use super::Job;
+use crate::containment::windows::{fault, JobHandle};
+use crate::containment::{Mechanism, Tree};
+use crate::error::Error;
 use crate::test_child::spawn_more_blocker;
+
+/// A `Job` over `handle`, which [`Job::assign`] did not make.
+fn job_over(handle: JobHandle) -> Job {
+    Job(Tree::contained(Mechanism::Job(handle)))
+}
+
+/// The Job Object of `job`.
+fn handle_of(job: &Job) -> &JobHandle {
+    job.0.job_for_test().expect("a Job is contained by its Job Object")
+}
 
 #[skuld::test]
 fn assign_then_kill_tree_terminates_the_process() {
@@ -64,7 +77,7 @@ fn the_wait_over_a_jobs_listed_members_blocks_on_a_running_member() {
     let raw = child.as_raw_handle();
     // SAFETY: `child` outlives this borrow.
     let job = Job::assign(unsafe { BorrowedHandle::borrow_raw(raw) }).expect("assign to job");
-    let (members, unobserved) = job.0.list_members(None);
+    let (members, unobserved) = handle_of(&job).list_members(None);
     assert!(members.contains(&id), "the member is listed: {members:?}");
     let stdin = Cell::new(child.stdin.take());
     let blocked = Rc::new(Cell::new(false));
@@ -80,7 +93,7 @@ fn the_wait_over_a_jobs_listed_members_blocks_on_a_running_member() {
         TreeKillOutcome::Ran(Ok(())),
         members,
         unobserved,
-        DrainEdge::Job(&job.0),
+        DrainEdge::Job(handle_of(&job)),
         &crate::identity::HostKernel,
     )
     .split();
@@ -128,7 +141,7 @@ fn disarm_clears_kill_on_job_close() {
     job.disarm().expect("disarm");
 
     assert_eq!(
-        crate::test_frozen::limit_flags(&job.0).0,
+        crate::test_frozen::limit_flags(handle_of(&job)).0,
         0,
         "disarm() must clear every limit flag, including KILL_ON_JOB_CLOSE"
     );
@@ -208,7 +221,7 @@ fn disarm_after_kill_tree_clears_kill_on_job_close() {
     job.kill_tree().expect("kill_tree");
     job.disarm().expect("disarm after kill_tree");
 
-    assert_eq!(crate::test_frozen::limit_flags(&job.0).0, 0);
+    assert_eq!(crate::test_frozen::limit_flags(handle_of(&job)).0, 0);
 }
 
 /// A `disarm` the OS refuses is the caller's error: the public `Job::disarm` returns it as
@@ -217,7 +230,7 @@ fn disarm_after_kill_tree_clears_kill_on_job_close() {
 /// Mutant: `Job::disarm` drops the error.
 #[skuld::test]
 fn a_refused_disarm_is_returned_as_an_io_error() {
-    let job = Job(crate::containment::windows::JobHandle::create_without_set_access_for_test(&[]));
+    let job = job_over(JobHandle::create_without_set_access_for_test(&[]));
 
     let err = job
         .disarm()
@@ -319,7 +332,7 @@ fn a_jobs_member_ids_are_an_error_when_the_job_cannot_be_listed() {
     // SAFETY: `child` outlives this borrow.
     let job = Job::assign(unsafe { BorrowedHandle::borrow_raw(raw) }).expect("assign to job");
     // A handle that may terminate the job and not query it: the OS refuses the listing.
-    let unlistable = job.0.duplicate_with_access_for_test(JOB_OBJECT_TERMINATE);
+    let unlistable = handle_of(&job).duplicate_with_access_for_test(JOB_OBJECT_TERMINATE);
 
     let error = unlistable.member_ids(child.id()).expect_err("the listing is refused");
 
@@ -328,4 +341,142 @@ fn a_jobs_member_ids_are_an_error_when_the_job_cannot_be_listed() {
             if detail.as_str() == "the members of the job could not be listed, so no member is asked"),
         "{error:?}"
     );
+}
+
+// A second kill of a job =====
+
+/// The answers of two `kill_tree`s of `job`, which is seen to drain between them. `failing` is dropped after the first.
+fn killed_twice<F>(job: &Job, failing: F) -> [Result<(), Error>; 2] {
+    let first = job.kill_tree();
+    drop(failing);
+    assert_eq!(
+        job.wait_tree().expect("the job can be waited for"),
+        crate::containment::TreeDrain::AllMembersExited
+    );
+    [first, job.kill_tree()]
+}
+
+/// A member the kill's listing could not name is the answer of the next `kill_tree` too, though the job drained.
+///
+/// Mutant: a second `kill_tree` answers by the job's list alone.
+#[skuld::test]
+fn a_member_the_listing_could_not_name_is_the_answer_of_a_second_kill_tree() {
+    let done =
+        crate::test_child::numbers::alone!(a_member_the_listing_could_not_name_is_the_answer_of_a_second_kill_tree);
+    let refused = crate::identity::windows_fixture::spawn_unkillable(&done);
+    let handle = JobHandle::create_empty_for_test();
+    handle
+        .assign_for_test(refused.handle().0)
+        .expect("assign the refusing member to the job");
+
+    let answers = killed_twice(&job_over(handle), ());
+
+    let expected = format!("pid {} was killed, but its exit cannot be observed", refused.pid());
+    for answer in answers {
+        assert!(
+            matches!(&answer, Err(Error::Unassessable { detail, .. }) if *detail == expected),
+            "{answer:?}"
+        );
+    }
+}
+
+/// A listing that failed before the kill is the answer of the next `kill_tree` too, with its cause.
+///
+/// Mutant: a second `kill_tree` answers by the job's list alone.
+#[skuld::test]
+fn a_listing_that_failed_is_the_answer_of_a_second_kill_tree() {
+    use windows::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+
+    let job = job_over(JobHandle::create_empty_for_test());
+    let failing = fault::force_job_pid_lists_then_failure([], ERROR_NOT_ENOUGH_MEMORY.0);
+
+    let answers = killed_twice(&job, failing);
+
+    for answer in answers {
+        let Err(error @ Error::Unassessable { detail, .. }) = &answer else {
+            panic!("{answer:?}");
+        };
+        assert!(detail.contains("could not be listed before the kill"), "{error:?}");
+        assert_eq!(
+            crate::error::first_os_code(error),
+            Some(ERROR_NOT_ENOUGH_MEMORY.0 as i32),
+            "{error:?}"
+        );
+    }
+}
+
+/// Whether `call` reaches `TerminateJobObject`, and its answer.
+fn terminates(call: impl FnOnce() -> Result<(), Error>) -> (bool, Result<(), Error>) {
+    let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _armed = fault::set_before_job_kill({
+        let sent = sent.clone();
+        move || sent.set(true)
+    });
+    let answer = call();
+    (sent.get(), answer)
+}
+
+/// A job that a kill landed on is sent no other, whichever of the two calls made the first and makes the second.
+///
+/// Mutant: each call terminates the job.
+#[skuld::test]
+fn a_killed_job_is_not_terminated_again() {
+    for (first, call) in [
+        ("kill_tree", Job::kill_tree as fn(&Job) -> _),
+        ("send_kill_tree", Job::send_kill_tree),
+    ] {
+        let job = job_over(JobHandle::create_empty_for_test());
+        let (sent, answer) = terminates(|| call(&job));
+        assert!(sent, "the first {first} terminates the job");
+        answer.expect("the first kill");
+
+        for (second, again) in [
+            ("kill_tree", Job::kill_tree as fn(&Job) -> _),
+            ("send_kill_tree", Job::send_kill_tree),
+        ] {
+            let (sent, answer) = terminates(|| again(&job));
+
+            assert!(!sent, "{second} after {first} terminated the job again");
+            answer.expect("the job was killed");
+        }
+    }
+}
+
+/// A kill the OS refused is the caller's error, with the Win32 code, and is sent again by the next call.
+///
+/// Mutant: a kill that failed leaves the job killed.
+#[skuld::test]
+fn a_refused_kill_is_sent_again_by_the_next_call() {
+    use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    for call in [Job::kill_tree as fn(&Job) -> Result<(), Error>, Job::send_kill_tree] {
+        let mut child = spawn_more_blocker();
+        let raw = child.as_raw_handle();
+        // SAFETY: `child` outlives this borrow.
+        let job = Job::assign(unsafe { BorrowedHandle::borrow_raw(raw) }).expect("assign to job");
+        let refusal = fault::force_next(fault::Step::JobKill, ERROR_INVALID_HANDLE.0);
+        let refused = call(&job);
+        drop(refusal);
+        let Err(error @ Error::Containment { .. }) = &refused else {
+            panic!("expected Containment, got {refused:?}");
+        };
+        assert_eq!(
+            crate::error::first_os_code(error),
+            Some(ERROR_INVALID_HANDLE.0 as i32),
+            "{error:?}"
+        );
+
+        // A call that sends nothing waits for the member: it ends then.
+        let stdin = std::cell::Cell::new(child.stdin.take());
+        let _blocking = crate::wait::block_probe::on_blocking(move || drop(stdin.take()));
+
+        let (sent, answer) = terminates(|| call(&job));
+
+        assert!(sent, "the job is terminated again");
+        answer.expect("the second kill");
+        assert!(
+            !child.wait().expect("reap the member").success(),
+            "the member was killed"
+        );
+    }
 }

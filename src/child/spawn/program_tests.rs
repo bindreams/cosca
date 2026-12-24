@@ -22,17 +22,15 @@ fn stdout_of(cmd: &mut crate::Command) -> String {
     String::from_utf8(output.stdout).expect("UTF-8")
 }
 
-/// A located name is the one file it names, whatever its mode, and the child is given it as written,
-/// to read after entering its directory.
+/// A located name is the program as written, though this process sees no file there: the child reads it
+/// after it enters its directory.
 ///
-/// Mutants: the execute bit is checked for a located name; a relative one is given as the base
-/// joined to it.
+/// Mutants: this process looks the name up (a missing file or directory is refused); a relative one is
+/// given as the base joined to it.
 #[skuld::test]
-fn a_located_file_without_the_execute_bit_is_the_program_as_written() {
+fn a_located_name_is_the_program_as_written_and_is_not_looked_up() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let dud = dir.path().join("tool");
-    std::fs::write(&dud, b"x").expect("write");
-    std::fs::set_permissions(&dud, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let missing = dir.path().join("missing");
     let find = |program: &Path, cwd: Option<&Path>| {
         let mut cmd = crate::test_child::command(Console::Hidden);
         cmd.args([program]);
@@ -41,11 +39,15 @@ fn a_located_file_without_the_execute_bit_is_the_program_as_written() {
         }
         let exec = invocation(&cmd)
             .and_then(|invocation| invocation.find(&[], &ErrorPolicy::STOP))
-            .expect("a located name that exists is found");
+            .expect("a located name is not looked up");
         PathBuf::from(&exec.program)
     };
-    assert_eq!(find(&dud, None), dud);
-    assert_eq!(find(Path::new("./tool"), Some(dir.path())), Path::new("./tool"));
+    let relative = PathBuf::from("./tool");
+    for name in [&missing, &relative] {
+        for cwd in [None, Some(dir.path()), Some(missing.as_path())] {
+            assert_eq!(&find(name, cwd), name, "current_dir {cwd:?}");
+        }
+    }
 }
 
 /// A miss is `ENOENT` itself: a spawn's caller branches on the raw errno.
@@ -61,6 +63,36 @@ fn a_miss_is_enoent() {
         Err(crate::error::Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e:?}"),
         Err(other) => panic!("expected a miss, got {other:?}"),
         Ok(exec) => panic!("expected a miss, found {:?}", exec.program),
+    }
+}
+
+/// A program that holds a NUL is refused by the lookup's reading of the name, whichever setter and form names
+/// it: `InvalidInput`, which says so without a raw NUL.
+///
+/// Mutant: the reading of the name refuses no NUL (a bare name is a miss, and one with a `/` is refused as
+/// any argument is, not naming the program).
+#[skuld::test]
+fn a_nul_in_the_program_is_refused_by_the_lookup() {
+    for name in ["x.bat\0junk", "./x\0.bat", "/bin/sh\0junk"] {
+        let mut argv = crate::test_child::command(Console::Hidden);
+        argv.args([name]);
+        let mut searched = crate::test_child::command(Console::Hidden);
+        searched.executable(name).args(["x"]);
+        let mut exact = crate::test_child::command(Console::Hidden);
+        exact.raw_executable(name).args(["x"]);
+        for (mut cmd, setter) in [(argv, "args"), (searched, "executable"), (exact, "raw_executable")] {
+            match cmd.spawn() {
+                Err(crate::error::Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{setter} {name:?}: {e:?}");
+                    assert_eq!(
+                        e.to_string(),
+                        "the program path contains an embedded NUL, so it names no file",
+                        "{setter} {name:?}"
+                    );
+                }
+                other => panic!("{setter} {name:?}: expected Io(InvalidInput), got {other:?}"),
+            }
+        }
     }
 }
 
@@ -124,8 +156,8 @@ fn fixture_a_spawn_passes_over_a_denied_entry_under_pass_over_denied() {
 }
 
 /// The errno of each kind of [`Invocation::find`] error, as the elevation shim puts it on its wire
-/// (`lookup::posix::errno_of`): a stop's down its `source()` chain, a located name's own, a miss's
-/// `ENOENT`, `EINVAL` for a name that names no file.
+/// (`lookup::posix::errno_of`): a stop's down its `source()` chain, a miss's `ENOENT`, `EINVAL` for a name
+/// that names no file.
 ///
 /// Mutants: the code is read from the top error only (a stop has none); a miss or a refused name is
 /// given another code.
@@ -151,12 +183,10 @@ fn the_errno_of_a_lookup_error_is_its_code_down_the_chain_or_einval() {
         }
     };
     let stop = error_of("tool", Some(path_of(&[&looping, &open])));
-    let located = error_of("loop/tool", None);
     let miss = error_of("tool", Some(path_of(&[&open])));
     let refused = error_of("bin/", None);
     for (what, error, errno) in [
         ("a stop", &stop, libc::ELOOP),
-        ("a located name's own error", &located, libc::ELOOP),
         ("a miss", &miss, libc::ENOENT),
         ("a name that names no file", &refused, libc::EINVAL),
     ] {

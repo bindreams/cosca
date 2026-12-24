@@ -9,11 +9,13 @@
 //! [`Child::kill_tree`](crate::Child::kill_tree)).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::child::owned::RootHandle;
-use crate::containment::dispatch::{KillReport, ReachedMembers, TreeKillOutcome, UnidentifiedKill};
+use crate::containment::dispatch::{KillReport, TreeKillOutcome, UnidentifiedKill};
 use crate::containment::drain_edge::DrainEdge;
+use crate::containment::kill_remainder::KillRemainder;
 use crate::containment::TreeDrain;
 use crate::error::Error;
 use crate::identity::{Kernel, ProcessId};
@@ -80,6 +82,15 @@ pub(crate) struct UnrootedWait<'a> {
     wait: KillWait<'a>,
 }
 
+/// What the earlier kills of a tree left for a call that waits, once the call placed what they could not.
+#[derive(Debug)]
+pub(crate) struct Earlier {
+    /// The members they reached that no wait has settled.
+    pub(crate) reached: Vec<ProcessId>,
+    /// What they could not observe, and what this call could not place.
+    pub(crate) unnamed: Vec<Unnamed>,
+}
+
 /// A member a [`KillWait`] waits for, with what the wait needs to find it.
 #[derive(Clone, Copy)]
 enum Awaited<'a> {
@@ -113,59 +124,139 @@ pub(crate) struct KillWait<'a> {
     /// The record of a kill that reached a member with no identity, which this wait ends
     /// ([`records_exits_in`](UnrootedWait::records_exits_in)).
     unidentified: Option<UnidentifiedKill>,
-    /// The tree's record of the members its kills reached, which this wait takes each member out of as it settles it.
+    /// The tree's record of what its kills left, which this wait takes each member out of as it settles it.
     /// `None` for a wait of no handle's tree.
-    reached: Option<&'a ReachedMembers>,
+    remainder: Option<&'a KillRemainder>,
     kernel: &'a dyn Kernel,
 }
 
-/// A member whose exit a kill cannot observe (or a listing that failed whole): its identity could not be had, or its
-/// open or placement after the kill failed. `why` says so; `pid` names the member where the listing had one, so a later
-/// wait that meets the same member does not report it again ([`Settled`]).
+/// A member that a kernel tree listed before its kill: its identity, and on a cgroup leaf the cgroup id that placed it
+/// there (`None` where `/proc` did, or the kernel gives no id). A check after the kill compares that id with the member's
+/// id then, so that a member that has not moved is not walked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only a cgroup leaf places a member after its kill")
+)]
+pub(crate) struct Listed {
+    pub(crate) id: ProcessId,
+    pub(crate) seen: Option<u64>,
+}
+
+/// Something whose exit a kill could not observe. Each `why` is the whole error, naming what it is about.
 #[derive(Debug)]
-pub(crate) struct Unnamed {
-    pub(crate) pid: Option<u32>,
-    why: Error,
-    /// The member, when it is left to the tree's edge ([`Unobserved::held_back`]).
-    held_back: Option<ProcessId>,
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only a cgroup leaf places a member or the root after its kill")
+)]
+pub(crate) enum Unnamed {
+    /// It has no identity to look for it by.
+    Unobservable(Unobservable),
+    /// A member listed before the kill, which could not be placed after it: a later call places it.
+    Unplaced(UnplacedMember),
+    /// The root, which could not be placed after the kill: a later call places it.
+    Root(UnplacedRoot),
+}
+
+/// A member listed before a kill that landed, of which a call could not tell whether the kill reached it.
+#[derive(Debug)]
+pub(crate) struct UnplacedMember {
+    pub(crate) member: Listed,
+    pub(crate) why: Error,
+    /// The open told only that something holds the member's number: the tree's edge settles it
+    /// ([`Unobserved::held_back`]). It is no member to wait for: nothing showed that the kill reached it. It may have
+    /// left the tree before the kill, and a wait that opened it later would not end while it runs.
+    pub(crate) held_back: bool,
+}
+
+/// The root `pid`, of which a call could not tell whether a kill that landed reached it.
+#[derive(Debug)]
+pub(crate) struct UnplacedRoot {
+    pub(crate) pid: u32,
+    pub(crate) why: Error,
+}
+
+/// What no call can look for: the fields of the [`Error::Unassessable`] that each call answers.
+#[derive(Debug, Clone)]
+pub(crate) struct Unobservable {
+    /// The member, whose identity could not be had. `None`: a listing that failed, or a member with no pid to name.
+    pid: Option<u32>,
+    detail: String,
+    source: Option<Arc<Error>>,
+}
+
+/// Where a mechanism found, after a kill of it that landed, what the kill had left to place
+/// ([`Contains::place`](crate::containment::Contains::place)).
+#[derive(Debug, Default)]
+pub(crate) struct Placing {
+    /// The members the kill reached, or that have exited: a wait for one is for an exit already caused.
+    pub(crate) reached: Vec<ProcessId>,
+    /// The members of which the call could not tell whether the kill reached them.
+    pub(crate) unplaced: Vec<UnplacedMember>,
+    /// The root, if the call asked about it: `Ok`, it does not run (the kill reached it, or it has exited); else it is
+    /// still to place.
+    pub(crate) root: Option<Result<(), UnplacedRoot>>,
+}
+
+#[cfg(target_os = "linux")]
+impl UnplacedMember {
+    /// `member`, whose open or placement after the kill failed as `failure`.
+    pub(crate) fn unopened(member: Listed, failure: OpenFailure) -> UnplacedMember {
+        UnplacedMember {
+            member,
+            held_back: held_back(MemberName::Identity(member.id), &failure).is_some(),
+            why: exit_unobserved(member.id.pid(), failure.into_open_error()),
+        }
+    }
 }
 
 impl Unnamed {
     /// The member `pid`, whose identity could not be had for `cause`.
     pub(crate) fn member(pid: u32, cause: Error) -> Unnamed {
-        Unnamed {
+        Unnamed::Unobservable(Unobservable {
             pid: Some(pid),
-            why: exit_unobserved(pid, cause),
-            held_back: None,
-        }
+            detail: exit_unobserved_detail(pid),
+            source: Some(Arc::new(cause)),
+        })
     }
 
-    /// The member `id`, listed before the kill, whose open after it failed as `failure`. One whose number hides its
-    /// holder is held back for the tree's edge, and is no member to wait for: nothing showed that the kill reached it.
-    /// It may have left the tree before the kill, and a wait that opened it later would not end while it runs.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn unopened(id: ProcessId, failure: OpenFailure) -> Unnamed {
-        let held_back = held_back(MemberName::Identity(id), &failure);
-        Unnamed {
-            held_back,
-            ..Unnamed::member(id.pid(), failure.into_open_error())
-        }
-    }
-
-    /// A member, or a listing, with no pid to name: `why` is the whole error.
+    /// A member, or a listing, with no pid to name: its error is an [`Error::Unassessable`] of `detail` and `source`.
     #[cfg(any(target_os = "linux", windows, test))]
-    pub(crate) fn nameless(why: Error) -> Unnamed {
-        Unnamed {
+    pub(crate) fn nameless(detail: String, source: Option<Arc<Error>>) -> Unnamed {
+        Unnamed::Unobservable(Unobservable {
             pid: None,
-            why,
-            held_back: None,
+            detail,
+            source,
+        })
+    }
+
+    /// The pid of the member or the root, where it has one.
+    #[cfg(any(target_os = "linux", all(test, windows)))]
+    pub(crate) fn pid(&self) -> Option<u32> {
+        match self {
+            Unnamed::Unobservable(what) => what.pid,
+            Unnamed::Unplaced(unplaced) => Some(unplaced.member.id.pid()),
+            Unnamed::Root(root) => Some(root.pid),
         }
     }
 
-    /// The error saying the member's exit cannot be observed, for a row that states its words.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
-    pub(crate) fn why(&self) -> &Error {
-        &self.why
+    /// The pid a wait that meets the same process again does not report again ([`Settled`]): none for one held back,
+    /// which the tree's edge looks for.
+    fn reported(&self) -> Option<u32> {
+        match self {
+            Unnamed::Unobservable(what) => what.pid,
+            Unnamed::Unplaced(unplaced) => (!unplaced.held_back).then(|| unplaced.member.id.pid()),
+            Unnamed::Root(root) => Some(root.pid),
+        }
+    }
+
+    /// The error saying that the exit cannot be observed.
+    pub(crate) fn into_why(self) -> Error {
+        match self {
+            Unnamed::Unobservable(Unobservable { detail, source, .. }) => Error::Unassessable { detail, source },
+            Unnamed::Unplaced(unplaced) => unplaced.why,
+            Unnamed::Root(root) => root.why,
+        }
     }
 }
 
@@ -262,11 +353,20 @@ impl<'a> TreeKill<'a> {
         self
     }
 
-    /// The kill reached a member whose identity could not be had: `why` names it, and its exit cannot
-    /// be observed.
+    /// The kill reached a member whose identity could not be had: `why`, an [`Error::Unassessable`], names it, and its
+    /// exit cannot be observed.
     #[cfg(test)]
-    pub(crate) fn unobserved(mut self, why: Error) -> TreeKill<'a> {
-        self.wait.wait.unobserved.push(Unnamed::nameless(why));
+    pub(crate) fn unobserved(self, why: Error) -> TreeKill<'a> {
+        let Error::Unassessable { detail, source } = why else {
+            panic!("an exit that cannot be observed is an Unassessable: {why:?}");
+        };
+        self.missing(vec![Unnamed::nameless(detail, source)])
+    }
+
+    /// The kill could not observe `unnamed`.
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn missing(mut self, unnamed: Vec<Unnamed>) -> TreeKill<'a> {
+        self.wait.missing(unnamed);
         self
     }
 
@@ -283,10 +383,10 @@ impl<'a> TreeKill<'a> {
         kernel: &'a dyn Kernel,
     ) -> TreeKill<'a> {
         if !matches!(sent, TreeKillOutcome::Ran(Ok(()))) {
-            for unnamed in &unobserved {
+            for unnamed in unobserved {
                 log::debug!(
                     "the kill failed, so a member the listing could not name is not waited for: {report}",
-                    report = crate::error::Report(&unnamed.why)
+                    report = crate::error::Report(&unnamed.into_why())
                 );
             }
             return TreeKill::of(sent, kernel);
@@ -295,10 +395,18 @@ impl<'a> TreeKill<'a> {
             edge.proves_empty(),
             "a kernel tree's edge does not prove the tree empty"
         );
-        let mut kill = TreeKill::of(sent, kernel).reaching(members);
-        kill.wait.wait.unobserved = unobserved;
+        let mut kill = TreeKill::of(sent, kernel).reaching(members).missing(unobserved);
         kill.wait.wait.edge = Some(edge);
         kill
+    }
+
+    /// Records in `remainder` what the kill left, for a later call that waits. The kill's own wait takes out what it
+    /// settles.
+    pub(crate) fn recorded_in(mut self, remainder: &'a KillRemainder) -> TreeKill<'a> {
+        let reached = self.wait.members().iter().filter_map(|member| member.identity());
+        remainder.record(reached, &self.wait.wait.unobserved);
+        self.wait.settles_in(remainder);
+        self
     }
 
     /// Whether the mechanism's own kill reached the root.
@@ -307,8 +415,8 @@ impl<'a> TreeKill<'a> {
         self
     }
 
-    /// What the kill did, for a caller that sends and does not wait.
-    #[cfg(any(windows, test))]
+    /// What the kill did, without its wait.
+    #[cfg(test)]
     pub(crate) fn outcome(self) -> TreeKillOutcome {
         self.report.outcome
     }
@@ -336,16 +444,18 @@ impl<'a> UnrootedWait<'a> {
     }
 
     /// The wait over a tree an earlier kill of this handle settled as killed, which this call sent
-    /// nothing to: the unsettled members of `reached`, which it takes out as it settles them, and the tree's own `edge`,
-    /// if it has one that proves the tree empty. The root is its owner's ([`with_root`](KillWait::with_root)).
+    /// nothing to: what the tree's kills left, `earlier`, whose members it takes out of `remainder` as it settles them,
+    /// and the tree's own `edge`, if it has one that proves the tree empty. The root is its owner's
+    /// ([`with_root`](KillWait::with_root)).
     pub(crate) fn after_earlier_kill(
         edge: Option<DrainEdge<'a>>,
-        reached: &'a ReachedMembers,
+        earlier: Earlier,
+        remainder: &'a KillRemainder,
         kernel: &'a dyn Kernel,
     ) -> UnrootedWait<'a> {
         let mut wait = UnrootedWait::none(kernel);
-        wait.reaching(reached.unsettled());
-        wait.settles_in(reached);
+        wait.joining(earlier);
+        wait.settles_in(remainder);
         debug_assert!(
             edge.as_ref().is_none_or(DrainEdge::proves_empty),
             "a kill waits for an edge that does not prove the tree empty"
@@ -360,6 +470,17 @@ impl<'a> UnrootedWait<'a> {
         self.members.extend(members.into_iter().map(Into::into));
     }
 
+    /// Adds `unnamed`, whose exit cannot be observed, to the answer.
+    fn missing(&mut self, unnamed: Vec<Unnamed>) {
+        self.wait.unobserved.extend(unnamed);
+    }
+
+    /// Adds what earlier kills of the tree left.
+    pub(crate) fn joining(&mut self, earlier: Earlier) {
+        self.reaching(earlier.reached);
+        self.missing(earlier.unnamed);
+    }
+
     /// The members a send or a re-kill reached, in the order they were reached.
     pub(crate) fn members(&self) -> &[MemberName] {
         &self.members
@@ -371,10 +492,10 @@ impl<'a> UnrootedWait<'a> {
         self.wait.unidentified = Some(record);
     }
 
-    /// The wait takes each member out of `reached` at the moment it settles it, so a wait dropped or cut keeps what it
+    /// The wait takes each member out of `remainder` at the moment it settles it, so a wait dropped or cut keeps what it
     /// saw.
-    pub(crate) fn settles_in(&mut self, reached: &'a ReachedMembers) {
-        self.wait.reached = Some(reached);
+    fn settles_in(&mut self, remainder: &'a KillRemainder) {
+        self.wait.remainder = Some(remainder);
     }
 
     /// [`KillWait::root_reach`].
@@ -429,7 +550,7 @@ impl<'a> KillWait<'a> {
             edge: None,
             root: RootEnd::NotWaited(RootReach::NotReached),
             unidentified: None,
-            reached: None,
+            remainder: None,
             kernel,
         }
     }
@@ -515,12 +636,12 @@ impl<'a> KillWait<'a> {
             edge,
             root,
             unidentified,
-            reached,
+            remainder,
             kernel,
         } = self;
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Real));
         let members: Vec<Awaited<'_>> = once_each(members).collect();
-        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified, reached);
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified, remainder);
         for member in members {
             let name = member.name();
             unseen.after_member(name, wait_for(kernel, member, by));
@@ -548,14 +669,14 @@ impl<'a> KillWait<'a> {
             edge,
             root,
             unidentified,
-            reached,
+            remainder,
             kernel,
         } = self;
         // A process is waited for on the clock its wait runs on, the tree's edge on tokio's.
         let by = deadline.and_then(|deadline| deadline.at_on(ClockKind::ASYNC_PROCESS_WAIT));
         let edge_by = deadline.and_then(|deadline| deadline.at_on(ClockKind::Tokio));
         let members: Vec<Awaited<'_>> = once_each(members).collect();
-        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified, reached);
+        let mut unseen = Unseen::new(unnamed, deadline.is_some(), &members, unidentified, remainder);
         for member in members {
             let name = member.name();
             unseen.after_member(name, wait_for_async(kernel, member, by).await);
@@ -592,8 +713,8 @@ struct Unseen<'a> {
     unidentified_left: usize,
     /// The record of those members ([`UnrootedWait::records_exits_in`]).
     unidentified: Option<UnidentifiedKill>,
-    /// The tree's record of the members its kills reached ([`UnrootedWait::settles_in`]).
-    reached: Option<&'a ReachedMembers>,
+    /// The tree's record of what its kills left ([`UnrootedWait::settles_in`]).
+    remainder: Option<&'a KillRemainder>,
 }
 
 /// An exit a wait could not observe.
@@ -613,8 +734,15 @@ impl From<Error> for Unobserved {
 }
 
 impl From<Unnamed> for Unobserved {
-    fn from(Unnamed { why, held_back, .. }: Unnamed) -> Unobserved {
-        Unobserved { why, held_back }
+    fn from(unnamed: Unnamed) -> Unobserved {
+        let held_back = match &unnamed {
+            Unnamed::Unplaced(unplaced) if unplaced.held_back => Some(unplaced.member.id),
+            _ => None,
+        };
+        Unobserved {
+            why: unnamed.into_why(),
+            held_back,
+        }
     }
 }
 
@@ -633,10 +761,10 @@ impl<'a> Unseen<'a> {
         bounded: bool,
         members: &[Awaited<'_>],
         unidentified: Option<UnidentifiedKill>,
-        reached: Option<&'a ReachedMembers>,
+        remainder: Option<&'a KillRemainder>,
     ) -> Unseen<'a> {
         Unseen {
-            settled: Settled::new(Vec::new(), reported_pids(&unnamed)),
+            settled: Settled::new(Vec::new(), unnamed.iter().filter_map(Unnamed::reported).collect()),
             unobserved: unnamed.into_iter().map(Unobserved::from).collect(),
             bounded,
             running: Vec::new(),
@@ -647,7 +775,7 @@ impl<'a> Unseen<'a> {
                 .filter(|member| member.name().identity().is_none())
                 .count(),
             unidentified,
-            reached,
+            remainder,
         }
     }
 
@@ -680,8 +808,8 @@ impl<'a> Unseen<'a> {
 
     /// The member `id` is settled, so no later wait looks for it.
     fn settle(&self, id: ProcessId) {
-        if let Some(reached) = self.reached {
-            reached.settle(id);
+        if let Some(remainder) = self.remainder {
+            remainder.settle(id);
         }
     }
 
@@ -779,16 +907,6 @@ impl<'a> Unseen<'a> {
     }
 }
 
-/// The pids of the members a kill could not name, but the ones held back: the first of a wait's `reported`
-/// ([`Settled`]).
-fn reported_pids(unnamed: &[Unnamed]) -> Vec<u32> {
-    unnamed
-        .iter()
-        .filter(|unnamed| unnamed.held_back.is_none())
-        .filter_map(|unnamed| unnamed.pid)
-        .collect()
-}
-
 /// Settle the root, whose pid its owner gave as `pid`, once its wait ended: its identity, if its handle
 /// can read one, is a settled member (it is matched by identity alone, never by its pid), and `pid` is
 /// `reported` when the wait `failed` or ran out, so a snapshot entry for the root whose identity cannot be read is
@@ -823,6 +941,9 @@ fn once_each(members: Vec<Awaited<'_>>) -> impl Iterator<Item = Awaited<'_>> {
     members.into_iter().filter(move |member| seen.insert(member.name()))
 }
 
+/// The detail of an error that has no words of its own for the exits it is about.
+const EXITS_UNOBSERVED: &str = "the exit of the members a kill reached could not be observed";
+
 /// The error of a wait that could not observe every exit: the first, with each other's whole error
 /// below its variant ([`Error::with_peers`]). A first that is an [`Error::Io`] has no slot for them, so
 /// it goes below an `Unassessable` with the others.
@@ -832,7 +953,7 @@ fn answer_of(unobserved: impl IntoIterator<Item = Error>) -> Result<(), Error> {
         return Ok(());
     };
     Err(first.with_peers_or_unassessable(
-        || "the exit of the members a kill reached could not be observed".to_owned(),
+        || EXITS_UNOBSERVED.to_owned(),
         None,
         unobserved.map(std::sync::Arc::new),
     ))
@@ -957,9 +1078,13 @@ async fn wait_for_async(
 
 pub(crate) fn exit_unobserved(pid: u32, cause: Error) -> Error {
     Error::Unassessable {
-        detail: format!("pid {pid} was killed, but its exit cannot be observed"),
+        detail: exit_unobserved_detail(pid),
         source: Some(std::sync::Arc::new(cause)),
     }
+}
+
+fn exit_unobserved_detail(pid: u32) -> String {
+    format!("pid {pid} was killed, but its exit cannot be observed")
 }
 
 /// [`exit_unobserved`] for a member whose open was refused, the cause the tests state.

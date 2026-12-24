@@ -5,11 +5,12 @@
 use std::time::Duration;
 
 use super::tree_kill_tests::FailingEdge;
-use crate::containment::dispatch::{ReachedMembers, TreeKillOutcome};
+use crate::containment::dispatch::TreeKillOutcome;
 use crate::containment::drain_edge::DrainEdge;
 #[cfg(windows)]
 use crate::containment::fake::EdgeOwner;
 use crate::containment::fake::{drained_edge, edge_of, undrained_edge};
+use crate::containment::kill_remainder::KillRemainder;
 use crate::containment::{KillWait, TreeKill};
 use crate::error::{said, Error};
 use crate::identity::{Kernel, ProcessId};
@@ -22,9 +23,9 @@ fn wait_for<'a>(
     kernel: &'a dyn Kernel,
     members: &[ProcessId],
     edge: DrainEdge<'a>,
-    reached: &'a ReachedMembers,
+    reached: &'a KillRemainder,
 ) -> KillWait<'a> {
-    reached.record(members.iter().copied());
+    reached.record(members.iter().copied(), &[]);
     let (_, mut wait) =
         TreeKill::listed(TreeKillOutcome::Ran(Ok(())), members.to_vec(), Vec::new(), edge, kernel).split_unrooted();
     wait.settles_in(reached);
@@ -62,7 +63,7 @@ fn a_member_whose_numbers_holder_is_hidden_has_exited_once_the_tree_drained() {
 
     each_way(|wait| {
         let (_files, edge) = drained_edge();
-        let reached = ReachedMembers::default();
+        let reached = KillRemainder::default();
         let mark = crate::log_capture::mark();
 
         wait(wait_for(&*numbers.kernel, &[id], edge_of(&edge), &reached), None).expect("the tree drained");
@@ -92,7 +93,7 @@ fn a_member_whose_numbers_holder_is_hidden_is_named_when_the_drain_is_not_seen_i
 
     each_way(|wait| {
         let (_kept, edge, empty) = undrained_edge();
-        let reached = ReachedMembers::default();
+        let reached = KillRemainder::default();
 
         let answer = wait(
             wait_for(&*numbers.kernel, &[id], edge_of(&edge), &reached),
@@ -128,7 +129,7 @@ fn a_member_whose_numbers_holder_is_hidden_is_named_when_the_edge_fails() {
 
     each_way(|wait| {
         let failing = FailingEdge::new();
-        let reached = ReachedMembers::default();
+        let reached = KillRemainder::default();
 
         let answer = wait(wait_for(&*numbers.kernel, &[id], failing.edge(), &reached), None);
 
@@ -172,7 +173,7 @@ fn an_open_that_failed_for_another_reason_is_the_answer_though_the_tree_drained(
     for (case, kernel) in &cases {
         each_way(|wait| {
             let (_files, edge) = drained_edge();
-            let reached = ReachedMembers::default();
+            let reached = KillRemainder::default();
 
             let answer = wait(wait_for(kernel, &[id], edge_of(&edge), &reached), None);
 
@@ -204,7 +205,7 @@ fn a_member_that_refuses_the_look_is_the_answer_though_the_tree_drained() {
 
     each_way(|wait| {
         let (_files, edge) = drained_edge();
-        let reached = ReachedMembers::default();
+        let reached = KillRemainder::default();
 
         let answer = wait(wait_for(&HostKernel, &[id], edge_of(&edge), &reached), None);
 
@@ -233,7 +234,7 @@ fn a_member_whose_identity_cannot_be_read_is_the_answer_though_the_tree_drained(
     each_way(|wait| {
         let kernel = FakeKernel::over(&HostKernel).on_creation_token(id.pid(), Err(ERROR_ACCESS_DENIED.to_hresult()));
         let (_files, edge) = drained_edge();
-        let reached = ReachedMembers::default();
+        let reached = KillRemainder::default();
 
         let answer = wait(wait_for(&kernel, &[id], edge_of(&edge), &reached), None);
 
@@ -274,7 +275,7 @@ fn a_held_back_member_of_a_job_that_is_off_its_list_and_running_is_waited_for_by
     job.assign_for_test(member.handle().0)
         .expect("assign the member to the job");
     numbers.hide(id, &done);
-    let reached = ReachedMembers::default();
+    let reached = KillRemainder::default();
     let _list = force_job_pid_list(Vec::new());
     // The wait's first block is on the other member. Its second is the edge's, on the member held back.
     let blocks = Rc::new(Cell::new(0));

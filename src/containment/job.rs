@@ -6,17 +6,18 @@
 //! it: assign its [`as_handle`](std::os::windows::io::AsHandle::as_handle), then
 //! [`resume`](crate::SuspendedChild::resume) it.
 //!
-//! [`Job`] is a thin wrapper over the exact same [`crate::containment::windows::JobHandle`] that
-//! backs [`Command::contain()`](crate::Command::contain) — there is exactly one Job Object
-//! implementation in this crate, reused by both paths. It exposes only what teardown needs:
+//! [`Job`] is a thin wrapper over a [`crate::containment::Tree`] of the exact same
+//! [`crate::containment::windows::JobHandle`] that backs [`Command::contain()`](crate::Command::contain):
+//! there is exactly one Job Object implementation in this crate, and one record of what a tree's kills left,
+//! reused by both paths. It exposes only what teardown needs:
 //! [`kill_tree`](Job::kill_tree), [`disarm`](Job::disarm), and the drain
 //! ([`wait_tree`](Job::wait_tree) / [`wait_tree_timeout`](Job::wait_tree_timeout)).
 
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::time::{Duration, Instant};
 
-use crate::containment::windows::{assign_to_kill_on_close_job, JobHandle};
-use crate::containment::TreeDrain;
+use crate::containment::windows::assign_to_kill_on_close_job;
+use crate::containment::{Call, KillTree, Mechanism, Tree, TreeDrain, TreeKilledNow};
 use crate::error::Error;
 
 /// An owned Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set, holding exactly
@@ -47,7 +48,7 @@ use crate::error::Error;
 /// `KILL_ON_JOB_CLOSE` is set — **terminates every process still in it**, exactly like
 /// [`kill_tree`](Job::kill_tree). Call [`disarm`](Job::disarm) first to opt out.
 #[derive(Debug)]
-pub struct Job(JobHandle);
+pub struct Job(Tree);
 
 impl Job {
     /// Assign `process` to a freshly created `KILL_ON_JOB_CLOSE` job.
@@ -68,7 +69,8 @@ impl Job {
     pub fn assign(process: BorrowedHandle<'_>) -> Result<Job, Error> {
         // A `Job` has no spawn to take a kernel from.
         let kernel = crate::identity::spawn_kernel(crate::identity::HostKernel);
-        Ok(Job(assign_to_kill_on_close_job(process.as_raw_handle(), kernel)?))
+        let job = assign_to_kill_on_close_job(process.as_raw_handle(), kernel)?;
+        Ok(Job(Tree::contained(Mechanism::Job(job))))
     }
 
     /// Terminate every process still in the job, and wait for them to exit.
@@ -82,13 +84,21 @@ impl Job {
     /// query, is an error only when the job is not seen to drain. If it drains, `Ok` can come before that member's exit
     /// is over. [`send_kill_tree`](Job::send_kill_tree) only sends.
     ///
+    /// **A job is killed once.** After a kill that landed, by this call or by
+    /// [`send_kill_tree`](Job::send_kill_tree), a later one sends nothing. It waits as that kill's own wait would have,
+    /// for each member the kill reached that no wait has seen exit, and for the job to drain. What the kill could not
+    /// observe (a member that hid from its listing on, or a listing that failed) is the same error in every later call,
+    /// though the job drains: nothing is left to look for it by. A kill that failed is sent again.
+    ///
+    /// After [`send_kill_tree`](Job::send_kill_tree), which lists no member, `Ok` is the job's drain alone.
+    ///
     /// Whether a killed job accepts an explicit `AssignProcessToJobObject` varies by Windows build
     /// (accepted on 10.0.26100, refused with `ACCESS_DENIED` on the CI's Windows arm64 runner);
     /// cosca never makes one.
     pub fn kill_tree(&self) -> Result<(), Error> {
-        let (sent, wait) = self.kill().split();
-        Self::answer(sent.outcome)?;
-        wait.wait(None)
+        let killed = self.kill(KillTree::Waiting);
+        killed.answer?;
+        killed.wait.without_root().wait(None)
     }
 
     /// [`kill_tree`](Job::kill_tree) that sends and does not wait.
@@ -98,22 +108,18 @@ impl Job {
     /// The job handle stays open, so [`wait_tree`](Job::wait_tree) after it waits until the job's list
     /// is empty, which does not promise the members are gone (see there): a caller that needs that
     /// uses [`kill_tree`](Job::kill_tree). The kill terminates every member, including a child created
-    /// while it runs.
+    /// while it runs. A job already killed is sent nothing ([`kill_tree`](Job::kill_tree)).
     pub fn send_kill_tree(&self) -> Result<(), Error> {
-        use crate::containment::Contains as _;
-        Self::answer(self.0.send_kill(None).outcome())
+        self.kill(KillTree::SendOnly).answer
     }
 
-    /// The job's kill, with the wait for what it reached.
-    fn kill(&self) -> crate::containment::TreeKill<'_> {
-        use crate::containment::Contains as _;
-        self.0.kill(None)
-    }
-
-    /// What a kill left: its error, which is the one `TerminateJobObject` failure.
-    fn answer(sent: crate::containment::dispatch::TreeKillOutcome) -> Result<(), Error> {
-        sent.into_result()
-            .map_err(crate::containment::dispatch::Unkilled::into_error)
+    /// The tree's one kill. A `Job` knows no root: it kills and waits for the members alone.
+    fn kill(&self, wait: KillTree) -> TreeKilledNow<'_> {
+        let call = Call {
+            walk: None,
+            walk_follows: &|| false,
+        };
+        self.0.kill(None, call, wait)
     }
 
     /// Clear `KILL_ON_JOB_CLOSE`, so that dropping (or having already dropped) this `Job` leaves

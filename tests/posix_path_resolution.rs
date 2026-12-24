@@ -158,6 +158,40 @@ fn a_cosca_spawn_finds_its_program_in_the_parent_and_never_falls_back_to_the_she
     assert!(!marker.exists(), "the script ran");
 }
 
+/// A name with a `/` that cannot be started fails with the exec's own errno, relative or absolute. On macOS
+/// the start-suspended spawn, whose child starts the program by another call, answers the same.
+///
+/// Mutant: the parent looks the name up first, and takes the `ENOTDIR` of a name that goes through a file as
+/// a missing program (`ENOENT`).
+#[cfg(unix)]
+#[skuld::test]
+fn a_name_with_a_slash_fails_with_the_execs_own_errno() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("file"), "x").expect("write");
+    looping_entry(root.path());
+    for (name, errno) in [
+        ("missing/m18-tool", libc::ENOENT),
+        ("file/m18-tool", libc::ENOTDIR),
+        ("loop/m18-tool", libc::ELOOP),
+    ] {
+        let mut relative = common::command(common::Console::Hidden);
+        relative.args([name]).current_dir(root.path());
+        let mut absolute = common::command(common::Console::Hidden);
+        absolute.args([root.path().join(name)]);
+        for (mut cmd, form) in [(relative, "relative"), (absolute, "absolute")] {
+            let error = cmd.spawn().expect_err("nothing can be started there");
+            assert_eq!(raw_errno(&error), Some(errno), "{form} {name}: {error:?}");
+            #[cfg(target_os = "macos")]
+            {
+                let error = cmd
+                    .spawn_suspended_with(cosca::SuspendMode::StartSuspended)
+                    .expect_err("nothing can be started there");
+                assert_eq!(raw_errno(&error), Some(errno), "suspended, {form} {name}: {error:?}");
+            }
+        }
+    }
+}
+
 /// A bare name stops at a `PATH` entry the search cannot examine (a symlink to itself: `ELOOP` for
 /// every uid), though a later entry holds the program. The spawn's error is the lookup's: of the
 /// cause's kind, with no code of its own, the code down its `source()` chain, and its report names the

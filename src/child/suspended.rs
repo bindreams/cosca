@@ -228,8 +228,13 @@ impl Command {
     /// channel (this process at `RLIMIT_NOFILE`, for one), with the child's `fate`. A kill still in
     /// flight at that read may let the spawn return
     /// the child, and the kill shows in its `wait` after [`resume`](SuspendedChild::resume).
-    /// On Linux, a child that ends before it waits fails the spawn as `spawn`'s child does, with the
-    /// same error. So does one whose state could not be read, which is torn down: it never ran. A
+    /// On Linux, only a bare name that cosca searches for (`argv[0]` or
+    /// [`executable`](Self::executable)) is looked for before the child exists: one that is not found fails
+    /// the spawn. Nothing looks at a name with a `/`, or at a [`raw_executable`](Self::raw_executable)
+    /// program, bare or not, before the `execve`, so one that is missing or cannot be started is
+    /// [`resume`](SuspendedChild::resume)'s error. A child that ends before it waits fails the spawn as
+    /// `spawn`'s child does, with the same error. So does one whose state could not be read, which is torn
+    /// down: it never ran. A
     /// failed identity read or attach of the child is its bare cause, not wrapped in
     /// [`Error::MayHaveStarted`]: the child, never released, never ran, and is torn down. A
     /// suspended spawn with [`elevate`](Self::elevate) is
@@ -298,8 +303,8 @@ impl SuspendedChild {
     /// [`Child::wait`]. On macOS the resume also fails when the send failed.
     ///
     /// On Linux, a program that did not start is the error [`spawn`](Command::spawn) gives for it: the
-    /// `execve`'s error (the file removed or made unexecutable since the spawn), or a child that ended
-    /// before its `execve` (killed before or during the call). A release that could not be sent is
+    /// `execve`'s error (the file is missing or cannot be started), or a child that ended before its
+    /// `execve` (killed before or during the call). A release that could not be sent is
     /// [`Error::Io`] naming the send: the child never ran. None of these is wrapped in
     /// [`Error::MayHaveStarted`], and the child has been reaped. `Ok` means the `execve` happened, or
     /// the child was killed right before it, which then shows in [`Child::wait`].

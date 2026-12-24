@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::containment::dispatch::Unkilled;
 use crate::containment::drain_edge::DrainEdge;
+use crate::containment::tree_kill::{Listed, Placing};
 use crate::containment::treewalk::{Left, Sighting};
 #[cfg(target_os = "linux")]
 use crate::containment::TreeFreezer;
@@ -86,6 +87,18 @@ pub(crate) trait Contains: fmt::Debug {
     /// the bare kill their `kill` then sends, name no member, and say whether it reached the root.
     fn send_kill(&self, root: Option<&dyn Root>) -> TreeKill<'_> {
         self.kill(root)
+    }
+
+    /// Places `members`, which a kill of this mechanism that landed had listed, and `root` if it is given: each is
+    /// opened and asked where it is, once. For a call after the kill's own, which could not place them. One outside the
+    /// tree by then may have been moved out since the kill reached it, so it is placed only once it has exited. It sends
+    /// nothing and waits for nothing. Only a cgroup leaf has a place to read.
+    fn place(&self, members: Vec<Listed>, root: Option<&dyn Root>) -> Placing {
+        debug_assert!(
+            members.is_empty() && root.is_none(),
+            "only a cgroup leaf leaves something to place"
+        );
+        Placing::default()
     }
 
     /// What a kill's `result` comes to once the held members it did not handle (`left`, which only a tree
@@ -277,6 +290,22 @@ impl Contains for Mechanism {
             Mechanism::Walk(m) => m.send_kill(root),
             #[cfg(test)]
             Mechanism::Fake(m) => m.send_kill(root),
+        }
+    }
+
+    fn place(&self, members: Vec<Listed>, root: Option<&dyn Root>) -> Placing {
+        match self {
+            #[cfg(target_os = "linux")]
+            Mechanism::Cgroup(m) => m.place(members, root),
+            #[cfg(windows)]
+            Mechanism::Job(m) => m.place(members, root),
+            #[cfg(unix)]
+            Mechanism::Group(m) => m.place(members, root),
+            #[cfg(target_os = "macos")]
+            Mechanism::Marker(m) => m.place(members, root),
+            Mechanism::Walk(m) => m.place(members, root),
+            #[cfg(test)]
+            Mechanism::Fake(m) => m.place(members, root),
         }
     }
 

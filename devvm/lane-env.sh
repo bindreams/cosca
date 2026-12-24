@@ -1,4 +1,5 @@
-# Sourced by a lane command (`devvm/README.md`) before it runs tests, so the lane sees what a CI lane sees.
+# Sourced by a lane command (`devvm/README.md`) before it runs tests, so the lane sees what a CI lane sees. CI's
+# old-kernel guest (`.github/scripts/shim-old-kernel-guest.sh`) sources it too.
 #
 # The groups that are off by default are off here as in CI: `.github/test-group-defaults.env`, which the CI jobs apply
 # to their environment; a lane turns on its own. Then the groups whose kernel feature is newer than this guest's kernel

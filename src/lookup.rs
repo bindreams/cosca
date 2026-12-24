@@ -75,13 +75,17 @@
 //! Each search below runs under the command's policy,
 //! [`on_lookup_error`](crate::Command::on_lookup_error) (default [`ErrorPolicy::STOP`]).
 //!
-//! On Linux and macOS an unelevated spawn finds its program with
-//! `find` over the child's environment, and elevation detects `sudo`, `doas` and `pkexec` with `find`
-//! on this process's `PATH`.
+//! On Linux and macOS an unelevated spawn finds a bare name with `find` over the child's environment, and
+//! elevation detects `sudo`, `doas` and `pkexec` with `find` on this process's `PATH`. A spawn looks up no
+//! name with a `/`: the child enters its directory and starts the name as written, and the OS's answer there
+//! is the spawn's. `find` looks at such a name from this process, before any spawn, so the two can differ:
+//! for a file that appears or goes in between, and for a name that goes through the child's own descriptors
+//! (`/dev/fd/N`).
 
 // Each host has its own `find` and `classify`, in `posix.rs` and `windows.rs`, over its own path
 // grammar; what they share is the walk over a bare name's candidates (`first_file`), the existence test
-// (`is_file`) and the words of a refusal. Every spawn that searches calls `find`. A spawn checks its
+// (`is_file`) and the words of a refusal. Every spawn that searches calls `find`; for a name with a `/` a
+// POSIX one calls `classify` alone. A spawn checks its
 // command's pairs once, at its entry, and `find` checks the entries of the `Env` it is handed. Each host's
 // `find` first makes the name's refusals, before it reads or completes the base, and then the ones that
 // depend on the base, before it probes the base; `classify` makes the name's.
@@ -162,8 +166,8 @@ pub struct Target {
     pub kind: NameKind,
 }
 
-/// The file `program` resolves to, as a spawn of a [`Command`](crate::Command) with
-/// `executable(program)`, `current_dir(base)` and the environment `env` would look it up on this
+/// The file `program` resolves to, by the rules of a spawn of a [`Command`](crate::Command) with
+/// `executable(program)`, `current_dir(base)` and the environment `env` on this
 /// host, under `policy`, and the directory that spawn runs it in. `None`: searched, nothing found.
 ///
 /// This answers the lookup, not whether a spawn accepts the program: a refusal a spawn makes of the
@@ -173,8 +177,9 @@ pub struct Target {
 /// - A relative name is joined onto the base. On POSIX the base is read only for a relative name,
 ///   and nothing reads this process's directory. On Windows the base is completed for every name,
 ///   as a spawn completes `current_dir`, from this process's directory and `env`'s `=X:` entries.
-/// - A name with a separator is no search. On POSIX the answer is the entry a spawn hands its
-///   launch, a directory or device included, which the launch then refuses.
+/// - A name with a separator is no search. On POSIX the answer is the entry at that path as this process
+///   sees it, a directory or device included, which a launch refuses. A POSIX spawn does not look: the
+///   child starts the name itself, so a spawn's answer can differ (see the [module](self) docs).
 /// - On both hosts a relative name's base that is missing or not a directory is the base's own
 ///   error, never `None`; for a bare or absolute name such a base is left to the spawn. An empty
 ///   base is refused on Windows for every name, as a spawn refuses an empty `current_dir`.
