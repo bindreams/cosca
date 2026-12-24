@@ -564,7 +564,6 @@ fn an_interior_nul_is_refused_as_a_nul() {
     assert_ne!(extension_of(&bat_then_nul), Some("bat".to_owned()));
 
     for token in [&nul_then_bat, &bat_then_nul] {
-        // An `Ok`, or the `Unsupported` batch refusal, fails here.
         let refused = super::reject_batch_path(std::path::Path::new(token)).expect_err("a NUL in the program");
         let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, "a NUL in the program").to_string();
         assert!(msg.contains("NUL"), "the refusal must name the NUL: {msg}");
@@ -618,7 +617,6 @@ fn a_posix_host_runs_its_own_executable_named_bat() {
 fn the_std_backend_judges_the_program_token_the_caller_named() {
     let mut c = crate::test_child::command(Console::Hidden);
     c.args([with_interior_nul(r"C:\tools\setup.bat", "junk")]);
-    // An `Ok`, or the `Unsupported` batch refusal, fails here.
     let what = "a NUL in the program token";
     let refused = crate::child::spawn::invocation(&c).map(drop).expect_err(what);
     let msg = expect_io(&refused, std::io::ErrorKind::InvalidInput, what).to_string();

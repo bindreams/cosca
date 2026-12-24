@@ -120,10 +120,7 @@ fn input_without_a_piped_stdin_is_invalid_input() {
     c.stdout(Stdio::pipe()).expect("stdout");
     let mut child = c.spawn().expect("spawn");
     let error = child.communicate(Some(b"x")).expect_err("input has nowhere to go");
-    assert!(
-        matches!(&error, crate::error::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
-        "{error:?}"
-    );
+    expect_io(&error, io::ErrorKind::InvalidInput, "input has nowhere to go");
     let out = child.communicate(None).expect("the pipes were not taken");
     assert_eq!(out.stdout, if cfg!(windows) { &b"out\r\n"[..] } else { &b"out\n"[..] });
 }
